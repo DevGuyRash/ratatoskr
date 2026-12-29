@@ -25,31 +25,44 @@ use std::{sync::Arc, time::Duration};
 
 #[test]
 fn a_gift_survives_both_restarts_and_a_change_of_key_but_not_withdrawal() {
+    run(false);
+}
+
+#[test]
+fn a_carried_gift_works_outside_its_creating_space_until_withdrawal() {
+    run(true);
+}
+
+fn run(carry: bool) {
     // Construct and poll the nested daemon and broker fixtures on the same
     // stack size as the system installation journeys in debug builds.
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .thread_stack_size(16 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(journey())
+                .block_on(journey(carry))
         })
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
-async fn journey() {
+async fn journey(carry: bool) {
     let binary = tokio::task::spawn_blocking(|| {
         rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["adapter-ci"])
     })
     .await
     .unwrap();
     let mut world = World::peered().await;
+    let clock = sdk::OffClock::default();
+    if carry {
+        world.b_pki.clock = Arc::new(clock.clone());
+    }
     let (maker, phone) = member(&world, false, 9201).await;
     let (receiver, decider) = member(&world, true, 9203).await;
     let (last, _) = member(&world, false, 9205).await;
@@ -96,6 +109,40 @@ async fn journey() {
             .await
             .unwrap();
     }
+    let source = if carry {
+        let direct = opened(
+            &world,
+            &maker,
+            rtk_policy::SpaceTemplate::Direct,
+            rtk_sdk::SpaceKind::Direct {
+                peer: receiver.member.principal,
+            },
+        )
+        .await;
+        joins(&maker, &receiver, direct).await;
+        let origin = opened(
+            &world,
+            &maker,
+            rtk_policy::SpaceTemplate::Team,
+            rtk_sdk::SpaceKind::Group,
+        )
+        .await;
+        joins(&maker, &last, origin).await;
+        for (id, peer) in [(direct, &receiver), (origin, &last)] {
+            for seat in [&maker, peer] {
+                sdk::confirm_growth(&seat.member, id).await;
+                seat.member
+                    .endpoint
+                    .acknowledge_membership(id, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert!(receiver.member.endpoint.space_info(origin).await.is_err());
+        origin
+    } else {
+        space
+    };
     let dirs = [(); 3].map(|_| rtk_testkit::private_tempdir().unwrap());
     let supervisor = Supervisor::start_in(
         SupervisorPlan::user(&binary),
@@ -111,7 +158,10 @@ async fn journey() {
     let mut role = supervisor.role(ProcessRole::Custodian).unwrap();
     role.wait_running().await.unwrap();
     let value = Canary::generate(&mut OsRng);
-    let (network, provision, server) = destination(&value).await;
+    let (mut network, provision, server) = parties::destination(&value).await;
+    if carry {
+        network.clock = Arc::new(clock.clone());
+    }
     let (holder, remote, mut serving) =
         parties::networked_custodian(dirs[1].path(), true, Some(network)).await;
     let (final_holder, other, mut other_serving) =
@@ -177,12 +227,20 @@ async fn journey() {
     parties::confer(&a, &b, space, &["secret:use", "secret:share"]).await;
     parties::confer(&a, &c, space, &["secret:use"]).await;
 
+    if carry {
+        parties::confer(&a, &a, source, &["secret:create", "secret:share"]).await;
+        parties::confer(&a, &c, source, &["secret:share"]).await;
+    }
     let mut metadata = parties::credential(
-        space,
+        source,
         value.value().len(),
         &[(b.member.principal, 8)],
-        // Permit forwarding the envelope sealed to b, independently of relay to c.
-        &[b.member.principal, c.member.principal],
+        // Within one space, permit forwarding the envelope sealed to b, independently of relay to c.
+        &if carry {
+            vec![b.member.principal]
+        } else {
+            vec![b.member.principal, c.member.principal]
+        },
     );
     metadata["policy"]["contained_uses"] = json!([]);
     metadata["policy"]["reveal"] = json!(SecretRevealPolicy::HumanRecipient);
@@ -193,199 +251,321 @@ async fn journey() {
     }]);
     let plan = parties::put(&a, metadata).await.unwrap();
     parties::staged(&plan, value.value()).await;
-    restart(&mut world, 0, [&a, &b, &c]).await;
-    // Keep the endpoint online for consent but hold the envelope back
-    // from custody until the recipient has replaced its key.
-    b.reception.abort();
-    let _ = (&mut b.reception).await;
-    let (handle, accepted) = parties::confirm(&a, &phone, plan.proposal.unwrap()).await;
-    assert!(matches!(accepted, Reply::Completed { .. }), "{accepted:?}");
-    restart(&mut world, 1, [&a, &b, &c]).await;
-    rotate(&b, &holder).await;
-    publish(&world.b_pki, &mut b, &[&a, &c]).await;
-    parties::stated(&[&a, &b, &c]).await;
-    // Leave the maker away after the recipient asks for the new envelope.
-    a.reception.abort();
-    let _ = (&mut a.reception).await;
-    b.reception = tokio::spawn(b.daemon.context.clone().run_secret_reception());
-    parties::eventually("a request to replace the retired key", || async {
-        a.endpoint()
-            .secret_delivery_requests()
-            .await
-            .unwrap()
-            .iter()
-            .any(|r| r.gift.handle == handle && r.next == Some(holder.identity().custodian_key))
-    })
-    .await;
-    let changes = b.endpoint().changes();
-    let before = *changes.borrow();
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    let wakes = *changes.borrow() - before;
-    assert!(wakes <= 60, "{wakes} wakes in 10 s waiting for the maker");
-    assert_eq!(b.remaining(handle).await, None);
-    let faults = ["repair.posture", "repair.class", "repair.no_custodian"];
-    for fault in faults {
-        rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
-    }
-    a.reception = tokio::spawn(a.daemon.context.clone().run_secret_reception());
-    for fault in faults {
-        parties::eventually(fault, || async {
-            assert_ne!(
-                b.endpoint().secret_delivery_notice(handle).await.unwrap(),
-                Some(Outcome::NotFound)
-            );
-            rtk_env::failpoint!(fault).is_ok()
+    if carry {
+        let (handle, accepted) = parties::confirm(&a, &phone, plan.proposal.unwrap()).await;
+        assert!(matches!(accepted, Reply::Completed { .. }), "{accepted:?}");
+        parties::eventually("carrier reads the sealed gift", || async {
+            c.endpoint().secret_given(handle).await.unwrap().is_some()
         })
         .await;
-    }
-    parties::eventually("acceptance on the other server", || async {
-        b.remaining(handle).await == Some(8)
-    })
-    .await;
-    let message = b
-        .endpoint()
-        .secret_given(handle)
-        .await
-        .unwrap()
-        .unwrap()
-        .message;
-    // The source is looked at before its recipients: one that is not there, and one that is
-    // another message than the caller names.
-    let absent = MessageRef {
-        seq: Seq(message.seq.0 + 1000),
-        ..message
-    };
-    let other = MessageRef {
-        header_digest: HeaderDigest::from_bytes([0x5A; 32]),
-        ..message
-    };
-    for (source, expected) in [
-        (absent, Outcome::NotVisible),
-        (other, Outcome::TargetMismatch),
-    ] {
-        let refused = forward(&b, source).await;
-        assert!(
-            matches!(&refused, Reply::Reported { outcome, .. } if *outcome == expected),
-            "{expected:?}: {refused:?}"
-        );
-    }
-    let forwarded = forward(&b, message).await;
-    assert!(
-        matches!(&forwarded, Reply::Reported { outcome: Outcome::UnsupportedForRecipient, reason: Some(reason), .. } if reason.contains("revocation")),
-        "{forwarded:?}"
-    );
-    let old = holder.identity().custodian_key;
-    rotate(&b, &holder).await;
-    publish(&world.b_pki, &mut b, &[&a, &c]).await;
-    parties::stated(&[&a, &b, &c]).await;
-    assert_ne!(old, holder.identity().custodian_key);
-    let request = |n| SecretUseRequest {
-        space,
-        handle,
-        request: RequestId::from_bytes([n; 16]),
-        use_name: "bound:github-actions:cancel_run".into(),
-        args: json!({"parameters":{"owner":"acme","repo":"widgets","run_id":42}}),
-        deadline: b.endpoint().now().saturating_add(DurationMs::from_mins(3)),
-    };
-    let sequencer = world.a.take().unwrap();
-    let address = sequencer.addr;
-    sequencer.stop().await;
-    let refused = b.daemon.call::<ops::SecretUse>(&request(1)).await.reply;
-    let stale = b.client.refresh_secret_authority(space).await.unwrap_err();
-    assert_eq!(stale.outcome(), Outcome::PolicyInputStale);
-    assert!(
-        matches!(&refused,Reply::Reported{outcome:Outcome::PolicyInputStale,reason:Some(reason),..} if reason.contains("revocation")),
-        "{refused:?}"
-    );
-    world.starts(0, address).await;
-    reconnect([&a, &b, &c]).await;
-    let used = b.daemon.call::<ops::SecretUse>(&request(2)).await.reply;
-    assert!(matches!(used, Reply::Completed { .. }), "{used:?}");
-    tokio::time::timeout(sdk::WAIT, server)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(b.remaining(handle).await, Some(7));
-
-    let key = X25519Secret::generate(&mut OsRng);
-    let show = SecretRevealRequest {
-        handle,
-        recipient: b.member.principal,
-        reveal_key: key.public_key().to_bytes(),
-    };
-    let view = reveal(&b, &show).await;
-    assert!(view.sealed.is_none());
-    restart(&mut world, 1, [&a, &b, &c]).await;
-    let proposal = view.proposal.decode().unwrap();
-    confirm_reveal(&b, &decider, &proposal).await;
-    let response = reveal(&b, &show).await.sealed.unwrap().decode().unwrap();
-    assert_eq!(response.device, decider.device);
-    let decision: rtkd_core::ops::secret::RevealDecision =
-        rtk_codec::from_slice(&proposal.decision).unwrap();
-    let aad =
-        rtk_custodian::reveal::reveal_aad(&decision.policy, b.member.principal, decider.device);
-    let opened = rtk_crypto::hpke_open(
-        &key,
-        rtk_custodian::reveal::REVEAL_INFO,
-        &aad,
-        &response.envelope,
-    )
-    .unwrap();
-    assert!(opened.as_slice() == value.value());
-    drop(opened);
-
-    assert_eq!(b.relay(handle, c.member.principal, 3, 51).await, Ok(3));
-    restart(&mut world, 0, [&a, &b, &c]).await;
-    parties::eventually("exact partition at both holders", || async {
-        b.remaining(handle).await == Some(4) && c.remaining(handle).await == Some(3)
-    })
-    .await;
-    let home = world.b.take().unwrap();
-    let address = home.addr;
-    home.stop().await;
-    let missed = sent_and_burned(&a, space).await;
-    let revoked = parties::revoke(&a, handle).await;
-    assert!(matches!(revoked, Reply::Completed { .. }), "{revoked:?}");
-    world.starts(1, address).await;
-    reconnect([&a, &b, &c]).await;
-    parties::eventually("the burn of a message that never came", || async {
-        let row = b.endpoint().history_entry(missed).await.unwrap();
-        row.is_some_and(|row| row.status == rtk_sdk::HistoryStatus::Burned)
-    })
-    .await;
-    let refused = forward(&b, missed).await;
-    assert!(
-        matches!(
-            &refused,
-            Reply::Reported {
-                outcome: Outcome::BurnedBeforeDelivery,
-                ..
+        let message = c
+            .endpoint()
+            .secret_given(handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .message;
+        assert_eq!(message.space, source);
+        assert!(c.remaining(handle).await.is_none());
+        let input = SecretForwardRequest {
+            message,
+            space,
+            thread: None,
+        };
+        parties::eventually("forward after the maker's first word", || async {
+            let reply = c.daemon.call::<ops::SecretForward>(&input).await.reply;
+            match reply {
+                Reply::Completed { .. } => true,
+                Reply::Reported {
+                    outcome: Outcome::PolicyInputStale,
+                    ..
+                } => false,
+                other => panic!("{other:?}"),
             }
-        ),
-        "{refused:?}"
-    );
-    for gate in [&holder, &final_holder] {
-        parties::eventually("withdrawal in custody", || async {
-            gate.explain(handle)
+        })
+        .await;
+        parties::eventually("outside custody", || async {
+            b.remaining(handle).await == Some(8)
+        })
+        .await;
+        let request = |n| SecretUseRequest {
+            space,
+            handle,
+            request: RequestId::from_bytes([n; 16]),
+            use_name: "bound:github-actions:cancel_run".into(),
+            args: json!({"parameters":{"owner":"acme","repo":"widgets","run_id":42}}),
+            deadline: b.endpoint().now().saturating_add(DurationMs::from_mins(3)),
+        };
+        let used = b.daemon.call::<ops::SecretUse>(&request(1)).await.reply;
+        assert!(matches!(used, Reply::Completed { .. }), "{used:?}");
+        tokio::time::timeout(sdk::WAIT, server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.remaining(handle).await, Some(7));
+        // Keep the carrier online but stop passing on the maker's words.
+        // A forged update and an authentic replay both cross the real gate.
+        use rtk_custodian::protocol::{GateAnswer, GateCall};
+        c.reception.abort();
+        let _ = (&mut c.reception).await;
+        let gift = a
+            .endpoint()
+            .secret_given(handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .gift;
+        let gift = gift.for_delivery().unwrap();
+        let original = b.endpoint().carried_proof(gift).await.unwrap();
+        let gate = b.daemon.context.custodian.as_ref().unwrap();
+        let mut changed = original.clone();
+        changed.statement.via = b.member.device;
+        assert_eq!(
+            gate.gate(GateCall::Standing(Box::new(changed)))
+                .await
+                .unwrap(),
+            GateAnswer::Refused(Outcome::SignatureInvalid)
+        );
+        let revoked = parties::revoke(&a, handle).await;
+        assert!(matches!(revoked, Reply::Completed { .. }), "{revoked:?}");
+        assert_eq!(b.endpoint().carried_proof(gift).await.unwrap(), original);
+        clock.advance(rtk_types::defaults::REVOCATION_FEED_FRESHNESS);
+        clock.advance(DurationMs::from_secs(1));
+        assert_eq!(
+            b.endpoint()
+                .require_secret_standing(gift)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::PolicyInputStale
+        );
+        assert_eq!(
+            rtk_custodian::serve::answer_gate(&holder, GateCall::Standing(Box::new(original)))
+                .await,
+            GateAnswer::Refused(Outcome::PolicyInputStale)
+        );
+        let refused = b.daemon.call::<ops::SecretUse>(&request(2)).await.reply;
+        assert!(matches!(refused, Reply::Reported { .. }), "{refused:?}");
+        assert_eq!(
+            holder
+                .explain(handle)
+                .await
+                .unwrap()
+                .handle
+                .budget_remaining(),
+            Some(7)
+        );
+        clock.set(0);
+        c.reception = tokio::spawn(c.daemon.context.clone().run_secret_reception());
+        parties::eventually("carried withdrawal", || async {
+            holder
+                .explain(handle)
                 .await
                 .is_ok_and(|r| r.revoked || r.burned)
         })
         .await;
+        assert!(matches!(
+            b.daemon.call::<ops::SecretUse>(&request(3)).await.reply,
+            Reply::Reported {
+                outcome: Outcome::SecretUseDenied { .. },
+                ..
+            }
+        ));
+    } else {
+        restart(&mut world, 0, [&a, &b, &c]).await;
+        // Keep the endpoint online for consent but hold the envelope back
+        // from custody until the recipient has replaced its key.
+        b.reception.abort();
+        let _ = (&mut b.reception).await;
+        let (handle, accepted) = parties::confirm(&a, &phone, plan.proposal.unwrap()).await;
+        assert!(matches!(accepted, Reply::Completed { .. }), "{accepted:?}");
+        restart(&mut world, 1, [&a, &b, &c]).await;
+        rotate(&b, &holder).await;
+        publish(&world.b_pki, &mut b, &[&a, &c]).await;
+        parties::stated(&[&a, &b, &c]).await;
+        // Leave the maker away after the recipient asks for the new envelope.
+        a.reception.abort();
+        let _ = (&mut a.reception).await;
+        b.reception = tokio::spawn(b.daemon.context.clone().run_secret_reception());
+        parties::eventually("a request to replace the retired key", || async {
+            a.endpoint()
+                .secret_delivery_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.gift.handle == handle && r.next == Some(holder.identity().custodian_key))
+        })
+        .await;
+        let changes = b.endpoint().changes();
+        let before = *changes.borrow();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let wakes = *changes.borrow() - before;
+        assert!(wakes <= 60, "{wakes} wakes in 10 s waiting for the maker");
+        assert_eq!(b.remaining(handle).await, None);
+        let faults = ["repair.posture", "repair.class", "repair.no_custodian"];
+        for fault in faults {
+            rtk_env::failpoints::set(fault, rtk_env::failpoints::Action::Error);
+        }
+        a.reception = tokio::spawn(a.daemon.context.clone().run_secret_reception());
+        for fault in faults {
+            parties::eventually(fault, || async {
+                assert_ne!(
+                    b.endpoint().secret_delivery_notice(handle).await.unwrap(),
+                    Some(Outcome::NotFound)
+                );
+                rtk_env::failpoint!(fault).is_ok()
+            })
+            .await;
+        }
+        parties::eventually("acceptance on the other server", || async {
+            b.remaining(handle).await == Some(8)
+        })
+        .await;
+        let message = b
+            .endpoint()
+            .secret_given(handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .message;
+        // The source is looked at before its recipients: one that is not there, and one that is
+        // another message than the caller names.
+        let absent = MessageRef {
+            seq: Seq(message.seq.0 + 1000),
+            ..message
+        };
+        let other = MessageRef {
+            header_digest: HeaderDigest::from_bytes([0x5A; 32]),
+            ..message
+        };
+        for (source, expected) in [
+            (absent, Outcome::NotVisible),
+            (other, Outcome::TargetMismatch),
+        ] {
+            let refused = forward(&b, source).await;
+            assert!(
+                matches!(&refused, Reply::Reported { outcome, .. } if *outcome == expected),
+                "{expected:?}: {refused:?}"
+            );
+        }
+        let forwarded = forward(&b, message).await;
+        assert!(
+            matches!(&forwarded, Reply::Reported { outcome: Outcome::UnsupportedForRecipient, reason: Some(reason), .. } if reason.contains("revocation")),
+            "{forwarded:?}"
+        );
+        let old = holder.identity().custodian_key;
+        rotate(&b, &holder).await;
+        publish(&world.b_pki, &mut b, &[&a, &c]).await;
+        parties::stated(&[&a, &b, &c]).await;
+        assert_ne!(old, holder.identity().custodian_key);
+        let request = |n| SecretUseRequest {
+            space,
+            handle,
+            request: RequestId::from_bytes([n; 16]),
+            use_name: "bound:github-actions:cancel_run".into(),
+            args: json!({"parameters":{"owner":"acme","repo":"widgets","run_id":42}}),
+            deadline: b.endpoint().now().saturating_add(DurationMs::from_mins(3)),
+        };
+        let sequencer = world.a.take().unwrap();
+        let address = sequencer.addr;
+        sequencer.stop().await;
+        let refused = b.daemon.call::<ops::SecretUse>(&request(1)).await.reply;
+        let stale = b.client.refresh_secret_authority(space).await.unwrap_err();
+        assert_eq!(stale.outcome(), Outcome::PolicyInputStale);
+        assert!(
+            matches!(&refused,Reply::Reported{outcome:Outcome::PolicyInputStale,reason:Some(reason),..} if reason.contains("revocation")),
+            "{refused:?}"
+        );
+        world.starts(0, address).await;
+        reconnect([&a, &b, &c]).await;
+        let used = b.daemon.call::<ops::SecretUse>(&request(2)).await.reply;
+        assert!(matches!(used, Reply::Completed { .. }), "{used:?}");
+        tokio::time::timeout(sdk::WAIT, server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(b.remaining(handle).await, Some(7));
+
+        let key = X25519Secret::generate(&mut OsRng);
+        let show = SecretRevealRequest {
+            handle,
+            recipient: b.member.principal,
+            reveal_key: key.public_key().to_bytes(),
+        };
+        let view = reveal(&b, &show).await;
+        assert!(view.sealed.is_none());
+        restart(&mut world, 1, [&a, &b, &c]).await;
+        let proposal = view.proposal.decode().unwrap();
+        confirm_reveal(&b, &decider, &proposal).await;
+        let response = reveal(&b, &show).await.sealed.unwrap().decode().unwrap();
+        assert_eq!(response.device, decider.device);
+        let decision: rtkd_core::ops::secret::RevealDecision =
+            rtk_codec::from_slice(&proposal.decision).unwrap();
+        let aad =
+            rtk_custodian::reveal::reveal_aad(&decision.policy, b.member.principal, decider.device);
+        let opened = rtk_crypto::hpke_open(
+            &key,
+            rtk_custodian::reveal::REVEAL_INFO,
+            &aad,
+            &response.envelope,
+        )
+        .unwrap();
+        assert!(opened.as_slice() == value.value());
+        drop(opened);
+
+        assert_eq!(b.relay(handle, c.member.principal, 3, 51).await, Ok(3));
+        restart(&mut world, 0, [&a, &b, &c]).await;
+        parties::eventually("exact partition at both holders", || async {
+            b.remaining(handle).await == Some(4) && c.remaining(handle).await == Some(3)
+        })
+        .await;
+        let home = world.b.take().unwrap();
+        let address = home.addr;
+        home.stop().await;
+        let missed = sent_and_burned(&a, space).await;
+        let revoked = parties::revoke(&a, handle).await;
+        assert!(matches!(revoked, Reply::Completed { .. }), "{revoked:?}");
+        world.starts(1, address).await;
+        reconnect([&a, &b, &c]).await;
+        parties::eventually("the burn of a message that never came", || async {
+            let row = b.endpoint().history_entry(missed).await.unwrap();
+            row.is_some_and(|row| row.status == rtk_sdk::HistoryStatus::Burned)
+        })
+        .await;
+        let refused = forward(&b, missed).await;
+        assert!(
+            matches!(
+                &refused,
+                Reply::Reported {
+                    outcome: Outcome::BurnedBeforeDelivery,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        for gate in [&holder, &final_holder] {
+            parties::eventually("withdrawal in custody", || async {
+                gate.explain(handle)
+                    .await
+                    .is_ok_and(|r| r.revoked || r.burned)
+            })
+            .await;
+        }
+        assert!(matches!(
+            b.daemon.call::<ops::SecretUse>(&request(3)).await.reply,
+            Reply::Reported {
+                outcome: Outcome::SecretUseDenied { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            b.daemon.call::<ops::SecretReveal>(&show).await.reply,
+            Reply::Reported {
+                outcome: Outcome::SecretUseDenied { .. },
+                ..
+            }
+        ));
     }
-    assert!(matches!(
-        b.daemon.call::<ops::SecretUse>(&request(3)).await.reply,
-        Reply::Reported {
-            outcome: Outcome::SecretUseDenied { .. },
-            ..
-        }
-    ));
-    assert!(matches!(
-        b.daemon.call::<ops::SecretReveal>(&show).await.reply,
-        Reply::Reported {
-            outcome: Outcome::SecretUseDenied { .. },
-            ..
-        }
-    ));
     let scanner = CanaryScanner::new([value]).unwrap();
     for party in [a, b, c] {
         let (member, state) = party.stop().await;
@@ -627,86 +807,4 @@ async fn confirm_reveal(party: &Party, phone: &sdk::Member, proposal: &rtk_proto
         .await
         .reply;
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
-}
-
-struct Local;
-impl rtk_net::Dns for Local {
-    fn resolve<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<Vec<std::net::IpAddr>, rtk_net::Error>> + Send + 'a>,
-    > {
-        Box::pin(async { Ok(vec![std::net::Ipv4Addr::LOCALHOST.into()]) })
-    }
-}
-
-/// The one endpoint authorized to receive this credential. No public network.
-async fn destination(
-    value: &Canary,
-) -> (
-    rtk_custodian::NetworkConfig,
-    rtkd_core::custody::NetworkProvision,
-    tokio::task::JoinHandle<()>,
-) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let ca = rtk_testkit::TestCa::new();
-    let cert = ca.issue_localhost();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let origin = format!("https://{addr}");
-    let mut policy = rtk_net::NetworkPolicy::default();
-    policy
-        .allowed_ports
-        .insert((rtk_net::Protocol::Https, addr.port()));
-    policy
-        .internal_destinations
-        .push(rtk_net::InternalDestination {
-            origin: rtk_net::Origin::parse(&origin).unwrap(),
-            addresses: [addr.ip()].into(),
-        });
-    let provision = rtkd_core::custody::NetworkProvision {
-        ca: ca.cert_der().to_vec(),
-        postgres: None,
-        destinations: vec![rtkd_core::custody::PinnedDestination {
-            origin,
-            addresses: vec![addr.ip()],
-            spki: rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
-                .unwrap()
-                .0,
-        }],
-    };
-    let network = rtk_custodian::NetworkConfig {
-        policy,
-        dns: Arc::new(Local),
-        roots: rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
-        clock: Arc::new(rtk_env::SystemClock),
-    };
-    let expected = zeroize::Zeroizing::new(value.value().to_vec());
-    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()));
-    let task = tokio::spawn(async move {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let mut conn = tls.accept(tcp).await.unwrap();
-        let mut bytes = zeroize::Zeroizing::new(Vec::new());
-        while !bytes.ends_with(b"\r\n\r\n") {
-            assert!(bytes.len() < 16384);
-            bytes.push(conn.read_u8().await.unwrap());
-        }
-        let request = std::str::from_utf8(&bytes).unwrap();
-        assert!(request.starts_with("POST /repos/acme/widgets/actions/runs/42/cancel "));
-        let auth = request
-            .lines()
-            .filter_map(|l| l.split_once(':'))
-            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-            .unwrap()
-            .1
-            .trim();
-        assert!(
-            auth.strip_prefix("Bearer ")
-                .is_some_and(|v| v.as_bytes() == expected.as_slice())
-        );
-        conn.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
-        conn.shutdown().await.unwrap();
-    });
-    (network, provision, task)
 }

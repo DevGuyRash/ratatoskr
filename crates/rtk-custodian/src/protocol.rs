@@ -299,14 +299,18 @@ pub enum IngestAnswer {
 /// space's sequencer that signs spend-register winners.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptFacts {
+    /// Original maker signature over a repaired S1 envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<Box<rtk_proto::SecretRepair>>,
+    /// Required with a creator-sealed S1 policy for another space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<Box<Signed<rtk_proto::SecretProof>>>,
     /// The creator's capability root.
     pub creator_root: CapabilityRoot,
     /// The secret's space.
     pub space: rtk_types::SpaceId,
     /// The space sequencer's key, for sequenced budgets.
     pub sequencer: Option<VerifyingKey>,
-    /// For a twin: the primary secret whose MRA-2 reads it gates.
-    pub twin_of: Option<SecretHandleId>,
     /// How the value was created (the handle's creation-path label).
     pub origin: rtk_proto::IngestOrigin,
     /// KT-authenticated statement keys of the custodians that relayed it, by custodian key.
@@ -639,6 +643,8 @@ pub enum GateCall {
     Feed { handle: SecretHandleId },
     /// A scheduled refresh, as distinct from a foreground request for a challenge.
     RefreshFeed { handle: SecretHandleId },
+    /// Refresh a carried gift without granting access to its source journal.
+    Standing(Box<Signed<rtk_proto::SecretProof>>),
     ApplyFeed {
         /// Required for a partner page, absent for home.
         admission: Option<Box<Signed<rtk_proto::admission::AdmissionReceipt>>>,

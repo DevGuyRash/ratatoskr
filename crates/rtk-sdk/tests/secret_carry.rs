@@ -49,6 +49,26 @@ async fn carry(revoke: bool) {
         .await;
     let delivery = world.team((&carrier, &carriers), &[(&user, &users)]).await;
     gifts::read((&carrier, &carriers), &creator, handoff).await;
+    let mut rights = creator
+        .endpoint
+        .authority_view(handoff, creator.principal)
+        .await
+        .unwrap()
+        .rights;
+    rights.insert(rtk_policy::Right::new("secret:create").unwrap());
+    let grant = creator
+        .endpoint
+        .publish_authority(
+            handoff,
+            creator.principal,
+            AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    creators.wait_accepted(grant, WAIT).await.unwrap();
     // The creator seals the value to the final user's custodian key, not the carrier's.
     let custodian = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(7104));
     let envelope =
@@ -189,11 +209,13 @@ async fn carry(revoke: bool) {
     );
     gifts::vouched((&creator, &creators)).await;
     gifts::read((&carrier, &carriers), &creator, handoff).await;
-    let forwarded = carrier
+    // The first forward asks the maker, who did not know of this carrier. The gift waits there.
+    let (forwarded, confirmed) = carrier
         .endpoint
         .forward_sealed_secret(source, delivery, thread)
         .await
         .unwrap();
+    assert!(!confirmed);
     carriers.wait_accepted(forwarded, WAIT).await.unwrap();
     let forwarded = carrier.endpoint.sent_ref(forwarded).await.unwrap();
     assert_eq!(forwarded.space, delivery);
@@ -219,13 +241,16 @@ async fn carry(revoke: bool) {
         .secret_for_custodian(forwarded, custodian.public_key())
         .await
         .unwrap();
-    assert_eq!(received.payload(), &sealed);
+    assert_eq!(received.payload().handle, sealed.handle);
+    assert_eq!(received.payload().policy, sealed.policy);
+    assert_eq!(received.payload().envelopes, sealed.envelopes);
+    let delivered = received.payload().authority.as_ref().unwrap();
+    let public = delivered.verify(&creator.endpoint.device_key()).unwrap();
+    assert_ne!(public.space, handoff);
+    assert_eq!(public.after, rtk_types::Seq(0));
+    assert!(public.forward_signature.is_none());
     assert_eq!(received.payload().envelopes[0].envelope, envelope);
-    let gift = rtk_sdk::SecretGift::new(
-        &sealed.authority.as_ref().unwrap().statement,
-        sealed.handle.expiry(),
-    )
-    .unwrap();
+    let gift = rtk_sdk::SecretGift::new(public, sealed.handle.expiry()).unwrap();
     assert!(user.endpoint.space_info(handoff).await.is_err());
     gifts::read((&user, &users), &carrier, delivery).await;
     assert!(
@@ -236,8 +261,21 @@ async fn carry(revoke: bool) {
             .iter()
             .any(|row| row.gift == gift && row.message == forwarded)
     );
-    // The carrier queues the signed standing after the envelope. Its
-    // acceptance can still be pending when the recipient first reads.
+    assert!(user.endpoint.carried_proof(gift).await.is_err());
+    for word in carrier.endpoint.vouch_for_secrets().await.unwrap() {
+        carriers.wait_accepted(word, WAIT).await.unwrap();
+    }
+    gifts::read((&creator, &creators), &carrier, handoff).await;
+    eventually(&creator.endpoint, || async {
+        gifts::vouched((&creator, &creators)).await > 0
+    })
+    .await;
+    gifts::read((&carrier, &carriers), &creator, handoff).await;
+    eventually(&carrier.endpoint, || async {
+        gifts::vouched((&carrier, &carriers)).await > 0
+    })
+    .await;
+    gifts::read((&user, &users), &carrier, delivery).await;
     eventually(&user.endpoint, || async {
         matches!(
             gifts::standing(&user, gift).await,
@@ -245,8 +283,7 @@ async fn carry(revoke: bool) {
         )
     })
     .await;
-    // Even a current, signed word from the creator cannot replace a feed
-    // checked independently by the custodian. Refuse before opening the policy.
+    // The test ciphertext carries no real policy or pinned maker key.
     #[cfg(feature = "secret-driver")]
     {
         let identity = rtk_custodian::protocol::CustodianIdentity {
@@ -258,8 +295,8 @@ async fn carry(revoke: bool) {
             rtk_sdk::secret_driver::verify(&user.endpoint, identity, gift, forwarded, None)
                 .await
                 .err()
-                .expect("outside recipient cannot supply the original feed");
-        assert_eq!(refused.outcome(), Outcome::UnsupportedForRecipient);
+                .expect("a proof cannot make an invalid policy usable");
+        assert_eq!(refused.outcome(), Outcome::Malformed);
     }
     // A rotated destination asks through the same carrier. Only the maker
     // answers and no new message of kind secret comes into existence.

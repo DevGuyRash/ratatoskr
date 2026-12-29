@@ -125,29 +125,7 @@ pub(super) async fn dispatch(
             Ok(value) => Ok(value),
             Err(error) => crate::api::reported(operation, error.outcome(), None, error.reason()),
         },
-        Request::SecretForward(input) => {
-            let endpoint = context.endpoint()?;
-            if let Err(error) = endpoint
-                .endpoint()
-                .check_secret_forward(input.message)
-                .await
-            {
-                return crate::api::reported(
-                    operation,
-                    error.outcome(),
-                    None,
-                    error.explanation().as_deref(),
-                );
-            }
-            crate::api::reported(
-                operation,
-                Outcome::UnsupportedForRecipient,
-                None,
-                Some(
-                    "forwarding is unavailable because a recipient outside the creating space cannot independently verify revocation",
-                ),
-            )
-        }
+        Request::SecretForward(input) => forward(input, context).await,
         // A spend register is written only by the secret's recipient custodians, each reserving
         // the next slot before its own use (§6.13, §7.11 `sequenced`): the custodian signs its
         // reservation for a use that passed every check, and `rtk run` publishes it. A
@@ -208,6 +186,109 @@ pub(super) async fn use_secret(
             Some("bound uses through the local API are not built into this daemon"),
         )
     }
+}
+
+/// `secret.forward` (§7.11 S1 carry): the carrier, holding `secret:share` under fresh authority
+/// where the message is (the library's forwarding enforces it, for every surface), forwards its
+/// envelopes and the creator-signed policy unchanged into a space with the final recipient.
+/// Neither the endpoint nor any custodian opens anything: the final custodian verifies the
+/// creator's policy signature and its own key on acceptance.
+async fn forward(
+    input: rtk_api::dto::SecretForwardRequest,
+    context: Arc<DispatchContext>,
+) -> Result<Value> {
+    let endpoint = context.endpoint()?;
+    let client = endpoint.sequencer().await?;
+    client
+        .refresh_secret_authority(input.message.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
+    let unsupported = || {
+        Error::refused(
+            Outcome::UnsupportedForRecipient,
+            "the recipient needs a current custodian and support for creator-signed revocation updates",
+        )
+    };
+    let policy = endpoint
+        .endpoint()
+        .forward_policy(input.message)
+        .await
+        .map_err(|e| {
+            if e.outcome() == Outcome::UnsupportedForRecipient {
+                unsupported()
+            } else {
+                domain(e)
+            }
+        })?;
+    // The source is looked at before the space it goes to.
+    client
+        .refresh_secret_authority(input.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
+    let [who] = policy.recipients.as_slice() else {
+        return Err(unsupported());
+    };
+    let device = who.device.ok_or_else(unsupported)?;
+    let [recipient] = &recipients::custodians(
+        &endpoint,
+        input.space,
+        &[who.principal],
+        &BTreeMap::from([(who.principal, device)]),
+    )
+    .await?[..] else {
+        return Err(unsupported());
+    };
+    recipients::floor(&policy, recipient)?;
+    if who.custodian != recipient.custodian_key.into() {
+        let source = endpoint.kt_reader().await.ok();
+        let signer = endpoint
+            .endpoint()
+            .custodian_statement_key(
+                who.principal,
+                rtk_crypto::X25519Public::from_bytes(who.custodian.0),
+                source.as_ref(),
+            )
+            .await
+            .map_err(domain)?;
+        if signer != recipient.statement_key {
+            return Err(unsupported());
+        }
+    }
+    let thread = match input.thread {
+        Some(thread) => thread,
+        None => {
+            endpoint
+                .endpoint()
+                .space_info(input.space)
+                .await
+                .map_err(domain)?
+                .main_thread
+        }
+    };
+    let (outbox, confirmed) = endpoint
+        .endpoint()
+        .forward_sealed_secret(input.message, input.space, thread)
+        .await
+        .map_err(domain)?;
+    endpoint
+        .sequencer()
+        .await?
+        .wait_accepted(outbox, std::time::Duration::from_secs(30))
+        .await
+        .map_err(domain)?;
+    let message = endpoint.endpoint().sent_ref(outbox).await.map_err(domain)?;
+    crate::api::completed(
+        OperationId::SecretForward,
+        rtk_api::dto::SecretForwardResult {
+            message,
+            note: if confirmed {
+                "Handed over. The recipient can use it once their custodian has taken it in, and for as long as the giver's device keeps confirming that it stands and this device passes that on."
+            } else {
+                "Handed over, but it cannot be used yet. The giver's device was asked to confirm that the secret still stands. The recipient can use it once that confirmation has arrived, which takes seconds while the giver's device and this one are online."
+            }
+            .to_owned(),
+        },
+    )
 }
 
 /// `secret.backup` (§7.9 "Endpoint backups", §7.11 "Backups"): on the user's opt-in, the
@@ -470,7 +551,7 @@ async fn prepare_put(
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     let principal = endpoint.principal();
-    endpoint
+    let origin = endpoint
         .endpoint()
         .space_info(input.metadata.space)
         .await
@@ -554,13 +635,28 @@ async fn prepare_put(
             "choose a device only for a remote recipient; for your own other device use import-from-device",
         ));
     }
-    let found = recipients::custodians(
-        &endpoint,
-        metadata.space,
-        &others,
-        &metadata.recipient_devices,
-    )
-    .await;
+    let carry = others.iter().any(|who| !origin.members.contains(who));
+    let contact = if carry {
+        let [recipient] = metadata.recipients.as_slice() else {
+            return Err(Error::refused(
+                Outcome::UnsupportedForRecipient,
+                "seal a carried gift to one final recipient",
+            ));
+        };
+        if metadata.policy.max_relay_depth == 0
+            || metadata.policy.relay_to != [rtk_proto::RelayTarget::Principal(*recipient)]
+        {
+            return Err(Error::refused(
+                Outcome::NotAdmitted,
+                "allow onward delivery only to the named final recipient with at least one hop",
+            ));
+        }
+        recipients::contact(&endpoint, metadata.space, *recipient, true).await?
+    } else {
+        metadata.space
+    };
+    let found =
+        recipients::custodians(&endpoint, contact, &others, &metadata.recipient_devices).await;
     let others = match (releases, found) {
         (Ok(()), found) => found?,
         // Another agent of this installation has the same custodian, which needs nobody's word on
@@ -674,7 +770,11 @@ async fn prepare_put(
         created.as_ref(),
         &slot,
         current.as_ref(),
-        &Recipients { others, local },
+        &Recipients {
+            others,
+            local,
+            carry,
+        },
         rtk_types::DurationMs::from_mins(15),
         &endpoint,
         &context,
@@ -828,12 +928,14 @@ async fn custodian_request(
 /// Whom a secret is sealed to beside its metadata: the custodians of others, from their KT
 /// entries, and whether this device's own is one.
 struct Recipients {
+    carry: bool,
     others: Vec<rtk_sdk::SecretRecipient>,
     local: bool,
 }
 
 /// This device's own custodian alone.
 const OWN: Recipients = Recipients {
+    carry: false,
     others: Vec::new(),
     local: true,
 };
@@ -847,7 +949,11 @@ async fn plan_record(
     created: Option<&creation::Creation>,
     slot: &Slot,
     current: Option<&crate::secret_state::Record>,
-    Recipients { others, local }: &Recipients,
+    Recipients {
+        others,
+        local,
+        carry,
+    }: &Recipients,
     proposal_lifetime: rtk_types::DurationMs,
     endpoint: &Arc<crate::endpoint::EndpointRuntime>,
     context: &Arc<DispatchContext>,
@@ -938,6 +1044,15 @@ async fn plan_record(
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
     )?;
+    if *carry {
+        if policy.budget.mode == BudgetMode::Sequenced {
+            return Err(Error::refused(
+                Outcome::SecretBudgetUnreachable,
+                "a carried gift cannot spend the original space's register",
+            ));
+        }
+        policy.carry_key = Some(Box::new(endpoint.endpoint().device_key()));
+    }
     if let Some(read) = policy.uses.iter().find(|c| c.twin.is_some()) {
         let absent = || {
             Error::refused(
@@ -1501,6 +1616,7 @@ fn policy_from_input(
         require_charged: input.policy.require_charged,
         require_attested: input.policy.require_attested,
         q_l: input.policy.q_l,
+        carry_key: None,
         revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
     };
     policy.validate(now).map_err(domain)?;
@@ -1796,6 +1912,19 @@ async fn explain(
                     .await?,
                 );
             }
+            if let Some(gift) = endpoint
+                .endpoint()
+                .secret_awaiting_maker(handle)
+                .await
+                .map_err(domain)?
+            {
+                return crate::api::reported(
+                    operation,
+                    Outcome::PolicyInputStale,
+                    None,
+                    Some(&crate::secret_ends::awaits_maker(&gift)),
+                );
+            }
             if let Some(outcome) = endpoint
                 .endpoint()
                 .secret_delivery_notice(handle)
@@ -2011,7 +2140,9 @@ pub fn render_activation(
     text.push_str("This deadline includes the space's retention ceiling measured from proposal creation. A burn, revocation or shorter retention policy can end use sooner.\n");
     use std::fmt::Write;
     if let Some(relay) = &policy.relay {
-        text.push_str("A carried copy shows the original space ID and log position, your identity and device, the recipient devices, this policy and deadline. Its recipient gets signed updates about this gift, including the last check time and whether it ended or was deleted. The updates contain no roster or records of other gifts.\n");
+        if policy.carry_key.is_some() {
+            text.push_str("You are sealing directly to the final recipient. The delivery group sees your identity and device, the recipient device, the policy, deadline and signed updates about this gift. The original space ID and log position stay behind. Uses stop when your signed checks or the delivery feed go stale.\n");
+        }
         let unit = if relay.maximum_depth == 1 {
             "hop"
         } else {
@@ -3086,7 +3217,13 @@ async fn confirm_reveal(
         answer,
         rtk_custodian::protocol::GateAnswer::Refused(Outcome::PolicyInputStale)
     ) {
-        crate::secret_reception::carry_feed(&endpoint, peer, record.policy.handle).await?;
+        crate::secret_reception::carry_feed(
+            &endpoint,
+            peer,
+            record.policy.handle,
+            record.policy.carry_key.as_ref().map(|_| record.gift),
+        )
+        .await?;
         answer = peer.gate(reveal).await?;
     }
     let (envelope, ledger) = match answer {

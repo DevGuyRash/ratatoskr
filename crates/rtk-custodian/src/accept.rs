@@ -185,9 +185,6 @@ impl Custodian {
         } else {
             None
         };
-        if facts.twin_of.is_some() {
-            return Err(Outcome::TwinNotIndependent.into());
-        }
         if let Some(read) = crate::pair::clause(&bundle.policy)? {
             let issuer = bundle
                 .pair
@@ -327,11 +324,86 @@ impl Custodian {
         let (space, value) = self
             .compute(move || crate::envelope::open_scoped(&keys, &sealed, &bound))
             .await??;
-        if space.is_some_and(|s| s != facts.space)
-            || (space.is_none() && self.feed_key()?.is_some() && !restored)
-        {
-            return Err(Outcome::DecryptFailed.into());
-        }
+        let carried = if let Some(key) = policy.carry_key.as_deref() {
+            self.feed_key()?.ok_or(Outcome::PolicyInputStale)?;
+            let signed = payload
+                .authority
+                .as_ref()
+                .ok_or(Outcome::SignatureInvalid)?;
+            let authority = signed.verify(key).map_err(|_| Outcome::SignatureInvalid)?;
+            let gift = rtk_proto::SecretGift::new(authority, policy.expires)?;
+            let origin = space.ok_or(Outcome::DecryptFailed)?;
+            if gift.space != rtk_proto::secret_scope(policy.handle, policy.generation)?
+                || gift.after != rtk_types::Seq(0)
+                || authority.forward_signature.is_some()
+                || facts.space == origin
+                || gift.handle != policy.handle
+                || gift.creator != policy.creator
+                || gift.generation != policy.generation
+                || authority.root != *facts.creator_root.as_bytes()
+                || authority.origin != facts.origin
+                || recipient.device != Some(envelope.device)
+                || !authority
+                    .onward
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&envelope.device))
+                || !policy.relayable_to(&rtk_proto::RelayTarget::Principal(recipient.principal))
+                || !bundle.relays.is_empty()
+                || bundle.pair.is_some()
+                || policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced
+            {
+                return Err(Outcome::SignatureInvalid.into());
+            }
+            let mut carried = crate::feed::Carried {
+                gift,
+                binding: rtk_proto::SecretProof::binding(&payload.policy)?,
+                read: None,
+                ended: false,
+            };
+            if !restored {
+                let proof = facts.standing.as_deref().ok_or(Outcome::PolicyInputStale)?;
+                carried.observe(&policy, proof, self.now())?;
+                // The signed original binds the source inside the HPKE seal.
+                // A transport key change requires the maker's signature on
+                // the new ciphertext for this exact delivery as well.
+                if proof.statement.subject != rtk_proto::SecretProof::subject(&payload)? {
+                    let repair = facts.repair.as_deref().ok_or(Outcome::SignatureInvalid)?;
+                    let [replacement] = payload.envelopes.as_slice() else {
+                        return Err(Outcome::SignatureInvalid.into());
+                    };
+                    let r = &repair.request;
+                    if r.gift != gift
+                        || r.recipient != recipient.principal
+                        || r.device != envelope.device
+                        || r.next != Some(replacement.custodian_key)
+                        || r.receipt.is_some()
+                    {
+                        return Err(Outcome::SignatureInvalid.into());
+                    }
+                    rtk_proto::Signed {
+                        statement: rtk_proto::SecretDeliveryReply {
+                            request: r.clone(),
+                            envelope: Some(replacement.clone()),
+                        },
+                        signature: repair.signature,
+                    }
+                    .verify(key)
+                    .map_err(|_| Outcome::SignatureInvalid)?;
+                }
+                if carried.ended {
+                    return Err(Outcome::SecretUseDenied { reason: None }.into());
+                }
+            }
+            Some(carried)
+        } else {
+            if space.is_some_and(|s| s != facts.space)
+                || (space.is_none() && self.feed_key()?.is_some() && !restored)
+                || facts.standing.is_some()
+            {
+                return Err(Outcome::DecryptFailed.into());
+            }
+            None
+        };
         if crate::entropy::recognize(value.expose())
             .is_some_and(|kinds| !kinds.contains(&policy.evidence.kind))
         {
@@ -517,6 +589,14 @@ impl Custodian {
                         _ => policy.lineage,
                     };
                     if let Some(old) = &existing {
+                        // One generation stays in the space it was taken in. The next can come
+                        // through any other: the creator's signature decides below.
+                        if (old.carried.is_some() || carried.is_some())
+                            && old.space != facts.space
+                            && policy.generation == old.bundle.policy.generation
+                        {
+                            return Err(Outcome::PolicyDenied.into());
+                        }
                         if policy.generation == old.bundle.policy.generation
                             && bundle.pair != old.bundle.pair
                         {
@@ -703,6 +783,12 @@ impl Custodian {
                             old.version = version;
                             old.lineage = lineage;
                             old.leak_slice = slice;
+                            let moves = old.space != facts.space
+                                && (old.carried.is_some() || carried.is_some());
+                            if moves {
+                                old.space = facts.space;
+                                old.sequencer = None;
+                            }
                             if old
                                 .sequencer
                                 .zip(facts.sequencer)
@@ -718,6 +804,7 @@ impl Custodian {
                             // The new generation's count is its own: its private replay
                             // starts again under the new policy digest.
                             old.spend = None;
+                            old.carried.clone_from(&carried);
                             old.feed = None;
                             txn.record(
                                 keys,
@@ -763,6 +850,7 @@ impl Custodian {
                             importer: policy.creator,
                             state: UseState::new(&policy, now)?,
                             sequencer: facts.sequencer,
+                            carried: carried.clone(),
                             feed: None,
                             spend: None,
                             twin: None,

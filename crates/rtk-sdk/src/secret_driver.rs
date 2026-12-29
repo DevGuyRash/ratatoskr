@@ -28,18 +28,6 @@ pub async fn verify(
     message: MessageRef,
     source: Option<&crate::KtSource>,
 ) -> Result<Delivery> {
-    // The endpoint can check a carried gift's signed standing, but the
-    // custodian needs its own reader in the space bound into the seal.
-    if message.space != given.space
-        && !sdk
-            .run(move |ctx| {
-                Ok(crate::space::find(ctx.tx, given.space)?
-                    .is_some_and(|record| record.is_followed()))
-            })
-            .await?
-    {
-        return Err(Outcome::UnsupportedForRecipient.into());
-    }
     // One sealed before this custodian rotated its key is still its own (§4.5).
 
     let mut own = vec![identity.custodian_key];
@@ -51,7 +39,8 @@ pub async fn verify(
             break;
         }
     }
-    let verified = found?;
+    let mut verified = found?;
+    let repair = verified.repair.take();
     let sender = verified.sender();
     let payload = verified.into_payload();
     let bundle = PolicyBundle::decode(&payload.policy).map_err(domain)?;
@@ -180,11 +169,35 @@ pub async fn verify(
         }
     }
     let (activation, grants) = confirmed(sdk, &bundle, source).await?;
+    let carried = policy.carry_key.is_some();
+    let local = if carried {
+        if message.space == gift.space || sdk.secret_local_space(gift).await? != message.space {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        message.space
+    } else {
+        if message.space != gift.space
+            && !sdk
+                .run(move |ctx| {
+                    Ok(crate::space::find(ctx.tx, gift.space)?
+                        .is_some_and(|record| record.is_followed()))
+                })
+                .await?
+        {
+            return Err(Outcome::UnsupportedForRecipient.into());
+        }
+        gift.space
+    };
     let facts = AcceptFacts {
+        repair: if carried { repair } else { None },
+        standing: if carried {
+            Some(Box::new(sdk.carried_proof(gift).await?))
+        } else {
+            None
+        },
         creator_root: rtk_policy::CapabilityRoot::from_bytes(stated.root),
-        space: stated.space,
-        sequencer: Some(sdk.sequencer_key(stated.space).await.map_err(domain)?),
-        twin_of: None,
+        space: local,
+        sequencer: Some(sdk.sequencer_key(local).await.map_err(domain)?),
         origin: stated.origin,
         relay_signers,
         activation,

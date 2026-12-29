@@ -470,10 +470,11 @@ impl Custodian {
             self.accept(
                 issued.payload,
                 crate::protocol::AcceptFacts {
+                    repair: None,
+                    standing: None,
                     creator_root: issued.creator_root,
                     space: issued.space,
                     sequencer: None,
-                    twin_of: None,
                     origin: rtk_proto::IngestOrigin::Exchange,
                     relay_signers: vec![],
                     activation: None,

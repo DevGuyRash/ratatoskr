@@ -449,7 +449,7 @@ pub(super) async fn relay(
         }
         _ => return Err(Error::malformed("relaying custodian reply")),
     }
-    crate::secret_reception::carry_feed(&endpoint, peer, input.handle).await?;
+    crate::secret_reception::carry_feed(&endpoint, peer, input.handle, None).await?;
     // Asked last: a yes holds the recipient to this one relay for as long as it stands, so one
     // that its own custodian would refuse for want of uses does not ask.
     if held.policy.budget.mode == BudgetMode::Partitioned {

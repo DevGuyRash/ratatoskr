@@ -553,7 +553,13 @@ pub(crate) fn apply_sequenced(
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
             crate::secret_proof::CONTROL if !own && !history_only => {
-                crate::secret_proof::receive(ctx, record.space, at, bytes)?;
+                crate::secret_proof::receive(
+                    ctx,
+                    record.space,
+                    (sender, header.statement.sender_device),
+                    at,
+                    bytes,
+                )?;
             }
             crate::secret_delivery::CONTROL if !own && !history_only => {
                 crate::secret_delivery::receive(

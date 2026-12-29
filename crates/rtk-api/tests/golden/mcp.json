@@ -26399,7 +26399,7 @@
   },
   {
     "name": "secret_forward",
-    "description": "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing.",
+    "description": "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing, and the recipient can use it once the giver's device has confirmed that it stands.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {
@@ -26468,7 +26468,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.secret.forward/2:request",
+      "$id": "urn:ratatoskr:cli.json.secret.forward/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Forward a `secret` message unchanged (§7.11 S1 carry): its envelopes, sealed to the final\nrecipients' custodian keys, and the creator-signed policy go into another space as they are.\nThe carrier opens nothing; it needs `secret:share` where the message is.",
