@@ -54,7 +54,7 @@ pub(crate) fn compose(
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            crate::derivation::send_check(ctx, &compose.payload)?;
+            crate::derivation::check_export(ctx, &compose.payload)?;
         }
         crate::dispatch::retention_gate(ctx, reference)?.map_err(SdkError::Outcome)?;
         let held = crate::receive::message(ctx.tx, reference.space, reference.seq)?

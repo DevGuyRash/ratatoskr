@@ -34,8 +34,8 @@ const OPT_INS_QUEUED: &str = "derivative-opt-ins-queued";
 const CONSENT_QUEUED: &str = "derivative-consent-queued";
 /// What this endpoint knows its own principal to have refused in a space ([`Refusals`]).
 const REFUSALS: &str = "derivative-refusals";
-/// The generation of the projection last queued for the own principal, if [`say_again`] queued it.
-const SAID_AGAIN: &str = "derivative-said-again";
+/// The outbox ID of the projection last queued for the own principal, if [`say_again`] queued it.
+const SAID_AGAIN: &str = "derivative-retry-id";
 /// The highest generation of an author that was refused while nothing of theirs was held, by space and
 /// author. It permits nothing and nobody is shown it: only a later generation counts as their first
 /// decision (§12.9 "Rollback").
@@ -344,7 +344,6 @@ fn remember(
     let known = Refusals::of(ctx, next.space)?;
     let mut now = known.clone();
     let lacks = crate::missed::lacks_some_of(ctx.tx, next.space, next.principal)?;
-    let says = says && (counts || !repeats(ctx, next)?);
     if says && widening.is_none_or(|widening| widening.takes_back) {
         now.refuse(next, next.cg, before, lacks);
     }
@@ -381,7 +380,12 @@ fn remember(
 /// The queued `payload` for `space` will not be sent any more, because the device left the space's group.
 /// If its author took something back with it, that is said when the device is let in again
 /// ([`say_again`]). What was queued only for that is not remembered as a new no.
-pub(crate) fn given_up(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<()> {
+pub(crate) fn given_up(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    id: OutboxId,
+    payload: &Payload,
+) -> Result<()> {
     let Payload::Control(ControlPayload::Domain { name, body }) = payload else {
         return Ok(());
     };
@@ -395,7 +399,7 @@ pub(crate) fn given_up(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Resu
         return Ok(());
     }
     let refuses = widening.is_none_or(|widening| widening.takes_back) && !undecided(&queued);
-    if refuses && !repeats(ctx, &queued)? {
+    if refuses && !repeats(ctx, space, id)? {
         let before = last_published(ctx, space, queued.principal)?;
         let mut known = Refusals::of(ctx, space)?;
         known.refuse(&queued, UNPUBLISHED, before.as_ref(), true);
@@ -404,17 +408,22 @@ pub(crate) fn given_up(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Resu
     forget_queued(ctx, space, queued.principal, queued.cg)
 }
 
-/// Whether [`say_again`] queued `projection` last. As long as it does not count, the no in it is as old as
-/// it was before.
-fn repeats(ctx: &Ctx<'_>, projection: &rtk_policy::ConsentProjection) -> Result<bool> {
-    let queued: Option<u64> = ctx.tx.get(SAID_AGAIN, projection.space.as_bytes())?;
-    Ok(queued == Some(projection.cg))
+/// A retry is identified by the send itself. Another device may have used the same generation.
+fn repeats(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<bool> {
+    Ok(ctx.tx.get::<OutboxId>(SAID_AGAIN, space.as_bytes())? == Some(id))
 }
 
-/// Whether `queued` only says a no again that is not lost any more: what came since shows that the members
-/// hold it, or that the controllers opened it later. It does not leave ([`send_check`]).
-fn needless(ctx: &Ctx<'_>, queued: &rtk_policy::ConsentProjection) -> Result<bool> {
-    Ok(repeats(ctx, queued)? && lost(ctx, queued.space)?.is_none())
+fn received_retry(ctx: &Ctx<'_>, header: &rtk_proto::SignedHeader) -> Result<bool> {
+    let h = &header.statement;
+    Ok(
+        h.sender_device == ctx.inner.device
+            && repeats(ctx, h.space, OutboxId(h.idempotency_key.0))?,
+    )
+}
+
+/// A retry falls away if the members already hold the refusal or a later opening.
+fn needless(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId) -> Result<bool> {
+    Ok(repeats(ctx, space, id)? && lost(ctx, space)?.is_none())
 }
 
 /// The projection queued for `me` under the generation `cg` does not leave: it says nothing of them any more.
@@ -470,9 +479,9 @@ pub(crate) fn say_again(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
             let thread = crate::space::load(ctx.tx, space)?.main_thread;
             let queued = queue_projection(ctx, thread, &next);
             match crate::receive::verdict(queued)? {
-                Ok(_) => {
+                Ok(id) => {
                     waits = true;
-                    ctx.tx.put(SAID_AGAIN, space.as_bytes(), &next.cg)?;
+                    ctx.tx.put(SAID_AGAIN, space.as_bytes(), &id)?;
                     tracing::warn!(target: "rtk_sdk", %space, generation = next.cg, "a withdrawal of consent had not reached the members and is published again");
                 }
                 Err(outcome) => {
@@ -641,9 +650,9 @@ fn takes_back(next: &rtk_policy::ConsentProjection, last: &rtk_policy::ConsentPr
 
 /// Whether the projection in `bytes` only takes back something of what this principal has published in
 /// `space`: somebody who says no is heard at once, whoever joined meanwhile.
-pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<bool> {
+pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, id: OutboxId, bytes: &[u8]) -> Result<bool> {
     let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(bytes)?;
-    if needless(ctx, &next)? {
+    if needless(ctx, next.space, id)? {
         return Ok(false);
     }
     let Some(held) = last_published(ctx, space, ctx.principal()?)? else {
@@ -875,7 +884,7 @@ pub(crate) fn generation_seen(
         return Ok(());
     }
     if let Some(before) = last_published(ctx, space, sender)? {
-        let heard = (false, says_so(header));
+        let heard = (false, says_so(header) && !received_retry(ctx, header)?);
         remember(ctx, Some(&before), &refused, widening.as_ref(), heard)?;
     }
     match recorded_projection(ctx.tx, space, sender)? {
@@ -904,6 +913,7 @@ pub(crate) fn generation_seen(
 pub(crate) fn refused(
     ctx: &mut Ctx<'_>,
     sender: PrincipalId,
+    header: &rtk_proto::SignedHeader,
     (name, bytes): (&str, &[u8]),
     error: &SdkError,
 ) -> Result<bool> {
@@ -928,7 +938,7 @@ pub(crate) fn refused(
     {
         return Ok(false);
     }
-    if !repeats(ctx, &publication)? {
+    if !received_retry(ctx, header)? {
         // It was sequenced after what is held, whatever its own number.
         let mut known = Refusals::of(ctx, space)?;
         known.refuse(&publication, held, before.as_ref(), true);
@@ -2855,7 +2865,7 @@ impl Endpoint {
             }
             let bytes = crate::outbox::pending_body(ctx.tx, &entry)?;
             let mut body = crate::store::stored_body(&bytes)?;
-            send_check(ctx, &body.payload)?;
+            send_check(ctx, id, &body.payload)?;
             let Payload::External(value) = &mut body.payload else {
                 return Err(Outcome::Malformed.into());
             };
@@ -3103,14 +3113,14 @@ pub(crate) fn burn_sources(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
 }
 
 /// A queued export is checked again immediately before it is encrypted or transmitted.
-pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
+pub(crate) fn send_check(ctx: &mut Ctx<'_>, id: OutboxId, payload: &Payload) -> Result<()> {
     if let Payload::Control(ControlPayload::Domain { name, body }) = payload
         && name == CONSENT_CONTROL
     {
         // Written while this device was away, and withdrawn from another meanwhile. With the same
         // generation it goes out and loses the race for it, which its author is told.
         let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(body)?;
-        if needless(ctx, &next)? {
+        if needless(ctx, next.space, id)? {
             forget_queued(ctx, next.space, next.principal, next.cg)?;
             return Err(Outcome::PolicyDenied.into());
         }
@@ -3150,6 +3160,10 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
             }
         };
     }
+    check_export(ctx, payload)
+}
+
+pub(crate) fn check_export(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
     let Payload::External(value) = payload else {
         return Ok(());
     };

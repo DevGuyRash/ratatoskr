@@ -605,7 +605,7 @@ pub(crate) fn apply_sequenced(
                     &applied
                 {
                     let carried = !history_only
-                        && crate::derivation::refused(ctx, sender, (name, bytes), error)?;
+                        && crate::derivation::refused(ctx, sender, header, (name, bytes), error)?;
                     // Elsewhere the refusal would undo what was carried.
                     if carried && (!own || name == crate::derivation::CONSENT_CONTROL) {
                         return Ok(None);
