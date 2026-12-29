@@ -102,33 +102,47 @@ fn node(tx: &crate::store::Tx<'_>, space: SpaceId, request: RequestId) -> Result
     }
     Ok((parent, None))
 }
-fn tree(
+fn single(ctx: &Ctx<'_>, space: SpaceId, id: RequestId) -> Result<CancellationTree> {
+    let (_, cancellation) = node(ctx.tx, space, id)?;
+    Ok(CancellationTree::from_rows(vec![(id, None, cancellation)])?)
+}
+
+/// Cancel dependent workflow steps and collect the requests to stop in this transaction.
+fn cancel_workflows(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
-    descendants: bool,
-) -> Result<CancellationTree> {
+) -> Result<(CancellationTree, std::collections::BTreeSet<RequestId>)> {
     let mut pending = vec![request];
     let mut rows = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let mut expanded = std::collections::BTreeSet::new();
     while let Some(id) = pending.pop() {
-        if rows.len() >= CancellationTree::MAX_REQUESTS || !seen.insert(id) {
+        if !seen.insert(id) {
+            continue;
+        }
+        if rows.len() >= CancellationTree::MAX_REQUESTS {
             return Err(Outcome::Malformed.into());
         }
-        let (parent, cancellation) = node(ctx.tx, space, id)?;
-        rows.push((id, if id == request { None } else { parent }, cancellation));
+        let (_, cancellation) = node(ctx.tx, space, id)?;
+        // The transient cancellation set can have several paths to a step.
+        // store_tree preserves the original parent of every persisted node.
+        rows.push((id, (id != request).then_some(request), cancellation));
         // A cut in shared closure evidence never releases a local executor
         // from the cancellation of an ancestor it knows (§14.4).
-        if descendants {
-            pending.extend(
-                ctx.tx
-                    .scan::<RequestId>(CHILD, &crate::request::key(space, id))?
-                    .into_iter()
-                    .map(|(_, child)| child),
-            );
+        if !expanded.contains(&id) {
+            let affected = crate::coordination::cancel_dependents(ctx, space, id)?;
+            expanded.extend(affected.iter().copied());
+            pending.extend(affected);
         }
+        pending.extend(
+            ctx.tx
+                .scan::<RequestId>(CHILD, &crate::request::key(space, id))?
+                .into_iter()
+                .map(|(_, child)| child),
+        );
     }
-    Ok(CancellationTree::from_rows(rows)?)
+    Ok((CancellationTree::from_rows(rows)?, expanded))
 }
 /// The requester signed a cancellation whose body is unavailable (§14.4).
 /// Keep the execution gate closed without reconstructing cleanup or reasons.
@@ -140,7 +154,7 @@ pub(crate) fn stop_known(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> R
     {
         return Ok(());
     }
-    let mut known = tree(ctx, space, request, true)?;
+    let (mut known, _) = cancel_workflows(ctx, space, request)?;
     if known.cancellation(request).is_none() {
         known.cancel(request, Ok(()))?;
         ctx.tx
@@ -186,7 +200,7 @@ pub(crate) fn released(
     if !ctx.tx.exists(NODE, &key)? && !ctx.tx.exists(RETIRED, &key)? {
         return Ok(());
     }
-    let mut known = tree(ctx, space, request, false)?;
+    let mut known = single(ctx, space, request)?;
     if let Some(cancel) = known.cancellation_mut(request)
         && crate::effect::unresolved_attempts(ctx, space, request)?.is_empty()
     {
@@ -226,7 +240,7 @@ pub(crate) fn retire(
     {
         return Ok(());
     }
-    let mut tree = tree(ctx, space, id, false)?;
+    let mut tree = single(ctx, space, id)?;
     if tree.retire(lifecycle).is_err() {
         return Ok(());
     }
@@ -275,7 +289,7 @@ pub(crate) fn record_header(
         return Ok(());
     }
     if let Some(parent) = h.parent_request {
-        tree(ctx, h.space, parent, false)?.check_boundary(parent)?;
+        single(ctx, h.space, parent)?.check_boundary(parent)?;
     }
     if h.parent_request == Some(h.request_id) {
         return Err(Outcome::CasConflict.into());
@@ -458,7 +472,7 @@ pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Res
             .tx
             .exists(HEADER_INDEX, &crate::request::key(space, request))?
     {
-        tree(ctx, space, request, false)?.check_boundary(request)?;
+        single(ctx, space, request)?.check_boundary(request)?;
     }
     Ok(())
 }
@@ -526,20 +540,14 @@ pub(crate) fn apply(
     at: Timestamp,
 ) -> Result<()> {
     let request = match &command {
-        Command::Cancel { request, .. }
-        | Command::AcknowledgeCancellation { request, .. }
+        Command::AcknowledgeCancellation { request, .. }
         | Command::Stopped { request, .. }
         | Command::Cleanup { request, .. }
         | Command::CleanedUp { request, .. } => Some(*request),
         _ => None,
     };
     let mut tree = match request {
-        Some(request) => tree(
-            ctx,
-            space,
-            request,
-            matches!(&command, Command::Cancel { .. }),
-        )?,
+        Some(request) => single(ctx, space, request)?,
         None => CancellationTree::default(),
     };
     match command {
@@ -558,6 +566,8 @@ pub(crate) fn apply(
             {
                 return Err(Outcome::Malformed.into());
             }
+            let workflow_steps;
+            (tree, workflow_steps) = cancel_workflows(ctx, space, request)?;
             if tree.cancellation(request).is_some() {
                 return Ok(());
             }
@@ -576,10 +586,9 @@ pub(crate) fn apply(
                 }
                 let cancellation = tree.cancellation_mut(id).ok_or(Outcome::NotFound)?;
                 stop_unclaimed(cancellation, at, true)?;
-                // For a requester's cancellation, request_close follows only
-                // the child edges shared by all members. An administrator's
-                // cancellation is local to holders of this sealed control.
-                if id != request && by_requester {
+                // request_close follows shared parent edges. Workflow steps
+                // have their own sealed cancellation independent of those edges.
+                if id != request && by_requester && !workflow_steps.contains(&id) {
                     continue;
                 }
                 let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
@@ -835,7 +844,7 @@ impl Endpoint {
         request: RequestId,
     ) -> Result<Option<SafetyView>> {
         self.run(move |ctx| {
-            let tree = tree(ctx, space, request, false)?;
+            let tree = single(ctx, space, request)?;
             let Some(mut cancellation) = tree.cancellation(request).cloned() else {
                 return Ok(None);
             };
@@ -941,7 +950,7 @@ pub(crate) fn apply_force_close(
     {
         return Ok(());
     }
-    let mut tree = tree(ctx, space, report.request, true)?;
+    let (mut tree, _) = cancel_workflows(ctx, space, report.request)?;
     if tree.cancellation(report.request).is_none() {
         tree.cancel(report.request, Ok(()))?;
     }
@@ -1001,7 +1010,7 @@ impl Endpoint {
                 {
                     return Ok(prior);
                 }
-                let mut cancellation = tree(ctx, space, request, false)?
+                let mut cancellation = single(ctx, space, request)?
                     .cancellation(request)
                     .cloned()
                     .unwrap_or_else(|| rtk_delivery::Cancellation::new(request, Vec::new()));
