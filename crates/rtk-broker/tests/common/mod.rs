@@ -2715,6 +2715,56 @@ pub async fn resume(client: &mut Client, space: SpaceId, after: u64) {
     open_or_refusal::<Accepted>(&reply).unwrap();
 }
 
+/// Deletion and secret notices as a member receives them, by their own position.
+pub async fn notices(
+    env: &Env,
+    broker: &TestBroker,
+    reader: &Identity,
+    space: SpaceId,
+    through: u64,
+) -> std::collections::BTreeMap<u64, rtk_proto::DeliveryAnnotation> {
+    let mut client = Client::connect(broker.addr, &env.ca, reader).await;
+    resume(&mut client, space, 0).await;
+    let mut found = std::collections::BTreeMap::new();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let wait = if found.contains_key(&through) {
+            left.min(QUIET)
+        } else {
+            left
+        };
+        let Some(frame) = client.next(wait).await else {
+            break;
+        };
+        if let Some(item) = Item::from_frame(&frame)
+            && matches!(&item, Item::Notice(said) if matches!(said.notice, rtk_broker::wire::Notice::Burn(_) | rtk_broker::wire::Notice::SecretRevoked(_)))
+        {
+            let annotation = item.annotation().verify(&broker.key).unwrap();
+            let first = found
+                .entry(annotation.seq.0)
+                .or_insert_with(|| annotation.clone());
+            assert!(first.same_item(annotation), "{first:?} and {annotation:?}");
+        }
+    }
+    client.close().await;
+    assert!(found.contains_key(&through), "{found:?}");
+    found
+}
+
+/// End a secret of `space` that the broker has not heard of before.
+pub fn end_secret(space: SpaceId) -> rtk_broker::wire::RevokeSubmit {
+    rtk_broker::wire::RevokeSubmit {
+        id: rtk_proto::RevocationId::from_bytes(random16()),
+        target: rtk_proto::RevocationTarget::Secret {
+            space,
+            handle: rtk_types::SecretHandleId::from_bytes(random16()),
+        },
+        compromised_since: None,
+        requested_at: now(),
+    }
+}
+
 /// A space created by `owner` with `members` added at epoch 0 (so it is at epoch 1), every
 /// client subscribed from the start and drained through the commit. Returns the space and the
 /// commit's sequence number.

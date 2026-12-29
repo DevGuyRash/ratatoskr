@@ -1288,43 +1288,6 @@ async fn closed_to_timers(env: Env) {
     assert_eq!(positions_from(&env, &restored, space, lost).await, 0);
 }
 
-/// Deletion and secret notices as a member receives them, by their own position.
-async fn notices(
-    env: &Env,
-    broker: &TestBroker,
-    reader: &Identity,
-    space: SpaceId,
-    through: u64,
-) -> std::collections::BTreeMap<u64, rtk_proto::DeliveryAnnotation> {
-    let mut client = Client::connect(broker.addr, &env.ca, reader).await;
-    resume(&mut client, space, 0).await;
-    let mut found = std::collections::BTreeMap::new();
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let wait = if found.contains_key(&through) {
-            left.min(QUIET)
-        } else {
-            left
-        };
-        let Some(frame) = client.next(wait).await else {
-            break;
-        };
-        if let Some(item) = Item::from_frame(&frame)
-            && matches!(&item, Item::Notice(said) if matches!(said.notice, rtk_broker::wire::Notice::Burn(_) | rtk_broker::wire::Notice::SecretRevoked(_)))
-        {
-            let annotation = item.annotation().verify(&broker.key).unwrap();
-            let first = found
-                .entry(annotation.seq.0)
-                .or_insert_with(|| annotation.clone());
-            assert!(first.same_item(annotation), "{first:?} and {annotation:?}");
-        }
-    }
-    client.close().await;
-    assert!(found.contains_key(&through), "{found:?}");
-    found
-}
-
 /// PRD §19: messages sent and deleted one after the other. Each notice stands between two of
 /// them, so only a journal that says where it stood accounts for every position. A device that has
 /// a notice from before the loss gets the same one again: the position, the time and the item.
@@ -1531,18 +1494,6 @@ async fn divergent(env: Env, conflict: Conflict) {
     send_text(&mut owner, other, 0, b"unaffected").await;
     owner.close().await;
     broker.stop().await;
-}
-
-fn end_secret(space: SpaceId) -> rtk_broker::wire::RevokeSubmit {
-    rtk_broker::wire::RevokeSubmit {
-        id: rtk_proto::RevocationId::from_bytes(random16()),
-        target: rtk_proto::RevocationTarget::Secret {
-            space,
-            handle: rtk_types::SecretHandleId::from_bytes(random16()),
-        },
-        compromised_since: None,
-        requested_at: now(),
-    }
 }
 
 async fn pending_notice(env: Env) {

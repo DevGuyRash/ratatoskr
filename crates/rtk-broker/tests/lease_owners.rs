@@ -236,3 +236,118 @@ async fn the_first_policy_after_takeover_follows_the_last_writers_messages() {
     assert_eq!(restored.report.closed_spaces, [(space, lost)]);
     restored.stop().await;
 }
+
+/// PRD §19: a broker journals a decision with the position of its notice and stops. The broker
+/// that takes over publishes that notice before it gives a position to anything of its own, so
+/// that a start on an earlier backup puts everything where members have it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_takeover_publishes_an_owed_notice_before_a_message() {
+    owed_notice("broker.after_authority_commit=crash", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_takeover_publishes_an_owed_notice_before_its_own_decision() {
+    owed_notice("broker.after_authority_commit=crash", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_takeover_publishes_the_notice_of_an_unapplied_decision() {
+    owed_notice("journal.after_append=crash", false).await;
+}
+
+/// The first broker stops at `crash`. Then the second one ends another secret (`decides`) or
+/// takes a message.
+async fn owed_notice(crash: &str, decides: bool) {
+    use rtk_broker::wire::SecretRevocationAck;
+    let _serial = SERIAL.lock().await;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let id = env.org.identity();
+    // A device has one session at a time, so each broker gets one of its own.
+    let elsewhere = env.org.device_of(id.principal);
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    add_members(&mut owner, space, 0, &[&elsewhere]).await;
+    let base = send_text(&mut owner, space, 1, b"before")
+        .await
+        .annotation
+        .statement
+        .seq
+        .0;
+    owner.close().await;
+    broker.stop().await;
+    let backup = older_primary(&env).await;
+
+    let pg = env.pg.as_ref().unwrap();
+    let lease = format!(
+        "[lease]\ncoordinator = \"postgres\"\nconninfo = \"{}\"\nca = \"ca.pem\"\nttl_ms = {}\n",
+        pg.conninfo(&pg.leases),
+        TTL.as_millis()
+    );
+    let config = write_config(&env, &env.path("first"), &lease);
+    let mut first = Process::spawn(&config, Some(crash), false).await;
+    let mut owner = Client::connect(first.addr, &env.ca, &id).await;
+    resume(&mut owner, space, base).await;
+    let stores = Stores {
+        state: "successor".into(),
+        ..Stores::main(&env)
+    };
+    let second = env
+        .start_with(
+            &stores,
+            [random16(), random16()].concat().try_into().unwrap(),
+            options(&env, &clock),
+            None,
+        )
+        .await;
+    let mut waiting = Client::connect(second.addr, &env.ca, &elsewhere).await;
+    // It has the space loaded now, and has found nothing to publish.
+    let early = waiting.call(&end_secret(space)).await;
+    assert_eq!(refused(&early), Outcome::Fenced);
+    assert!(owner.try_call(&end_secret(space)).await.is_none());
+    assert!(!first.exit().await.success());
+    drop(owner);
+
+    // Past the lease, which the first broker took by the time of the machine.
+    let expired = now().saturating_add(TTL).saturating_add(TTL);
+    clock.advance(expired.saturating_since(clock_now(&clock)));
+    let owed = base + 1;
+    let last = if decides {
+        let ended = waiting.call(&end_secret(space)).await;
+        open_or_refusal::<SecretRevocationAck>(&ended).unwrap();
+        owed + 1
+    } else {
+        let sent = send_text(&mut waiting, space, 1, b"after takeover").await;
+        assert_eq!(sent.annotation.statement.seq.0, owed + 1);
+        owed
+    };
+    waiting.close().await;
+    let live = notices(&env, &second, &elsewhere, space, last).await;
+    assert_eq!(
+        live.keys().copied().collect::<Vec<_>>(),
+        (owed..=last).collect::<Vec<_>>()
+    );
+    second.stop().await;
+
+    let restored = env
+        .start_with(&backup, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(restored.report.closed_spaces, []);
+    let again = notices(&env, &restored, &elsewhere, space, last).await;
+    assert_eq!(
+        live.keys().collect::<Vec<_>>(),
+        again.keys().collect::<Vec<_>>()
+    );
+    for (before, after) in live.values().zip(again.values()) {
+        assert!(before.same_item(after), "{before:?} and {after:?}");
+        assert_eq!(before.delivered_at, after.delivered_at);
+    }
+    restored.stop().await;
+}
+
+fn clock_now(clock: &rtk_env::ManualClock) -> rtk_types::Timestamp {
+    rtk_env::Clock::now(clock)
+}
