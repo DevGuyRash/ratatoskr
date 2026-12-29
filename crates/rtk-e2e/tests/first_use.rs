@@ -276,6 +276,68 @@ fn operator_edits(state: &Path, contents: &str) {
     std::fs::write(state.join("daemon.toml"), contents).unwrap();
 }
 
+/// A restart must get through the real proof of possession (§4.4, §4.9) without
+/// probing a session the previous daemon already ended. Count work, not wall time.
+#[test]
+fn clean_restarts_do_not_wait_for_the_previous_device_owner() {
+    let mut machine = Installation::new();
+    let first = machine.done(None, &["up"]);
+    // The foreground daemon also lets an agent stop and start just the broker.
+    let path = machine.work.path().join("startup.log");
+    machine.daemon = Some(
+        machine
+            .command(None, &["daemon", "run"])
+            .env("RUST_LOG", "rtk_startup=debug")
+            .stderr(std::fs::File::create(&path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    machine.eventually("the daemon answers", || {
+        (machine.rtk(None, &["daemon", "status"])["status"] == "completed").then_some(())
+    });
+    machine.done(None, &["daemon", "stop", "--role", "broker"]);
+    machine.done(None, &["daemon", "start", "--role", "broker"]);
+    assert_eq!(machine.done(None, &["up"])["principal"], first["principal"]);
+    machine.done(None, &["daemon", "stop", "--role", "endpoint"]);
+    machine.daemon.take().unwrap().wait().unwrap();
+    let log = std::fs::read_to_string(path).unwrap();
+    assert!(
+        log.matches("device ownership acquired").count() >= 2,
+        "{log}"
+    );
+    let mut waits = log.matches("waiting for previous device owner").count();
+
+    for restart in 1..=3 {
+        let output = machine
+            .command(None, &["--start-daemon", "daemon", "status"])
+            .env("RUST_LOG", "rtk_startup=trace")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        let Some((startup, _)) = log.split_once("serving local API") else {
+            panic!("daemon failed to start: {log}");
+        };
+        let probes = startup.matches("waiting for previous device owner").count();
+        let replies = startup.matches("broker request answered").count();
+        eprintln!("restart {restart}: {probes} ownership waits, {replies} control replies");
+        for line in log
+            .lines()
+            .filter(|line| !line.contains("broker request answered"))
+        {
+            eprintln!("{line}");
+        }
+        let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let roles = answer["reply"]["result"]["running"].as_array().unwrap();
+        assert!(roles.iter().any(|role| role == "broker"));
+        assert!(startup.contains("device ownership acquired"), "{log}");
+        assert!(startup.contains("broker challenge received"));
+        assert!(startup.contains("broker accepted device proof"));
+        waits += probes;
+    }
+
+    assert_eq!(waits, 0, "a clean stop left a device lease behind");
+}
+
 #[test]
 fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     let mut machine = Installation::new();

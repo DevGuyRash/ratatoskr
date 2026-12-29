@@ -682,7 +682,6 @@ enum Command {
         #[arg(long, hide = true)]
         parent_pid: Option<u32>,
         /// Only managed brokers receive an otherwise unused lifetime pipe.
-        #[cfg(not(target_os = "linux"))]
         #[arg(long, hide = true, requires = "config")]
         parent_stdin: bool,
     },
@@ -1672,7 +1671,6 @@ fn execute(cli: Cli) -> Result<()> {
             config: Some(config),
             restored,
             announce_lan,
-            #[cfg(not(target_os = "linux"))]
             parent_stdin,
             ..
         } => {
@@ -1718,9 +1716,6 @@ fn execute(cli: Cli) -> Result<()> {
                         None
                     };
                     let stop = async {
-                        #[cfg(target_os = "linux")]
-                        { shutdown_signal().await }
-                        #[cfg(not(target_os = "linux"))]
                         tokio::select! {
                             signal = shutdown_signal() => signal,
                             closed = rtk_broker::parent_closed(), if parent_stdin => closed,
@@ -1742,9 +1737,7 @@ fn execute(cli: Cli) -> Result<()> {
             }
             #[cfg(not(feature = "broker"))]
             {
-                let _ = (config, restored, announce_lan);
-                #[cfg(not(target_os = "linux"))]
-                let _ = parent_stdin;
+                let _ = (config, restored, announce_lan, parent_stdin);
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "broker feature is disabled",
@@ -2275,6 +2268,7 @@ async fn run(
         platform::{ClassContext, HostProbe, Platform, class_report},
         supervisor::{RestartPolicy, Supervisor, SupervisorPlan},
     };
+    let started = std::time::Instant::now();
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
     // Before anything of it reaches the network.
@@ -2359,7 +2353,8 @@ async fn run(
         Some(supervisor) => supervisor.role(role),
         None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
     };
-    let result = async {
+    let stopping = tokio::sync::Notify::new();
+    let serve = async {
         let (custodian_peer, mut peers) = match &remote {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             None if installed.is_some() => {
@@ -2719,6 +2714,7 @@ async fn run(
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?;
         let retention_endpoint = operator_runtime.endpoint().clone();
+        tracing::debug!(target: "rtk_startup", elapsed = ?started.elapsed(), "serving local API");
         let api_result = api
             .run(async {
                 let signal = shutdown_signal();
@@ -2769,6 +2765,7 @@ async fn run(
                         break;
                     }
                 }
+                stopping.notify_one();
             })
             .await;
         if let Some(agents) = agents {
@@ -2810,12 +2807,23 @@ async fn run(
             let _ = task.await;
         }
         context.gateway.shutdown().await;
-        operator_runtime.shutdown().await;
+        // Agents can still need the owner's broker while closing their sessions.
         context.agents.shutdown().await;
+        operator_runtime.shutdown().await;
         api_result?;
         signal_result.map_err(Error::from)
-    }
-    .await;
+    };
+    // The owning CLI gives the process five seconds. Share one deadline across
+    // API drain, workers, agent sessions and broker exit, leaving a second for
+    // the supervisor to reap its children and the runtime to drop. A durable
+    // retirement pass already admitted above finishes before the clock starts.
+    let result = tokio::select! {
+        result = serve => result,
+        () = async {
+            stopping.notified().await;
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        }, if resume_embedded => Err(Error::refused(Outcome::TimedOut, "daemon shutdown")),
+    };
     let cleanup = match supervisor {
         Some(supervisor) => supervisor.shutdown().await,
         None => Ok(()),
