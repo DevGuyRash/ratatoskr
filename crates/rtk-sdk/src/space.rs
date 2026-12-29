@@ -4821,6 +4821,14 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     }
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
+    // Check before taking permission. Retrying the same offer after the
+    // witnesses return must not need another consent (§7.6).
+    if record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+        && !record.group.witness_keys.is_empty()
+        && crate::transparency::isolated(ctx, &record)?
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     if record.pending_commit.is_some() {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }

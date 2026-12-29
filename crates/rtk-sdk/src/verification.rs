@@ -330,7 +330,7 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         if same_log {
             crate::partner::select_pins(&mut pins, &record.group);
         }
-        if crate::transparency::isolated(ctx)?
+        if crate::transparency::isolated(ctx, &record)?
             || (!record.group.witness_keys.is_empty()
                 && [&pair.left, &pair.right].iter().any(|view| {
                     (pins.count_independent(
@@ -1081,7 +1081,7 @@ pub(crate) fn waiting_for_peer(ctx: &Ctx<'_>, record: &SpaceRecord, id: OutboxId
             && before
                 .agreed
                 .is_some_and(|at| at.is_fresh(ctx.now, record.policy.kt_max_staleness))
-    }) || crate::transparency::isolated(ctx)?)
+    }) || crate::transparency::isolated(ctx, record)?)
 }
 
 pub(crate) fn start_exchange(ctx: &mut Ctx<'_>, record: &SpaceRecord, id: OutboxId) -> Result<()> {

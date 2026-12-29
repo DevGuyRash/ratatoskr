@@ -307,7 +307,7 @@ fn add_host(
 }
 /// Count only direct, timely observations under this space's authenticated pins.
 /// A partner's pins select witnesses for its own log, never for ours.
-fn space_kt(
+pub(crate) fn space_kt(
     ctx: &Ctx<'_>,
     policy: &SpacePolicy,
     group: &rtk_mls::GroupPolicy,

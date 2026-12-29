@@ -450,7 +450,7 @@ Read the proposal ID in `rtk space recovery SPACE_ID`. Get the invitations with 
 
 ## Add independent witnesses
 
-When witness contact fails, `rtk space get` shows a previously verified comparison as `stale` immediately. Existing members can still send until the last agreement ages past the space’s verification window. After that, messages wait for witness contact and a fresh comparison. A contradiction stops sending immediately.
+When witness contact fails, `rtk space get` shows a previously verified comparison as `stale` immediately. New admissions to a host-confidential space stop immediately. Existing members can still send until the last agreement ages past the space’s verification window. After that, messages wait for witness contact and a fresh comparison. A contradiction stops sending immediately.
 
 New spaces record the configured independent witness keys and threshold when created. To choose a subset, run `rtk space create --name project --witnesses @selection.json`. The file contains `{"witnesses":["KEY_ONE","KEY_TWO"],"threshold":2}` with each placeholder replaced by the 64 hexadecimal digits of a configured public key. Changing a connection file cannot substitute different keys in existing spaces. While the old witnesses are still available, use `space.update` with `witnesses` to change the group policy.
 

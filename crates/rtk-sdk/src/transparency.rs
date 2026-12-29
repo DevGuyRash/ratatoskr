@@ -352,14 +352,27 @@ pub(crate) fn checkpoint_received(ctx: &crate::endpoint::Ctx<'_>) -> Result<()> 
     Ok(())
 }
 
-pub(crate) fn isolated(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
-    Ok(match status(ctx)?.state {
-        MonitorState::Stale => true,
-        MonitorState::Alert | MonitorState::Contradicted => {
-            crate::facts::stored_marks(ctx.tx)?.kt_at.is_none()
-        }
-        _ => false,
-    })
+/// The direct monitor may have reached the deployment quorum but not
+/// the subset named by this space. A peer's copy cannot make up the difference.
+pub(crate) fn isolated(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+) -> Result<bool> {
+    let state = status(ctx)?.state;
+    if matches!(state, MonitorState::Stale | MonitorState::Contradicted) {
+        return Ok(true);
+    }
+    let marks = crate::facts::stored_marks(ctx.tx)?;
+    if state == MonitorState::Alert && marks.kt_at.is_none() {
+        return Ok(true);
+    }
+    if record.group.witness_keys.is_empty()
+        || (state == MonitorState::Unchecked && marks.kt_witnesses == 0)
+    {
+        return Ok(false);
+    }
+    let kt = crate::label_state::space_kt(ctx, &record.policy, &record.group, &marks)?;
+    Ok(!kt.fresh(ctx.now) || kt.independent_witnesses < kt.required_witnesses)
 }
 
 /// What the watch over the own org’s log last found.
