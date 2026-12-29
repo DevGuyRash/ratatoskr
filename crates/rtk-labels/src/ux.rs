@@ -294,6 +294,15 @@ impl DisclosureAnswer {
             ));
         }
         for line in &self.declared {
+            if !line.left() {
+                lines.push(format!(
+                    "{} via {} at {} ({}).",
+                    line.object,
+                    line.path,
+                    when(line.at),
+                    line.state
+                ));
+            }
             if let Some(end) = line.revoked_at {
                 lines.push(format!(
                     "{} was revoked at {}. Earlier copies may remain.",

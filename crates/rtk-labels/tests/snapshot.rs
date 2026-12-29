@@ -29,7 +29,7 @@ proptest::proptest! {
     #[test]
     fn a_peers_snapshot_cannot_retract_a_known_exposure(id in proptest::array::uniform16(proptest::num::u8::ANY), at in 0u64..100_000) {
         let ledger=rtk_proto::LedgerId(id);
-        let mark=ExposureRecord::Mark(ExposureMark{ledger,object:rtk_proto::DisclosedObject::Space,time:Timestamp::from_millis(at),possible:true});
+        let mark=ExposureRecord::Mark(ExposureMark{ledger,path:rtk_proto::DisclosurePath::Webhook,object:rtk_proto::DisclosedObject::Space,time:Timestamp::from_millis(at),possible:true});
         let local=history(vec![mark.clone()]);
         let claim=ExposureRecord::ConfirmedNotOccurred{ledger,at:Timestamp::from_millis(at.saturating_add(1))};
         let peer=history(vec![mark.clone(),claim.clone()]);

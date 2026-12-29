@@ -203,6 +203,9 @@ impl LedgerEntry {
         if next != DisclosureState::Possible {
             self.final_at = Some(r.time);
         }
+        if self.intent.host_operated && next == DisclosureState::Rejected {
+            history.refused(self.intent.ledger_id, r.time);
+        }
         if self.intent.host_operated
             && matches!(
                 next,
@@ -211,6 +214,7 @@ impl LedgerEntry {
         {
             history.mark(ExposureMark {
                 ledger: self.intent.ledger_id,
+                path: self.intent.path.clone(),
                 object: self.intent.object.clone(),
                 time: r.time,
                 possible: false,
@@ -249,6 +253,7 @@ impl LedgerEntry {
             match r.resolution {
                 Resolution::ConfirmedDone => history.mark(ExposureMark {
                     ledger: self.intent.ledger_id,
+                    path: self.intent.path.clone(),
                     object: self.intent.object.clone(),
                     time: r.time,
                     possible: false,
@@ -568,6 +573,7 @@ impl DisclosureLedger {
                 if intent.host_operated {
                     history.mark(ExposureMark {
                         ledger: intent.ledger_id,
+                        path: intent.path.clone(),
                         object: intent.object.clone(),
                         time: attempt.time,
                         possible: true,
@@ -678,6 +684,7 @@ impl DisclosureLedger {
         if entry.intent.host_operated {
             history.mark(ExposureMark {
                 ledger: id,
+                path: entry.intent.path.clone(),
                 object: entry.intent.object.clone(),
                 time: now,
                 possible: true,
