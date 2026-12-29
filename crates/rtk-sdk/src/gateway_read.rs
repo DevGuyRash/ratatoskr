@@ -78,6 +78,7 @@ impl DelegatedEndpoint {
         }
         self.endpoint
             .run(move |ctx| {
+                crate::withdrawal::require_named(ctx.tx, "reach.r1")?;
                 for thread in &threads {
                     crate::delegate::require(
                         ctx,
@@ -115,6 +116,7 @@ impl DelegatedEndpoint {
     ) -> Result<PreparedGatewayRead> {
         self.endpoint
             .run_changed(move |ctx| {
+                crate::withdrawal::require_named(ctx.tx, "reach.r1")?;
                 recipients.validate()?;
                 let body =
                     match content(ctx, message, &recipients.gateway, crate::delegate::require)? {
@@ -155,6 +157,10 @@ impl DelegatedEndpoint {
         self.endpoint
             .run_changed(move |ctx| {
                 let held = crate::request::require(ctx.tx, space, request)?;
+                // A custody journal is never work for a delegate to claim.
+                if held.op == "secret.use" {
+                    return Err(Outcome::NotFound.into());
+                }
                 let info = crate::delegate::request_info(ctx, &held)?;
                 if held.requester == ctx.principal()? {
                     return Ok(Ok(info));
@@ -187,14 +193,15 @@ impl crate::Endpoint {
             }
             let body = crate::receive::held_body(ctx.tx, &held)?;
             let author = crate::reshare::decides(&body, held.sender)?;
-            let decided: Option<rtk_policy::ConsentProjection> = ctx.tx.get(
-                crate::derivation::CONSENT,
-                &rtk_codec::to_vec(&(message.space, author))?,
-            )?;
+            let decided = crate::derivation::projection(ctx, message.space, author)?;
             let Some(decided) = decided else {
                 return Ok(None);
             };
-            Ok((body.derivative_policy.snapshot == DerivativeValue::Allow
+            Ok((crate::derivation::relaxed(ctx, message, author, None)?
+                .as_ref()
+                .unwrap_or(&body.derivative_policy)
+                .snapshot
+                == DerivativeValue::Allow
                 && decided.value == DerivativeValue::Allow
                 && crate::space::roster(ctx, message.space)?
                     .iter()
@@ -210,6 +217,7 @@ impl crate::Endpoint {
         declaration: Declaration,
     ) -> Result<rtk_links::machine::ActionFacts> {
         self.run(move |ctx| {
+            crate::links::require_level(ctx.tx, rtk_types::LinkLevel::L3)?;
             crate::facts::require_fresh_in(ctx, declaration.space)?;
             let marks = crate::facts::marks_in(ctx, declaration.space)?;
             let active = crate::receive::verdict(crate::facts::device_key(
@@ -245,6 +253,7 @@ impl crate::Endpoint {
         self.run_changed(move |ctx| {
             recipients.validate()?;
             let principal = ctx.principal()?;
+            crate::links::require_level(ctx.tx, rtk_types::LinkLevel::L3)?;
             crate::facts::require_fresh_in(ctx, declaration.space)?;
             let marks = crate::facts::marks_in(ctx, declaration.space)?;
             if declaration
@@ -398,14 +407,17 @@ impl crate::Endpoint {
 /// a report is the moderator's to open and can hold what the delegate may not read (§9.4, §17.4),
 /// and an introduction or a join request is airlock content (§12.9).
 fn withheld_from_delegates(payload: &Payload) -> bool {
-    matches!(
-        payload,
-        Payload::Secret(_)
-            | Payload::Control(_)
-            | Payload::Report(_)
-            | Payload::Introduction(_)
-            | Payload::JoinRequest(_)
-    )
+    // The use journal names a handle and its arguments. Only the caller gets its
+    // projection, through the use gate, even when the author opens ordinary messages.
+    matches!(payload,Payload::Request(request) if request.op=="secret.use")
+        || matches!(
+            payload,
+            Payload::Secret(_)
+                | Payload::Control(_)
+                | Payload::Report(_)
+                | Payload::Introduction(_)
+                | Payload::JoinRequest(_)
+        )
 }
 /// Whether a delegate that may read `reply` may also read the excerpt it quotes. The excerpt is the
 /// quoted author's: that author's consent and the delegate's thread decide, and where this endpoint

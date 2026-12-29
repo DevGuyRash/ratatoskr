@@ -29,6 +29,7 @@ struct ApiState {
     /// While set, an accepted chat completion's answer waits until the test releases it.
     hold: std::sync::atomic::AtomicBool,
     accepted: tokio::sync::Notify,
+    disconnected: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
@@ -62,6 +63,7 @@ impl CredentialApi {
             completions: std::sync::Mutex::new(Vec::new()),
             hold: std::sync::atomic::AtomicBool::new(false),
             accepted: tokio::sync::Notify::new(),
+            disconnected: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
         });
         let router = Router::new()
@@ -118,6 +120,10 @@ impl CredentialApi {
     pub async fn completion_accepted(&self) {
         self.state.accepted.notified().await;
     }
+    /// The client disconnected while the response was still held.
+    pub async fn completion_disconnected(&self) {
+        self.state.disconnected.notified().await;
+    }
     /// Let the held chat completion answer.
     pub fn release_completion(&self) {
         self.state.hold.store(false, Ordering::SeqCst);
@@ -165,8 +171,18 @@ async fn chat_completion(
         (StatusCode::OK, body.to_string())
     });
     if answer.0 == StatusCode::OK && state.hold.load(Ordering::SeqCst) {
+        struct Waiting<'a>(Option<&'a tokio::sync::Notify>);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if let Some(disconnected) = self.0 {
+                    disconnected.notify_one();
+                }
+            }
+        }
+        let mut waiting = Waiting(Some(&state.disconnected));
         state.accepted.notify_one();
         state.release.notified().await;
+        waiting.0 = None;
     }
     answer
 }

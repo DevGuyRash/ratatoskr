@@ -513,6 +513,49 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
     shutdown(world).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withdrawn_link_can_still_be_ended() {
+    let world = world().await;
+    let made = made(
+        &world,
+        LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        None,
+    )
+    .await;
+    let endpoint = &world.alice.endpoint;
+    let id: rtk_types::CapabilityId = "link.l1".parse().unwrap();
+    endpoint
+        .withdraw_capability(
+            rtk_proto::Signed::sign(
+                rtk_policy::CapabilityWithdrawal {
+                    capability: id.clone(),
+                    withdrawn_at: world.pki.now(),
+                    reason: "withdrawn".into(),
+                },
+                &world.pki.release,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(endpoint.link_credential(made.prepared.link).await, Err(error)
+        if error.outcome() == Outcome::CapabilityWithdrawn { id })
+    );
+    // A new session no longer offers L1. Revocation still checks the owner.
+    world.client.stop().await.unwrap();
+    let client = connect(&world, &world.alice);
+    client.connected(WAIT).await.unwrap();
+    client
+        .revoke_link(made.space, made.prepared.link)
+        .await
+        .unwrap();
+    assert!(!world.serving(&made).await);
+    client.close().await;
+    shutdown(world).await;
+}
+
 /// L2 (§13.4): the passphrase layer is inside the identity layer and the passphrase never
 /// leaves the client, so without it the fragment key alone opens nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -665,6 +708,31 @@ async fn a_message_its_author_did_not_allow_is_skipped_and_the_snapshot_says_so(
         "the snapshot says what it skipped"
     );
     assert_eq!(made.created.summary.declaration.skipped, vec![withheld]);
+    shutdown(world).await;
+}
+
+/// A control names no ceiling although the space's ends it, so no snapshot holds one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_takes_no_control() {
+    let world = world().await;
+    let (space, message) = space_with_message(&world, "beside a control").await;
+    let endpoint = &world.alice.endpoint;
+    let allows = rtk_proto::DerivativeValue::Allow;
+    let control = endpoint.publish_derivative_consent(space, allows).await;
+    let control = control.unwrap();
+    let seq = world.client.wait_accepted(control, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let control = endpoint.sent_ref(control).await.unwrap();
+    let prepare = async |messages| {
+        let input = view(space, messages, LinkLevel::L1, &world);
+        endpoint.prepare_link(input, world.origin(), None).await
+    };
+    prepare(vec![message]).await.unwrap();
+    let refused = prepare(vec![message, control]).await;
+    assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
     shutdown(world).await;
 }
 

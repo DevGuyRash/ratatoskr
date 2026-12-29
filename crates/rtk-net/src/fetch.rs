@@ -7,6 +7,10 @@ use crate::{
 use rtk_env::Clock;
 use std::sync::Arc;
 
+/// Public KT quota refusals. No caller identifier crosses the relay.
+pub const KT_ADDRESS_LIMIT: &[u8] = b"kt-lookup-address-limit";
+pub const KT_RELAY_LIMIT: &[u8] = b"kt-lookup-relay-limit";
+
 pub const DIRECT_FETCH_DISCLOSURE: &str = "The host sees the fetch IP.";
 
 pub struct DirectFetchNotice {

@@ -26,14 +26,15 @@ pub(crate) struct ProxyRequest {
     pub expires: Timestamp,
 }
 /// A tool request awaiting the gate's decision. The request itself stays in custody (§17.5):
-/// the gate learns its origin and the digest of the use's content, which it signs into the
-/// passport and journals, and for a typed use the parameters the tool asked for.
+/// the gate learns its origin and digests for the exact passport content and the journaled
+/// approval, and for a typed use the parameters the tool asked for.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ProxyUse {
     /// The clause the request is for: the session's own, or the operation a typed use names.
     pub use_name: String,
     pub origin: String,
     pub content_digest: Option<[u8; 32]>,
+    pub approval_digest: Option<[u8; 32]>,
     pub parameters: Option<rtk_custodian::adapter::ParamMap>,
     pub credential_required: bool,
 }
@@ -44,6 +45,9 @@ pub(crate) struct ScrubbedOutput {
     #[serde(with = "serde_bytes")]
     pub output: Vec<u8>,
     pub echoes: Vec<Signed<UseLedgerEntry>>,
+    /// Why the session refused the tool's latest request before it became a `ProxyUse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Outcome>,
 }
 /// What the custodian's session tells the gate: a request needing its one decision, or, once
 /// the tool's output ended, that output scrubbed (or why it is withheld). The session then ends.
@@ -262,6 +266,7 @@ impl ProxyServer {
                                 .map(|collected| ScrubbedOutput {
                                     output: collected.output,
                                     echoes: collected.echoes,
+                                    refused: collected.refused,
                                 })
                                 .map_err(|error| error.outcome),
                         ));
@@ -276,6 +281,7 @@ impl ProxyServer {
                         use_name: pending.use_name.clone(),
                         origin: pending.origin.clone(),
                         content_digest: pending.content_digest,
+                        approval_digest: pending.approval_digest,
                         parameters: pending.parameters.clone(),
                         credential_required: pending.credential_required,
                     }),

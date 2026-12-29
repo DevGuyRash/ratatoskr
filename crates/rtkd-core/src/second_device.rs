@@ -43,7 +43,7 @@ use rtk_proto::{
     SignedControllerStatement, Statement,
 };
 use rtk_sdk::{ControllerWrite, IdentityOutcome, LinkProposal};
-use rtk_types::{HasOutcome, Outcome, PrincipalId};
+use rtk_types::{HasOutcome, Outcome};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::Path;
 
@@ -107,7 +107,11 @@ pub struct Answer {
     /// The recovery code made here, which takes the place of the one the daemon made and nobody
     /// wrote down (§4.6).
     pub recovery: rtk_crypto::VerifyingKey,
+    /// Bound to the code compared in person, for private consent text.
+    pub recipient: rtk_crypto::X25519Public,
 }
+const RECIPIENT: &str = "second-device-consent";
+const OPENINGS: &[u8] = b"ratatoskr.daemon.second-device.consent";
 impl Answer {
     /// Its digest, which the hand-over names and whose beginning is the code.
     fn digest(&self) -> Result<[u8; 32]> {
@@ -196,6 +200,8 @@ pub struct Handover {
     pub answer: [u8; 32],
     pub approval: LinkApproval,
     pub journal: Vec<rtk_sdk::IdentityNotice>,
+    /// What the sealed consent statements in it say (§12.9).
+    pub openings: rtk_crypto::HpkeEnvelope,
     /// While the change of the set waits out its objection window: when that ends.
     pub pending: Option<rtk_types::Timestamp>,
     /// The first recovery code that counts and that nobody confirmed, for the person to decide about
@@ -227,21 +233,7 @@ pub fn parse<T: DeserializeOwned + Serialize>(text: &str, what: &'static str) ->
 }
 
 /// The marks of the machine this process runs on, for `principal` (§12.9).
-pub fn host_mark(principal: PrincipalId) -> HostMark {
-    let machine = rtk_crypto::MachineId::detect()
-        .ok()
-        .map(|machine| machine.binding());
-    let boot = if cfg!(target_os = "linux") {
-        std::fs::read("/proc/sys/kernel/random/boot_id").ok()
-    } else {
-        None
-    };
-    HostMark::new(
-        principal,
-        machine.as_ref().map(<[u8; 32]>::as_slice),
-        boot.as_deref(),
-    )
-}
+pub use rtk_custodian::host_mark;
 
 /// Refuse to serve an agent from a person's second device.
 pub fn require_not_second_device(state: &Path) -> Result<()> {
@@ -432,7 +424,17 @@ pub async fn answer(
         .standing_for(principal, host, stated)
         .await
         .map_err(domain)?;
+    let keys = runtime.identity_keys()?;
+    let recipient = match keys.agreement_key(RECIPIENT).map_err(domain)? {
+        Some(key) => key,
+        None => {
+            let key = rtk_crypto::X25519Secret::generate(&mut rand_core::OsRng);
+            keys.put_agreement_key(RECIPIENT, &key).map_err(domain)?;
+            key
+        }
+    };
     let answer = Answer {
+        recipient: recipient.public_key(),
         invitation,
         offer,
         standing,
@@ -708,6 +710,14 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         answer: answer.digest()?,
         approval,
         journal: endpoint.identity_notices().await.map_err(domain)?,
+        openings: rtk_crypto::hpke_seal(
+            &answer.recipient,
+            OPENINGS,
+            &answer.digest()?,
+            &rtk_codec::to_vec(&endpoint.consent_openings().await.map_err(domain)?)
+                .map_err(domain)?,
+        )
+        .map_err(domain)?,
         pending,
         unconfirmed,
     };
@@ -926,12 +936,24 @@ pub async fn take_on(
         ));
     }
     let endpoint = runtime.endpoint();
+    let recipient = runtime
+        .identity_keys()?
+        .agreement_key(RECIPIENT)
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "second device consent key"))?;
+    let bytes = rtk_crypto::hpke_open(&recipient, OPENINGS, &handover.answer, &handover.openings)
+        .map_err(domain)?;
+    let openings: Vec<rtk_proto::ConsentOpening> = rtk_codec::from_slice(&bytes).map_err(domain)?;
     // A run that was cut off after this step finds the identity installed, and goes on.
     let identity = match endpoint.identity().await {
         Ok(identity) if identity.certificate == handover.approval.certificate => identity,
         _ => crate::identity::install_link(endpoint, handover.approval).await?,
     };
     runtime.save_bootstrap(identity)?;
+    endpoint
+        .take_consent_openings(openings)
+        .await
+        .map_err(domain)?;
     endpoint
         .take_identity_notices(handover.journal)
         .await
@@ -961,7 +983,8 @@ pub(crate) async fn second_device(state: &Path) -> Result<EndpointRuntime> {
 
 /// On the second device: sign a controller statement (§12.9) with the controller keys held here,
 /// once the person confirmed exactly what it says. The body comes as JSON on the input; the
-/// signed statement goes to the daemon's `consent` or `controller` operation.
+/// signed statement goes to the daemon's `consent` or `controller` operation. One about the person's
+/// consent is signed sealed: what it says goes along beside it, and only to the person's own devices.
 pub async fn sign_statement(state: &Path) -> Result<()> {
     let runtime = second_device(state).await?;
     let mut input = DeviceInput::stdin();
@@ -989,7 +1012,7 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     let endpoint = runtime.endpoint();
     let statement = ControllerStatement {
         principal: runtime.principal(),
-        body,
+        body: body.sealed(&mut rand_core::OsRng).map_err(domain)?,
         signed_at: endpoint.now(),
     };
     let shown = rtk_policy::render_statement(&statement).map_err(domain)?;
