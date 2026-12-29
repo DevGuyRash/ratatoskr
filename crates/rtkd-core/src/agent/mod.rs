@@ -294,6 +294,10 @@ impl AgentWorker {
         let confinement =
             confinement(local.iter().filter_map(|(_, _, agent, _)| agent.as_ref())).await;
         for (runtime, state_dir, config, name) in local {
+            *runtime
+                .adapters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(context.lifecycle.adapters.clone());
             // Whatever is configured now, a run an earlier daemon left has to be settled.
             let Some(config) = config else {
                 let (context, stop, host) = (context.clone(), worker.stop.clone(), host.clone());
