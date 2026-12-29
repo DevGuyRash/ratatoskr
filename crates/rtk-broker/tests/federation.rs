@@ -5502,7 +5502,9 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
     let dave = f_org.identity();
     let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
     let space = create_space(&mut alice).await;
-    let head = authority.head(Scope::Space(space)).await.unwrap();
+    let head = rtk_store::JournalStore::head(&authority, Scope::Space(space))
+        .await
+        .unwrap();
     assert!(head.position > 0, "the space has a journal to copy");
     let offer = witnessed(&[head], &log_key(7));
     std::fs::write(&heads, rtk_codec::to_vec(&offer).unwrap()).unwrap();
