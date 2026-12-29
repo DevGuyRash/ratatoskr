@@ -4595,6 +4595,13 @@ async fn upload_timed(
 }
 
 async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
+    upload_ciphertext(a, space).await.ciphertext_hash
+}
+
+async fn upload_ciphertext(
+    a: &mut Client,
+    space: rtk_types::SpaceId,
+) -> rtk_crypto::SealedAttachment {
     let (chunks, file) =
         rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"timed file").unwrap();
     let blob = file.ciphertext_hash;
@@ -4618,7 +4625,7 @@ async fn upload_file(a: &mut Client, space: rtk_types::SpaceId) -> [u8; 32] {
         .await,
     )
     .unwrap();
-    blob
+    file
 }
 
 async fn durable_timers(env: Env) {
@@ -5923,7 +5930,8 @@ async fn shared_burn(env: Env) {
     let owner = env.org.identity();
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut a).await;
-    let blob = upload_file(&mut a, space).await;
+    let file = upload_ciphertext(&mut a, space).await;
+    let blob = file.ciphertext_hash;
     let mut sent = Vec::new();
     for secs in [30, 60] {
         let mut send = message(&owner, space, 0, &Spec::text(), b"shared file");
@@ -5941,6 +5949,10 @@ async fn shared_burn(env: Env) {
     assert_eq!(
         open_or_refusal::<BlobChunk>(&a.call(&second).await).unwrap(),
         before
+    );
+    assert_eq!(
+        rtk_crypto::open_attachment(&file.key, blob, &[before.chunk]).unwrap(),
+        b"timed file"
     );
     clock.advance(DurationMs::from_secs(60));
     assert_eq!(refused(&a.call(&second).await), Outcome::NotFound);

@@ -133,6 +133,30 @@ async fn route(env: Env, logs: Capture) {
         refused(&bob.call(&stripped).await),
         rtk_types::Outcome::HeaderMismatch
     );
+    // T-HDR-5. Substitution and adding a declaration to an ordinary send
+    // must leave the sequence and the upload untouched too.
+    let mut other = message(&bob_id, space, 1, &Spec::text(), b"other");
+    let mut unsolicited = other.clone();
+    unsolicited.file_instruction = send.file_instruction.clone();
+    assert_eq!(
+        refused(&bob.call(&unsolicited).await),
+        rtk_types::Outcome::HeaderMismatch
+    );
+    attach(&mut bob, &mut other, &[(blob, None)], now()).await;
+    stripped.file_instruction = other.file_instruction;
+    assert_eq!(
+        refused(&bob.call(&stripped).await),
+        rtk_types::Outcome::HeaderMismatch
+    );
+    open_or_refusal::<BlobChunk>(
+        &bob.call(&rtk_broker::blob::BlobGet {
+            space,
+            blob,
+            index: 0,
+        })
+        .await,
+    )
+    .unwrap();
     let accepted = open_or_refusal::<SendAccepted>(&bob.call(&send).await).unwrap();
     accepted.annotation.verify(&q.key).unwrap();
     let target = accepted.annotation.statement.message_ref();
