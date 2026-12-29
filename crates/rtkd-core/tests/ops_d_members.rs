@@ -1193,6 +1193,10 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
     let message = team.alice.endpoint.sent_ref(id).await.unwrap();
     let (a, b) = team.sockets().await;
     let before = team.bob.endpoint.history(team.space).await.unwrap().len();
+    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
+        unreachable!()
+    };
+    let accepted = broker.accepted();
     let preview = completed(
         b.call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Send(send(team.space, "not submitted")),
@@ -1228,9 +1232,6 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         "expiry decisions use the captured time"
     );
     // The same negotiated session loses E1 when the primary stops waiting for copies.
-    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
-        unreachable!()
-    };
     let sessions = broker.session_counter();
     let e1 = |answer: &PreflightResult| {
         answer
@@ -1268,6 +1269,7 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
     );
     assert_eq!(e1(&restored), None);
     assert_eq!(broker.session_counter(), sessions);
+    assert_eq!(broker.accepted(), accepted);
     let device = completed(
         b.call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::Device(team.alice.device),
