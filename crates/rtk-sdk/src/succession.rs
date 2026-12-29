@@ -9,7 +9,7 @@ pub(crate) use fresh::{
 };
 
 use rtk_broker::succession::{
-    Appointment, Devices, HistoryGap, Installed, Proposal, require_intact_tip,
+    Appointment, Devices, HistoryGap, Installed, Offer, Proposal, require_intact_tip,
 };
 use rtk_crypto::VerifyingKey;
 use rtk_delivery::{SuccessionStatement, SuccessionVote};
@@ -84,6 +84,7 @@ fn membership(
     proposal: &Proposal,
     record: &space::SpaceRecord,
     decided_at: Option<rtk_types::Timestamp>,
+    inspection: Option<&Offer>,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
     if moves(ctx.tx, space)?
@@ -93,7 +94,6 @@ fn membership(
         return Err(Outcome::Fenced.into());
     }
     if ctx.delegate.is_some()
-        || record.pending_commit.is_some()
         || sequencer::partner(ctx.tx, space)?.is_some()
         || sequencer::id(ctx, space)? != proposal.previous
     {
@@ -129,6 +129,28 @@ fn membership(
         return Err(Outcome::NotAdmitted.into());
     }
     let statement = statement_for(proposal, &policy, &devices, decided_at.unwrap_or(ctx.now))?;
+    if record.pending_commit.is_some() {
+        // A missing reply alone says nothing. The signed inspection must
+        // exclude acceptance both in the ordered log and in MLS. Keep the
+        // original outbox entry and idempotency key through an intact move.
+        let saved;
+        let report = if let Some(report) = inspection {
+            report
+        } else {
+            saved = ctx
+                .tx
+                .get::<Signed<Offer>>(INSPECTED, &statement.anchor.hash)?
+                .ok_or(Outcome::Fenced)?;
+            saved.verify(&proposal.successor)?
+        };
+        let local = crate::recovery_evidence::one_space(ctx, space)?;
+        if report.proposal != *proposal
+            || record.cursor != statement.anchor.seq
+            || local.epochs.as_slice() != [(space, report.epoch)]
+        {
+            return Err(Outcome::Fenced.into());
+        }
+    }
     Ok((policy, devices, statement))
 }
 
@@ -152,7 +174,7 @@ fn check(
     proposal: &Proposal,
     decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
-    check_history(ctx, proposal, decided_at, false)
+    check_history(ctx, proposal, decided_at, false, None)
 }
 
 /// A non-voting follower can schedule a live comparison when the whole
@@ -163,6 +185,7 @@ fn check_history(
     proposal: &Proposal,
     decided_at: Option<rtk_types::Timestamp>,
     allow_carried: bool,
+    inspection: Option<&Offer>,
 ) -> Result<(rtk_broker::SpacePolicy, Devices, SuccessionStatement)> {
     let space = proposal.space;
     crate::contradiction::require_consistent_broker(ctx, space)?;
@@ -171,7 +194,8 @@ fn check_history(
     if !record.is_operational() {
         return Err(Outcome::Fenced.into());
     }
-    let (mut policy, devices, mut statement) = membership(ctx, proposal, &record, decided_at)?;
+    let (mut policy, devices, mut statement) =
+        membership(ctx, proposal, &record, decided_at, inspection)?;
     fresh::require_uncommitted(ctx.tx, space, statement.generation)?;
     // Check the entire overlap first. A difference early in it must not
     // be hidden by a matching last item or by unequal advertised lengths.
@@ -244,7 +268,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyStaleSyncRequired.into());
             }
             let proposal = &inspection.proposal;
-            let (_, _, decision) = check(ctx, proposal, None)?;
+            let (_, _, decision) = check_history(ctx, proposal, None, false, Some(inspection))?;
             if let Some(old) = ctx
                 .tx
                 .get::<SuccessionVote>(VOTE, proposal.space.as_bytes())?
@@ -295,8 +319,14 @@ impl Endpoint {
             let proposal = &inspected.proposal;
             // This only schedules the challenge. Adoption verifies the
             // installation instant separately, even for a late follower.
-            let (policy, devices, statement) =
-                check_history(ctx, proposal, Some(inspected.checked_at), true)?;
+            let (policy, devices, statement) = check_history(
+                ctx,
+                proposal,
+                Some(inspected.checked_at),
+                true,
+                Some(inspected),
+            )?;
+            ctx.tx.put(INSPECTED, &statement.anchor.hash, &offer)?;
             if matches!(policy.lock, rtk_identity::MembershipLock::Pair { .. }) {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -504,7 +534,8 @@ impl Endpoint {
                 return Ok(());
             }
             let proof = installed.verify(&proposal.successor)?;
-            let (policy, devices, statement) = check_history(ctx, &proposal, Some(proof.1), true)?;
+            let (policy, devices, statement) =
+                check_history(ctx, &proposal, Some(proof.1), true, None)?;
             proposal
                 .verify(&policy, &devices, &decision)
                 .map_err(refused)?;

@@ -85,7 +85,7 @@ fn local(
     {
         return Err(Outcome::Fenced.into());
     }
-    let (policy, devices, statement) = membership(ctx, proposal, &record, decided_at)?;
+    let (policy, devices, statement) = membership(ctx, proposal, &record, decided_at, Some(offer))?;
     crate::evidence::check_appointment(ctx.tx, source, proposal.evidence)?;
     if crate::facts::sequencer_generation(ctx.tx, source)?
         .is_some_and(|g| g > proposal.authority.generation)
