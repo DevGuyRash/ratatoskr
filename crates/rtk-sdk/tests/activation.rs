@@ -1375,3 +1375,37 @@ async fn a_new_allowance_does_not_accept_an_older_request_first_fetched_after_th
     assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [new]);
     t.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_optional_ack_is_local_by_default_but_a_request_can_be_acknowledged() {
+    let t = Pair::new(5921).await;
+    let note = t.sends(t.text("private read", WakeLevel::None)).await;
+    let (_, request) = t.asks().await;
+    t.held(request).await;
+    let bob = &t.bob.endpoint;
+    bob.acknowledge(note).await.unwrap();
+    bob.acknowledge(request).await.unwrap();
+    let ack = |receipt: &Receipt| receipt.kind() == ReceiptKind::AcknowledgedByAgent;
+    assert!(!bob.receipts(note).await.unwrap().iter().any(ack));
+    assert!(bob.receipts(request).await.unwrap().iter().any(ack));
+    eventually(&t.alice.endpoint, || async {
+        t.alice
+            .endpoint
+            .receipts(request)
+            .await
+            .unwrap()
+            .iter()
+            .any(ack)
+    })
+    .await;
+    assert!(
+        !t.alice
+            .endpoint
+            .receipts(note)
+            .await
+            .unwrap()
+            .iter()
+            .any(ack)
+    );
+    t.close().await;
+}
