@@ -839,32 +839,25 @@ impl SecurityAnswer {
         }
         Self::new(QuestionId::Ux2, TypedAnswer::PreSend(answer), text)
     }
-    /// The current label is the newest range of the space's own immutable history.
+    /// Statements and evidence can change before the next sequenced history range.
     pub fn confidentiality(
         space: SpaceId,
+        current: &crate::LabelDecision,
         history: &LabelHistory,
         roster: &CryptographicMembershipInventory,
         plaintext: &PlaintextInventory,
         objects: &ExportedObjects,
         operator_statement: Vec<String>,
     ) -> Self {
-        let decision = history.current().map(|record| &record.decision);
         let answer = ConfidentialityAnswer {
             space,
-            label: decision.and_then(|decision| decision.presentable_label()),
-            label_text: decision.map_or_else(
-                || "No confidentiality label is established for this space here.".into(),
-                |decision| decision.render(),
-            ),
-            open_paths: decision
-                .map(|decision| {
-                    decision
-                        .open_paths
-                        .iter()
-                        .map(|path| path.description.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
+            label: current.presentable_label(),
+            label_text: current.render(),
+            open_paths: current
+                .open_paths
+                .iter()
+                .map(|p| p.description.clone())
+                .collect(),
             history: history.render(),
             epoch: roster.epoch.0,
             roster: roster

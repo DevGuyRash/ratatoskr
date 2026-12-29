@@ -168,7 +168,7 @@ impl SpaceKind {
     }
 }
 
-fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLabel, String)> {
+pub(crate) fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLabel, String)> {
     let MembershipLock::BridgedPair {
         bridge,
         platform,
@@ -2960,14 +2960,14 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         Some(snapshot) => (snapshot.epoch, snapshot.members),
         None => (0, Vec::new()),
     };
-    let label = earned_label(ctx, record.space, &record.policy, &roster, epoch)?;
+    let inventories = crate::label_state::inventories(ctx, space)?;
+    let label = &inventories.current;
     let (shown_label, label_text) = match bridged_label(&record.group.membership) {
         Some((shown, mut text)) => {
             label.append_device_disclosures(&mut text);
             (shown, text)
         }
         None => {
-            let inventories = crate::label_state::inventories(ctx, space)?;
             let lines = label.render_lines(
                 &inventories.history,
                 &inventories.plaintext,
@@ -3077,14 +3077,13 @@ pub(crate) fn earned_label(
         ctx.now,
     );
     let facts = crate::runtime_facts::facts(ctx, space, &declarations, policy, &input, &inventory)?;
-    let mut decision = rtk_labels::labels::evaluate(&input, ctx.now);
-    rtk_labels::combinations::apply_reductions(&mut decision, &facts);
-    crate::label_state::history(ctx.tx, space)?.qualify_current(
+    Ok(crate::label_state::current_decision(
+        ctx,
         &input,
-        rtk_labels::Epoch(epoch),
-        &mut decision,
-    );
-    Ok(decision)
+        &facts,
+        &crate::label_state::history(ctx.tx, space)?,
+        epoch,
+    ))
 }
 pub(crate) fn label_inputs(
     ctx: &Ctx<'_>,

@@ -1,11 +1,7 @@
 //! Production projection into the single PRD §23.3 combination registry (spec 18).
 //! Facts come from certified leaves, signed declarations, policy, and the endpoint's verified
 //! release/KT state. The action's owning evaluator remains responsible for its operation facts.
-use crate::{
-    Result,
-    endpoint::Ctx,
-    space::{SpacePolicy, SpaceRecord},
-};
+use crate::{Result, endpoint::Ctx, space::SpacePolicy};
 use rtk_labels::{
     ConfigFacts,
     inventory::{DestinationKind, PlaintextInventory},
@@ -112,23 +108,4 @@ pub(crate) fn facts(
         })
     });
     Ok(facts)
-}
-pub(crate) fn report(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    input: &LabelInputs,
-    inventory: &PlaintextInventory,
-    declarations: &[rtk_labels::inventory::SequencedDeclaration],
-) -> Result<rtk_labels::CombinationReport> {
-    let facts = facts(
-        ctx,
-        record.space,
-        declarations,
-        &record.policy,
-        input,
-        inventory,
-    )?;
-    #[cfg(feature = "calls")]
-    let facts = crate::calls::label_facts(ctx, record.space, facts)?;
-    Ok(rtk_labels::combinations::validate(&facts))
 }

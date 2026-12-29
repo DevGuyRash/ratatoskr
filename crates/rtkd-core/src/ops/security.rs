@@ -167,6 +167,7 @@ async fn readers(runtime: &EndpointRuntime, space: rtk_types::SpaceId) -> Result
     );
     Ok(SecurityAnswer::confidentiality(
         space,
+        &inventory.current,
         &inventory.history,
         &inventory.roster,
         &inventory.plaintext,

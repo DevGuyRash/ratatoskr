@@ -37,6 +37,7 @@ pub struct LabelStateSnapshot {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct SpaceInventories {
+    pub current: rtk_labels::LabelDecision,
     pub operator_statements: Vec<String>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
     pub egress_changes: Vec<crate::EgressGrowth>,
@@ -173,6 +174,81 @@ fn cached_inputs(
     )?;
     Ok(cached)
 }
+// §20 is local to this endpoint. Remember conditions we actually had under
+// this policy, even if no new content arrived while the label was displayed.
+// A sealed, unwitnessed installation can operate without ever earning them.
+#[derive(Default, Serialize, Deserialize, PartialEq)]
+struct Protection {
+    witnessed: bool,
+    confidential: bool,
+}
+fn observe(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    generation: rtk_types::Generation,
+    input: &LabelInputs,
+    decision: &rtk_labels::LabelDecision,
+) -> Result<bool> {
+    const KEY: &str = "label-protection";
+    let previous = ctx
+        .tx
+        .get::<(rtk_types::Generation, Protection)>(KEY, space.as_bytes())?
+        .filter(|(held, _)| *held == generation)
+        .map(|(_, p)| p)
+        .unwrap_or_default();
+    let witnessed = input.kt.independent_witnesses >= input.kt.required_witnesses;
+    let confidential =
+        decision.presentable_label() == Some(rtk_types::ConfidentialityLabel::HostConfidential);
+    let best = Protection {
+        witnessed: previous.witnessed || witnessed,
+        confidential: previous.confidential || confidential,
+    };
+    if ctx.preview.is_none() && best != previous {
+        ctx.tx.put(KEY, space.as_bytes(), &(generation, &best))?;
+    }
+    Ok(!input.kt.fresh(ctx.now)
+        || (!input.broker_readable
+            && ((previous.witnessed && !witnessed)
+                || (previous.confidential && !confidential)
+                || input.operator.declares_enrollment_service
+                || input.operator.declares_release_signer
+                || !input.operator.declares_plaintext_services.is_empty())))
+}
+
+pub(crate) fn lost_protection(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+    let snapshot = with_mls_read(ctx, |p, v| {
+        Ok(rtk_mls::Group::from_space(record.space).info(p, v)?)
+    })?;
+    let cached = cached_inputs(ctx, record, &snapshot.members, snapshot.epoch)?;
+    let decision = current_decision(
+        ctx,
+        &cached.input,
+        &cached.facts,
+        &history(ctx.tx, record.space)?,
+        snapshot.epoch,
+    );
+    observe(
+        ctx,
+        record.space,
+        record.policy.generation,
+        &cached.input,
+        &decision,
+    )
+}
+
+pub(crate) fn current_decision(
+    ctx: &Ctx<'_>,
+    input: &LabelInputs,
+    facts: &rtk_labels::ConfigFacts,
+    history: &LabelHistory,
+    epoch: u64,
+) -> rtk_labels::LabelDecision {
+    let mut decision = rtk_labels::labels::evaluate(input, ctx.now);
+    rtk_labels::combinations::apply_reductions(&mut decision, facts);
+    history.qualify_current(input, rtk_labels::Epoch(epoch), &mut decision);
+    decision
+}
+
 fn refused(error: rtk_labels::Error) -> SdkError {
     error.outcome().into()
 }
@@ -690,6 +766,15 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             ctx.now,
         )
         .map_err(refused)?;
+    if let Some(current) = history.current() {
+        observe(
+            ctx,
+            space,
+            record.policy.generation,
+            input,
+            &current.decision,
+        )?;
+    }
     if previous.ranges() != history.ranges()
         || previous.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
             != history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
@@ -877,9 +962,29 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         &generations,
         ctx.now,
     );
-    let combinations =
-        crate::runtime_facts::report(ctx, &record, &input, &plaintext, &declarations)?;
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        space,
+        &declarations,
+        &record.policy,
+        &input,
+        &plaintext,
+    )?;
+    #[cfg(feature = "calls")]
+    let facts = crate::calls::label_facts(ctx, space, facts)?;
+    let combinations = rtk_labels::combinations::validate(&facts);
     let (ledger, history) = ledger(ctx.tx, space)?;
+    let mut current = current_decision(ctx, &input, &facts, &history, epoch);
+    if let Some((label, description)) = space::bridged_label(&record.group.membership) {
+        current.label = label;
+        current.open_paths.push(rtk_labels::labels::OpenPath {
+            path: None,
+            description,
+        });
+    }
+    if !members.is_empty() {
+        observe(ctx, space, record.policy.generation, &input, &current)?;
+    }
     let present: BTreeSet<_> = input.roster.iter().map(|m| m.certificate.device).collect();
     let signed_declarations = declarations
         .iter()
@@ -895,6 +1000,7 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     let mut operator_statements = input.operator.statements.clone();
     operator_statements.extend(crate::operator_labels::storage_facts(ctx, space)?);
     Ok(SpaceInventories {
+        current,
         operator_statements,
         declarations: signed_declarations,
         egress_changes,
