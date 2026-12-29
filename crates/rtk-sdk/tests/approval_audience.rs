@@ -1362,5 +1362,35 @@ async fn managed_decide_sends_the_exact_two_key_decision() {
         serde_json::json!(value.approval.request_id)
     );
     assert_eq!(actions[0]["sequence"], serde_json::json!(seq));
+    // Whoever carries it out reads the controllers' decision in the agent's journal itself.
+    w.bob.endpoint.sync_member_identities(&w.b).await.unwrap();
+    done(w.runs(id(8), &w.system).await);
+
+    // A changed program sends what the controllers were asked, signed by the agent's device alone.
+    w.asks(
+        id(9),
+        common::NOTIFY_E3,
+        rtk_codec::to_vec(&2u32).unwrap(),
+        &[&w.bob, &w.robot],
+    )
+    .await;
+    let question = agent.approval_request(w.space, id(9)).await.unwrap();
+    let proposal = propose(&w.robot, question).await.unwrap();
+    let held = agent.proposal(proposal).await.unwrap().proposal;
+    let rtk_sdk::TypedDecision::HumanApproval(alone) = rtk_sdk::proposal_decision(&held).unwrap()
+    else {
+        panic!("typed approval")
+    };
+    let key = rtk_crypto::KeyStore::signing_key(&*w.robot.keystore, rtk_sdk::DEVICE_KEY);
+    let alone = rtk_proto::Signed::sign(alone.approval, &key.unwrap().unwrap()).unwrap();
+    let mut compose = Compose::new(w.space, w.thread, Payload::Approval(alone));
+    compose.audience = only(&[&w.alice, &w.bob]);
+    let sent = agent.send(compose).await.unwrap();
+    let sent = w.r.wait_accepted(sent, WAIT).await.unwrap();
+    w.through(sent).await;
+    w.bob.endpoint.sync_member_identities(&w.b).await.unwrap();
+    let refused = w.runs(id(9), &w.system).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    assert_eq!(w.fake.counts().performed, 1);
     w.close().await;
 }
