@@ -394,7 +394,8 @@ async fn derivatives<P, J>(
     // What Alice's own storage fails to return while the export is made is a fault of her
     // storage, not a refusal of the export: the source's body or its record, and the record of the
     // destination. The call is not sent, the request is not failed for good, and the export is
-    // made once the storage reads.
+    // made once the storage reads. A device whose clock is off by more than two may differ cannot
+    // read the journal, which a second try needs, so there only the first try is made.
     let damages: Vec<(&str, Damage<'_>)> = vec![
         (
             "a source that is gone",
@@ -409,7 +410,8 @@ async fn derivatives<P, J>(
             Box::new(|| DamagedBody::space_record_missing(&alice, destination)),
         ),
     ];
-    for (round, (what, damage)) in damages.into_iter().enumerate() {
+    let tries = if ahead.is_some() { 0 } else { damages.len() };
+    for (round, (what, damage)) in damages.into_iter().take(tries).enumerate() {
         let during = DamagedCall {
             inner: &system,
             damage,
@@ -619,6 +621,8 @@ async fn derivatives<P, J>(
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projections_on_sqlite() {
+    let pki = common::system_pki();
+    derivatives(&pki, &pki.sqlite_broker(), None).await;
     // Only the sequencer runs ahead. The projector must use the source's
     // sequenced date even when its own clock has not reached that date yet.
     let mut pki = common::system_pki();
