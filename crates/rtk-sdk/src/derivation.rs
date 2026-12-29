@@ -463,6 +463,48 @@ fn lost(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<rtk_policy::ConsentProje
     Refusals::of(ctx, space)?.lost(ctx, &held)
 }
 
+const RESTORED: &str = "restored-copy-generation";
+
+/// A backup supplies no authority. Only the current space log determines
+/// the next generation and the upper bound on what may be re-published.
+pub(crate) fn restored(ctx: &mut Ctx<'_>, space: SpaceId, generation: u64) -> Result<()> {
+    ctx.tx.put(RESTORED, space.as_bytes(), &generation)?;
+    if crate::space::find(ctx.tx, space)?.is_some_and(|r| r.is_operational()) {
+        republish_restored(ctx, space)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn republish_restored(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let Some(saved) = ctx.tx.get::<u64>(RESTORED, space.as_bytes())? else {
+        return Ok(());
+    };
+    let me = ctx.principal()?;
+    // A lost refusal already queued by say_again is stricter and takes priority.
+    if let Some(mut next) = renewable_projection(ctx, space, me)?
+        && next.cg > saved
+    {
+        let record = crate::space::load(ctx.tx, space)?;
+        let cg = next_generation(ctx, space, me, Some(&next))?;
+        withdraw_grants(&mut next);
+        if !crate::consent::decide(
+            ctx,
+            rtk_proto::ConsentAction::Derivatives,
+            &record,
+            me,
+            None,
+        )?
+        .is_allow()
+        {
+            next.value = DerivativeValue::Deny;
+        }
+        next.cg = cg;
+        next.published_at = ctx.now;
+        queue_projection(ctx, record.main_thread, &next)?;
+    }
+    ctx.tx.delete(RESTORED, space.as_bytes())
+}
+
 /// The state of `space` was just taken over or repaired, or a publication of this principal was refused
 /// there. Publish again what they refused if the members do not hold it (§12.9). Where this device cannot
 /// tell whether the no or an opening came first, the no counts. Its log says that it was said again, or why

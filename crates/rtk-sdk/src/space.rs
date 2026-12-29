@@ -5512,6 +5512,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         return Err(Outcome::PolicyDenied.into());
     }
     crate::governance::share_restrictions(ctx, space)?;
+    crate::derivation::republish_restored(ctx, space)?;
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
     crate::blocks::pass_on(ctx, space)?;
