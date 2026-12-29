@@ -367,7 +367,6 @@ async fn renewal(withdraw: bool) {
 
 /// PRD §3.4 path 3 (b): endpoints refuse a device whose code the host serves, whoever invites it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "open: the admitting endpoint judges such a space as an ordinary sealed one"]
 async fn a_host_confidential_space_refuses_a_device_whose_code_the_host_serves() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
