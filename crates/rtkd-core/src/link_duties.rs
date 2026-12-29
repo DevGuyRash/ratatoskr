@@ -16,7 +16,7 @@ use rtk_sdk::links::{
 use rtk_sdk::{
     CallResult, EffectPermit, ExternalDeclaration, ExternalResponse, LookupAnswer, Shown,
 };
-use rtk_secrets::policy::Parameter;
+use rtk_secrets::policy::{Parameter, UseClause};
 use rtk_types::{DurationMs, HasOutcome, LinkId, Outcome, SecretHandleId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
@@ -291,9 +291,11 @@ pub trait ShlinkUse: Send + Sync {
         permit: &EffectPermit,
     ) -> impl Future<Output = Result<AttemptReport>> + Send;
 
-    fn perform(
+    fn clause(&self, operation: &'static str) -> impl Future<Output = Result<UseClause>> + Send;
+
+    fn send(
         &self,
-        operation: &'static str,
+        clause: &UseClause,
         parameters: BTreeMap<String, Parameter>,
         permit: &EffectPermit,
     ) -> impl Future<Output = Result<ShlinkAnswer>> + Send;
@@ -311,7 +313,6 @@ pub(crate) struct Custody<'a> {
     endpoint: &'a Arc<EndpointRuntime>,
     uses: &'a BoundUses,
     credential: SecretHandleId,
-    origin: String,
 }
 
 impl ShlinkUse for Custody<'_> {
@@ -319,37 +320,25 @@ impl ShlinkUse for Custody<'_> {
         crate::reconciler::custodian_report(self.context, permit).await
     }
 
-    async fn perform(
+    async fn clause(&self, operation: &'static str) -> Result<UseClause> {
+        let record = crate::bound_use::usable(self.context, self.credential).await?;
+        record
+            .policy
+            .clause(&format!("bound:shlink:{operation}"))
+            .cloned()
+            .map_err(domain)
+    }
+
+    async fn send(
         &self,
-        operation: &'static str,
+        clause: &UseClause,
         parameters: BTreeMap<String, Parameter>,
         permit: &EffectPermit,
     ) -> Result<ShlinkAnswer> {
         let custodian = custodian(self.context)?;
-        // Hosting is the creator's fixed choice in the signed clause. Never retry
-        // a denied shared call as a personal one, including during reconciliation.
-        let name = format!("bound:shlink:{operation}");
-        let record = crate::bound_use::usable(self.context, self.credential).await?;
-        let clause = record.policy.clause(&name).map_err(domain)?;
-        let mut parameters = parameters;
-        let Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) =
-            clause.parameters.get("hosting")
-        else {
-            return Err(Error::denied("missing shortener hosting policy"));
-        };
-        let mode = modes
-            .first()
-            .filter(|_| modes.len() == 1)
-            .ok_or_else(|| Error::denied("ambiguous shortener hosting policy"))?;
-        if !matches!(&clause.destination, rtk_secrets::policy::Destination::Origin {origin, ..} if origin == &self.origin)
-        {
-            return Err(Error::denied(
-                "shortener origin differs from the key policy",
-            ));
-        }
-        parameters.insert("hosting".into(), Parameter::Text(mode.clone()));
+        let name = &clause.name;
         // Every other operation changes something at the shortener and is journaled.
-        let (effect, request) = if operation == LOOKUP {
+        let (effect, request) = if name == "bound:shlink:lookup" {
             (rtk_proto::UseEffect::Internal, None)
         } else {
             (
@@ -363,7 +352,7 @@ impl ShlinkUse for Custody<'_> {
                 self.context,
                 custodian,
                 self.credential,
-                &name,
+                name,
                 rtk_codec::to_vec(&parameters).map_err(domain)?,
                 None,
                 effect,
@@ -371,7 +360,7 @@ impl ShlinkUse for Custody<'_> {
                 None,
             )
             .await?;
-        if record.policy.clause(&name).map_err(domain)? != clause {
+        if record.policy.clause(name).map_err(domain)? != clause {
             return Err(Error::denied("shortener policy changed during use"));
         }
         let GateAnswer::Use(answer) = custodian.gate(GateCall::Use(Box::new(call))).await? else {
@@ -468,6 +457,34 @@ impl<U: ShlinkUse> Shortener<U> {
         }))
     }
 
+    // Bind the request to the creator's signed hosting choice before handing it
+    // to the gate. Reconciliation takes this same path.
+    async fn use_key(
+        &self,
+        operation: &'static str,
+        mut parameters: BTreeMap<String, Parameter>,
+        permit: &EffectPermit,
+    ) -> Result<ShlinkAnswer> {
+        let clause = self.uses.clause(operation).await?;
+        let Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) =
+            clause.parameters.get("hosting")
+        else {
+            return Err(Error::denied("missing shortener hosting policy"));
+        };
+        let mode = modes
+            .first()
+            .filter(|_| modes.len() == 1)
+            .ok_or_else(|| Error::denied("ambiguous shortener hosting policy"))?;
+        if !matches!(&clause.destination, rtk_secrets::policy::Destination::Origin {origin, ..} if origin == &self.origin)
+        {
+            return Err(Error::denied(
+                "shortener origin differs from the key policy",
+            ));
+        }
+        parameters.insert("hosting".into(), Parameter::Text(mode.clone()));
+        self.uses.send(&clause, parameters, permit).await
+    }
+
     // The custodian compares the supplied long URL inside the adapter. Its
     // projection must never disclose a replacement destination to this process.
     async fn present(&self, call: &OpenShortening, permit: &EffectPermit) -> Result<Option<bool>> {
@@ -475,7 +492,6 @@ impl<U: ShlinkUse> Shortener<U> {
         let text = Parameter::Text;
         let slug = short_url.rsplit('/').next().unwrap_or_default().to_owned();
         let parameters = BTreeMap::from([
-            ("hosting".into(), text("principal-own-instance".into())),
             ("slug".into(), text(slug)),
             ("long_url".into(), text(call.args.long_url.clone())),
             ("expiry_ms".into(), milliseconds(call.args.expiry)?),
@@ -484,7 +500,7 @@ impl<U: ShlinkUse> Shortener<U> {
                 Parameter::Integer(i64::from(call.args.max_visits)),
             ),
         ]);
-        let answer = self.uses.perform(LOOKUP, parameters, permit).await?;
+        let answer = self.use_key(LOOKUP, parameters, permit).await?;
         let output = match answer.result {
             rtk_proto::UseResult::Done { output, .. } => output,
             rtk_proto::UseResult::Refused(outcome) if answer.before_call => {
@@ -503,8 +519,7 @@ impl<U: ShlinkUse> Shortener<U> {
 
     async fn perform(&self, permit: &EffectPermit, op: &str, args: &[u8]) -> Result<CallResult> {
         let text = Parameter::Text;
-        let mut parameters =
-            BTreeMap::from([("hosting".into(), text("principal-own-instance".into()))]);
+        let mut parameters = BTreeMap::new();
         let create = op == rtk_sdk::links::SHORTEN;
         if create {
             let args: ShortenArgs = rtk_codec::from_slice(args).map_err(domain)?;
@@ -526,7 +541,7 @@ impl<U: ShlinkUse> Shortener<U> {
             parameters.insert("short_url".into(), text(args.short_url));
         }
         let operation = if create { "create" } else { "delete" };
-        let answer = self.uses.perform(operation, parameters, permit).await?;
+        let answer = self.use_key(operation, parameters, permit).await?;
         Ok(match answer.result {
             rtk_proto::UseResult::Done { output, .. } => {
                 let body = if create {
@@ -653,7 +668,6 @@ pub(crate) fn shortener_at<'a>(
             endpoint,
             uses,
             credential,
-            origin: origin.clone(),
         },
         origin,
     )

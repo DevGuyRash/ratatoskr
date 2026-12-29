@@ -4426,6 +4426,72 @@ mod shortener {
         }
     }
 
+    #[test]
+    fn a_short_url_is_removed_after_the_shortener_was_away_past_the_deadline() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, away_past_deadline);
+    }
+
+    async fn away_past_deadline() {
+        let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+        let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+        let member = Member::enroll(&pki, 977, PrincipalKind::Human).await;
+        let world = connect_world(pki, member).await;
+        let (space, message) = space_with_message(&world, "shorten me").await;
+        let fake = ShortenerFake::start(&world.ca, world.pki.now()).await;
+        let shop = Shop {
+            world,
+            fake,
+            space,
+            message,
+        };
+        let mut custody = shop.custody(false, false);
+        custody.shared = true;
+        shop.fake.set_version("4.5.0");
+        let client = &shop.world.client;
+        let created = shop.created(shop.input(LinkLevel::L1)).await;
+        let link = created.summary.declaration.link;
+        let short = client.shorten_link(link, &custody).await.unwrap();
+        client.revoke_link(space, link).await.unwrap();
+        shop.fake.set_version("unlisted");
+        assert_eq!(
+            client
+                .unshorten_link(link, &custody)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetUnavailable
+        );
+        assert_eq!(*custody.deletes.lock().unwrap(), 0);
+
+        clock.advance(DurationMs::from_mins(11));
+        // Refresh the test authority as well as the service after the outage.
+        let endpoint = &shop.world.alice.endpoint;
+        endpoint.apply_feeds(shop.world.pki.feeds(2)).await.unwrap();
+        shop.fake
+            .set_version(rtk_links::shortener::SHARED_VERSIONS[0]);
+        client.unshorten_link(link, &custody).await.unwrap();
+        assert_eq!(*custody.deletes.lock().unwrap(), 1);
+        assert_eq!(
+            custody
+                .network
+                .send(
+                    rtk_net::HttpRequest::new(
+                        http::Method::GET,
+                        Destination::parse(short.as_str()).unwrap(),
+                        Zeroizing::new(Vec::new())
+                    ),
+                    Limits::default(),
+                    rtk_net::SendProgress::default()
+                )
+                .await
+                .unwrap()
+                .status,
+            404
+        );
+        assert_eq!(endpoint.link_short_url(link).await.unwrap(), None);
+        shutdown(shop.world).await;
+    }
+
     /// §23.3 NG-06. A browser may keep the final URL even after the shortener removes its alias.
     #[test]
     fn a_cached_shortener_destination_cannot_serve_a_burned_snapshot() {

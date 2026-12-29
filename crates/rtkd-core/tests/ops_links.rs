@@ -929,6 +929,7 @@ mod shortening {
         /// The answer of every call that changes something is lost, after it took effect.
         loses_answers: bool,
         refuse: Option<&'static str>,
+        hosting: &'static [&'static str],
     }
 
     impl ShlinkUse for FakeCustody {
@@ -939,22 +940,8 @@ mod shortening {
             Ok(rtk_custodian::protocol::AttemptReport::Unknown)
         }
 
-        async fn perform(
-            &self,
-            operation: &'static str,
-            parameters: BTreeMap<String, Parameter>,
-            permit: &EffectPermit,
-        ) -> rtkd_core::Result<ShlinkAnswer> {
-            if self.refuse == Some(operation) {
-                return Ok(ShlinkAnswer {
-                    result: rtk_proto::UseResult::Refused(unlisted()),
-                    before_call: true,
-                });
-            }
-            if operation == "delete" {
-                assert_eq!(permit.class, rtk_proto::ExternalClass::E2);
-            }
-            let clause = UseClause {
+        async fn clause(&self, operation: &'static str) -> rtkd_core::Result<UseClause> {
+            Ok(UseClause {
                 name: format!("bound:shlink:{operation}"),
                 form: UseForm::Bound {
                     adapter: "shlink".into(),
@@ -966,19 +953,46 @@ mod shortening {
                     identity_pin: [2; 32],
                 },
                 class: UseClass::Mediated(MraClass::Mra3),
-                parameters: BTreeMap::new(),
+                parameters: BTreeMap::from([(
+                    "hosting".into(),
+                    rtk_secrets::policy::ParameterRule::Enumeration(
+                        self.hosting.iter().map(|s| s.to_string()).collect(),
+                    ),
+                )]),
                 effect: Adapter.manifest().operation(operation).unwrap().effect,
                 charged: false,
                 response_alphabet: Charge::bits(1).unwrap(),
                 rate: None,
                 twin: None,
-            };
+            })
+        }
+
+        async fn send(
+            &self,
+            clause: &UseClause,
+            parameters: BTreeMap<String, Parameter>,
+            permit: &EffectPermit,
+        ) -> rtkd_core::Result<ShlinkAnswer> {
+            let operation = clause.name.strip_prefix("bound:shlink:").unwrap();
+            assert_eq!(
+                parameters.get("hosting"),
+                Some(&Parameter::Text("shared-operator".into()))
+            );
+            if self.refuse == Some(operation) {
+                return Ok(ShlinkAnswer {
+                    result: rtk_proto::UseResult::Refused(unlisted()),
+                    before_call: true,
+                });
+            }
+            if operation == "delete" {
+                assert_eq!(permit.class, rtk_proto::ExternalClass::E2);
+            }
             let input = PlanInput {
                 model_reservation: None,
                 operation: Adapter.manifest().operation(operation).unwrap(),
                 params: &parameters,
                 content: None,
-                clause: &clause,
+                clause,
                 domain: "shlink",
                 caller: self.caller,
                 now: self.now,
@@ -1071,6 +1085,7 @@ mod shortening {
         let caller = runtime.principal();
         let custody = || FakeCustody {
             refuse: None,
+            hosting: &["shared-operator"],
             network: network.clone(),
             origin: origin.clone(),
             caller,
@@ -1293,6 +1308,36 @@ mod shortening {
                 .unwrap()
                 .is_empty()
         );
+        // These fail before the gate. No uncertain creation needs reconciliation.
+        let before = fake.authenticated_requests();
+        let mut refused = Vec::new();
+        for invalid in [
+            FakeCustody {
+                origin: "https://other.example".into(),
+                ..custody()
+            },
+            FakeCustody {
+                hosting: &["shared-operator", "principal-own-instance"],
+                ..custody()
+            },
+            FakeCustody {
+                hosting: &[],
+                ..custody()
+            },
+        ] {
+            let link = create().await;
+            let error = client
+                .shorten_link(link, &Shortener::new(invalid, origin.clone()))
+                .await
+                .unwrap_err();
+            refused.push(rtk_types::HasOutcome::outcome(&error));
+            client.revoke_link(space, link).await.unwrap();
+        }
+        assert_eq!(fake.authenticated_requests(), before);
+
+        let api = Api::start(state.path(), runtime.clone()).await;
+        // Drive cleanup ourselves to see the exact refusal, without the background worker.
+        api.context().close_joins().await;
         let link = create().await;
         let short = client.shorten_link(link, &system).await.unwrap();
         client.revoke_link(space, link).await.unwrap();
@@ -1309,6 +1354,16 @@ mod shortening {
             assert_eq!(rtk_types::HasOutcome::outcome(&error), unlisted());
             assert_eq!(redirects(short.as_str().to_owned()).await, 302);
         }
+        let view = completed(api.call::<ops::LinkGet>(&LinkRequest { link }).await);
+        api.close().await;
+        assert_eq!(
+            (refused, view.short_url, view.shortener_outcome),
+            (
+                vec![Outcome::PolicyDenied; 3],
+                Some(short.as_str().to_owned()),
+                Some(unlisted())
+            )
+        );
         let (pending, address) = (link, short);
         drop((runner, system, losing, client));
         runtime.shutdown().await;
