@@ -2536,7 +2536,7 @@ impl Narrowing {
                         rotation.device == self.device
                             && rotation.old_key == *key
                             && rotation.new_key == self.key
-                            && rotation.verify().is_ok()
+                            && rotation.verify(self.signed.statement.principal).is_ok()
                     })
             })
     }

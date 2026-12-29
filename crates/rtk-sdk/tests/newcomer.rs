@@ -9569,9 +9569,10 @@ async fn rotated_restrictions(seed: u64, changes: usize) {
         facts.rotations.push(rtk_sdk::KeyRotationRecord {
             after_certificates: facts.chain.len(),
             rotation: rtk_identity::DeviceKeyRotation::sign(
+                t.bob.principal,
                 t.bob.device,
                 &device_key(&t.bob),
-                next.verifying_key(),
+                &next,
                 t.pki.now(),
             )
             .unwrap(),
