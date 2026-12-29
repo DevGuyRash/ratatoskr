@@ -626,6 +626,36 @@ impl Tx<'_> {
         self.scan_after(kind, prefix, None, usize::MAX)
     }
 
+    /// Page through jobs independently of whether every payload still decodes.
+    pub(crate) fn keys_after(
+        &self,
+        kind: &str,
+        prefix: &[u8],
+        after: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        let mut query = self.tx.prepare(
+            "SELECT key FROM sdk_records WHERE kind=?1 AND key>?2 ORDER BY key LIMIT ?3",
+        )?;
+        let rows = query.query_map(
+            params![
+                kind,
+                after.max(prefix),
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| row.get(0),
+        )?;
+        let mut keys = Vec::new();
+        for row in rows {
+            let key: Vec<u8> = row?;
+            if !key.starts_with(prefix) {
+                break;
+            }
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
     /// At most `limit` records of `kind` whose key starts with `prefix` and sorts after
     /// `after`, in key order: a bounded page read as a key range of the primary key.
     pub(crate) fn scan_after<T: Serialize + DeserializeOwned>(

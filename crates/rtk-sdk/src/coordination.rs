@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub(crate) const CONTROL: &str = "rtk-sdk.coordination";
+pub(crate) const OPENING: &str = "request-appointment-opening";
 const ROUND: &str = "coordination-round";
 const WORKFLOW: &str = "coordination-workflow";
 const STEP_WORKFLOW: &str = "coordination-step-workflow";
@@ -319,18 +320,35 @@ pub(crate) fn receive(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     sender: PrincipalId,
-    device: DeviceId,
+    header: &rtk_proto::PublicHeader,
     bytes: &[u8],
     at: Timestamp,
 ) -> Result<()> {
-    apply(
-        ctx,
-        space,
-        sender,
-        device,
-        rtk_codec::from_slice(bytes)?,
-        at,
-    )
+    let device = header.sender_device;
+    if let Some(rtk_proto::StateChange::Appoint(commitment)) = header.claimed_state_change {
+        let (request, authority, opening): (RequestId, PrincipalId, [u8; 16]) =
+            rtk_codec::from_slice(bytes)?;
+        if header.subject_request() != request
+            || commitment
+                != rtk_retention::request::appointment(space, request, authority, opening)?
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        apply(
+            ctx,
+            space,
+            sender,
+            device,
+            Command::AcceptanceAuthority { request, authority },
+            at,
+        )?;
+        return ctx.tx.put(OPENING, &key(space, request), &opening);
+    }
+    let command = rtk_codec::from_slice(bytes)?;
+    if matches!(command, Command::AcceptanceAuthority { .. }) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    apply(ctx, space, sender, device, command, at)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -417,6 +435,32 @@ impl Endpoint {
                 .raw()
                 .execute_batch("ROLLBACK TO coordination_preview; RELEASE coordination_preview")?;
             result?;
+            if let Command::AcceptanceAuthority { request, authority } = command {
+                let opening: [u8; 16] = ctx.random();
+                let mut compose = Compose::new(
+                    space,
+                    thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: CONTROL.into(),
+                        body: rtk_codec::to_vec(&(request, authority, opening))?,
+                    }),
+                );
+                compose.request = Some(outbox::RequestHeader {
+                    request_id: request,
+                    parent: None,
+                    op_class: rtk_types::OpClass::Control,
+                    effect_class: None,
+                    capability: None,
+                    effect_key: None,
+                });
+                compose.state_change = Some((
+                    rtk_proto::StateChange::Appoint(rtk_retention::request::appointment(
+                        space, request, authority, opening,
+                    )?),
+                    Generation(0),
+                ));
+                return outbox::queue(ctx, compose);
+            }
             outbox::queue(
                 ctx,
                 Compose::new(

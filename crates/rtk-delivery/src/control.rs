@@ -185,11 +185,14 @@ pub struct CancellationTree {
     cancellations: BTreeMap<RequestId, Cancellation>,
 }
 impl CancellationTree {
+    /// The root and all descendants together (§14.4).
+    pub const MAX_REQUESTS: usize = 65_536;
+
     /// Restore an active, independently stored request subtree (§14.4, §15.3).
     pub fn from_rows(
         rows: Vec<(RequestId, Option<RequestId>, Option<Cancellation>)>,
     ) -> Result<Self> {
-        if rows.len() > 65_536 {
+        if rows.len() > Self::MAX_REQUESTS {
             return Err(Outcome::Overloaded.into());
         }
         let mut tree = Self::default();
@@ -234,7 +237,7 @@ impl CancellationTree {
     /// by `retire`. `RequestBook::insert` supplies this check for the in-memory request projection.
     /// Admission and this update must commit in the same transaction.
     pub fn add(&mut self, id: RequestId, parent: Option<RequestId>) -> Result<()> {
-        if self.parents.len() >= 65_536 {
+        if self.parents.len() >= Self::MAX_REQUESTS {
             return Err(Outcome::Overloaded.into());
         }
         if self.parents.contains_key(&id) || parent == Some(id) {

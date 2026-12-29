@@ -154,6 +154,8 @@ impl Doubt {
 /// an anchor names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    requests: crate::request_close::Snapshot,
     /// Later devices inherit the original pair opening, even on readmission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paired_at: Option<Timestamp>,
@@ -318,6 +320,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         }
     }
     Ok(State {
+        requests: crate::request_close::snapshot(ctx.tx, space)?,
         paired_at: record.paired_at,
         pending: crate::space_management::pending_changes(ctx.tx, space)?,
         audits,
@@ -527,6 +530,7 @@ pub(crate) fn epoch_started(
     crate::permission::follow_roster(ctx, space, own, &group.members, removes, at)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
+    crate::request_close::epoch(ctx.tx, space, at)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
     view.starts.insert(group.epoch, digest);
@@ -782,6 +786,7 @@ pub(crate) fn accept(
         &handoff.missed,
     )?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
+    crate::request_close::install(ctx.tx, space, &state.requests)?;
     install(ctx, space, &state)?;
     crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;

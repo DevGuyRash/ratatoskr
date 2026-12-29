@@ -1697,6 +1697,7 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
         readmitted: None,
+        claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),
         generation: Generation(3),

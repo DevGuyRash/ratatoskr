@@ -95,7 +95,10 @@ pub mod classes {
     /// Explicit burn requests by a holder of `burn` (§8.6).
     pub const BURN_REQUEST: StatementClass =
         StatementClass::new("ratatoskr.burn-request", KeyClass::Device);
-    /// Tombstones (§8.6), broker-signed.
+    /// A source sequencer confirms a global burn for one projection (§8.8).
+    pub const PROJECTION_END: StatementClass =
+        StatementClass::new("ratatoskr.projection-end", KeyClass::Broker);
+    /// Sequencer signature on a tombstone.
     pub const TOMBSTONE: StatementClass =
         StatementClass::new("ratatoskr.tombstone", KeyClass::Broker);
     /// Checkpoints (§9.1).
@@ -229,6 +232,7 @@ pub mod classes {
         APPROVAL,
         BURN_REQUEST,
         TOMBSTONE,
+        PROJECTION_END,
         CHECKPOINT,
         DEVICE_CERTIFICATE,
         DEVICE_CERTIFICATE_RECOVERY,

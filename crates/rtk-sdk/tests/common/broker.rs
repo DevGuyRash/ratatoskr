@@ -1263,6 +1263,7 @@ where
         Signed::sign(
             DeliveryAnnotation {
                 readmitted: None,
+                claim_exhausted: false,
                 space,
                 seq,
                 generation: Generation(1),
@@ -1752,6 +1753,11 @@ where
                         rtk_codec::from_slice(&body).ok()?;
                     Frame::wrap(frame.corr, &reply).ok()?
                 }
+                Ok(body) if frame.is::<rtk_broker::wire::CheckProjection>() => Frame::wrap(
+                    frame.corr,
+                    &rtk_codec::from_slice::<rtk_broker::wire::ProjectionStatus>(&body).ok()?,
+                )
+                .ok()?,
                 Ok(body) => Frame { body, ..frame },
                 Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
             }]);
@@ -2843,6 +2849,7 @@ where
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 readmitted,
+                claim_exhausted: false,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,

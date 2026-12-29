@@ -80,6 +80,23 @@ impl RecipientCopy {
         !self.is_deleted() && self.pending.is_none()
     }
 
+    /// Keep the source decision when a destination cannot yet establish
+    /// its deletion time. Never replace a stronger, global cause.
+    pub fn defer_source_burn(&mut self) {
+        if self.pending.is_none() {
+            self.hide(BurnCause::SourceBurn);
+        }
+    }
+
+    fn hide(&mut self, cause: BurnCause) {
+        self.pending = Some(cause);
+        // There is no Sequenced -> Hidden transition. Withhold delivery
+        // and burn undelivered copies at the floor.
+        if self.delivered && !self.is_deleted() {
+            self.state = CopyState::Hidden;
+        }
+    }
+
     /// Invoke under the same sequencer lock as `deliver`; persist the returned deletion
     /// effects before acknowledging a burn. Replaying a terminal burn is idempotent.
     pub fn evaluate(
@@ -129,14 +146,7 @@ impl RecipientCopy {
         let mut sender_outcome = None;
         match burn {
             BurnDecision::Keep => {}
-            BurnDecision::Hide { cause, .. } => {
-                self.pending = Some(cause);
-                // The PRD has no Sequenced -> Hidden transition. Keep the queue record,
-                // withhold delivery, and delete it as BurnedBeforeDelivery at the floor.
-                if self.delivered && !deleted {
-                    self.state = CopyState::Hidden;
-                }
-            }
+            BurnDecision::Hide { cause, .. } => self.hide(cause),
             BurnDecision::Delete(cause) => {
                 self.pending = Some(cause);
                 self.global_burn |= cause.scope() == policy::BurnScope::Global;

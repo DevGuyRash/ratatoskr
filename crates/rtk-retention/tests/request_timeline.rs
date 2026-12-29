@@ -174,3 +174,95 @@ fn a_claim_counts_while_no_other_runs_and_the_request_is_open() {
         [true, true, false]
     );
 }
+
+#[test]
+fn a_sealed_appointment_only_opens_for_the_current_party_and_request() {
+    let space = rtk_types::SpaceId::from_bytes([15; 16]);
+    let request = rtk_types::RequestId::from_bytes([34; 16]);
+    let mut parties = RequestParties::new(author(REQUESTER));
+    let opening = [9; 16];
+    let commitment =
+        rtk_retention::request::appointment(space, request, author(WORKER).principal, opening)
+            .unwrap();
+    let mut take = |id, who, change| {
+        parties
+            .take_in(
+                (space, id),
+                change,
+                author(who),
+                Generation(0),
+                Timestamp::from_millis(21),
+            )
+            .unwrap()
+    };
+    take(request, STRANGER, Appoint(commitment));
+    assert!(!take(request, WORKER, AppointedResolve(opening)));
+    take(request, REQUESTER, Appoint(commitment));
+    assert!(!take(request, STRANGER, AppointedAccept(opening)));
+    assert!(!take(
+        rtk_types::RequestId::from_bytes([35; 16]),
+        WORKER,
+        AppointedAccept(opening)
+    ));
+    assert!(take(request, WORKER, AppointedAccept(opening)));
+    take(request, REQUESTER, Appoint([0; 32]));
+    assert!(!take(request, WORKER, AppointedResolve(opening)));
+}
+
+#[test]
+fn a_sequenced_replacement_claim_converges_even_before_revocation_news() {
+    let target = (
+        rtk_types::SpaceId::from_bytes([8; 16]),
+        rtk_types::RequestId::from_bytes([9; 16]),
+    );
+    let mut current = RequestParties::new(author(REQUESTER));
+    let lease = ClaimFor(rtk_types::DurationMs::from_millis(LEASE));
+    assert!(
+        current
+            .take_in(
+                target,
+                lease,
+                author(WORKER),
+                Generation(1),
+                Timestamp::from_millis(10)
+            )
+            .unwrap()
+    );
+    let mut behind = current;
+    current.release();
+    for state in [&mut current, &mut behind] {
+        assert!(
+            state
+                .take_in(
+                    target,
+                    lease,
+                    author(REQUESTER),
+                    Generation(2),
+                    Timestamp::from_millis(20)
+                )
+                .unwrap()
+        );
+        assert!(
+            !state
+                .take_in(
+                    target,
+                    Complete,
+                    author(WORKER),
+                    Generation(1),
+                    Timestamp::from_millis(30)
+                )
+                .unwrap()
+        );
+    }
+    assert_eq!(current, behind);
+}
+
+#[test]
+fn another_close_cannot_settle_an_open_dispute() {
+    for close in [Complete, Cancel, DeadLetter] {
+        let mut changes = vec![(DeadLetter, 0), (Dispute, DAY), (close, 2 * DAY)];
+        assert_eq!(at(&changes, OnDisputeClose), None);
+        changes.push((ResolveDispute, 3 * DAY));
+        assert_eq!(at(&changes, OnDisputeClose), Some(3 * DAY));
+    }
+}

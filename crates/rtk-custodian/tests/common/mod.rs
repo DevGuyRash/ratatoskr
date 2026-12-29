@@ -1164,6 +1164,7 @@ pub fn reserve_message(
     let annotation = Signed::sign(
         rtk_proto::DeliveryAnnotation {
             readmitted: None,
+            claim_exhausted: false,
             space: space(),
             seq: rtk_types::Seq(seq),
             generation: Generation(1),
