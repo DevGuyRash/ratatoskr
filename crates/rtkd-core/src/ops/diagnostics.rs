@@ -2083,6 +2083,7 @@ async fn preflight_other(
     let mut registration_error = None;
     let mut secrets = Vec::new();
     let mut use_effect = None;
+    let mut held_snapshot = None;
     #[cfg(feature = "notify")]
     let mut provider_snapshot = None;
     let mut capability = None;
@@ -2439,12 +2440,36 @@ async fn preflight_other(
             // panel never falls through to the local policy.
             let (policy, limit) = match held_page(context, secret.handle, 0).await? {
                 Some(panel) => {
+                    held_snapshot = Some(
+                        rtk_proto::tagged_digest(
+                            "ratatoskr.preflight.custody/1",
+                            &(
+                                secret.handle,
+                                panel.policy.generation,
+                                panel.held_for,
+                                panel.revoked,
+                                panel.burned,
+                                panel.handle.budget_remaining(),
+                                &panel.rate_refusals,
+                            ),
+                        )
+                        .map_err(domain)?,
+                    );
                     let limit = if panel.revoked || panel.burned {
                         Some(Outcome::PolicyDenied)
-                    } else if panel.held_for == me && panel.handle.budget_remaining() == Some(0) {
-                        Some(Outcome::SecretBudgetExhausted)
-                    } else {
+                    } else if panel.held_for != me {
                         None
+                    } else {
+                        panel
+                            .rate_refusals
+                            .into_iter()
+                            .find_map(|(name, outcome)| {
+                                (name == secret.use_name).then_some(outcome)
+                            })
+                            .or_else(|| {
+                                (panel.handle.budget_remaining() == Some(0))
+                                    .then_some(Outcome::SecretBudgetExhausted)
+                            })
                     };
                     (panel.policy, limit)
                 }
@@ -2599,9 +2624,16 @@ async fn preflight_other(
         .map_err(domain)?;
         result.reservation_maximum = maximum;
     }
+    if let Some(held) = held_snapshot {
+        result.snapshot.0 = rtk_proto::tagged_digest(
+            "ratatoskr.preflight.secret-use/1",
+            &(result.snapshot.0, held),
+        )
+        .map_err(domain)?;
+    }
     if let Some(effect) = use_effect {
         result.effect = effect;
-        result.unknown.push("Existing request results, live authority, the custodian rate window and budget reservations are checked at execution".into());
+        result.unknown.push("Existing request results, live authority, changes to the custodian limits and budget reservations are checked at execution".into());
         if secrets
             .iter()
             .any(|prediction| prediction.outcome == Some(Outcome::CeremonyRequired))

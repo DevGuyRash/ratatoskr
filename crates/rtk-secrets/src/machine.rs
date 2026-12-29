@@ -309,6 +309,42 @@ impl UseState {
     pub fn rotate_at_source(&self) -> bool {
         self.rotate_at_source
     }
+    // Compute the new window on a copy. Only successful admission installs it.
+    fn next_window(
+        &self,
+        custodian: CustodianId,
+        clause: &crate::policy::UseClause,
+        now: Timestamp,
+    ) -> Result<RateWindow> {
+        let mut window = self
+            .rates
+            .get(&(custodian, clause.name.clone()))
+            .cloned()
+            .unwrap_or_default();
+        if let Some(rate) = clause.rate {
+            window.admit(rate, now)?;
+        }
+        Ok(window)
+    }
+
+    /// Local rate refusals for new calls at this instant (§21.5). No admission or ledger entry.
+    pub fn rate_refusals(
+        &self,
+        policy: &UsePolicy,
+        custodian: CustodianId,
+        now: Timestamp,
+    ) -> Vec<(String, Outcome)> {
+        policy
+            .uses
+            .iter()
+            .filter_map(|clause| {
+                self.next_window(custodian, clause, now)
+                    .err()
+                    .map(|error| (clause.name.clone(), error.outcome))
+            })
+            .collect()
+    }
+
     /// Admit one comparison of agent-supplied bytes with the value under a live
     /// reveal-equivalent (MRA-4) clause: the scrubbing of a confined tool's output, or the check
     /// that a typed use or a request it sends does not carry the value (§7.11 scrubbing). Only
@@ -833,14 +869,8 @@ impl UseState {
         } else {
             let mut counts = self.counts.clone();
             let mut new_ledger = ledger.clone();
-            let mut window = self
-                .rates
-                .get(&(context.custodian, clause.name.clone()))
-                .cloned()
-                .unwrap_or_default();
-            if let Some(rate) = clause.rate {
-                window.admit(rate, now)?;
-            } else if candidates > 0 {
+            let window = self.next_window(context.custodian, clause, now)?;
+            if clause.rate.is_none() && candidates > 0 {
                 return Err(Error::bound(Param::SecretUseRate));
             }
             for _ in 0..candidates {
