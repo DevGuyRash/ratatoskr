@@ -1256,18 +1256,20 @@ async fn transparent_bundle_qr_keeps_the_broker_frame_private() {
 }
 
 #[tokio::test]
-async fn transparent_bundle_outbox_reaches_the_broker_through_a_member() {
+async fn transparent_bundle_outbox_pages_carry_each_signed_send_once() {
     let mut pair = pair(SpaceTemplate::Forum, 7831).await;
     let after = pair.set_listed(false).await;
     pair.reaches(&pair.bob, after).await;
     pair.offline().await;
     let letters = ["a letter from the road", "a second note from the road"];
     let endpoint = &pair.bob.endpoint;
+    let mut expected = Vec::new();
     for words in letters {
-        endpoint
+        let id = endpoint
             .send_text(pair.space, pair.thread, words.into())
             .await
             .unwrap();
+        expected.push(id);
     }
     let files = endpoint
         .export_bundle(pair.space, after, rtk_proto::MAX_BUNDLE_LEN, 128)
@@ -1287,7 +1289,7 @@ async fn transparent_bundle_outbox_reaches_the_broker_through_a_member() {
         .await
         .unwrap();
     let mut cursor = None;
-    let mut pages = 0;
+    let mut exported = Vec::new();
     loop {
         let (parts, next) = endpoint
             .export_qr_page(vec![pair.space], after, true, cursor)
@@ -1298,17 +1300,22 @@ async fn transparent_bundle_outbox_reaches_the_broker_through_a_member() {
             file.extend_from_slice(rtk_proto::QrPart::decode(&part).unwrap().data());
         }
         assert!(letters.iter().all(|words| !holds(&file, words)));
-        pair.a.import_bundle(file).await.unwrap();
-        pages += 1;
-        assert!(pages <= 2);
+        let bundle = rtk_proto::UnverifiedBundle::decode(&file)
+            .unwrap()
+            .verify(&endpoint.device_key())
+            .unwrap();
+        let [rtk_proto::BundleItem::SignedOutbound(send)] = bundle.items() else {
+            panic!("one signed send per page");
+        };
+        exported.push(rtk_sdk::OutboxId(
+            send.statement.header.statement.idempotency_key.0,
+        ));
+        assert!(exported.len() <= expected.len());
         cursor = next;
         if cursor.is_none() {
             break;
         }
     }
-    assert_eq!(pages, 2);
-    for words in letters {
-        eventually(&pair.alice.endpoint, || pair.public(words)).await;
-    }
+    assert_eq!(exported, expected);
     pair.a.close().await;
 }

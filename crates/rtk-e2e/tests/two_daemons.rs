@@ -1536,6 +1536,48 @@ async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
         };
         after = message.message.seq.0.to_string();
     }
+
+    // Bob is still disconnected. Only the connected importer can carry this
+    // send to the real sequencer, which verifies Bob's original signature.
+    if confidentiality == Confidentiality::Transparent {
+        let words = "outbound from the disconnected member";
+        assert_eq!(
+            pair.says(&pair.bob, words, 220).await,
+            Outcome::DurablyQueued
+        );
+        let dir = root.path().join("outbound");
+        let args = [
+            "bundle",
+            "export",
+            "--space",
+            &space,
+            "--after",
+            &after,
+            "--include-outbox",
+            "--output-dir",
+            dir.to_str().unwrap(),
+        ];
+        let (code, reply) = pair.bob.cli(&args, None).await;
+        assert!(code.success(), "{reply}");
+        let files: Page<CompletedTransfer> = completed(serde_json::from_value(reply).unwrap());
+        assert!(!files.items.is_empty());
+        assert!(!pair.has(daemon, words).await);
+        for index in 1..=files.items.len() {
+            let path = dir.join(format!("{index:06}.rtk"));
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(!bytes.windows(words.len()).any(|w| w == words.as_bytes()));
+            let (code, reply) = daemon
+                .cli(
+                    &["bundle", "import", "--file", path.to_str().unwrap()],
+                    None,
+                )
+                .await;
+            assert!(code.success(), "{reply}");
+            let imported: BundleResult = completed(serde_json::from_value(reply).unwrap());
+            assert_eq!(imported.rejected, 0, "{imported:?}");
+        }
+        pair.reads(daemon, words).await;
+    }
 }
 
 /// What an independent reader finds in the image beside the exported part at `path`, as a file.
