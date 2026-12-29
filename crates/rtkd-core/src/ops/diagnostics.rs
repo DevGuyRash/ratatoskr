@@ -2196,32 +2196,47 @@ async fn preflight_other(
                 .await
                 .map_err(domain)?
             {
-                for (mode, class, grammar) in &channels {
-                    let result = declaration
-                        .as_ref()
+                // A device's certified custodian can differ from its general declaration.
+                // Use only cached evidence. Execution may refresh it and request consent.
+                let custody = if principal == me {
+                    declaration
+                        .map(|d| (d.enforcement, d.custodian))
                         .ok_or(Outcome::UnsupportedForRecipient)
-                        .and_then(|declared| {
-                            rtk_secrets::custody::check_recipient(
-                                &evidence,
-                                rtk_secrets::custody::RecipientPath {
-                                    mode: if *mode == SecretMode::Bound {
-                                        rtk_secrets::custody::CarryMode::S2Bound
-                                    } else {
-                                        rtk_secrets::custody::CarryMode::S2Contained
-                                    },
-                                    agent: kind == rtk_proto::PrincipalKind::Agent,
-                                    enforcement: declared.enforcement,
-                                    custody: rtk_secrets::custody::Custody {
-                                        class: declared.custodian,
-                                        basis: rtk_secrets::custody::ClassBasis::Declared,
-                                    },
-                                    veiled: *class == Some(rtk_types::UseClass::Veiled),
-                                    signed_same_host_ack: false,
-                                    require_attested: metadata.policy.require_attested,
+                } else {
+                    endpoint
+                        .secret_recipient_on(
+                            space,
+                            principal,
+                            metadata.recipient_devices.get(&principal).copied(),
+                            None,
+                        )
+                        .await
+                        .map(|r| (r.enforcement, r.class))
+                        .map_err(|_| Outcome::Unknown)
+                };
+                for (mode, class, grammar) in &channels {
+                    let result = custody.clone().and_then(|(enforcement, custodian)| {
+                        rtk_secrets::custody::check_recipient(
+                            &evidence,
+                            rtk_secrets::custody::RecipientPath {
+                                mode: if *mode == SecretMode::Bound {
+                                    rtk_secrets::custody::CarryMode::S2Bound
+                                } else {
+                                    rtk_secrets::custody::CarryMode::S2Contained
                                 },
-                            )
-                            .map_err(|error| error.outcome())
-                        });
+                                agent: kind == rtk_proto::PrincipalKind::Agent,
+                                enforcement,
+                                custody: rtk_secrets::custody::Custody {
+                                    class: custodian,
+                                    basis: rtk_secrets::custody::ClassBasis::Declared,
+                                },
+                                veiled: *class == Some(rtk_types::UseClass::Veiled),
+                                signed_same_host_ack: false,
+                                require_attested: metadata.policy.require_attested,
+                            },
+                        )
+                        .map_err(|error| error.outcome())
+                    });
                     secrets.push(SecretPrediction {
                         principal,
                         mode: *mode,
@@ -2230,7 +2245,10 @@ async fn preflight_other(
                             == Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
                         // A use that can be nobody's here is refused before anything about who
                         // would receive it, as the import refuses it.
-                        outcome: grammar.clone().or(result.err()),
+                        outcome: grammar
+                            .clone()
+                            .or(result.err())
+                            .or_else(|| (principal != me).then_some(Outcome::Unknown)),
                     });
                 }
             }
@@ -2380,6 +2398,14 @@ async fn preflight_other(
             result.approval_required = true;
             result.ceremony_required = true;
         }
+    }
+    if matches!(input.action, PreflightAction::Secret(_))
+        && secrets.iter().any(|s| s.outcome == Some(Outcome::Unknown))
+    {
+        result.unknown.push(
+            "Recipient custodian verification and individual consent are required at creation"
+                .into(),
+        );
     }
     result.secrets = secrets;
     crate::api::completed(operation, result)
