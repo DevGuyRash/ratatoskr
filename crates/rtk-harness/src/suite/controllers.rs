@@ -108,7 +108,14 @@ pub(super) fn run(
         &a,
         now,
     )?;
-    let restored = super::recovery::restore_authority(results, now, replaced)?;
+    let rtk_proto::AuthorityEvent::ControllerSetChange(restored) = super::recovery::replay(
+        results.entry("H-REST-1").or_default(),
+        now,
+        rtk_proto::AuthorityEvent::ControllerSetChange(replaced),
+    )?
+    else {
+        return Err(Error::Malformed);
+    };
     let recovered = replay(
         &solo,
         &[entry(1, 1, IdentityEvent::Statement(restored))],
