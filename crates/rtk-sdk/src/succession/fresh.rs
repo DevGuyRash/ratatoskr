@@ -47,7 +47,6 @@ pub(super) fn require_uncommitted(
     if tx
         .get::<Ballot>(SIGNED, space.as_bytes())?
         .is_some_and(|b| b.vote.statement.statement.generation >= generation)
-        || tx.exists(CERTIFIED, space.as_bytes())?
     {
         return Err(Outcome::CasConflict.into());
     }
@@ -313,11 +312,6 @@ fn checked(
     {
         return Err(Outcome::Fenced.into());
     }
-    if let Some(saved) = ctx.tx.get::<Ballot>(SIGNED, source.as_bytes())?
-        && saved.vote.statement.statement != plan.statement
-    {
-        return Err(Outcome::CasConflict.into());
-    }
     Ok(plan)
 }
 
@@ -457,13 +451,15 @@ impl Endpoint {
             certificate.ballots.sort_by_key(|b| b.vote.device);
             let plan = checked(ctx, &certificate, None)?;
             let source = plan.statement.space;
-            if let Some(old) = ctx.tx.get::<Certificate>(CERTIFIED, source.as_bytes())? {
-                if checked(ctx, &old, None)? != plan {
-                    return Err(Outcome::CasConflict.into());
-                }
-                if old.offer.statement.checked_at >= certificate.offer.statement.checked_at {
-                    return Ok((plan, old));
-                }
+            if let Some(old) = ctx.tx.get::<Certificate>(CERTIFIED, source.as_bytes())?
+                && old.offer.statement.checked_at >= certificate.offer.statement.checked_at
+                && old
+                    .ballots
+                    .first()
+                    .is_some_and(|b| b.vote.statement.statement == plan.statement)
+            {
+                checked(ctx, &old, None)?;
+                return Ok((plan, old));
             }
             ctx.tx.put(CERTIFIED, source.as_bytes(), &certificate)?;
             freeze(ctx, source)?;
@@ -576,12 +572,7 @@ fn participant(
     decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<Plan> {
     let plan = checked(ctx, certificate, decided_at)?;
-    participant_history(
-        ctx,
-        &plan,
-        certificate.ballots.iter().map(|b| &b.report),
-        decided_at,
-    )?;
+    participant_history(ctx, &plan, certificate.ballots.iter().map(|b| &b.report))?;
     Ok(plan)
 }
 
@@ -589,7 +580,6 @@ fn participant_history<'a>(
     ctx: &mut Ctx<'_>,
     plan: &Plan,
     reports: impl Iterator<Item = &'a Signed<History>>,
-    decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<()> {
     let source = plan.statement.space;
     let at = plan.statement.anchor.seq;
@@ -616,11 +606,6 @@ fn participant_history<'a>(
             .is_none_or(|fork| later.statement.seq < fork || later.statement.seq > plan.end)
     {
         return Err(Outcome::Fenced.into());
-    }
-    if let Some(previous) = ctx.tx.get::<Certificate>(CERTIFIED, source.as_bytes())?
-        && checked(ctx, &previous, decided_at)? != *plan
-    {
-        return Err(Outcome::CasConflict.into());
     }
     let mut common = std::collections::BTreeMap::new();
     for report in reports {
@@ -731,7 +716,7 @@ impl From<Certificate> for FreshDraft {
 
 fn proposed_membership(ctx: &mut Ctx<'_>, draft: &FreshDraft) -> Result<Plan> {
     let (plan, _) = examine(ctx, draft)?;
-    participant_history(ctx, &plan, draft.reports.iter(), None)?;
+    participant_history(ctx, &plan, draft.reports.iter())?;
     Ok(plan)
 }
 
@@ -814,7 +799,6 @@ impl Endpoint {
             ctx.tx
                 .put(AGREED, plan.destination.as_bytes(), &agreement)?;
             ctx.tx.delete(JOIN_REVIEW, id.as_bytes())?;
-            freeze(ctx, plan.statement.space)?;
             ctx.next_generation()?;
             Ok(())
         })
@@ -848,10 +832,15 @@ impl Endpoint {
                 .get::<Certificate>(CERTIFIED, source)?
                 .is_none_or(|old| {
                     old.offer.statement.checked_at < certificate.offer.statement.checked_at
+                        || old
+                            .ballots
+                            .first()
+                            .is_none_or(|b| b.vote.statement.statement != plan.statement)
                 })
             {
                 ctx.tx.put(CERTIFIED, source, &certificate)?;
             }
+            freeze(ctx, plan.statement.space)?;
             ctx.tx.put(
                 ARCHIVE,
                 key,

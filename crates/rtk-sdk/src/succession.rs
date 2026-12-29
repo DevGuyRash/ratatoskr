@@ -197,7 +197,6 @@ fn check_history(
     }
     let (mut policy, devices, mut statement) =
         membership(ctx, proposal, &record, decided_at, inspection)?;
-    fresh::require_uncommitted(ctx.tx, space, statement.generation)?;
     // Check the entire overlap first. A difference early in it must not
     // be hidden by a matching last item or by unequal advertised lengths.
     // A joiner can vouch only for its own stay, starting at its Welcome.
@@ -446,6 +445,9 @@ impl Endpoint {
     ) -> Result<SuccessionVote> {
         self.run_changed(move |ctx| {
             let (policy, _, statement) = check(ctx, &proposal, None)?;
+            // Only another signature needs retirement. A different quorum
+            // can include this member without using their vote.
+            fresh::require_uncommitted(ctx.tx, statement.space, statement.generation)?;
             let plan = policy.succession.as_ref().ok_or(Outcome::PolicyDenied)?;
             let (voters, _) = plan
                 .quorum(&policy.lock)
@@ -593,7 +595,11 @@ impl Endpoint {
             )?;
             receive::observe_generation(ctx.tx, space, statement.generation)?;
             ctx.tx.put(MOVES, space.as_bytes(), &moves)?;
+            // The authenticated generation change ends pending fresh
+            // choices for the predecessor, including partial votes.
             ctx.tx.delete(fresh::FROZEN, space.as_bytes())?;
+            ctx.tx.delete(fresh::SIGNED, space.as_bytes())?;
+            ctx.tx.delete(fresh::CERTIFIED, space.as_bytes())?;
             // Reconnect under the new partition of spaces. A driver re-reads the
             // partition in a transaction, so even a failed commit just reconnects.
             ctx.inner.route_change.send_replace(());
