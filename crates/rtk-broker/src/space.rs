@@ -64,7 +64,7 @@ use crate::wire::{
 };
 #[path = "retention.rs"]
 mod retention;
-pub(crate) use retention::start as start_retention;
+pub(crate) use retention::{retention_envelope, start as start_retention};
 
 /// What a space actor is asked to do.
 pub(crate) enum Command {
@@ -426,21 +426,32 @@ async fn reader_in(
             .transpose()?,
         None => None,
     };
-    let left = left
-        .as_ref()
-        .filter(|left| after < left.until && is_caller(&left.entry))
-        .filter(|left| {
-            after.0.saturating_add(1) != left.until.0
-                || member.is_none_or(|entry| entry.joined_at != left.until)
-        });
-    let (entry, until) = match left {
-        Some(left) => (&left.entry, Some(left.until)),
-        None => (member.ok_or_else(BrokerError::not_found)?, None),
+    let left = left.as_ref().filter(|left| is_caller(&left.entry));
+    let ended: Vec<_> = left.into_iter().flat_map(|left| left.stays()).collect();
+    let starts = ended.iter().map(|stay| stay.joined_at);
+    let next = starts.chain(member.map(|entry| entry.joined_at)).skip(1);
+    let next = next.map(Some).chain([None]);
+    let unread = ended.iter().zip(next).find(|(stay, next)| {
+        after < stay.until
+            && (after.0.saturating_add(1) != stay.until.0 || *next != Some(stay.until))
+    });
+    let (mut joined_at, until) = match (unread, member) {
+        (Some((stay, _)), _) => (stay.joined_at, Some(stay.until)),
+        (None, Some(entry)) => (entry.joined_at, None),
+        (None, None) => return Err(BrokerError::not_found()),
     };
+    // The same between two that are kept as one.
+    let next = Seq(after.0.saturating_add(1));
+    if joined_at < next && until.is_some_and(|until| next < until) {
+        let commit = crate::endpoint_state::commit_at(primary, space, next).await?;
+        if commit.is_some_and(|commit| commit.removes.contains(&caller.device)) {
+            joined_at = next;
+        }
+    }
     Ok(Recipient {
         device: caller.device,
-        principal: entry.principal,
-        joined_at: entry.joined_at,
+        principal: caller.principal,
+        joined_at,
         until,
     })
 }
@@ -1535,8 +1546,33 @@ where
             } => {
                 let result = match self.writable().await {
                     Ok(lease) => {
-                        crate::authority::commit_secret(&self.shared, lease, &credential, event)
-                            .await
+                        let committed = crate::authority::commit_secret(
+                            &self.shared,
+                            lease,
+                            &credential,
+                            event,
+                        )
+                        .await;
+                        if matches!(
+                            committed,
+                            Ok(crate::wire::SecretRevocationAck::Committed { .. })
+                        ) {
+                            // The journal already decided. A lost caller no longer
+                            // cancels publishing, and losing the second write is
+                            // never a refusal of the first. Retry by issuer and
+                            // target or recover via noticed_through on restart.
+                            self.command_session = None;
+                            let published = self.publish_notices().await;
+                            if self.fenced(published).await.is_err() {
+                                Err(BrokerError::refused(Outcome::OutcomeUnknown {
+                                    reason: None,
+                                }))
+                            } else {
+                                committed
+                            }
+                        } else {
+                            committed
+                        }
                     }
                     Err(error) => Err(error),
                 };
@@ -2003,9 +2039,10 @@ where
     /// sequenced rotation moved it off the key its session still authenticates (§4.5), which learns
     /// from the space that its rotation landed. The previous key cannot write. A device
     /// that was removed since reads up to its removal and nothing later, also when it was added
-    /// again meanwhile: it cannot follow its new stay before it knows that the old one ended. One
-    /// that was readmitted by the very commit that ended its old stay (§4.6 step 4), and asks from
-    /// right before that commit, follows the new stay: the commit is all that is left of the old.
+    /// again meanwhile, or added and removed again: it cannot follow a stay before it knows that the
+    /// one before ended. One that was readmitted by the very commit that ended its old stay (§4.6
+    /// step 4), and asks from right before that commit, follows the next stay: the commit is all that
+    /// is left of the old.
     async fn reader(&self, caller: &Caller, after: Seq) -> BrokerResult<Recipient> {
         if !self.exists() {
             return Err(BrokerError::not_found());
@@ -2213,10 +2250,23 @@ where
             policy: encode(&policy)?,
         };
         let validate = self.session_validation();
+        // In one entry with the policy, so that an interrupted creation loses neither (§8.3).
         shared
             .journals
-            .commit_authority(lease, &event, move |_| Box::pin(async move { validate() }))
+            .commit_authority_data(
+                lease,
+                &event,
+                event.dedup_key()?,
+                crate::journal::AuthorityData {
+                    retention: create.retention,
+                    ..Default::default()
+                },
+                move |_| Box::pin(async move { validate() }),
+            )
             .await?;
+        self.retention_policy = create
+            .retention
+            .map(|retention| (policy.generation, retention));
         self.finish_create(caller, SpaceCreate { policy, ..create }, lease)
             .await
     }
@@ -2681,7 +2731,10 @@ where
                 || header.op_class != OpClass::Control
                 || header.audience != Audience::ThreadSubscribers
                 || header.burn_class != Default::default()
+                || header.retention_class.ceiling().is_some()
             {
+                // Every member takes one that names its own end for void, and nobody would show the
+                // hold (`docs/notes/newcomer-state.md`).
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
             if !holds(&self.rights_at(caller.principal, now), rights::ADMIN) {
@@ -4663,10 +4716,17 @@ where
         let mut roster = self.roster.clone();
         if let LogRecord::Commit(c) = &record {
             for device in &c.removes {
-                // A readmission gives a device a new leaf (§4.6): it never left.
-                if c.adds.iter().any(|cert| cert.statement.device == *device) {
-                    roster.members.remove(device);
-                } else if let Some((device, left)) = roster.remove(*device, acceptance.seq) {
+                let before = match roster.departed.contains_key(device) {
+                    true => None,
+                    false => txn
+                        .get(StateTable::Registers, crate::wire::departure_key(*device))
+                        .await?
+                        .map(|bytes| decode::<crate::wire::Departure>(&bytes))
+                        .transpose()?,
+                };
+                let read = txn.get_cursor(*device).await?.unwrap_or(Seq(0));
+                // A readmission ends a stay as well (§4.6): a device that was away reads up to it.
+                if let Some((device, left)) = roster.remove(*device, acceptance.seq, before, read) {
                     let key = crate::wire::departure_key(device);
                     txn.put(StateTable::Registers, key, encode(&left)?).await?;
                 }
@@ -5816,6 +5876,8 @@ where
         }
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
+        rtk_env::failpoint!("broker.before_explicit_burn")
+            .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
         let outcome = shared
             .journals
             .commit_authority_data(
@@ -5836,6 +5898,8 @@ where
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
         self.publish_committed().await;
+        rtk_env::failpoint!("broker.after_explicit_burn")
+            .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
         Ok(ack(&outcome))
     }
 
@@ -6935,6 +6999,10 @@ where
                             None => Notice::Policy(Box::new(policy)),
                         })
                     }
+                    rtk_proto::AuthorityEvent::Revocation { target, .. } => {
+                        crate::authority::secret_end(scope, target, &data)
+                            .map(Notice::SecretRevoked)
+                    }
                     rtk_proto::AuthorityEvent::Burn(notice) => {
                         // A burn applied by a replay is decided too.
                         self.burns.burn(notice.seq);
@@ -7173,6 +7241,11 @@ async fn fanout_task<P, J>(
                             let Some(subscriber) = subscriber.upgrade() else {
                                 return false;
                             };
+                            if matches!(&*item.record, LogRecord::Notice(n) if matches!(n.notice, Notice::SecretRevoked(_)))
+                                && let Some(federation) = &shared.federation
+                            {
+                                federation.hurry_end(*recipient, subscriber.session, &item);
+                            }
                             let unwoken = matches!(item.record.as_ref(), LogRecord::Message(m)
                                 if !m.grants.contains_key(&recipient.principal));
                             if cursor_unwoken && unwoken {

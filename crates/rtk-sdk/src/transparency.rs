@@ -859,7 +859,7 @@ impl Endpoint {
     /// messaging; admission and host-confidential decisions read these same stored marks.
     pub async fn monitoring_unavailable(&self) -> Result<()> {
         self.run_changed(move |ctx| {
-            let mut marks = crate::facts::marks(ctx.tx)?;
+            let mut marks = crate::facts::stored_marks(ctx.tx)?;
             marks.kt_at = None;
             marks.kt_witnesses = 0;
             crate::facts::put_marks(ctx.tx, &marks)?;
@@ -973,7 +973,7 @@ impl Endpoint {
                 };
             }
             status.at = ctx.now;
-            let mut marks = crate::facts::marks(ctx.tx)?;
+            let mut marks = crate::facts::stored_marks(ctx.tx)?;
             let anchor = fresh.cosigned_checkpoint().filter(|note| {
                 old.as_ref()
                     .is_none_or(|old| note.head().size >= old.head().size)

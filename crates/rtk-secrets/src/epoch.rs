@@ -13,6 +13,14 @@ pub struct Epoch {
     pub counter: u64,
 }
 
+impl Epoch {
+    /// §7.11 E-INV. Bind the proposed counter to this exact source epoch.
+    pub fn command(self, counter: u64) -> Result<[u8; 32]> {
+        rtk_proto::tagged_digest("ratatoskr.secret.epoch", &(self, counter))
+            .map_err(|_| Error::malformed("epoch"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifierSet {
     pub id: ConfigId,
@@ -63,6 +71,15 @@ pub enum Redemption {
     Pending,
     Redeemed,
     Expired,
+}
+impl Redemption {
+    fn at_freeze(self) -> Self {
+        if self == Self::Pending {
+            Self::Expired
+        } else {
+            self
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct AuthorizationRecord {
@@ -126,6 +143,10 @@ impl VerifierState {
     }
     pub fn halted(&self) -> bool {
         self.halted
+    }
+    /// How many members a quorum needs in the current regime.
+    pub fn threshold(&self) -> usize {
+        self.set.threshold
     }
     fn check_quorum(&self, proof: Option<&QuorumEvidence>, command: [u8; 32]) -> Result<()> {
         if self.halted {
@@ -211,21 +232,17 @@ impl VerifierState {
         }
         Ok(())
     }
+    /// The exact transition the current quorum must authorize before the next commit.
+    pub fn epoch_command(&self, counter: u64) -> Result<[u8; 32]> {
+        self.epoch.command(counter)
+    }
     pub fn advance_epoch(&mut self, counter: u64, proof: Option<&QuorumEvidence>) -> Result<()> {
-        let digest = rtk_proto::tagged_digest("ratatoskr.secret.epoch", &(self.epoch, counter))
-            .map_err(|_| Error::malformed("epoch"))?;
-        self.check_quorum(proof, digest)?;
+        self.check_quorum(proof, self.epoch_command(counter)?)?;
         if self.transition.is_some() || counter <= self.epoch.counter {
             return Err(Outcome::EpochStale.into());
         }
         self.epoch.counter = counter;
-        for r in self
-            .authorizations
-            .values_mut()
-            .filter(|r| r.status == Redemption::Pending)
-        {
-            r.status = Redemption::Expired;
-        }
+        self.expire_pending();
         Ok(())
     }
     pub fn transition_command(
@@ -238,6 +255,41 @@ impl VerifierState {
             &(self.epoch, successor, heads),
         )
         .map_err(|_| Error::malformed("transition"))
+    }
+    /// The exact snapshot to which the custodian and witnesses will commit.
+    /// Does not authorize the transition or mutate the live regime.
+    pub fn preview_transition(
+        &self,
+        successor: VerifierSet,
+        heads: StateHeads,
+    ) -> Result<TransitionDigest> {
+        successor.validate()?;
+        if self.halted {
+            return Err(Error::policy("verifier halted"));
+        }
+        if self.transition.is_some() {
+            return Err(Outcome::EpochStale.into());
+        }
+        // Config IDs must be chosen so the specified lexicographic epoch order is preserved.
+        if successor.id <= self.set.id || self.configurations.contains(&successor.id) {
+            return Err(Outcome::EpochStale.into());
+        }
+        Ok(TransitionDigest {
+            old_epoch: self.epoch,
+            successor,
+            heads,
+            redemptions: self
+                .authorizations
+                .iter()
+                .map(|(id, r)| (*id, r.status.at_freeze()))
+                .collect(),
+            committed_releases: self.releases.clone(),
+        })
+    }
+    fn expire_pending(&mut self) {
+        for record in self.authorizations.values_mut() {
+            record.status = record.status.at_freeze();
+        }
     }
     /// The caller anchors this barrier with the old quorum and independent release witnesses.
     /// No old authorization is redeemable after this mutation, even during digest transfer.
@@ -253,31 +305,8 @@ impl VerifierState {
         if !witnessed {
             return Err(Error::policy("transition requires witness anchor"));
         }
-        if self.transition.is_some() {
-            return Err(Outcome::EpochStale.into());
-        }
-        // Config IDs must be chosen so the specified lexicographic epoch order is preserved.
-        if successor.id <= self.set.id || self.configurations.contains(&successor.id) {
-            return Err(Outcome::EpochStale.into());
-        }
-        for r in self
-            .authorizations
-            .values_mut()
-            .filter(|r| r.status == Redemption::Pending)
-        {
-            r.status = Redemption::Expired;
-        }
-        let digest = TransitionDigest {
-            old_epoch: self.epoch,
-            successor,
-            heads,
-            redemptions: self
-                .authorizations
-                .iter()
-                .map(|(id, r)| (*id, r.status))
-                .collect(),
-            committed_releases: self.releases.clone(),
-        };
+        let digest = self.preview_transition(successor, heads)?;
+        self.expire_pending();
         self.transition = Some(digest.clone());
         Ok(digest)
     }
@@ -522,6 +551,10 @@ pub fn operator_guarantee(
     });
     if independent_quorum || counter.is_some_and(|c| c.qualifies()) {
         OperatorGuarantee::Available
+    } else if !verifier.set.bootstrap {
+        OperatorGuarantee::Unavailable(
+            "V independence declared. Commits require a signed quorum. This observation carries no current quorum proof.",
+        )
     } else {
         OperatorGuarantee::Unavailable(
             "bootstrap exception: Q_L against the operator, commit ordering and anchor integrity unavailable; no independent V quorum or qualified hardware monotonic counter",

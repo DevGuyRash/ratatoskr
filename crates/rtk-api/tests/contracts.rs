@@ -242,19 +242,25 @@ fn inapplicable_outcomes_are_rejected_by_constructor_and_decoder() {
         reply,
     };
     assert!(serde_json::to_vec(&response).is_err());
-    assert_eq!(ops::Inbox::spec().schema_id().as_str(), "cli.json.inbox/7");
+    assert_eq!(ops::Inbox::spec().schema_id().as_str(), "cli.json.inbox/8");
 }
 
 #[test]
-fn secret_use_reports_budget_refusals_under_revision_three() {
+fn secret_use_reports_budget_and_rate_refusals_under_revision_four() {
     let spec = ops::SecretUse::spec();
-    for outcome in [Outcome::BudgetDenied, Outcome::BudgetUnboundable] {
+    for outcome in [
+        Outcome::BudgetDenied,
+        Outcome::BudgetUnboundable,
+        Outcome::SecretUseDenied {
+            reason: Some(rtk_types::SecretUseDeniedReason::RateLimit),
+        },
+    ] {
         let response = ops::SecretUse::response(Reply::refused(outcome).unwrap()).unwrap();
         let mut wire = serde_json::to_value(response).unwrap();
-        assert_eq!(wire["schema"], "cli.json.secret.use/3");
+        assert_eq!(wire["schema"], "cli.json.secret.use/4");
         spec.validate_response(&serde_json::to_vec(&wire).unwrap())
             .unwrap();
-        wire["schema"] = json!("cli.json.secret.use/2");
+        wire["schema"] = json!("cli.json.secret.use/3");
         assert!(
             spec.validate_response(&serde_json::to_vec(&wire).unwrap())
                 .is_err()

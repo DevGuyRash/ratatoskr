@@ -69,6 +69,39 @@ impl Installation {
         })
     }
 
+    /// The mediated endpoint is X1. A delegate's external tools remain unmediated.
+    pub(crate) async fn state_gate(&self, client: &rtk_sdk::BrokerClient) -> Result<()> {
+        let mut keys = Vec::new();
+        for name in [CONTROLLER, RECOVERY_CONTROLLER] {
+            keys.extend(
+                self.keys
+                    .signing_key(name)
+                    .map_err(|e| Error::from(e.outcome()))?,
+            );
+        }
+        let principal = self
+            .endpoint
+            .identity()
+            .await?
+            .certificate
+            .statement
+            .principal;
+        self.endpoint
+            .state_standing(
+                client,
+                rtk_sdk::services::custodian::host_mark(principal),
+                rtk_sdk::services::identity::DeviceClasses {
+                    device: self.endpoint.device(),
+                    enforcement: rtk_sdk::services::types::EnforcementClass::X1,
+                    unmediated_paths: [rtk_sdk::GATEWAY_UNMEDIATED_PATH.to_owned()].into(),
+                    wake_tier: rtk_sdk::services::types::WakeTier::E,
+                },
+                keys,
+            )
+            .await?;
+        Ok(())
+    }
+
     fn operator_key(&self) -> Result<VerifyingKey> {
         Ok(signing_key(self.keys.as_ref(), CONTROLLER, KeyClass::Controller)?.verifying_key())
     }

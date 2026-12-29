@@ -20,6 +20,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::endpoint::Ctx;
 use crate::error::{Result, SdkError};
 use crate::store::{Tx, kind};
 
@@ -365,15 +366,42 @@ pub(crate) fn check_result(
     }
 }
 
+/// What `outcome`, by which somebody refused or ended `held`, says to whoever asked. `epoch-stale` tells
+/// them to ask again. Asked again, an effect outside would be another one with another key, and whoever
+/// refused it cannot say what others did, so of such a request it says only that nothing is known
+/// (§10.3). A refusal is the word of one recipient, which need not know that: this device does.
+pub(crate) fn became(ctx: &Ctx<'_>, held: &RequestRecord, outcome: Outcome) -> Outcome {
+    if outcome == Outcome::EpochStale && crate::effect::acts_outside(ctx, held) {
+        return Outcome::OutcomeUnknown { reason: None };
+    }
+    outcome
+}
+/// The status of `result`, which came in `space`, as whoever reads it here is told.
+pub(crate) fn told(ctx: &Ctx<'_>, space: SpaceId, result: &ResultPayload) -> Result<ResultStatus> {
+    let status = result.status.clone();
+    Ok(match load(ctx.tx, space, result.request)? {
+        Some(held) => ended(ctx, &held, status),
+        None => status,
+    })
+}
+/// The same of a result.
+fn ended(ctx: &Ctx<'_>, held: &RequestRecord, status: ResultStatus) -> ResultStatus {
+    match status {
+        ResultStatus::Failed(outcome) => ResultStatus::Failed(became(ctx, held, outcome)),
+        ResultStatus::Completed => status,
+    }
+}
+
 /// Close a request by a result that passed [`check_result`], along `rtk-delivery`'s request
 /// machine (submitted → operationally closed).
 pub(crate) fn close(
-    tx: &Tx<'_>,
+    ctx: &Ctx<'_>,
     header: &PublicHeader,
     payload: &ResultPayload,
     message: MessageRef,
     at: Timestamp,
 ) -> Result<()> {
+    let tx = ctx.tx;
     check_result(tx, header, payload, message)?;
     let mut held = require(tx, header.space, payload.request)?;
     if held.result.is_some() {
@@ -393,12 +421,13 @@ pub(crate) fn close(
     if state != RequestState::OperationallyClosed {
         return Err(SdkError::Outcome(Outcome::PolicyDenied));
     }
-    lifecycle.record_outcome(match &payload.status {
+    let status = ended(ctx, &held, payload.status.clone());
+    lifecycle.record_outcome(match &status {
         ResultStatus::Completed => Outcome::DurablyQueued,
         ResultStatus::Failed(outcome) => outcome.clone(),
     })?;
     tx.put("request-lifecycle", &lifecycle_key, &lifecycle)?;
     crate::request_close::changed(tx, held.space, held.request_id())?;
-    held.result = Some((payload.status.clone(), message));
+    held.result = Some((status, message));
     store(tx, &held)
 }
