@@ -569,10 +569,14 @@ pub(crate) fn retired(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(fresh::RETIRED, space.as_bytes())
 }
 
+pub(crate) fn frozen(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    tx.exists(fresh::FROZEN, space.as_bytes())
+}
+
 /// Maintenance may prepare new work only for an installed route. The
 /// candidate connection exists earlier, while it verifies installation.
 pub(crate) fn maintains(tx: &Tx<'_>, only: Option<SpaceId>, space: SpaceId) -> Result<bool> {
-    if retired(tx, space)? {
+    if frozen(tx, space)? {
         return Ok(false);
     }
     Ok(match only {
@@ -592,6 +596,12 @@ impl Route {
     pub fn load(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<(Self, VerifyingKey)> {
         let mut moved = std::collections::BTreeSet::new();
         moved.extend(crate::pair_service::space(ctx.tx)?);
+        for (id, ()) in ctx.tx.scan::<()>(fresh::FROZEN, &[])? {
+            moved.insert(SpaceId::from_bytes(crate::store::exact(
+                &id,
+                "frozen space",
+            )?));
+        }
         for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
             moved.insert(active.plan.statement.space);
             moved.insert(active.plan.destination);
@@ -656,7 +666,7 @@ fn route_key(tx: &Tx<'_>, proposal: &Proposal) -> Result<Option<VerifyingKey>> {
 }
 
 pub(crate) fn candidate(tx: &Tx<'_>, space: SpaceId) -> Result<VerifyingKey> {
-    if retired(tx, space)? {
+    if frozen(tx, space)? {
         return Err(Outcome::Fenced.into());
     }
     if let Some(p) = tx.get::<Proposal>(APPROVED, space.as_bytes())? {

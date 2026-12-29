@@ -24,6 +24,13 @@ use std::collections::BTreeSet;
 const REVIEW: &str = "fresh-appointment-review";
 const SIGNED: &str = "fresh-appointment-vote";
 const CERTIFIED: &str = "fresh-appointment";
+pub(super) const FROZEN: &str = "fresh-source-frozen";
+
+fn freeze(ctx: &Ctx<'_>, source: SpaceId) -> Result<()> {
+    ctx.tx.put(FROZEN, source.as_bytes(), &())?;
+    ctx.inner.route_change.send_replace(());
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct Review {
@@ -391,6 +398,7 @@ impl Endpoint {
                 },
             )?;
             ctx.tx.delete(REVIEW, id.as_bytes())?;
+            freeze(ctx, source)?;
             ctx.next_generation()?;
             Ok(())
         })
@@ -448,6 +456,7 @@ impl Endpoint {
                 }
             }
             ctx.tx.put(CERTIFIED, source.as_bytes(), &certificate)?;
+            freeze(ctx, source)?;
             ctx.next_generation()?;
             Ok((plan, certificate))
         })
@@ -751,6 +760,7 @@ impl Endpoint {
             ctx.tx
                 .put(AGREED, plan.destination.as_bytes(), &agreement)?;
             ctx.tx.delete(JOIN_REVIEW, id.as_bytes())?;
+            freeze(ctx, plan.statement.space)?;
             ctx.next_generation()?;
             Ok(())
         })

@@ -1258,6 +1258,14 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
     let Some(record) = space::find(ctx.tx, statement.space)? else {
         return Err(SdkError::Outcome(Outcome::NotFound));
     };
+    // A session can outlive the vote. Preserve the signed evidence outside
+    // the ordered buffer, including notices and replies to earlier sends.
+    if crate::succession::frozen(ctx.tx, statement.space)? {
+        let evidence = item.annotation();
+        let key = rtk_proto::tagged_digest("ratatoskr.succession.late/1", evidence)?;
+        ctx.tx.put("succession-late", &key, evidence)?;
+        return Ok(Taken::Held);
+    }
     if statement.seq <= record.cursor {
         again(ctx, item.annotation())?;
         // The broker's acceptance of this device's own entry at a position already applied: the
