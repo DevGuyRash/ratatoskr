@@ -88,6 +88,19 @@ pub enum ConsentSubject {
     PeerBelow(rtk_types::EnforcementClass),
     /// A space with less confidentiality than required.
     LabelBelow(rtk_types::ConfidentialityLabel),
+    /// A secret delivery. All specified conditions must match the same use.
+    Secret {
+        /// Creator or relayer.
+        principal: Option<PrincipalId>,
+        /// S2 when true, S1 when false.
+        sealed: Option<bool>,
+        /// An onward transfer rather than the original offer.
+        relay: Option<bool>,
+        /// Exact authorized use class.
+        class: Option<rtk_types::UseClass>,
+        /// Exact use name.
+        name: Option<String>,
+    },
     /// An operation requested by a particular principal or by anyone.
     Operation {
         /// Registry name, matched exactly.
@@ -206,6 +219,9 @@ impl ConsentRule {
             return Err(ProtoError::Invalid(
                 "consent rule: expected a space posture restriction",
             ));
+        }
+        if matches!(subject, ConsentSubject::Secret { .. }) && action != ConsentAction::Secrets {
+            return Err(ProtoError::Invalid("consent rule: secret requires secrets"));
         }
         if let ConsentSubject::Operation { name, .. } = &subject
             && (action != ConsentAction::Dispatch || name.trim().is_empty())

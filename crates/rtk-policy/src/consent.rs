@@ -123,6 +123,10 @@ pub struct ConsentWorld {
     pub secret_class: Option<String>,
     /// Whether the requested secret use is contained (`env`, `file`, or `stdin`).
     pub secret_contained: bool,
+    /// One use under consideration. Every use must be accepted.
+    pub secret_use: Option<(String, rtk_types::UseClass)>,
+    /// Whether the offer or delivery is a relay.
+    pub relayed: bool,
     /// Whether the sender and recipient share a space for secret defaults.
     pub shared_space: bool,
     /// Rights held by the sender for admission decisions.
@@ -615,7 +619,7 @@ pub fn ruled_consent(
         }
         if principal_kind == PrincipalKind::Agent
             && rule.decision() == ConsentDecision::Allow
-            && action == ConsentAction::Dispatch
+            && matches!(action, ConsentAction::Dispatch | ConsentAction::Secrets)
             && !default_consent(action, principal_kind, world, policy).is_allow()
         {
             continue;
@@ -879,6 +883,28 @@ fn subject_matches(subject: &ConsentSubject, world: &ConsentWorld) -> bool {
         ConsentSubject::Anyone => true,
         ConsentSubject::ViaBridge => world.via_bridge,
         ConsentSubject::Unknown => world.unknown_sender || world.sender.is_none(),
+        ConsentSubject::Secret {
+            principal,
+            sealed,
+            relay,
+            class,
+            name,
+        } => {
+            principal.is_none_or(|p| world.sender == Some(p))
+                && sealed.is_none_or(|yes| {
+                    world.secret_class.as_deref() == Some(if yes { "S2" } else { "S1" })
+                })
+                && relay.is_none_or(|yes| world.relayed == yes)
+                && class.is_none_or(|c| {
+                    world
+                        .secret_use
+                        .as_ref()
+                        .is_some_and(|(_, used)| c == *used)
+                })
+                && name
+                    .as_ref()
+                    .is_none_or(|n| world.secret_use.as_ref().is_some_and(|(used, _)| n == used))
+        }
         ConsentSubject::Operation { name, principal } => {
             world.operation.as_ref() == Some(name)
                 && principal.is_none_or(|p| world.sender == Some(p))
@@ -906,6 +932,31 @@ pub fn format_subject(subject: &ConsentSubject) -> String {
         ConsentSubject::Anyone => "anyone".to_owned(),
         ConsentSubject::ViaBridge => "via-bridge".to_owned(),
         ConsentSubject::Unknown => "unknown".to_owned(),
+        ConsentSubject::Secret {
+            principal,
+            sealed,
+            relay,
+            class,
+            name,
+        } => {
+            let mut text = String::from("secrets");
+            if let Some(p) = principal {
+                text.push_str(&format!(" from {p}"));
+            }
+            if let Some(yes) = sealed {
+                text.push_str(if *yes { " S2" } else { " S1" });
+            }
+            if let Some(yes) = relay {
+                text.push_str(if *yes { " relayed" } else { " direct" });
+            }
+            if let Some(class) = class {
+                text.push_str(&format!(" {class}"));
+            }
+            if let Some(name) = name {
+                text.push_str(&format!(" use {name:?}"));
+            }
+            text
+        }
         ConsentSubject::Operation { name, principal } => format!(
             "operation {name:?} from {}",
             principal.map_or_else(|| "anyone".into(), |p| p.to_string())
@@ -1639,7 +1690,7 @@ fn subject_narrows(old: &ConsentSubject, new: &ConsentSubject) -> bool {
     match old {
         ConsentSubject::Anyone => true,
         ConsentSubject::Principal(p) => {
-            matches!(new, ConsentSubject::Operation { principal: Some(sender), .. } if p == sender)
+            matches!(new, ConsentSubject::Operation { principal: Some(sender), .. } | ConsentSubject::Secret { principal: Some(sender), .. } if p == sender)
         }
         ConsentSubject::Unknown => matches!(new, ConsentSubject::Unknown),
         _ => false,

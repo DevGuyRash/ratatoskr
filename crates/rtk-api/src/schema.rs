@@ -862,6 +862,13 @@ enum ConsentSubjectSchema {
     DestinationOutside(std::collections::BTreeSet<String>),
     PeerBelow(Via<EnforcementClass>),
     LabelBelow(Via<ConfidentialityLabel>),
+    Secret {
+        principal: Option<Via<PrincipalId>>,
+        sealed: Option<bool>,
+        relay: Option<bool>,
+        class: Option<Via<UseClass>>,
+        name: Option<String>,
+    },
     Operation {
         name: String,
         principal: Option<Via<PrincipalId>>,

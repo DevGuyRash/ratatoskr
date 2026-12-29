@@ -146,6 +146,8 @@ A tighter rule applies before the next dispatch, even if the daemon has prepared
 
 For agents, `operations` under `[consent]` in `daemon.toml` and the operations you provision for extensions set the maximum set of requests the agent can accept. A blanket controller approval cannot expand that set. To refuse one operation from one sender, use `"action":"dispatch"` and `"subject":{"operation":{"name":"send","principal":"PRINCIPAL"}}` in an `add-deny` change. Omit `principal` to cover every sender.
 
+To decline relays from a principal while still receiving direct offers, use `"action":"secrets"` and `"subject":{"secret":{"principal":"PRINCIPAL","relay":true}}`. You can combine this with `"sealed":true` for S2 (`false` for S1), a use `name`, and a `class` such as `"MRA-3"` or `"veiled"`. Each use must pass. For agents, contained S2 uses require the operator to list the sender in `contained_secrets_from`. The recipient checks both creator and relayer before accepting a relay.
+
 ### Stop sending when a space changes
 
 Use `rtk consent ls` to check your rules. To refuse spaces that allow notices, use the current version in place of 1 in `rtk consent narrow --args '{"base_version":1,"changes":[{"kind":"add-deny","action":"space-posture","scope":"global","subject":"notify-allowed"}]}'`. Use `"peer-notify"` instead to refuse only when another member has a notice registration.
