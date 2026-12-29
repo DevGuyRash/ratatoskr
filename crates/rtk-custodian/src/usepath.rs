@@ -331,7 +331,7 @@ impl Custodian {
             Err(e) => {
                 tracing::debug!(outcome = %e.outcome, reason = e.reason, "secret use refused");
                 let ledger = self
-                    .record_refusal(&call, e.outcome.clone())
+                    .record_refusal(&call.passport, e.outcome.clone(), false)
                     .await
                     .ok()
                     .flatten();
@@ -340,13 +340,29 @@ impl Custodian {
         }
     }
 
+    pub(crate) async fn record_denial(
+        &self,
+        passport: &Signed<UseRequest>,
+    ) -> Result<Signed<UseLedgerEntry>> {
+        let request = &passport.statement;
+        if !request.parameters.is_empty() || request.effect != UseEffect::Internal {
+            return Err(Error::malformed(
+                "a refusal cannot carry an effect or parameters",
+            ));
+        }
+        self.record_refusal(passport, outside().outcome, true)
+            .await?
+            .ok_or_else(|| Error::denied("refused use has no authenticated caller or handle"))
+    }
+
     async fn record_refusal(
         &self,
-        call: &UseCall,
+        passport: &Signed<UseRequest>,
         outcome: Outcome,
+        gate_refused: bool,
     ) -> Result<Option<Signed<UseLedgerEntry>>> {
-        let request = &call.passport.statement;
-        if call.passport.verify(&request.cell_key).is_err() {
+        let request = &passport.statement;
+        if passport.verify(&request.cell_key).is_err() {
             return Ok(None);
         }
         self.transact(|txn, durable| {
@@ -358,31 +374,43 @@ impl Custodian {
             else {
                 return Ok(None);
             };
+            if gate_refused {
+                let now = self.now();
+                txn.passports_mut().redeem(
+                    passport,
+                    &attestation(cell, now),
+                    cell.principal,
+                    request.request_id,
+                    now,
+                )?;
+            }
             let Some(record) = txn.handle(&request.handle) else {
                 return Ok(None);
             };
-            let clause = record.bundle.policy.clause(&request.use_name).ok();
-            let entry = UseLedgerEntry {
-                readers: crate::state::ledger_readers(&record.bundle.policy),
-                scope: Some(record.scope(cell.principal)),
-                seq: 0,
-                use_class: clause.map(|clause| clause.class),
-                handle: request.handle,
-                event: LedgerEvent::Use,
-                use_name: clause.map_or("unknown-use", |c| c.name.as_str()).to_owned(),
-                destination: clause
-                    .map(|c| destination_label(&c.destination))
-                    .unwrap_or_default(),
-                stamp: None,
-                at: self.now(),
-                outcome: Some(outcome.clone()),
-                reveal_equivalent: clause
-                    .is_some_and(|c| c.class == UseClass::Mediated(MraClass::Mra4)),
-                echo_detected: false,
-                attempt: bound(request).map(|b| b.attempt),
-                on_behalf_of: request.on_behalf_of,
-            };
-            txn.record(&self.inner.keys, entry).map(Some)
+            if gate_refused
+                && (record.space != request.space
+                    || !record
+                        .bundle
+                        .policy
+                        .recipients
+                        .iter()
+                        .any(|r| r.principal == cell.principal))
+            {
+                return Err(Error::denied("refusal for another recipient or space"));
+            }
+            let mut entry = record.refusal(
+                cell.principal,
+                &request.use_name,
+                outcome.clone(),
+                self.now(),
+            );
+            entry.attempt = bound(request).map(|b| b.attempt);
+            entry.on_behalf_of = request.on_behalf_of;
+            let signed = txn.record(&self.inner.keys, entry)?;
+            if gate_refused {
+                txn.put_unposted(signed.statement.seq, cell.principal);
+            }
+            Ok(Some(signed))
         })
         .await
     }
@@ -399,7 +427,7 @@ impl Custodian {
             }
             Err(e) => {
                 let ledger = self
-                    .record_refusal(&call, e.outcome.clone())
+                    .record_refusal(&call.passport, e.outcome.clone(), false)
                     .await
                     .ok()
                     .flatten();
@@ -2801,6 +2829,35 @@ impl Custodian {
 }
 
 impl HandleRecord {
+    pub(crate) fn refusal(
+        &self,
+        principal: rtk_types::PrincipalId,
+        name: &str,
+        outcome: Outcome,
+        now: Timestamp,
+    ) -> UseLedgerEntry {
+        let clause = self.bundle.policy.clause(name).ok();
+        UseLedgerEntry {
+            readers: crate::state::ledger_readers(&self.bundle.policy),
+            scope: Some(self.scope(principal)),
+            seq: 0,
+            use_class: clause.map(|clause| clause.class),
+            handle: self.bundle.policy.handle,
+            event: LedgerEvent::Use,
+            use_name: clause.map_or("unknown-use", |c| c.name.as_str()).to_owned(),
+            destination: clause
+                .map(|c| destination_label(&c.destination))
+                .unwrap_or_default(),
+            stamp: None,
+            at: now,
+            outcome: Some(outcome),
+            reveal_equivalent: clause
+                .is_some_and(|c| c.class == UseClass::Mediated(MraClass::Mra4)),
+            echo_detected: false,
+            attempt: None,
+            on_behalf_of: None,
+        }
+    }
     /// The spend register as this custodian verified it so far, or an unread one.
     pub(crate) fn register(&self) -> Result<rtk_secrets::sealed_register::SealedSpendLog> {
         Ok(match &self.spend {

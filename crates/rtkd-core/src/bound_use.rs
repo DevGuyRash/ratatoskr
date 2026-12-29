@@ -212,6 +212,31 @@ impl BoundUses {
         }
     }
 
+    /// Record a policy refusal without ever giving the custodian a performable request.
+    pub(crate) async fn record_denial(
+        &self,
+        context: &DispatchContext,
+        gate: &impl UseGate,
+        record: &secret_state::Usable,
+        name: &str,
+        request_id: rtk_types::RequestId,
+        behalf: Option<rtk_types::PrincipalId>,
+    ) -> Result<()> {
+        let runtime = context.endpoint()?;
+        let handle = record.policy.handle;
+        self.hold(gate, handle, record).await?;
+        rtk_sdk::secret_driver::bound::record_denial(
+            runtime.endpoint(),
+            &crate::secret_register::Transport(gate),
+            record.gift,
+            name,
+            request_id,
+            behalf,
+        )
+        .await
+        .map_err(crate::ops::domain)
+    }
+
     /// The signed call for one use of the clause `name` of the secret `handle`, with the
     /// adapter's parameters in their RCE encoding, and the secret's record. `behalf` is this
     /// endpoint's own delegate that asked for it, which the use ledger names.
@@ -231,12 +256,16 @@ impl BoundUses {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
         let record = usable(context, handle).await?;
-        let clause: &UseClause = record
-            .policy
-            .uses
-            .iter()
-            .find(|clause| clause.name == name)
-            .ok_or_else(|| Error::denied("credential has no such use"))?;
+        let Some(clause) = record.policy.uses.iter().find(|clause| clause.name == name) else {
+            let request = space.map(|(_, request)| request).unwrap_or_else(|| {
+                let mut id = [0; 16];
+                rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
+                rtk_types::RequestId::from_bytes(id)
+            });
+            self.record_denial(context, gate, &record, name, request, behalf)
+                .await?;
+            return Err(Error::denied("credential has no such use"));
+        };
         secret_state::require_bound(
             runtime.enrolls_as(),
             matches!(clause.form, rtk_secrets::policy::UseForm::Bound { .. }),

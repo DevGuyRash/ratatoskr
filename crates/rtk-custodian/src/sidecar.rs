@@ -42,6 +42,14 @@ pub struct HttpOutput {
     pub body: Vec<u8>,
 }
 
+/// Check a contained call before submitting its effect. Admission repeats this in custody.
+pub fn check_request(content: &[u8], clause: &UseClause) -> Result<()> {
+    ContainedPlan::decode(content, clause)?
+        .admission()
+        .check(&clause.form)?;
+    Ok(())
+}
+
 pub(crate) struct ContainedPlan {
     pub request: HttpUse,
     pub form: ContainedForm,

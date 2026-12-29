@@ -810,6 +810,8 @@ pub enum GateCall {
         uses: Vec<rtk_secrets::policy::UseClause>,
         evidence: rtk_secrets::custody::CapabilityEvidence,
     },
+    /// A gate refused the request before journaling. No token, parameters or effect.
+    RecordDenial(Box<Signed<UseRequest>>),
 }
 impl GateCall {
     /// Whether this call puts a value into the custodian's care or uses one there, for which a
