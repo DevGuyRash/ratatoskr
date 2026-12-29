@@ -149,6 +149,40 @@ fn only_a_witnessed_package_under_the_reviewed_genesis_reaches_disk() {
     assert_eq!(std::fs::read(path("verified")).unwrap(), b"public package");
     assert!(!run(&config, &record, &package.artifact).status.success());
 
+    // The same signed pool is the deployment default of the packaged server.
+    let channels = path("share/ratatoskr/channels");
+    std::fs::create_dir_all(&channels).unwrap();
+    std::fs::create_dir(path("bin")).unwrap();
+    let program = path("bin").join(binary.file_name().unwrap());
+    std::fs::copy(&binary, &program).unwrap();
+    let channel = channels.join("rtkd.rce");
+    let server = path("server");
+    let init = || {
+        std::process::Command::new(&program)
+            .args(["server", "init", "--dir"])
+            .arg(&server)
+            .args(["--domain", "example.org", "--address", "127.0.0.1:443"])
+            .args(["--operator", "Example Org", "--jurisdiction", "NL"])
+            .args(["--infrastructure", "our own rack"])
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&channel, rtk_codec::to_vec(&bad).unwrap()).unwrap();
+    assert!(!init().status.success());
+    assert!(!server.exists());
+    std::fs::write(&channel, rtk_codec::to_vec(&config).unwrap()).unwrap();
+    let initialized = init();
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    let layout = rtkd_core::server::Layout::new(&server).unwrap();
+    let selected = layout.read_connection().unwrap().kt.witnesses;
+    assert_eq!(selected.k, config.trust.witnesses.k);
+    assert_eq!(selected.witnesses, config.trust.witnesses.witnesses);
+    selected.validate_pins().unwrap();
+
     // A real list change, logged under the old quorum. The package that follows it
     // needs the newcomer to reach quorum. Only the signed review varies across attempts.
     std::fs::remove_file(path("verified")).unwrap();
