@@ -4669,5 +4669,19 @@ async fn spending_on_own_request_requires_current_right_and_class_even_at_provid
         .await
         .unwrap();
     assert_eq!((view.headroom, view.reserved, view.disputed), (100, 0, 0));
+    let qualified = team
+        .pki
+        .posture(endpoint, 2, rtk_types::EnforcementClass::X1)
+        .await;
+    endpoint.record_posture(qualified).await.unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(second))
+            .await
+            .unwrap()
+            .reserved,
+        18
+    );
+    endpoint.begin_provider_usage(ledger, second).await.unwrap();
     team.close().await;
 }

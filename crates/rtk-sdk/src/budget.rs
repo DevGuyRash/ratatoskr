@@ -76,13 +76,21 @@ pub(crate) fn admit_claim(
         return Err(Outcome::PolicyDenied.into());
     }
     crate::identity_journal::require_high_risk(ctx)?;
-    spend(ctx, record, ctx.principal()?, Some(thread), &claim.ledger)
+    spend(
+        ctx,
+        record,
+        ctx.principal()?,
+        Some(ctx.inner.device),
+        Some(thread),
+        &claim.ledger,
+    )
 }
 
 pub(crate) fn spend(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
     principal: rtk_types::PrincipalId,
+    device: Option<rtk_types::DeviceId>,
     thread: Option<rtk_types::ThreadId>,
     ledger: &str,
 ) -> Result<()> {
@@ -96,6 +104,7 @@ pub(crate) fn spend(
         principal,
         &operation,
         rtk_policy::Boundary::BudgetReservation,
+        device,
     )?;
     if !decision.allowed {
         return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
@@ -137,7 +146,14 @@ pub(crate) fn check(
     )? {
         return Err(Outcome::PolicyDenied.into());
     }
-    spend(ctx, record, sender, Some(header.thread), &claim.ledger)?;
+    spend(
+        ctx,
+        record,
+        sender,
+        Some(header.sender_device),
+        Some(header.thread),
+        &claim.ledger,
+    )?;
     let r = proof(ctx, signed, annotation, deadline)?.ok_or(Outcome::PolicyInputStale)?;
     if r.commitment != header.content_commitment
         || r.space != record.space

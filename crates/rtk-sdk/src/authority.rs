@@ -502,9 +502,25 @@ pub(crate) fn decide(
     principal: PrincipalId,
     operation: &OperationRequest,
     boundary: Boundary,
+    device: Option<DeviceId>,
 ) -> Result<rtk_policy::AuthorizationDecision> {
     let rules = rules_of(record, principal).unwrap_or_default();
-    let member = rules.member.as_ref();
+    let declared = if let Some(device) = device {
+        let actual = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
+            .filter(|posture| posture.principal == principal)
+            .map(|posture| posture.declaration);
+        if rules
+            .member
+            .as_ref()
+            .is_some_and(|expected| Some(expected) != actual.as_ref())
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        actual
+    } else {
+        rules.member.clone()
+    };
+    let member = declared.as_ref();
     let mut rights = record.policy.rights_at(principal, ctx.now);
     // A guest's `send` is in the threads its link names (§13.5).
     if operation.op == "send"
@@ -527,7 +543,10 @@ pub(crate) fn decide(
             inherited: &InheritedConstraints::new(constraints_on(record, principal, ctx.now)),
             restrictions: &restrictions_on(ctx, record, principal, boundary)?,
             member,
-            space_minimums: Some(&rules.minimums),
+            // The broker projection is per principal. Device floors apply at the
+            // endpoint before sending and on receipt, for the actual spending device.
+            space_minimums: (device.is_some() || !matches!(boundary, Boundary::BudgetReservation))
+                .then_some(&rules.minimums),
             consent: None,
             revoked: rules.revoked,
             boundary,
@@ -618,6 +637,7 @@ impl Endpoint {
                         principal,
                         &action.request(space),
                         Boundary::Dispatch,
+                        None,
                     )?;
                     Some((
                         action.operation,

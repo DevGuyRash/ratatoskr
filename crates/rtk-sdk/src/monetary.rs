@@ -231,6 +231,7 @@ fn authorize_spend(
         ctx,
         &record,
         principal,
+        Some(ctx.inner.device),
         Some(held.header.statement.thread),
         &data_encoding::HEXLOWER.encode(&ledger.0),
     )
@@ -500,6 +501,9 @@ impl Endpoint {
                     prices,
                 } => {
                     let state = load(ctx, ledger)?;
+                    if state.control() != rtk_delivery::CredentialControl::Controlled {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
                     let key = tariff_key(ledger, &model)?;
                     let facts = rtk_labels::ConfigFacts {
                         strict_budget: !state.advisory(),
