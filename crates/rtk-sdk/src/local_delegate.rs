@@ -202,6 +202,40 @@ fn capability(
 }
 
 impl Endpoint {
+    /// A gateway journals this one use under its own key for an authenticated GD.
+    /// Its bearer is never upgraded or handed the internal capability (§12.5, §13.5).
+    #[cfg(feature = "gateway")]
+    pub(crate) async fn gateway_use_request(
+        &self,
+        principal: PrincipalId,
+        scope: DelegateScope,
+        handle: SecretHandleId,
+        request: RequestId,
+    ) -> Result<DelegatedEndpoint> {
+        let context = self
+            .run(move |ctx| {
+                if !scope.secrets.contains(&handle) {
+                    return Err(Outcome::NotFound.into());
+                }
+                check_scope(ctx, &scope)?;
+                let delegate = LocalDelegate {
+                    principal,
+                    holder: ctx.inner.keys().verifying_key(),
+                    class: DelegateClass::Gd,
+                    scope,
+                    created: ctx.now,
+                    ended: None,
+                };
+                let token = capability(ctx, &delegate, secret_use_rights()?)?;
+                let mut context =
+                    DelegateContext::new(principal, token, delegate.holder, false, request);
+                context.gateway_use = true;
+                Ok(context)
+            })
+            .await?;
+        Ok(self.delegate(context))
+    }
+
     /// Record a delegate of `class` that signs with `holder`.
     pub async fn create_local_delegate(
         &self,

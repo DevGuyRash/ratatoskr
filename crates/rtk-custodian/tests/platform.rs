@@ -3406,6 +3406,15 @@ async fn a_discord_session_that_cannot_resume_is_started_again() {
         };
         let ended = read(&gateway.use_socket(&dead).await);
         assert_eq!(ended["invalid_session"], true);
+        // A late retirement through an older generation cannot close this generation's session.
+        gateway
+            .custodian
+            .retire(
+                gateway.policy.handle,
+                rtk_types::Generation(gateway.policy.generation.0 - 1),
+            )
+            .await
+            .unwrap();
         let fresh = read(&gateway.use_socket(&Gateway::receive()).await);
         assert_eq!(fresh["cursor"], json!({"session":"session-2","sequence":1}));
     };

@@ -45,19 +45,15 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 crate::derivation::author_summary_consent(ctx, source, held.sender, &body)?;
+                let class = crate::space_management::source_class(ctx.tx, &record, &held)?;
                 let prior = TaintLineage {
                     derived_from: body.lineage.derived_from.clone(),
                     trust_floor: body.lineage.trust_floor,
-                    retention: held.header.statement.retention_class,
-                    burn: held.header.statement.burn_class.triggers.clone(),
+                    retention: class.retention,
+                    burn: class.burn.triggers.clone(),
                 };
                 lineage.push((source, prior));
-                classes.push(rtk_retention::derivatives::SourceClass {
-                    source,
-                    sequenced_at: held.annotation.statement.delivered_at,
-                    burn: held.header.statement.burn_class,
-                    retention: held.header.statement.retention_class,
-                });
+                classes.push(class);
             }
             let mut lineage = rtk_delivery::derive_summary(
                 &lineage,
