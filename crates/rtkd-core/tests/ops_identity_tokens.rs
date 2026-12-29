@@ -873,6 +873,19 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
             .contains(&bob.runtime.principal())
     );
     assert!(b.body(a.sent_ref(id).await.unwrap()).await.is_err());
+    let explained = complete(
+        bob.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Consent(bob.runtime.principal()),
+            diagram: false,
+        })
+        .await,
+    );
+    assert!(
+        explained.detail.unwrap()["consent"]["non_waivable"]
+            .as_str()
+            .unwrap()
+            .contains("already removed")
+    );
     alice.close().await;
     bob.close().await;
 }

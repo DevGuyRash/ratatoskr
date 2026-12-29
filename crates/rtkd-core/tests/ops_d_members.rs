@@ -1301,6 +1301,20 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         "unknown"
     );
     assert!(consent.detail.as_ref().unwrap()["consent"]["published"].is_null());
+    let duties = &consent.detail.as_ref().unwrap()["consent"]["non_waivable"];
+    let duties = duties.as_str().unwrap();
+    for duty in [
+        "andon",
+        "cancel",
+        "revocation",
+        "removal",
+        "space:admin",
+        "audit",
+        "envelope",
+        "rtk space leave",
+    ] {
+        assert!(duties.contains(duty), "{duties}");
+    }
     assert!(preview.advisory && preview.cached_only);
     assert_ne!(preview.snapshot.0, [0; 32]);
     assert_eq!(preview.recipients.len(), 2);
