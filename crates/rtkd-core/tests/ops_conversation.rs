@@ -237,6 +237,43 @@ async fn a_send_does_not_wait_for_a_server_that_is_away() {
     assert!(begun.elapsed() < Duration::from_secs(2));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_request_keeps_its_receipt_after_membership_changes() {
+    let p = Pair::new().await;
+    p.role(0, "reviewers", &[], vec![p.principal(1)]).await;
+    let mut input = RequestSubmitRequest {
+        role: Some(RoleAddress {
+            name: "reviewers".into(),
+            multicast: false,
+        }),
+        targets: vec![],
+        space: p.space,
+        thread: p.main,
+        independently_reproducible_evidence: false,
+        request: RequestId::from_bytes([71; 16]),
+        operation: "send".into(),
+        args: serde_json::json!({"text":"review"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: p.fixture.members[0]
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(5)),
+        wake: WakeLevel::Normal,
+        idempotency_key: RequestId::from_bytes([72; 16]),
+    };
+    let sent = completed(p.alice.call::<ops::RequestSubmit>(&input).await);
+    assert_eq!(sent.wake.as_ref().unwrap().granted, WakeLevel::Normal);
+    p.role(1, "reviewers", &[], vec![p.principal(0)]).await;
+    let replay = completed(p.alice.call::<ops::RequestSubmit>(&input).await);
+    assert_eq!(replay.wake, sent.wake);
+    input.role.as_mut().unwrap().multicast = true;
+    assert_eq!(
+        outcome(p.alice.call::<ops::RequestSubmit>(&input).await),
+        Outcome::CasConflict
+    );
+}
+
 /// §6.8: a role mention addresses the holders of the role's current version; a holder that does
 /// not follow the thread is `valid, not delivered`, and the sender is handed the subscription to
 /// offer; the member sees the offer and settles it.
