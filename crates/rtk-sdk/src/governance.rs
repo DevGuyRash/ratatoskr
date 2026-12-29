@@ -2477,7 +2477,7 @@ pub(crate) fn highest_narrowing(ctx: &Ctx<'_>, principal: PrincipalId) -> Result
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Narrowing {
     pub(crate) seq: Seq,
-    device: DeviceId,
+    pub(crate) device: DeviceId,
     key: VerifyingKey,
     signed: Signed<ConsentManifest>,
 }
@@ -2486,6 +2486,21 @@ pub(crate) struct Narrowing {
 // drafts, membership changes and missing controls. It also bounds the cost of rule pairing.
 const MAX_NARROWING: usize = 16 * 1024;
 const NARROWING_SOURCE: &str = "derivative-narrowing-source";
+
+/// A position is useful for recovery even after this device has been let in again.
+/// It can only name the signed copy policy, never the control's original body.
+const PUBLISHED: &str = "sequenced-copy-restriction";
+
+pub(crate) fn published(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Narrowing>> {
+    tx.get(PUBLISHED, &seq_key(space, seq))
+}
+
+pub(crate) fn has_narrowing(tx: &Tx<'_>, space: SpaceId, seq: Seq, gap: &crate::missed::MissingRestriction) -> Result<bool> {
+    match published(tx, space, seq)? {
+        Some(held) => held.answers(space, gap),
+        None => Ok(false),
+    }
+}
 
 fn branch(space: SpaceId, author: PrincipalId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), author.as_bytes(), device.as_bytes()].concat()
@@ -2522,6 +2537,7 @@ impl Narrowing {
         if !self.verified(tx, space)? {
             return Err(Outcome::HeaderMismatch.into());
         }
+        tx.put(PUBLISHED, &seq_key(space, self.seq), self)?;
         let author = self.signed.statement.principal;
         let mut key = branch(space, author, self.device);
         let prior = narrowings(tx, space, &key)?;

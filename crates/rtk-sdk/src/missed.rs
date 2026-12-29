@@ -76,8 +76,7 @@ const RETURNS: &str = "missed-control-returns";
 const BACK: &str = "missed-control-back";
 /// When this device last handed a copy to another, by space, position and device.
 const GIVEN: &str = "missed-control-given";
-/// Whether the state this device was handed lacks more than it could be told, by space, and whether a
-/// holder that lacks nothing stated the same state since.
+/// Whether the state this device was handed lacks more than it could be told, by space.
 const MORE: &str = "missed-control-more";
 /// Before which position a request has to be asked again, by space. It only grows, and outlasts what
 /// was missing: a return ends the gaps and tells this device nothing of what they said.
@@ -107,6 +106,127 @@ const ANSWERING: u32 = 3;
 /// A device whose questions stay unanswered asks less and less often: those who know may be gone.
 pub(crate) fn patience(asked: u32) -> DurationMs {
     DurationMs::from_millis(PATIENCE.as_millis() << asked.saturating_sub(1).min(8))
+}
+
+/// Copy policy is independent of the authority snapshot (§12.9). A missing control can
+/// still have restricted the sender's own messages even after all the holders agreed.
+const MISSING_RESTRICTION: &str = "missing-derivative-restriction";
+const PAGE: &str = "derivative-restrictions-page";
+const NEXT_PAGE: &str = "missing-derivative-page";
+const PAGE_BYTES: usize = 32 * 1024;
+type Digest = [u8; 32];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MissingRestriction {
+    pub(crate) author: PrincipalId,
+    pub(crate) device: DeviceId,
+    pub(crate) request: rtk_types::RequestId,
+    pub(crate) nonce: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum Entry {
+    Held(crate::governance::Narrowing),
+    Missing(Seq, MissingRestriction),
+}
+
+/// A signed handoff commits to the whole list, including any tail fetched after
+/// admission. The list has no space-wide quota another author can use up.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Page {
+    entries: Vec<Entry>,
+    next: Option<Digest>,
+}
+
+fn page_key(space: SpaceId, digest: Digest) -> Vec<u8> {
+    [space.as_bytes().as_slice(), &digest].concat()
+}
+
+impl Page {
+    fn digest(&self, space: SpaceId) -> Result<Digest> {
+        Ok(rtk_proto::tagged_digest("ratatoskr.sdk.copy-state", &(space, self))?)
+    }
+
+    fn cache(&self, tx: &Tx<'_>, space: SpaceId) -> Result<Digest> {
+        let digest = self.digest(space)?;
+        tx.put(PAGE, &page_key(space, digest), self)?;
+        Ok(digest)
+    }
+
+    pub(crate) fn reference(&self, tx: &Tx<'_>, space: SpaceId) -> Result<Self> {
+        Ok(Self { entries: Vec::new(), next: Some(self.cache(tx, space)?) })
+    }
+
+    /// Every holder at the Add can answer, including after the committer leaves.
+    pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Self> {
+        let mut entries = crate::governance::narrowings(tx, space, space.as_bytes())?
+            .into_iter().map(Entry::Held).collect::<Vec<_>>();
+        for (seq, missing) in missing_restrictions(tx, space)? {
+            entries.push(Entry::Missing(seq, missing));
+        }
+        let mut page = Self { entries: Vec::new(), next: tx.get(NEXT_PAGE, space.as_bytes())? };
+        let mut used = 0;
+        for entry in entries {
+            let size = rtk_codec::to_vec(&entry)?.len();
+            if used + size > PAGE_BYTES {
+                page = page.reference(tx, space)?;
+                used = 0;
+            }
+            used += size;
+            page.entries.push(entry);
+        }
+        Ok(page)
+    }
+
+    pub(crate) fn take(&self, tx: &Tx<'_>, space: SpaceId, through: Seq) -> Result<()> {
+        for entry in &self.entries {
+            match entry {
+                Entry::Held(held) if held.seq < through => held.keep(tx, space)?,
+                Entry::Missing(seq, gap) if *seq < through => {
+                    if !crate::governance::said_anew(tx, space, gap.author, gap.device, *seq)?
+                        && !crate::governance::has_narrowing(tx, space, *seq, gap)?
+                    {
+                        tx.put(MISSING_RESTRICTION, &seq_key(space, *seq), gap)?;
+                    }
+                }
+                _ => return Err(Outcome::HeaderMismatch.into()),
+            }
+        }
+        match self.next {
+            Some(next) => tx.put(NEXT_PAGE, space.as_bytes(), &next),
+            None => tx.delete(NEXT_PAGE, space.as_bytes()),
+        }
+    }
+}
+
+fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, MissingRestriction>> {
+    let mut found = BTreeMap::new();
+    for (key, gap) in tx.scan::<MissingRestriction>(MISSING_RESTRICTION, space.as_bytes())? {
+        let seq = Seq(u64::from_be_bytes(crate::store::exact(&key[16..], "missing restriction")?));
+        if !crate::governance::said_anew(tx, space, gap.author, gap.device, seq)? {
+            found.insert(seq, gap);
+        }
+    }
+    Ok(found)
+}
+
+fn missing_restrictions(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, MissingRestriction>> {
+    let mut found = inherited(tx, space)?;
+    for (seq, gap) in gaps(tx, space)? {
+        if gap.takes_away
+            && let Some(author) = gap.sender
+            && let Some(message) = receive::message(tx, space, seq)?
+        {
+            let header = message.header.statement;
+            let device = header.sender_device;
+            if !crate::governance::said_anew(tx, space, author, device, seq)? {
+                found.insert(seq, MissingRestriction {
+                    author, device, request: header.request_id, nonce: header.idempotency_key.0,
+                });
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// A control this device went on without.
@@ -187,6 +307,10 @@ fn ask_anew(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Question {
     lacks: BTreeSet<Seq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    page: Option<Digest>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    restrictions: BTreeSet<Seq>,
 }
 /// What this device remembers of another that asks it for something. How many are to answer follows
 /// from that, and not from anything the other says.
@@ -237,6 +361,12 @@ impl Asker {
     pub(crate) fn has_one_more(&mut self) {
         self.handed = self.handed.saturating_add(1);
     }
+}
+/// Copy state, sent in place of history for a gap inherited at admission.
+#[derive(Serialize, Deserialize)]
+enum PolicyReply {
+    Page(Page),
+    Restriction(crate::governance::Narrowing),
 }
 /// The original framed plaintext. Only the header held at this position can authenticate it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -328,7 +458,7 @@ pub(crate) fn lacks_key_of(
     let settled = certified.is_some_and(|at| !gaps.range(..at).any(|(_, gap)| unread(gap)));
     let mut earlier = gaps.range(..seq);
     if !settled {
-        return Ok(earlier.next().is_some() || tx.get(MORE, space.as_bytes())? == Some(false));
+        return Ok(earlier.next().is_some() || tx.exists(MORE, space.as_bytes())?);
     }
     for (at, gap) in earlier.filter(|(_, gap)| open(gap)) {
         let sent =
@@ -348,10 +478,7 @@ pub(crate) fn agreed(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<()> {
             tx.put(MISSED, &seq_key(space, seq), &gap)?;
         }
     }
-    if tx.exists(MORE, space.as_bytes())? {
-        tx.put(MORE, space.as_bytes(), &true)?;
-    }
-    Ok(())
+    tx.delete(MORE, space.as_bytes())
 }
 
 /// A holder that lacks nothing stated another state for the start of `epoch` than this device held.
@@ -478,6 +605,11 @@ pub(crate) fn may_have_forbidden_copies(
     author: PrincipalId,
     leaves: bool,
 ) -> Result<bool> {
+    if tx.exists(NEXT_PAGE, space.as_bytes())?
+        || inherited(tx, space)?.values().any(|gap| gap.author == author)
+    {
+        return Ok(true);
+    }
     for (seq, gap) in gaps(tx, space)? {
         let counts = match gap.sender {
             _ if !gap.takes_away => false,
@@ -695,35 +827,17 @@ pub(crate) fn stated(tx: &Tx<'_>, space: SpaceId, epoch: u64) -> Result<Missed> 
     let named = before.by_ref().take(NAMED).collect();
     Ok(Missed {
         named,
-        more: before.next().is_some() || tx.get(MORE, space.as_bytes())? == Some(false),
-    })
-}
-/// What this device lacks although its state is the members' ([`agreed`]), and what may still be a word
-/// of an author about its own, which no digest covers. Where a handover named it, nobody said whose it
-/// is.
-pub(crate) fn settled(tx: &Tx<'_>, space: SpaceId) -> Result<Missed> {
-    let gaps = gaps(tx, space)?;
-    let mut own = gaps
-        .into_iter()
-        .filter(|(_, gap)| gap.agreed && (gap.takes_away || gap.epoch == 0))
-        .map(|(seq, _)| seq);
-    let named = own.by_ref().take(NAMED).collect();
-    Ok(Missed {
-        named,
-        more: own.next().is_some() || tx.get(MORE, space.as_bytes())? == Some(true),
+        more: before.next().is_some() || tx.exists(MORE, space.as_bytes())?,
     })
 }
 /// This device takes the state its committer handed it at `commit`, and what is `handed` as missing in
-/// it, with what the committer lacks although that is [`settled`], a `hole` among that if the committer had one: its newcomer may lack the same stop. What it went
-/// on without in an earlier stay ends, but for what an author took back that this committer lacks as
-/// well, or that its word about an author in `unsettled` does not settle: copies stay held back for
-/// that. `back` says whether it came back because of what it lacked.
+/// it, a `hole` among that if the committer had one: its newcomer may lack the same stop. What it went
+/// on without in an earlier stay ends. `back` says whether it came back because of that.
 pub(crate) fn replace(
     ctx: &Ctx<'_>,
     space: SpaceId,
     commit: Seq,
-    (handed, settled, hole): (&Missed, &Missed, Option<Seq>),
-    unsettled: &BTreeSet<PrincipalId>,
+    (handed, hole): (&Missed, Option<Seq>),
     back: bool,
 ) -> Result<()> {
     // Only one that read everything up to `commit` knows whether it may lack a stop. One that stopped
@@ -733,45 +847,29 @@ pub(crate) fn replace(
         Some((seq, held)) if seq == commit => held,
         _ => true,
     };
-    let mut lacked = gaps(ctx.tx, space)?;
-    lacked.retain(|seq, gap| {
-        let named = [handed, settled]
-            .iter()
-            .any(|of| of.more || of.named.contains(seq));
-        gap.takes_away
-            && gap
-                .sender
-                .is_some_and(|sender| named || unsettled.contains(&sender))
-    });
-    for of in [MISSED, GIVEN, ASKERS] {
+    for of in [MISSED, GIVEN, ASKERS, MISSING_RESTRICTION] {
         ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
     for of in [HOLE, BEFORE, SHARED, SEARCH, BACK] {
         ctx.tx.delete(of, space.as_bytes())?;
     }
-    match handed.more || settled.more {
-        true => ctx.tx.put(MORE, space.as_bytes(), &!handed.more)?,
+    match handed.more {
+        true => ctx.tx.put(MORE, space.as_bytes(), &())?,
         false => ctx.tx.delete(MORE, space.as_bytes())?,
     }
-    let mut named: BTreeSet<Seq> = handed.named.iter().take(NAMED).copied().collect();
-    named.extend(hole);
-    named.extend(lacked.keys());
-    let open = named.clone();
-    named.extend(settled.named.iter().take(NAMED));
-    for seq in named.into_iter().filter(|seq| *seq < commit) {
+    let named = handed.named.iter().take(NAMED).copied();
+    for seq in named.chain(hole).filter(|seq| *seq < commit) {
         let hole = hole == Some(seq);
-        // The header of one that this device lacked itself says whose it is.
-        let own = lacked.get(&seq);
         let gap = Gap {
             epoch: 0,
-            sender: own.and_then(|gap| gap.sender),
-            takes_away: hole || own.is_some(),
+            sender: None,
+            takes_away: hole,
             restricts: hole,
             hole,
             by_sender: true,
             since: ctx.now,
-            overtaken: hole || own.is_none(),
-            agreed: !open.contains(&seq),
+            overtaken: true,
+            agreed: false,
             differs: false,
         };
         ctx.tx.put(MISSED, &seq_key(space, seq), &gap)?;
@@ -825,7 +923,9 @@ pub(crate) fn due(
 ) -> Result<Option<crate::OutboxId>> {
     let space = record.space;
     let mut gaps = gaps(ctx.tx, space)?;
-    if gaps.is_empty() {
+    let page = ctx.tx.get::<Digest>(NEXT_PAGE, space.as_bytes())?;
+    let inherited = inherited(ctx.tx, space)?;
+    if gaps.is_empty() && inherited.is_empty() && page.is_none() {
         return Ok(None);
     }
     if alone {
@@ -834,7 +934,12 @@ pub(crate) fn due(
     }
     // Those that may have been a stop go first: nobody can crowd one out with others.
     let mut wanted = [BTreeSet::new(), BTreeSet::new()];
-    let mut first = Timestamp::from_millis(u64::MAX);
+    wanted[1].extend(inherited.keys().copied());
+    let mut first = if inherited.is_empty() && page.is_none() {
+        Timestamp::from_millis(u64::MAX)
+    } else {
+        ctx.now
+    };
     for (seq, gap) in &mut gaps {
         if gap.agreed && !gap.takes_away {
             continue;
@@ -869,7 +974,7 @@ pub(crate) fn due(
     // Whoever answers counts the questions by the first position they name, so that one stays the same.
     let oldest = wanted.iter().flatten().min().copied();
     let mut lacks: BTreeSet<Seq> = oldest.into_iter().collect();
-    if lacks.is_empty()
+    if (lacks.is_empty() && page.is_none())
         || ctx.now < first
         || asked_at.is_some_and(|at| ctx.now < at.saturating_add(patience(search.asked)))
     {
@@ -889,7 +994,10 @@ pub(crate) fn due(
         }
     }
     ctx.tx.put(SEARCH, space.as_bytes(), &search)?;
-    let body = rtk_codec::to_vec(&Question { lacks })?;
+    // A request for a restriction is never a request for the old message.
+    let restrictions = lacks.iter().filter(|seq| inherited.contains_key(seq)).copied().collect();
+    lacks.retain(|seq| !inherited.contains_key(seq));
+    let body = rtk_codec::to_vec(&Question { lacks, page, restrictions })?;
     outbox::queue(ctx, control(record, QUESTION_CONTROL, body)).map(Some)
 }
 fn control(record: &SpaceRecord, name: &str, body: Vec<u8>) -> Compose {
@@ -898,6 +1006,17 @@ fn control(record: &SpaceRecord, name: &str, body: Vec<u8>) -> Compose {
         body,
     });
     Compose::new(record.space, record.main_thread, payload)
+}
+
+fn reply(ctx: &mut Ctx<'_>, record: &SpaceRecord, sender: PrincipalId, of: &mut Asker, policy: PolicyReply) -> Result<()> {
+    // The first message is at 1. Zero is a policy response, never a log position.
+    let copy = Repair { seq: Seq(0), body: rtk_codec::to_vec(&policy)? };
+    let mut compose = control(record, COPY_CONTROL, rtk_codec::to_vec(&copy)?);
+    compose.audience = Audience::Principals([sender].into());
+    if receive::verdict(outbox::queue(ctx, compose))?.is_ok() {
+        of.has_one_more();
+    }
+    Ok(())
 }
 
 /// `device` of `sender` said what it lacks: hand it what this device holds of that, if it is among
@@ -918,19 +1037,24 @@ pub(crate) fn asked(
     if !record.is_operational() {
         return Ok(());
     }
-    let Some(first) = question.lacks.first() else {
-        return Ok(());
-    };
+    let first = question.lacks.iter().chain(&question.restrictions).min().copied().unwrap_or(Seq(0));
     let asker = [space.as_bytes().as_slice(), device.as_bytes()].concat();
-    let mut of = Asker::asks(ctx.tx.get(ASKERS, &asker)?, *first, ctx.now);
+    let mut of = Asker::asks(ctx.tx.get(ASKERS, &asker)?, first, ctx.now);
     let answers = answers(ctx, &record, sender, of.circle())?;
+    if let Some(digest) = question.page
+        && of.may_have(COPIES)
+        && answers
+        && let Some(page) = ctx.tx.get::<Page>(PAGE, &page_key(space, digest))?
+    {
+        reply(ctx, &record, sender, &mut of, PolicyReply::Page(page))?;
+    }
     let came = crate::acknowledgment::member_since(ctx.tx, space, device)?;
     let mut lacks = Vec::new();
-    for seq in question.lacks {
+    for seq in question.lacks.union(&question.restrictions).copied() {
         let key = [seq_key(space, seq).as_slice(), device.as_bytes()].concat();
         let before: Option<Timestamp> = ctx.tx.get(GIVEN, &key)?;
         // What was sent before a device came is not for it (§7.3).
-        if came.is_none_or(|came| seq > came)
+        if (question.restrictions.contains(&seq) || came.is_none_or(|came| seq > came))
             && before.is_none_or(|at| at > ctx.now || ctx.now >= at.saturating_add(PATIENCE))
         {
             lacks.push((before, seq, key));
@@ -941,6 +1065,15 @@ pub(crate) fn asked(
     for (_, seq, key) in lacks {
         if !of.may_have(COPIES) {
             break;
+        }
+        if question.restrictions.contains(&seq) {
+            if let Some(held) = crate::governance::published(ctx.tx, space, seq)?
+                && (answers || held.device == ctx.inner.device)
+            {
+                reply(ctx, &record, sender, &mut of, PolicyReply::Restriction(held))?;
+                ctx.tx.put(GIVEN, &key, &ctx.now)?;
+            }
+            continue;
         }
         let Some(held) = receive::message(ctx.tx, space, seq)? else {
             continue;
@@ -1031,6 +1164,30 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
     let Repair { seq, body } = rtk_codec::from_slice(bytes)?;
     let key = seq_key(space, seq);
     let record = space::load(ctx.tx, space)?;
+    if seq == Seq(0) && record.is_operational() {
+        match rtk_codec::from_slice(&body)? {
+            PolicyReply::Page(page) => {
+                let next: Option<Digest> = ctx.tx.get(NEXT_PAGE, space.as_bytes())?;
+                if next != Some(page.digest(space)?) {
+                    return Ok(());
+                }
+                page.cache(ctx.tx, space)?;
+                page.take(ctx.tx, space, record.cursor)?;
+            }
+            PolicyReply::Restriction(held) => {
+                let key = seq_key(space, held.seq);
+                let Some(gap) = ctx.tx.get::<MissingRestriction>(MISSING_RESTRICTION, &key)? else {
+                    return Ok(());
+                };
+                if !held.answers(space, &gap)? {
+                    return Err(Outcome::HeaderMismatch.into());
+                }
+                held.keep(ctx.tx, space)?;
+                ctx.tx.delete(MISSING_RESTRICTION, &key)?;
+            }
+        }
+        return ask_anew(ctx.tx, space);
+    }
     let Some(mut gap) = ctx.tx.get::<Gap>(MISSED, &key)? else {
         return Ok(());
     };
