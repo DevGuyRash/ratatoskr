@@ -372,6 +372,13 @@ async fn honest_members_go_on_after_a_false_anchor() {
 async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
     // Alice, an agent, administers a team space with Bob, a human, and has just admitted Mallory.
     let mut f = Fixture::with_humans(3, &[1]).await;
+    let config = f.dirs[1].path().join("daemon.toml");
+    let previous = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(
+        config,
+        format!("propose_after_contradiction = true\n{previous}"),
+    )
+    .unwrap();
     let [alice, bob, mut mallory] = daemons(&mut f).await;
     let (space, broker) = (f.space, f.address.clone());
 
@@ -680,6 +687,21 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
     let status = bob
         .done(&["space", "recovery"], json!({ "space": space }))
         .await;
+    // Bob's deployment prepares a plan at acknowledgment, but only an
+    // explicit confirmation and agreements can create the replacement.
+    let prepared = bob
+        .done(
+            &["space", "recover"],
+            json!({"step":"propose","space":space}),
+        )
+        .await;
+    let guidance = status["contradiction"]["guidance"].as_str().unwrap();
+    assert!(
+        guidance.contains(prepared["proposal"].as_str().unwrap()),
+        "{guidance}"
+    );
+    assert_eq!(prepared["handovers"].as_array().unwrap().len(), 1);
+    assert_eq!(prepared["handovers"][0]["to"], json!(alice.principal));
     assert!(!status["contradiction"]["acknowledged_at"].is_null());
     assert_eq!(
         bob.send(space, "and now?").await["outcome"],
