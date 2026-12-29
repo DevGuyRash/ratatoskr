@@ -2315,6 +2315,9 @@ async fn silent_cleanup_is_reported_at_its_deadline_even_after_restart() {
         serde_json::to_value(view).unwrap()
     };
     assert!(read().await.get("overdue_cleanup").is_none());
+    assert_eq!(member.endpoint.settle_due_cleanup().await.unwrap(), 0);
     clock.advance(delay);
+    assert_eq!(member.endpoint.settle_due_cleanup().await.unwrap(), 1);
+    assert_eq!(member.endpoint.settle_due_cleanup().await.unwrap(), 0);
     assert_eq!(read().await["overdue_cleanup"], serde_json::json!([step]));
 }

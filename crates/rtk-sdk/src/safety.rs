@@ -15,6 +15,7 @@ const TREE: &str = "cancellation-tree";
 const CONSTRAINTS: &str = "request-constraints";
 const INTERRUPT: &str = "cooperative-interrupt";
 const UNKNOWN_CLEANUP: &str = "cancellation-unknown-cleanup";
+const CLEANUP_DUE: &str = "cleanup-due";
 const NODE: &str = "cancellation-request";
 const RETIRED: &str = "cancellation-request-retired";
 const CHILD: &str = "cancellation-child";
@@ -573,6 +574,10 @@ pub(crate) fn apply(
             }
             let affected = tree.cancel(request, Ok(()))?;
             for step in cleanup {
+                let mut key = step.deadline.as_millis().to_be_bytes().to_vec();
+                key.extend(crate::request::key(space, request));
+                ctx.tx
+                    .put(CLEANUP_DUE, &key, &(step.deadline, space, request))?;
                 tree.add_cleanup(request, step)?;
             }
             for id in affected {
@@ -838,6 +843,35 @@ impl Endpoint {
         })
         .await
     }
+    /// Observe a bounded batch of cleanup deadlines, even without a worker response (§14.4).
+    pub async fn settle_due_cleanup(&self) -> Result<usize> {
+        let count = self
+            .run(|ctx| {
+                let mut count = 0;
+                for (key, (deadline, space, request)) in ctx
+                    .tx
+                    .scan_after::<(Timestamp, SpaceId, RequestId)>(CLEANUP_DUE, &[], None, 256)?
+                {
+                    if deadline > ctx.now {
+                        break;
+                    }
+                    let mut tree = single(ctx, space, request)?;
+                    if let Some(cancel) = tree.cancellation_mut(request) {
+                        cancel.observe_cleanup(ctx.now);
+                        store_tree(ctx, space, &tree)?;
+                    }
+                    ctx.tx.delete(CLEANUP_DUE, &key)?;
+                    count += 1;
+                }
+                Ok(count)
+            })
+            .await?;
+        if count > 0 {
+            self.notify();
+        }
+        Ok(count)
+    }
+
     pub async fn cancellation(
         &self,
         space: SpaceId,
@@ -848,6 +882,7 @@ impl Endpoint {
             let Some(mut cancellation) = tree.cancellation(request).cloned() else {
                 return Ok(None);
             };
+            cancellation.observe_cleanup(ctx.now);
             cancellation.local_generation = crate::monetary::generation_stop(ctx, space, request)?;
             Ok(Some(SafetyView::Cancellation(cancellation)))
         })

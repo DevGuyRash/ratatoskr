@@ -577,6 +577,8 @@ Three things concern whoever runs the installation:
 
 Use `rtk request cancel` on the step to stop it, its child requests and steps that depend on it. This also reaches steps submitted independently before you created the workflow. Compensation steps remain available for undoing work. Use `safety.get` for each affected request to distinguish a requested stop from a confirmed stop.
 
+A cleanup deadline does not prove that a worker stopped. Inspect `overdue_cleanup` in `safety.get` for unfinished step IDs. The daemon checks deadlines even if the worker never reports. A late completion removes the step from that list and retains the actual completion time.
+
 ## Cancel a paid generation
 
 Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
