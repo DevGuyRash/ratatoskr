@@ -329,7 +329,38 @@ async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs()
     partial.statement.kt_at = None;
     partial = rtk_proto::Signed::sign(partial.statement, &pki.broker).unwrap();
     let bob = Member::enroll_with_feeds(&pki, 68, PrincipalKind::Human, partial).await;
-    let (space, sent) = offline_history(&pki, &alice, &bob, 2).await;
+    let broker = pki.sqlite_broker();
+    let (space, mut sent) = offline_history_at(&pki, &broker, &alice, &bob, 2).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        Payload::Text(rtk_proto::TextPayload {
+            text: "with a file".into(),
+            supersedes: None,
+        }),
+    );
+    compose.attachments.push(
+        alice
+            .endpoint
+            .prepare_attachment(
+                space,
+                std::io::Cursor::new(b"brief".to_vec()),
+                "brief.txt".into(),
+                "text/plain".into(),
+                5,
+                &a,
+            )
+            .await
+            .unwrap(),
+    );
+    let id = alice.endpoint.send(compose).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let file = alice.endpoint.sent_ref(id).await.unwrap();
+    sent.push(file);
+    a.close().await;
     let bundle = alice
         .endpoint
         .export_bundle(space, Seq(0), rtk_proto::MAX_BUNDLE_LEN, 100_000)
@@ -351,10 +382,25 @@ async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs()
         bob.endpoint.release_offline_stale().await,
         Err(SdkError::Outcome(Outcome::OfflineStale))
     ));
+    // Its burns are unknown too, so the file stays closed (§5.1).
+    let nowhere = common::blobs::Blobs::start(&pki).await;
+    assert_eq!(
+        bob.endpoint
+            .read_attachment(file, 0, 5, &nowhere)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::OfflineStale
+    );
     // Synchronized from an authoritative source: the marking clears.
     bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
-    assert_eq!(bob.endpoint.release_offline_stale().await.unwrap(), 2);
+    assert_eq!(bob.endpoint.release_offline_stale().await.unwrap(), 3);
     assert_eq!(text_of(&bob, sent[0]).await, "offline 0");
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    let read = bob.endpoint.read_attachment(file, 0, 5, &b).await;
+    assert_eq!(read.unwrap().as_slice(), b"brief");
+    b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

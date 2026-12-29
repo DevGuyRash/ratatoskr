@@ -262,6 +262,11 @@ fn read_gate(
     if !space.policy.holds_at(ctx.principal()?, "read", ctx.now) {
         return Ok(Err(Outcome::NotVisible));
     }
+    // A bundle showed the text before this device had the burns that might end the file (§5.1).
+    let stale = crate::InboxState::Held(Outcome::OfflineStale);
+    if crate::dispatch::inbox_entry(ctx.tx, message)?.is_some_and(|entry| entry.state == stale) {
+        return Ok(Err(Outcome::OfflineStale));
+    }
     crate::dispatch::retention_gate(ctx, message)
 }
 
