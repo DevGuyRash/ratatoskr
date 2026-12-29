@@ -294,13 +294,10 @@ fn pool_verifier(
             .status
             .success()
     );
-    let mut amended = serde_json::to_value(review).unwrap();
-    amended["verifier_key"] = verifier;
-    let mut reviewed: CuratedPoolMember = serde_json::from_value(amended).unwrap();
+    let mut reviewed = review.clone();
+    reviewed.verifier_key = Some(serde_json::from_value(verifier).unwrap());
     let mut statement = reviewed.operator_statement.statement.clone();
-    statement
-        .roles
-        .insert(serde_json::from_value(json!("verifier")).unwrap());
+    statement.roles.insert(OperatorRole::Verifier);
     reviewed.operator_statement =
         sign_operator_statement(statement, &key(11, KeyClass::Broker)).unwrap();
     config.genesis.as_mut().unwrap().members[0] = reviewed.clone();

@@ -405,7 +405,7 @@ fn check_trust(trust: &ReleaseTrust) -> Result<()> {
 
 /// The installer authenticates the channel alongside the binary. A private
 /// channel need not have a public pool. Invalid public evidence fails closed.
-pub(crate) fn deployment_witnesses() -> Result<Option<rtk_kt::WitnessList>> {
+pub(crate) fn deployment_pool() -> Result<Option<crate::release::Genesis>> {
     let Some(path) = crate::user_service::packaged_channel("rtkd")? else {
         return Ok(None);
     };
@@ -413,7 +413,7 @@ pub(crate) fn deployment_witnesses() -> Result<Option<rtk_kt::WitnessList>> {
     if config.genesis.is_some() {
         check_genesis(&config, rtk_env::SystemClock.now())?;
     }
-    Ok(config.genesis.map(|genesis| genesis.list))
+    Ok(config.genesis)
 }
 
 /// Check the exact list the installer will use, against the same line's keys and history.
@@ -555,6 +555,16 @@ pub fn show_channel(channel: &Path) -> Result<String> {
             "Verified genesis: {}",
             hex(&genesis.list.digest().map_err(domain)?)
         );
+        for member in &genesis.members {
+            if let Some(key) = member.verifier_key {
+                let _ = writeln!(
+                    text,
+                    "Reviewed verifier {} operated by {:?}",
+                    hex(&key.to_bytes()),
+                    member.witness.declared_operator
+                );
+            }
+        }
     }
     let _ = writeln!(text, "Served at: {:?}", channel.endpoint);
     for address in &channel.addresses {

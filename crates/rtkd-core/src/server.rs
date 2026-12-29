@@ -146,7 +146,7 @@ pub async fn initialize(setup: &Setup) -> Result<Connection> {
         ));
     }
     layout.require_short()?;
-    let pool = crate::release_desk::deployment_witnesses()?;
+    let pool = crate::release_desk::deployment_pool()?.map(|pool| pool.list);
     let endpoint = format!("wss://{}/v1/ws", setup.address);
     let destination = rtk_net::Destination::parse(&endpoint).map_err(domain)?;
     for value in [&setup.operator, &setup.jurisdiction, &setup.infrastructure]

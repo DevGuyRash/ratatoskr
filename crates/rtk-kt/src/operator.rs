@@ -27,6 +27,7 @@ pub enum OperatorRole {
     ReleaseLogOperator,
     EnrollmentService,
     KtWitness,
+    Verifier,
     Proxy,
     Custodian,
     Gateway,
