@@ -5636,10 +5636,20 @@ async fn restore_gap(env: Env, shown: bool, hold: bool) {
         policy_generation: Generation(3),
         ..Spec::text()
     };
-    rewind_sender(space, &owner, head);
-    let mut reuse = message(&owner, space, 1, &spec, b"reuse");
-    attach(&mut a, &mut reuse, &[(blob, None)], clock.now()).await;
-    assert_eq!(refused(&a.call(&reuse).await), Outcome::PolicyDenied);
+    // The replayed deletion of the lost message may restore its sender's chain. Without a
+    // deletion, or where it does not, the sender goes on from the backup.
+    let mut refusal = Outcome::HeaderMismatch;
+    for rewind in [shown, true] {
+        if refusal == Outcome::HeaderMismatch {
+            if rewind {
+                rewind_sender(space, &owner, head);
+            }
+            let mut reuse = message(&owner, space, 1, &spec, b"reuse");
+            attach(&mut a, &mut reuse, &[(blob, None)], clock.now()).await;
+            refusal = refused(&a.call(&reuse).await);
+        }
+    }
+    assert_eq!(refusal, Outcome::PolicyDenied);
     assert_eq!(
         refused(
             &a.call(&rtk_broker::blob::BlobExpire {
@@ -6209,6 +6219,23 @@ where
             .await
             .is_err()
     );
+    // The former server comes back. Its first sweep removes nothing, not even bytes that are due.
+    let kept = draft_path.with_file_name(data_encoding::HEXLOWER.encode(&blob));
+    #[cfg(unix)]
+    {
+        let mut stores = Stores::main(env);
+        stores.state = "returned".into();
+        let apart = env.path(&stores.state);
+        carry_tenure(&path, &apart);
+        std::os::unix::fs::symlink(path.join("blobs"), apart.join("blobs")).unwrap();
+        let returned = env
+            .start_with(&stores, env.seed, Start::default(), None)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        returned.stop().await;
+    }
+    assert!(kept.join("0").exists());
+
     let successor = env
         .start_with(&Stores::main(env), seed, Start::default(), None)
         .await;
@@ -6240,6 +6267,9 @@ where
     }
     assert_eq!(refused(&b.call(&original).await), Outcome::NotFound);
     b.close().await;
+    if !intact {
+        wait_for_sweep(&kept).await;
+    }
     successor.stop().await;
 }
 
