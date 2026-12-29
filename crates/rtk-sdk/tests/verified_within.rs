@@ -528,3 +528,25 @@ async fn a_comparison_restored_from_a_backup_verifies_nothing() {
     t.held(waiting).await;
     t.close().await;
 }
+
+/// §7.7 and §9.1. Even a fresh space accepts an explicit comparison request.
+/// A direct channel shared by the same two devices also carries their views.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_demand_comparison_also_travels_over_the_direct_channel() {
+    let t = Team::new(10_221, true).await;
+    t.verified(&t.alice).await;
+    t.verified(&t.bob).await;
+    let direct = common::direct_space(&t.pki, &t.alice, &t.a, &t.bob).await;
+    t.a.read_through(direct, WAIT).await.unwrap();
+    let before = t.alice.endpoint.space_info(direct).await.unwrap().cursor;
+    t.clock.advance(DurationMs::from_mins(3));
+    let now = t.clock.now();
+    let id = t.alice.endpoint.send_checkpoint(t.space).await.unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.info(&t.alice).await.verification == (VerificationState::Verified { at: now })
+            && t.bob.endpoint.space_info(direct).await.unwrap().cursor > before
+    })
+    .await;
+    t.close().await;
+}
