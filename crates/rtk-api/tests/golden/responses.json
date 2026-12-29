@@ -1035,7 +1035,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.start/7"
+    "schema": "cli.json.daemon.start/8"
   },
   "daemon.status": {
     "operation": "daemon.status",
@@ -1057,7 +1057,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.status/7"
+    "schema": "cli.json.daemon.status/8"
   },
   "daemon.stop": {
     "operation": "daemon.stop",
@@ -1079,7 +1079,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.stop/7"
+    "schema": "cli.json.daemon.stop/8"
   },
   "delegate.create": {
     "operation": "delegate.create",
@@ -7874,7 +7874,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.handle.resolve/3"
+    "schema": "cli.json.handle.resolve/4"
   },
   "identity.veto": {
     "operation": "identity.veto",
@@ -8267,7 +8267,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.join/6"
+    "schema": "cli.json.join/7"
   },
   "join.approve": {
     "operation": "join.approve",
@@ -11017,7 +11017,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.backup.create/1"
+    "schema": "cli.json.backup.create/2"
   },
   "backup.restore": {
     "operation": "backup.restore",
@@ -11043,7 +11043,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.backup.restore/1"
+    "schema": "cli.json.backup.restore/2"
   },
   "backup.read": {
     "operation": "backup.read",

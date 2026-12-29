@@ -23,7 +23,7 @@ pub struct Terms {
     pub threads: Vec<ThreadId>,
     /// With `--link`: admit whoever redeems it without comparing codes first. Anybody who gets
     /// the link then joins, your server's host included, and the space is open-sealed while the
-    /// link works.
+    /// link works. The redeemer's server sees the ticket in cleartext.
     #[arg(long, requires = "link", conflicts_with = "enroll")]
     pub no_approval: bool,
     /// With `--link`: make somebody new of your organization instead of a guest: the machine that
@@ -126,6 +126,10 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
 }
 
 impl Told {
+    pub(crate) fn warning(&self) -> Option<&'static str> {
+        (!self.approval && self.enroll.is_none()).then_some("The redeemer's server sees the ticket in cleartext and could use it to join without your approval.")
+    }
+
     /// What the creator of link `link`, shared as `url`, reads.
     pub fn text(&self, link: &str, url: &str) -> String {
         let lifetime = &self.lifetime;
@@ -166,7 +170,9 @@ impl Told {
                  No such device yet: run `rtk enroll --add-device` here and `rtkd device join` on \
                  another machine of yours."
             ));
-        } else {
+        } else if let Some(warning) = self.warning() {
+            text.push(' ');
+            text.push_str(warning);
             text.push_str(
                 " They are in without asking you, so anybody who gets this link can join, and \
                  the space shows as open-sealed while it works.",
@@ -188,7 +194,7 @@ impl Told {
         };
         format!(
             "{url}\n\n\
-             Who can join: {who} with this link and an identity on your server.\n\
+             Who can join: {who} with this link and an identity on your server or an approved partner's.\n\
              As what: a guest, who reads every thread from then on and writes in {threads} only.\n\
              Until: {lifetime} from now. `rtk link revoke {link}` ends it sooner, and \
              `--remove-guests` also removes who came by it.\n\n\

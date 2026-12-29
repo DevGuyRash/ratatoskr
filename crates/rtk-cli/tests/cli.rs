@@ -211,6 +211,23 @@ fn inbox_and_watch_start_with_an_immediate_bounded_page() {
 }
 
 #[test]
+fn open_guest_link_warns_about_the_redeemers_server() {
+    let help = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
+        .args(["invite", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let text = String::from_utf8_lossy(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        text.contains("redeemer's server sees the ticket in cleartext"),
+        "{text}"
+    );
+}
+
+#[test]
 fn invitation_lifetime_uses_the_ticket_default_and_ceiling() {
     use clap::Parser;
     use rtk_cli::command::{Cli, invocation};

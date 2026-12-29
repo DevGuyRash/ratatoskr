@@ -179,7 +179,12 @@ pub(crate) fn epoch_started(
     }
     let me = ctx.principal()?;
     let mut exchange = exchange(ctx.tx, space)?;
-    exchange.others = members.iter().any(|member| member.principal != me);
+    // A guest cannot verify a member's view. Its independently provable
+    // contradictions are still processed by observe.
+    let policy = crate::space::load(ctx.tx, space)?.policy;
+    exchange.others = members
+        .iter()
+        .any(|member| member.principal != me && !policy.is_guest(member.principal));
     put_exchange(ctx.tx, space, &exchange)
 }
 
@@ -293,6 +298,7 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         &pair.left_device,
         &pair.right,
         &pair.right_device,
+        &crate::sequencer::key(ctx, pair.left.checkpoint.statement.space)?,
         &trust.witnesses,
         &trust.log_key,
         &trust.origin,
@@ -421,7 +427,17 @@ fn compared_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState
 fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
     match ctx.tx.get::<Compared>(VIEW, space.as_bytes())? {
         Some(pair) => {
-            let state = compare(ctx, &pair, pair.at)?;
+            // A withdrawn or contradictory log cannot renew a saved comparison.
+            // The space keeps its separate stop and the signed evidence.
+            let state = match compare(ctx, &pair, pair.at) {
+                Err(
+                    SdkError::Outcome(Outcome::NotAdmitted)
+                    | SdkError::Kt(rtk_kt::KtError::Contradicted),
+                ) => VerificationState::Stale {
+                    last_verified: None,
+                },
+                other => other?,
+            };
             if matches!(state, VerificationState::Verified { .. }) {
                 let epoch = crate::endpoint::with_mls_read(ctx, |p, v| {
                     Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
@@ -514,6 +530,15 @@ fn sign_checkpoint(
     let Some(chain_heads) = crate::chain::heads_at(ctx.tx, space, position)? else {
         return Ok(None);
     };
+    let readmission = crate::chain::readmission(ctx, space)?;
+    if readmission
+        .as_ref()
+        .is_some_and(|item| item.statement.epoch >= epoch)
+    {
+        // A peer may ask about an earlier stay. Its epoch and the current
+        // stay's sender chains never described a single state.
+        return Ok(None);
+    }
     Ok(Some(Signed::sign(
         Checkpoint {
             space,
@@ -522,6 +547,7 @@ fn sign_checkpoint(
             epoch,
             epoch_authenticator,
             signer: ctx.inner.device,
+            readmission,
         },
         ctx.inner.keys().signing(),
     )?))
@@ -649,6 +675,11 @@ pub(crate) fn observe(
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let certificate = signed_by(ctx, member, &remote.checkpoint)?
         .ok_or(SdkError::Outcome(Outcome::SignatureInvalid))?;
+    // Even a claim whose epoch we cannot compare yet must be safe to retain.
+    remote
+        .checkpoint
+        .statement
+        .verify_readmission(&crate::sequencer::key(ctx, space)?)?;
     let guest = crate::space::load(ctx.tx, space)?
         .policy
         .is_guest(certificate.principal);
@@ -670,30 +701,36 @@ pub(crate) fn observe(
             left_device,
             right_device: certificate.clone(),
         };
-        if let result @ VerificationState::Contradicted { .. } = compare(ctx, &pair, ctx.now)?
+        let result = compare(ctx, &pair, ctx.now)?;
+        if let VerificationState::Contradicted { evidence } = &result
             && (!guest || proves_itself(&result))
         {
-            repeated = Some((pair, result));
-            break;
+            // Look past a disputed return for a conflict within one stay.
+            if let Some(party) = evidence.attributed_party() {
+                repeated = Some((pair, result, Some(party)));
+                break;
+            }
+            repeated.get_or_insert((pair, result, None));
         }
     }
     // One that waited to be judged comes again.
     if !earlier.iter().any(|(_, claim)| *claim == remote) {
         keep_claim(ctx.tx, &own_claims, &earlier, &remote)?;
     }
-    if let Some((pair, result)) = repeated {
-        if let VerificationState::Contradicted { evidence } = &result
-            && let Some(rtk_kt::Attribution::Device { principal, .. }) = evidence.attributed_party()
-        {
-            keep_conflict(ctx.tx, space, principal, &pair.left, &pair.right)?;
+    if let Some((pair, result, party)) = repeated {
+        if let Some(rtk_kt::Attribution::Device { principal, .. }) = &party {
+            keep_conflict(ctx.tx, space, *principal, &pair.left, &pair.right)?;
         }
         if let VerificationState::Contradicted { evidence } = &previous
             && evidence.attributed_party().is_some()
         {
             return Ok(previous);
         }
+        if party.is_none() {
+            crate::contradiction::concerns(ctx, space, certificate.principal)?;
+        }
         ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
-        crate::contradiction::mark(ctx, space, true)?;
+        crate::contradiction::mark(ctx, space, party.is_some())?;
         crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
         return Ok(result);
     }
