@@ -589,6 +589,10 @@ Use `budget.apply` with `BudgetCommand::BindProvider` for each adapter and model
 
 To permit a particular unpriced model, create a controlled ledger with `BudgetMode::Advisory` and bind that model with `prices: None`. The result says `advisory, no bound`. The provider limit, concurrent slot, cancellation and dispute handling still apply. A zero monetary debit here means there is no conversion to currency. It does not mean generation was free. A missing model binding is always refused.
 
+### Check what was charged
+
+Use `rtk --json explain budget LEDGER` with the same base64 ledger ID as `rtk run --budget`. The detail separates reservations, settled amounts, disputes and `self_reported_unverified`. That last total is a decimal string so even large reports retain every digit. An uncontrolled credential has no finite overshoot bound. Use `rtk explain request REQUEST` to see the space reservation and any local charges for that request. A space reservation alone says nothing about provider usage.
+
 ## Cancel a paid generation
 
 Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.

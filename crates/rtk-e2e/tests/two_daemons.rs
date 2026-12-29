@@ -1604,6 +1604,20 @@ async fn a_budgeted_request_reaches_the_other_daemon_and_binds_the_retry_key() {
             Reply::Completed {result} if result.status.request == request)
     })
     .await;
+    let explained = completed(
+        pair.bob
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Request(request),
+                diagram: false,
+            })
+            .await,
+    );
+    assert_eq!(explained.budgets[0].reserved, 15);
+    assert!(
+        explained.budgets[0]
+            .assurance
+            .contains("advisory, no bound")
+    );
     completed(pair.alice.call::<ops::RequestSubmit>(&input).await);
     input.budget_claim.as_mut().unwrap().amount = 14;
     assert!(matches!(

@@ -301,6 +301,14 @@ fn reservation_prices(
     Ok((prices, report_key))
 }
 
+/// One ledger's current accounting for a request (§14.3, §21.1).
+pub struct RequestCharge {
+    pub ledger: BudgetId,
+    pub control: rtk_delivery::CredentialControl,
+    pub advisory: bool,
+    pub reservation: rtk_delivery::Reservation,
+}
+
 struct Decision {
     prices: Option<PriceTable>,
     report_key: Option<rtk_crypto::VerifyingKey>,
@@ -757,6 +765,55 @@ impl Endpoint {
     pub async fn monetary_budget_view(&self, id: BudgetId) -> Result<BudgetView> {
         self.run(move |ctx| view(&load(ctx, id)?)).await
     }
+    /// Credential control and amounts at one cut, including unverified reports.
+    pub async fn monetary_diagnostic(
+        &self,
+        id: BudgetId,
+    ) -> Result<(rtk_delivery::CredentialControl, BudgetView)> {
+        self.inspect(move |ctx| {
+            let ledger = load(ctx, id)?;
+            Ok((ledger.control(), view(&ledger)?))
+        })
+        .await
+    }
+
+    /// Only charges actually bound to this request. A self-report ID is not a request link.
+    pub async fn request_charges(
+        &self,
+        space: rtk_types::SpaceId,
+        request: RequestId,
+    ) -> Result<Vec<crate::RequestCharge>> {
+        self.inspect(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+                return Err(Outcome::NotVisible.into());
+            }
+            let attempt = AttemptId::from_bytes(*request.as_bytes());
+            ctx.tx
+                .scan::<BudgetId>(BY_REQUEST, &crate::request::key(space, request))?
+                .into_iter()
+                .map(|(_, id)| {
+                    let ledger = load(ctx, id)?;
+                    let reservation = match ledger.reservation(attempt) {
+                        Some(row) => row.clone(),
+                        None => ctx.tx.require(
+                            RETIRED,
+                            &reservation_key(id, attempt),
+                            "settled charge",
+                        )?,
+                    };
+                    Ok(crate::RequestCharge {
+                        ledger: id,
+                        control: ledger.control(),
+                        advisory: ledger.advisory(),
+                        reservation,
+                    })
+                })
+                .collect()
+        })
+        .await
+    }
+
     /// Immutable binding of reservation, request content, prices in force and provider output limit.
     pub async fn model_cost_binding(
         &self,

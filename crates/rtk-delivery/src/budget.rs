@@ -246,6 +246,9 @@ impl BudgetLedger {
                 .ok_or(Outcome::BudgetUnboundable)?,
         })
     }
+    pub const fn control(&self) -> CredentialControl {
+        self.control
+    }
     pub fn advisory(&self) -> bool {
         self.mode == BudgetMode::Advisory || self.control == CredentialControl::Uncontrolled
     }
