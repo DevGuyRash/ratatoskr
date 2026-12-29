@@ -34,6 +34,7 @@ pub async fn admit(alice: &Daemon, who: &Daemon, space: SpaceId) {
         space: Some(space),
         link: None,
         note: "it is me".into(),
+        accept_disclosure: false,
         introduction: None,
     };
     // The space takes requests once Alice's daemon has published the key they are sealed to.

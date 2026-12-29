@@ -49,6 +49,13 @@ async fn sibling_revocation() {
     a.submit_identity_record(
         &client,
         rtk_identity::IdentityRecord::DeviceSet(rtk_identity::DeviceSetChange::Admitted {
+            proof: a
+                .identity_facts(alice.runtime.principal())
+                .await
+                .unwrap()
+                .chain[1]
+                .proof
+                .clone(),
             certificate: b.identity().await.unwrap().certificate,
             signer: a.device_key(),
         }),
@@ -96,12 +103,27 @@ async fn sibling_revocation() {
         .unwrap();
     let epoch = a.space_info(space).await.unwrap().epoch;
     a.acknowledge_membership(space, None).await.unwrap();
+    // Observe an actual session, independently of what the removing endpoint lists.
+    let port = std::fs::read_to_string(directory.join("port")).unwrap();
+    let connector =
+        rtk_sdk::local_broker::connector(&directory, port.trim().parse().unwrap(), b.clock())
+            .unwrap();
+    let other = rtk_sdk::BrokerClient::start(b.clone(), connector);
+    let wait = std::time::Duration::from_secs(20);
+    other.connected(wait).await.unwrap();
+    let mut status = other.status();
     let revoked = completed(
         alice
             .call::<ops::DeviceRevoke>(&DeviceRequest { device: b.device() })
             .await,
     );
     assert!(revoked.seq.0 > 0);
+    tokio::time::timeout(wait, status.wait_for(|state| !state.in_session()))
+        .await
+        .expect("the broker ends the revoked session")
+        .unwrap();
+    assert!(client.status().borrow().in_session());
+    other.close().await;
     assert_eq!(a.space_info(space).await.unwrap().epoch, epoch + 1);
     assert_eq!(
         a.remove_device(space, b.device())
@@ -319,12 +341,12 @@ async fn members() {
         .outcome(),
         rtk_types::Outcome::PolicyDenied
     );
-    // A surviving device revokes a certified sibling through both authority journals.
+    // A surviving device revokes a certified sibling through the broker.
     let identity = a.identity().await.unwrap();
     let sibling = rtk_types::DeviceId::from_bytes([123; 16]);
     let key = rtk_crypto::SigningKey::generate(&mut rand_core::OsRng, rtk_crypto::KeyClass::Device);
-    let certificate = a
-        .certify_device(rtk_proto::DeviceCertificate {
+    let certificate = rtk_proto::Signed::sign(
+        rtk_proto::DeviceCertificate {
             device: sibling,
             principal: alice.runtime.principal(),
             device_key: key.verifying_key(),
@@ -332,11 +354,13 @@ async fn members() {
             key_custody: identity.certificate.statement.key_custody.clone(),
             issued_at: a.now(),
             admitted_by: rtk_proto::Admitter::Device(a.device()),
-        })
-        .await
-        .unwrap();
+        },
+        &receipts.first,
+    )
+    .unwrap();
     let mut facts = a.identity_facts(alice.runtime.principal()).await.unwrap();
     facts.chain.push(rtk_sdk::ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&certificate, &key).unwrap(),
         certificate,
         signer: a.device_key(),
     });

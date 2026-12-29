@@ -384,10 +384,17 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         // replaying its incoming authority lane (PRD §19).
         let mut peer = FakePeer::connect_unsynced(&site, &ca, &certificate, peer_key.clone()).await;
         peer.finish_sync().await.unwrap();
-        while !matches!(
-            peer.recv(WAIT).await.expect("initial retained heads"),
-            PeerMessage::JournalHeads(_)
-        ) {}
+        let initial = loop {
+            if let PeerMessage::JournalHeads(heads) =
+                peer.recv(WAIT).await.expect("initial retained heads")
+            {
+                break *heads;
+            }
+        };
+        peer.send(&PeerMessage::JournalStored(rtk_crypto::sha256(
+            &rtk_codec::to_vec(&initial).unwrap(),
+        )))
+        .await;
         assert!(
             !publisher.running.peered(peer.id),
             "the incoming replay is still pending"
@@ -490,6 +497,32 @@ async fn periodic_publication_uses_independent_tls_witnesses_and_restore_consume
         assert!(publisher.running.peered(peer.id));
         std::fs::remove_dir(&configuration.retained_heads).unwrap();
         std::fs::rename(saved, &configuration.retained_heads).unwrap();
+        // No reconnect and no new append. The offer that could not be handed over is still owed.
+        let retried = tokio::time::timeout(WAIT, async {
+            loop {
+                if let PeerMessage::JournalHeads(heads) = peer.recv(WAIT).await.expect("same link")
+                {
+                    break *heads;
+                }
+            }
+        })
+        .await
+        .expect("retained heads retried");
+        assert_eq!(rtk_codec::to_vec(&retried).unwrap(), retained);
+        // A receiver with a full mirror queue cannot acknowledge that offer.
+        // Nothing changes on disk or on the link before the next attempt.
+        let again = tokio::time::timeout(WAIT, async {
+            loop {
+                if let PeerMessage::JournalHeads(heads) =
+                    peer.recv(WAIT).await.expect("unacknowledged offer")
+                {
+                    break *heads;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(again, retried);
         drop(peer);
         publisher.stop().await;
     }
@@ -700,24 +733,113 @@ async fn peer_mirrors_retain_authenticated_heads_across_restart_and_refuse_regre
     substituted.authority[0].journal_head.hash = rtk_proto::EntryHash([195; 32]);
     let mut regressed = witnessed(&[rtk_proto::JournalHead::genesis(scope)], &log_key(7));
     regressed.policy = snapshot.policy.clone();
-    for rejected in [regressed, switched, substituted] {
-        let mut peer = FakePeer::connect(&site, &ca, &certificate, key.clone(), None).await;
-        wait_peered(&receiver, peer.id).await;
-        peer.send(&PeerMessage::JournalHeads(Box::new(rejected)))
+    let mut late = FakePeer::connect(&site, &ca, &certificate, key.clone(), None).await;
+    wait_peered(&receiver, late.id).await;
+    for rejected in [regressed, switched.clone(), substituted] {
+        late.send(&PeerMessage::JournalHeads(Box::new(rejected)))
             .await;
-        tokio::time::timeout(WAIT, async {
-            while receiver.running.peered(peer.id) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        while !matches!(
+            late.recv(WAIT).await.unwrap(),
+            PeerMessage::MirrorStatus {
+                problem: Some(_),
+                ..
             }
+        ) {}
+        late.send(&PeerMessage::Locate {
+            id: 770,
+            space: rtk_types::SpaceId::from_bytes(random16()),
+            path: vec![late.id],
         })
-        .await
-        .expect("an invalid mirror closes the authenticated peer link");
+        .await;
+        while !matches!(
+            late.recv(WAIT).await.unwrap(),
+            PeerMessage::Located { id: 770, .. }
+        ) {}
         assert_eq!(
             std::fs::read(&path).unwrap(),
             retained,
             "rejection must preserve the independently retained head"
         );
     }
+    // A disk job already detached from a dead link can finish after reconnect.
+    let boundary = |stage| {
+        Box::leak(
+            format!(
+                "mirror.{stage}.{}",
+                path.file_stem().unwrap().to_str().unwrap()
+            )
+            .into_boxed_str(),
+        ) as &'static str
+    };
+    let pause = rtk_env::failpoints::pause(boundary("verified"));
+    let wait_paused = async |p: &rtk_env::failpoints::Pause| {
+        tokio::time::timeout(WAIT, async {
+            while !p.entered() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    late.send(&PeerMessage::JournalHeads(Box::new(snapshot.clone())))
+        .await;
+    wait_paused(&pause).await;
+    let publisher = late.id;
+    drop(late);
+    tokio::time::timeout(WAIT, async {
+        while receiver.running.peered(publisher) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Only a signed log succession authorizes the same change. The previous
+    // positions are still required and the ordinary link remains usable.
+    let mut peer = FakePeer::connect(&site, &ca, &certificate, key.clone(), None).await;
+    wait_peered(&receiver, peer.id).await;
+    let step = rtk_proto::Signed::sign(
+        rtk_broker::mirror::Succession {
+            from: snapshot.origin.clone(),
+            to: switched.origin.clone(),
+            log_key: switched.log_key.clone(),
+        },
+        &key,
+    )
+    .unwrap();
+    let bundle = rtk_codec::to_vec(&(&switched, vec![step])).unwrap();
+    peer.send(&PeerMessage::JournalPart {
+        checkpoint: true,
+        first: true,
+        last: true,
+        bytes: bundle,
+    })
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while std::fs::read(&path).unwrap() == retained {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let stale = rtk_env::failpoints::pause(boundary("superseded"));
+    drop(pause);
+    wait_paused(&stale).await;
+    drop(stale);
+    assert_eq!(
+        rtk_codec::from_slice::<rtk_broker::WitnessedHeads>(&std::fs::read(&path).unwrap())
+            .unwrap(),
+        switched
+    );
+    peer.send(&PeerMessage::Locate {
+        id: 771,
+        space: rtk_types::SpaceId::from_bytes(random16()),
+        path: vec![peer.id],
+    })
+    .await;
+    while !matches!(
+        peer.recv(WAIT).await.unwrap(),
+        PeerMessage::Located { id: 771, .. }
+    ) {}
     receiver.stop().await;
 }
 
@@ -1226,4 +1348,377 @@ async fn a_daemon_reads_a_mail_encryption_binding_fresh_from_witnessed_kt() {
         .unwrap();
     drop(runtime);
     broker.stop().await;
+}
+
+on_both! {
+    partner_keeps_both_journals_through_the_witnessed_positions => partner_journals;
+}
+
+/// §19, AT-JNL-9. A late partner receives both chains, resumes after losing the link
+/// and can verify the sealed entries without the owner's recovery key.
+async fn partner_journals(env: Env) {
+    journal_return(env, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_partner_return_continues_while_another_partner_is_silent() {
+    journal_return(Env::new(Backend::Sqlite).await.unwrap(), true).await;
+}
+
+async fn journal_return(env: Env, large: bool) {
+    use common::peers::{PeerCa, Site, wait_peered};
+    use rtk_types::{EffectClass, Generation};
+    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
+        .await
+        .unwrap();
+    let independent = tempfile::tempdir().unwrap();
+    let ca = PeerCa::new();
+    let other = Org::new(false);
+    let mut home = Site::main(&env, &ca, "owner.peers.test", env.org.id, "owner.example");
+    let remote = Site::other(&env, &ca, "holder.peers.test", other.id, "holder.example").await;
+    let keys = rtk_broker::BrokerKeys::from_seed(&env.seed, "rtk.broker.kt").unwrap();
+    let log = WitnessLogRegistration {
+        origin: "owner.example/journals".into(),
+        key: keys.transparency_key(),
+    };
+    let (_one, s1, w1, a1) = witness(&binary, 81, log.clone(), &env.ca).await;
+    let (_two, s2, w2, a2) = witness(&binary, 82, log.clone(), &env.ca).await;
+    let excluded = IndependenceStatement {
+        controlling_entity: "owner".into(),
+        administrators: vec!["owner-admin".into()],
+        hosting_account: "owner-account".into(),
+        state_backend: "owner-state".into(),
+        infrastructure: vec!["owner-infra".into()],
+    };
+    let configuration = rtk_broker::witnessing::JournalWitnessing {
+        origin: log.origin.clone(),
+        policy: WitnessPolicy::new(2, vec![w1, w2], excluded).unwrap(),
+        retained_heads: independent.path().join("heads.rce"),
+        network: rtk_broker::witnessing::WitnessNetwork {
+            ca: vec![env.ca.cert_der().as_ref().to_vec()],
+            internal_destinations: vec![
+                (format!("https://{a1}"), vec![a1.ip()]),
+                (format!("https://{a2}"), vec![a2.ip()]),
+            ],
+        },
+    };
+    let options = || Start {
+        trust: Some(vec![env.org.anchor.clone(), other.anchor.clone()]),
+        ..Start::default()
+    };
+    let owner = home
+        .start(
+            &env,
+            vec![remote.as_peer(&ca)],
+            Start {
+                witnessing: Some(configuration.clone()),
+                ..options()
+            },
+        )
+        .await;
+    let laptop = env.org.identity();
+    let bob_id = env.org.identity();
+    let mut alice = Client::connect(owner.addr, &env.ca, &laptop).await;
+    let mut bob = Client::connect(owner.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    if large {
+        // Opaque payload in a separate evidence scope, larger than TCP buffers.
+        let db = rtk_store::SqliteJournalStore::open(env.path(&home.stores.evidence)).unwrap();
+        let scope = rtk_proto::Scope::Space(rtk_types::SpaceId::from_bytes(random16()));
+        db.advance_generation(scope, Generation(1), home.id())
+            .await
+            .unwrap();
+        db.append_cas(
+            scope,
+            1,
+            rtk_store::SequencerLease::new(Generation(1), home.id()),
+            rtk_proto::EntryHash::GENESIS,
+            rtk_proto::DedupKey([31; 32]),
+            vec![15; 12 * 1024 * 1024],
+        )
+        .await
+        .unwrap();
+    }
+    let mut source_pin = home.as_peer(&ca);
+    let mut first_complete = None;
+    let mut previous = 0;
+    for _ in 0..2 {
+        for _ in 0..3 {
+            let request = request_and_claim(&mut bob, space, EffectClass::E3).await;
+            let attempt = attempt(&bob_id, space, request, Generation(1), EffectClass::E3);
+            open_or_refusal::<rtk_proto::AttemptAck>(&bob.call(&attempt).await).unwrap();
+        }
+        let snapshot = owner.running.checkpoint_journals().await.unwrap();
+        first_complete.get_or_insert_with(|| rtk_codec::to_vec(&snapshot).unwrap());
+        let authority: u64 = snapshot
+            .authority
+            .iter()
+            .map(|h| h.journal_head.position)
+            .sum();
+        let evidence: u64 = snapshot
+            .evidence
+            .iter()
+            .map(|h| h.journal_head.position)
+            .sum();
+        assert!(authority > 0 && evidence > previous);
+        previous = evidence;
+        source_pin.kt.insert(
+            env.org.id,
+            rtk_broker::PeerKt {
+                origin: log.origin.clone(),
+                log_key: keys.transparency_key(),
+                witnesses: configuration.policy.clone(),
+                checkpoint: snapshot.evidence[0].checkpoint.clone(),
+                source: None,
+            },
+        );
+        let holder = remote
+            .start(&env, vec![source_pin.clone()], options())
+            .await;
+        wait_peered(&holder, home.id()).await;
+        let state = env.path(&remote.stores.state);
+        tokio::time::timeout(WAIT, async {
+            while rtk_broker::mirror::inspect(&state, &home.key).ok() != Some([authority, evidence])
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("both journals retained");
+        holder.stop().await;
+        assert_eq!(
+            rtk_broker::mirror::inspect(&state, &home.key).unwrap(),
+            [authority, evidence]
+        );
+    }
+    alice.close().await;
+    bob.close().await;
+    owner.stop().await;
+    // Recovery is a separate authenticated connection. No running owner, no
+    // ordinary federation session, and no source journal is used to populate the copy.
+    use rtk_broker::mirror::Source;
+    use rtk_store::JournalStore;
+    home.stores = Stores::named(&env, "restored").await;
+    let mut partners = vec![remote.as_peer(&ca)];
+    let silent = if large {
+        let third = Org::new(false);
+        let site = Site::other(&env, &ca, "silent.peers.test", third.id, "silent.example").await;
+        partners.push(site.as_peer(&ca));
+        Some(tokio::net::TcpListener::bind(site.address()).await.unwrap())
+    } else {
+        None
+    };
+    let config_path = home.config(&env, &ca, &partners, &[&env.org.anchor, &other.anchor], "");
+    let config_text = std::fs::read_to_string(&config_path).unwrap().replace(
+        "[journal.authority]",
+        "[journal]\nwitnessing = \"witnessing.rce\"\n[journal.authority]",
+    );
+    std::fs::write(&config_path, config_text).unwrap();
+    let config = rtk_broker::BrokerConfig::load(&config_path).unwrap();
+    std::fs::write(
+        config.state.dir.join("witnessing.rce"),
+        rtk_codec::to_vec(&configuration).unwrap(),
+    )
+    .unwrap();
+    let standalone =
+        tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-broker", "rtk-broker"))
+            .await
+            .unwrap();
+    let anchor: rtk_broker::WitnessedHeads =
+        rtk_codec::from_slice(&std::fs::read(&configuration.retained_heads).unwrap()).unwrap();
+    let holder = remote
+        .start(&env, vec![source_pin.clone()], options())
+        .await;
+    if !large {
+        for step in ["prepared", "generation", "authority", "evidence", "filled"] {
+            let result = tokio::process::Command::new(&standalone)
+                .env("RTK_FAILPOINTS", format!("mirror.{step}=error"))
+                .arg("--recover-journals")
+                .arg(&remote.name)
+                .arg(&config_path)
+                .output()
+                .await
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("interrupted partner restore"),
+                "{step}: {result:?}"
+            );
+        }
+    }
+    let result = tokio::process::Command::new(&standalone)
+        .arg("--recover-journals")
+        .arg(&remote.name)
+        .arg(&config_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let counts = [
+        anchor
+            .authority
+            .iter()
+            .map(|h| h.journal_head.position)
+            .sum::<u64>(),
+        previous,
+    ];
+    assert!(
+        String::from_utf8_lossy(&result.stdout)
+            .contains(&format!("authority={} evidence={previous}", counts[0]))
+    );
+
+    async fn verify(db: impl JournalStore, heads: &[rtk_kt::WitnessedJournalHead]) {
+        for expected in heads {
+            let end = expected.journal_head;
+            assert_eq!(db.head(end.scope).await.unwrap(), end);
+            let entries = db
+                .read_from(end.scope, 1, end.position as usize + 1)
+                .await
+                .unwrap();
+            assert_eq!(entries.len() as u64, end.position);
+            let start = rtk_proto::JournalHead::genesis(end.scope);
+            assert_eq!(
+                rtk_proto::verify_chain(&start, &entries).unwrap().hash,
+                end.hash
+            );
+        }
+    }
+    for (heads, name) in [
+        (&anchor.authority, &home.stores.authority),
+        (&anchor.evidence, &home.stores.evidence),
+    ] {
+        if let Some(pg) = &env.pg {
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&home.stores.primary, 2))
+                    .await
+                    .unwrap();
+            let db = rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(name, 2), &primary)
+                .await
+                .unwrap();
+            verify(db, heads).await;
+        } else {
+            verify(
+                rtk_store::SqliteJournalStore::open(env.path(name)).unwrap(),
+                heads,
+            )
+            .await;
+        }
+    }
+    holder.stop().await;
+    if let Some(listener) = silent {
+        assert!(tokio::time::timeout(WAIT, listener.accept()).await.is_ok());
+        assert!(String::from_utf8_lossy(&result.stdout).contains("silent.peers.test"));
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+        return;
+    }
+    // If the lost broker has been down long enough for trust to go stale,
+    // the partner can return the sealed records without a live connection.
+    let package = independent.path().join("copy");
+    let partner_config = remote.config(
+        &env,
+        &ca,
+        &[source_pin.clone()],
+        &[&env.org.anchor, &other.anchor],
+        "",
+    );
+    let mut holder_config = rtk_broker::BrokerConfig::load(&partner_config).unwrap();
+    holder_config.state.dir = env.path(&remote.stores.state);
+    assert_eq!(
+        rtk_broker::mirror::export(&holder_config, &home.name, &package)
+            .unwrap()
+            .verified,
+        counts
+    );
+    assert_eq!(
+        rtk_broker::mirror::recover(&config, Source::File(&package))
+            .await
+            .unwrap(),
+        counts
+    );
+    let length = std::fs::metadata(&package).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&package)
+        .unwrap()
+        .set_len(length - 1)
+        .unwrap();
+    assert!(
+        rtk_broker::mirror::recover(&config, Source::File(&package))
+            .await
+            .is_err()
+    );
+    // The partner now returns less than its retained heads promise.
+    let file = env
+        .path(&remote.stores.state)
+        .join("peer-heads")
+        .join(format!(
+            "{}.db",
+            data_encoding::HEXLOWER.encode(home.id().as_bytes())
+        ));
+    // Stop between accepting a newer checkpoint and completing its entries.
+    std::fs::write(file.with_extension("complete"), first_complete.unwrap()).unwrap();
+    let partial = independent.path().join("partial");
+    let prefix = rtk_broker::mirror::export(&holder_config, &home.name, &partial).unwrap();
+    assert!(prefix.verified[1] < counts[1]);
+    let status = prefix.to_string();
+    assert!(
+        status.contains("behind") && status.contains(&format!("evidence={previous}")),
+        "{status}"
+    );
+    let error = rtk_broker::mirror::recover(&config, Source::File(&partial))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("behind"), "{error}");
+    // Identical positions across a change of origin are still two snapshots.
+    let latest_file = file.with_extension("rce");
+    let original = std::fs::read(&latest_file).unwrap();
+    let heads: Vec<_> = anchor.authority.iter().map(|h| h.journal_head).collect();
+    let old = witnessed(&heads, &log_key(7));
+    let mut changed = old.clone();
+    changed.origin = "successor.example/journals".into();
+    let leaves: Vec<_> = heads
+        .iter()
+        .map(|h| rtk_kt::encode_journal_head(h).unwrap())
+        .collect();
+    let successor = cosigned_log(&changed.origin, &leaves, &log_key(7));
+    for (h, proof) in changed.authority.iter_mut().zip(successor.proofs) {
+        h.checkpoint = successor.note.clone();
+        h.inclusion_proof = proof;
+    }
+    std::fs::write(
+        file.with_extension("complete"),
+        rtk_codec::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&latest_file, rtk_codec::to_vec(&changed).unwrap()).unwrap();
+    let switched = independent.path().join("switched");
+    let exported = rtk_broker::mirror::export(&holder_config, &home.name, &switched).unwrap();
+    assert_eq!(
+        exported,
+        rtk_broker::mirror::status(&holder_config, &home.name).unwrap()
+    );
+    assert_eq!(exported.verified, exported.latest);
+    assert!(!exported.caught_up);
+    let error = rtk_broker::mirror::recover(&config, Source::File(&switched))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("behind"), "{error}");
+    std::fs::write(&latest_file, original).unwrap();
+    rusqlite::Connection::open(file)
+        .unwrap()
+        .execute("DELETE FROM entries WHERE pos=1", [])
+        .unwrap();
+    let holder = remote.start(&env, vec![source_pin], options()).await;
+    let error = rtk_broker::mirror::recover(&config, Source::Partner(&remote.name))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("position 1"), "{error}");
+    holder.stop().await;
+    s1.shutdown().await.unwrap();
+    s2.shutdown().await.unwrap();
 }

@@ -143,6 +143,10 @@ pub(crate) mod kind {
     /// Enrollment tickets that re-issue a principal, by ticket ID: the principal and the
     /// re-issuance its identity authority announced for it.
     pub const REISSUE_TICKET: &str = "reissue-ticket";
+    /// Sealed grant awaiting redemption, indexed by the principal being replaced.
+    pub const PENDING_REISSUE: &str = "pending-reissue";
+    /// Principals already used in the complete key log when this authority resumed.
+    pub const LOGGED_AT_RESTORE: &str = "logged-at-restore";
     /// Ticket presentations this device made and has not installed, by presentation digest.
     pub const TICKET_PRESENTED: &str = "ticket-presented";
     /// Certificates a recovery signer issued for this device, by principal, not yet installed.

@@ -25,7 +25,7 @@ const ORG_KEYS: [&str; 3] = [
 ];
 
 /// The key store of the daemon in `state`, once whoever held it has let go of it.
-async fn keys(state: &Path) -> FileKeyStore {
+pub async fn keys(state: &Path) -> FileKeyStore {
     let directory = state.join("endpoint");
     rtk_ipc::ensure_secure_socket_dir(&directory).unwrap();
     let machine = rtk_crypto::MachineId::detect().unwrap();
@@ -107,7 +107,7 @@ fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalF
     let key = |name: String, role, seed: u8| {
         TransparencySigningKey::from_seed(name, role, &[seed; 32]).unwrap()
     };
-    let signer = key("daemon-kt-log".into(), NoteRole::Log, 0x31);
+    let signer = key(rtk_broker::KT_KEY_NAME.into(), NoteRole::Log, 0x31);
     let mut checkpoint = CheckpointNote::sign(log.head(), &signer).unwrap();
     for seed in [1, 2] {
         let witness = key(format!("daemon-witness-{seed}"), NoteRole::Witness, seed);
@@ -127,6 +127,7 @@ fn directory(identities: &[rtk_sdk::Identity], now: Timestamp) -> Vec<PrincipalF
                 credential: identity.credential.clone(),
                 authority: identity.authority.clone(),
                 chain: vec![rtk_sdk::ChainEntry {
+                    proof: rtk_identity::DeviceProof::Enrollment,
                     certificate: identity.certificate.clone(),
                     signer: identity.certificate_signer,
                 }],

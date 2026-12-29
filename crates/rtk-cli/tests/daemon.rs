@@ -384,7 +384,7 @@ async fn binary_backs_up_restores_and_reads_history() {
             ])
             .await;
             assert_eq!(code, Some(0), "{made}");
-            assert_eq!(made["schema"], "cli.json.backup.create/1");
+            assert_eq!(made["schema"], "cli.json.backup.create/2");
             assert!(
                 made.to_string()
                     .contains("Only the passphrase opens this backup")

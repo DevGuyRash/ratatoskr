@@ -249,7 +249,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
                 .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
                 .await
                 .status,
-            404,
+            503,
             "an older head is not served as the current one"
         );
         let said = unproven.lines.clone();

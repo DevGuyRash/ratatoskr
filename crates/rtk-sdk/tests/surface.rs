@@ -512,9 +512,10 @@ async fn a_device_key_rotation_is_shown_only_when_the_device_set_holds_it() {
     };
     let notice = |old: &rtk_crypto::SigningKey| {
         let rotation = rtk_identity::DeviceKeyRotation::sign(
+            w.alice.principal,
             w.alice.device,
             old,
-            key(47).verifying_key(),
+            &key(47),
             w.alice.endpoint.now(),
         )
         .unwrap();

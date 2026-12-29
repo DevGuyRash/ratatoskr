@@ -3,6 +3,9 @@ use rtk_types::{DurationMs, HasOutcome, Outcome, ProposalId};
 /// Service refusals retain the shared protocol outcome, without request or secret data.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// An identity history reached a lifetime limit.
+    #[error("identity history full ({0})")]
+    HistoryFull(#[from] rtk_identity::history::HistoryLimit),
     #[error("{0}")]
     Refused(Outcome),
     #[error("overloaded; retry-after={retry_after_ms}ms", retry_after_ms = retry_after.as_millis())]
@@ -29,8 +32,19 @@ pub enum Error {
     Network(#[from] rtk_net::Error),
 }
 impl HasOutcome for Error {
+    fn explanation(&self) -> Option<String> {
+        match self {
+            Self::HistoryFull(limit) => Some(limit.explanation()),
+            _ => None,
+        }
+    }
+
     fn outcome(&self) -> Outcome {
         match self {
+            Self::HistoryFull(rtk_identity::history::HistoryLimit::Recoveries) => {
+                Outcome::PolicyDenied
+            }
+            Self::HistoryFull(_) => Outcome::NotAdmitted,
             Self::Refused(o) => o.clone(),
             Self::Overloaded { .. } => Outcome::Overloaded,
             Self::CeremonyRequired { .. } => Outcome::CeremonyRequired,
