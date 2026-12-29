@@ -902,6 +902,7 @@ async fn give(
             production: false,
         },
         recipients: vec![Recipient {
+            device: Some(recipient.device),
             principal: recipient.principal,
             agent: false,
             custodian: key.into(),
@@ -951,6 +952,7 @@ async fn give(
         origin: IngestOrigin::Import,
         declared_entropy_bits: Some(256),
         policy: custodian::PolicyBundle {
+            pair: None,
             policy: policy.clone(),
             root: None,
             relays: vec![],
