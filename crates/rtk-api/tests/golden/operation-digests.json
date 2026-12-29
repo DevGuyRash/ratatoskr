@@ -883,21 +883,21 @@
   },
   "link.create": {
     "outcomes": "114cb60fc807392926b386f619d36d0b22924f6063769e3f17f55eaa9c031d15",
-    "request": "52e2263a39cd10106aad95e58c17fccdcd0d755fd7d3f1401668f43103242322",
-    "response": "baa303c435ca9b32a408300be544ed9b42709077f967aedf59210313729bb7d1",
-    "schema": "cli.json.link.create/7"
+    "request": "93f0297321703e9570a0e25ce15af0e0337c170268f88e630942d2d6099d39db",
+    "response": "9092268be07dd8c8b73ee99911b840b8a6bf4ceb05a8b2017eb299b3649d6c18",
+    "schema": "cli.json.link.create/8"
   },
   "link.get": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "47c54e961c6e7c1db4434ece1395e1f7e164d702dd2b714b0eb972c370c3d959",
-    "response": "908ab121f7e40526cae8d461a14fc1f9bbe5d3c3e1703fbecb723f6b0d79fc98",
-    "schema": "cli.json.link.get/7"
+    "request": "395d74cf896327e6ed6abfea52b0b4f65d72a15b63af2e8e7644067dead919f2",
+    "response": "9bd90a486494f214466609f3619eaee4e8311e16d82105011bded5ba805ce252",
+    "schema": "cli.json.link.get/8"
   },
   "link.list": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "e267404687153ba1eecc783f0324977aa44a31ba49febe6221a60c2e8bb8977a",
-    "response": "e63838942ce2f55249b512662660cec49bc1a2921de149fd1beb94b7da63d911",
-    "schema": "cli.json.link.list/7"
+    "request": "1c2691b41b3273d8fa1006fe4e5c3b48ac3097aa287c4080177f367788f9ee58",
+    "response": "648b60435c241951216013d657acc79b27c160d5d73e61533ab4b02aadcb607e",
+    "schema": "cli.json.link.list/8"
   },
   "link.open": {
     "outcomes": "c50c1762b34f9160e5cb375b9a84d34ab10187b3a5703def7bf6bf799f5e9ed2",
@@ -1069,9 +1069,9 @@
   },
   "paste": {
     "outcomes": "114cb60fc807392926b386f619d36d0b22924f6063769e3f17f55eaa9c031d15",
-    "request": "1703b6d2e87cb47c4b933a9e8276708d69a019f970a035885c9e1ef5af03de42",
-    "response": "a1db892f9f62e9afa3c32d1d393c47852932b29a11dd30b6a46e1b71a4d52d76",
-    "schema": "cli.json.paste/9"
+    "request": "dfda6989820dbe5e09323a260715dfb034a960de8a85c196835a9ccdd3c7579e",
+    "response": "e308fb49f1a5be251a574af372c4b8f92ee3573d3730d8cf3a14f8e992b6c623",
+    "schema": "cli.json.paste/11"
   },
   "preflight": {
     "outcomes": "90175845e908f95aa67a7e38f5c75479329a225532c6106ae2e1c582af5e6dc3",

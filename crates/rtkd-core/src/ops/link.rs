@@ -324,6 +324,7 @@ fn link_view(
             rtk_links::machine::State::Revoked | rtk_links::machine::State::ServingRevoked
         ),
         short_url: None,
+        shortened_without_url: false,
         shortener_outcome: None,
         uses: d.uses,
         redemptions: summary.redemptions,
@@ -351,6 +352,9 @@ async fn add_redeemers(
     view: &mut rtk_api::dto::LinkView,
 ) -> Result<()> {
     let endpoint = endpoint.endpoint();
+    let (short, missing) = endpoint.link_shortening(view.link).await.map_err(domain)?;
+    view.short_url = short.map(|url| url.as_str().to_owned());
+    view.shortened_without_url = missing;
     view.leaked = endpoint.link_leaked(view.link).await.map_err(domain)?;
     if let Some(join) = &mut view.join {
         let waiting = endpoint.link_redeemers(view.link).await.map_err(domain)?;
@@ -815,7 +819,11 @@ async fn create_native(
             match client.shorten_link(view.link, &system).await {
                 Ok(short) => view.short_url = Some(short.as_str().to_owned()),
                 Err(error) => {
-                    view.shortener_outcome = Some(rtk_types::HasOutcome::outcome(&error));
+                    if let Ok((_, true)) = endpoint.endpoint().link_shortening(view.link).await {
+                        view.shortened_without_url = true;
+                    } else {
+                        view.shortener_outcome = Some(rtk_types::HasOutcome::outcome(&error));
+                    }
                 }
             }
         }

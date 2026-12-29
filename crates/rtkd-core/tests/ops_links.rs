@@ -1314,34 +1314,36 @@ mod shortening {
             },
             origin.clone(),
         );
-        client.shorten_link(refused, &refusing).await.unwrap_err();
-        for call in runtime.endpoint().open_shortenings().await.unwrap() {
+        for _ in 0..2 {
+            let error = client.shorten_link(refused, &refusing).await.unwrap_err();
+            assert_eq!(
+                rtk_types::HasOutcome::outcome(&error),
+                Outcome::PolicyDenied
+            );
             assert!(
                 runtime
                     .endpoint()
-                    .keep_settled_shortening(&call)
+                    .open_shortenings()
                     .await
                     .unwrap()
+                    .is_empty()
             );
         }
-        assert!(
-            runtime
-                .endpoint()
-                .open_shortenings()
-                .await
-                .unwrap()
-                .is_empty()
-        );
         let api = Api::start(state.path(), runtime.clone()).await;
+        let page = completed(
+            api.call::<ops::LinkList>(&PageRequest {
+                space: Some(space),
+                ..Default::default()
+            })
+            .await,
+        );
         for link in [made, refused] {
             let view = completed(api.call::<ops::LinkGet>(&LinkRequest { link }).await);
-            assert!(view.short_url.is_none());
-            let json = serde_json::to_value(&view).unwrap();
-            assert_eq!(
-                json["shortened_without_url"] == true,
-                link == made,
-                "{view:?}"
-            );
+            let listed = page.items.iter().find(|item| item.link == link).unwrap();
+            for item in [&view, listed] {
+                assert!(item.short_url.is_none());
+                assert_eq!(item.shortened_without_url, link == made, "{item:?}");
+            }
         }
         api.close().await;
         server.shutdown().await;

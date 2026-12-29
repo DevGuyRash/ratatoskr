@@ -207,6 +207,9 @@ pub struct LinkView {
     /// its fragment, which the shortener never sees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_url: Option<String>,
+    /// The shortener made the link, but this endpoint does not know its short URL.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shortened_without_url: bool,
     /// Why a requested short URL is missing: the link itself is live without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
