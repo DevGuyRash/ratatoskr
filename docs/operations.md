@@ -577,6 +577,8 @@ Three things concern whoever runs the installation:
 
 Run `rtk security disclosures "$MESSAGE"` with the JSON message reference. A possible exposure means the endpoint prepared to release the content. A crash or a lost acknowledgment can leave that record even if nobody received it.
 
+A broker observation of a link redemption gives the time and coarse IP class. It cannot tell you whether the reader decrypted the content. `rtk explain link LINK_ID` also shows fetch and redemption totals and the latest page of signed receipts. A ping reports activity that may span several messages. Look in the space inventory for 2xx responses the broker observed. Those responses say nothing about later use by the sink.
+
 Check the exported objects line in the space inventory for live egress webhooks, bridges and notify registrations. An idle registration counts once. Two schedules for one destination count twice. A delivery or digest adds evidence about what left without adding another registration. The count follows the declarations, withdrawals and expirations your device knows.
 
 The host-readable disclosure count includes enlisting a host-operated credential proxy, custodian, gateway or summarizer. An I-2 webhook records the host enrollment before the host starts serving it and a separate mark for each distinct inbound event the member accepts. A refresh or retry adds no second mark. These space-wide records do not imply that the host received all earlier messages.

@@ -3697,7 +3697,8 @@ where
             if !crate::policy::holds(&rights, crate::policy::rights::READ) {
                 return Err(BrokerError::not_found());
             }
-            let value = crate::gateway::diagnostic(shared, input.space, input.link).await?;
+            let value =
+                crate::gateway::diagnostic(shared, input.space, input.link, input.after).await?;
             Ok(vec![Frame::wrap(0, &value)?])
         }
         wire::ops::NOTIFY_REMOVE | wire::ops::WEBHOOK_REMOVE => {

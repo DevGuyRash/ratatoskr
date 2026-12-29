@@ -48,12 +48,20 @@ pub(super) async fn dispatch(
             {
                 return Err(e);
             }
+            let missing = super::security::synchronize(&runtime, &[input.space]).await;
             let mut inventory = endpoint
                 .space_inventories(input.space)
                 .await
                 .map_err(domain)?;
             let links = room_links(&runtime, input.space, &mut inventory.exported).await;
             let mut exported_objects = inventory.exported.render();
+            for (registration, at) in inventory.ping_responses {
+                exported_objects.push_str(&format!("\nThe broker saw a 2xx response for ping {registration} at {}. What the sink did next is unknown.", rtk_labels::ux::when(at)));
+            }
+            for warning in missing {
+                exported_objects.push('\n');
+                exported_objects.push_str(&warning);
+            }
             match links {
                 Ok(live) => {
                     if live

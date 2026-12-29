@@ -31,6 +31,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
+mod observations;
+pub(crate) use observations::observe;
 mod dropbox;
 mod open;
 mod shortener;
@@ -1233,6 +1235,15 @@ pub(crate) fn ledger_links(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<
             return Err(Outcome::Fenced.into());
         }
     }
+    for link in links.bindings.values() {
+        if let Some(row) = tx.get::<Declared>(DECLARED, link.as_bytes())?
+            && row.space == space
+            && let Some(at) = row.ended_at
+            && !links.ended.iter().any(|(id, _)| id == link)
+        {
+            links.ended.push((*link, at));
+        }
+    }
     Ok(links)
 }
 
@@ -2187,7 +2198,11 @@ impl BrokerClient {
         link: LinkId,
         origin: String,
     ) -> Result<LinkSummary> {
-        summary(self.link_info(space, link).await?, &origin)
+        let info = self.link_info(space, link).await?;
+        if info.redemptions > 0 {
+            self.link_observations(space, link).await?;
+        }
+        summary(info, &origin)
     }
 
     async fn link_info(

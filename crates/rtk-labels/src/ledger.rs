@@ -394,11 +394,13 @@ impl DisclosureLedger {
             .iter()
             .map(|receipt| BrokerObservationView {
                 statement: match receipt.statement.kind() {
-                    rtk_proto::ReceiptKind::WebhookDelivered => "the broker saw a response",
-                    rtk_proto::ReceiptKind::LinkRedeemed => "the broker saw a redemption request",
-                    _ => "broker-observed",
-                }
-                .into(),
+                    rtk_proto::ReceiptKind::WebhookDelivered => "the broker saw a response".into(),
+                    rtk_proto::ReceiptKind::LinkRedeemed => match receipt.statement.subject() {
+                        ReceiptSubject::Link { link, ip_class } => format!("The broker saw a redemption request for link {link} at {} ({ip_class}). Decryption is unknown.", crate::ux::when(receipt.statement.observed_at())),
+                        _ => "broker-observed".into(),
+                    },
+                    _ => "broker-observed".into(),
+                },
                 receipt: receipt.clone(),
             })
             .collect()

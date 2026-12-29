@@ -45,6 +45,7 @@ pub struct SpaceInventories {
     pub plaintext: PlaintextInventory,
     pub history: LabelHistory,
     pub exported: rtk_labels::ledger::ExportedObjects,
+    pub ping_responses: Vec<(rtk_types::RegistrationId, rtk_types::Timestamp)>,
     pub combinations: rtk_labels::CombinationReport,
 }
 
@@ -906,6 +907,12 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         plaintext,
         history,
         exported,
+        ping_responses: ctx
+            .tx
+            .scan(crate::evidence::PING, space.as_bytes())?
+            .into_iter()
+            .map(|(_, response)| response)
+            .collect(),
         combinations,
     })
 }

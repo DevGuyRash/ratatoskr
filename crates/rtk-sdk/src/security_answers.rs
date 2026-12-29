@@ -192,7 +192,8 @@ impl Endpoint {
         self.run(move |ctx| {
             let held = crate::diagnostics::readable_message(ctx, message)?;
             let thread = held.header.statement.thread;
-            let (ledger, _) = crate::label_state::ledger(ctx.tx, message.space)?;
+            let (mut ledger, _) = crate::label_state::ledger(ctx.tx, message.space)?;
+            crate::links::observe(ctx, message.space, &mut ledger)?;
             let mut paths = Vec::new();
             let mut entries = Vec::new();
             let mut unknown_link_scope = false;

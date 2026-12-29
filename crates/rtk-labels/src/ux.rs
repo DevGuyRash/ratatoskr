@@ -298,6 +298,7 @@ impl DisclosureAnswer {
                 "The ledger here records nothing that took this message out of the group.".into(),
             );
         }
+        lines.extend(self.observed_by_broker.iter().cloned());
         lines.extend(self.limits.iter().cloned());
         lines.join("\n")
     }
@@ -395,7 +396,7 @@ impl DisclosureLine {
     }
 }
 /// A time as a person reads it, to the minute, in UTC.
-fn when(at: Timestamp) -> String {
+pub fn when(at: Timestamp) -> String {
     let minutes = at.as_millis() / 60_000;
     // Civil date from days since 1970-01-01, counted in years that begin in March.
     let days = minutes / 1440 + 719_468;
