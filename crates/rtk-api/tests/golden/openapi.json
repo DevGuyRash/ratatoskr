@@ -9284,6 +9284,10 @@
           {
             "description": "The broker: the space needs a new sequencer first (§18.4).",
             "properties": {
+              "broker": {
+                "description": "The ID of the server that signed both records, in lowercase hex.",
+                "type": "string"
+              },
               "generation": {
                 "$ref": "#/components/schemas/Generation"
               },
@@ -9297,6 +9301,7 @@
             },
             "required": [
               "party",
+              "broker",
               "generation",
               "last_before"
             ],
@@ -15292,9 +15297,9 @@
         "properties": {
           "approval_threshold": {
             "format": "uint64",
+            "maximum": 18446744073709551615,
             "minimum": 0,
-            "type": "integer",
-            "maximum": 18446744073709551615
+            "type": "integer"
           },
           "creator": {
             "$ref": "#/components/schemas/PrincipalId"
@@ -16192,6 +16197,13 @@
           },
           "source": {
             "$ref": "#/components/schemas/SpaceId"
+          },
+          "voters": {
+            "description": "The principals whose verified votes appointed this fresh group.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -33327,6 +33339,67 @@
         "oneOf": [
           {
             "additionalProperties": false,
+            "description": "Exchange signed installations under the original space ID.",
+            "properties": {
+              "proof": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "decision",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Request permanent exclusion of this device's exact binding vote.",
+            "properties": {
+              "space": {
+                "$ref": "#/components/schemas/SpaceId"
+              },
+              "step": {
+                "const": "retire-vote",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "space"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Verify the appointed broker's receipt before voting again.",
+            "properties": {
+              "receipt": {
+                "type": "string"
+              },
+              "step": {
+                "const": "record-retirement",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "receipt"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "description": "Sign the continuous history checked here for the chosen operator's inspection.",
             "properties": {
               "offer": {
@@ -33345,8 +33418,18 @@
           },
           {
             "additionalProperties": false,
-            "description": "Review the last common checkpoint. After confirmation return this person's ballot.",
+            "description": "Without agreements, return a draft. With every agreement, review and vote.",
             "properties": {
+              "agreements": {
+                "default": null,
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
               "members": {
                 "default": null,
                 "description": "The old members continuing together. Omit for everyone. Both people continue in a direct space.",
@@ -33792,6 +33875,13 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId",
             "description": "The destination for a move, the original space for reconciliation."
+          },
+          "voters": {
+            "description": "The principals whose verified votes appointed this fresh group.",
+            "items": {
+              "$ref": "#/components/schemas/PrincipalId"
+            },
+            "type": "array"
           }
         },
         "required": [

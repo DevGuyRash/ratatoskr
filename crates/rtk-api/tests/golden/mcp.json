@@ -33514,6 +33514,67 @@
           "oneOf": [
             {
               "additionalProperties": false,
+              "description": "Exchange signed installations under the original space ID.",
+              "properties": {
+                "proof": {
+                  "default": null,
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                "step": {
+                  "const": "decision",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Request permanent exclusion of this device's exact binding vote.",
+              "properties": {
+                "space": {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                "step": {
+                  "const": "retire-vote",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "space"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Verify the appointed broker's receipt before voting again.",
+              "properties": {
+                "receipt": {
+                  "type": "string"
+                },
+                "step": {
+                  "const": "record-retirement",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "receipt"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "Sign the continuous history checked here for the chosen operator's inspection.",
               "properties": {
                 "offer": {
@@ -33532,8 +33593,18 @@
             },
             {
               "additionalProperties": false,
-              "description": "Review the last common checkpoint. After confirmation return this person's ballot.",
+              "description": "Without agreements, return a draft. With every agreement, review and vote.",
               "properties": {
+                "agreements": {
+                  "default": null,
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
                 "members": {
                   "default": null,
                   "description": "The old members continuing together. Omit for everyone. Both people continue in a direct space.",
@@ -33963,6 +34034,67 @@
       "oneOf": [
         {
           "additionalProperties": false,
+          "description": "Exchange signed installations under the original space ID.",
+          "properties": {
+            "proof": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "step": {
+              "const": "decision",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "space"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Request permanent exclusion of this device's exact binding vote.",
+          "properties": {
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            },
+            "step": {
+              "const": "retire-vote",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "space"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Verify the appointed broker's receipt before voting again.",
+          "properties": {
+            "receipt": {
+              "type": "string"
+            },
+            "step": {
+              "const": "record-retirement",
+              "type": "string"
+            }
+          },
+          "required": [
+            "step",
+            "receipt"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Sign the continuous history checked here for the chosen operator's inspection.",
           "properties": {
             "offer": {
@@ -33981,8 +34113,18 @@
         },
         {
           "additionalProperties": false,
-          "description": "Review the last common checkpoint. After confirmation return this person's ballot.",
+          "description": "Without agreements, return a draft. With every agreement, review and vote.",
           "properties": {
+            "agreements": {
+              "default": null,
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "members": {
               "default": null,
               "description": "The old members continuing together. Omit for everyone. Both people continue in a direct space.",
