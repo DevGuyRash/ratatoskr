@@ -262,6 +262,79 @@ async fn a_takeover_publishes_an_owed_notice_after_a_failed_attempt() {
     owed_notice("journal.after_append=crash", Then::FailedAttempt).await;
 }
 
+/// PRD §8.5: the first thing after a takeover is a deletion whose time has come. Nobody asks the
+/// broker for anything, and members still get the notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_takeover_by_a_timer_publishes_the_deletion() {
+    let _serial = SERIAL.lock().await;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let id = env.org.identity();
+    let elsewhere = env.org.device_of(id.principal);
+    let first = env.start(options(&env, &clock)).await;
+    let mut owner = Client::connect(first.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    add_members(&mut owner, space, 0, &[&elsewhere]).await;
+    let hour = DurationMs::from_secs(3600);
+    let due = clock_now(&clock).saturating_add(hour);
+    let header = altered_header(&id, space, &Spec::text(), b"timed", |header| {
+        header.burn_class = rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime { at: due }]),
+            hide_until_floor: false,
+        };
+    });
+    let timed = owner.call(&message_with(header, space, 1, b"timed")).await;
+    let timed = open_or_refusal::<rtk_proto::SendAccepted>(&timed).unwrap();
+    let timed = timed.annotation.statement.seq.0;
+    let stores = Stores {
+        state: "successor".into(),
+        ..Stores::main(&env)
+    };
+    let second = env
+        .start_with(
+            &stores,
+            [random16(), random16()].concat().try_into().unwrap(),
+            options(&env, &clock),
+            None,
+        )
+        .await;
+    // It has the space loaded now, and has found nothing to publish.
+    let mut waiting = Client::connect(second.addr, &env.ca, &elsewhere).await;
+    let early = waiting.call(&end_secret(space)).await;
+    assert_eq!(refused(&early), Outcome::Fenced);
+    waiting.close().await;
+    owner.close().await;
+    first.stop().await;
+    clock.advance(hour.saturating_add(hour));
+
+    // Only looking into the store: a request would publish the notice too.
+    let held = async |condition: &str| {
+        env.query_count(
+            Db::Primary,
+            &format!("SELECT count(*) FROM space_log WHERE space_id=$1 AND {condition}"),
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(timed.try_into().unwrap()),
+            ],
+        )
+        .await
+    };
+    let appears = async |condition: &str| {
+        tokio::time::timeout(WAIT, async {
+            while held(condition).await == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok()
+    };
+    assert!(appears("seq=$2 AND burned").await, "the deletion");
+    assert!(appears("seq-1=$2").await, "its notice");
+    second.stop().await;
+}
+
 /// What the second broker does first.
 #[derive(PartialEq)]
 enum Then {
