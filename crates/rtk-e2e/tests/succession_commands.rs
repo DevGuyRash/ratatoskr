@@ -1556,15 +1556,48 @@ async fn fresh_journey(env: Env, loss: Loss) {
         b.cli(&["space", "successors", name], None).await.1["reply"]["result"]["space"] == name
     })
     .await;
-    let original = done(
-        founder.as_ref().unwrap_or(&a),
-        &["space", "successors", name, "--name", id],
-    )
+    let alternate = env.path("other-writer.toml");
+    let other = if two_pending {
+        fs::write(
+            &alternate,
+            fs::read_to_string(config)
+                .unwrap()
+                .replace("successor = 2", "successor = 3"),
+        )
+        .unwrap();
+        let (_, reply) = a
+            .cli(
+                &[
+                    "operator",
+                    "succession",
+                    "--config",
+                    alternate.to_str().unwrap(),
+                ],
+                None,
+            )
+            .await;
+        Some(reply["broker"].as_str().unwrap().to_owned())
+    } else {
+        None
+    };
+    let mut names = vec!["space", "successors", name, "--name", id];
+    if let Some(other) = &other {
+        names.extend(["--name", other.as_str()]);
+    }
+    let original = done(founder.as_ref().unwrap_or(&a), &names).await;
+    let knows = |reply: Value| {
+        reply["reply"]["result"]["successors"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|s| s["broker"] == id))
+    };
+    until("the first voter knows the plan", async || {
+        knows(a.cli(&["space", "successors", name], None).await.1)
+    })
     .await;
-    until("the first voter knows the plan",async ||a.cli(&["space","successors",name],None).await.1["reply"]["result"]["successors"][0]["broker"]==id).await;
     until("the other person knows the plan", async || {
-        b.cli(&["space","successors",name],None).await.1["reply"]["result"]["successors"][0]["broker"] == id
-    }).await;
+        knows(b.cli(&["space", "successors", name], None).await.1)
+    })
+    .await;
     let read = |space: &str| json!({"space":space,"register":"place","limit":8}).to_string();
     let write = |value: &str, previous: Value| {
         json!({"space":space,"write":{"register":"place","value":value,"if_seq":previous}})
@@ -1636,7 +1669,9 @@ async fn fresh_journey(env: Env, loss: Loss) {
     }
     if let Some(owner) = &mut founder {
         receives(owner, "agreed stretch").await;
-        drop(owner.process.take());
+        if !two_pending {
+            drop(owner.process.take());
+        }
     }
     if different {
         // Both continuing administrators lack invite. The founder stays out.
@@ -1678,6 +1713,9 @@ async fn fresh_journey(env: Env, loss: Loss) {
         .message
         .seq;
     assert!(omitted > marker);
+    if two_pending {
+        receives(founder.as_ref().unwrap(), "missing end").await;
+    }
     succession::wait_for_audit(&state, space).await;
     old.signal(nix::sys::signal::Signal::SIGKILL);
     assert!(!old.wait().await.success());
@@ -1713,6 +1751,42 @@ async fn fresh_journey(env: Env, loss: Loss) {
         .await;
     let end = offer["through"].as_u64().unwrap();
     assert!(end >= omitted.0);
+    if two_pending {
+        // The founder voted alone for a different server. The other
+        // two administrators can form a quorum without that vote.
+        let owner = founder.as_mut().unwrap();
+        let (key, device) = later.as_ref().unwrap();
+        let (_, alternative) = owner
+            .cli(
+                &[
+                    "operator",
+                    "succession",
+                    "--config",
+                    alternate.to_str().unwrap(),
+                    "--space",
+                    name,
+                    "--voter",
+                    logical_creator.as_str().unwrap(),
+                    "--voter",
+                    &alice.principal.to_string(),
+                ],
+                None,
+            )
+            .await;
+        assert_eq!(alternative["broker"], json!(other));
+        let file = env.path("partial.json");
+        fs::write(&file, alternative.to_string()).unwrap();
+        approve(
+            owner,
+            key,
+            *device,
+            name,
+            file.to_str().unwrap(),
+            &alternative,
+        )
+        .await;
+        drop(owner.process.take());
+    }
     let observe = json!({"step":"history","offer":offer["offer"]});
     if !team && !offline {
         // The member holding the longer history votes before learning that
