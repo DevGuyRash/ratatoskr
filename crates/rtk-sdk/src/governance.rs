@@ -2317,6 +2317,7 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         ControllerStatementBody::BridgeOptIn { target, expiry, .. } => {
             crate::consent_review::bounded_opt_in(ctx, target, *expiry)?;
         }
+        ControllerStatementBody::LiftThread { .. } => check_lift(ctx, statement)?,
         ControllerStatementBody::DerivativeLoosen { space, base, value } => {
             crate::derivation::check_base(ctx, *space, *base, *value)?;
         }
@@ -2379,6 +2380,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
             ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
         }
         ControllerStatementBody::DerivativeRelax { .. }
+        | ControllerStatementBody::LiftThread { .. }
         | ControllerStatementBody::DerivativeLoosen { .. } => {
             crate::derivation::schedule(ctx, statement)?;
         }
@@ -2531,7 +2533,7 @@ fn publish_in(
     // lift an earlier refusal, so sign those again with the new restriction.
     let prefix = branch(record.space, manifest.principal, ctx.inner.device);
     for held in narrowings(ctx.tx, record.space, &prefix)? {
-        for rule in held.signed.statement.rules {
+        for rule in held.remaining(ctx, record.space)?.rules {
             if !rules.contains(&rule) {
                 rules.push(rule);
             }
@@ -2924,7 +2926,218 @@ fn restrictions(tx: &Tx<'_>, space: SpaceId, author: PrincipalId) -> Result<Vec<
     Ok(held)
 }
 
+pub(crate) const LIFT_CONTROL: &str = "rtk-sdk.lift-thread";
+const LIFTS: &str = "copy-thread-releases";
+
+/// A release is kept separately from the signed restriction. Replaying earlier
+/// controls must never turn the release into permission for a later position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Lift {
+    pub(crate) at: Seq,
+    published: Timestamp,
+    decision: SignedControllerStatement,
+}
+
+impl Lift {
+    pub(crate) fn keep(&self, tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+        let ControllerStatementBody::LiftThread {
+            space: named,
+            position,
+            ..
+        } = *self.decision.statement.body.opened()
+        else {
+            return Err(Outcome::Malformed.into());
+        };
+        if named != space || position >= self.at || rtk_codec::to_vec(self)?.len() > MAX_NARROWING {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let mut key = seq_key(space, position);
+        key.extend_from_slice(&self.decision.digest()?);
+        tx.put(LIFTS, &key, self)
+    }
+}
+
+pub(crate) fn lifts(tx: &Tx<'_>, space: SpaceId, position: Seq) -> Result<Vec<Lift>> {
+    Ok(tx
+        .scan::<Lift>(LIFTS, &seq_key(space, position))?
+        .into_iter()
+        .map(|(_, lift)| lift)
+        .collect())
+}
+
+impl Narrowing {
+    fn digest(&self) -> Result<[u8; 32]> {
+        Ok(rtk_proto::tagged_digest(
+            "ratatoskr.sdk.copy-base",
+            &self.signed,
+        )?)
+    }
+
+    // Verification is at use, also for a handoff. The signing set and any
+    // objection window may be learned only after the sealed control arrives.
+    fn remaining(&self, ctx: &Ctx<'_>, space: SpaceId) -> Result<ConsentManifest> {
+        let mut held = self.signed.statement.clone();
+        for lift in lifts(ctx.tx, space, self.seq)? {
+            let ControllerStatementBody::LiftThread {
+                space: named,
+                thread,
+                position,
+                digest,
+                ..
+            } = *lift.decision.statement.body.opened()
+            else {
+                continue;
+            };
+            if named != space
+                || position != self.seq
+                || digest != self.digest()?
+                || lift.decision.statement.principal != self.author()
+                || lift.at <= position
+            {
+                continue;
+            }
+            if counts_at_once(ctx, &lift.decision)?
+                || crate::identity_journal::unopposed(
+                    ctx,
+                    &lift.decision,
+                    lift.published.min(ctx.now),
+                )?
+            {
+                held.rules
+                    .retain(|rule| rule.scope() != rtk_proto::ConsentScope::Thread(space, thread));
+            }
+        }
+        Ok(held)
+    }
+}
+
+fn lift_body(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    thread: rtk_types::ThreadId,
+) -> Result<ControllerStatementBody> {
+    let author = ctx.principal()?;
+    let record = space::load(ctx.tx, space)?;
+    let scope = rtk_proto::ConsentScope::Thread(space, thread);
+    if crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)? {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    if derivative_rules(&in_force(ctx)?, space)
+        .iter()
+        .any(|r| r.scope() == scope)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    for held in restrictions(ctx.tx, space, author)? {
+        if held
+            .remaining(ctx, space)?
+            .rules
+            .iter()
+            .any(|r| r.scope() == scope)
+        {
+            return Ok(ControllerStatementBody::LiftThread {
+                space,
+                generation: record.policy.generation,
+                thread,
+                position: held.seq,
+                digest: held.digest()?,
+            });
+        }
+    }
+    Err(Outcome::NotFound.into())
+}
+
+fn check_lift(ctx: &Ctx<'_>, decision: &SignedControllerStatement) -> Result<()> {
+    let ControllerStatementBody::LiftThread { space, thread, .. } =
+        *decision.statement.body.opened()
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    match lift_body(ctx, space, thread) {
+        Ok(expected)
+            if decision.statement.principal == ctx.principal()?
+                && &expected == decision.statement.body.opened() =>
+        {
+            Ok(())
+        }
+        Ok(_) | Err(SdkError::Outcome(Outcome::NotFound)) => Err(Outcome::CasConflict.into()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn queue_lift(
+    ctx: &mut Ctx<'_>,
+    decision: SignedControllerStatement,
+) -> Result<crate::OutboxId> {
+    crate::identity_journal::require_high_risk(ctx)?;
+    check_lift(ctx, &decision)?;
+    if !counts_at_once(ctx, &decision)?
+        && !crate::identity_journal::unopposed(ctx, &decision, ctx.now)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let ControllerStatementBody::LiftThread { space, .. } = *decision.statement.body.opened()
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    let body = rtk_codec::to_vec(&decision)?;
+    if body.len() + 32 > MAX_NARROWING {
+        return Err(SdkError::CopyRestrictionTooLarge);
+    }
+    let thread = space::load(ctx.tx, space)?.main_thread;
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            space,
+            thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: LIFT_CONTROL.into(),
+                body,
+            }),
+        ),
+    )
+}
+
+pub(crate) fn apply_lift(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    at: Seq,
+    published: Timestamp,
+    bytes: &[u8],
+) -> Result<()> {
+    let decision: SignedControllerStatement = rtk_codec::from_slice(bytes)?;
+    let ControllerStatementBody::LiftThread { generation, .. } = *decision.statement.body.opened()
+    else {
+        return Err(Outcome::Malformed.into());
+    };
+    if !counts_at_once(ctx, &decision)?
+        && !crate::identity_journal::unopposed(ctx, &decision, published)?
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if decision.statement.principal != sender || generation != record.policy.generation {
+        return Err(Outcome::CasConflict.into());
+    }
+    Lift {
+        at,
+        published,
+        decision,
+    }
+    .keep(ctx.tx, record.space)
+}
+
 impl Endpoint {
+    /// After removing a private thread restriction, review the first matching
+    /// published restriction. Sign and submit through Self::widen_derivative_consent.
+    pub async fn thread_release(
+        &self,
+        space: SpaceId,
+        thread: rtk_types::ThreadId,
+    ) -> Result<ControllerStatementBody> {
+        self.run(move |ctx| lift_body(ctx, space, thread)).await
+    }
+
     /// All signed branches. Copies require agreement of every branch (§12.9).
     pub async fn derivative_narrowings(
         &self,
@@ -3019,8 +3232,8 @@ pub(crate) fn derivative_narrowing_gate(
     }
     let mut projections = restrictions(ctx.tx, record.space, author)?
         .into_iter()
-        .map(|held| held.signed.statement)
-        .collect::<Vec<_>>();
+        .map(|held| held.remaining(ctx, record.space))
+        .collect::<Result<Vec<_>>>()?;
     // Private policy applies here immediately, even before the control is sequenced.
     if author == ctx.principal()? {
         projections.push(in_force(ctx)?);

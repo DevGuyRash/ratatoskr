@@ -950,7 +950,8 @@ pub(crate) fn suspect_actions(
                         SuspectRemedy::RevertControllerSet
                     }
                     ControllerStatementBody::DerivativeRelax { .. }
-                    | ControllerStatementBody::DerivativeLoosen { .. } => SuspectRemedy::Quarantine,
+                    | ControllerStatementBody::DerivativeLoosen { .. }
+                    | ControllerStatementBody::LiftThread { .. } => SuspectRemedy::Quarantine,
                     body if body.is_consent_change() => SuspectRemedy::NarrowAuthority,
                     _ => SuspectRemedy::Quarantine,
                 },
@@ -1007,6 +1008,7 @@ pub(crate) fn revert_suspect(ctx: &Ctx<'_>, state: &IdentityState) -> Result<()>
                 body,
                 ControllerStatementBody::DerivativeRelax { .. }
                     | ControllerStatementBody::DerivativeLoosen { .. }
+                    | ControllerStatementBody::LiftThread { .. }
             )
             && crate::identity_journal::applied_here(ctx, record)?
             && !ctx.tx.exists(kind::SUSPECT_REVERTED, &record.digest)?

@@ -13,6 +13,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
                 | ControllerStatementBody::DerivativeLoosen { .. }
+                | ControllerStatementBody::LiftThread { .. }
                 | ControllerStatementBody::MentionPull { .. }
         ) | (
             OperationId::ConsentReplace,

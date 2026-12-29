@@ -838,6 +838,7 @@ fn settle_consent(ctx: &Ctx<'_>, principal: PrincipalId, state: &IdentityState) 
             body,
             ControllerStatementBody::DerivativeRelax { .. }
                 | ControllerStatementBody::DerivativeLoosen { .. }
+                | ControllerStatementBody::LiftThread { .. }
         );
         if effect == Some(None) || effect.is_some() && !apart {
             continue;
@@ -1764,6 +1765,7 @@ impl Endpoint {
                                     ControllerStatementBody::ConsentReset { .. }
                                         | ControllerStatementBody::DerivativeRelax { .. }
                                         | ControllerStatementBody::DerivativeLoosen { .. }
+                                        | ControllerStatementBody::LiftThread { .. }
                                 )
                         }) && unread(ctx, &settle(ctx)?)?
                         {

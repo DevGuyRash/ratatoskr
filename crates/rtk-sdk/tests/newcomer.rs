@@ -11157,6 +11157,7 @@ async fn a_controller_reopens_one_thread_for_existing_and_later_members() {
         "thread": main, "position": seq, "digest": digest
     }}))
     .unwrap();
+    assert_eq!(author.thread_release(t.space, main).await.unwrap(), body);
     let signed = common::consent::as_it_reads(&t.alice, body);
     let id = author
         .widen_derivative_consent(signed.clone())

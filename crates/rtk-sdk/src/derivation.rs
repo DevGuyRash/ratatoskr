@@ -1313,7 +1313,8 @@ fn queue_decision(
     // in the target space can publish this control.
     let space = match decision.statement.body.opened() {
         ControllerStatementBody::DerivativeRelax { target, .. } => target.space,
-        ControllerStatementBody::DerivativeLoosen { space, .. } => *space,
+        ControllerStatementBody::LiftThread { space, .. }
+        | ControllerStatementBody::DerivativeLoosen { space, .. } => *space,
         _ => return Err(Outcome::Malformed.into()),
     };
     if crate::space::find(ctx.tx, space)?.is_none_or(|record| {
@@ -1331,6 +1332,15 @@ fn queue_decision(
         return Ok(None);
     }
     let id = match *decision.statement.body.opened() {
+        ControllerStatementBody::LiftThread { .. } => {
+            match crate::governance::queue_lift(ctx, decision) {
+                Err(SdkError::Outcome(Outcome::CasConflict)) => {
+                    ctx.tx.delete(SCHEDULED, &digest)?;
+                    return Ok(None);
+                }
+                other => other?,
+            }
+        }
         ControllerStatementBody::DerivativeLoosen { space, base, .. } => {
             if recorded_projection(ctx.tx, space, ctx.principal()?)?.is_some_and(|p| p.cg > base) {
                 ctx.tx.delete(SCHEDULED, &digest)?;
@@ -1616,8 +1626,17 @@ impl Endpoint {
         &self,
         decision: SignedControllerStatement,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| queue_widening(ctx, decision))
-            .await
+        self.run_changed(move |ctx| {
+            if matches!(
+                decision.statement.body.opened(),
+                ControllerStatementBody::LiftThread { .. }
+            ) {
+                crate::governance::queue_lift(ctx, decision)
+            } else {
+                queue_widening(ctx, decision)
+            }
+        })
+        .await
     }
 
     /// Publish the author's current derivative decision in-group. A device can narrow an

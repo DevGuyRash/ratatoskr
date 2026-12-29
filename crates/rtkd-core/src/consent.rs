@@ -164,6 +164,12 @@ pub enum Step {
     Review { code: Option<String> },
     /// Refuse a principal from now on.
     Block { principal: PrincipalId },
+    /// Release one earlier publication's copy limits on a single thread.
+    LiftThread {
+        space: rtk_types::SpaceId,
+        thread: rtk_types::ThreadId,
+        code: Option<String>,
+    },
     /// Show what widening a published derivative decision means, or do it with the code it was
     /// shown with.
     Widen {
@@ -328,6 +334,25 @@ pub(crate) async fn reset(runtime: &EndpointRuntime, code: Option<&str>) -> Resu
     sign_shown(runtime, body, code).await
 }
 
+const LIFTED: &str = "The signed thread release was published. Other restrictions still apply. Run lift-thread again to check for another publication.";
+
+pub(crate) async fn lift_thread(
+    runtime: &EndpointRuntime,
+    space: rtk_types::SpaceId,
+    thread: rtk_types::ThreadId,
+    code: Option<&str>,
+) -> Result<(Option<(rtk_types::ProposalId, String)>, &'static str)> {
+    let body = runtime
+        .endpoint()
+        .thread_release(space, thread)
+        .await
+        .map_err(domain)?;
+    match sign_shown(runtime, body, code).await? {
+        Loosening::Shown(id, text) => Ok((Some((id, text)), LIFTED)),
+        Loosening::Signed(decision) => Ok((None, loosen(runtime, *decision).await?)),
+    }
+}
+
 /// `rtk consent widen`: let others do more again with what this principal sends in `space` than it
 /// last decided (§12.9 `consent:loosen`). Without the code it shows what that means. With it, the
 /// controller keys this machine holds sign exactly that, and it counts from its place in the space.
@@ -423,7 +448,12 @@ async fn sign_shown(
     let immediate = rtk_identity::effective_without_window(&set, &body, keys.len());
     let here = immediate
         || (keys.len() == 1
-            && (reset || matches!(body, ControllerStatementBody::DerivativeLoosen { .. })));
+            && (reset
+                || matches!(
+                    body,
+                    ControllerStatementBody::DerivativeLoosen { .. }
+                        | ControllerStatementBody::LiftThread { .. }
+                )));
     let mut decision = format!("Principal {}.\n", runtime.principal());
     let mut stable = body.clone();
     match &mut stable {
@@ -443,6 +473,7 @@ async fn sign_shown(
             decision.push_str(&rtk_policy::render_statement_body(&body).map_err(domain)?);
         }
         ControllerStatementBody::DerivativeLoosen { .. }
+        | ControllerStatementBody::LiftThread { .. }
         | ControllerStatementBody::MentionPull { .. } => {
             decision.push_str(&rtk_policy::render_statement_body(&body).map_err(domain)?);
         }
@@ -513,6 +544,7 @@ pub(crate) fn decided_here(body: &ControllerStatementBody) -> bool {
     matches!(
         body.opened(),
         ControllerStatementBody::DerivativeLoosen { .. }
+            | ControllerStatementBody::LiftThread { .. }
             | ControllerStatementBody::MentionPull { .. }
     )
 }
@@ -549,13 +581,17 @@ pub(crate) async fn loosen(
             _ => Err(Error::denied("the proposed decision did not take effect")),
         };
     }
+    let lift = matches!(
+        decision.statement.body.opened(),
+        ControllerStatementBody::LiftThread { .. }
+    );
     let id = endpoint.widen_derivative_consent(decision).await;
     let id = id.map_err(domain)?;
     client
         .wait_accepted(id, BROKER_WAIT)
         .await
         .map_err(domain)?;
-    Ok(WIDENED)
+    Ok(if lift { LIFTED } else { WIDENED })
 }
 
 /// `rtk consent review`: what is in force for this agent and what its operator still has to

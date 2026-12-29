@@ -189,6 +189,9 @@ pub mod classes {
         "ratatoskr.controller.derivative-loosen",
         KeyClass::Controller,
     );
+    /// A thread-specific release of a signed copy restriction.
+    pub const CONTROLLER_LIFT_THREAD: StatementClass =
+        StatementClass::new("ratatoskr.controller.lift-thread", KeyClass::Controller);
     /// The `consent:loosen` for one member's mentions.
     pub const CONTROLLER_MENTION_PULL: StatementClass =
         StatementClass::new("ratatoskr.controller.mention-pull", KeyClass::Controller);
@@ -258,6 +261,7 @@ pub mod classes {
         CONTROLLER_VETO,
         CONTROLLER_DERIVATIVE_RELAX,
         CONTROLLER_DERIVATIVE_LOOSEN,
+        CONTROLLER_LIFT_THREAD,
         CONTROLLER_MENTION_PULL,
         CONTROLLER_BRIDGE_OPT_IN,
         CONTROLLER_ASK_ANSWER,

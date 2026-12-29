@@ -496,6 +496,20 @@ pub enum ControllerStatementBody {
     },
     /// An external-key role binding (the controller direction).
     RoleBinding(RoleBinding),
+    /// Stop applying just the named thread's restrictions in one signed projection (§12.9).
+    /// All other rules, positions and per-message limits continue unchanged.
+    LiftThread {
+        /// Space in which the statement can take effect.
+        space: SpaceId,
+        /// Policy generation at publication.
+        generation: rtk_types::Generation,
+        /// The only scope being reopened.
+        thread: ThreadId,
+        /// Sequence of the device-signed projection.
+        position: rtk_types::Seq,
+        /// Digest of that signed projection.
+        digest: [u8; 32],
+    },
 }
 
 /// What a sealed consent statement says, with the random bytes that keep anybody from guessing it
@@ -616,6 +630,7 @@ impl ControllerStatementBody {
                 | Self::BridgeOptIn { .. }
                 | Self::DerivativeRelax { .. }
                 | Self::DerivativeLoosen { .. }
+                | Self::LiftThread { .. }
         )
     }
 
@@ -708,6 +723,7 @@ impl Statement for ControllerStatement {
             ControllerStatementBody::DerivativeLoosen { .. } => {
                 classes::CONTROLLER_DERIVATIVE_LOOSEN
             }
+            ControllerStatementBody::LiftThread { .. } => classes::CONTROLLER_LIFT_THREAD,
             ControllerStatementBody::MentionPull { .. } => classes::CONTROLLER_MENTION_PULL,
             ControllerStatementBody::BridgeOptIn { .. } => classes::CONTROLLER_BRIDGE_OPT_IN,
             ControllerStatementBody::AskAnswer { .. } => classes::CONTROLLER_ASK_ANSWER,

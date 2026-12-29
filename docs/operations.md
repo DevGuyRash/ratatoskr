@@ -148,6 +148,10 @@ Other subjects include `{"peer-below":"X1"}` (a peer with no current enforcement
 
 Your endpoint checks the invitation policy first and the current members and destinations when it receives the Welcome. It checks again before sending, including when releasing queued drafts. A failed check pauses sends. Acknowledging a change to the audience does not lift a personal restriction.
 
+### Reopen copying in a thread
+
+A copy restriction you sign applies in the spaces you already use. Global restrictions also go to spaces you join later. Members receive only the copy restrictions for their space. The controller who removes a thread restriction from the private manifest with `rtk consent replace` must also release the signed restriction that other members hold. Run `rtk consent lift-thread SPACE THREAD`, check the publication and repeat with `--code CODE`. A single signature waits for the objection window. If several devices published restrictions, repeat for each until the command reports no matching publication. Other rules and the limits each message carried still apply.
+
 ### When the consent rules are lost
 
 If `rtk consent review` reports a change this device cannot read, bring another device online in the same note-to-self or give this one the original signed statement. The controller report and diagnostics list the affected changes under `unread_consent`.
