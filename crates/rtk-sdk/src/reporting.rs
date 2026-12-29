@@ -30,6 +30,8 @@ pub(crate) const CONTROL: &str = "rtk-sdk.reporting/1";
 pub(crate) const OFFER_CONTROL: &str = "rtk-sdk.report-offer/1";
 const OFFER: &str = "report-offer";
 pub(crate) const EVIDENCE: &str = "header-mismatch-evidence";
+// One authorization per journaled send, consumed atomically with outbox submission.
+const READY: &str = "report-ready";
 const DONE: &str = "report-effect";
 const PRESERVED: &str = "preserved-report";
 const KEY: &str = "rtk-sdk.moderator";
@@ -651,14 +653,9 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let completed = ctx.tx.scan::<Vec<u8>>(DONE, &[])?;
             for packet in report.packets() {
                 if preserved(ctx, packet.source)?.as_ref() != Some(packet) {
                     crate::dispatch::report_gate(ctx, packet.source)?.map_err(SdkError::Outcome)?;
-                }
-                let encoded = rtk_codec::to_vec(packet)?;
-                if !completed.iter().any(|(_, known)| known == &encoded) {
-                    return Err(Outcome::JournalUnavailable.into());
                 }
             }
             // The moderator's devices let go of the report when its recipient said they would, or
@@ -667,6 +664,16 @@ impl Endpoint {
             let keep = recipient.retention.max(floor);
             let bundle = ReportBundle::seal(report, space, &recipient)?;
             crate::outbox::submit_idempotent(ctx, space, key, intent, |ctx| {
+                for packet in bundle.packets() {
+                    let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(packet, &recipient))?);
+                    let key = ctx
+                        .tx
+                        .keys_after(READY, &digest, &[], 1)?
+                        .into_iter()
+                        .next()
+                        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+                    ctx.tx.delete(READY, &key)?;
+                }
                 let mut compose = crate::Compose::new(
                     space,
                     record.main_thread,
@@ -760,6 +767,10 @@ impl ReportSystem {
     }
 }
 impl ExternalSystem for ReportSystem {
+    // Posting the packet as a request result would itself deliver it to the moderator.
+    fn private(&self) -> bool {
+        true
+    }
     fn declaration(&self) -> ExternalDeclaration {
         ExternalDeclaration {
             durable_external_keys: true,
@@ -774,7 +785,11 @@ impl ExternalSystem for ReportSystem {
     fn disclosure(&self) -> Option<Disclosure> {
         Some(Disclosure {
             object: DisclosedObject::Message(self.plan.source),
-            path: DisclosurePath::Report,
+            path: if self.plan.preserve {
+                DisclosurePath::ReportPreserve
+            } else {
+                DisclosurePath::Report
+            },
             recipient_class: RecipientClass::NamedSink,
             host_operated: self.recipient.statement.host_operated,
             expiry: Some(self.recipient.statement.expires),
@@ -806,23 +821,6 @@ impl ExternalSystem for ReportSystem {
                 if recipient != declared {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                // The source was checked against the record this endpoint holds when the system
-                // was made: a record that is gone now is a fault of its storage.
-                let held = crate::receive::held(ctx.tx, plan.source)?;
-                crate::dispatch::report_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
-                let (_, body) = if held.has_content() {
-                    crate::receive::held_opened(ctx.tx, &held)?
-                } else {
-                    let key = crate::store::seq_key(plan.source.space, plan.source.seq);
-                    let bytes = ctx
-                        .tx
-                        .get_secret(EVIDENCE, &key)?
-                        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                    crate::receive::check_opening(ctx.tx, &held, bytes)?
-                };
-                if body.has_timed_attachments() {
-                    return Err(Outcome::PolicyDenied.into());
-                }
                 let recipient = &recipient.statement;
                 let policy = ReportPolicy {
                     enabled: true,
@@ -842,22 +840,45 @@ impl ExternalSystem for ReportSystem {
                 } else {
                     reportability.authorize(&policy, Some(&intent), &roster)?;
                 }
-                let report = FrankedReport::from_body(body, held.header, held.annotation)?;
-                let expires = ctx
-                    .now
-                    .saturating_add(recipient.retention)
-                    .min(recipient.expires);
-                let aad = rtk_codec::to_vec(&(plan.source, recipient.device, expires))?;
-                let packet = EncryptedReport {
-                    source: plan.source,
-                    recipient: recipient.device,
-                    expires,
-                    envelope: rtk_crypto::hpke_seal(
-                        &recipient.key,
-                        b"ratatoskr.report",
-                        &aad,
-                        &report.encode()?,
-                    )?,
+                let packet = if !plan.preserve
+                    && let Some(packet) = preserved(ctx, plan.source)?
+                {
+                    packet
+                } else {
+                    // The source was checked against the record this endpoint holds when the system
+                    // was made: a record that is gone now is a fault of its storage.
+                    let held = crate::receive::held(ctx.tx, plan.source)?;
+                    crate::dispatch::report_gate(ctx, plan.source)?.map_err(SdkError::Outcome)?;
+                    let (_, body) = if held.has_content() {
+                        crate::receive::held_opened(ctx.tx, &held)?
+                    } else {
+                        let key = crate::store::seq_key(plan.source.space, plan.source.seq);
+                        let bytes = ctx
+                            .tx
+                            .get_secret(EVIDENCE, &key)?
+                            .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+                        crate::receive::check_opening(ctx.tx, &held, bytes)?
+                    };
+                    if body.has_timed_attachments() {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let report = FrankedReport::from_body(body, held.header, held.annotation)?;
+                    let expires = ctx
+                        .now
+                        .saturating_add(recipient.retention)
+                        .min(recipient.expires);
+                    let aad = rtk_codec::to_vec(&(plan.source, recipient.device, expires))?;
+                    EncryptedReport {
+                        source: plan.source,
+                        recipient: recipient.device,
+                        expires,
+                        envelope: rtk_crypto::hpke_seal(
+                            &recipient.key,
+                            b"ratatoskr.report",
+                            &aad,
+                            &report.encode()?,
+                        )?,
+                    }
                 };
                 if plan.preserve {
                     ctx.tx.put(
@@ -865,6 +886,11 @@ impl ExternalSystem for ReportSystem {
                         &crate::store::seq_key(plan.source.space, plan.source.seq),
                         &packet,
                     )?;
+                } else {
+                    let mut key =
+                        rtk_crypto::sha256(&rtk_codec::to_vec(&(&packet, recipient))?).to_vec();
+                    key.extend_from_slice(&permit.ext_key.0);
+                    ctx.tx.put(READY, &key, &())?;
                 }
                 let bytes = rtk_codec::to_vec(&packet)?;
                 ctx.tx.put(DONE, &permit.ext_key.0, &bytes)?;

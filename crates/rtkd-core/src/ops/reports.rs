@@ -244,19 +244,12 @@ async fn report_to(
         (input.context, &mut bundle.context),
     ] {
         for message in messages {
-            // One preserved before its burn is sealed already.
-            packets.push(match endpoint.preserved_report(message).await {
-                Ok(packet) => packet,
-                Err(error) if error.outcome() == Outcome::NotFound => {
-                    match seal(endpoint, &client, message, input.moderator, false, intent).await? {
-                        Ok(packet) => packet,
-                        Err(outcome) => {
-                            return crate::api::reported(OperationId::Report, outcome, None, None);
-                        }
-                    }
+            match seal(endpoint, &client, message, input.moderator, false, intent).await? {
+                Ok(packet) => packets.push(packet),
+                Err(outcome) => {
+                    return crate::api::reported(OperationId::Report, outcome, None, None);
                 }
-                Err(error) => return Err(domain(error)),
-            });
+            }
         }
     }
     let id = endpoint

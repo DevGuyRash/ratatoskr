@@ -152,7 +152,10 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     unjournaled.expires = unjournaled
         .expires
         .saturating_add(DurationMs::from_millis(1));
-    for (ordinal, packet) in [wrong_device, unjournaled].into_iter().enumerate() {
+    for (ordinal, packet) in [wrong_device, unjournaled, packets[0].clone()]
+        .into_iter()
+        .enumerate()
+    {
         assert_eq!(
             team.alice
                 .endpoint
@@ -266,8 +269,15 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         .unwrap();
     let seq = team.b.wait_accepted(id, WAIT).await.unwrap();
     eventually(&team.alice.endpoint, || async {
-        team.alice.endpoint.space_info(team.space).await.unwrap().cursor >= seq
-    }).await;
+        team.alice
+            .endpoint
+            .space_info(team.space)
+            .await
+            .unwrap()
+            .cursor
+            >= seq
+    })
+    .await;
     let kept = team.bob.endpoint.sent_ref(id).await.unwrap();
     assert_eq!(kept.seq, seq);
     completed(

@@ -282,7 +282,12 @@ impl Reportability {
         report_right.map_err(Error::Refused)?;
         let mut preserved = self.clone();
         preserved.preserved = true;
-        let disclosure = preserved.authorize(policy, disclosure, devices)?;
+        let disclosure = preserved.check(
+            policy,
+            disclosure,
+            devices,
+            rtk_proto::DisclosurePath::ReportPreserve,
+        )?;
         *self = preserved;
         Ok(disclosure)
     }
@@ -293,6 +298,20 @@ impl Reportability {
         policy: &ReportPolicy,
         disclosure: Option<&rtk_proto::Signed<rtk_proto::DisclosureIntent>>,
         devices: &DeviceRoster,
+    ) -> Result<ReportDisclosure, Error> {
+        self.check(
+            policy,
+            disclosure,
+            devices,
+            rtk_proto::DisclosurePath::Report,
+        )
+    }
+    fn check(
+        &self,
+        policy: &ReportPolicy,
+        disclosure: Option<&rtk_proto::Signed<rtk_proto::DisclosureIntent>>,
+        devices: &DeviceRoster,
+        path: rtk_proto::DisclosurePath,
     ) -> Result<ReportDisclosure, Error> {
         if !policy.enabled {
             return Err(Error::ReportingDisabled);
@@ -319,7 +338,7 @@ impl Reportability {
         let host = moderator == ModeratorOperator::Host;
         if intent.space != self.target.space
             || intent.object != rtk_proto::DisclosedObject::Message(self.target)
-            || intent.path != rtk_proto::DisclosurePath::Report
+            || intent.path != path
             || intent.host_operated != host
         {
             return Err(Error::Refused(Outcome::TargetMismatch));
