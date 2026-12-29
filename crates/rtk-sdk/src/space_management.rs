@@ -1540,11 +1540,15 @@ pub(crate) fn check_commit(
     }
     Ok(())
 }
+/// A verified MLS key refresh that changed neither the roster nor policy (§18.4).
+pub(crate) const RENEWAL: &str = "space-key-renewal";
+
 pub(crate) fn commit_applied(
     ctx: &Ctx<'_>,
     record: &mut SpaceRecord,
     device: DeviceId,
     group: &GroupPolicy,
+    renewal: bool,
 ) -> Result<()> {
     let key = pending_key(record.space, device);
     if let Some(change) = ctx.tx.get::<Change>(PENDING, &key)?
@@ -1559,6 +1563,14 @@ pub(crate) fn commit_applied(
         record.group = change.group;
         record.policy_statement = change.statement;
         ctx.tx.delete(PENDING, &key)?;
+    } else if renewal && *group == record.group {
+        // Remember this at merge time. A later inspection cannot recover
+        // the verified summary from the ciphertext after epoch erasure.
+        ctx.tx.put(
+            RENEWAL,
+            &crate::store::seq_key(record.space, record.cursor),
+            &(),
+        )?;
     }
     Ok(())
 }

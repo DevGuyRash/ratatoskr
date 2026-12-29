@@ -171,20 +171,44 @@ fn fresh(ctx: &mut Ctx<'_>, offer: &Offer) -> Result<()> {
     ballot_ready(ctx, offer)
 }
 
-// The executor emits these sealed copies between journaling the attempt
-// and starting an outside call (§10.3). They carry no change of governance.
-// A withheld or erased control cannot establish this exception.
-fn attempt_copy(ctx: &Ctx<'_>, row: &receive::MessageRecord) -> Result<bool> {
+// Only known, readable controls can establish that the current governance
+// still describes the common checkpoint. Call policy survives a call.
+fn neutral_control(ctx: &Ctx<'_>, row: &receive::MessageRecord) -> Result<bool> {
     use rtk_proto::{ControlPayload, Payload};
     if !row.has_content() {
         return Ok(false);
     }
     Ok(match receive::held_opened(ctx.tx, row)?.1.payload {
-        Payload::Control(ControlPayload::Attempt(_)) => true,
-        Payload::Control(ControlPayload::Domain { name, .. }) => {
-            name == crate::effect::DISCLOSURE_CONTROL
-                || name == crate::effect::EXTENSION_TARGET_CONTROL
+        Payload::Control(ControlPayload::Attempt(_) | ControlPayload::OutcomeDetails { .. }) => {
+            true
         }
+        #[cfg(feature = "calls")]
+        Payload::Control(ControlPayload::Domain { name, body })
+            if name == crate::calls::CONTROL =>
+        {
+            use crate::calls::CallCommand;
+            matches!(
+                crate::calls::decode(&body),
+                Ok(CallCommand::Start { .. }
+                    | CallCommand::Join { .. }
+                    | CallCommand::Answer { .. }
+                    | CallCommand::Leave { .. }
+                    | CallCommand::Check { .. }
+                    | CallCommand::Serving { .. }
+                    | CallCommand::Phone { .. }
+                    | CallCommand::Record(_))
+            )
+        }
+        Payload::Control(ControlPayload::Domain { name, .. }) => matches!(
+            name.as_str(),
+            crate::effect::DISCLOSURE_CONTROL
+                | crate::effect::EXTENSION_TARGET_CONTROL
+                | crate::verification::CONTROL
+                | crate::ops::SUBSCRIPTION_CONTROL
+                | crate::ops::SUBSCRIPTION_OFFER_CONTROL
+                | crate::ops::MENTION_RESULT_CONTROL
+                | crate::availability::CONTROL
+        ),
         _ => false,
     })
 }
@@ -197,10 +221,16 @@ fn unchanged_governance(ctx: &Ctx<'_>, source: SpaceId, through: Seq) -> Result<
     for n in through.0.saturating_add(1)..=record.cursor.0 {
         let seq = Seq(n);
         if let Some(row) = receive::message(ctx.tx, source, seq)? {
-            if row.header.statement.op_class == rtk_types::OpClass::Membership
-                || (row.header.statement.kind == rtk_types::Kind::Control
-                    && !attempt_copy(ctx, &row)?)
-            {
+            let safe = if row.header.statement.op_class == rtk_types::OpClass::Membership {
+                row.status == receive::MessageStatus::Commit
+                    && ctx.tx.exists(
+                        crate::space_management::RENEWAL,
+                        &crate::store::seq_key(source, seq),
+                    )?
+            } else {
+                row.header.statement.kind != rtk_types::Kind::Control || neutral_control(ctx, &row)?
+            };
+            if !safe {
                 return Err(HistoryGap::Governance { position: n }.into());
             }
         } else {

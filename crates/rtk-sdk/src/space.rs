@@ -5824,7 +5824,13 @@ pub(crate) fn commit_accepted(
     let actual_group = crate::endpoint::with_space_mls(ctx, space, |p, v| {
         Ok(Group::from_space(space).info(p, v)?.policy)
     })?;
-    crate::space_management::commit_applied(ctx, &mut record, me.device, &actual_group)?;
+    crate::space_management::commit_applied(
+        ctx,
+        &mut record,
+        me.device,
+        &actual_group,
+        matches!(&**purpose, CommitPurpose::Update),
+    )?;
     store(ctx.tx, &record)?;
     if record.state != SpaceState::Removed {
         let snapshot = crate::endpoint::with_space_mls(ctx, space, |p, v| {
@@ -6112,6 +6118,11 @@ pub(crate) fn record_commit(
         &mut record,
         summary.committer.device,
         &summary.policy,
+        summary.adds.is_empty()
+            && summary.removes.is_empty()
+            && !summary.self_removed
+            && summary.policy == summary.previous_policy
+            && summary.updates.as_slice() == std::slice::from_ref(&summary.committer),
     )?;
     let adds: Vec<DeviceId> = summary.adds.iter().map(|a| a.certificate.device).collect();
     store(ctx.tx, &record)?;
