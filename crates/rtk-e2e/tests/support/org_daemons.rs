@@ -214,29 +214,34 @@ pub async fn another_daemon(
     second.restart().await;
     let input = json!({"broker": endpoint, "display_name": null});
     let up = input.to_string();
-    let proposal = eventually("invitation to the shared notes", async || {
+    let first_up = attach(first, endpoint).await;
+    let answer = eventually("admission to the shared notes", async || {
         let answer = reply(&second, &["up", "--args", &up]).await;
-        if answer["outcome"] == "ceremony-required" {
-            Ok(answer["proposal_id"].clone())
+        if answer["status"] == "completed" || answer["outcome"] == "ceremony-required" {
+            Ok(answer)
         } else {
             assert_eq!(answer["outcome"], "not-admitted", "{answer}");
             Err(answer)
         }
     })
     .await;
-    let ask = json!({"proposal": proposal}).to_string();
-    let held = done(&second, &["proposal", "get", "--args", &ask]).await;
-    let (_, confirmation) = phone.confirm(second.executable(), "confirm", &held.to_string());
-    let confirmed = reply(&second, &["confirm", "--args", &confirmation]).await;
-    assert!(
-        confirmed["status"] == "completed" || confirmed["outcome"] == "durably-queued",
-        "{confirmed}"
-    );
-    let joined = completes(&second, &["up"], &input).await;
-    assert_eq!(
-        joined["solo"]["space"],
-        json!(attach(first, endpoint).await.solo.space)
-    );
+    let joined = if answer["status"] == "completed" {
+        answer["result"].clone()
+    } else {
+        let proposal = &answer["proposal_id"];
+        let ask = json!({"proposal": proposal}).to_string();
+        let held = done(&second, &["proposal", "get", "--args", &ask]).await;
+        let (_, confirmation) = phone.confirm(second.executable(), "confirm", &held.to_string());
+        let confirmed = reply(&second, &["confirm", "--args", &confirmation]).await;
+        assert!(
+            confirmed["status"] == "completed" || confirmed["outcome"] == "durably-queued",
+            "{confirmed}"
+        );
+        completes(&second, &["up"], &input).await
+    };
+    assert_eq!(joined["principal"], json!(first_up.principal));
+    assert_ne!(joined["device"], json!(first_up.device));
+    assert_eq!(joined["solo"]["space"], json!(first_up.solo.space));
     second
 }
 

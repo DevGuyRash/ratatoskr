@@ -704,10 +704,14 @@ pub async fn maintenance_round(
 pub(crate) async fn confirm(
     runtime: &EndpointRuntime,
     proposal: ProposalId,
+    decision: &rtk_sdk::identity_ops::IdentityDecision,
     confirmation: Signed<rtk_proto::CeremonyConfirmation>,
 ) -> Result<Value> {
     let client = runtime.sequencer().await?;
-    if confirmation.statement.class == rtk_proto::CeremonyClass::DeviceLinking {
+    if matches!(
+        decision,
+        rtk_sdk::identity_ops::IdentityDecision::LinkDevice { .. }
+    ) {
         // The labeled bootstrap exception belongs to second_device::link alone.
         if confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell {
             return Err(Error::refused(
