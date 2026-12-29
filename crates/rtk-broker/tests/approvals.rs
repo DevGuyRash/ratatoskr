@@ -8,6 +8,8 @@ use rtk_proto::{
 use rtk_types::{EffectClass, Generation, Outcome, RequestId, SpaceId};
 
 on_both! {
+    a_policy_follows_the_repaired_settlement => repaired_policy;
+    a_secret_end_follows_the_repaired_settlement => repaired_end;
     a_burn_can_follow_a_settlement_in_the_other_journal => settlement_before_burn;
     a_missing_reservation_before_a_settlement_closes_the_space => missing_reservation;
     concurrent_attempts_cannot_consume_one_approval_twice => consume_once;
@@ -437,4 +439,77 @@ async fn settlement_before_burn(env: Env) {
     assert_eq!(next.annotation.statement.seq.0, settled.seq.0 + 3);
     client.close().await;
     broker.stop().await;
+}
+
+async fn repaired_policy(env: Env) {
+    repaired_settlement(env, false).await;
+}
+async fn repaired_end(env: Env) {
+    repaired_settlement(env, true).await;
+}
+
+/// No intervening command may refresh the actor between the failed apply
+/// and the authority decision that repairs it.
+async fn repaired_settlement(env: Env, secret: bool) {
+    use rtk_broker::wire::{
+        AuthorityAck, BudgetSettled, PolicyChange, RevokeSubmit, SecretRevocationAck,
+    };
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    let id = env.org.identity();
+    let process = Process::spawn(&config, None, false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    let request = reserve(&mut client, &id, space).await;
+    client.close().await;
+    process.stop().await;
+    let backup = older_primary(&env).await;
+    let process = Process::spawn(&config, Some("journal.after_append=error"), false).await;
+    let mut client = Client::connect(process.addr, &env.ca, &id).await;
+    let operation = e1_settle(space, request, ApprovalDigest([9; 32]));
+    assert!(open_or_refusal::<BudgetSettled>(&client.call(&operation).await).is_err());
+    if secret {
+        let revoke = RevokeSubmit {
+            id: rtk_proto::RevocationId::from_bytes(random16()),
+            target: rtk_proto::RevocationTarget::Secret {
+                space,
+                handle: rtk_types::SecretHandleId::from_bytes(random16()),
+            },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        open_or_refusal::<SecretRevocationAck>(&client.call(&revoke).await).unwrap();
+    } else {
+        let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+        policy.generation = Generation(3);
+        policy.budgets.insert(
+            "compute".into(),
+            rtk_broker::budget::BudgetSlice {
+                ceiling: 1000,
+                concurrency: 64,
+            },
+        );
+        open_or_refusal::<AuthorityAck>(&client.call(&PolicyChange { space, policy }).await)
+            .unwrap();
+    }
+    let observed = async |client: &mut Client| {
+        let settled = open_or_refusal::<BudgetSettled>(&client.call(&operation).await).unwrap();
+        assert!(settled.deduplicated);
+        resume(client, space, settled.seq.0).await;
+        let delivered = items(client, 1, WAIT).await;
+        assert!(matches!(delivered.first(), Some(Item::Notice(_))));
+        assert_eq!(delivered[0].seq(), settled.seq.0 + 1);
+        delivered[0].annotation().statement.clone()
+    };
+    let live = observed(&mut client).await;
+    client.close().await;
+    process.stop().await;
+    let config = write_config_for(&env, &state, &backup, &[&env.org.anchor], "");
+    let process = Process::spawn(&config, None, false).await;
+    assert_eq!(process.mode, "Serving");
+    let mut client = Client::connect(process.addr, &env.ca, &id).await;
+    let restored = observed(&mut client).await;
+    assert!(live.same_item(&restored), "{live:?} and {restored:?}");
+    client.close().await;
+    process.stop().await;
 }

@@ -14,6 +14,11 @@ use rtk_types::{
 use std::sync::Arc;
 
 on_both! {
+    a_conflicting_sender_closes_only_one_space => conflicting_sender;
+    a_deletion_cannot_erase_another_message_at_its_position => conflicting_burn;
+    a_policy_cannot_take_another_messages_position => conflicting_policy;
+    a_backup_between_commit_and_publication_accounts_for_both_notices => pending_notice;
+    a_deferred_secret_end_keeps_its_signed_time => deferred_end;
     replay_counts_each_missing_message_once_across_restart => several_burns;
     a_gap_closes_its_space_and_applies_every_later_decision => lost_before_burn;
     a_space_closed_by_a_gap_takes_nothing_from_timers_or_claims => closed_to_timers;
@@ -1114,6 +1119,11 @@ async fn missing_predecessor(env: Env, burn: bool) {
                 "a device removed behind the gap stays out"
             );
             let feed = endpoint_feed(&mut member, &broker.key, space).await;
+            assert!(feed.feeds.is_some());
+            assert!(feed.logs.is_empty(), "no read credit for a closed log");
+            // The sender already saw a position beyond the hole.
+            let sent = endpoint_feed(&mut owner, &broker.key, space).await;
+            assert!(sent.logs.is_empty());
             assert!(feed.revoked_secrets.iter().any(|end| end.handle == handle));
             assert!(
                 feed.burns
@@ -1199,10 +1209,10 @@ async fn endpoint_feed(
         spaces: vec![space],
         cursors: Vec::new(),
     };
-    let reply = ask(client, "endpoint.feeds", query).await;
+    let reply = ask(client, "endpoint.feeds", query.clone()).await;
     let signed: Signed<rtk_broker::endpoint_feeds::FeedSnapshot> =
         rtk_codec::from_slice(&reply.body).unwrap();
-    signed.verify(broker).unwrap();
+    rtk_proto::endpoint_feeds::verified(&signed, &query, broker).unwrap();
     signed.statement
 }
 
@@ -1278,7 +1288,7 @@ async fn closed_to_timers(env: Env) {
     assert_eq!(positions_from(&env, &restored, space, lost).await, 0);
 }
 
-/// The burn notices of `space` as a member receives them, by the position of what burned.
+/// Deletion and secret notices as a member receives them, by their own position.
 async fn notices(
     env: &Env,
     broker: &TestBroker,
@@ -1290,17 +1300,28 @@ async fn notices(
     resume(&mut client, space, 0).await;
     let mut found = std::collections::BTreeMap::new();
     let deadline = tokio::time::Instant::now() + WAIT;
-    while !found.contains_key(&through) {
+    loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let frame = client.next(left).await.expect("the last notice");
+        let wait = if found.contains_key(&through) {
+            left.min(QUIET)
+        } else {
+            left
+        };
+        let Some(frame) = client.next(wait).await else {
+            break;
+        };
         if let Some(item) = Item::from_frame(&frame)
-            && matches!(&item, Item::Notice(said) if matches!(said.notice, rtk_broker::wire::Notice::Burn(_)))
+            && matches!(&item, Item::Notice(said) if matches!(said.notice, rtk_broker::wire::Notice::Burn(_) | rtk_broker::wire::Notice::SecretRevoked(_)))
         {
             let annotation = item.annotation().verify(&broker.key).unwrap();
-            found.insert(annotation.seq.0, annotation.clone());
+            let first = found
+                .entry(annotation.seq.0)
+                .or_insert_with(|| annotation.clone());
+            assert!(first.same_item(annotation), "{first:?} and {annotation:?}");
         }
     }
     client.close().await;
+    assert!(found.contains_key(&through), "{found:?}");
     found
 }
 
@@ -1430,5 +1451,198 @@ async fn restore_burns(env: Env, several: bool) {
     let next = send_text(&mut owner, space, 0, b"after restore").await;
     assert_eq!(sequenced(&next).0.seq.0, notice + 1);
     owner.close().await;
+    broker.stop().await;
+}
+
+enum Conflict {
+    Sender,
+    Burn,
+    Policy,
+}
+async fn conflicting_sender(env: Env) {
+    divergent(env, Conflict::Sender).await;
+}
+async fn conflicting_burn(env: Env) {
+    divergent(env, Conflict::Burn).await;
+}
+async fn conflicting_policy(env: Env) {
+    divergent(env, Conflict::Policy).await;
+}
+
+/// Two members continue independently from the same backup. Only the second
+/// history has a journal entry. Restoring the first must preserve its messages.
+async fn divergent(env: Env, conflict: Conflict) {
+    let (id, guest) = (env.org.identity(), env.org.identity());
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let other = create_space(&mut owner).await;
+    member.close().await;
+    owner.close().await;
+    broker.stop().await;
+    let old = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &guest).await;
+    let first = send_text(&mut member, space, 1, b"original")
+        .await
+        .annotation
+        .statement
+        .seq;
+    send_text(&mut member, space, 1, b"also original").await;
+    member.close().await;
+    broker.stop().await;
+
+    let broker = env.start_with(&old, env.seed, Start::default(), None).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let gap = match conflict {
+        Conflict::Policy => {
+            let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+            policy.generation = Generation(2);
+            open_or_refusal::<rtk_broker::wire::AuthorityAck>(
+                &owner
+                    .call(&rtk_broker::wire::PolicyChange { space, policy })
+                    .await,
+            )
+            .unwrap();
+            first
+        }
+        Conflict::Sender | Conflict::Burn => {
+            let mut sent = send_text(&mut owner, space, 1, b"replacement").await;
+            assert_eq!(sent.annotation.statement.seq, first);
+            if matches!(conflict, Conflict::Sender) {
+                send_text(&mut owner, space, 1, b"also replaced").await;
+                sent = send_text(&mut owner, space, 1, b"follows both").await;
+            }
+            delete_message(&mut owner, &sent).await;
+            sent.annotation.statement.seq
+        }
+    };
+    owner.close().await;
+    broker.stop().await;
+
+    let broker = env.start(Start::default()).await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    assert_eq!(env.query_count(Db::Primary,
+        "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND NOT burned AND length(ciphertext)>0",
+        &[SqlParam::Bytes(space.as_bytes().to_vec()), SqlParam::Int(first.0.try_into().unwrap())]).await, 1);
+    assert_eq!(broker.report.closed_spaces, [(space, gap)]);
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut owner, other, 0, b"unaffected").await;
+    owner.close().await;
+    broker.stop().await;
+}
+
+fn end_secret(space: SpaceId) -> rtk_broker::wire::RevokeSubmit {
+    rtk_broker::wire::RevokeSubmit {
+        id: rtk_proto::RevocationId::from_bytes(random16()),
+        target: rtk_proto::RevocationTarget::Secret {
+            space,
+            handle: rtk_types::SecretHandleId::from_bytes(random16()),
+        },
+        compromised_since: None,
+        requested_at: now(),
+    }
+}
+
+async fn pending_notice(env: Env) {
+    use rtk_broker::wire::SecretRevocationAck;
+    let id = env.org.identity();
+    let state = env.path("broker");
+    let config = write_config(&env, &state, "");
+    let process = Process::spawn(&config, None, false).await;
+    let mut owner = Client::connect(process.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let base = send_text(&mut owner, space, 0, b"before")
+        .await
+        .annotation
+        .statement
+        .seq
+        .0;
+    owner.close().await;
+    process.stop().await;
+    let mut process =
+        Process::spawn(&config, Some("broker.after_authority_commit=crash"), false).await;
+    let mut owner = Client::connect(process.addr, &env.ca, &id).await;
+    assert!(owner.try_call(&end_secret(space)).await.is_none());
+    assert!(!process.exit().await.success());
+    drop(owner);
+    let backup = older_primary(&env).await;
+
+    let mut before = Vec::new();
+    for stores in [Stores::main(&env), backup] {
+        let config = write_config_for(&env, &state, &stores, &[&env.org.anchor], "");
+        let process = Process::spawn(&config, None, false).await;
+        assert_eq!(process.mode, "Serving");
+        let mut owner = Client::connect(process.addr, &env.ca, &id).await;
+        if before.is_empty() {
+            open_or_refusal::<SecretRevocationAck>(&owner.call(&end_secret(space)).await).unwrap();
+        }
+        resume(&mut owner, space, base).await;
+        let delivered = items_through(&mut owner, base + 2, WAIT).await;
+        let pair: Vec<_> = delivered.iter().filter(|item| matches!(item, Item::Notice(n) if matches!(n.notice, rtk_broker::wire::Notice::SecretRevoked(_))))
+            .map(|item| item.annotation().statement.clone()).collect();
+        assert_eq!(pair.len(), 2, "before restore: {before:?}");
+        if before.is_empty() {
+            before = pair;
+        } else {
+            for (again, original) in pair.iter().zip(&before) {
+                assert!(again.same_item(original));
+            }
+            assert_eq!(
+                send_text(&mut owner, space, 0, b"after")
+                    .await
+                    .annotation
+                    .statement
+                    .seq
+                    .0,
+                base + 3
+            );
+        }
+        owner.close().await;
+        process.stop().await;
+    }
+}
+
+async fn deferred_end(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let deleted = send_text(&mut owner, space, 0, b"before").await;
+    owner.close().await;
+    broker.stop().await;
+    let old = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let lost = send_text(&mut owner, space, 0, b"missing")
+        .await
+        .annotation
+        .statement
+        .seq;
+    delete_message(&mut owner, &deleted).await;
+    owner.close().await;
+    broker.stop().await;
+    let copy = snapshot_primary(&env, "complete_copy").await;
+    let broker = env.start_with(&old, env.seed, Start::default(), None).await;
+    assert_eq!(broker.report.closed_spaces, [(space, lost)]);
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    open_or_refusal::<rtk_broker::wire::SecretRevocationAck>(&owner.call(&end_secret(space)).await)
+        .unwrap();
+    owner.close().await;
+    broker.stop().await;
+    let last = lost.0 + 2;
+    let broker = env.start(Start::default()).await;
+    let first = notices(&env, &broker, &id, space, last).await;
+    broker.stop().await;
+    settle().await;
+    let broker = env
+        .start_with(&copy, env.seed, Start::default(), None)
+        .await;
+    let again = notices(&env, &broker, &id, space, last).await;
+    assert!(
+        first[&last].same_item(&again[&last]),
+        "{first:?} and {again:?}"
+    );
     broker.stop().await;
 }

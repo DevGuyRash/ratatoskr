@@ -1,6 +1,8 @@
 //! PRD §8.5, §19 steps 3 and 5. The shipped broker goes on from an older backup beside its complete
 //! journals, and real devices of the members meet it again.
 #![cfg(target_os = "linux")]
+#[path = "../../rtkd-core/tests/support/ops_l_api.rs"]
+mod api;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "support/broker_pki.rs"]
@@ -28,11 +30,22 @@ struct World {
 
 impl World {
     async fn new(backend: Backend) -> Option<(Self, common::TestBroker, [BrokerClient; 2])> {
+        Self::with_clock(backend, None).await
+    }
+
+    async fn with_clock(
+        backend: Backend,
+        clock: Option<std::sync::Arc<rtk_env::ManualClock>>,
+    ) -> Option<(Self, common::TestBroker, [BrokerClient; 2])> {
         let env = Env::new(backend).await?;
-        let (pki, anchor) = pki::broker_pki(&env);
+        let (mut pki, anchor) = pki::broker_pki(&env);
+        if let Some(clock) = &clock {
+            pki.clock = clock.clone();
+        }
         let owner = sdk::Member::enroll(&pki, 7921, PrincipalKind::Human).await;
         let guest = sdk::Member::enroll(&pki, 7922, PrincipalKind::Human).await;
         let options = Start {
+            clock,
             trust: Some(vec![env.org.anchor.clone(), anchor]),
             ..Default::default()
         };
@@ -413,6 +426,8 @@ async fn a_deletion_accounts_for_the_loss(backend: Backend) {
 enum Until {
     Time,
     Acknowledged,
+    /// The owner read the deletion and signed length, but no receipts.
+    Parked,
     SpaceClose,
     OperationalClose,
     DisputeClose,
@@ -435,7 +450,7 @@ async fn a_closed_space_deletes_what_its_trigger_ended(backend: Backend, until: 
             let trigger = BurnTrigger::AfterDuration { after };
             (world.owner_said_until(&author, trigger).await, None)
         }
-        Until::Acknowledged => {
+        Until::Acknowledged | Until::Parked => {
             let trigger = BurnTrigger::AfterAck;
             (world.owner_said_until(&author, trigger).await, None)
         }
@@ -461,7 +476,7 @@ async fn a_closed_space_deletes_what_its_trigger_ended(backend: Backend, until: 
     let complete = Stores::main(&world.env);
     let broker = world.runs(&complete).await;
     // The recipient acknowledges. Everything else is the author's.
-    let (there, away) = if until == Until::Acknowledged {
+    let (there, away) = if matches!(until, Until::Acknowledged | Until::Parked) {
         (guest, owner)
     } else {
         (owner, guest)
@@ -472,7 +487,7 @@ async fn a_closed_space_deletes_what_its_trigger_ended(backend: Backend, until: 
     let endpoint = &there.endpoint;
     match (until, request) {
         (Until::Time, _) => {}
-        (Until::Acknowledged, _) => endpoint.acknowledge(message).await.unwrap(),
+        (Until::Acknowledged | Until::Parked, _) => endpoint.acknowledge(message).await.unwrap(),
         (Until::SpaceClose, _) => {
             let id = endpoint.close_space(space).await.unwrap();
             client.wait_accepted(id, WAIT).await.unwrap();
@@ -499,6 +514,14 @@ async fn a_closed_space_deletes_what_its_trigger_ended(backend: Backend, until: 
     client.flush();
     erased(there, message).await;
     client.close().await;
+    if until == Until::Parked {
+        // Learn of the deletion without reading the receipts in the space log.
+        let waiting = world.connects(away).await;
+        waiting.synchronize_burns().await.unwrap();
+        assert_eq!(away.endpoint.erasure(message).await.unwrap(), Erasure::Held);
+        assert!(away.endpoint.body(message).await.is_err());
+        waiting.close().await;
+    }
     broker.stop().await;
 
     let broker = world.runs(&older).await;
@@ -513,7 +536,14 @@ async fn a_closed_space_deletes_what_its_trigger_ended(backend: Backend, until: 
         assert_eq!(erasure, Erasure::Held);
     }
     sdk::eventually(&away.endpoint, || async {
-        !world.trouble(away).await.regressions.is_empty()
+        world
+            .trouble(away)
+            .await
+            .regressions
+            .iter()
+            .any(|(loss, _)| {
+                loss.space == Some(space) && (until != Until::Parked || !loss.only_told())
+            })
     })
     .await;
     let trouble = world.trouble(away).await;
@@ -526,11 +556,21 @@ async fn a_closed_space_deletes_what_its_trigger_ended(backend: Backend, until: 
     let broker = world.runs(&complete).await;
     let client = world.returns(away).await;
     erased(away, message).await;
-    sdk::eventually(&away.endpoint, || async {
-        world.trouble(away).await.regressions.is_empty()
-    })
-    .await;
+    // The burn-only read also established a signed length beyond the
+    // surviving log. This device never saw those messages, so even the
+    // complete backup cannot prove they are the same ones (§19).
+    if until != Until::Parked {
+        sdk::eventually(&away.endpoint, || async {
+            world.trouble(away).await.regressions.is_empty()
+        })
+        .await;
+    }
     let trouble = world.trouble(away).await;
+    if until == Until::Parked {
+        let loss = &trouble.regressions[0].0;
+        assert_eq!(loss.space, Some(space));
+        assert!(loss.held > loss.broker, "{trouble:?}");
+    }
     assert!(trouble.contradiction.is_none(), "{trouble:?}");
     client.close().await;
     broker.stop().await;
@@ -655,6 +695,16 @@ async fn a_closed_space_deletes_on_acknowledged_postgres() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_deletion_gets_its_receipts_sqlite() {
+    a_closed_space_deletes_what_its_trigger_ended(Backend::Sqlite, Until::Parked).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parked_deletion_gets_its_receipts_postgres() {
+    a_closed_space_deletes_what_its_trigger_ended(Backend::Postgres, Until::Parked).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_space_deletes_on_space_close_sqlite() {
     a_closed_space_deletes_what_its_trigger_ended(Backend::Sqlite, Until::SpaceClose).await;
 }
@@ -702,4 +752,129 @@ async fn decisions_come_back_as_they_were_with_a_secret_last_sqlite() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn decisions_come_back_as_they_were_with_a_secret_last_postgres() {
     decisions_come_back_as_they_were(Backend::Postgres, true).await;
+}
+
+async fn read_credit(backend: Backend) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(common::now()));
+    let Some((world, broker, [author, reader])) =
+        World::with_clock(backend, Some(clock.clone())).await
+    else {
+        return;
+    };
+    let (space, owner) = (world.space, &world.owner);
+    // The enrollment fixture supplied a synthetic two-entry transparency
+    // head. Advance the real log beyond it before refreshing from the broker.
+    let third = world.env.org.identity();
+    broker
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(third.principal),
+            common::kt_entry_of(third.principal, &third.credential, &[&third.certificate]),
+        )
+        .await;
+    let before = world.owner_said(&author, "before").await;
+    reader.close().await;
+    author.close().await;
+    broker.stop().await;
+    let backup = common::older_primary(&world.env).await;
+    let broker = world.runs(&Stores::main(&world.env)).await;
+    let author = world.returns(owner).await;
+    let lost = world.owner_said(&author, "missing").await;
+    world.owner_deletes(&author, before).await;
+    assert!(owner.endpoint.space_info(space).await.unwrap().cursor >= lost.seq);
+    author.close().await;
+    broker.stop().await;
+
+    clock.advance(DurationMs::from_mins(6));
+    let broker = world.runs(&backup).await;
+    assert_eq!(broker.report.closed_spaces.len(), 1);
+    let author = world.connects(owner).await;
+    assert!(!owner.endpoint.has_read_lately(space).await.unwrap());
+    author.refresh_authority().await.unwrap();
+    assert!(owner.endpoint.has_read_lately(world.other).await.unwrap());
+    assert!(!owner.endpoint.has_read_lately(space).await.unwrap());
+    author.close().await;
+    broker.stop().await;
+}
+
+async fn accepted_report(backend: Backend) {
+    let Some((world, broker, [author, reader])) = World::new(backend).await else {
+        return;
+    };
+    let (space, guest) = (world.space, &world.guest);
+    let deleted = world.owner_said(&author, "deleted").await;
+    holds(guest, deleted).await;
+    reader.close().await;
+    let unread = world.owner_said(&author, "still here").await;
+    author.close().await;
+    broker.stop().await;
+    let backup = common::older_primary(&world.env).await;
+    let broker = world.runs(&Stores::main(&world.env)).await;
+    let author = world.returns(&world.owner).await;
+    world.owner_said(&author, "lost").await;
+    world.owner_deletes(&author, deleted).await;
+    author.close().await;
+    broker.stop().await;
+
+    let broker = world.runs(&backup).await;
+    let reader = world.connects(guest).await;
+    reader.synchronize_burns().await.unwrap();
+    assert!(world.trouble(guest).await.regressions[0].0.only_told());
+    assert!(guest.endpoint.body(unread).await.is_err());
+    let proposal = guest
+        .endpoint
+        .propose_acknowledgment(rtk_sdk::Acknowledge::Regression(Some(space)))
+        .await
+        .unwrap();
+    guest
+        .endpoint
+        .confirm_recovery(proposal, sdk::confirmed(guest, proposal).await)
+        .await
+        .unwrap();
+    let accepted = world.trouble(guest).await.regressions[0].1.unwrap();
+    reader.close().await;
+
+    let state = tempfile::tempdir().unwrap();
+    let runtime = rtkd_core::endpoint::EndpointRuntime::from_endpoint(
+        guest.endpoint.clone(),
+        world.pki.release.clone(),
+        world.pki.root.verifying_key(),
+        state.path().to_owned(),
+        None,
+    )
+    .await
+    .unwrap();
+    let api = api::Api::start(state.path(), std::sync::Arc::new(runtime)).await;
+    let view = api::completed(
+        api.call::<rtk_api::ops::SpaceRecovery>(&rtk_api::dto::SpaceRequest { space })
+            .await,
+    );
+    api.close().await;
+    let reader = world.returns(guest).await;
+    holds(guest, unread).await;
+    assert_eq!(world.trouble(guest).await.regressions[0].1, Some(accepted));
+    let guidance = &view.broker_regressions[0].guidance;
+    assert!(
+        guidance.contains("can still arrive") && guidance.contains("waits"),
+        "{guidance}"
+    );
+    reader.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_log_gives_no_fresh_credit_sqlite() {
+    read_credit(Backend::Sqlite).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_log_gives_no_fresh_credit_postgres() {
+    read_credit(Backend::Postgres).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepting_a_report_keeps_the_surviving_prefix_sqlite() {
+    accepted_report(Backend::Sqlite).await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accepting_a_report_keeps_the_surviving_prefix_postgres() {
+    accepted_report(Backend::Postgres).await;
 }

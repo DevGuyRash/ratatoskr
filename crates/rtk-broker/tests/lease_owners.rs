@@ -165,3 +165,74 @@ async fn failed_journal_fence_leaves_no_renewing_owner() {
         broker.stop().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn the_first_policy_after_takeover_follows_the_last_writers_messages() {
+    let _serial = SERIAL.lock().await;
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let writer = env.org.identity();
+    let mut member = Client::connect(broker.addr, &env.ca, &writer).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    member.close().await;
+    let base = send_text(&mut owner, space, 1, b"before")
+        .await
+        .annotation
+        .statement
+        .seq;
+    owner.close().await;
+    broker.stop().await;
+    let backup = older_primary(&env).await;
+
+    let first = env.start(options(&env, &clock)).await;
+    let mut member = Client::connect(first.addr, &env.ca, &writer).await;
+    resume(&mut member, space, base.0).await;
+    let stores = Stores {
+        state: "successor".into(),
+        ..Stores::main(&env)
+    };
+    let second = env
+        .start_with(
+            &stores,
+            [random16(), random16()].concat().try_into().unwrap(),
+            options(&env, &clock),
+            None,
+        )
+        .await;
+    let mut waiting = Client::connect(second.addr, &env.ca, &id).await;
+    let mut policy = rtk_broker::SpacePolicy::new_private(id.principal);
+    policy.generation = Generation(2);
+    let change = PolicyChange { space, policy };
+    assert_eq!(refused(&waiting.call(&change).await), Outcome::Fenced);
+    let lost = send_text(&mut member, space, 1, b"after backup")
+        .await
+        .annotation
+        .statement
+        .seq;
+    assert_eq!(lost.0, base.0 + 1);
+    member.close().await;
+    first.stop().await;
+    clock.advance(DurationMs::from_secs(4));
+    open_or_refusal::<rtk_broker::wire::AuthorityAck>(&waiting.call(&change).await).unwrap();
+    assert_eq!(
+        feed_page(&mut waiting, &second.key, space)
+            .await
+            .head
+            .statement
+            .through
+            .0,
+        lost.0 + 1
+    );
+    waiting.close().await;
+    second.stop().await;
+    let restored = env
+        .start_with(&backup, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(restored.report.closed_spaces, [(space, lost)]);
+    restored.stop().await;
+}
