@@ -184,6 +184,12 @@ pub(crate) fn claimant(
             .filter(|claim| claim.expires() > ctx.now)
             .map(|claim| claim.principal));
     }
+    for &candidate in candidates {
+        if !crate::availability::quiet_now(ctx, space, candidate)? {
+            return Ok(Some(candidate));
+        }
+    }
+    // Coarse hours are a preference, not a refusal. Only exact policy can deny the grant.
     Ok(candidates.first().copied())
 }
 
@@ -197,7 +203,11 @@ fn select(
     let rights = crate::dispatch::wake_rights(ctx, record, ctx.principal()?);
     Ok(rtk_wake::resolve_role_wake(
         &candidates.iter().copied().collect::<Vec<_>>(),
-        claimant(ctx, record.space, candidates, parent)?,
+        if multicast {
+            None
+        } else {
+            claimant(ctx, record.space, candidates, parent)?
+        },
         multicast,
         &rights,
         rtk_wake::MAX_WAKE_TARGETS,
