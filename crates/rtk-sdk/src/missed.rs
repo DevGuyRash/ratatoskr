@@ -126,7 +126,7 @@ pub(crate) struct MissingRestriction {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Entry {
-    Held(crate::governance::Narrowing),
+    Held(Box<crate::governance::Narrowing>),
     Missing(Seq, MissingRestriction),
 }
 
@@ -144,7 +144,10 @@ fn page_key(space: SpaceId, digest: Digest) -> Vec<u8> {
 
 impl Page {
     fn digest(&self, space: SpaceId) -> Result<Digest> {
-        Ok(rtk_proto::tagged_digest("ratatoskr.sdk.copy-state", &(space, self))?)
+        Ok(rtk_proto::tagged_digest(
+            "ratatoskr.sdk.copy-state",
+            &(space, self),
+        )?)
     }
 
     fn cache(&self, tx: &Tx<'_>, space: SpaceId) -> Result<Digest> {
@@ -154,17 +157,26 @@ impl Page {
     }
 
     pub(crate) fn reference(&self, tx: &Tx<'_>, space: SpaceId) -> Result<Self> {
-        Ok(Self { entries: Vec::new(), next: Some(self.cache(tx, space)?) })
+        Ok(Self {
+            entries: Vec::new(),
+            next: Some(self.cache(tx, space)?),
+        })
     }
 
     /// Every holder at the Add can answer, including after the committer leaves.
     pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Self> {
         let mut entries = crate::governance::narrowings(tx, space, space.as_bytes())?
-            .into_iter().map(Entry::Held).collect::<Vec<_>>();
+            .into_iter()
+            .map(Box::new)
+            .map(Entry::Held)
+            .collect::<Vec<_>>();
         for (seq, missing) in missing_restrictions(tx, space)? {
             entries.push(Entry::Missing(seq, missing));
         }
-        let mut page = Self { entries: Vec::new(), next: tx.get(NEXT_PAGE, space.as_bytes())? };
+        let mut page = Self {
+            entries: Vec::new(),
+            next: tx.get(NEXT_PAGE, space.as_bytes())?,
+        };
         let mut used = 0;
         for entry in entries {
             let size = rtk_codec::to_vec(&entry)?.len();
@@ -202,7 +214,10 @@ impl Page {
 fn inherited(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, MissingRestriction>> {
     let mut found = BTreeMap::new();
     for (key, gap) in tx.scan::<MissingRestriction>(MISSING_RESTRICTION, space.as_bytes())? {
-        let seq = Seq(u64::from_be_bytes(crate::store::exact(&key[16..], "missing restriction")?));
+        let seq = Seq(u64::from_be_bytes(crate::store::exact(
+            &key[16..],
+            "missing restriction",
+        )?));
         if !crate::governance::said_anew(tx, space, gap.author, gap.device, seq)? {
             found.insert(seq, gap);
         }
@@ -219,10 +234,18 @@ fn missing_restrictions(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, Mis
         {
             let header = message.header.statement;
             let device = header.sender_device;
-            if !crate::governance::said_anew(tx, space, author, device, seq)? {
-                found.insert(seq, MissingRestriction {
-                    author, device, request: header.request_id, nonce: header.idempotency_key.0,
-                });
+            if !crate::governance::said_anew(tx, space, author, device, seq)?
+                && crate::governance::published(tx, space, seq)?.is_none()
+            {
+                found.insert(
+                    seq,
+                    MissingRestriction {
+                        author,
+                        device,
+                        request: header.request_id,
+                        nonce: header.idempotency_key.0,
+                    },
+                );
             }
         }
     }
@@ -366,7 +389,7 @@ impl Asker {
 #[derive(Serialize, Deserialize)]
 enum PolicyReply {
     Page(Page),
-    Restriction(crate::governance::Narrowing),
+    Restriction(Box<crate::governance::Narrowing>),
 }
 /// The original framed plaintext. Only the header held at this position can authenticate it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -606,7 +629,9 @@ pub(crate) fn may_have_forbidden_copies(
     leaves: bool,
 ) -> Result<bool> {
     if tx.exists(NEXT_PAGE, space.as_bytes())?
-        || inherited(tx, space)?.values().any(|gap| gap.author == author)
+        || inherited(tx, space)?
+            .values()
+            .any(|gap| gap.author == author)
     {
         return Ok(true);
     }
@@ -617,7 +642,8 @@ pub(crate) fn may_have_forbidden_copies(
             Some(sender) if sender == author => match receive::message(tx, space, seq)? {
                 Some(held) => {
                     let device = held.header.statement.sender_device;
-                    !crate::governance::said_anew(tx, space, author, device, seq)?
+                    crate::governance::published(tx, space, seq)?.is_none()
+                        && !crate::governance::said_anew(tx, space, author, device, seq)?
                 }
                 None => true,
             },
@@ -924,8 +950,8 @@ pub(crate) fn due(
     let space = record.space;
     let mut gaps = gaps(ctx.tx, space)?;
     let page = ctx.tx.get::<Digest>(NEXT_PAGE, space.as_bytes())?;
-    let inherited = inherited(ctx.tx, space)?;
-    if gaps.is_empty() && inherited.is_empty() && page.is_none() {
+    let mut policy_only: BTreeSet<_> = inherited(ctx.tx, space)?.into_keys().collect();
+    if gaps.is_empty() && policy_only.is_empty() && page.is_none() {
         return Ok(None);
     }
     if alone {
@@ -934,8 +960,8 @@ pub(crate) fn due(
     }
     // Those that may have been a stop go first: nobody can crowd one out with others.
     let mut wanted = [BTreeSet::new(), BTreeSet::new()];
-    wanted[1].extend(inherited.keys().copied());
-    let mut first = if inherited.is_empty() && page.is_none() {
+    wanted[1].extend(policy_only.iter().copied());
+    let mut first = if policy_only.is_empty() && page.is_none() {
         Timestamp::from_millis(u64::MAX)
     } else {
         ctx.now
@@ -957,6 +983,17 @@ pub(crate) fn due(
             ctx.tx.put(MISSED, &seq_key(space, *seq), gap)?;
         }
         if gap.overtaken || !gap.hole && gap.waited(ctx.now) {
+            // A withheld control may still have a holder of the signed policy even
+            // when nobody can send the message itself any longer.
+            if !gap.by_sender
+                && gap.takes_away
+                && gap.sender.is_some()
+                && crate::governance::published(ctx.tx, space, *seq)?.is_none()
+            {
+                policy_only.insert(*seq);
+                wanted[1].insert(*seq);
+                first = first.min(ctx.now);
+            }
             continue;
         }
         wanted[usize::from(!gap.hole)].insert(*seq);
@@ -995,9 +1032,13 @@ pub(crate) fn due(
     }
     ctx.tx.put(SEARCH, space.as_bytes(), &search)?;
     // A request for a restriction is never a request for the old message.
-    let restrictions = lacks.iter().filter(|seq| inherited.contains_key(seq)).copied().collect();
-    lacks.retain(|seq| !inherited.contains_key(seq));
-    let body = rtk_codec::to_vec(&Question { lacks, page, restrictions })?;
+    let restrictions = lacks.intersection(&policy_only).copied().collect();
+    lacks.retain(|seq| !policy_only.contains(seq));
+    let body = rtk_codec::to_vec(&Question {
+        lacks,
+        page,
+        restrictions,
+    })?;
     outbox::queue(ctx, control(record, QUESTION_CONTROL, body)).map(Some)
 }
 fn control(record: &SpaceRecord, name: &str, body: Vec<u8>) -> Compose {
@@ -1008,9 +1049,18 @@ fn control(record: &SpaceRecord, name: &str, body: Vec<u8>) -> Compose {
     Compose::new(record.space, record.main_thread, payload)
 }
 
-fn reply(ctx: &mut Ctx<'_>, record: &SpaceRecord, sender: PrincipalId, of: &mut Asker, policy: PolicyReply) -> Result<()> {
+fn reply(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    sender: PrincipalId,
+    of: &mut Asker,
+    policy: PolicyReply,
+) -> Result<()> {
     // The first message is at 1. Zero is a policy response, never a log position.
-    let copy = Repair { seq: Seq(0), body: rtk_codec::to_vec(&policy)? };
+    let copy = Repair {
+        seq: Seq(0),
+        body: rtk_codec::to_vec(&policy)?,
+    };
     let mut compose = control(record, COPY_CONTROL, rtk_codec::to_vec(&copy)?);
     compose.audience = Audience::Principals([sender].into());
     if receive::verdict(outbox::queue(ctx, compose))?.is_ok() {
@@ -1037,7 +1087,13 @@ pub(crate) fn asked(
     if !record.is_operational() {
         return Ok(());
     }
-    let first = question.lacks.iter().chain(&question.restrictions).min().copied().unwrap_or(Seq(0));
+    let first = question
+        .lacks
+        .iter()
+        .chain(&question.restrictions)
+        .min()
+        .copied()
+        .unwrap_or(Seq(0));
     let asker = [space.as_bytes().as_slice(), device.as_bytes()].concat();
     let mut of = Asker::asks(ctx.tx.get(ASKERS, &asker)?, first, ctx.now);
     let answers = answers(ctx, &record, sender, of.circle())?;
@@ -1066,11 +1122,19 @@ pub(crate) fn asked(
         if !of.may_have(COPIES) {
             break;
         }
-        if question.restrictions.contains(&seq) {
+        if question.restrictions.contains(&seq)
+            || receive::message(ctx.tx, space, seq)?.is_none_or(|held| !held.has_content())
+        {
             if let Some(held) = crate::governance::published(ctx.tx, space, seq)?
                 && (answers || held.device == ctx.inner.device)
             {
-                reply(ctx, &record, sender, &mut of, PolicyReply::Restriction(held))?;
+                reply(
+                    ctx,
+                    &record,
+                    sender,
+                    &mut of,
+                    PolicyReply::Restriction(Box::new(held)),
+                )?;
                 ctx.tx.put(GIVEN, &key, &ctx.now)?;
             }
             continue;
@@ -1176,7 +1240,7 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
             }
             PolicyReply::Restriction(held) => {
                 let key = seq_key(space, held.seq);
-                let Some(gap) = ctx.tx.get::<MissingRestriction>(MISSING_RESTRICTION, &key)? else {
+                let Some(gap) = missing_restrictions(ctx.tx, space)?.remove(&held.seq) else {
                     return Ok(());
                 };
                 if !held.answers(space, &gap)? {
@@ -1184,6 +1248,8 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
                 }
                 held.keep(ctx.tx, space)?;
                 ctx.tx.delete(MISSING_RESTRICTION, &key)?;
+                // Only the copy gate credits that projection. A request ID alone
+                // never clears a possible stop or any unrelated withdrawal.
             }
         }
         return ask_anew(ctx.tx, space);

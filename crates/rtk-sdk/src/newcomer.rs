@@ -826,7 +826,11 @@ pub(crate) fn accept(
     }
     let handed = (&handoff.missed, handoff.hole);
     missed::replace(ctx, space, commit, handed, held.is_some())?;
-    handoff.restrictions.clone().unwrap_or_default().take(ctx.tx, space, commit)?;
+    handoff
+        .restrictions
+        .clone()
+        .unwrap_or_default()
+        .take(ctx.tx, space, commit)?;
     crate::verification::joined(ctx.tx, space)?;
     put_admissions(ctx, space, &state.admissions)?;
     // What is held now is exactly what was handed over, so the digest to compare is its.

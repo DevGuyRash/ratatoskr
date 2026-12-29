@@ -2479,13 +2479,14 @@ pub(crate) struct Narrowing {
     pub(crate) seq: Seq,
     pub(crate) device: DeviceId,
     key: VerifyingKey,
+    // KT introductions may still end at the key that signed this rotation.
+    rotation: Option<rtk_identity::DeviceKeyRotation>,
     signed: Signed<ConsentManifest>,
 }
 
 // The bound applies to the sealed control at its position, independent of other authors,
 // drafts, membership changes and missing controls. It also bounds the cost of rule pairing.
 const MAX_NARROWING: usize = 16 * 1024;
-const NARROWING_SOURCE: &str = "derivative-narrowing-source";
 
 /// A position is useful for recovery even after this device has been let in again.
 /// It can only name the signed copy policy, never the control's original body.
@@ -2495,7 +2496,12 @@ pub(crate) fn published(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<
     tx.get(PUBLISHED, &seq_key(space, seq))
 }
 
-pub(crate) fn has_narrowing(tx: &Tx<'_>, space: SpaceId, seq: Seq, gap: &crate::missed::MissingRestriction) -> Result<bool> {
+pub(crate) fn has_narrowing(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    seq: Seq,
+    gap: &crate::missed::MissingRestriction,
+) -> Result<bool> {
     match published(tx, space, seq)? {
         Some(held) => held.answers(space, gap),
         None => Ok(false),
@@ -2503,21 +2509,36 @@ pub(crate) fn has_narrowing(tx: &Tx<'_>, space: SpaceId, seq: Seq, gap: &crate::
 }
 
 fn branch(space: SpaceId, author: PrincipalId, device: DeviceId) -> Vec<u8> {
-    [space.as_bytes().as_slice(), author.as_bytes(), device.as_bytes()].concat()
+    [
+        space.as_bytes().as_slice(),
+        author.as_bytes(),
+        device.as_bytes(),
+    ]
+    .concat()
 }
 
 impl Narrowing {
-    fn verified(&self, tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    fn verified(&self, space: SpaceId) -> Result<bool> {
         let manifest = &self.signed.statement;
-        if let Some(facts) = crate::facts::load(tx, manifest.principal)?
-            && facts.keys_of(self.device).next().is_some()
-            && !facts.keys_of(self.device).any(|key| *key == self.key)
-        {
-            return Ok(false);
-        }
         Ok(rtk_codec::to_vec(&self.signed)?.len() <= MAX_NARROWING
             && self.signed.verify(&self.key).is_ok()
             && manifest.rules == derivative_rules(manifest, space))
+    }
+
+    /// Check continuity at use. An incomplete local key history must never roll
+    /// back delivery or admission. The signed handoff names a departed device's key.
+    fn known(&self, facts: &crate::PrincipalFacts) -> bool {
+        let mut keys = facts.keys_of(self.device).peekable();
+        keys.peek().is_none()
+            || keys.any(|key| {
+                *key == self.key
+                    || self.rotation.as_ref().is_some_and(|rotation| {
+                        rotation.device == self.device
+                            && rotation.old_key == *key
+                            && rotation.new_key == self.key
+                            && rotation.verify().is_ok()
+                    })
+            })
     }
 
     fn covers(&self, other: &Self) -> bool {
@@ -2534,7 +2555,12 @@ impl Narrowing {
     /// Only this device's own successor can retire a branch. Where neither covers the
     /// other, keep both until a statement covering both arrives. Never halt reception.
     pub(crate) fn keep(&self, tx: &Tx<'_>, space: SpaceId) -> Result<()> {
-        if !self.verified(tx, space)? {
+        if !self.verified(space)? {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        if let Some(old) = published(tx, space, self.seq)?
+            && old != *self
+        {
             return Err(Outcome::HeaderMismatch.into());
         }
         tx.put(PUBLISHED, &seq_key(space, self.seq), self)?;
@@ -2548,10 +2574,8 @@ impl Narrowing {
             let mut old_key = key.clone();
             old_key.extend_from_slice(&old.seq.0.to_be_bytes());
             tx.delete(NARROWING_PROJECTION, &old_key)?;
-            tx.delete(NARROWING_SOURCE, &old_key)?;
         }
         key.extend_from_slice(&self.seq.0.to_be_bytes());
-        tx.put(NARROWING_SOURCE, &key, &(self.device, self.key, self.seq))?;
         tx.put(NARROWING_PROJECTION, &key, &self.signed)
     }
 }
@@ -2571,8 +2595,13 @@ pub(crate) fn narrowing_id(space: SpaceId, nonce: [u8; 16], bytes: &[u8]) -> Res
 }
 
 impl Narrowing {
-    pub(crate) fn answers(&self, space: SpaceId, gap: &crate::missed::MissingRestriction) -> Result<bool> {
-        Ok(self.device == gap.device && self.signed.statement.principal == gap.author
+    pub(crate) fn answers(
+        &self,
+        space: SpaceId,
+        gap: &crate::missed::MissingRestriction,
+    ) -> Result<bool> {
+        Ok(self.device == gap.device
+            && self.signed.statement.principal == gap.author
             && narrowing_id(space, gap.nonce, &rtk_codec::to_vec(&self.signed)?)? == gap.request)
     }
 }
@@ -2596,20 +2625,39 @@ pub(crate) fn apply_narrowing(
         return Err(Outcome::PolicyDenied.into());
     }
     let facts = crate::facts::load(ctx.tx, sender)?.ok_or(Outcome::NotAdmitted)?;
-    let key = facts.keys_of(device).find(|key| signed.verify(key).is_ok())
-        .copied().ok_or(Outcome::SignatureInvalid)?;
-    Narrowing { seq: at.seq, device, key, signed }.keep(ctx.tx, at.space)
+    let key = facts
+        .keys_of(device)
+        .find(|key| signed.verify(key).is_ok())
+        .copied()
+        .ok_or(Outcome::SignatureInvalid)?;
+    let rotation = facts
+        .rotations
+        .into_iter()
+        .map(|entry| entry.rotation)
+        .find(|r| r.device == device && r.new_key == key);
+    Narrowing {
+        rotation,
+        seq: at.seq,
+        device,
+        key,
+        signed,
+    }
+    .keep(ctx.tx, at.space)
 }
 
 pub(crate) fn narrowings(tx: &Tx<'_>, space: SpaceId, prefix: &[u8]) -> Result<Vec<Narrowing>> {
     let mut found = Vec::new();
     for (row, signed) in tx.scan::<Signed<ConsentManifest>>(NARROWING_PROJECTION, prefix)? {
         let damaged = || crate::store::corrupt("derivative narrowing");
-        let (device, key, seq) = tx.get(NARROWING_SOURCE, &row)?.ok_or_else(damaged)?;
-        let mut expected = branch(space, signed.statement.principal, device);
-        let held = Narrowing { seq, device, key, signed };
+        let suffix = row.get(48..).ok_or_else(damaged)?;
+        let seq = Seq(u64::from_be_bytes(crate::store::exact(
+            suffix,
+            "narrowing position",
+        )?));
+        let held = published(tx, space, seq)?.ok_or_else(damaged)?;
+        let mut expected = branch(space, signed.statement.principal, held.device);
         expected.extend_from_slice(&held.seq.0.to_be_bytes());
-        if row != expected || !held.verified(tx, space)? {
+        if row != expected || signed != held.signed || !held.verified(space)? {
             return Err(damaged());
         }
         found.push(held);
@@ -2620,7 +2668,11 @@ pub(crate) fn narrowings(tx: &Tx<'_>, space: SpaceId, prefix: &[u8]) -> Result<V
 fn restrictions(tx: &Tx<'_>, space: SpaceId, author: PrincipalId) -> Result<Vec<Narrowing>> {
     let prefix = [space.as_bytes().as_slice(), author.as_bytes()].concat();
     let held = narrowings(tx, space, &prefix)?;
-    if held.windows(2).any(|pair| pair[0].device == pair[1].device) {
+    if held.windows(2).any(|pair| pair[0].device == pair[1].device)
+        || !held.is_empty()
+            && crate::facts::load(tx, author)?
+                .is_some_and(|facts| held.iter().any(|entry| !entry.known(&facts)))
+    {
         return Err(Outcome::PolicyInputStale.into());
     }
     Ok(held)
@@ -2635,8 +2687,12 @@ impl Endpoint {
     ) -> Result<Vec<Signed<ConsentManifest>>> {
         self.run(move |ctx| {
             crate::space::load(ctx.tx, space)?;
-            Ok(restrictions(ctx.tx, space, principal)?.into_iter().map(|held| held.signed).collect())
-        }).await
+            Ok(restrictions(ctx.tx, space, principal)?
+                .into_iter()
+                .map(|held| held.signed)
+                .collect())
+        })
+        .await
     }
 
     /// The single sequenced projection. No single signature represents concurrent
@@ -2716,7 +2772,9 @@ pub(crate) fn derivative_narrowing_gate(
         return Err(Outcome::PolicyInputStale.into());
     }
     let mut projections = restrictions(ctx.tx, record.space, author)?
-        .into_iter().map(|held| held.signed.statement).collect::<Vec<_>>();
+        .into_iter()
+        .map(|held| held.signed.statement)
+        .collect::<Vec<_>>();
     // Private policy applies here immediately, even before the control is sequenced.
     if author == ctx.principal()? {
         projections.push(in_force(ctx)?);

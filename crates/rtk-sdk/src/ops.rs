@@ -812,11 +812,21 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::governance::NARROWING_CONTROL if !history_only => {
+            crate::governance::NARROWING_CONTROL => {
+                if !crate::state_control::is_for_all(
+                    &header.statement.audience,
+                    &crate::space::roster(ctx, record.space)?,
+                ) {
+                    return Ok(Some(Outcome::PolicyDenied));
+                }
                 let device = header.statement.sender_device;
-                if let Err(error) =
-                    crate::governance::apply_narrowing(ctx, message, sender, &header.statement, bytes)
-                {
+                if let Err(error) = crate::governance::apply_narrowing(
+                    ctx,
+                    message,
+                    sender,
+                    &header.statement,
+                    bytes,
+                ) {
                     return Ok(Some(void(error)?));
                 }
                 let said = crate::governance::Said::Narrowing;
