@@ -194,7 +194,11 @@ async fn a_directory_junction_reaches_the_same_local_pipe() {
         .unwrap();
     assert!(junction.status.success(), "{junction:?}");
     assert_eq!(real.canonicalize().unwrap(), alias.canonicalize().unwrap());
-    for (server, client) in [(&real, &alias), (&alias, &real)] {
+    // Keep each direction independent of when Windows releases the first pipe.
+    for (server, client) in [
+        (real.join("one"), alias.join("one")),
+        (alias.join("two"), real.join("two")),
+    ] {
         let listener = PeerListener::bind(server.join("api.sock"), current_user_id())
             .await
             .unwrap();
