@@ -384,8 +384,9 @@ fn intact_refusals_show_the_fresh_recovery_entry_point() {
 #[test]
 fn conflicts_before_and_after_voting() {
     run_journey(|| async {
-        conflict_at_vote(false).await;
-        conflict_at_vote(true).await;
+        conflict_at_vote(false, false).await;
+        conflict_at_vote(true, false).await;
+        conflict_at_vote(true, true).await;
     });
 }
 
@@ -644,7 +645,7 @@ async fn interrupted_removal(before_loss: bool) {
 
 /// §7.7, §18.4. A second signature at the same position changes no cursor
 /// or length. It must still stop a saved appointment, also after restart.
-async fn conflict_at_vote(already_voted: bool) {
+async fn conflict_at_vote(already_voted: bool, replace: bool) {
     let world = World::new().await;
     let first = world.start(world.env.seed, None).await.unwrap();
     let mut a = Seat::new(&world.env, &world.pki, &first, 9261).await;
@@ -719,24 +720,8 @@ async fn conflict_at_vote(already_voted: bool) {
         e.fork_response(space).await.unwrap(),
         rtk_sdk::ForkResponse::BrokerSuccession { .. }
     ));
-    if already_voted {
-        // A binding vote prevents a second vote, not comparison of a
-        // fork or consent to a recovery other administrators can sign.
-        let inspected = rtk_proto::Signed::sign(
-            rtk_broker::succession::Offer {
-                checked_at: world.pki.now(),
-                epoch: e.space_info(space).await.unwrap().epoch,
-                generations: Default::default(),
-                proposal: proposal.clone(),
-            },
-            &signer(&SECOND),
-        )
-        .unwrap();
-        let history = e.succession_history(inspected).await.unwrap();
-        assert!(history.statement.conflict.is_some());
-    }
-    let Some(vote) = prior else {
-        // Before any vote this evidence belongs in the appointment.
+    let Some(vote) = prior.filter(|_| !replace) else {
+        // Even after an intact vote this evidence belongs in the appointment.
         // The common checkpoint must end before the disputed position,
         // even if the last retained row agrees with the inspection.
         let inspected = rtk_proto::Signed::sign(
@@ -757,6 +742,24 @@ async fn conflict_at_vote(already_voted: bool) {
             members: None,
         };
         let agreements = vec![agree_to_roster(e, draft.clone()).await];
+        if replace {
+            // Even a proved conflict cannot release a vote unilaterally.
+            assert!(matches!(
+                e.appoint_fresh(draft.clone(), agreements.clone()).await,
+                Err(error) if error.outcome() == Outcome::CasConflict
+            ));
+            let request = e.retire_vote(space).await.unwrap();
+            let key = signer(&SECOND);
+            let receipt = rtk_proto::Signed::sign(
+                rtk_delivery::Retirement {
+                    decision: request.statement.0.statement.statement,
+                    server: key.verifying_key(),
+                },
+                &key,
+            )
+            .unwrap();
+            e.record_retirement(receipt).await.unwrap();
+        }
         let (plan, review) = e
             .appoint_fresh(draft.clone(), agreements.clone())
             .await
