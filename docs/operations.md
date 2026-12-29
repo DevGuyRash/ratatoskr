@@ -579,6 +579,8 @@ Create a strict controlled parent with `budget.apply`. The space administrator o
 
 To move funds, submit the same allocation with a lower total first. The sequencer checks outstanding and settled costs before any money returns to the parent. Then increase the other allocation. Keep the original concurrency and space. If an acknowledgement is lost, retry the allocation after the next policy notice. Money and slots stay committed during uncertainty. The SDK's `space_budget` reads the ceiling and concurrency from that notice. A stop blocks local admission immediately and removes the affected spend rights at the broker on the next policy alignment.
 
+For `rtk request submit --args`, add `"budget_claim":{"ledger":"42424242424242424242424242424242","amount":15}` to the request object, using your own ledger ID and a positive maximum. Address the worker in `targets`. Keep the same claim on retries. Changing it under the same idempotency key returns `cas-conflict`. The recipient checks the sequencer signature over the exact header digest and the published slice before using the request. Delegates cannot spend on behalf of the endpoint.
+
 ## Authorize paid work
 
 The member paying for a provider call needs `spend` or `spend:<ledger>` in the request space. Write a monetary ledger ID as 32 lowercase hexadecimal digits in this right. Note-to-self grants its sole member `spend` by default. In a shared space grant the right explicitly, even when the payer submitted the request. The current minimum class and restrictions apply both when reserving and when starting generation. Cancelling an unused reservation still works after a right is withdrawn.

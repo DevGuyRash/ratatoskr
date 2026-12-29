@@ -357,7 +357,9 @@ fn checks(ctx: &mut Ctx<'_>, held: &crate::request::RequestRecord) -> Result<Del
         budget: crate::receive::verdict(crate::budget::check(
             ctx,
             &record,
-            &held.header.statement,
+            &held.header,
+            &held.annotation,
+            held.deadline,
         ))?,
         consent: crate::receive::dispatch_consent(
             ctx,

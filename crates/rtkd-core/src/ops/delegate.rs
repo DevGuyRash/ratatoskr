@@ -288,6 +288,7 @@ async fn act(live: &Arc<Live>, request: Request) -> Result<Value> {
             if input.wake != WakeLevel::None
                 || !input.targets.is_empty()
                 || input.capability_ref.is_some()
+                || input.budget_claim.is_some()
                 || input.independently_reproducible_evidence
             {
                 return Err(Error::refused(

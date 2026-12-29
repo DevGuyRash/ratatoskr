@@ -57,7 +57,12 @@ pub(super) async fn dispatch(
                 input.wake,
                 &input.targets,
             );
-            let intent = if input.independently_reproducible_evidence {
+            let intent = if let Some(claim) = &input.budget_claim {
+                super::message::intent_digest(
+                    operation,
+                    &(fields, input.independently_reproducible_evidence, claim),
+                )?
+            } else if input.independently_reproducible_evidence {
                 super::message::intent_digest(
                     operation,
                     &(fields, "independently-reproducible-evidence"),
@@ -114,7 +119,7 @@ pub(super) async fn dispatch(
                     .map_err(domain)?;
                 endpoint
                     .endpoint()
-                    .request_with_contract_idempotent(
+                    .request_with_budget_idempotent(
                         RequestSpec {
                             space: input.space,
                             thread: input.thread,
@@ -131,6 +136,10 @@ pub(super) async fn dispatch(
                         input.idempotency_key,
                         intent,
                         input.independently_reproducible_evidence,
+                        input.budget_claim.map(|claim| rtk_proto::BudgetClaim {
+                            ledger: claim.ledger,
+                            amount: claim.amount,
+                        }),
                     )
                     .await
                     .map_err(domain)?

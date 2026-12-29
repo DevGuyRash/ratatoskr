@@ -17,6 +17,7 @@ async fn request_retries_survive_restart_and_never_create_a_second_request() {
             .await,
     );
     let mut input = RequestSubmitRequest {
+        budget_claim: None,
         independently_reproducible_evidence: false,
         space,
         thread: threads.items[0].thread,
@@ -123,6 +124,7 @@ async fn a_request_wake_requires_distinct_named_members_before_it_can_bind_a_ret
             .await,
     );
     let mut input = RequestSubmitRequest {
+        budget_claim: None,
         independently_reproducible_evidence: false,
         space,
         thread: threads.items[0].thread,

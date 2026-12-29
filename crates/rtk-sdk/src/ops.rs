@@ -2150,12 +2150,33 @@ impl Endpoint {
         intent: [u8; 32],
         independently_reproducible_evidence: bool,
     ) -> Result<(OutboxId, RequestId)> {
+        self.request_with_budget_idempotent(
+            spec,
+            requested_id,
+            key,
+            intent,
+            independently_reproducible_evidence,
+            None,
+        )
+        .await
+    }
+
+    /// The same idempotent submission with a sequencer debit bound into the signed header.
+    pub async fn request_with_budget_idempotent(
+        &self,
+        spec: RequestSpec,
+        requested_id: Option<RequestId>,
+        key: RequestId,
+        intent: [u8; 32],
+        independently_reproducible_evidence: bool,
+        budget: Option<rtk_proto::BudgetClaim>,
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
                 queue_request(
                     ctx,
                     spec,
-                    None,
+                    budget,
                     requested_id,
                     independently_reproducible_evidence,
                 )

@@ -106,8 +106,11 @@ pub(crate) fn spend(
 pub(crate) fn check(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
-    header: &PublicHeader,
+    signed: &rtk_proto::SignedHeader,
+    annotation: &rtk_proto::SignedAnnotation,
+    deadline: Timestamp,
 ) -> Result<()> {
+    let header = &signed.statement;
     if header.kind != rtk_types::Kind::Request {
         return Ok(());
     }
@@ -134,16 +137,8 @@ pub(crate) fn check(
     )? {
         return Err(Outcome::PolicyDenied.into());
     }
-    let proof: Signed<BudgetReservation> = ctx
-        .tx
-        .get(
-            RESERVED,
-            &crate::request::key(record.space, header.request_id),
-        )?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-    let r = proof
-        .verify(&crate::sequencer::key(ctx, record.space)?)
-        .map_err(|_| crate::store::corrupt("budget reservation"))?;
+    spend(ctx, record, sender, Some(header.thread), &claim.ledger)?;
+    let r = proof(ctx, signed, annotation, deadline)?.ok_or(Outcome::PolicyInputStale)?;
     if r.commitment != header.content_commitment
         || r.space != record.space
         || r.request != header.request_id
@@ -151,7 +146,6 @@ pub(crate) fn check(
         || claim.amount == 0
         || claim.amount > r.maximum
         || r.expires <= ctx.now
-        || r.policy_generation != record.policy.generation
     {
         return Err(Outcome::BudgetDenied.into());
     }
@@ -164,4 +158,66 @@ fn to_itself(ctx: &Ctx<'_>, header: &PublicHeader) -> Result<bool> {
     };
     let sender = crate::facts::principal_of(ctx.tx, header.sender_device)?;
     Ok(audience.len() == 1 && audience.first().copied() == sender)
+}
+
+/// The native sequencer commits the debit and message together. Its delivery signature
+/// covers the digest of the entire signed header, including the claim, request and
+/// commitment. Only use that receipt with a published slice. Other ledger services
+/// supply an independent signed reservation through record_budget_reservation.
+pub(crate) fn proof(
+    ctx: &Ctx<'_>,
+    signed: &rtk_proto::SignedHeader,
+    annotation: &rtk_proto::SignedAnnotation,
+    deadline: Timestamp,
+) -> Result<Option<BudgetReservation>> {
+    let h = &signed.statement;
+    let Some(claim) = &h.budget_claim else {
+        return Ok(None);
+    };
+    let key = crate::sequencer::key(ctx, h.space)?;
+    if let Some(proof) = ctx
+        .tx
+        .get::<Signed<BudgetReservation>>(RESERVED, &crate::request::key(h.space, h.request_id))?
+    {
+        proof
+            .verify(&key)
+            .map_err(|_| crate::store::corrupt("budget reservation"))?;
+        if proof.statement.policy_generation
+            != crate::space::load(ctx.tx, h.space)?.policy.generation
+        {
+            return Err(Outcome::BudgetDenied.into());
+        }
+        return Ok(Some(proof.statement));
+    }
+    let Some(policy) = ctx
+        .tx
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, h.space.as_bytes())?
+    else {
+        return Ok(None);
+    };
+    let receipt = annotation
+        .verify(&key)
+        .map_err(|_| crate::store::corrupt("budget annotation"))?;
+    if receipt.space != h.space || receipt.header_digest != signed.digest()? {
+        return Err(crate::store::corrupt("budget header"));
+    }
+    if policy
+        .budgets
+        .get(&claim.ledger)
+        .is_none_or(|slice| slice.ceiling < claim.amount)
+        || claim.amount == 0
+        || h.policy_generation > policy.generation
+    {
+        return Err(Outcome::BudgetDenied.into());
+    }
+    Ok(Some(BudgetReservation {
+        space: h.space,
+        request: h.request_id,
+        ledger: claim.ledger.clone(),
+        maximum: claim.amount,
+        commitment: h.content_commitment,
+        policy_generation: h.policy_generation,
+        reserved_at: receipt.delivered_at,
+        expires: deadline,
+    }))
 }

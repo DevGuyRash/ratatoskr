@@ -633,6 +633,7 @@ async fn a_request_and_its_inputs_burn_when_it_is_cancelled() {
         completed(
             life.api[0]
                 .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                    budget_claim: None,
                     independently_reproducible_evidence: false,
                     space: life.space(),
                     thread: life.f.members[0]
@@ -709,6 +710,7 @@ impl Life {
         completed(
             self.api[0]
                 .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                    budget_claim: None,
                     independently_reproducible_evidence: false,
                     space: self.space(),
                     thread: self.thread().await,
