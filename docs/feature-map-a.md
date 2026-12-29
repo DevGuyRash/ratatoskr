@@ -211,7 +211,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 | SEC-7.5-ASSURANCE | Egress assurance levels | rtk-labels | rtk-sdk | Integration: a declaration's assurance level (self-declared, org co-signed, etc.) determines how it renders. |
 | SEC-7.5-ROOM-INDICATOR | Room indicator / declared-destinations line | rtk-labels | rtk-cli | E2E: the CLI room indicator matches the exact wording for the declared destinations; JSON carries the structured form. |
 | SEC-7.5-ADD-DEST | Destination addition and egress-expansion | rtk-labels | rtk-sdk, rtk-webhooks, rtk-bridges, rtk-links | E2E: a new webhook destination receives no byte until its declaration is sequenced, and members see `egress-expansion`. |
-| SEC-7.5-APPROVED-DEST | Approved-destination list | rtk-labels | rtk-policy | E2E: a destination missing from the org's approved list is refused; a listed one is accepted. |
+| SEC-7.5-APPROVED-DEST | Approved-destination list | rtk-labels | rtk-sdk, rtkd-core, rtkd | E2E: a destination missing from the org's approved list is refused; a listed one is accepted. |
 | SEC-7.6-KT-LOG | Key transparency log | rtk-kt | rtk-sdk, rtk-store | Integration: VRF-indexed exact-match lookups return inclusion proofs, consistency proofs verify between heads, and evidence status is `unreviewed`. |
 | SEC-7.6-WITNESS | Witness model and independence counting | rtk-kt | rtk-labels | Integration: a witness-set change is a sequenced policy change, earlier co-signatures stay valid, and independence counting applies. |
 | SEC-7.6-WITNESS-SVC | Witness co-signer service | rtk-kt | rtkd, rtk-store | E2E: a running witness co-signs consistent heads, refuses an inconsistent head, and keeps its last-head state across restart without rollback. |

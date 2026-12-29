@@ -428,7 +428,7 @@ Column meanings: **owning crate** holds the feature's logic and typed outcomes; 
 | DEC-F2-CUSTODIAN-FLOOR | SC-1 floor keyed on capability | rtk-secrets | rtk-custodian, rtkd-core | e2e: a minting or decryption-capable secret on an SC-2/SC-3 custodian is refused, requiring SC-1. |
 | DEC-F2-CONFORMANCE | Custodian conformance statement and attested/declared basis | rtk-custodian | rtkd-core | e2e: the custodian publishes a conformance statement and its class shows `attested` or `declared` basis truthfully. |
 | DEC-F3-REFERENCE-MANIFEST | Reference consent manifest for agents | rtk-policy | rtk-sdk | e2e: a new agent gets the reference consent manifest with exactly the F3 allowances and expiries. |
-| DEC-F3-ALLOW-RENEWAL | Allow-rule expiry, renewal, and org version review | rtk-policy | rtk-sdk | e2e with an injected clock: an expired allow rule stops applying until renewed, and an org manifest version change triggers review. |
+| DEC-F3-ALLOW-RENEWAL | Allow-rule expiry, renewal, and org version review | rtk-policy | rtk-sdk, rtk-authority, rtkd-core | e2e with an injected clock: an expired allow rule stops applying until renewed, and an org manifest version change triggers review. |
 | DEC-F4-HANDLES | Handle namespace policy | rtk-identity | rtk-authority, rtk-kt, rtk-links | integration: PRECIS normalization applies, a confusable-skeleton collision yields `handle-unavailable`, retired handles resolve to `handle-retired`, and handles never move between orgs. |
 
 ## 20 appendices (48)

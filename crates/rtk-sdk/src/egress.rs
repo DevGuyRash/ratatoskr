@@ -190,11 +190,38 @@ pub(crate) fn applied(
             .collect(),
     };
     if d.device != ctx.inner.device && (!event.added.is_empty() || !event.paths.is_empty()) {
-        ctx.tx.put(
-            "egress-growth-notification",
-            &crate::store::seq_key(space, seq),
-            &event,
-        )?;
+        record_growth(ctx, space, event)?;
+    }
+    Ok(())
+}
+
+fn offer(a: &crate::BridgeAttachment) -> String {
+    format!(
+        "Bridge {} to {:?} ({:?}), attachment {}, operated by {:?} on {:?}. To opt in separately, use rtk consent bridge-opt-in with a signed decision for this attachment. Sending here does not opt you in.",
+        a.bridge, a.platform, a.mode, a.registration, a.operator, a.infrastructure
+    )
+}
+
+/// An attachment can precede the bridge device's own destination declaration.
+pub(crate) fn attached(ctx: &Ctx<'_>, space: SpaceId, row: &crate::HeldAttachment) -> Result<()> {
+    record_growth(
+        ctx,
+        space,
+        EgressGrowth {
+            member: row.attachment.attacher,
+            device: row.device,
+            sequence: row.begun,
+            paths: BTreeSet::from([offer(&row.attachment)]),
+            added: BTreeMap::new(),
+        },
+    )
+}
+
+fn record_growth(ctx: &Ctx<'_>, space: SpaceId, event: EgressGrowth) -> Result<()> {
+    let seq = event.sequence;
+    let key = crate::store::seq_key(space, seq);
+    if !ctx.tx.exists("egress-growth-notification", &key)? {
+        ctx.tx.put("egress-growth-notification", &key, &event)?;
         let record = crate::space::load(ctx.tx, space)?;
         if ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human {
             let hold = record.policy.labels.egress_expansion
@@ -311,11 +338,14 @@ pub(crate) fn notice(
     }
     for row in crate::bridge_approval::standing(ctx, space)? {
         let a = row.attachment;
-        if !ctx
-            .tx
-            .exists("bridge-offered", &crate::store::seq_key(space, row.begun))?
+        let key = crate::store::seq_key(space, row.begun);
+        // A newcomer receives standing attachments in the Welcome, before it has
+        // seen an announcement. Existing members already have the sequenced event.
+        if !ctx.tx.exists("bridge-offered", &key)?
+            && !ctx.tx.exists("egress-growth-notification", &key)?
         {
-            text.push_str(&format!("Bridge {:?} ({:?}), attachment {}, operated by {:?} on {:?}. To opt in separately, use rtk consent bridge-opt-in. Sending here does not opt you in.\n", a.platform, a.mode, a.registration, a.operator, a.infrastructure));
+            text.push_str(&offer(&a));
+            text.push('\n');
         }
     }
     Ok((!text.is_empty()).then_some(text))

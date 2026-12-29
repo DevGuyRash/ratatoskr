@@ -81,6 +81,18 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::SpaceInventoryResult {
+                    declared_destinations: {
+                        let mut text = inventory.plaintext.render();
+                        for event in &inventory.egress_changes {
+                            for path in &event.paths {
+                                text.push_str(&format!(
+                                    "\nAt sequence {}, member {} on device {} added {path}.",
+                                    event.sequence.0, event.member, event.device
+                                ));
+                            }
+                        }
+                        text
+                    },
                     operator_statements: inventory.operator_statements,
                     egress_declarations: inventory
                         .declarations
@@ -111,7 +123,6 @@ pub(super) async fn dispatch(
                         .collect::<Result<Vec<_>>>()?,
                     roster: rtk_api::dto::Rce::new(&inventory.roster).map_err(domain)?,
                     history: rtk_api::dto::Rce::new(&inventory.history).map_err(domain)?,
-                    declared_destinations: inventory.plaintext.render(),
                     exported_objects,
                     declarations: inventory
                         .plaintext

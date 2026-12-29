@@ -62,11 +62,11 @@ pub async fn apply(
     endpoint.reconsider_airlock().await;
     if !crate::identity::founded_org(founder, credential.org).await? {
         endpoint.install_reference_consent().await.map_err(domain)?;
-        if runtime.enrollment().is_ok() {
-            // A missing review or an unavailable authority never falls back to a local key.
-            if let Err(error) = crate::roles::enrollment::renew_consent(runtime).await {
-                tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization did not renew this agent's consent");
-            }
+        // A missing review or an unavailable authority never falls back to a local key.
+        if runtime.enrollment().is_ok()
+            && let Err(error) = crate::roles::enrollment::renew_consent(runtime).await
+        {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization did not renew this agent's consent");
         }
         return Ok(());
     }

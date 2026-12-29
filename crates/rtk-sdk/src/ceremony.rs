@@ -401,6 +401,14 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             ));
             for change in changes {
                 text.push_str(&change.describe());
+                if change.added.values().any(|d| {
+                    matches!(
+                        d.kind,
+                        rtk_labels::inventory::DestinationKind::Bridge { .. }
+                    )
+                }) {
+                    text.push_str("To opt in separately, use rtk consent bridge-opt-in. This confirmation does not opt you in.\n");
+                }
             }
             text.push_str("Declarations are statements by members, not verified facts.\n");
         }

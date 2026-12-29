@@ -658,6 +658,12 @@ pub(crate) async fn take_on(endpoint: &rtk_sdk::Endpoint, reissue: &Reissue) -> 
         .map_err(domain)
 }
 
+/// Sign the founder's org admission list (§7.5).
+pub async fn destinations(state: &Path, generation: u64, ids: &[String], out: &Path) -> Result<()> {
+    let (_runtime, root, anchor) = founder(state).await?;
+    org_root::sign_destinations(anchor.org, &root, generation, ids, out).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::leave_for_good;
@@ -672,10 +678,4 @@ mod tests {
         let own = leave_for_good(3, &["bob", "a\nb"]);
         assert!(own.contains(r#"among them (2): "bob", "a\nb"."#), "{own}");
     }
-}
-
-/// Sign the founder's org admission list (§7.5).
-pub async fn destinations(state: &Path, generation: u64, ids: &[String], out: &Path) -> Result<()> {
-    let (_runtime, root, anchor) = founder(state).await?;
-    org_root::sign_destinations(anchor.org, &root, generation, ids, out).await
 }

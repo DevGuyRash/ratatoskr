@@ -671,7 +671,12 @@ impl Endpoint {
                 return Err(Outcome::CasConflict.into());
             }
             let statement = SignedControllerStatement {
-                statement: rtk_policy::org_reissue(&held, request, issued.reviewed_at)?,
+                statement: rtk_policy::org_reissue(
+                    &held,
+                    request.base_version,
+                    request.at,
+                    issued.reviewed_at,
+                )?,
                 signatures: issued.signatures.clone(),
             };
             let next = signed_version(ctx, &statement)?;

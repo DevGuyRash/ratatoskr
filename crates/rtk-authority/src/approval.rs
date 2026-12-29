@@ -480,8 +480,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.clock.now().saturating_since(review.reviewed_at) > DurationMs::from_days(90) {
             return Err(Error::Refused(Outcome::PolicyInputStale));
         }
-        let statement = rtk_policy::org_reissue(&review.manifest, request, review.reviewed_at)
-            .map_err(|_| denied())?;
+        let statement = rtk_policy::org_reissue(
+            &review.manifest,
+            request.base_version,
+            request.at,
+            review.reviewed_at,
+        )
+        .map_err(|_| denied())?;
         let operator = self
             .db
             .read(key("approval-operator", &principal)?)
@@ -566,24 +571,13 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let body = statement.body.opened();
         let routine = match body {
             ControllerStatementBody::ConsentReplace(m)
-            | ControllerStatementBody::ConsentLoosen(m) => {
-                let mut rules = Vec::new();
-                for rule in &review.version.manifest.rules {
-                    rules.push(if rule.decision() == ConsentDecision::Allow {
-                        rtk_policy::renew_allow_rule(
-                            rule,
-                            statement.signed_at,
-                            review.version.reviewed_at,
-                        )
-                        .map_err(|e| Error::Refused(rtk_types::HasOutcome::outcome(&e)))?
-                    } else {
-                        rule.clone()
-                    });
-                }
-                m.principal == principal
-                    && m.rules == rules
-                    && m.rules.iter().all(|r| r.bridge().is_none())
-            }
+            | ControllerStatementBody::ConsentLoosen(m) => rtk_policy::org_reissue(
+                &review.version.manifest,
+                m.base_version.unwrap_or_default(),
+                statement.signed_at,
+                review.version.reviewed_at,
+            )
+            .is_ok_and(|expected| expected.body.next_manifest() == Some(m)),
             ControllerStatementBody::ConsentNarrow(m) => {
                 m.principal == principal
                     && rtk_policy::validate_narrowing(&review.version.manifest, m).is_ok()
