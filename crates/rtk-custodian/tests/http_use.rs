@@ -5258,7 +5258,7 @@ async fn another_holder_checks_both_versions_and_rotates_both_envelopes() {
     let signer = device_key();
     let id = DeviceId::from_bytes([AGENT; 16]);
     receiver
-        .provision_device(id, signer.verifying_key(), &[])
+        .provision_device(principal(AGENT), id, signer.verifying_key(), &[])
         .await
         .unwrap();
     let certify = |custodian_key| {

@@ -59,9 +59,10 @@ impl KeyRotation {
 
 impl Custodian {
     /// Installation-time binding, never part of a rotation request. A new
-    /// device signing key needs continuity from the pinned one (§4.5).
+    /// device signing key needs continuity from the pinned one, signed for `principal` (§4.5).
     pub async fn provision_device(
         &self,
+        principal: rtk_types::PrincipalId,
         device: rtk_types::DeviceId,
         key: VerifyingKey,
         rotations: &[rtk_identity::DeviceKeyRotation],
@@ -77,7 +78,7 @@ impl Custodian {
                 for rotation in rotations {
                     if rotation.device == device && rotation.old_key == held {
                         rotation
-                            .verify()
+                            .verify(principal)
                             .map_err(|_| Error::policy("device rotation continuity"))?;
                         held = rotation.new_key;
                     }
@@ -99,9 +100,8 @@ impl Custodian {
         evidence: &crate::KeyEvidence,
         rotations: &[rtk_identity::DeviceKeyRotation],
     ) -> Result<()> {
-        let named = self
-            .named_device(evidence.named.statement.principal, evidence)
-            .await?;
+        let principal = evidence.named.statement.principal;
+        let named = self.named_device(principal, evidence).await?;
         if named
             .custodian
             .as_ref()
@@ -109,7 +109,7 @@ impl Custodian {
         {
             return Err(Error::policy("device does not certify this custodian"));
         }
-        self.provision_device(named.device, named.key, rotations)
+        self.provision_device(principal, named.device, named.key, rotations)
             .await
     }
 

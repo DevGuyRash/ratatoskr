@@ -250,6 +250,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     let mut held = None;
     let mut rejoining = Vec::new();
     let mut removals = Vec::new();
+    let mut unpublished = Vec::new();
     if let Some(endpoint) = &context.endpoint {
         if !running.contains(&rtk_api::dto::DaemonRole::Broker)
             && endpoint.sequencer().await.is_ok()
@@ -257,6 +258,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
         removals = recent_removals(endpoint).await?;
+        unpublished = unpublished_spaces(endpoint).await?;
         rejoining = endpoint
             .endpoint()
             .awaited_readmissions()
@@ -328,9 +330,20 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         }
         let accepted = agent.endpoint().accepted_first_codes().await;
         for code in accepted.map_err(domain)? {
+            let mut description = code.describe();
+            if agent
+                .endpoint()
+                .recovery_registration_matches()
+                .await
+                .map_err(domain)?
+                == Some(false)
+            {
+                description.push(' ');
+                description.push_str(crate::recovery::DIFFERENT_CODE);
+            }
             accepted_codes.push(rtk_api::dto::AcceptedRecoveryCode {
                 principal: agent.principal(),
-                description: code.describe(),
+                description,
             });
         }
         let watched = agent.endpoint().transparency_status().await;
@@ -409,6 +422,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             clock,
             rejoining,
             removals,
+            unpublished,
             org_roots,
             partners,
             partners_refused,
@@ -443,6 +457,31 @@ async fn recent_removals(endpoint: &EndpointRuntime) -> Result<Vec<rtk_api::dto:
         .collect())
 }
 
+/// The spaces made here whose publication failed. One whose first try is still under way is not told.
+async fn unpublished_spaces(
+    endpoint: &EndpointRuntime,
+) -> Result<Vec<rtk_api::dto::UnpublishedSpace>> {
+    let waiting = endpoint.endpoint().unpublished_spaces().await;
+    Ok(waiting
+        .map_err(domain)?
+        .into_iter()
+        .filter_map(|waiting| {
+            let outcome = waiting.failed?;
+            let remedy = if outcome == Outcome::PolicyDenied {
+                "the server refuses it. The daemon still tries again now and then. Ask the server's operator why, or make a new space"
+            } else {
+                "the daemon tries again by itself, at the latest every ten minutes. If it stays so, check the connection to the server and ask its operator"
+            };
+            Some(rtk_api::dto::UnpublishedSpace {
+                space: waiting.space,
+                name: waiting.name,
+                outcome,
+                remedy: remedy.into(),
+            })
+        })
+        .collect())
+}
+
 /// The partners the installed list names, or why it does not count (§18.1).
 async fn partner_organizations(
     endpoint: &EndpointRuntime,
@@ -467,7 +506,7 @@ async fn partner_organizations(
         Err(outcome) => {
             let remedy = match outcome {
                 Outcome::PolicyInputStale => {
-                    "the organization's root was declared stolen: pin the root that replaces it, then have the operator sign the list again with `rtkd org-root partners`"
+                    "check the root pin and both clocks. If this machine's clock was behind, the list counts again soon after you set it right, or at the next restart of the daemon. If the list is dated ahead or an older one, sign a newer list with `rtkd org-root partners`. To clear an accepted future date, install a freshly signed empty list first and restart the daemon within five minutes of signing it. If the root was compromised, pin its replacement before signing"
                 }
                 Outcome::Malformed => {
                     "the list names this organization's own domain, or one domain twice: have the operator find out whose it is and sign a list without the other"

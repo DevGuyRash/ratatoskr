@@ -4,9 +4,9 @@ use crate::{
     error::missing,
     persistence::{Transaction, key},
 };
-use rtk_crypto::KeyStore;
 #[cfg(feature = "opaque")]
-use rtk_crypto::{HpkeEnvelope, X25519Public};
+use rtk_crypto::HpkeEnvelope;
+use rtk_crypto::KeyStore;
 use rtk_kt::{
     CheckpointNote, KtEntry, KtError, LogHead, LogStore, LookupIdentifier, LookupResult,
     TransparencyLog, TransparencySigningKey, VrfKey,
@@ -121,12 +121,14 @@ pub(crate) fn entry(record: &PrincipalRecord) -> KtEntry {
             .statement
             .controller_set
             .clone(),
-        attributes: vec![],
+        attributes: vec![rtk_kt::KtAttribute::EnrollmentCertificate(Box::new(
+            record.enrollment.certificate.clone(),
+        ))],
     }
 }
 impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, K> {
-    #[cfg(feature = "opaque")]
-    pub(crate) async fn storage_public(&self) -> Result<X25519Public> {
+    /// Invitations seal their bearer back to this key under the ticket claim domain.
+    pub async fn storage_public(&self) -> Result<rtk_crypto::X25519Public> {
         let keys = self.keys.clone();
         self.compute
             .submit(move || {

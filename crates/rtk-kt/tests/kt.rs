@@ -948,3 +948,42 @@ fn installed_witness_pins_require_unique_keys_names_and_an_independent_quorum() 
         ));
     }
 }
+
+#[test]
+fn a_removed_device_keeps_its_listing_history_across_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("listings.db");
+    let open = || {
+        TransparencyLog::open(
+            "listings.test/kt",
+            VrfKey::from_secret(&[15; 32]),
+            SqliteStore::open(&path).unwrap(),
+        )
+        .unwrap()
+    };
+    let mut log = open();
+    let principal = PrincipalId::from_bytes([21; 16]);
+    let device = rtk_types::DeviceId::from_bytes([1; 16]);
+    let mut rng = SeededRng::from_u64(724);
+    let certs = [(); 2].map(|()| rtk_proto::DeviceCertificate {
+        principal,
+        device,
+        device_key: SigningKey::generate(&mut rng, KeyClass::Device).verifying_key(),
+        client_class: rtk_types::ClientClass::Native,
+        key_custody: rtk_types::KeyCustody::PrincipalHeld,
+        admitted_by: rtk_proto::Admitter::Device(device),
+        issued_at: Timestamp::UNIX_EPOCH,
+    });
+    for view in [Some(&certs[0]), Some(&certs[0]), Some(&certs[1]), None] {
+        let mut update = entry(principal);
+        update.devices.extend(view.cloned());
+        log.append(
+            LookupIdentifier::Principal(principal),
+            update,
+            Timestamp::UNIX_EPOCH,
+        )
+        .unwrap();
+    }
+    drop(log);
+    assert_eq!(open().device_history(principal), &certs);
+}
