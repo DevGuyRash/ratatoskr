@@ -5729,6 +5729,18 @@ async fn restore_gap(env: Env, shown: bool, hold: bool) {
         refused(&a.call(&BlobDelete { space, blob }).await),
         Outcome::BurnConflictsRetentionFloor
     );
+    let cards = rtk_broker::blob::CardPackage {
+        devices: [owner.device].into(),
+        until: clock.now().saturating_add(floor),
+    };
+    let relabel = BlobPut {
+        space,
+        blob,
+        index: 0,
+        chunk: b"cards".to_vec(),
+        cards: Some(cards),
+    };
+    assert_eq!(refused(&a.call(&relabel).await), Outcome::PolicyDenied);
     let fresh = upload_file(&mut a, space).await;
     assert_ne!(blob, fresh);
     if hold {
@@ -6142,7 +6154,28 @@ async fn shared_burn(env: Env) {
     let first = read_for(&mut a, sent[0].annotation.statement.message_ref(), blob).await;
     let second = read_for(&mut a, sent[1].annotation.statement.message_ref(), blob).await;
     let before = open_or_refusal::<BlobChunk>(&a.call(&first).await).unwrap();
-    open_or_refusal::<AuthorityAck>(&a.call(&burn_of(&owner, space, &sent[0])).await).unwrap();
+    let text = message(&owner, space, 0, &Spec::text(), b"no file");
+    let text: SendAccepted = open_or_refusal(&a.call(&text).await).unwrap();
+    for burned in [&sent[0], &text] {
+        open_or_refusal::<AuthorityAck>(&a.call(&burn_of(&owner, space, burned)).await).unwrap();
+    }
+    // T-BRN-16. The server claims to have deleted a message, never bytes that it still has.
+    use rtk_broker::wire::{KeptReports, Report, ReportsRead};
+    let page: KeptReports =
+        open_or_refusal(&a.call(&ReportsRead { space, taken: 0 }).await).unwrap();
+    let claims: Vec<_> = page
+        .reports
+        .iter()
+        .map(|report| match report {
+            Report::Receipt(claim) => {
+                let claim = claim.verify(&broker.key).unwrap();
+                (claim.kind(), claim.files_remain())
+            }
+            _ => panic!("expected the server's receipts"),
+        })
+        .collect();
+    let burned = rtk_proto::ReceiptKind::Burned;
+    assert_eq!(claims, [(burned, true), (burned, false)]);
     assert_eq!(refused(&a.call(&first).await), Outcome::NotFound);
     assert_eq!(
         open_or_refusal::<BlobChunk>(&a.call(&second).await).unwrap(),

@@ -592,7 +592,7 @@ where
                     None
                 };
                 history.wake_denied = record.wake_denied();
-                history.sign_burn(header.sender_device, now, shared.keys.signing(), ceiling)?;
+                history.sign_burn(header, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
                 shared
                     .journals

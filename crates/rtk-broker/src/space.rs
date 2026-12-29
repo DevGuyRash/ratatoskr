@@ -6078,7 +6078,7 @@ where
         if let Some(proof) = &burn_proof {
             history.wake_denied = wake_denied;
             history.sign_burn(
-                proof.0.statement.signed_header.statement.sender_device,
+                &proof.0.statement.signed_header.statement,
                 now,
                 shared.keys.signing(),
                 None,

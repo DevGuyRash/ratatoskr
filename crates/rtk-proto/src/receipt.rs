@@ -172,6 +172,8 @@ pub struct Receipt {
     tier: Option<WakeTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     view: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    files_remain: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     expiry: Vec<(PrincipalId, Outcome)>,
 }
@@ -205,6 +207,7 @@ impl Receipt {
             observed_at,
             tier: None,
             view: None,
+            files_remain: false,
             expiry: Vec::new(),
         })
     }
@@ -221,6 +224,24 @@ impl Receipt {
 
     pub fn view(&self) -> Option<u32> {
         self.view
+    }
+
+    /// Except the message's files from a broker's deletion claim (§8.1). Access to them through this
+    /// message has ended, but their bytes may still be kept by a duty or wait for removal.
+    pub fn with_files_remaining(mut self) -> Result<Self, ProtoError> {
+        if self.kind != ReceiptKind::Burned
+            || !matches!(self.issuer, Issuer::Broker(_))
+            || !matches!(self.subject, ReceiptSubject::Message(_))
+        {
+            return Err(ProtoError::WrongIssuer);
+        }
+        self.files_remain = true;
+        Ok(self)
+    }
+
+    /// Whether this deletion claim leaves out the bytes of the message's files.
+    pub fn files_remain(&self) -> bool {
+        self.files_remain
     }
 
     /// Bind the sender's per-recipient ceiling outcomes (§8.3) to a broker deletion claim.
@@ -314,6 +335,8 @@ impl<'de> Deserialize<'de> for Receipt {
             #[serde(default)]
             view: crate::compat::Newer<Option<u32>>,
             #[serde(default)]
+            files_remain: crate::compat::Newer<bool>,
+            #[serde(default)]
             expiry: crate::compat::Newer<Vec<(PrincipalId, Outcome)>>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
@@ -330,6 +353,10 @@ impl<'de> Deserialize<'de> for Receipt {
         .and_then(|receipt| match fields.tier.0 {
             Some(tier) => receipt.delivered_by(tier),
             None => Ok(receipt),
+        })
+        .and_then(|receipt| match fields.files_remain.0 {
+            true => receipt.with_files_remaining(),
+            false => Ok(receipt),
         })
         .and_then(|receipt| {
             if fields.expiry.0.is_empty() {
