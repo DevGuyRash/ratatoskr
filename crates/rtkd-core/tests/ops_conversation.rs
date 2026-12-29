@@ -263,6 +263,7 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
 
     let mut first = p.message(p.main, "ask @reviewers about it");
     first.role_mentions = vec![mention("reviewers", &first.text)];
+    first.wake = WakeLevel::Normal;
     let preview = PreflightRequest {
         action: PreflightAction::Send(first.clone()),
         cached_only: true,
