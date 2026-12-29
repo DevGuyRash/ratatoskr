@@ -31,6 +31,26 @@ pub(crate) fn take(ctx: &Ctx<'_>, message: MessageRef) -> Result<Option<ReadClai
     }
     Ok(grant)
 }
+/// Whether the broker counts the views of `message`: another device of this principal received it
+/// too, or it has files, which the broker serves to the device that holds the open view (§7.9).
+fn counted_by_broker(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(false);
+    };
+    if held.reference() != message
+        || !held.has_content()
+        || !held.header.statement.burn_class.is_per_principal()
+    {
+        return Ok(false);
+    }
+    Ok(ctx
+        .tx
+        .exists(kind::CO_DEVICES, &seq_key(message.space, message.seq))?
+        || !crate::receive::held_body(ctx.tx, &held)?
+            .attachments
+            .is_empty())
+}
+
 impl Endpoint {
     /// Prepare the exact receipt a broker claim service must serialize for this principal.
     pub async fn request_read_claim(&self, message: MessageRef) -> Result<ReadClaimRequest> {
@@ -45,9 +65,7 @@ impl Endpoint {
             crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;
             // A view is not counted for a refusal this device already knows. A grant in hand means
             // it was counted.
-            if ctx
-                .tx
-                .exists(kind::CO_DEVICES, &seq_key(message.space, message.seq))?
+            if counted_by_broker(ctx, message)?
                 && !ctx.tx.exists(GRANT, &seq_key(message.space, message.seq))?
                 && let Err(outcome) = crate::dispatch::claimable(ctx, message)?
             {
@@ -124,12 +142,12 @@ impl Endpoint {
 }
 
 impl Endpoint {
-    /// Whether a view of this message still needs the principal-wide claim: another device of
-    /// this principal received it too, and this device holds no unused grant.
+    /// Whether a view of this message still needs the principal-wide claim: the broker counts its
+    /// views, and this device holds neither an unused grant nor the open view.
     pub async fn view_shared(&self, message: MessageRef) -> Result<bool> {
         self.run(move |ctx| {
             let key = seq_key(message.space, message.seq);
-            Ok(ctx.tx.exists(kind::CO_DEVICES, &key)?
+            Ok(counted_by_broker(ctx, message)?
                 && !ctx.tx.exists(GRANT, &key)?
                 && !ctx
                     .tx
@@ -141,8 +159,8 @@ impl Endpoint {
 }
 
 impl crate::BrokerClient {
-    /// Obtain the broker's claim for one view of `message` where this principal's devices share
-    /// the count (§8.4). Nothing is shown yet: the view itself still records its attempt. A
+    /// Obtain the broker's claim for one view of `message` where the broker counts the views
+    /// (§8.4). Nothing is shown yet: the view itself still records its attempt. A
     /// refusal says every view was taken, so this device's copy burns with them (§8.5).
     pub async fn claim_view(&self, message: MessageRef) -> Result<()> {
         if !self.endpoint.view_shared(message).await? {
