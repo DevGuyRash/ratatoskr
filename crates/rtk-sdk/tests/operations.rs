@@ -24,7 +24,7 @@ async fn auto_reply(
     endpoint.send(compose).await
 }
 
-async fn truncated_reply_depth_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+async fn long_reply_depth_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -70,20 +70,10 @@ where
         let meta = bob.endpoint.body(message).await.unwrap().reply_meta;
         if depth == 0 {
             assert_eq!(meta, None);
-        } else if depth <= 64 {
-            let meta = meta.unwrap();
-            assert_eq!(meta.depth, depth);
-            assert!(meta.depth_verified);
         } else {
             let meta = meta.unwrap();
-            assert!(
-                !meta.depth_verified,
-                "a truncated walk cannot certify depth {depth}"
-            );
-            assert!(
-                meta.depth >= 8,
-                "retain the lower bound used by the automatic-reply cap"
-            );
+            assert_eq!(meta.depth, depth);
+            assert!(meta.depth_verified, "held ancestors at depth {depth}");
         }
         target = Some(message);
     }
@@ -91,26 +81,26 @@ where
         auto_reply(&bob.endpoint, target.unwrap(), thread, "do not loop")
             .await
             .is_err(),
-        "an unverified exact depth must not bypass the known lower bound"
+        "a verified long chain must still stop automatic replies"
     );
     a.close().await;
     b.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_truncated_reply_depth_is_unverified_on_sqlite() {
+async fn a_complete_long_reply_depth_is_verified_on_sqlite() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    truncated_reply_depth_case(&pki, &broker).await;
+    long_reply_depth_case(&pki, &broker).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_truncated_reply_depth_is_unverified_on_postgresql() {
+async fn a_complete_long_reply_depth_is_verified_on_postgresql() {
     let pki = common::system_pki();
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    truncated_reply_depth_case(&pki, &broker).await;
+    long_reply_depth_case(&pki, &broker).await;
 }
 
 async fn metadata_only_locators_case<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
