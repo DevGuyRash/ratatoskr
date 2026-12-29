@@ -84,6 +84,8 @@ struct Billing {
     target: String,
     answer: String,
     asked: Mutex<Vec<u8>>,
+    target_used: std::sync::atomic::AtomicBool,
+    attempt: Mutex<Option<rtk_types::AttemptId>>,
 }
 
 impl ExternalSystem for Billing {
@@ -96,9 +98,13 @@ impl ExternalSystem for Billing {
         }
     }
     fn target(&self) -> &str {
+        self.target_used
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         &self.target
     }
-    async fn call(&self, _: &EffectPermit, _: &str, args: &[u8]) -> CallResult {
+    async fn call(&self, permit: &EffectPermit, _: &str, args: &[u8]) -> CallResult {
+        assert!(self.target_used.load(std::sync::atomic::Ordering::Relaxed));
+        *self.attempt.lock().unwrap() = Some(permit.attempt);
         *self.asked.lock().unwrap() = args.to_vec();
         CallResult::Done(ExternalResponse {
             status: Some(200),
@@ -146,9 +152,9 @@ fn holds(bytes: &[u8], part: &[u8]) -> bool {
     bytes.windows(part.len()).any(|window| window == part)
 }
 
-/// Whether `bytes` name `id`, in the form that every record gives it.
-fn names(bytes: &[u8], id: &impl serde::Serialize) -> bool {
-    holds(bytes, &rtk_codec::to_vec(id).unwrap())
+/// The display spelling occurs both in RCE string fields and in text output.
+fn names(bytes: &[u8], id: &impl std::fmt::Display) -> bool {
+    holds(bytes, id.to_string().as_bytes())
 }
 
 async fn the_host_never_sees_sealed_fields(backend: Backend) {
@@ -425,6 +431,8 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         target: planted.text("where an effect went"),
         answer: planted.text("the details of an outcome"),
         asked: Mutex::default(),
+        target_used: Default::default(),
+        attempt: Mutex::default(),
     };
     let done = runner.run(&b, space, request, &billing).await.unwrap();
     let EffectOutcome::Done { result, .. } = done else {
@@ -505,6 +513,10 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         })
         .expect("submitted billing attempt");
     assert_eq!(attempt.statement.executor, bob.device);
+    assert_eq!(
+        Some(attempt.statement.attempt_id),
+        *billing.attempt.lock().unwrap()
+    );
     let attempt_bytes = rtk_codec::to_vec(attempt).unwrap();
     inspect("attempt", &attempt_bytes);
     let checks = [
@@ -524,22 +536,29 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     }
     let associations = |bytes: &[u8]| {
         let identifies = |index: usize| {
-            holds(bytes, &headers[index]) || names(bytes, &checks[index].header_digest)
+            holds(bytes, &headers[index])
+                || names(bytes, &checks[index].header_digest)
+                || holds(bytes, checks[index].header_digest.as_bytes())
         };
         if identifies(1) {
             assert!(
-                !names(bytes, &first.header_digest),
+                !names(bytes, &first.header_digest)
+                    && !holds(bytes, first.header_digest.as_bytes()),
                 "reply names its target"
             );
         }
         if identifies(2) {
-            assert!(!names(bytes, &bob.principal), "mention names its recipient");
+            assert!(
+                !names(bytes, &bob.principal) && !holds(bytes, bob.principal.as_bytes()),
+                "mention names its recipient"
+            );
         }
         if identifies(7) || holds(bytes, locator.as_bytes()) {
             assert!(
                 !names(bytes, &space)
                     && !names(bytes, &thread)
-                    && !names(bytes, &first.header_digest),
+                    && !names(bytes, &first.header_digest)
+                    && !holds(bytes, first.header_digest.as_bytes()),
                 "post names a locator target"
             );
         }
@@ -564,6 +583,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
 
     let mut stored = BTreeSet::new();
     let mut evidence = false;
+    let evidence_store = Stores::main(&env).evidence;
     broker_rows::inspect(&env, space, |store, table, row| {
         for value in row {
             inspect(table, value);
@@ -574,9 +594,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
                     }
                 }
             }
-            if table == "journal_entries"
-                && store == Stores::main(&env).evidence
-                && holds(value, &attempt_bytes)
+            if table == "journal_entries" && store == evidence_store && holds(value, &attempt_bytes)
             {
                 evidence = true;
             }

@@ -388,6 +388,20 @@ async fn a_host_confidential_space_refuses_a_device_whose_code_the_host_serves()
     );
     let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
+    alice
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(1, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .apply_kt_checkpoint(browser.facts.kt[0].checkpoint.clone(), Vec::new())
+        .await
+        .unwrap();
     let template = pki.template(SpaceTemplate::Team);
     assert_eq!(
         template.policy.min_label,
