@@ -393,6 +393,7 @@
       },
       "steps": [
         {
+          "timeout-minutes": 10,
           "name": "Check out the commit under test",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -401,6 +402,7 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Check out the setup of this workflow",
           "uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
           "with": {
@@ -410,10 +412,12 @@
           }
         },
         {
+          "timeout-minutes": 10,
           "name": "Move the setup out of the checkout",
           "run": "mv ci-setup \"$RUNNER_TEMP/ci-setup\"\n"
         },
         {
+          "timeout-minutes": 10,
           "name": "Fetch the toolchain and locked dependencies",
           "run": "set -euo pipefail\nrustup toolchain install\ncargo fetch --locked\n"
         },
