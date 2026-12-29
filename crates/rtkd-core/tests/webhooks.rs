@@ -4383,6 +4383,8 @@ async fn lost_sink_answers() {
 
 /// PRD §4.7, §17.3. Both registrations belong to the same principal. Losing the phone ends
 /// only its registration, including the retry the broker has already written to disk.
+/// The post-restart inventory requires permanent removal on revocation (g-outgoing, 13-10).
+/// Suppressing the delivery alone would leave the registration listed.
 #[test]
 fn a_revoked_devices_pending_ping_stays_removed_after_broker_restart() {
     world::on_large_stack(revoked_ping);

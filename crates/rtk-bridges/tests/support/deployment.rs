@@ -134,15 +134,12 @@ impl Deployment {
     /// As [`Self::start`], with every endpoint, the broker and the test PKI reading `clock`.
     pub async fn start_on(clock: Arc<dyn rtk_env::Clock>) -> Self {
         let mut pki = sdk::Pki::new(clock);
-        let seed = SEED;
-        let keys = BrokerKeys::from_seed(&seed, "bridges-test").unwrap();
         // The members pin exactly the broker that serves them.
-        pki.broker = broker_signer(&seed);
-        assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
+        pki.broker = broker_signer(&SEED);
         let dir = tempfile::tempdir().unwrap();
         let ca = TestCa::new();
         let hook_port = rtk_testkit::free_port();
-        let broker = Self::serve(&pki, &dir, &ca, hook_port, 0, keys).await;
+        let broker = Self::serve(&pki, &dir, &ca, hook_port, 0).await;
         let port = broker.local_addr().port();
         Self {
             pki,
@@ -158,16 +155,7 @@ impl Deployment {
     /// Reopen the same primary and journals on the address that the clients already know.
     pub async fn restart(&mut self) {
         self.broker.shutdown().await;
-        let keys = BrokerKeys::from_seed(&SEED, "bridges-test").unwrap();
-        self.broker = Self::serve(
-            &self.pki,
-            &self.dir,
-            &self.ca,
-            self.hook_port,
-            self.port,
-            keys,
-        )
-        .await;
+        self.broker = Self::serve(&self.pki, &self.dir, &self.ca, self.hook_port, self.port).await;
     }
 
     async fn serve(
@@ -176,8 +164,9 @@ impl Deployment {
         ca: &TestCa,
         hook_port: u16,
         port: u16,
-        keys: BrokerKeys,
     ) -> rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore> {
+        let keys = BrokerKeys::from_seed(&SEED, "bridges-test").unwrap();
+        assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
         let leases = Leases::single(keys.broker_id());
         BrokerBuilder::new(
             SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
