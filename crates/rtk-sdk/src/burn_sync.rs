@@ -7,6 +7,9 @@ use rtk_types::{HasOutcome, Outcome, Seq, SpaceId, Timestamp};
 
 /// Burns that could not be judged for good yet, by space and the time they were decided.
 const UNVERIFIED: &str = "burn-unverified";
+/// Last contiguous journal position read with receipts and close statements.
+/// An ordinary page advances the burn feed without carrying this evidence.
+const EVIDENCE_THROUGH: &str = "closed-burn-evidence-through";
 /// Messages said to be burned that no complete pass of the feed settled: nothing discloses them.
 const PENDING: &str = "native-burn-pending";
 /// What is known of a burn in [`UNVERIFIED`], by message.
@@ -535,7 +538,7 @@ impl BrokerClient {
             .map_err(SdkError::Outcome)?;
         let mut coverage = Coverage::Whole;
         loop {
-            let (query, waiting) = self
+            let (query, waiting, start) = self
                 .endpoint
                 .run(move |ctx| {
                     if !ctx
@@ -567,9 +570,20 @@ impl BrokerClient {
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?
                         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(space));
+                    let start = feed.journal_head();
+                    let after = if coverage == Coverage::Closed
+                        && ctx.tx.any_with_prefix(UNVERIFIED, space.as_bytes())?
+                    {
+                        ctx.tx
+                            .get::<u64>(EVIDENCE_THROUGH, space.as_bytes())?
+                            .unwrap_or(0)
+                            .min(start.position)
+                    } else {
+                        start.position
+                    };
                     let query = rtk_broker::burn_feed::Query {
                         space,
-                        after: feed.journal_head().position,
+                        after,
                         nonce: ctx.random(),
                     };
                     // The broker journals a burn before it tells anyone, so its answer covers
@@ -577,7 +591,7 @@ impl BrokerClient {
                     let waiting = ctx
                         .tx
                         .scan::<rtk_proto::BurnNotice>("native-burn-pending", space.as_bytes())?;
-                    Ok((query, waiting))
+                    Ok((query, waiting, start))
                 })
                 .await?;
             let op = match coverage {
@@ -637,14 +651,28 @@ impl BrokerClient {
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?
                         .unwrap_or_else(|| rtk_retention::feed::BurnFeed::new(space));
-                    if feed.journal_head().position != query.after {
+                    if feed.journal_head() != start {
                         return Err(Outcome::CasConflict.into());
                     }
+                    let mut through = query.after;
                     for entry in page.entries {
                         let record = entry.verify(&sequencer)?;
                         if record.head.position > page.journal.position {
                             return Err(Outcome::Malformed.into());
                         }
+                        if through < start.position {
+                            // Only the additional evidence is new. Never rewind
+                            // the verified feed or apply a deletion twice.
+                            if record.head.scope != start.scope
+                                || record.head.position != through + 1
+                                || (record.head.position == start.position && record.head != start)
+                            {
+                                return Err(Outcome::PolicyDenied.into());
+                            }
+                            through = record.head.position;
+                            continue;
+                        }
+                        through = record.head.position;
                         let proof = &record.proof;
                         let verified = match proof {
                             Some((tombstone, _))
@@ -708,7 +736,18 @@ impl BrokerClient {
                             crate::facts::record_burn_notice_only(ctx, notice)?;
                         }
                     }
-                    let complete = feed.journal_head().position == page.journal.position;
+                    if coverage == Coverage::Closed
+                        && through > query.after
+                        && ctx
+                            .tx
+                            .get::<u64>(EVIDENCE_THROUGH, space.as_bytes())?
+                            .unwrap_or(0)
+                            == query.after
+                    {
+                        ctx.tx.put(EVIDENCE_THROUGH, space.as_bytes(), &through)?;
+                    }
+                    let complete = through == page.journal.position
+                        && feed.journal_head().position == page.journal.position;
                     let mut loss = None;
                     if complete {
                         if let Some((old, confirmed)) = ctx.tx.get::<(
