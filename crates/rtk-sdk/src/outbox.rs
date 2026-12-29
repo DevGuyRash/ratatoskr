@@ -540,6 +540,10 @@ fn end_membership(ctx: &mut Ctx<'_>, space: SpaceId, preserve: bool) -> Result<(
             entry.state,
             EntryState::Queued | EntryState::Prepared { .. }
         ) {
+            if let Some(bytes) = body(ctx.tx, &entry)? {
+                let body = crate::store::stored_body(&bytes)?;
+                crate::derivation::given_up(ctx, space, &body.payload)?;
+            }
             entry.state = EntryState::Failed(Outcome::NotAdmitted);
             store(ctx.tx, &entry)?;
             forget_body(ctx.tx, rtk_proto::IdempotencyKey(entry.id.0))?;

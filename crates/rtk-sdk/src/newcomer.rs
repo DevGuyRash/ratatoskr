@@ -773,7 +773,7 @@ pub(crate) fn accept(
     }
 
     // A readmission rolls no author back, and does not refresh an old decision with its own time.
-    let lost = crate::derivation::take_over(
+    crate::derivation::take_over(
         ctx,
         space,
         &state.derivatives,
@@ -832,12 +832,7 @@ pub(crate) fn accept(
         },
     )?;
     crate::verification::epoch_started(ctx, space, group.epoch, &group.members)?;
-    if let Some(lost) = lost {
-        let thread = space::load(ctx.tx, space)?.main_thread;
-        let body = rtk_codec::to_vec(&lost)?;
-        crate::derivation::Lost::new(thread, crate::derivation::CONSENT_CONTROL, &body)
-            .carry(ctx)?;
-    }
+    crate::derivation::say_again(ctx, space)?;
     Ok(labels)
 }
 

@@ -3260,12 +3260,6 @@ pub(crate) fn judge_again(
         ctx.tx.raw().execute_batch("ROLLBACK TO judged_again")?;
     }
     ctx.tx.raw().execute_batch("RELEASE judged_again")?;
-    if let (Err(error), Some((name, bytes))) = (&judged, crate::state_control::of(&body.payload))
-        && let Some(sender) = facts::principal_of(ctx.tx, header.statement.sender_device)?
-    {
-        let from = (sender, header.statement.thread);
-        crate::derivation::refused(ctx, from, (name, bytes), error)?;
-    }
     let judged = verdict(judged)?;
     if judged.is_err() {
         let statement = &header.statement;

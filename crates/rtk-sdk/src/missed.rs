@@ -1045,7 +1045,7 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
             (gap.overtaken, gap.differs) = (true, true);
             return ctx.tx.put(MISSED, &key, &gap);
         };
-        return crate::derivation::repairing(ctx, |ctx| {
+        return crate::derivation::repairing(ctx, space, |ctx| {
             crate::newcomer::restore(ctx, space, &cut)?;
             shared_from(ctx.tx, space, from)?;
             judge_again(ctx, space, from.0..seq.0)?;
@@ -1105,7 +1105,6 @@ fn judge_again(ctx: &mut Ctx<'_>, space: SpaceId, positions: std::ops::Range<u64
             continue;
         }
         let judged = receive::judge_again(ctx, &held.annotation, &held.header, &body)?;
-        crate::derivation::judged_one_more(ctx)?;
         match (ctx.unjudged.take(), missed) {
             // A grant that applies all the same keeps its gap.
             (true, true) if judged.is_err() => continue,
