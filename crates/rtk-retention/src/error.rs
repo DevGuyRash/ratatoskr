@@ -9,6 +9,10 @@ use std::sync::LazyLock;
 pub enum Error {
     #[error("{0}")]
     Refused(Outcome),
+    #[error(
+        "The default burn ceiling is below the floor. Set an explicit ceiling at least as long as the floor, lower the floor or disable burns."
+    )]
+    DefaultCeilingBelowFloor,
     #[error("invalid retention input: {0}")]
     Invalid(&'static str),
     #[error("contradicted: {0}")]
@@ -31,6 +35,7 @@ impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         match self {
             Self::Refused(outcome) => outcome.clone(),
+            Self::DefaultCeilingBelowFloor => Outcome::BurnConflictsRetentionFloor,
             Self::Invalid(_) => Outcome::Malformed,
             Self::Contradicted(_) => Outcome::PolicyDenied,
             Self::Unverifiable(_) | Self::CompactionPending => Outcome::PolicyInputStale,

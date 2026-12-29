@@ -702,15 +702,16 @@ impl Endpoint {
             }
             // Validate allowed triggers against the ceiling this policy will carry (§8.3).
             if next.retention_ceiling.is_none()
-                && next
-                    .retention_options
-                    .as_ref()
-                    .is_some_and(|options| !options.allowed_triggers.is_empty())
+                && (!next.default_burn.triggers.triggers().is_empty()
+                    || next
+                        .retention_options
+                        .as_ref()
+                        .is_some_and(|options| !options.allowed_triggers.is_empty()))
             {
-                next.retention_ceiling = rtk_retention::policy::default_ceiling(
+                next.retention_ceiling = Some(rtk_retention::policy::default_ceiling(
                     next.retention_floor,
                     ctx.operational()?.burn_ceiling,
-                );
+                )?);
             }
             next.lowered_from = lowered_from(&record.policy, &next);
             policy_shape(ctx, &next, &group)?;
