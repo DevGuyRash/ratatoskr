@@ -333,8 +333,7 @@ impl Custodian {
             return Err(Outcome::DecryptFailed.into());
         }
         let formats = crate::entropy::recognize(value.expose());
-        if formats.is_some_and(|kinds| !kinds.contains(&policy.evidence.kind))
-        {
+        if formats.is_some_and(|kinds| !kinds.contains(&policy.evidence.kind)) {
             return Err(Error::policy(
                 "declared kind contradicts a recognizable key format",
             ));

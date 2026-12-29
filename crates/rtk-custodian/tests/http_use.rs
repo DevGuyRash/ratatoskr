@@ -3826,7 +3826,10 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
         )
         // This issuer reports a minting scope without a subject. The signed policy
         // grants only ordinary custody, so no usable envelope may leave the exchange.
-        .chain([(serde_json::to_vec(&json!({"access_token":value,"scope":"read issue:keys"})).unwrap(),false)])
+        .chain([(
+            serde_json::to_vec(&json!({"access_token":value,"scope":"read issue:keys"})).unwrap(),
+            false,
+        )])
         .chain(invalid.into_iter().map(|b| (b, false)))
         .enumerate()
     {
@@ -3852,7 +3855,8 @@ async fn exchanged_credentials_and_unused_tokens_never_escape_the_issuer_decoder
         std::fs::write(
             env.dir.path().join("custody-policy.json"),
             json!({"minting_scopes":{(fake.origin.clone()):["issue:keys"]}}).to_string(),
-        ).unwrap();
+        )
+        .unwrap();
         let mut config = env.config();
         config.reviewed_adapters.insert(reviewed("acme-http"));
         config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));

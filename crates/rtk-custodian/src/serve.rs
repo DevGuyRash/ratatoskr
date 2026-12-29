@@ -423,6 +423,11 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .explain_page(handle, Some(after))
             .await
             .map_or_else(refused, GateAnswer::Explained),
+        GateCall::Classify { uses, mut evidence } => {
+            crate::adapter::registry::observe_operations(&uses, &mut evidence);
+            custodian.inner.designations.classify(&uses, &mut evidence);
+            GateAnswer::Classified(evidence)
+        }
         GateCall::AdapterClasses { operations } => {
             if operations.len() > 256 {
                 return refused(crate::Error::new(

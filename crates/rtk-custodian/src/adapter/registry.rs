@@ -92,9 +92,17 @@ pub fn built(id: &str) -> Option<&'static AdapterManifest> {
 pub fn observed_capabilities(
     policy: &rtk_secrets::policy::UsePolicy,
 ) -> rtk_secrets::custody::CapabilityEvidence {
-    use rtk_secrets::custody::CryptoOutput;
     let mut evidence = policy.evidence.clone();
-    for clause in &policy.uses {
+    observe_operations(&policy.uses, &mut evidence);
+    evidence
+}
+
+pub(crate) fn observe_operations(
+    uses: &[rtk_secrets::policy::UseClause],
+    evidence: &mut rtk_secrets::custody::CapabilityEvidence,
+) {
+    use rtk_secrets::custody::CryptoOutput;
+    for clause in uses {
         let rtk_secrets::policy::UseForm::Bound {
             adapter, operation, ..
         } = &clause.form
@@ -118,7 +126,6 @@ pub fn observed_capabilities(
                 )
             });
     }
-    evidence
 }
 
 /// The adapters compiled into this build.

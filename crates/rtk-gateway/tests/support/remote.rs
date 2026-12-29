@@ -47,6 +47,7 @@ impl Remote {
             cells: custodian::CellBackend::Unavailable,
             rng: Box::new(rtk_crypto::OsRng),
             gate_minted_lifetime: custodian::CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            designations: Default::default(),
             reviewed_adapters: [custodian::adapter::review_identity("github-actions")].into(),
         };
         // The sender uses a local creator. Only the recipient is the remote SC-1 service.

@@ -511,6 +511,7 @@ async fn recover_provision(outage: bool) {
         cells: rtk_custodian::CellBackend::Unavailable,
         rng: Box::new(OsRng),
         gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        designations: Default::default(),
         reviewed_adapters: Default::default(),
     };
     let owner = Arc::new(MemoryKeyStore::new());
