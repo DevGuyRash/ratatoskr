@@ -530,6 +530,13 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
 }
 
 impl<S: JournalApplier> JournalApplier for Counting<S> {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        self.inner.begin_gap_mark(space, key).await
+    }
     type ApplyTxn = S::ApplyTxn;
 
     async fn begin_apply(

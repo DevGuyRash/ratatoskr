@@ -382,6 +382,16 @@ impl PrimaryStore for SqliteShardRouter {
     }
 }
 impl JournalApplier for SqliteShardRouter {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        self.route(space)
+            .await?
+            .begin_mark(space, key, &self.initial[0])
+            .await
+    }
     type ApplyTxn = <SqlitePrimaryStore as JournalApplier>::ApplyTxn;
     async fn begin_apply(
         &self,

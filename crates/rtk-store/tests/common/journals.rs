@@ -454,6 +454,29 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
         .await,
         Ok(AppendOutcome::Deduplicated(_))
     ));
+    let completion = DedupKey([187; 32]);
+    let (marking, observed) = primary.begin_gap_mark(space, completion).await.unwrap();
+    assert_eq!(observed, None);
+    let complete = async {
+        let mut tx = primary
+            .begin_apply(JournalKind::Evidence, Scope::Deployment, None)
+            .await
+            .unwrap();
+        tx.put(completion, vec![9]).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    tokio::pin!(complete);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), &mut complete)
+            .await
+            .is_err()
+    );
+    marking.commit().await.unwrap();
+    complete.await;
+    let (marking, observed) = primary.begin_gap_mark(space, completion).await.unwrap();
+    assert_eq!(observed, Some(vec![9]));
+    marking.commit().await.unwrap();
+
     // AT-RST-2/6: losing the entire journal marks a real primary claim and blocks another E3 call.
     let gaps = mark_evidence_gaps(primary, space, Timestamp::from_millis(0))
         .await

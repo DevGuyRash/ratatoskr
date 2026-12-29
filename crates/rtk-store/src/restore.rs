@@ -316,6 +316,19 @@ async fn mark_since<P: crate::JournalApplier>(
     let mut tx = primary
         .begin_apply(JournalKind::Evidence, scope, None)
         .await?;
+    let gaps = mark_locked_gaps(&mut tx, since, witness, None).await?;
+    tx.commit().await?;
+    Ok(gaps)
+}
+
+/// A later reconciliation settles this loss even on an older primary. A later
+/// journaled gap still stands, and an independent new failure gets its own scan.
+pub async fn mark_locked_gaps(
+    tx: &mut impl crate::ApplyTxn,
+    since: Timestamp,
+    witness: Option<u64>,
+    recovered_through: Option<u64>,
+) -> crate::StoreResult<Vec<EvidenceGap>> {
     let claims = tx.claims().await?;
     let mut candidates = evidence_gap_requests(&claims, since);
     if let Some(position) = witness {
@@ -330,9 +343,22 @@ async fn mark_since<P: crate::JournalApplier>(
             }
         }
     }
+    if let Some(frontier) = recovered_through {
+        for claim in &claims {
+            if candidates.contains(&claim.request)
+                && let Some(bytes) = tx.get(reconciled_at(claim.request)).await?
+            {
+                let raw = bytes
+                    .try_into()
+                    .map_err(|_| crate::StoreError::Invalid("reconciliation position".into()))?;
+                if u64::from_be_bytes(raw) > frontier {
+                    candidates.remove(&claim.request);
+                }
+            }
+        }
+    }
     let gaps: Vec<_> = candidates.into_iter().map(EvidenceGap::new).collect();
-    record_gaps(&mut tx, &gaps, GapSource::Primary).await?;
-    tx.commit().await?;
+    record_gaps(tx, &gaps, GapSource::Primary).await?;
     Ok(gaps)
 }
 
@@ -418,6 +444,12 @@ pub async fn apply_evidence_gaps(
     record_gaps(tx, &gaps, GapSource::Journal).await
 }
 
+fn reconciled_at(request: RequestId) -> crate::DedupKey {
+    let mut bytes = b"ratatoskr.store.reconciled-at".to_vec();
+    bytes.extend_from_slice(request.as_bytes());
+    crate::DedupKey(rtk_crypto::sha256(&bytes))
+}
+
 /// Project an authorized reconciliation in journal order.
 pub async fn clear_evidence_gap(
     tx: &mut impl crate::ApplyTxn,
@@ -427,5 +459,12 @@ pub async fn clear_evidence_gap(
     if index.remove(&request).is_some() {
         save_index(tx, &index).await?;
     }
+    let position = tx
+        .head()
+        .position
+        .checked_add(1)
+        .ok_or(crate::StoreError::Fenced)?;
+    tx.put(reconciled_at(request), position.to_be_bytes().to_vec())
+        .await?;
     tx.delete(evidence_gap_id(request)).await
 }

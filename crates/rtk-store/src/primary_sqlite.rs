@@ -573,6 +573,8 @@ fn check_lease(db: &Connection, space: SpaceId, lease: SequencerLease) -> StoreR
 }
 /// Transactional derived journal state and progress on the shard writer.
 pub struct SqliteApplyTxn {
+    // A different shard owns deployment state. Keep its writer until this commit.
+    deployment: Option<Session>,
     database: Database,
     lease: Option<SequencerLease>,
     reservations: Reservations,
@@ -633,7 +635,43 @@ async fn apply_session(
     }).await
 }
 
+impl SqlitePrimaryStore {
+    async fn begin_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+        root: &Self,
+    ) -> StoreResult<(SqliteApplyTxn, Option<Vec<u8>>)> {
+        let mut tx = self
+            .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
+            .await?;
+        tx.session
+            .call(move |db| check_active_space(db, space))
+            .await?;
+        // The first shard's BEGIN IMMEDIATE serializes all starts, irrespective of
+        // state.dir. No other shard is needed while its writer is held.
+        if self.path != root.path {
+            tx.deployment = Some(apply_session(&root.database, Scope::Deployment, None).await?);
+        }
+        let session = tx.deployment.as_mut().unwrap_or(&mut tx.session);
+        let completed = session
+            .call(move |db| {
+                journal_values(db, JournalKind::Evidence, Scope::Deployment, &[key])
+                    .map(|mut values| values.pop().flatten())
+            })
+            .await?;
+        Ok((tx, completed))
+    }
+}
+
 impl JournalApplier for SqlitePrimaryStore {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        self.begin_mark(space, key, self).await
+    }
     type ApplyTxn = SqliteApplyTxn;
     async fn begin_apply(
         &self,
@@ -651,6 +689,7 @@ impl JournalApplier for SqlitePrimaryStore {
                 })
                 .await?;
             Ok(SqliteApplyTxn {
+                deployment: None,
                 session,
                 kind,
                 head,

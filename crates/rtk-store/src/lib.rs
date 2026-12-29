@@ -41,7 +41,7 @@ pub use primary_sqlite::{
 pub use restore::{
     EvidenceGap, GapSource, JournalHealth, RestoreDecision, RestoreFailure, RestoreStore,
     apply_evidence_gaps, clear_evidence_gap, closed_after_id, decide_restore, evidence_gap_id,
-    evidence_gap_requests, evidence_marks, inspect_journal, mark_evidence_gaps,
+    evidence_gap_requests, evidence_marks, inspect_journal, mark_evidence_gaps, mark_locked_gaps,
     mark_witnessed_gaps, restore_refusal_from_record,
 };
 

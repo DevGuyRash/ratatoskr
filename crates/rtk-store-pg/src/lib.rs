@@ -1191,7 +1191,43 @@ async fn journal_values(
         .collect()
 }
 
+async fn lock_progress(
+    client: &Pooled,
+    kind: JournalKind,
+    scope: Scope,
+) -> StoreResult<JournalHead> {
+    client
+        .execute(
+            "INSERT INTO journal_progress VALUES ($1,$2,0,0,$3) ON CONFLICT DO NOTHING",
+            &[
+                &kind.name(),
+                &scope_bytes(scope)?,
+                &EntryHash::GENESIS.0.as_slice(),
+            ],
+        )
+        .await
+        .map_err(pg_error)?;
+    let row=client.query_one("SELECT position,generation,hash FROM journal_progress WHERE kind=$1 AND scope=$2 FOR UPDATE", &[&kind.name(),&scope_bytes(scope)?]).await.map_err(pg_error)?;
+    progress_head(scope, row)
+}
+
 impl JournalApplier for PostgresPrimaryStore {
+    async fn begin_gap_mark(
+        &self,
+        space: SpaceId,
+        key: DedupKey,
+    ) -> StoreResult<(Self::ApplyTxn, Option<Vec<u8>>)> {
+        let mut tx = self
+            .begin_apply(JournalKind::Evidence, Scope::Space(space), None)
+            .await?;
+        let client = tx.client.as_mut().ok_or(StoreError::Fenced)?;
+        lock_progress(client, JournalKind::Evidence, Scope::Deployment).await?;
+        let completed = journal_values(client, JournalKind::Evidence, Scope::Deployment, &[key])
+            .await?
+            .pop()
+            .flatten();
+        Ok((tx, completed))
+    }
     type ApplyTxn = PgApplyTxn;
     async fn begin_apply(
         &self,
@@ -1218,19 +1254,7 @@ impl JournalApplier for PostgresPrimaryStore {
                 }
             }
         }
-        client
-            .execute(
-                "INSERT INTO journal_progress VALUES ($1,$2,0,0,$3) ON CONFLICT DO NOTHING",
-                &[
-                    &kind.name(),
-                    &scope_bytes(scope)?,
-                    &EntryHash::GENESIS.0.as_slice(),
-                ],
-            )
-            .await
-            .map_err(pg_error)?;
-        let row=client.query_one("SELECT position,generation,hash FROM journal_progress WHERE kind=$1 AND scope=$2 FOR UPDATE", &[&kind.name(),&scope_bytes(scope)?]).await.map_err(pg_error)?;
-        let head = progress_head(scope, row)?;
+        let head = lock_progress(&client, kind, scope).await?;
         if lease.is_some() {
             check_restore(&client, true).await?;
         }
