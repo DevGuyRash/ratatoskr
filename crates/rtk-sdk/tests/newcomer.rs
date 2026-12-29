@@ -5097,6 +5097,118 @@ async fn an_invalid_commit_behind_an_unreadable_control_leads_nobody_away() {
     t.close(vec![]).await;
 }
 
+/// Bob asked an agent for something, and it may start.
+async fn agent_with_work(seed: u64) -> (Arc<ManualClock>, Team, Member, BrokerClient, MessageRef) {
+    let clock = clock_at(-60 * 60 * 1000);
+    let t = team_on(Pki::new(clock.clone()), seed).await;
+    let agent = Member::enroll(&t.pki, seed + 3, PrincipalKind::Agent).await;
+    for member in [&t.alice, &t.bob] {
+        introduce(member, &agent).await;
+    }
+    let c = t.connect(&agent).await;
+    t.admit(&agent).await;
+    t.confirmed(&agent).await;
+    let all = [&t.alice, &t.bob, &agent];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let bob = &t.bob.endpoint;
+    let op = "send".to_owned();
+    let capability = bob.request_capability(t.space, op.clone(), DurationMs::from_mins(50));
+    let spec = rtk_sdk::RequestSpec {
+        space: t.space,
+        thread: bob.space_info(t.space).await.unwrap().main_thread,
+        op,
+        args: Vec::new(),
+        capability: capability.await.unwrap(),
+        deadline: bob.now().saturating_add(DurationMs::from_hours(1)),
+        parent: None,
+        audience: rtk_proto::Audience::ThreadSubscribers,
+        wake: rtk_types::WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    let (id, _) = bob.request(spec).await.unwrap();
+    t.b.as_ref().unwrap().wait_accepted(id, WAIT).await.unwrap();
+    let work = bob.sent_ref(id).await.unwrap();
+    t.caught_up(&all).await;
+    (clock, t, agent, c, work)
+}
+
+/// The host delivers a later message to an agent and leaves out the one before, of which it says nothing.
+/// The agent starts nothing until it has that one, nor after a restart. Then it goes on, unless it was
+/// a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_message_holds_an_agent_until_the_one_before_it_came() {
+    for (seed, stopped) in [(13_301, true), (13_311, false)] {
+        let (_, t, mut agent, c, work) = agent_with_work(seed).await;
+        c.close().await;
+        let missing = if stopped {
+            stop(&t, &t.alice, &t.a).await
+        } else {
+            says(&t, "nothing to stop for").await
+        };
+        let later = says(&t, "later").await;
+        let log = t.broker.log(t.space).await;
+        let at = |seq| {
+            let mut items = log.iter();
+            let found = items.find(|item| item.annotation.statement.seq == seq);
+            found.unwrap().clone()
+        };
+        assert!(!t.held(&agent).await);
+        agent.endpoint.process_delivery(at(later)).await.unwrap();
+        for restarted in [false, true] {
+            if restarted {
+                agent.reopen(&t.pki).await;
+            }
+            assert!(t.held(&agent).await);
+            let started = starts(&t, &agent, work).await;
+            assert_eq!(started, Err(Outcome::PolicyDenied), "{restarted}");
+        }
+        agent.endpoint.process_delivery(at(missing)).await.unwrap();
+        assert_eq!(t.info_cursor(&agent).await, later);
+        assert!(!t.held(&agent).await);
+        let expected = if stopped {
+            Err(Outcome::PolicyDenied)
+        } else {
+            Ok(())
+        };
+        assert_eq!(starts(&t, &agent, work).await, expected);
+        t.close(vec![]).await;
+    }
+}
+
+/// The host says nothing of a stop, and accepts what the agent sends after it. The acceptance may
+/// overtake what is on its way, so the agent is held only once that would have come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_message_shows_an_agent_that_one_before_it_is_missing() {
+    let (clock, t, agent, c, work) = agent_with_work(13_321).await;
+    let next = Seq(t.info_cursor(&agent).await.0 + 1);
+    t.broker.tell_instead(t.space, next, None);
+    assert_eq!(stop(&t, &t.alice, &t.a).await, next);
+    let thread = agent.endpoint.space_info(t.space).await.unwrap();
+    let sent = agent
+        .endpoint
+        .send_text(t.space, thread.main_thread, "said".into());
+    sent.await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.info_cursor(&t.alice).await > next
+    })
+    .await;
+    assert!(!t.held(&agent).await);
+    clock.advance(DurationMs::from_secs(5));
+    eventually(&agent.endpoint, || async { t.held(&agent).await }).await;
+    assert_eq!(starts(&t, &agent, work).await, Err(Outcome::PolicyDenied));
+    t.close(vec![c]).await;
+}
+
+async fn says(t: &Team, text: &str) -> Seq {
+    let alice = &t.alice.endpoint;
+    let thread = alice.space_info(t.space).await.unwrap().main_thread;
+    let sent = alice.send_text(t.space, thread, text.into()).await;
+    t.a.wait_accepted(sent.unwrap(), WAIT).await.unwrap()
+}
+
 /// Bob may stop nobody. Two things he took back never reached Carol's agent: what it may do for a
 /// request of his, and that his words may be quoted. It does not start on that request, and goes on
 /// with everything else (§12.1). What he says about his words in general later does not tell what else he
