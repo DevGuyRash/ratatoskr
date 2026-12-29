@@ -645,11 +645,19 @@ fn evaluate_in(
                     .credential
                     .statement
                     .kind;
+                let published = crate::consent::published_rules(ctx, space, *principal)?;
+                if let Some(recipient) = recipients.get_mut(principal) {
+                    recipient.world.sender_roles = crate::consent::roles_for(
+                        ctx,
+                        me,
+                        published.as_ref().and_then(|rules| rules.manifest()),
+                    )?;
+                }
                 Ok((
                     *principal,
                     RecipientPolicy {
                         kind,
-                        published: crate::consent::published_rules(ctx, space, *principal)?,
+                        published,
                         quiet_hours_ceiling: WakeLevel::Interrupt,
                         local_policy_ceiling: if *principal == me {
                             wake.ceiling
