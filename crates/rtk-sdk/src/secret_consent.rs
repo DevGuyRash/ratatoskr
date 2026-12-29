@@ -764,6 +764,29 @@ impl Endpoint {
         .await
     }
 
+    /// Refuse unless every one of `recipients` still stands by the yes it gave to `secret`, as this
+    /// device holds it now. It asks nobody: what is about to seal calls it after everything that
+    /// waited, since the mechanism, a device's key or the answer's age may have ended meanwhile.
+    pub async fn secret_consents_stand(
+        &self,
+        space: SpaceId,
+        recipients: Vec<(PrincipalId, DeviceId)>,
+        secret: OfferedSecret,
+    ) -> Result<()> {
+        let offered = secret.digest()?;
+        self.run(move |ctx| {
+            for (principal, device) in recipients {
+                let held = standing(ctx, space, device, &offered, principal, &secret)?
+                    .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+                if let Some(refusal) = held.refusal {
+                    return Err(refusal.into());
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Refuse the secret `message` gave unless this principal takes from its creator one that
     /// allows `uses` (§12.9): the policy the custodian takes in decides, not what the handle says
     /// of it.
