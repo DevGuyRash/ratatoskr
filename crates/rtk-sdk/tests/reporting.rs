@@ -99,6 +99,15 @@ where
         .await
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.space_inventories(space).await.unwrap().declarations.iter().any(|(_, entry)| {
+            entry.statement.device == alice.device && entry.statement.destinations.iter().any(|d| {
+                d.kind == rtk_labels::inventory::DestinationKind::Moderator
+                    && d.name.contains(&bob.device.to_string())
+                    && d.name.contains("no onward disclosure")
+            })
+        })
+    }).await;
     let grant = alice
         .endpoint
         .publish_authority(
