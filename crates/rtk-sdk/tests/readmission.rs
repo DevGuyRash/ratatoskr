@@ -568,11 +568,9 @@ async fn a_join_accepted_by_hand_covers_the_devices_return_until_the_controller_
     close_broker_client(b).await;
 }
 
-/// A group's creator is its only holder of `invite`. Restored, it is readmitted by a member that
-/// holds none, and by that rule nobody else is: not a device of another principal while the
-/// creator is there.
+/// §4.6 step 4. The returning creator's own right cannot authorize another member.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_only_invite_holder_is_readmitted_by_any_member_and_nobody_else_is() {
+async fn a_restored_sole_inviter_waits_for_an_authorized_device() {
     let world = Deployment::start().await;
     let mut alice = member(&world, 7151).await;
     let mut bob = asking(&world, 7152).await;
@@ -583,21 +581,9 @@ async fn the_only_invite_holder_is_readmitted_by_any_member_and_nobody_else_is()
     let a = world.client(&alice).await;
     let b = world.client(&bob).await;
     let c = world.client(&carol).await;
-    // Bob joins last, so his controller has no later growth to confirm before he sends.
     let group = space(&world, &alice, &a, &[(&carol, &c), (&bob, &b)], false).await;
 
-    let a = restore(&world, &mut alice, a, group).await;
-    returned((&alice, &a), &[(&bob, &b), (&carol, &c)], &[group]).await;
-    let members = [alice.device, bob.device, carol.device].into();
-    for member in [&alice, &bob, &carol] {
-        let info = member.endpoint.space_info(group).await.unwrap();
-        assert_eq!(info.state, SpaceState::Active);
-        assert_eq!(info.devices, members);
-    }
-    // Helping her gave nobody `invite`.
-    let info = carol.endpoint.space_info(group).await.unwrap();
-    assert!(carol.endpoint.invite(group, bob.principal).await.is_err());
-
+    // Bob can return via Alice, but not via another ordinary member.
     let b = restore(&world, &mut bob, b, group).await;
     let request = bob
         .endpoint
@@ -606,14 +592,87 @@ async fn the_only_invite_holder_is_readmitted_by_any_member_and_nobody_else_is()
         .unwrap();
     let refused = carol.endpoint.readmit(request).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::PolicyDenied);
-    assert_eq!(
-        carol.endpoint.space_info(group).await.unwrap().epoch,
-        info.epoch
-    );
     returned((&bob, &b), &[(&alice, &a), (&carol, &c)], &[group]).await;
-    for client in [a, b, c] {
-        close_broker_client(client).await;
-    }
+
+    let a = restore(&world, &mut alice, a, group).await;
+    let before = bob.endpoint.space_info(group).await.unwrap();
+    let request = alice
+        .endpoint
+        .rejoin_request(group, bob.principal)
+        .await
+        .unwrap();
+    let refused = bob.endpoint.readmit(request).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+
+    alice.endpoint.drive_rejoin(&a).await.unwrap();
+    bob.endpoint.drive_readmissions(&b).await.unwrap();
+    assert_eq!(
+        bob.endpoint.space_info(group).await.unwrap().epoch,
+        before.epoch
+    );
+    assert_eq!(state(&alice, group).await, SpaceState::Rejoining);
+    assert_eq!(
+        alice.endpoint.awaited_readmissions().await.unwrap(),
+        [group]
+    );
+    assert!(alice.endpoint.resync_pending().await.unwrap());
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+    close_broker_client(c).await;
+}
+
+/// §4.6, §7.7. The broker and device lost a suffix of history. A member
+/// still holds the device's comparison from the lost epoch. A real readmission
+/// separates those claims, but does not excuse two claims on the new leaf.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_comparisons_across_a_proven_return_are_disputed() {
+    use rtk_crypto::KeyStore;
+    let world = Deployment::start().await;
+    let alice = member(&world, 7154).await;
+    let mut bob = member(&world, 7155).await;
+    introduce(&alice, &bob).await;
+    let a = world.client(&alice).await;
+    let b = world.client(&bob).await;
+    let group = space(&world, &alice, &a, &[(&bob, &b)], false).await;
+    let mut old = bob.endpoint.comparison(group).await.unwrap();
+    let key = bob
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    // Model the comparison from the missing suffix, one commit past the snapshot.
+    old.checkpoint.statement.epoch += 1;
+    old.checkpoint.statement.position.0 += 1;
+    old.checkpoint.statement.epoch_authenticator = [7; 32];
+    old.checkpoint = Signed::sign(old.checkpoint.statement, &key).unwrap();
+
+    let b = restore(&world, &mut bob, b, group).await;
+    returned((&bob, &b), &[(&alice, &a)], &[group]).await;
+    let mut current = bob.endpoint.comparison(group).await.unwrap();
+    assert_eq!(
+        current.checkpoint.statement.epoch,
+        old.checkpoint.statement.epoch
+    );
+    alice.endpoint.compare_peer(current.clone()).await.unwrap();
+    let conflict = alice.endpoint.compare_peer(old).await.unwrap();
+    let rtk_kt::VerificationState::Contradicted { evidence } = conflict else {
+        panic!("the two histories must stop the space");
+    };
+    assert_eq!(evidence.attributed_party(), None);
+    assert_eq!(state(&alice, group).await, SpaceState::Contradicted);
+    let trouble = alice.endpoint.trouble(group).await.unwrap();
+    assert!(trouble.disputed_with.contains(&bob.principal));
+    assert!(trouble.contradiction.unwrap().0.response.is_none());
+
+    // The disputed claim is the most recent one. It cannot mask a second
+    // conflict with the earlier claim from this same admission.
+    current.checkpoint.statement.epoch_authenticator[0] ^= 1;
+    current.checkpoint = Signed::sign(current.checkpoint.statement, &key).unwrap();
+    alice.endpoint.compare_peer(current).await.unwrap();
+    assert!(matches!(alice.endpoint.fork_response(group).await.unwrap(),
+        rtk_sdk::ForkResponse::MemberReinitialize { member, .. } if member == bob.principal));
+    close_broker_client(a).await;
+    close_broker_client(b).await;
 }
 
 /// Whom the broker named to readmit a device, as the device keeps it.
@@ -638,7 +697,7 @@ async fn a_restored_device_returns_through_no_one_its_own_record_does_not_name_a
     let a = world.client(&alice).await;
     let c = world.client(&carol).await;
     let m = world.client(&mallory).await;
-    let group = space(&world, &alice, &a, &[(&carol, &c), (&mallory, &m)], false).await;
+    let group = space(&world, &alice, &a, &[(&carol, &c), (&mallory, &m)], true).await;
     let id = alice.endpoint.remove_device(group, mallory.device).await;
     let gone = a.wait_accepted(id.unwrap(), WAIT).await.unwrap();
     for member in [&alice, &carol] {
@@ -827,7 +886,8 @@ async fn what_a_device_gave_before_its_restore_is_over_for_everybody_else() {
     let a = world.client(&alice).await;
     let b = world.client(&bob).await;
     let c = world.client(&carol).await;
-    let space = space(&world, &alice, &a, &[(&bob, &b), (&carol, &c)], true).await;
+    // Alice alone may readmit him, so he does not wait for Carol, who is away.
+    let space = space(&world, &alice, &a, &[(&bob, &b), (&carol, &c)], false).await;
     let (_, given) = gifts::give((&bob, &b), space, 1, 1, &[&carol]).await;
     let backup = bob.snapshot();
     let (_, forgotten) = gifts::give((&bob, &b), space, 3, 1, &[&carol]).await;

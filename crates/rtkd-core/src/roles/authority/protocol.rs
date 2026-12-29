@@ -39,6 +39,8 @@ pub enum AuthorityRequest {
     OrgManagedControllers(PrincipalId),
     /// Operator-issued ticket; the reply carries the bearer as its secret.
     IssueTicket(Signed<OperatorCommand<IssueTicket>>),
+    InviteHuman(Signed<OperatorCommand<IssueTicket>>),
+    Members(Signed<OperatorCommand<rtk_authority::MemberQuery>>),
     /// Parent-issued agent ticket; the reply carries the bearer as its secret.
     IssueParentTicket(Signed<ParentTicketRequest>),
     /// Redeem an agent or org-managed ticket. The request carries the bearer as its secret.
@@ -152,6 +154,8 @@ pub enum AuthorityResponse {
     ApprovalKey(rtk_crypto::VerifyingKey),
     Controllers(Box<rtk_proto::ControllerSet>),
     Ticket(Box<EnrollmentTicket>),
+    HumanInvitation(Box<EnrollmentTicket>, rtk_crypto::X25519Public),
+    Members(rtk_authority::MemberPage),
     DeviceCode {
         ticket: Box<EnrollmentTicket>,
         /// Shown to the enrolling user only, never stored.
@@ -255,6 +259,8 @@ pub(super) enum Reply {
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
 #[error("{outcome}")]
 pub struct AuthorityFailure {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_limit: Option<rtk_identity::history::HistoryLimit>,
     pub outcome: Outcome,
     /// Rate-limit and capacity refusals say when to retry.
     pub retry_after: Option<DurationMs>,
@@ -274,6 +280,10 @@ impl From<Error> for AuthorityFailure {
 impl From<rtk_authority::Error> for AuthorityFailure {
     fn from(error: rtk_authority::Error) -> Self {
         Self {
+            history_limit: match &error {
+                rtk_authority::Error::HistoryFull(limit) => Some(*limit),
+                _ => None,
+            },
             retry_after: error.retry_after(),
             proposal: match &error {
                 rtk_authority::Error::CeremonyRequired { proposal } => Some(*proposal),
@@ -287,6 +297,7 @@ impl AuthorityFailure {
     pub(super) fn of(outcome: Outcome) -> Self {
         Self {
             outcome,
+            history_limit: None,
             retry_after: None,
             proposal: None,
         }

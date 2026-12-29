@@ -105,6 +105,7 @@ async fn lifecycle(visibility: Discoverability) {
             .call::<ops::Join>(&JoinRequest {
                 space: Some(space),
                 note: "sealed to the advertised key".into(),
+                accept_disclosure: false,
                 introduction: None,
                 link: None,
             })

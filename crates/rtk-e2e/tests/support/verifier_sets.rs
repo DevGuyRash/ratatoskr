@@ -534,8 +534,12 @@ async fn recover_provision(outage: bool) {
         .await
         .unwrap();
     }
+    let person = rtk_types::PrincipalId::from_bytes([1; 16]);
     let device = rtk_types::DeviceId::from_bytes([1; 16]);
-    let error = first.provision_device(device, key, &[]).await.unwrap_err();
+    let error = first
+        .provision_device(person, device, key, &[])
+        .await
+        .unwrap_err();
     if !outage {
         assert_eq!(error.reason, "write verifier state");
     }
@@ -569,12 +573,15 @@ async fn recover_provision(outage: bool) {
     let other = rtk_types::DeviceId::from_bytes([2; 16]);
     assert_eq!(
         first
-            .provision_device(other, key, &[])
+            .provision_device(person, other, key, &[])
             .await
             .unwrap_err()
             .outcome,
         rtk_types::Outcome::PolicyDenied
     );
-    first.provision_device(device, key, &[]).await.unwrap();
+    first
+        .provision_device(person, device, key, &[])
+        .await
+        .unwrap();
     assert_eq!(sequence().await, 1);
 }

@@ -22,7 +22,7 @@ pub(crate) enum Subject {
     /// An unauthenticated caller (by network address).
     Address(std::net::IpAddr),
     /// A device.
-    Device(rtk_types::DeviceId),
+    Device(crate::DeviceAddress),
     /// Whoever adds principals that did not sign for it.
     Adder(PrincipalId),
     /// One signed permission to join, by its digest.

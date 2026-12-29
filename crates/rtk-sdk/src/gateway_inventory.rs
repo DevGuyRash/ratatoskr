@@ -339,9 +339,37 @@ impl Endpoint {
 
     /// Add the backup disclosure without changing any pending destinations (§7.9).
     pub async fn declare_backup(&self, space: SpaceId, custodian_keys: bool) -> Result<OutboxId> {
+        self.declare_backup_paths(space, custodian_keys, false)
+            .await
+    }
+
+    /// OPAQUE retrieval via the host is an additional plaintext path (§4.11).
+    pub async fn declare_backup_paths(
+        &self,
+        space: SpaceId,
+        custodian_keys: bool,
+        at_authority: bool,
+    ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let mut draft = Draft::for_edit(ctx, space)?;
+            if at_authority {
+                use rtk_labels::inventory::{DestinationKind, Placement};
+                crate::space::host_export_gate(ctx, &crate::space::load(ctx.tx, space)?)?;
+                let mut path = Destination {
+                    id: DestinationId([0; 16]),
+                    name: "User backup via host-operated OPAQUE server".into(),
+                    kind: DestinationKind::OpaqueServer,
+                    placement: Placement::Service {
+                        operator: None,
+                        infrastructure: None,
+                    },
+                };
+                path.id = path
+                    .expected_id()
+                    .map_err(|e| SdkError::from(e.outcome()))?;
+                draft.replace(&[], [path], false);
+            }
             draft.declaration.user_backup = true;
             draft.declaration.backup_includes_custodian_keys |= custodian_keys;
             draft.queue(ctx)
