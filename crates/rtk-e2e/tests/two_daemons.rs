@@ -88,6 +88,8 @@ async fn transport_pair(
     let configs = vec![config.as_str(); 2 + more];
     let (mut daemons, broker, remote) = if let Some(faults) = faults {
         provisioned::restricted_team(&env, &configs, faults).await
+    } else if confidentiality == Confidentiality::Transparent {
+        provisioned::moderated_team(&env, &configs, 0).await
     } else if introduced {
         provisioned::team(&env, &configs).await
     } else {
@@ -1367,9 +1369,44 @@ async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
         rtk_codec::from_slice(&std::fs::read(provision).unwrap()).unwrap();
     provision.endpoint = near.clone();
     pair.bob.provision_remote(&provision);
-    pair.bob.restart().await;
-    up(&pair.bob, &near).await;
-    pair.bob_joins().await;
+    if confidentiality == Confidentiality::Transparent {
+        // F3 limits the agents' standing admission to sealed groups. A person
+        // reads the host disclosure and confirms the invitation (§6.2).
+        let key = provisioned::device_key(&mut pair.bob).await;
+        let device = up(&pair.bob, &near).await.device;
+        let accept = async {
+            let invitation = async || {
+                let view = completed(pair.bob.call::<ops::AirlockList>(&Empty {}).await);
+                view.held.into_iter().find(|item| item.space == pair.space)
+            };
+            until("the transparent invitation arrives", || async {
+                invitation().await.is_some()
+            })
+            .await;
+            let held = invitation().await.unwrap();
+            assert_eq!(held.confidentiality, Confidentiality::Transparent);
+            let (_, _, confirmation) =
+                provisioned::confirmed(&pair.bob, &key, device, held.proposal).await;
+            let request = ConfirmRequest {
+                proposal: held.proposal,
+                confirmation: Some(confirmation),
+                secret_grants: vec![],
+            };
+            let result = pair.bob.call::<ops::Confirm>(&request).await;
+            assert!(matches!(
+                result.reply,
+                Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
+            ));
+        };
+        tokio::join!(pair.bob_joins(), accept);
+    } else {
+        pair.bob.restart().await;
+        up(&pair.bob, &near).await;
+        pair.bob_joins().await;
+    }
     pair.alice_says("before export", 190).await;
     pair.bob_reads("before export").await;
     let read = pair.message(&pair.bob, "before export").await.unwrap();
