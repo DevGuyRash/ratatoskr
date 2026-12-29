@@ -511,7 +511,7 @@ where
     // members' MLS Removes land; then every peer hears of it ahead of other traffic (§18.6).
     enforce(shared, sessions, &submit.target);
     if let Some(federation) = &shared.federation {
-        federation.revocations.notify_waiters();
+        federation.confirmed_revocation();
     }
     tracing::info!(?scope, "revocation committed and enforced");
     Ok(ack(&outcome))
@@ -683,7 +683,7 @@ where
     if applied {
         enforce(shared, sessions, target);
         if let Some(federation) = &shared.federation {
-            federation.revocations.notify_waiters();
+            federation.confirmed_revocation();
         }
     }
     Ok(applied)
@@ -838,14 +838,26 @@ where
     }))
 }
 
+/// A read that the ordinary traffic of a link waits for. One that takes too long ends the link, and the
+/// next one starts with the replay.
+async fn timely<T>(read: impl Future<Output = BrokerResult<T>>) -> BrokerResult<T> {
+    tokio::time::timeout(crate::federation::HEARTBEAT, read)
+        .await
+        .unwrap_or(Err(BrokerError::Failed("revocation read deadline")))
+}
+
 /// Every revocation this broker holds (of its own principals, and those peers relayed to it)
 /// except those of a principal of one of `excluded`, the orgs the receiving peer speaks for,
 /// with the principal's credential, resuming each scope after the receiver's applied checkpoint.
 /// After the startup barrier, follow this link's cursor in the applied revocation index.
-/// A local write wakes the reader. The periodic read also covers other nodes and missed wakes.
+/// A local write counts up `confirmed` and wakes the reader, which says in `caught_up` how many of
+/// them `lane` has. The periodic read covers other nodes.
 pub(crate) async fn replay_revocations<P, J>(
     shared: &Arc<Shared<P, J>>,
-    wake: &tokio::sync::Notify,
+    (confirmed, caught_up): (
+        &tokio::sync::watch::Sender<u64>,
+        &tokio::sync::watch::Sender<u64>,
+    ),
     excluded: &std::collections::BTreeSet<rtk_types::OrgId>,
     positions: &std::collections::BTreeMap<Scope, (u64, rtk_proto::EntryHash)>,
     lane: &tokio::sync::mpsc::Sender<crate::federation::PeerMessage>,
@@ -856,6 +868,7 @@ where
 {
     // Establish the live cursor *before* taking the per-scope snapshot. An apply
     // racing with replay can appear on both sides. Skip that overlap by position.
+    let mut confirmed = confirmed.subscribe();
     let primary = &shared.journals.primary;
     let mut cursor = primary
         .revocations(None, 1)
@@ -943,42 +956,50 @@ where
         .await
         .map_err(|_| unavailable())?;
     loop {
-        let notified = wake.notified();
-        let page = primary
-            .revocations(Some(cursor), shared.limits.catch_up_page)
-            .await?;
+        let count = *confirmed.borrow_and_update();
+        let limit = shared.limits.catch_up_page;
+        let page = timely(async { Ok(primary.revocations(Some(cursor), limit).await?) }).await?;
         if page.is_empty() {
             through.clear();
+            caught_up.send_replace(count);
             tokio::select! {
-                () = notified => {},
+                changed = confirmed.changed() => changed.map_err(|_| unavailable())?,
                 () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
             }
             continue;
         }
+        let whole = page.len() < limit;
         let mut positions = std::collections::BTreeMap::new();
         for (id, scope, position) in page {
             cursor = id;
             if through.get(&scope).is_some_and(|&sent| position <= sent) {
                 continue;
             }
-            let records = shared
-                .journals
-                .authority
-                .read_from(scope, position, 1)
-                .await?;
-            let entry = records
-                .first()
-                .filter(|entry| entry.position() == position)
-                .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
-            if let Some(message) = announcement(shared, excluded, entry).await? {
+            let (message, hash) = timely(async {
+                let records = shared
+                    .journals
+                    .authority
+                    .read_from(scope, position, 1)
+                    .await?;
+                let entry = records
+                    .first()
+                    .filter(|entry| entry.position() == position)
+                    .ok_or_else(|| BrokerError::refused(Outcome::JournalUnavailable))?;
+                Ok((announcement(shared, excluded, entry).await?, entry.hash()))
+            })
+            .await?;
+            if let Some(message) = message {
                 lane.send(message).await.map_err(|_| unavailable())?;
-                positions.insert(scope, (position, entry.hash()));
+                positions.insert(scope, (position, hash));
             }
         }
         if !positions.is_empty() {
             lane.send(PeerMessage::AuthorityPosition { positions })
                 .await
                 .map_err(|_| unavailable())?;
+        }
+        if whole {
+            caught_up.send_replace(count);
         }
     }
 }

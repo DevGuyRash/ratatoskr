@@ -1519,7 +1519,7 @@ where
             crate::authority::end_device(shared, principal, removal.statement.device);
         }
         if let Some(federation) = &shared.federation {
-            federation.revocations.notify_waiters();
+            federation.confirmed_revocation();
         }
     }
     let (position, sequenced_at) = match outcome {

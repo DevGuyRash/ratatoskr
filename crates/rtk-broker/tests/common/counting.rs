@@ -90,6 +90,7 @@ pub struct Counting<S> {
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     index_reads: Arc<Mutex<usize>>,
+    index_gate: Arc<tokio::sync::RwLock<()>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, StandingReads>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
@@ -119,6 +120,7 @@ impl<S> Counting<S> {
             scopes_before_failure: Arc::default(),
             unavailable: Arc::default(),
             index_reads: Arc::default(),
+            index_gate: Arc::default(),
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
             head_stall: Arc::default(),
@@ -152,6 +154,11 @@ impl<S> Counting<S> {
 
     pub fn refuse_standing(&self, scope: Scope) {
         *self.unavailable.lock().unwrap() = Some(scope);
+    }
+
+    /// Hold every read of the index of revocations until the guard is dropped.
+    pub async fn hold_revocations(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.index_gate.clone().write_owned().await
     }
 
     pub fn revocation_reads(&self) -> (usize, usize) {
@@ -733,6 +740,7 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         limit: usize,
     ) -> StoreResult<Vec<(u64, Scope, u64)>> {
         *self.index_reads.lock().unwrap() += 1;
+        let _open = self.index_gate.read().await;
         self.inner.revocations(after, limit).await
     }
     fn applied_head(

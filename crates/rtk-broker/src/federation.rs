@@ -81,7 +81,7 @@ use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStor
 use rtk_types::{DurationMs, OrgId, Outcome, SpaceId, Timestamp};
 use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -106,7 +106,7 @@ fn nested_wait(path: &[BrokerId]) -> Duration {
     LOCATE_WAIT / 2u32.saturating_pow(path.len().min(8) as u32)
 }
 /// A link with nothing to say sends a ping this often; one silent for four times as long ends.
-const HEARTBEAT: Duration = Duration::from_secs(10);
+pub(crate) const HEARTBEAT: Duration = Duration::from_secs(10);
 /// Messages queued on each of a link's lanes before senders wait.
 const LANE: usize = 256;
 /// Message IDs remembered for deduplication.
@@ -637,8 +637,8 @@ pub(crate) struct Federation {
     homes: Mutex<HashMap<BrokerId, HashMap<DeviceAddress, Homes>>>,
     /// Only requests for the same device wait for its proxy's standing checks.
     creating: Mutex<HashMap<DeviceAddress, Weak<tokio::sync::Mutex<()>>>>,
-    /// Wakes links following the applied revocation index.
-    pub(crate) revocations: tokio::sync::Notify,
+    /// How many revocations were confirmed. A change wakes links following the applied revocation index.
+    pub(crate) revocations: watch::Sender<u64>,
     /// Asks for the kept ones to be judged again.
     pub(crate) keys_changed: tokio::sync::Notify,
     /// The peers each homed device's session forwarded to, with that session.
@@ -800,7 +800,7 @@ impl Federation {
             proxied: Mutex::new(HashMap::new()),
             homes: Mutex::new(HashMap::new()),
             creating: Mutex::default(),
-            revocations: tokio::sync::Notify::new(),
+            revocations: watch::Sender::new(0),
             keys_changed: tokio::sync::Notify::new(),
             forwarded: Mutex::new(HashMap::new()),
             seen: Mutex::new(Seen::default()),
@@ -929,6 +929,12 @@ impl Federation {
         }
         heads.insert((peer, org), head);
         Ok(())
+    }
+
+    /// A revocation is about to be confirmed. From here on no link sends anything of its lower lanes
+    /// before it (§18.6).
+    pub(crate) fn confirmed_revocation(&self) {
+        self.revocations.send_modify(|count| *count += 1);
     }
 
     /// Whether a link to `peer` is up.
@@ -1556,6 +1562,20 @@ async fn send_or_reset(
     }
 }
 
+/// Wait until as many revocations are `caught` as were `confirmed`.
+async fn level(caught: &mut watch::Receiver<u64>, confirmed: &watch::Sender<u64>) {
+    loop {
+        let queued = *caught.borrow_and_update();
+        if queued >= *confirmed.borrow() {
+            return;
+        }
+        if caught.changed().await.is_err() {
+            // The worker ended, and the link with it.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Check a route header of a message `from` a peer: it names the peer last, has hops left,
 /// never already passed through this broker, and is not over-long.
 fn route_ok(route: &Route, from: BrokerId, here: BrokerId) -> bool {
@@ -2095,6 +2115,8 @@ where
         }
     };
     let (priority, mut priority_rx) = mpsc::channel(LANE);
+    // How many of the confirmed revocations went into that lane, or were there before this link.
+    let (caught_up, mut caught) = watch::channel(*federation.revocations.borrow());
     let (ends, mut ends_rx) = mpsc::channel(LANE);
     let (normal, mut normal_rx) = mpsc::channel(LANE);
     // Retire the previous owner before exposing a new link. A third arrival
@@ -2154,7 +2176,7 @@ where
             () = replay_reset.cancelled() => return,
         };
         let replayed = tokio::select! {
-            result = crate::authority::replay_revocations(&replay, &source.revocations, &excluded, &positions, &priority) => result,
+            result = crate::authority::replay_revocations(&replay, (&source.revocations, &caught_up), &excluded, &positions, &priority) => result,
             () = replay_reset.cancelled() => return,
         };
         if let Err(error) = replayed {
@@ -2263,6 +2285,8 @@ where
     });
     let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
+    // The next message of the lower lanes. A confirmed revocation may still be on its way to its lane.
+    let mut held = None;
     let mut last_heard = tokio::time::Instant::now();
     loop {
         tokio::select! {
@@ -2271,24 +2295,28 @@ where
             Some(message) = priority_rx.recv() => {
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
             }
+            () = level(&mut caught, &federation.revocations), if held.is_some() => {
+                // What the worker queued before it was level goes first.
+                let message = match priority_rx.try_recv() {
+                    Ok(ahead) => ahead,
+                    Err(_) => {
+                        let Some(message) = held.take() else { continue };
+                        // Cursor recovery uses solicited responses. No live content may leave a
+                        // fail-closed sequencer or forwarding broker, even if it was already queued.
+                        if matches!(message, PeerMessage::Deliver { .. })
+                            && shared.journals.require_not_fail_closed().is_err()
+                        {
+                            continue;
+                        }
+                        message
+                    }
+                };
+                if !send_or_reset(&mut wire, &message, &reset).await { break }
+            }
             // A full end queue can stall its own delivery pumps, but never
             // consumes the last slot needed by an authority event (§18.6).
-            Some(message) = ends_rx.recv() => {
-                if shared.journals.require_not_fail_closed().is_err() {
-                    continue;
-                }
-                if !send_or_reset(&mut wire, &message, &reset).await { break }
-            }
-            Some(message) = normal_rx.recv() => {
-                // Cursor recovery uses solicited responses. No live content may leave a
-                // fail-closed sequencer or forwarding broker, even if it was already queued.
-                if matches!(message, PeerMessage::Deliver { .. })
-                    && shared.journals.require_not_fail_closed().is_err()
-                {
-                    continue;
-                }
-                if !send_or_reset(&mut wire, &message, &reset).await { break }
-            }
+            Some(message) = ends_rx.recv(), if held.is_none() => held = Some(message),
+            Some(message) = normal_rx.recv(), if held.is_none() => held = Some(message),
             message = wire.recv() => {
                 let Some((message, size)) = message else { break };
                 if federation.require_trust(peer).is_err() { break; }

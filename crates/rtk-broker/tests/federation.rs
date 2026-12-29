@@ -5450,6 +5450,151 @@ async fn revocation_priority(env: Env) {
     a.stop().await;
 }
 
+/// From its confirmation on, a revocation goes ahead of whatever waits for the link, also while the
+/// broker has yet to read it from its index (FED-18.6-REVOCATION-PRIORITY): the link is full, the read is
+/// held, and what the peer then takes off the wire ends without the end of a secret or the last deliveries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_back() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let f_org = Org::new(false);
+    let ca = PeerCa::new();
+    let site = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let key = FakePeer::key_below(site.id());
+    let cert = ca.issue("f.peers.test");
+    let settings = rtk_broker::federation::FederationSettings {
+        listen: site.address(),
+        identity: site.cert.identity(),
+        peers: vec![Peer {
+            key: key.verifying_key(),
+            name: "f.peers.test".into(),
+            address: ([127, 0, 0, 1], rtk_testkit::free_port()).into(),
+            roots: vec![ca.root()],
+            orgs: [f_org.id].into(),
+            kt: peer_kt([f_org.id]),
+            handle_domains: BTreeSet::new(),
+        }],
+    };
+    let mut options = Start {
+        trust: Some(vec![env.org.anchor.clone(), f_org.anchor.clone()]),
+        ..Start::default()
+    };
+    // The decision about one message shows that those before it were handed to the link.
+    options.limits.catch_up_page = 1;
+    let (a, primary, _) = counting::start_with(&env, options, Some(settings)).await;
+    let mut fake = FakePeer::connect(&site, &ca, &cert, key, Some(4_096)).await;
+    wait_peered(&a, fake.id).await;
+    let (alice_id, erin_id) = (env.org.identity(), env.org.identity());
+    let erin_spare = env.org.device_of(erin_id.principal);
+    let dave = f_org.identity();
+    let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
+    let space = create_space(&mut alice).await;
+    let added = add_members(&mut alice, space, 0, &[&dave]).await;
+    // More than the buffers of the connection take, and less than the lane does.
+    const FLOOD: usize = 200;
+    let body = vec![0x5a; 64 * 1024];
+    let mut last = None;
+    for _ in 0..FLOOD {
+        let accepted = send_text(&mut alice, space, 1, &body).await;
+        last = Some(accepted.annotation.statement.message_ref());
+        fake.send(&PeerMessage::Ping).await;
+    }
+    let mut erin = Client::connect(a.addr, &env.ca, &erin_id).await;
+    let home = SessionId::from_bytes(random16());
+    let resume = SessionResume {
+        cursors: vec![Cursor {
+            space,
+            after: Seq(added),
+        }],
+    };
+    let resume = Frame::wrap(7, &resume).unwrap();
+    fake.send(&forwarded(1, route(fake.id, 1), space, home, &dave, resume))
+        .await;
+    let mut early = Vec::new();
+    let frames = response_keeping(&mut fake, 1, &mut early).await;
+    assert!(frames[0].open::<Accepted>().is_ok());
+    let last = last.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while a.running.delivery_outcome(last, dave.device).await
+            != Some(rtk_retention::copy::CopyState::Delivered)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("everything is handed to the link");
+
+    let held = primary.hold_revocations().await;
+    let handle = rtk_types::SecretHandleId::from_bytes(random16());
+    let end = RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Secret { space, handle },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let ended: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
+    assert!(matches!(ended, SecretRevocationAck::Committed { .. }));
+    let revoked: AuthorityAck =
+        open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
+    assert!(!revoked.deduplicated);
+
+    // The peer reads again, and takes what was on the wire before the confirmation.
+    let is_end = |frame: &Frame| {
+        frame
+            .open::<rtk_broker::wire::NoticeDeliver>()
+            .is_ok_and(|notice| {
+                matches!(notice.notice, rtk_broker::wire::Notice::SecretRevoked(end) if end.handle == handle)
+            })
+    };
+    let mut taken = early.len();
+    loop {
+        match fake.recv(Duration::from_secs(1)).await {
+            Some(PeerMessage::Deliver { frame, .. }) => {
+                assert!(!is_end(&frame), "the end of a secret passed the revocation");
+                taken += 1;
+            }
+            Some(PeerMessage::Authority { .. }) => panic!("the read of the index is held"),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert!(taken < FLOOD, "every delivery passed the revocation");
+    drop(held);
+    let mut revocation = false;
+    let mut secret = false;
+    while !revocation || !secret || taken < FLOOD {
+        match fake.recv(WAIT).await {
+            Some(PeerMessage::Authority { event, .. }) => {
+                assert!(matches!(
+                    *event,
+                    AuthorityEvent::Revocation {
+                        target: RevocationTarget::Device { device, .. },
+                        ..
+                    } if device == erin_spare.device
+                ));
+                revocation = true;
+            }
+            Some(PeerMessage::Deliver { frame, .. }) => {
+                assert!(revocation, "the revocation goes first");
+                if is_end(&frame) {
+                    secret = true;
+                } else {
+                    taken += 1;
+                }
+            }
+            Some(_) => {}
+            None => {
+                panic!("the link went quiet: {taken} deliveries, the end of the secret {secret}")
+            }
+        }
+    }
+    assert!(a.running.peered(fake.id), "the link stayed up");
+    alice.close().await;
+    erin.close().await;
+    a.stop().await;
+}
+
 /// Route headers and message IDs (FED-18.7-ROUTING), against a scripted peer F. As Dave's home
 /// broker F forwards his message, and A sequences it; the same message ID again, even carrying
 /// another frame, gets the first answer and sequences nothing; a route already through A (a
