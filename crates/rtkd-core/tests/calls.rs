@@ -14,6 +14,78 @@ use rtk_types::Outcome;
 use socket::{Socket, call_of, completed, hears, reported, start_request, tone};
 use std::time::Duration;
 
+/// The guide's CLI on one side and an agent at the local API on the other (§6.14, §17.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_and_agent_exchange_audio() {
+    let program = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-cli", "rtk"))
+        .await
+        .unwrap();
+    let t = Team::new().await;
+    t.rights(t.b.principal, false, true).await;
+    let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    let cli = async |command: &str, file: &str| {
+        let output = tokio::process::Command::new(&program)
+            .current_dir(a.directory.path())
+            .env("RTK_API_SOCKET", a.directory.path().join("api.sock"))
+            .env("RTK_API_TOKEN", a.authorization.as_str())
+            .args(["--json", "call", command, "--args", file])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{command}: {output:?}");
+        let response: Response<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        completed(response)
+    };
+    let write = |name: &str, body: serde_json::Value| {
+        std::fs::write(a.directory.path().join(name), body.to_string()).unwrap();
+    };
+    write(
+        "start.json",
+        serde_json::json!({
+            "space": t.space, "thread": t.thread, "hidden_speaking": true
+        }),
+    );
+    let started: CallStarted = serde_json::from_value(cli("start", "@start.json").await).unwrap();
+    let announcement = started.call.announcement;
+    common::eventually(&t.b.endpoint, || async {
+        t.b.endpoint.call_session(announcement).await.is_ok()
+    })
+    .await;
+    let request = CallRequest { announcement };
+    write("call.json", serde_json::json!(request));
+    let joined: CallView = serde_json::from_value(cli("join", "@call.json").await).unwrap();
+    assert_eq!(joined.assurance, rtk_types::EvidenceStatus::Unreviewed);
+    completed(b.call::<api_ops::CallJoin>(&request).await);
+    let capture = CallAudioInput {
+        announcement,
+        samples: tone().repeat(2),
+    };
+    write("capture.json", serde_json::json!(capture));
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let mut at_cli = false;
+        let mut at_agent = false;
+        while !(at_cli && at_agent) {
+            let queued = cli("audio-write", "@capture.json").await;
+            assert_eq!(queued["voice"]["state"], "sending");
+            completed(b.call::<api_ops::CallAudioWrite>(&capture).await);
+            let played: CallAudioBatch =
+                serde_json::from_value(cli("audio-read", "@call.json").await).unwrap();
+            at_cli |= socket::audible(&played.frames, t.b.device);
+            let heard = completed(b.call::<api_ops::CallAudioRead>(&request).await);
+            at_agent |= socket::audible(&heard.frames, t.a.device);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("each side hears the other device");
+    cli("end", "@call.json").await;
+    a.close().await;
+    b.close().await;
+    t.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn joins_refuse_a_cap_above_the_receivers_measured_bandwidth() {
     let t = Team::new().await;

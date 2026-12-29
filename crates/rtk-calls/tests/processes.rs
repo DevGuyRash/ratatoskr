@@ -57,8 +57,12 @@ impl ChildProcess {
         result
     }
     async fn request(&mut self, command: Command) -> Response {
+        self.request_with_timeout(command, Duration::from_secs(3))
+            .await
+    }
+    async fn request_with_timeout(&mut self, command: Command, limit: Duration) -> Response {
         let stream = self.stream.as_mut().unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(limit, async {
             send_command(stream, &command).await.unwrap();
             Response::decode(&stream.recv().await.unwrap()).unwrap()
         })
@@ -172,17 +176,7 @@ async fn connect_media(
 async fn known_waveform_crosses_two_media_processes_as_opus() {
     use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
     let mut fixture = CallFixture::new();
-    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), 390).await;
-    let address = match forwarder
-        .control(Control::StartForwarder {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            call: (&fixture.call).into(),
-        })
-        .await
-    {
-        Response::Ready { local, .. } => local,
-        _ => panic!("forwarder ready"),
-    };
+    let (mut forwarder, address) = start_forwarder(&fixture, 390, "").await;
     let mut media = Vec::new();
     for i in 0..2 {
         media.push(connect_media(&mut fixture, &mut forwarder, address, i, 391 + i as u64).await);
@@ -408,9 +402,14 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
     forwarder.stop().await;
 }
 
-/// A forwarder and two connected media processes for the recording tests.
-async fn connected_pair(fixture: &mut CallFixture, seed: u64) -> (ChildProcess, Vec<ChildProcess>) {
-    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), seed).await;
+async fn start_forwarder(
+    fixture: &CallFixture,
+    seed: u64,
+    failpoints: &str,
+) -> (ChildProcess, std::net::SocketAddr) {
+    let mut forwarder =
+        ChildProcess::start_with_failpoints(env!("CARGO_BIN_EXE_rtk-forwarder"), seed, failpoints)
+            .await;
     let address = match forwarder
         .control(Control::StartForwarder {
             bind: "127.0.0.1:0".parse().unwrap(),
@@ -418,9 +417,18 @@ async fn connected_pair(fixture: &mut CallFixture, seed: u64) -> (ChildProcess, 
         })
         .await
     {
-        Response::Ready { local, .. } => local,
+        Response::Ready { local, offer: None } => local,
         _ => panic!("forwarder ready"),
     };
+    (forwarder, address)
+}
+
+async fn connected_pair(
+    fixture: &mut CallFixture,
+    seed: u64,
+    failpoints: &str,
+) -> (ChildProcess, Vec<ChildProcess>) {
+    let (mut forwarder, address) = start_forwarder(fixture, seed, failpoints).await;
     let mut media = Vec::new();
     for i in 0..2 {
         media.push(connect_media(fixture, &mut forwarder, address, i, seed + 1 + i as u64).await);
@@ -445,7 +453,7 @@ async fn media_process_records_every_stream_privately() {
     use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
     const RECORD: usize = 8 + SAMPLES_PER_FRAME * 2;
     let mut fixture = CallFixture::new();
-    let (mut forwarder, mut media) = connected_pair(&mut fixture, 700).await;
+    let (mut forwarder, mut media) = connected_pair(&mut fixture, 700, "").await;
     let directory = rtk_testkit::private_tempdir().unwrap();
     let sink = directory.path().join("recording");
     assert!(matches!(
@@ -542,75 +550,79 @@ async fn media_process_records_every_stream_privately() {
 }
 
 /// A failed sink is reported as held and never interrupts live playback.
-#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn failed_recording_sink_is_held_without_stopping_playback() {
     use rtk_calls::audio::{PcmFrame, SAMPLES_PER_FRAME};
-    use std::os::unix::fs::PermissionsExt;
     let mut fixture = CallFixture::new();
-    let (mut forwarder, mut media) = connected_pair(&mut fixture, 800).await;
-    let directory = tempfile::tempdir().unwrap();
+    let (mut forwarder, address) = start_forwarder(&fixture, 800, "").await;
+    let directory = rtk_testkit::private_tempdir().unwrap();
     let sink = directory.path().join("recording");
+    let mut listener = connect_media(&mut fixture, &mut forwarder, address, 1, 802).await;
     assert!(matches!(
-        media[1]
+        listener
             .control(Control::StartRecording {
                 directory: sink.clone()
             })
             .await,
         Response::Ack
     ));
-    // Per-sender files are created lazily, so a read-only directory fails the first write.
-    std::fs::set_permissions(&sink, std::fs::Permissions::from_mode(0o500)).unwrap();
-    if std::fs::File::create(sink.join("probe")).is_ok() {
-        // Directory permissions do not bind this user (root): nothing to observe.
-        forwarder.stop().await;
-        return;
-    }
-    let signal = vec![9_000; SAMPLES_PER_FRAME];
+    // Occupy the sender's file name before its first frame can arrive. No user can
+    // append samples to a directory, even when running with elevated privileges.
+    let sender = fixture.devices[0].certificate.device;
+    std::fs::create_dir(sink.join(format!("{sender}.pcm").replace(':', "-"))).unwrap();
+    assert!(matches!(
+        listener.control(Control::RecordingStatus).await,
+        Response::Recording { .. }
+    ));
+    let mut speaker = connect_media(&mut fixture, &mut forwarder, address, 0, 801).await;
+    let signal: Vec<i16> = (0..SAMPLES_PER_FRAME)
+        .map(|i| (9_000.0 * (std::f64::consts::TAU * i as f64 / 120.0).sin()) as i16)
+        .collect();
     tokio::time::timeout(Duration::from_secs(10), async {
-        let mut audible = false;
-        let mut held = false;
-        while !(audible && held) {
-            media[0]
+        // Hidden-mode silence alone must reach the sink. Send the tone only
+        // after failure, so queued audio cannot stand in for live playback.
+        loop {
+            match listener.control(Control::RecordingStatus).await {
+                Response::Refused {
+                    outcome: rtk_types::Outcome::Failed,
+                    ..
+                } => break,
+                Response::Recording { .. } => tokio::time::sleep(Duration::from_millis(20)).await,
+                _ => panic!("recording status"),
+            }
+        }
+        loop {
+            speaker
                 .request(Command::Audio(PcmFrame::new(signal.clone()).unwrap()))
                 .await;
-            if let Response::Refused { outcome, .. } =
-                media[1].control(Control::RecordingStatus).await
+            if let Response::Audio(frames) = listener.control(Control::ReadAudio).await
+                && frames.iter().any(|f| {
+                    f.sender == sender && f.pcm.samples().iter().any(|s| s.unsigned_abs() > 500)
+                })
             {
-                assert_eq!(outcome, rtk_types::Outcome::Failed);
-                held = true;
-            }
-            if let Response::Audio(frames) = media[1].control(Control::ReadAudio).await {
-                audible |= frames
-                    .iter()
-                    .any(|f| f.pcm.samples().iter().any(|s| s.abs() > 500));
+                break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
-    std::fs::set_permissions(&sink, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for child in &mut media {
-        child.stop().await;
-    }
+    assert!(matches!(
+        listener.control(Control::RecordingStatus).await,
+        Response::Refused {
+            outcome: rtk_types::Outcome::Failed,
+            ..
+        }
+    ));
+    speaker.stop().await;
+    listener.stop().await;
     forwarder.stop().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn separate_processes_authenticated_key_handoff_and_forwarding() {
     let mut fixture = CallFixture::new();
-    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), 90).await;
-    let address = match forwarder
-        .control(Control::StartForwarder {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            call: (&fixture.call).into(),
-        })
-        .await
-    {
-        Response::Ready { local, offer: None } => local,
-        _ => panic!("forwarder ready"),
-    };
+    let (mut forwarder, address) = start_forwarder(&fixture, 90, "").await;
     let mut media = Vec::new();
     for i in 0..3 {
         let mut child =
@@ -786,7 +798,7 @@ proptest::proptest! {
 #[tokio::test(flavor = "current_thread")]
 #[cfg_attr(
     windows,
-    ignore = "not measured on Windows yet (docs/FOLLOWUPS.md, Calls)"
+    ignore = "run separately on a quiet Windows host (docs/FOLLOWUPS.md, Calls)"
 )]
 async fn hidden_packet_timing_does_not_follow_content_dependent_encode_cost() {
     use rtk_calls::media::Forwarder;
@@ -929,16 +941,7 @@ async fn hidden_packet_timing_does_not_follow_content_dependent_encode_cost() {
 async fn stalled_playback_keeps_only_the_newest_frames() {
     use rtk_calls::audio::MAX_PLAYBACK_FRAMES;
     let mut fixture = CallFixture::new();
-    let mut forwarder = ChildProcess::start(env!("CARGO_BIN_EXE_rtk-forwarder"), 620).await;
-    let Response::Ready { local: address, .. } = forwarder
-        .control(Control::StartForwarder {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            call: (&fixture.call).into(),
-        })
-        .await
-    else {
-        panic!("forwarder ready");
-    };
+    let (mut forwarder, address) = start_forwarder(&fixture, 620, "").await;
     let mut sender = connect_media(&mut fixture, &mut forwarder, address, 0, 621).await;
     let mut receiver = connect_media(&mut fixture, &mut forwarder, address, 1, 622).await;
     let device = fixture.devices[0].certificate.device;
@@ -1037,23 +1040,13 @@ async fn a_process_survives_datagrams_the_host_cannot_send() {
     media.stop().await;
 }
 
-#[cfg(unix)]
-fn signal(signal: &str, child: &Child) {
-    let sent = Process::new("kill")
-        .args([signal, &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(sent.success());
-}
-
 /// An endpoint is connected while it hears the forwarder: not when the forwarder has gone silent,
 /// and again once it is back.
-#[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_silent_forwarder_is_not_a_connection() {
     let mut fixture = CallFixture::new();
-    let (mut forwarder, mut media) = connected_pair(&mut fixture, 920).await;
-    signal("-STOP", &forwarder.child);
+    let (mut forwarder, mut media) =
+        connected_pair(&mut fixture, 920, "calls.forwarder_sync=sleep(15000)").await;
     let reaches = async |media: &mut ChildProcess, connected| {
         tokio::time::timeout(Duration::from_secs(20), async {
             while media.stats().await.connected != connected {
@@ -1063,10 +1056,22 @@ async fn a_silent_forwarder_is_not_a_connection() {
         .await
         .unwrap_or_else(|_| panic!("connected: {connected}"));
     };
-    for child in &mut media {
-        reaches(child, false).await;
+    // Stall the forwarder on an unchanged snapshot for longer than the
+    // ten-second silence limit. Keep the sockets and both sessions alive.
+    let sync = Command::Control(Control::SyncCall((&fixture.call).into()));
+    {
+        let syncing = forwarder.request_with_timeout(sync, Duration::from_secs(25));
+        tokio::pin!(syncing);
+        tokio::select! {
+            _ = &mut syncing => panic!("forwarder resumed before both endpoints reported silence"),
+            () = async {
+                for child in &mut media {
+                    reaches(child, false).await;
+                }
+            } => {}
+        }
+        assert!(matches!(syncing.await, Response::Ack));
     }
-    signal("-CONT", &forwarder.child);
     for child in &mut media {
         reaches(child, true).await;
         child.stop().await;

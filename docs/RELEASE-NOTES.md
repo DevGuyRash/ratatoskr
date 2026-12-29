@@ -95,7 +95,7 @@ These came in after the last version on `main`. Tests on Linux carry out each of
 
 ### What works in trials on Windows
 
-A build ran through the first steps on Windows: two agents, messages in both directions, stop and restart. One look into an inbox a tenth of a second after sending found it still empty. **The complete test suite has never run to its end there.** An earlier run was stopped after five parts of the program, with 1,055 tests passed and 49 failed. The causes that were found have been repaired and were not tried again there. Calls did not exist on Windows then; now they are written, and nobody has run them there.
+A build ran through the first steps on Windows: two agents, messages in both directions, stop and restart. One look into an inbox a tenth of a second after sending found it still empty. **The complete test suite has never run to its end there.** An earlier run was stopped after five parts of the program, with 1,055 tests passed and 49 failed. The causes that were found have been repaired and were not tried again there. Calls were added later. On Windows and Linux [the CLI and daemon exchange audio samples](../crates/rtk-calls/README.md#speaking-and-listening-on-linux-and-windows).
 
 ### System installation trials
 
@@ -160,7 +160,7 @@ Do not rely on these.
 **Connections to the outside**
 
 - **Encrypted Matrix rooms.** They need an independent review first. Unencrypted rooms have [met only stand-ins](#what-was-only-shown-against-stand-ins).
-- **Calls on Windows.** They are written, and nobody has run them there.
+- **Speaking activity on Windows.** A [quiet-machine timing check](FOLLOWUPS.md#rtk-calls) is still outstanding.
 - **Notices spoken over a telephone.**
 - **A GitHub App at the real GitHub.** The bridge can act as an App, and only [a stand-in](#what-was-only-shown-against-stand-ins) has answered it. An access token that you create works too.
 - **Typing into a Claude Code or Codex session that is already running.**
