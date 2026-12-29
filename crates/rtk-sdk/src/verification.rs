@@ -654,8 +654,25 @@ pub(crate) fn receive(
     }
     let Comparison { view, asks } = rtk_codec::from_slice(bytes)?;
     let statement = &view.checkpoint.statement;
-    if statement.space != space || statement.signer != device {
+    if statement.signer != device {
         return Err(Outcome::HeaderMismatch.into());
+    }
+    let carrier = space;
+    let space = statement.space;
+    if space != carrier {
+        let direct = crate::space::load(ctx.tx, carrier)?;
+        if crate::space::direct_peer(&direct, ctx.principal()?) != Some(sender) {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        // The two logs progress independently. A delayed copy for a space we or
+        // the sender have left says nothing about the direct conversation.
+        if !crate::space::find(ctx.tx, space)?.is_some_and(|record| record.is_operational())
+            || !crate::space::roster(ctx, space)?
+                .iter()
+                .any(|m| m.device == device && m.principal == sender)
+        {
+            return Ok(());
+        }
     }
     observe(ctx, view, Some(at))?;
     if let Some(round) = asks
@@ -915,6 +932,51 @@ fn on_its_way(tx: &Tx<'_>, exchange: &Exchange) -> Result<bool> {
     }))
 }
 
+/// A copy of a group checkpoint may travel only to devices that can
+/// already read it. Check the current rosters again immediately before sealing.
+fn shared_direct(ctx: &mut Ctx<'_>, carrier: &SpaceRecord, space: SpaceId) -> Result<bool> {
+    let Some(peer) = crate::space::direct_peer(carrier, ctx.principal()?) else {
+        return Ok(false);
+    };
+    let Some(record) = crate::space::find(ctx.tx, space)? else {
+        return Ok(false);
+    };
+    if !record.is_operational()
+        || record.policy.is_guest(peer)
+        || !matches!(record.policy.kind, crate::SpaceKind::Group)
+    {
+        return Ok(false);
+    }
+    let group = crate::space::roster(ctx, space)?;
+    let direct = crate::space::roster(ctx, carrier.space)?;
+    Ok(direct.iter().any(|m| m.principal == peer)
+        && direct.iter().all(|m| {
+            group
+                .iter()
+                .any(|g| g.device == m.device && g.principal == m.principal)
+        }))
+}
+
+pub(crate) fn can_seal(ctx: &mut Ctx<'_>, carrier: &SpaceRecord, body: &[u8]) -> Result<bool> {
+    let comparison: Comparison = rtk_codec::from_slice(body)?;
+    let space = comparison.view.checkpoint.statement.space;
+    Ok(space == carrier.space || shared_direct(ctx, carrier, space)?)
+}
+
+fn queue_view(ctx: &mut Ctx<'_>, record: &SpaceRecord, body: Vec<u8>) -> Result<OutboxId> {
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            record.space,
+            record.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: CONTROL.into(),
+                body,
+            }),
+        ),
+    )
+}
+
 /// Queue this device's view. Without a KT checkpoint it has none to give.
 fn send(ctx: &mut Ctx<'_>, space: SpaceId, asks: Option<u32>) -> Result<Option<OutboxId>> {
     let record = crate::space::load(ctx.tx, space)?;
@@ -922,17 +984,26 @@ fn send(ctx: &mut Ctx<'_>, space: SpaceId, asks: Option<u32>) -> Result<Option<O
         return Ok(None);
     }
     let view = own(ctx, space)?;
-    let id = crate::outbox::queue(
-        ctx,
-        crate::Compose::new(
-            space,
-            record.main_thread,
-            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                name: CONTROL.into(),
-                body: rtk_codec::to_vec(&Comparison { view, asks })?,
-            }),
-        ),
-    )?;
+    let body = rtk_codec::to_vec(&Comparison { view, asks })?;
+    let id = queue_view(ctx, &record, body.clone())?;
+    if matches!(record.policy.kind, crate::SpaceKind::Group) {
+        let me = ctx.principal()?;
+        let mut sent = std::collections::BTreeSet::new();
+        let mut routes = crate::space::all(ctx.tx)?;
+        routes.retain(|route| {
+            route.is_operational() && crate::space::direct_peer(route, me).is_some()
+        });
+        routes.sort_by_key(SpaceRecord::direct_order);
+        for route in routes.into_iter().rev() {
+            if let Some(peer) = crate::space::direct_peer(&route, me)
+                && !sent.contains(&peer)
+                && shared_direct(ctx, &route, space)?
+                && crate::receive::verdict(queue_view(ctx, &route, body.clone()))?.is_ok()
+            {
+                sent.insert(peer);
+            }
+        }
+    }
     let mut exchange = exchange(ctx.tx, space)?;
     exchange.sent = Some(id);
     if asks.is_some() {
@@ -997,10 +1068,23 @@ impl Endpoint {
         })
         .await
     }
-    /// Publish the comparison as a sealed protocol control, never model input.
+    /// Sign a local snapshot even offline. If there are peers and a KT view,
+    /// request a response without waiting for the periodic exchange.
+    pub async fn request_checkpoint(&self, space: SpaceId) -> Result<Signed<Checkpoint>> {
+        self.run_changed(move |ctx| {
+            let checkpoint = own_checkpoint(ctx, space)?;
+            if exchange(ctx.tx, space)?.others {
+                send(ctx, space, Some(0))?;
+            }
+            Ok(checkpoint)
+        })
+        .await
+    }
+
+    /// Ask for a comparison as a sealed protocol control, never model input.
     pub async fn send_checkpoint(&self, space: SpaceId) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            send(ctx, space, None)?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
+            send(ctx, space, Some(0))?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))
         })
         .await
     }

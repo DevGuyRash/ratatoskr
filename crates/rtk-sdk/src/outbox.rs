@@ -2070,6 +2070,13 @@ fn prepare_in_order(
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body: bytes }) =
         &mut body.payload
     {
+        if name == crate::verification::CONTROL
+            && !crate::verification::can_seal(ctx, record, bytes)?
+        {
+            entry.state = EntryState::Failed(Outcome::NotAdmitted);
+            store(ctx.tx, &entry)?;
+            return Ok(true);
+        }
         match verdict(crate::gateway_inventory::prepare(
             ctx,
             record,
