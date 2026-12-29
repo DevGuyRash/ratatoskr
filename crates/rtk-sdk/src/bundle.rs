@@ -224,18 +224,23 @@ fn frame_key(ctx: &mut Ctx<'_>, header: &rtk_proto::SignedHeader) -> Result<Aead
     )))
 }
 
+fn needs_protection(ctx: &Ctx<'_>, header: &rtk_proto::SignedHeader, frame: &[u8]) -> Result<bool> {
+    if frame.is_empty() || !rtk_proto::travels_clear(&header.statement.kind) {
+        return Ok(false);
+    }
+    crate::transparent::travels(
+        &space::load(ctx.tx, header.statement.space)?,
+        &header.statement.kind,
+    )
+}
+
 /// Keep the ciphertext while the epoch is available, never its key.
 pub(crate) fn protect(
     ctx: &mut Ctx<'_>,
     header: &rtk_proto::SignedHeader,
     frame: &[u8],
 ) -> Result<Vec<u8>> {
-    if frame.is_empty()
-        || !crate::transparent::travels(
-            &space::load(ctx.tx, header.statement.space)?,
-            &header.statement.kind,
-        )?
-    {
+    if !needs_protection(ctx, header, frame)? {
         return Ok(Vec::new());
     }
     let key = frame_key(ctx, header)?;
@@ -252,12 +257,7 @@ pub(crate) fn uncover(
     header: &rtk_proto::SignedHeader,
     frame: &mut Vec<u8>,
 ) -> Result<()> {
-    if frame.is_empty()
-        || !crate::transparent::travels(
-            &space::load(ctx.tx, header.statement.space)?,
-            &header.statement.kind,
-        )?
-    {
+    if !needs_protection(ctx, header, frame)? {
         return Ok(());
     }
     let (nonce, sealed): ([u8; 12], serde_bytes::ByteBuf) = rtk_codec::from_slice_with_limits(
@@ -434,8 +434,11 @@ impl Endpoint {
                     return Err(Outcome::BundleStale.into());
                 }
                 let send = outbox::for_release(ctx, entry)?.ok_or(Outcome::BundleStale)?;
-                if rtk_proto::Signed::sign(send, ctx.inner.keys().signing())?.signature != expected
-                {
+                let original = rtk_proto::Signed {
+                    statement: send,
+                    signature: expected,
+                };
+                if original.verify(&ctx.inner.keys().verifying_key()).is_err() {
                     return Err(Outcome::BundleStale.into());
                 }
                 crate::transmission::exported(ctx.tx, id)?;

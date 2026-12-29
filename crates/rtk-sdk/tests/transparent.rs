@@ -1261,22 +1261,54 @@ async fn transparent_bundle_outbox_reaches_the_broker_through_a_member() {
     let after = pair.set_listed(false).await;
     pair.reaches(&pair.bob, after).await;
     pair.offline().await;
-    let words = "a letter from the road";
-    pair.bob
-        .endpoint
-        .send_text(pair.space, pair.thread, words.into())
-        .await
-        .unwrap();
-    let files = pair
-        .bob
-        .endpoint
+    let letters = ["a letter from the road", "a second note from the road"];
+    let endpoint = &pair.bob.endpoint;
+    for words in letters {
+        endpoint
+            .send_text(pair.space, pair.thread, words.into())
+            .await
+            .unwrap();
+    }
+    let files = endpoint
         .export_bundle(pair.space, after, rtk_proto::MAX_BUNDLE_LEN, 128)
         .await
         .unwrap();
-    for file in files {
-        assert!(!holds(&file, words));
-        pair.a.import_bundle(file).await.unwrap();
+    for file in &files {
+        assert!(letters.iter().all(|words| !holds(file, words)));
     }
-    eventually(&pair.alice.endpoint, || pair.public(words)).await;
+
+    // Rebuilding the remaining page uses fresh transport nonces. The same
+    // signed sends must still be recognized by the continuation.
+    endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            bundle_max_items: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let (parts, next) = endpoint
+            .export_qr_page(vec![pair.space], after, true, cursor)
+            .await
+            .unwrap();
+        let mut file = Vec::new();
+        for part in parts {
+            file.extend_from_slice(rtk_proto::QrPart::decode(&part).unwrap().data());
+        }
+        assert!(letters.iter().all(|words| !holds(&file, words)));
+        pair.a.import_bundle(file).await.unwrap();
+        pages += 1;
+        assert!(pages <= 2);
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 2);
+    for words in letters {
+        eventually(&pair.alice.endpoint, || pair.public(words)).await;
+    }
     pair.a.close().await;
 }
