@@ -579,6 +579,8 @@ Use `rtk send --space SPACE --text "please check @reviewers" --mention-role revi
 
 Use `rtk send --mention-all` with the `mention:all` right to flag a message for the group. Asking for a wake on the same message also requires `wake:multicast`, even for one target. The ordinary wake rights and each recipient's limits still apply.
 
+For `rtk request submit --args`, set `"role":{"name":"reviewers"}`, `"targets":[]` and `"wake":"normal"` in the request. The role's workers receive the request. One wakes by default and another can claim after a decline. Set `"multicast":true` inside `role` for a permitted multicast. Retrying with the same key preserves the original audience.
+
 ## Cancel a paid generation
 
 Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.

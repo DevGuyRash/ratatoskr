@@ -792,10 +792,23 @@ pub struct InboxPage {
     pub next_cursor: Option<String>,
 }
 
+/// Address a request to the current holders of one space role.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleAddress {
+    pub name: String,
+    /// Wake all eligible holders. Requires wake:multicast.
+    #[serde(default)]
+    pub multicast: bool,
+}
+
 /// Submit a named domain operation; args are checked by the domain registry, including extension schemas.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequestSubmitRequest {
+    /// Instead of targets, address a role. A wake selects one worker by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RoleAddress>,
     /// Require evidence to remain independently reproducible through dispute closure (§8.4).
     #[serde(default)]
     pub independently_reproducible_evidence: bool,

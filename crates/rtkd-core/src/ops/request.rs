@@ -9,9 +9,23 @@ pub(super) const FENCED: &str = "Stop work. Check the device, generation and exp
 const BROKER_WAIT: Duration = Duration::from_secs(30);
 
 /// A request names one audience. Only an explicit wake asks to activate its members (§6.3).
-pub(super) fn routing(
+pub(super) async fn routing(
+    preview: Option<&rtk_sdk::Endpoint>,
     input: &rtk_api::dto::RequestSubmitRequest,
 ) -> Result<(Audience, WakeRequest)> {
+    if let Some(role) = &input.role {
+        if !input.targets.is_empty() {
+            return Err(Error::malformed("choose role or targets"));
+        }
+        // Submission resolves this inside the queue transaction, after the retry lookup.
+        return match preview {
+            Some(endpoint) => endpoint
+                .preview_role_request(input.space, role.clone(), input.wake)
+                .await
+                .map_err(domain),
+            None => Ok((Audience::ThreadSubscribers, WakeRequest::none())),
+        };
+    }
     let wake = if input.wake == WakeLevel::None {
         WakeRequest::none()
     } else {
@@ -57,7 +71,12 @@ pub(super) async fn dispatch(
                 input.wake,
                 &input.targets,
             );
-            let intent = if input.independently_reproducible_evidence {
+            let intent = if let Some(role) = &input.role {
+                super::message::intent_digest(
+                    operation,
+                    &(fields, role, input.independently_reproducible_evidence),
+                )?
+            } else if input.independently_reproducible_evidence {
                 super::message::intent_digest(
                     operation,
                     &(fields, "independently-reproducible-evidence"),
@@ -74,7 +93,7 @@ pub(super) async fn dispatch(
             let (outbox, request_id) = if let Some(previous) = previous {
                 previous
             } else {
-                let (audience, wake) = routing(&input)?;
+                let (audience, wake) = routing(None, &input).await?;
                 endpoint
                     .endpoint()
                     .check_acceptance_contract(
@@ -114,7 +133,7 @@ pub(super) async fn dispatch(
                     .map_err(domain)?;
                 endpoint
                     .endpoint()
-                    .request_with_contract_idempotent(
+                    .request_addressed_idempotent(
                         RequestSpec {
                             space: input.space,
                             thread: input.thread,
@@ -131,6 +150,7 @@ pub(super) async fn dispatch(
                         input.idempotency_key,
                         intent,
                         input.independently_reproducible_evidence,
+                        input.role,
                     )
                     .await
                     .map_err(domain)?

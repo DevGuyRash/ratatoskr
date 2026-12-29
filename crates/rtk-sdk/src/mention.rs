@@ -206,6 +206,52 @@ fn select(
     .collect())
 }
 
+pub(crate) fn request_route(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    role: &rtk_api::dto::RoleAddress,
+    level: rtk_types::WakeLevel,
+) -> Result<(Audience, rtk_wake::WakeRequest)> {
+    let record = space::load(ctx.tx, space)?;
+    if ctx.delegate.is_some() || role.name == ALL_MEMBERS_ROLE {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let mut workers = roster(ctx, space)?;
+    let me = ctx.principal()?;
+    workers.retain(|worker| {
+        *worker != me
+            && record
+                .policy
+                .roles_of(*worker, Some(ctx.now))
+                .any(|held| held.role == role.name)
+    });
+    if workers.is_empty() {
+        return Err(rtk_wake::WakeError::NoWillingExecutor.into());
+    }
+    let wake = if level == rtk_types::WakeLevel::None {
+        if role.multicast {
+            return Err(Outcome::Malformed.into());
+        }
+        rtk_wake::WakeRequest::none()
+    } else {
+        rtk_wake::WakeRequest::new(level, select(ctx, &record, &workers, None, role.multicast)?)?
+    };
+    Ok((Audience::Principals(workers), wake))
+}
+
+impl Endpoint {
+    /// Preview the same role decision made atomically when queuing a request.
+    pub async fn preview_role_request(
+        &self,
+        space: SpaceId,
+        role: rtk_api::dto::RoleAddress,
+        level: rtk_types::WakeLevel,
+    ) -> Result<(Audience, rtk_wake::WakeRequest)> {
+        self.inspect(move |ctx| request_route(ctx, space, &role, level))
+            .await
+    }
+}
+
 /// Check the mentions of a message before it is queued: each covers a part of its text, a role
 /// is one the space has and is addressed at the version in force, and a group mention needs
 /// `mention:all`. The endpoint records the epoch; a caller that names one it read earlier is

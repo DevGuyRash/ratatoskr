@@ -2150,8 +2150,39 @@ impl Endpoint {
         intent: [u8; 32],
         independently_reproducible_evidence: bool,
     ) -> Result<(OutboxId, RequestId)> {
+        self.request_addressed_idempotent(
+            spec,
+            requested_id,
+            key,
+            intent,
+            independently_reproducible_evidence,
+            None,
+        )
+        .await
+    }
+
+    /// Resolve a role once, in the same transaction that binds the submission key.
+    pub async fn request_addressed_idempotent(
+        &self,
+        mut spec: RequestSpec,
+        requested_id: Option<RequestId>,
+        key: RequestId,
+        intent: [u8; 32],
+        independently_reproducible_evidence: bool,
+        role: Option<rtk_api::dto::RoleAddress>,
+    ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
+                if let Some(role) = role {
+                    if !spec.wake_targets.is_empty() || spec.audience != Audience::ThreadSubscribers
+                    {
+                        return Err(Outcome::Malformed.into());
+                    }
+                    let (audience, wake) =
+                        crate::mention::request_route(ctx, spec.space, &role, spec.wake)?;
+                    spec.audience = audience;
+                    spec.wake_targets = wake.wake_targets().clone();
+                }
                 queue_request(
                     ctx,
                     spec,

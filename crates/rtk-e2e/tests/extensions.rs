@@ -79,6 +79,7 @@ async fn main_thread(daemon: &Daemon, space: SpaceId) -> ThreadId {
 }
 fn send_request(space: SpaceId, thread: ThreadId, tag: u8) -> RequestSubmitRequest {
     RequestSubmitRequest {
+        role: None,
         independently_reproducible_evidence: false,
         space,
         thread,

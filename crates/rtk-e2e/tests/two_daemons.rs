@@ -1374,6 +1374,7 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
         let mut requests = Vec::new();
         for tag in [193 + 4 * number, 195 + 4 * number] {
             let input = RequestSubmitRequest {
+                role: None,
                 independently_reproducible_evidence: false,
                 space: pair.space,
                 thread: threads.items[0].thread,
