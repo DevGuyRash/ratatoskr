@@ -1470,13 +1470,18 @@ async fn remote_entry_requires_the_creators_deciding_device() {
         "{pending:?}"
     );
 
-    let activate = async |key: &SigningKey| {
+    let activate = async |key: &SigningKey, grants: Vec<Signed<ControllerGrant>>| {
+        let mut statement = creator
+            .confirm_with_grants(key, &policy, &grants, now)
+            .statement;
+        statement.class = CeremonyClass::SecretActivation;
+        statement.proposal = rtk_custodian::ingest::proposal_id(&policy).unwrap();
         let call = GateCall::ActivateEntry {
             creator: creator.context(),
             handle: policy.handle,
-            confirmation: creator.confirm_with_grants(key, &policy, &[], now),
+            confirmation: Signed::sign(statement, key).unwrap(),
             device_key: key.verifying_key(),
-            grants: vec![],
+            grants,
             evidence: rtk_custodian::ingest::Delivery {
                 named: vec![evidence.clone()],
                 local: vec![],
@@ -1488,11 +1493,30 @@ async fn remote_entry_requires_the_creators_deciding_device() {
         *answer
     };
     assert_eq!(
-        activate(&device_key()).await,
+        activate(&device_key(), vec![]).await,
+        IngestAnswer::Refused(Outcome::PolicyDenied)
+    );
+    let unrelated = Signed::sign(
+        ControllerGrant {
+            kind: ControllerGrantKind::PassThrough,
+            creator: creator.principal,
+            handle: policy.handle,
+            generation: policy.generation,
+            recipient: creator.principal,
+            destination: policy.uses[0].destination.clone(),
+            use_name: policy.uses[0].name.clone(),
+            expires: policy.expires,
+            acknowledgment: "pass-through".into(),
+        },
+        &key(KeyClass::Controller),
+    )
+    .unwrap();
+    assert_eq!(
+        activate(&phone.key, vec![unrelated]).await,
         IngestAnswer::Refused(Outcome::PolicyDenied)
     );
     // Only the first accepted confirmation can seal this pending import.
-    sealed(activate(&phone.key).await);
+    sealed(activate(&phone.key, vec![]).await);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
