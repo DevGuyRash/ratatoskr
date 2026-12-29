@@ -242,7 +242,7 @@ async fn swarm_reservation_arrives_with_the_request_and_exhausts_the_space_slice
         .await
         .unwrap();
     sender
-        .allocate_space_budget(&w.client, parent, child, space, 10, 2)
+        .allocate_space_budget(&w.client, parent, child, space, 10, 1)
         .await
         .unwrap();
     for endpoint in [sender, &peer.endpoint] {
@@ -307,6 +307,53 @@ async fn swarm_reservation_arrives_with_the_request_and_exhausts_the_space_slice
             .outcome(),
         Outcome::BudgetDenied
     );
+    assert_eq!(
+        sender
+            .settle_space_request(&w.client, space, request, child)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    rtk_sdk::EffectRunner::new(peer.endpoint.clone())
+        .claim(&client, space, request, rtk_types::Generation(1))
+        .await
+        .unwrap();
+    let result = peer
+        .endpoint
+        .send_result(
+            space,
+            thread,
+            request,
+            rtk_proto::ResultStatus::Completed,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    let closed = client.wait_accepted(result, WAIT).await.unwrap();
+    common::eventually(sender, || async {
+        sender.space_info(space).await.unwrap().cursor >= closed
+    })
+    .await;
+    for _ in 0..2 {
+        let view = sender
+            .settle_space_request(&w.client, space, request, child)
+            .await
+            .unwrap();
+        assert_eq!((view.reserved, view.settled, view.headroom), (0, 7, 3));
+    }
+    common::eventually(&peer.endpoint, || async {
+        matches!(
+            peer.endpoint
+                .request_budget_settlement(space, request)
+                .await
+                .unwrap(),
+            Some((_, rtk_broker::budget::Settlement::Usage { actual: 7 }))
+        )
+    })
+    .await;
+    let (remaining, _) = submit(3).await;
+    w.client.wait_accepted(remaining, WAIT).await.unwrap();
     client.close().await;
     world::shutdown(w).await;
 }

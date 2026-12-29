@@ -457,7 +457,9 @@ impl Endpoint {
                     ctx.tx.put(IN_FLIGHT, &ledger.0, &0_u64)?;
                     ledger
                 }
-                Command::AllocateSpace { .. } => return Err(Outcome::TargetUnavailable.into()),
+                Command::AllocateSpace { .. } | Command::SettleSpace { .. } => {
+                    return Err(Outcome::TargetUnavailable.into());
+                }
                 Command::Delegate {
                     parent,
                     child,
@@ -1024,6 +1026,70 @@ impl Endpoint {
             }))
         })
         .await
+    }
+
+    /// Close a fixed-cost space reservation after the sequenced result. The payer
+    /// cannot assert a smaller charge or substitute a provider's token usage here.
+    pub async fn settle_space_request(
+        &self,
+        client: &crate::BrokerClient,
+        space: rtk_types::SpaceId,
+        request: RequestId,
+        child: BudgetId,
+    ) -> Result<BudgetView> {
+        let (settle, ceiling) = self
+            .inspect(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                if held.requester != ctx.principal()? || held.history_only || held.result.is_none()
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                authorize_spend(ctx, &held, child)?;
+                let header = &held.header.statement;
+                let claim = header.budget_claim.as_ref().ok_or(Outcome::BudgetDenied)?;
+                if claim.ledger != data_encoding::HEXLOWER.encode(&child.0) {
+                    return Err(Outcome::BudgetDenied.into());
+                }
+                let policy = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
+                    .ok_or(Outcome::PolicyInputStale)?;
+                let slice = policy
+                    .budgets
+                    .get(&claim.ledger)
+                    .ok_or(Outcome::BudgetDenied)?;
+                Ok((
+                    rtk_broker::wire::BudgetSettle {
+                        space,
+                        ledger: claim.ledger.clone(),
+                        request,
+                        settlement: rtk_broker::budget::Settlement::Usage {
+                            actual: claim.amount,
+                        },
+                        idempotency_key: rtk_proto::IdempotencyKey(*request.as_bytes()),
+                    },
+                    slice.ceiling,
+                ))
+            })
+            .await?;
+        let result: rtk_broker::wire::BudgetSettled = client
+            .request(&settle, std::time::Duration::from_secs(10))
+            .await?;
+        Ok(BudgetView {
+            ledger: child,
+            reserved: result.reserved,
+            settled: result.settled,
+            disputed: result.disputed,
+            headroom: ceiling
+                .saturating_sub(result.reserved)
+                .saturating_sub(result.settled),
+            advisory: false,
+            self_reported_unverified: 0,
+            finite_overshoot_bound: Some(0),
+            bound_requires_correct_prices_and_provider_output_limit: true,
+            reservations: Vec::new(),
+            generation_ended: None,
+        })
     }
 
     /// Delegate money and slots once to a space sequencer (§14.3). That sequencer owns

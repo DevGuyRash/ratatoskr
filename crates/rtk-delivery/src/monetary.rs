@@ -28,6 +28,12 @@ pub enum BudgetCommand {
         amount: u64,
         concurrency: u32,
     },
+    /// Settle the signed fixed charge once the payer has received a fenced result.
+    SettleSpace {
+        space: SpaceId,
+        request: RequestId,
+        child: BudgetId,
+    },
     Delegate {
         parent: BudgetId,
         child: BudgetId,

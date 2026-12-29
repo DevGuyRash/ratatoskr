@@ -581,6 +581,8 @@ To move funds, submit the same allocation with a lower total first. The sequence
 
 For `rtk request submit --args`, add `"budget_claim":{"ledger":"42424242424242424242424242424242","amount":15}` to the request object, using your own ledger ID and a positive maximum. Address the worker in `targets`. Keep the same claim on retries. Changing it under the same idempotency key returns `cas-conflict`. The recipient checks the sequencer signature over the exact header digest and the published slice before using the request. Delegates cannot spend on behalf of the endpoint.
 
+After the payer receives the worker's fenced result, use `SettleSpace { space, request, child }` through `budget.apply` to charge the signed fixed amount and free the slot. Repeating the settlement returns the original totals. Check `rtk explain request REQUEST` for the settlement notice. This charge covers the shared work request. A provider generation has its own tariff and usage record.
+
 ## Authorize paid work
 
 The member paying for a provider call needs `spend` or `spend:<ledger>` in the request space. Write a monetary ledger ID as 32 lowercase hexadecimal digits in this right. Note-to-self grants its sole member `spend` by default. In a shared space grant the right explicitly, even when the payer submitted the request. The current minimum class and restrictions apply both when reserving and when starting generation. Cancelling an unused reservation still works after a right is withdrawn.

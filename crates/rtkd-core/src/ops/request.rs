@@ -419,6 +419,17 @@ pub(super) async fn dispatch(
                         .allocate_space_budget(&client, parent, child, space, amount, concurrency)
                         .await
                 }
+                rtk_delivery::BudgetCommand::SettleSpace {
+                    space,
+                    request,
+                    child,
+                } => {
+                    let client = endpoint.sequencer().await?;
+                    endpoint
+                        .endpoint()
+                        .settle_space_request(&client, space, request, child)
+                        .await
+                }
                 command => endpoint.endpoint().monetary_budget(command).await,
             }
             .map_err(domain)?;
