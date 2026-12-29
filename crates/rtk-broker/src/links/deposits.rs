@@ -370,7 +370,11 @@ where
                         .audit
                         .past
                         .iter()
-                        .filter(|_| shared.appointed == Some(q.space))
+                        .filter(|prior| {
+                            prior
+                                .authority
+                                .is_some_and(|head| head.scope == Scope::Space(q.space))
+                        })
                         .map(|prior| (prior.through, prior.key)),
                 );
                 if sequencer != current {
