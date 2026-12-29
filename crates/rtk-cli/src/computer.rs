@@ -15,14 +15,40 @@ pub enum Computer {
     Join,
 }
 
+// Keep each physical line below even a 256-byte canonical input buffer.
+// Approval artifacts are base64, so a trailing backslash is unambiguous.
+pub(crate) fn wrap_approval(approval: &str) -> String {
+    let mut wrapped = String::new();
+    for (index, ch) in approval.chars().enumerate() {
+        if index > 0 && index.is_multiple_of(200) {
+            wrapped.push_str("\\\n");
+        }
+        wrapped.push(ch);
+    }
+    wrapped
+}
+
+pub(crate) fn unwrap_approval(text: &str) -> String {
+    text.lines()
+        .map(|line| line.strip_suffix('\\').unwrap_or(line))
+        .collect()
+}
+
 fn line(prompt: &str) -> Result<String, SurfaceError> {
-    eprintln!("{prompt} Paste one line or enter @FILE.");
+    eprintln!("{prompt} Paste as shown or enter @FILE.");
     let mut text = String::new();
-    std::io::stdin()
-        .lock()
-        .take(MAX_JSON_BYTES as u64 + 1)
-        .read_line(&mut text)
-        .map_err(|_| SurfaceError::Malformed)?;
+    let mut input = std::io::stdin().lock().take(MAX_JSON_BYTES as u64 + 1);
+    loop {
+        let count = input
+            .read_line(&mut text)
+            .map_err(|_| SurfaceError::Malformed)?;
+        if count == 0 || text.len() > MAX_JSON_BYTES {
+            return Err(SurfaceError::Malformed);
+        }
+        if !text.trim_end().ends_with('\\') {
+            break;
+        }
+    }
     if let Some(path) = text.trim().strip_prefix('@') {
         let file = std::fs::File::open(path).map_err(|_| SurfaceError::Malformed)?;
         text.clear();
@@ -139,13 +165,21 @@ impl Session<'_> {
     async fn add(&self, invited: &Value) -> Answer {
         let invitation = field(invited, "invitation")?;
         eprintln!(
-            "Carry this invitation outside the broker to `rtk computer join` on the new computer within 15 minutes."
+            "Carry this invitation outside the broker to `rtk computer join` on the new computer. Finish confirmation within 15 minutes of this invitation."
         );
         println!("{invitation}");
         let offer = carried("Enter its offer. Keep its comparison code on that screen.").await?;
         let approve = enroll(json!({"step": "approve", "invitation": invitation, "offer": offer}));
         match self.call(OperationId::Enroll, &approve).await {
-            Err(pending) => self.confirm(pending, "Compare its linking code with the new computer yourself. If they differ, stop.").await?,
+            Err(waiting) if waiting["reply"]["outcome"] == "verification-stale" => {}
+            Err(pending) => {
+                if pending["reply"]["outcome"] == "ceremony-required" {
+                    eprintln!(
+                        "To collect the approval after an interruption, save this line and run `rtk enroll --args @FILE` here after confirmation.\n{approve}"
+                    );
+                }
+                self.confirm(pending, "Compare its linking code with the new computer yourself. If they differ, stop.").await?;
+            }
             Ok(already) => return Ok(already),
         }
         let started = Instant::now();
@@ -158,12 +192,7 @@ impl Session<'_> {
                 {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
-                Err(error) => {
-                    eprintln!(
-                        "To collect this approval later, save this line and run `rtk enroll --args @FILE` here.\n{approve}"
-                    );
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
                 Ok(ready) => return Ok(ready),
             }
         }
@@ -174,7 +203,11 @@ impl Session<'_> {
         println!("{}", field(offered, "code")?);
         eprintln!("Carry only this offer back to the first computer.");
         println!("{}", field(offered, "offer")?);
-        let approval = carried("Enter the approval from the first computer.").await?;
+        let approval = carried(
+            "Enter the entire approval block from the first computer, including the backslashes.",
+        )
+        .await?;
+        let approval = unwrap_approval(&approval);
         self.call(
             OperationId::Enroll,
             &enroll(json!({"step": "install", "approval": approval})),

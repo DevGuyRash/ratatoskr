@@ -289,7 +289,7 @@ impl ConfirmingDevice {
             )
         {
             return Err(Error::denied(
-                "The link proposal has expired or has not begun. Check both clocks. If it expired, start a new invitation.",
+                "The link proposal has expired or has not begun. Check both clocks. If the 15 minutes expired, start a new invitation with rtk computer add.",
             ));
         }
         if proposal.principal != self.endpoint.principal() || now >= proposal.expiry {

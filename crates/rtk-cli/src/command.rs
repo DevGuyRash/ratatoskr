@@ -1940,6 +1940,11 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
             Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
             None => text.clone(),
         };
+        let artifact = if field == "approval" {
+            crate::computer::unwrap_approval(&artifact)
+        } else {
+            artifact
+        };
         let request = serde_json::json!({
             "new_device": false,
             "display_name": "",
@@ -5030,6 +5035,15 @@ where
             .state_dir
             .clone()
             .unwrap_or_else(crate::default_state_dir);
+        if crate::workspace::daemon_device(&state).is_some() {
+            let value = reported(
+                OperationId::Enroll,
+                Outcome::PolicyDenied,
+                Some("This computer already has an identity. Run `rtk up` here to continue."),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
         let connected = std::fs::read_to_string(state.join("daemon.toml"))
             .ok()
             .and_then(|text| rtkd_core::config::DaemonConfig::from_toml(&text).ok())
@@ -5770,9 +5784,12 @@ where
         {
             match side {
                 Computer::Add => {
-                    eprintln!("Carry this approval to the new computer. Keep this daemon running.");
+                    if let Some(note) = value["reply"]["result"]["note"].as_str() {
+                        eprintln!("{note}");
+                    }
+                    eprintln!("Copy the whole approval block, including the backslashes.");
                     if let Some(approval) = value["reply"]["result"]["approval"].as_str() {
-                        emit_line(approval);
+                        emit_line(crate::computer::wrap_approval(approval));
                         shown = true;
                     }
                 }

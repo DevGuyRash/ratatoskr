@@ -415,7 +415,7 @@ async fn guided_computer_link_reaches_the_same_notes_after_restart() {
             .await
             .unwrap()
             .expect("link proposal");
-        for off in [-120_000, 3_700_000] {
+        for off in [-120_000, 960_000] {
             use std::io::Write;
             clock.set_off(off);
             let mut phone = desk
@@ -449,14 +449,18 @@ async fn guided_computer_link_reaches_the_same_notes_after_restart() {
         here.write_all(format!("{answer}\n").as_bytes())
             .await
             .unwrap();
-        let approval = from_first.next_line().await.unwrap().expect("approval");
-        // What a terminal on Linux hands to a program as one line.
-        assert!(approval.len() < 4096, "{}", approval.len());
+        loop {
+            let line = from_first.next_line().await.unwrap().expect("approval");
+            assert!(line.len() < 256, "terminal line length {}", line.len());
+            there
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            if !line.ends_with('\\') {
+                break;
+            }
+        }
         assert!(first.wait().await.unwrap().success());
-        there
-            .write_all(format!("{approval}\n").as_bytes())
-            .await
-            .unwrap();
         let proposal = from_new.next_line().await.unwrap().expect("space proposal");
         let (_, answer) = desk.phone.confirm(&desk.binary, "confirm", &proposal);
         there
@@ -467,6 +471,14 @@ async fn guided_computer_link_reaches_the_same_notes_after_restart() {
     })
     .await
     .expect("guided commands");
+    let (mut again, _input, mut output) = start(state.path(), "join");
+    let reason = tokio::time::timeout(Duration::from_secs(10), output.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(reason.contains("rtk up"), "{reason}");
+    assert!(!again.wait().await.unwrap().success());
     let laptop = Daemon::resume_binary_with_failpoints(state, desk.binary.clone(), None).await;
     let up = own_devices::done(&laptop, &["up"]).await;
     assert_eq!(up["principal"], json!(desk.up.principal));

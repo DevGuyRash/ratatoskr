@@ -896,10 +896,15 @@ pub(crate) async fn confirm(
     confirmation: Signed<rtk_proto::CeremonyConfirmation>,
 ) -> Result<Value> {
     let client = runtime.sequencer().await?;
-    if matches!(
-        decision,
-        rtk_sdk::identity_ops::IdentityDecision::LinkDevice { .. }
-    ) {
+    if let rtk_sdk::identity_ops::IdentityDecision::LinkDevice { invitation, .. } = decision {
+        if runtime.endpoint().now() >= invitation.expires
+            || confirmation.statement.confirmed_at >= invitation.expires
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "The 15-minute link invitation expired. Check both clocks and start a new invitation with rtk computer add.",
+            ));
+        }
         // The labeled bootstrap exception belongs to second_device::link alone.
         if confirmation.statement.channel == rtk_proto::CeremonyChannel::SharedShell {
             return Err(Error::refused(
@@ -918,7 +923,10 @@ pub(crate) async fn confirm(
         .endpoint()
         .confirm_identity(&client, proposal, confirmation)
         .await
-        .map_err(domain)?;
+        .map_err(|error| match decision {
+            rtk_sdk::identity_ops::IdentityDecision::LinkDevice { .. } => link_error(error),
+            _ => domain(error),
+        })?;
     if let IdentityOutcome::RemovalDecided(device) = outcome {
         // The one way every removal takes. If it is cut off here, `device.revoke` goes on with it.
         crate::identity_authority::revoke(runtime, runtime.state_directory(), device).await?;
@@ -940,34 +948,14 @@ pub(crate) async fn confirm(
         IdentityOutcome::Bound(ControllerWrite::Vetoed | ControllerWrite::Contested) => {
             reported(OperationId::Confirm, Outcome::PolicyDenied, None, None)
         }
-        IdentityOutcome::Linked(approval) => {
-            // The signed link admits no MLS leaf. Ask the one computer, through the ordinary
-            // consent path. Failure cannot undo the identity change already committed.
-            let invited = async {
-                let (space, _) = runtime.ensure_solo().await?;
-                runtime
-                    .endpoint()
-                    .invite_linked_computer(space, approval.certificate.statement.device)
-                    .await
-                    .map_err(domain)
-            }
-            .await;
-            let next = match invited {
-                Ok(()) => {
-                    "The computer is linked. Repeat the approve step to collect its approval. Its note-to-self invitation needs separate consent."
-                }
-                Err(error) => {
-                    tracing::warn!(outcome = %error.outcome(), "could not invite the linked computer to the note-to-self");
-                    "The computer is linked. Repeat the approve step to collect its approval. The note-to-self invitation could not be sent. Check `rtk airlock list` and invite your own ID with `rtk invite SPACE PRINCIPAL`."
-                }
-            };
-            reported(
-                OperationId::Confirm,
-                Outcome::DurablyQueued,
-                None,
-                Some(next),
-            )
-        }
+        IdentityOutcome::Linked(_) => reported(
+            OperationId::Confirm,
+            Outcome::DurablyQueued,
+            None,
+            Some(
+                "The computer is linked. Repeat approve to collect its approval and invite it to your note-to-self.",
+            ),
+        ),
         IdentityOutcome::RemovalDecided(_)
         | IdentityOutcome::ExpulsionDecided(_)
         | IdentityOutcome::Recovered { .. }
@@ -2201,7 +2189,7 @@ pub(crate) async fn enroll_link(
             let offer = offer.decode().map_err(|_| Error::malformed("link offer"))?;
             crate::second_device::code_before_device(runtime).await?;
             let mut compare =
-                "PRD §4.3: take proposal.get to `rtkd device confirm` on your separate device. Confirm only if its linking code matches the new computer. Return its signed answer with confirm, then repeat approve".to_owned();
+                "PRD §4.3: take proposal.get to `rtkd device confirm` on your separate device. Confirm within 15 minutes of the invitation, only if its linking code matches the new computer. Return its signed answer with confirm, then repeat approve".to_owned();
             if let Some(code) = endpoint.foreign_first_code().await.map_err(domain)? {
                 compare.push_str(". ");
                 compare.push_str(&crate::recovery::unconfirmed(&code));
@@ -2219,11 +2207,33 @@ pub(crate) async fn enroll_link(
                 ),
                 LinkProposal::Approved(approval) => {
                     ready_for_link(runtime, &approval.certificate.statement).await?;
-                    completed(operation, EnrollmentResult {
-                        approval: Some(artifact(&*approval, "link approval")?),
-                        note: Some("Carry approval to the new computer for the install step. Keep this daemon running while it joins your note-to-self.".into()),
-                        ..result(runtime)
-                    })
+                    // A crash after signing cannot skip this step. Repeating it for a device
+                    // already invited or admitted leaves the exchange alone.
+                    let invited = async {
+                        let (space, _) = runtime.ensure_solo().await?;
+                        endpoint
+                            .invite_linked_computer(space, approval.certificate.statement.device)
+                            .await
+                            .map_err(domain)
+                    }
+                    .await;
+                    let note = match invited {
+                        Ok(()) => {
+                            "Carry approval to the new computer for the install step. Keep this daemon running while it joins your note-to-self."
+                        }
+                        Err(error) => {
+                            tracing::warn!(outcome = %error.outcome(), "could not invite the linked computer to the note-to-self");
+                            "Carry approval to the new computer. The note-to-self invitation could not be sent. Invite your own ID with rtk invite SPACE PRINCIPAL."
+                        }
+                    };
+                    completed(
+                        operation,
+                        EnrollmentResult {
+                            approval: Some(artifact(&*approval, "link approval")?),
+                            note: Some(note.into()),
+                            ..result(runtime)
+                        },
+                    )
                 }
             }
         }
