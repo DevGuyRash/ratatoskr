@@ -1112,7 +1112,7 @@ async fn an_in_flight_relay_keeps_one_slice_across_rotation_and_late_copies() {
     let id = original.envelopes[0].delivery_id().unwrap();
     let key = device_key();
     user.custodian
-        .provision_device(target.device, key.verifying_key(), &[])
+        .provision_device(target.principal, target.device, key.verifying_key(), &[])
         .await
         .unwrap();
     let certify = |custodian_key| {

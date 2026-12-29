@@ -3571,6 +3571,19 @@ async fn pre_schedule_retention_deadlines_are_recovered_without_actor_writes() {
     retention_restart(true).await;
 }
 
+/// How many tasks a broker without traffic keeps. One without peers looks once, after its start, for
+/// proven revocations to apply, and that task ends by itself.
+async fn settled(broker: &TestBroker) -> usize {
+    let (mut tasks, mut unchanged) = (broker.running.tasks(), 0);
+    while unchanged < 5 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = broker.running.tasks();
+        unchanged = if now == tasks { unchanged + 1 } else { 0 };
+        tasks = now;
+    }
+    tasks
+}
+
 async fn retention_restart(pre_schedule: bool) {
     let env = Env::new(Backend::Sqlite).await.unwrap();
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
@@ -3579,7 +3592,7 @@ async fn retention_restart(pre_schedule: bool) {
         ..Start::default()
     };
     let (broker, _, _) = counting::start(&env, options()).await;
-    let baseline = broker.running.tasks();
+    let baseline = settled(&broker).await;
     let id = env.org.identity();
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
     let space = create_space(&mut owner).await;
@@ -3652,7 +3665,7 @@ async fn retention_restart(pre_schedule: bool) {
     let (broker, primary, _) = counting::start(&env, options()).await;
     assert_eq!(env.journal_head(Db::Authority, scope).await, before);
     assert_eq!(
-        broker.running.tasks(),
+        settled(&broker).await,
         baseline,
         "startup must not load a future space actor"
     );

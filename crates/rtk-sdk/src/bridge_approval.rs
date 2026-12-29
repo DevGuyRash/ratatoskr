@@ -854,7 +854,8 @@ impl Endpoint {
         self.run(move |ctx| {
             let record = space::load(ctx.tx, space)?;
             let roster = space::roster(ctx, space)?;
-            let judged = judge_in_space(ctx, &record, &roster, &attachment, &standing);
+            let judged =
+                judge_in_space(ctx, &record, &roster, &attachment, &standing, Judgment::Act);
             Ok(crate::receive::verdict(judged)?.is_ok())
         })
         .await
@@ -981,6 +982,7 @@ fn verify_standing<S: Standing>(
             carried,
             carried.approval.statement.approver_principal,
             at,
+            Judgment::Act,
         )?;
     }
     let mut judged = decision(ctx, &record, attachment, &args, &schema)?;
@@ -1259,7 +1261,14 @@ pub(crate) fn apply_announced(
         return Err(Outcome::CasConflict.into());
     }
     let approved = approved.ok_or(Outcome::CeremonyRequired)?;
-    judge_in_space(ctx, &record, roster, &row.attachment, &approved.approval)?;
+    judge_in_space(
+        ctx,
+        &record,
+        roster,
+        &row.attachment,
+        &approved.approval,
+        Judgment::Record,
+    )?;
     crate::let_in::announced(ctx.tx, space, roster, declaration.registration, bridge)?;
     ctx.tx.put(ANNOUNCED, &key, &row)
 }
@@ -1275,6 +1284,7 @@ fn judge_in_space(
     roster: &[DeviceCertificate],
     attachment: &BridgeAttachment,
     standing: &StandingApproval,
+    judgment: Judgment,
 ) -> Result<()> {
     if standing.generation > record.policy.generation {
         return Err(Outcome::PolicyDenied.into());
@@ -1295,7 +1305,7 @@ fn judge_in_space(
         else {
             continue;
         };
-        shown_posture(ctx, carried, signer.principal, ctx.now)?;
+        verify_posture(ctx, carried, signer.principal, ctx.now, judgment)?;
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
                 evidence,
@@ -1500,6 +1510,14 @@ pub(crate) fn is_bridge(
     Ok(false)
 }
 
+#[derive(Clone, Copy)]
+enum Judgment {
+    /// Decide whether to attach or carry anything, with current journal standing.
+    Act,
+    /// Record the sequenced decision, including on a device still catching up.
+    Record,
+}
+
 /// What the approver's org declared of the device that confirmed, as it came with the approval. Every
 /// member judges it alike.
 fn shown_posture(
@@ -1528,19 +1546,59 @@ fn verify_posture(
     carried: &Carried,
     principal: PrincipalId,
     at: Timestamp,
+    judgment: Judgment,
 ) -> Result<()> {
     let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
     let device = evidence.confirmation.statement.device;
     let posture = shown_posture(ctx, carried, principal, at)?;
     // A chain supplied by the attacher cannot override a removal or
-    // rotation already known to this member.
-    if let Some(facts) = crate::facts::load(ctx.tx, principal)? {
+    // rotation already known to whoever acts on it.
+    if matches!(judgment, Judgment::Act)
+        && let Some(facts) = crate::facts::load(ctx.tx, principal)?
+    {
         let local = facts.device_set_with_trust(ctx.tx, at, &ctx.inner.trust)?;
         if let Some(known) = local.device(device)
             && (!known.is_active() || evidence.confirmation.verify(&known.current_key()).is_err())
         {
             return Err(Outcome::SeparationRequired.into());
         }
+    }
+    if matches!(judgment, Judgment::Record)
+        && let Some(issued) = &posture.issued
+    {
+        // A newcomer can receive the announcement before its first journal page.
+        // The authority names exactly the keys this device held apart from agents.
+        // Bind that statement to the signer and the declaration it accompanied.
+        let root = crate::trust::issuing_root(
+            ctx.tx,
+            &ctx.inner.trust,
+            issued.authority.org,
+            &issued.authority,
+        )?;
+        let named = rtk_identity::NamedDevice::verify(
+            issued.named.as_ref().ok_or(Outcome::SeparationRequired)?,
+            &issued.authority,
+            &root,
+            at,
+        )?;
+        if named.kind != Some(rtk_proto::PrincipalKind::Human)
+            || (named.principal, named.device) != (principal, device)
+            || (named.at, named.expires) != (posture.at, posture.expires)
+            || named.controller_set.as_ref() != Some(&issued.controller_set)
+            || !posture
+                .controllers
+                .iter()
+                .zip(&issued.basis)
+                .any(|(location, basis)| {
+                    *basis == rtk_identity::CustodyBasis::OwnDevice
+                        && issued.controller_set.keys().contains(&location.key)
+                        && named.controllers.contains(&location.key)
+                })
+            || evidence.confirmation.verify(&named.key).is_err()
+        {
+            return Err(Outcome::SeparationRequired.into());
+        }
+        return Ok(());
     }
     crate::ceremony::check_separation(ctx, &posture)
 }
