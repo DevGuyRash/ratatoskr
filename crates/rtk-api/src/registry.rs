@@ -233,6 +233,7 @@ impl OperationSpec {
         let mut result = self.profile.outcomes();
         use OperationId::*;
         match self.id {
+            Join => result.push(F::TargetMismatch),
             ThreadCreate => result.push(F::BurnConflictsRetentionFloor),
             // It takes the checks of the action it previews, and refuses with that action's reason.
             Preflight => {
@@ -294,7 +295,8 @@ impl OperationSpec {
                 F::NotVisible,
                 F::TargetMismatch,
             ]),
-            HandleResolve => result.push(F::HandleRetired),
+            // What the log or a card says about the name can fail its proof.
+            HandleResolve => result.extend([F::HandleRetired, F::SignatureInvalid]),
             // The request to decide on is itself a message that can burn before it is read.
             ApprovalAsk | ApprovalDecide => result.extend([
                 F::TargetBurned,
@@ -849,11 +851,11 @@ catalogue! {
     HandleRename: "handle.rename", 3, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
     Up: "up", 8, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
     Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
-    DaemonStart: "daemon.start", 7, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
-    DaemonStop: "daemon.stop", 7, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
+    DaemonStart: "daemon.start", 8, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
+    DaemonStop: "daemon.stop", 8, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
     AdapterStatus: "adapter.status", 2, Empty => AdapterStatusResult, Read, false, "Read each local agent's wake tier, classes, activation state and file drop.";
     AdapterHooks: "adapter.hooks", 1, AdapterHooksRequest => AdapterHooksResult, Registration, false, "Install, inspect or remove Ratatoskr's lifecycle hooks in Claude Code's or Codex's own settings; runs where the settings are, in the rtk CLI.";
-    DaemonStatus: "daemon.status", 7, Empty => crate::dto::DaemonStatus, Read, false, "Inspect roles, platform classes and delivery holds after restart. A controller should inspect reply_review and decide whether to direct an answer.";
+    DaemonStatus: "daemon.status", 8, Empty => crate::dto::DaemonStatus, Read, false, "Inspect roles, platform classes and delivery holds after restart. A controller should inspect reply_review and decide whether to direct an answer.";
     Run: "run", 5, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 9, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
     SpaceList: "space.list", 8, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
@@ -878,11 +880,11 @@ catalogue! {
     AirlockDecline: "airlock.decline", 1, SpaceRequest => Empty, Write, false, "Burn every held invitation to a space; their senders learn nothing more.";
     ArchiveRead: "archive.read", 6, ArchiveReadRequest => ArchiveView, Read, false, "Read this endpoint's archive of a space whose history policy is archive.";
     ArchiveRotate: "archive.rotate", 1, SpaceRequest => ArchiveEpochView, Write, false, "Rotate this endpoint's archive epoch: re-wrap the surviving message keys and destroy the old epoch key.";
-    BackupCreate: "backup.create", 1, BackupCreateRequest => BackupView, Write, false, "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.";
-    BackupRestore: "backup.restore", 1, BackupRestoreRequest => BackupRestoreView, Identity, false, "Restore a backup of this principal; its spaces are rejoined, never restored.";
+    BackupCreate: "backup.create", 2, BackupCreateRequest => BackupView, Write, false, "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.";
+    BackupRestore: "backup.restore", 2, BackupRestoreRequest => BackupRestoreView, Identity, false, "Restore a backup of this principal; its spaces are rejoined, never restored.";
     BackupRead: "backup.read", 6, BackupReadRequest => BackupHistoryView, Read, false, "Read the history restored from a backup until the backup expires.";
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
-    Join: "join", 6, JoinRequest => JoinView, Identity, false, "Ask for admission or redeem a link. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.";
+    Join: "join", 7, JoinRequest => JoinView, Identity, false, "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.";
     JoinApprove: "join.approve", 4, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
     MessageSend: "message.send", 13, MessageSendRequest => MessageSendResult, Send, false, "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.";
     JoinList: "join.list", 1, PageRequest => Page<JoinRequestView>, Read, false, "List the join requests waiting for the caller's decision, with their untrusted notes.";
@@ -1083,5 +1085,5 @@ catalogue! {
     DirectoryUnlist: "directory.unlist", 2, ListingRequest => ListingView, Identity, false, "Take a card out of the directory for the future without claiming recall of what was seen.";
     AvailabilityDeclare: "availability.declare", 1, AvailabilityRequest => AvailabilityView, Identity, false, "Declare dormant capability, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.";
     AvailabilityList: "availability.list", 1, SpaceRequest => Vec<AvailabilityView>, Read, false, "Read what the members of a space declare about their availability; never a live state.";
-    HandleResolve: "handle.resolve", 3, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
+    HandleResolve: "handle.resolve", 4, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
 }

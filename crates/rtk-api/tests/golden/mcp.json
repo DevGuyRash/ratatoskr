@@ -3394,7 +3394,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.start/7:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.start/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -3446,7 +3446,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.stop/7:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.stop/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -3564,7 +3564,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.status/7:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.status/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },
@@ -7317,6 +7317,11 @@
           "additionalProperties": false,
           "description": "Back up this endpoint: contacts, device sets, verification state, the consent manifest and\nexternal-key bindings, with the history opted into. Never MLS state, never a secret.",
           "properties": {
+            "at_authority": {
+              "default": false,
+              "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline.",
+              "type": "boolean"
+            },
             "expires": {
               "$ref": "#/$defs/Timestamp",
               "description": "When the backup, and every copy restored from it, stops being readable."
@@ -7338,6 +7343,18 @@
               ],
               "default": null,
               "description": "A completed private transfer holding a passphrase that opens it as well. It is needed where\nthe recovery code opens none."
+            },
+            "prf": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Private transfer holding the 32-byte passkey wrapping key."
             },
             "recovery_key": {
               "anyOf": [
@@ -7476,11 +7493,16 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.backup.create/1:request",
+      "$id": "urn:ratatoskr:cli.json.backup.create/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Back up this endpoint: contacts, device sets, verification state, the consent manifest and\nexternal-key bindings, with the history opted into. Never MLS state, never a secret.",
       "properties": {
+        "at_authority": {
+          "default": false,
+          "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline.",
+          "type": "boolean"
+        },
         "expires": {
           "$ref": "#/$defs/Timestamp",
           "description": "When the backup, and every copy restored from it, stops being readable."
@@ -7502,6 +7524,18 @@
           ],
           "default": null,
           "description": "A completed private transfer holding a passphrase that opens it as well. It is needed where\nthe recovery code opens none."
+        },
+        "prf": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Private transfer holding the 32-byte passkey wrapping key."
         },
         "recovery_key": {
           "anyOf": [
@@ -7580,6 +7614,24 @@
                 "upload"
               ],
               "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Private transfer holding the 32-byte passkey wrapping key.",
+              "properties": {
+                "kind": {
+                  "const": "passkey",
+                  "type": "string"
+                },
+                "upload": {
+                  "$ref": "#/$defs/TransferId"
+                }
+              },
+              "required": [
+                "kind",
+                "upload"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -7588,15 +7640,21 @@
           "description": "Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a\nprivate transfer, never in this request.",
           "properties": {
             "backup": {
-              "$ref": "#/$defs/TransferId",
-              "description": "A completed transfer holding the backup."
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "A completed transfer holding the backup. Omit to retrieve it from the authority with a passphrase."
             },
             "key": {
               "$ref": "#/$defs/BackupKey"
             }
           },
           "required": [
-            "backup",
             "key"
           ],
           "type": "object"
@@ -7607,21 +7665,27 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.backup.restore/1:request",
+      "$id": "urn:ratatoskr:cli.json.backup.restore/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a\nprivate transfer, never in this request.",
       "properties": {
         "backup": {
-          "$ref": "#/$defs/TransferId",
-          "description": "A completed transfer holding the backup."
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransferId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A completed transfer holding the backup. Omit to retrieve it from the authority with a passphrase."
         },
         "key": {
           "$ref": "#/$defs/BackupKey"
         }
       },
       "required": [
-        "backup",
         "key"
       ],
       "type": "object"
@@ -7749,7 +7813,7 @@
   },
   {
     "name": "join",
-    "description": "Ask for admission or redeem a link. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
+    "description": "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {
@@ -7789,6 +7853,10 @@
           "additionalProperties": false,
           "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
           "properties": {
+            "accept_disclosure": {
+              "description": "The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody\nwithout this.",
+              "type": "boolean"
+            },
             "introduction": {
               "anyOf": [
                 {
@@ -7867,11 +7935,15 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.join/6:request",
+      "$id": "urn:ratatoskr:cli.json.join/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
       "properties": {
+        "accept_disclosure": {
+          "description": "The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody\nwithout this.",
+          "type": "boolean"
+        },
         "introduction": {
           "anyOf": [
             {
@@ -34718,7 +34790,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.handle.resolve/3:request",
+      "$id": "urn:ratatoskr:cli.json.handle.resolve/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Exact handle lookup only.",

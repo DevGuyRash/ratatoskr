@@ -400,21 +400,29 @@ async fn a_strangers_card_counts_only_with_its_devices_in_the_log() {
 
     // Whoever holds one of Bob's devices can certify another. For somebody who never met Bob as for
     // Carol, who then knows him, the log has the last word.
-    let certified = bob
-        .endpoint
-        .certify_device(rtk_proto::DeviceCertificate {
+    let sibling = rtk_crypto::SigningKey::generate(
+        &mut rtk_crypto::SeededRng::from_u64(99),
+        rtk_crypto::KeyClass::Device,
+    );
+    let certified = rtk_proto::Signed::sign(
+        rtk_proto::DeviceCertificate {
             device: rtk_types::DeviceId::from_bytes([99; 16]),
+            device_key: sibling.verifying_key(),
             admitted_by: rtk_proto::Admitter::Device(bob.device),
             ..bob.facts.chain[0].certificate.statement.clone()
-        })
-        .await
-        .unwrap();
+        },
+        &rtk_crypto::KeyStore::signing_key(&*bob.keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let mut forged: serde_json::Value = serde_json::to_value(&genuine).unwrap();
     for card in forged["introductions"].as_array_mut().unwrap() {
         let chain = card["facts"]["chain"].as_array_mut().unwrap();
         if chain[0] == serde_json::to_value(&bob.facts.chain[0]).unwrap() {
             chain.push(
                 serde_json::to_value(rtk_sdk::ChainEntry {
+                    proof: rtk_identity::DeviceProof::direct(&certified, &sibling).unwrap(),
                     certificate: certified.clone(),
                     signer: bob.endpoint.device_key(),
                 })
@@ -508,9 +516,10 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
     rotating.rotations.push(rtk_sdk::KeyRotationRecord {
         after_certificates: 1,
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            erin.principal,
             erin.device,
             &own_key(&erin),
-            key(1).verifying_key(),
+            &key(1),
             pki.now(),
         )
         .unwrap(),
@@ -524,8 +533,10 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
             admitted_by: rtk_proto::Admitter::Device(admitted_by),
             ..frank.facts.chain[0].certificate.statement.clone()
         };
+        let certificate = rtk_proto::Signed::sign(certificate, by).unwrap();
         rtk_sdk::ChainEntry {
-            certificate: rtk_proto::Signed::sign(certificate, by).unwrap(),
+            proof: rtk_identity::DeviceProof::direct(&certificate, &key(n.into())).unwrap(),
+            certificate,
             signer: by.verifying_key(),
         }
     };
@@ -549,20 +560,23 @@ async fn no_member_closes_a_space_to_people_who_never_met_it() {
         )
         .unwrap(),
         signer: own_key(&frank).verifying_key(),
+        signed_after: None,
     });
     bob.endpoint.record_principal(cleared).await.unwrap();
 
-    let unpublished = alice
-        .endpoint
-        .certify_device(rtk_proto::DeviceCertificate {
+    let unpublished = rtk_proto::Signed::sign(
+        rtk_proto::DeviceCertificate {
             device: rtk_types::DeviceId::from_bytes([98; 16]),
+            device_key: key(98).verifying_key(),
             admitted_by: rtk_proto::Admitter::Device(alice.device),
             ..alice.facts.chain[0].certificate.statement.clone()
-        })
-        .await
-        .unwrap();
+        },
+        &own_key(&alice),
+    )
+    .unwrap();
     let mut announced = alice.facts.clone();
     announced.chain.push(rtk_sdk::ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&unpublished, &key(98)).unwrap(),
         certificate: unpublished,
         signer: alice.endpoint.device_key(),
     });

@@ -2675,14 +2675,14 @@ pub(crate) struct Reading {
 /// withdrawn consent may be what was not read (§8.8). Everything else that has an order, burns,
 /// endings and this device's own statements included, has it within one space. Only the loss of
 /// the broker's record of this device itself holds every space (§4.6).
-fn sendable(
+fn sendable<T>(
     ctx: &mut Ctx<'_>,
     limit: usize,
     working: &Working,
     session: Option<&Reading>,
     keys: &mut Vec<SpaceId>,
-    mut select: impl FnMut(&mut Ctx<'_>, SpaceId, OutboxId) -> Result<bool>,
-) -> Result<Vec<(OutboxId, SendMessage)>> {
+    mut select: impl FnMut(&mut Ctx<'_>, SpaceId, OutboxId) -> Result<Option<T>>,
+) -> Result<Vec<(T, SendMessage)>> {
     if crate::recovery_evidence::require_ready(ctx).is_err()
         || crate::contradiction::device_lost(ctx.tx)?
     {
@@ -2691,8 +2691,8 @@ fn sendable(
     let mut out = Vec::new();
     let rotating = crate::device_rotation::under_way(ctx.tx)?;
     let mut spaces = space::all(ctx.tx)?;
-    if let Some(after) = session.and_then(|r| r.after) {
-        let next = spaces.partition_point(|s| s.space <= after);
+    if let Some(after) = session.and_then(|reading| reading.after) {
+        let next = spaces.partition_point(|space| space.space <= after);
         spaces.rotate_left(next);
     }
     let mut unread = BTreeSet::new();
@@ -2839,10 +2839,10 @@ fn sendable(
             let Some(message) = for_release(ctx, entry)? else {
                 continue;
             };
-            if !select(ctx, space.space, id)? {
+            let Some(selected) = select(ctx, space.space, id)? else {
                 continue;
-            }
-            out.push((id, message));
+            };
+            out.push((selected, message));
             if out.len() >= limit {
                 return Ok(out);
             }
@@ -3049,7 +3049,7 @@ impl Endpoint {
                 &Working::default(),
                 None,
                 &mut Vec::new(),
-                |_, _, _| Ok(true),
+                |_, _, id| Ok(Some(id)),
             )?;
             for (id, _) in &batch {
                 crate::transmission::exported(ctx.tx, *id)?;
@@ -3088,12 +3088,20 @@ impl Endpoint {
                     keys: Vec::new(),
                 };
                 let mut slots = window;
-                for admission in &pending {
+                let mut used = std::collections::BTreeMap::new();
+                let mut away = 0usize;
+                for admission in pending {
                     if retired.ids.contains(&admission.id) {
                         continue;
                     }
                     if admission.pending(ctx, &mut retired.reread)? {
                         slots = slots.saturating_sub(1);
+                        if let Some(peer) = crate::sequencer::partner(ctx.tx, admission.space)? {
+                            *used
+                                .entry(rtk_proto::BrokerId::from_key(&peer.key))
+                                .or_insert(0usize) += 1;
+                            away += 1;
+                        }
                     } else {
                         retired.ids.push(admission.id);
                     }
@@ -3104,22 +3112,8 @@ impl Endpoint {
                 for (space, _) in &retired.reread {
                     reading.applied.remove(space);
                 }
-                // Leave one place for home even across several silent partners.
-                // A single partner can use half, leaving room for another as well.
-                let mut used = std::collections::BTreeMap::new();
-                let mut away = 0;
-                let partner = |space| crate::sequencer::partner(ctx.tx, space);
-                for admission in pending {
-                    if !retired.ids.contains(&admission.id)
-                        && let Some(peer) = partner(admission.space)?
-                    {
-                        *used
-                            .entry(rtk_proto::BrokerId::from_key(&peer.key))
-                            .or_insert(0usize) += 1;
-                        away += 1;
-                    }
-                }
-                let mut admissions = Vec::new();
+                // Silent partners leave one slot for home, and one partner
+                // can occupy at most half of the admission window.
                 let ready = sendable(
                     ctx,
                     slots,
@@ -3128,7 +3122,7 @@ impl Endpoint {
                     &mut retired.keys,
                     |ctx, space, id| {
                         if reading.reserved.contains(&id) && !retired.ids.contains(&id) {
-                            return Ok(false);
+                            return Ok(None);
                         }
                         let count = crate::sequencer::partner(ctx.tx, space)?.map(|peer| {
                             used.entry(rtk_proto::BrokerId::from_key(&peer.key))
@@ -3136,25 +3130,22 @@ impl Endpoint {
                         });
                         if count
                             .as_deref()
-                            .is_some_and(|n| *n >= window / 2 || away >= window - 1)
+                            .is_some_and(|n| *n >= window / 2 || away >= window.saturating_sub(1))
                         {
-                            return Ok(false);
+                            return Ok(None);
                         }
-                        let Some(admission) = crate::transmission::admit(ctx, id)? else {
-                            return Ok(false);
-                        };
-                        admissions.push(admission);
-                        if let Some(count) = count {
+                        at.space(space);
+                        at.entry(Some(id));
+                        let admission = crate::transmission::admit(ctx, id)?;
+                        if let Some(count) = count
+                            && admission.is_some()
+                        {
                             *count += 1;
                             away += 1;
                         }
-                        Ok(true)
+                        Ok(admission)
                     },
                 )?;
-                let ready = admissions
-                    .into_iter()
-                    .zip(ready.into_iter().map(|(_, m)| m))
-                    .collect();
                 Ok((retired, ready))
             })();
             at.finished(prepared)

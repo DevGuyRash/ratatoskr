@@ -935,12 +935,9 @@ pub(crate) fn receive_page(
     for facts in page.authors {
         // Facts already held may say more than the custodian's; only a stranger's are needed.
         if crate::facts::load(ctx.tx, facts.credential.statement.principal_id)?.is_none()
-            && let Err(outcome) = verdict(crate::facts::record(
-                ctx.tx,
-                &ctx.inner.trust,
-                ctx.now,
-                facts,
-            ))?
+            && let Err(outcome) = verdict(crate::device_history::take_card(ctx, facts, |facts| {
+                crate::facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+            }))?
         {
             tracing::debug!(%outcome, "archived author not authenticated");
         }

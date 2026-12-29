@@ -19,11 +19,22 @@ pub struct Resumed {
     /// Scopes that are newer than the last heads the witnesses signed: only the journal vouches for
     /// them.
     pub unwitnessed: usize,
+    /// Verified authority and evidence entries returned by a partner, if requested.
+    pub recovered: Option<[u64; 2]>,
 }
 
 /// Make the copy that `layout` describes the server itself. The caller has a person's word that the
 /// original is gone for good: two of them would act for one organization.
 pub async fn resume(layout: &Layout) -> Result<Resumed> {
+    resume_with(layout, None).await
+}
+
+/// As in [`resume`], optionally filling the configured journal stores from a sealed
+/// partner copy before taking the same restore path. Never run a federating broker here.
+pub async fn resume_with(
+    layout: &Layout,
+    source: Option<rtk_broker::mirror::Source<'_>>,
+) -> Result<Resumed> {
     layout.require()?;
     let refused = |context| Err(Error::refused(Outcome::PolicyDenied, context));
     match layout.standing()? {
@@ -44,6 +55,20 @@ pub async fn resume(layout: &Layout) -> Result<Resumed> {
 
     // A broker that claimed its place here has shown its journals complete before.
     let copied = place::standing(&layout.broker())? != place::Standing::Here;
+    let recovered = if let Some(source) = source {
+        if !copied {
+            return refused(
+                "the broker has already proved its journals complete; resume without a partner copy",
+            );
+        }
+        let original =
+            rtk_broker::BrokerConfig::load(&layout.broker_configuration()).map_err(domain)?;
+        Some(rtk_broker::mirror::recover(&original, source).await.map_err(|error| {
+            journals::explained("the partner copy cannot establish both journals through your independent heads. This stays a copy. Treat unresolved E2 and E3 requests as outcome-unknown (evidence-gap) and do not retry them", &error)
+        })?)
+    } else {
+        None
+    };
     let (config, _scratch) = scratch_configuration(layout)?;
     let launched = rtk_broker::launch(&config, copied)
         .await
@@ -67,7 +92,10 @@ pub async fn resume(layout: &Layout) -> Result<Resumed> {
             .map_err(domain)?
     };
     if let Some(mut witnessing) = layout.witnessing()? {
-        (witnessing.origin, witnessing.retained_heads) = journals::next_log(&witnessing)?;
+        let (origin, heads) = journals::next_log(&witnessing)?;
+        rtk_broker::mirror::record_succession(&layout.broker(), &witnessing.origin, &origin)
+            .map_err(domain)?;
+        (witnessing.origin, witnessing.retained_heads) = (origin, heads);
         replace(
             &layout.broker(),
             journals::WITNESSING,
@@ -81,6 +109,7 @@ pub async fn resume(layout: &Layout) -> Result<Resumed> {
     place::claim(&operator, &canonical)?;
     Ok(Resumed {
         files: report.files,
+        recovered,
         unknown_members,
         unwitnessed: report.unwitnessed.len(),
     })
@@ -93,7 +122,13 @@ fn incomplete(report: &RestoreReport) -> Error {
     for (journal, scope, failure) in report.failures.iter().take(8) {
         reason.push_str(&format!("\n  {journal:?} journal, {scope:?}: {failure:?}"));
     }
-    if report.failures.is_empty() {
+    for (space, gap) in &report.evidence_gaps {
+        reason.push_str(&format!(
+            "\n  evidence-gap space={space} request={} outcome={}",
+            gap.request_id, gap.outcome
+        ));
+    }
+    if !report.kt_complete {
         reason.push_str("\n  The transparency log could not be completed.");
     }
     reason.push_str("\nThat takes journals in an object store and the latest copy of what the witnesses signed: restore the backup again with `rtkd server restore --witnessed` if you have one.");

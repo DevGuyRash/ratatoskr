@@ -79,11 +79,7 @@ pub(super) async fn dispatch(
             return crate::api::reported(operation, error.outcome(), None, error.reason());
         }
     };
-    let recovery_note = match proposal {
-        None => Some(crate::recovery::no_handoff(endpoint.endpoint()).await?),
-        Some(_) => None,
-    };
-    crate::identity::register_recovery(&endpoint).await;
+    let recovery_note = crate::recovery::handoff_note(&endpoint, proposal.is_some()).await?;
     crate::api::completed(
         operation,
         rtk_api::dto::UpResult {

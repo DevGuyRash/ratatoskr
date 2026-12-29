@@ -1182,6 +1182,7 @@ async fn an_approval_is_taken_back_through_the_local_api() {
         space: Some(f.space),
         link: None,
         note: "let me in".into(),
+        accept_disclosure: false,
         introduction: None,
     };
     let request = api::completed(c.call::<ops::Join>(&join).await).request;
@@ -1227,6 +1228,7 @@ async fn a_request_into_a_host_confidential_space_is_approved_by_comparing_codes
             space: Some(f.space),
             link: None,
             note: "let me in".into(),
+            accept_disclosure: false,
             introduction: None,
         })
         .await,
@@ -1309,6 +1311,7 @@ async fn a_rejected_join_offer_notifies_the_requester() {
         c.call::<ops::Join>(&JoinRequest {
             space: Some(f.space),
             note: "request with a malformed offer".into(),
+            accept_disclosure: false,
             introduction: None,
             link: None,
         })
@@ -1447,6 +1450,7 @@ async fn join_and_decline_are_sealed_guarded_and_resume_after_restart() {
     let join = JoinRequest {
         space: Some(f.space),
         note: "untrusted sealed note".into(),
+        accept_disclosure: false,
         introduction: None,
         link: None,
     };
@@ -3016,6 +3020,7 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
                 space: Some(f.space),
                 link: None,
                 note: "may I".into(),
+                accept_disclosure: false,
                 introduction: None,
             })
             .await,
@@ -3118,6 +3123,7 @@ async fn a_role_lets_a_member_admit_whom_it_approves_and_remove_whom_it_administ
         space: Some(f.space),
         link: None,
         note: "once more".into(),
+        accept_disclosure: false,
         introduction: None,
     };
     let request = api::completed(c.call::<ops::Join>(&join).await).request;

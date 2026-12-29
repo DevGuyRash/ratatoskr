@@ -1162,6 +1162,7 @@ pub fn reserve_message(
     let header = Signed::sign(header, &device).unwrap();
     let annotation = Signed::sign(
         rtk_proto::DeliveryAnnotation {
+            readmitted: None,
             space: space(),
             seq: rtk_types::Seq(seq),
             generation: Generation(1),

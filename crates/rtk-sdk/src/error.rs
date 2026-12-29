@@ -12,6 +12,9 @@ pub enum SdkError {
         "Waiting for the server to confirm how long it will keep the members’ cards. They do not fit in the Welcome. Admission will be tried again."
     )]
     CardsPending,
+    /// An identity history reached a lifetime limit.
+    #[error("identity history full ({0})")]
+    HistoryFull(#[from] rtk_identity::history::HistoryLimit),
     /// The installation predates the current endpoint layout.
     #[error(
         "This installation comes from an incompatible development build. Set it up anew in a new state directory."
@@ -93,6 +96,11 @@ pub enum SdkError {
     /// No publisher-to-controller binding is available for §6.15.
     #[error("This build cannot check an organization's template yet.")]
     OrganizationTemplateUnavailable,
+    /// A re-issue already led to an enrollment, possibly since the last backup.
+    #[error(
+        "The replacement {0} already enrolled. If the member is still active and lost everything, re-identify them and request a re-issue for {0}."
+    )]
+    ReplacementEnrolled(rtk_types::PrincipalId),
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
@@ -260,6 +268,7 @@ impl HasOutcome for SdkError {
     fn outcome(&self) -> Outcome {
         match self {
             SdkError::CardsPending => Outcome::TargetUnavailable,
+            Self::HistoryFull(_) => Outcome::NotAdmitted,
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
             SdkError::Store(error) => error.outcome(),
@@ -281,9 +290,9 @@ impl HasOutcome for SdkError {
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
-            SdkError::SpaceIsPublic | SdkError::OrganizationTemplateUnavailable => {
-                Outcome::PolicyDenied
-            }
+            SdkError::SpaceIsPublic
+            | SdkError::ReplacementEnrolled(_)
+            | SdkError::OrganizationTemplateUnavailable => Outcome::PolicyDenied,
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
@@ -304,8 +313,9 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
-            SdkError::CardsPending | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::CardsPending | SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
+            Self::HistoryFull(limit) => Some(limit.explanation()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),
             SdkError::Consent(why) => Some(why.to_string()),
