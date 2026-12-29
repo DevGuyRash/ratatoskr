@@ -172,6 +172,7 @@ async fn enrollment(env: Env) {
     let post = device.request("POST", "/v1/enrollment/request", body, &[]);
     let authority = async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let mut handed = None;
         let exchange = |answers| EnrollmentExchange {
             access: env.org.authority_access(owner.principal, now()),
             answers,
@@ -184,6 +185,12 @@ async fn enrollment(env: Env) {
                 .unwrap();
             if let Some(request) = page.requests.first() {
                 assert_eq!(request.body, b"claim");
+                // Lose the first poll response and wait for the same request again.
+                if handed.is_none() {
+                    handed = Some((request.broker, request.id));
+                    continue;
+                }
+                assert_eq!(handed, Some((request.broker, request.id)));
                 let answer = EnrollmentAnswer {
                     broker: request.broker,
                     id: request.id,
