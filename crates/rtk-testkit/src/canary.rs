@@ -1,6 +1,7 @@
 //! CANON-21.3-NOLEAK: plant a canary, then scan every captured sink, including stored bytes.
 //!
-//! This detects exact values and their base64, hex and URL encodings. It does not claim to
+//! This detects exact values, their base64, hex and URL encodings, and the list of
+//! numbers that the codec makes of bytes nothing marks as such. It does not claim to
 //! detect arbitrary transformations, encryption, compression or partial-value exfiltration.
 //! Flush captures before scanning; callers own the list of sinks and the crash/restore run.
 
@@ -70,6 +71,8 @@ pub enum Encoding {
     Base64,
     Hex,
     Url,
+    /// A CBOR array of integers, which is how a plain `Vec<u8>` is stored.
+    Numbers,
 }
 
 /// Safe to include in a failing assertion: contains no captured bytes or secret material.
@@ -158,6 +161,14 @@ impl CanaryScanner {
                 }
             }
             add(Encoding::Hex, HEXLOWER.encode(canary.value()).into_bytes());
+            let mut numbers = Vec::with_capacity(canary.value().len() * 2);
+            for byte in canary.value() {
+                if *byte >= 24 {
+                    numbers.push(0x18);
+                }
+                numbers.push(*byte);
+            }
+            add(Encoding::Numbers, numbers);
             // Match percent escapes while scanning instead of enumerating just a few
             // spellings: URL encoders may escape any subset of otherwise literal bytes.
             add(Encoding::Url, canary.value().to_vec());

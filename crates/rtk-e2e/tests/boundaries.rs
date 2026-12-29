@@ -374,6 +374,16 @@ async fn run_secret(backend: common::Backend) {
         files > 15,
         "scan endpoint, custodian, broker, journals, logs, keys and confirmation captures"
     );
+    // §3.3: the broker learns neither what the secret is called nor where it may go. With
+    // PostgreSQL the custodian's own database shares the broker's cluster, so its files say nothing.
+    if fixture.env.pg.is_none() {
+        let metadata = serde_json::to_vec(&fixture.metadata(64, |_| ())).unwrap();
+        for known in ["pinned e2e credential".to_owned(), fixture.api.origin()] {
+            let known = CanaryScanner::new([Canary::new(known).unwrap()]).unwrap();
+            assert!(!known.scan(&metadata).is_empty());
+            scan_files(&known, fixture.env.dir.path(), &mut files);
+        }
+    }
 }
 #[cfg(target_os = "linux")]
 async fn confirm_refusal(

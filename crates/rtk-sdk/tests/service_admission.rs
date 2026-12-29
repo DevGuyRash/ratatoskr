@@ -1,5 +1,6 @@
 //! A service that somebody operates is admitted for what it declares (PRD §3.4 path 4, §3.7,
 //! §17.4): never into a host-confidential space when it runs on the host's side or says nothing.
+//! Nor does a device enter one whose code the host serves (§3.4 path 3).
 mod common;
 use common::{Member, WAIT};
 use rtk_labels::inventory::{
@@ -393,6 +394,38 @@ async fn withdrawal_stops_a_queued_derivative_grant_on_reconnect() {
         Outcome::CapabilityWithdrawn {
             id: "consent.manifest".parse().unwrap()
         }
+    );
+    client.close().await;
+}
+
+/// PRD §3.4 path 3 (b): endpoints refuse a device whose code the host serves, whoever invites it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "open: the admitting endpoint judges such a space as an ordinary sealed one"]
+async fn a_host_confidential_space_refuses_a_device_whose_code_the_host_serves() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 12_511, PrincipalKind::Human).await;
+    let serves = &pki.host_serves_code;
+    serves.store(true, std::sync::atomic::Ordering::Relaxed);
+    let browser = Member::enroll(&pki, 12_512, PrincipalKind::Human).await;
+    common::introduce(&alice, &browser).await;
+    let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let template = pki.template(SpaceTemplate::Team);
+    assert_eq!(
+        template.policy.min_label,
+        rtk_types::ConfidentialityLabel::HostConfidential
+    );
+    let space = alice
+        .endpoint
+        .create_space(template, SpaceKind::Group)
+        .await
+        .unwrap();
+    let offer = offer(&alice, &browser, space).await.unwrap();
+    let admitted = alice.endpoint.admit(offer).await;
+    assert_eq!(
+        admitted.map(|_| ()).map_err(|error| error.outcome()),
+        Err(Outcome::NotAdmitted)
     );
     client.close().await;
 }
