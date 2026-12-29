@@ -618,8 +618,16 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
 /// Exercise the server with a simulated second machine in the process tests.
 #[cfg(feature = "test-support")]
 pub async fn serve_fixture(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
-    serve_on(state, stop, |name| {
-        rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another"))
+    // The console signed the installation's real, pair-scoped mark. Simulate
+    // separation only for the client's independently scoped connection probe.
+    let machine = placement(&directory(state))?.pair.machine;
+    serve_on(state, stop, move |name| {
+        let mark = crate::second_device::host_mark(name);
+        if mark.machine == Some(machine) {
+            mark
+        } else {
+            rtk_identity::HostMark::new(name, Some(b"another"), Some(b"another"))
+        }
     })
     .await
 }
@@ -627,7 +635,7 @@ pub async fn serve_fixture(state: &Path, stop: impl Future<Output = ()>) -> Resu
 async fn serve_on(
     state: &Path,
     stop: impl Future<Output = ()>,
-    mark: fn(rtk_types::PrincipalId) -> rtk_identity::HostMark,
+    mark: impl Fn(rtk_types::PrincipalId) -> rtk_identity::HostMark + Clone + Send + Sync + 'static,
 ) -> Result<()> {
     let files = directory(state);
     let host: Host = load(&files.join(HOST), "remote custodian")?;
