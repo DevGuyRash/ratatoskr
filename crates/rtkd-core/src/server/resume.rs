@@ -17,6 +17,8 @@ pub struct Resumed {
     /// Scopes that are newer than the last heads the witnesses signed: only the journal vouches for
     /// them.
     pub unwitnessed: usize,
+    /// Spaces that stay closed, each with the first position the backup lacks.
+    pub closed_spaces: Vec<(rtk_types::SpaceId, rtk_types::Seq)>,
 }
 
 /// Make the copy that `layout` describes the server itself. The caller has a person's word that the
@@ -80,6 +82,7 @@ pub async fn resume(layout: &Layout) -> Result<Resumed> {
     Ok(Resumed {
         unknown_members,
         unwitnessed: report.unwitnessed.len(),
+        closed_spaces: report.closed_spaces,
     })
 }
 

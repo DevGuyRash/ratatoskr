@@ -48,7 +48,12 @@ where
     let scope = Scope::Space(query.space);
     shared.journals.settle(scope).await?;
     let journal = crate::endpoint_feeds::member_head(shared, query.space, caller).await?;
-    let (through, at) = crate::space::observe(shared, query.space, shared.now()).await?;
+    let crate::space::Observed { through, at, whole } =
+        crate::space::observe(shared, query.space, shared.now()).await?;
+    if !whole {
+        // No length is signed that some member knows to be too short (§19).
+        return Err(BrokerError::refused(Outcome::BrokerRecordRegressed));
+    }
     if query.after > journal.position {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
     }

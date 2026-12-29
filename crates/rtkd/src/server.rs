@@ -527,7 +527,7 @@ async fn resume(dir: &Path, original_is_gone: bool) -> Result<()> {
     let resumed = server::resume(&layout).await?;
     println!(
         "This is the server now. Its journals show that nothing is missing, so everybody who was removed stays removed.\n\
-         \nNot brought back: messages, attachments and new spaces from after the backup.{unwitnessed}{unknown}\n\
+         \nNot brought back: messages, attachments and new spaces from after the backup.{closed}{unwitnessed}{unknown}\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
          2. Compare the members and devices you removed in the last minutes before the loss with your own list, and repeat what is missing.\n\
@@ -535,6 +535,7 @@ async fn resume(dir: &Path, original_is_gone: bool) -> Result<()> {
          4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. A space in which somebody wrote after the backup stops, and its members start a new one.\n\
          5. Make a new backup now, and copy the heads again: rtkd server heads --dir {dir} --to PLACE",
         dir = dir.display(),
+        closed = closed(&resumed.closed_spaces),
         unwitnessed = match resumed.unwitnessed {
             0 => String::new(),
             count => format!(
@@ -549,6 +550,24 @@ async fn resume(dir: &Path, original_is_gone: bool) -> Result<()> {
         },
     );
     Ok(())
+}
+
+/// The spaces that the backup is too old for, and what is possible with them.
+fn closed(spaces: &[(rtk_types::SpaceId, rtk_types::Seq)]) -> String {
+    if spaces.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        "\n\nThese spaces can be read and take nothing new, because the journals name later positions in them than this backup holds, and members may hold the messages in between:",
+    );
+    for (space, missing) in spaces {
+        text.push_str(&format!(
+            "\n  {space}: message {} is the first one missing",
+            missing.0
+        ));
+    }
+    text.push_str("\nIf you have a newer backup, restore that one into another directory and use it instead of this server. If you have none, their members go on in a new space. All other spaces go on.");
+    text
 }
 
 fn local_connection(state: &Path, out: &Path) -> Result<()> {

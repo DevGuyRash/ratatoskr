@@ -9,7 +9,7 @@ use rtk_types::{EffectClass, Generation, Outcome, RequestId, SpaceId};
 
 on_both! {
     a_burn_can_follow_a_settlement_in_the_other_journal => settlement_before_burn;
-    e1_replay_cannot_skip_a_missing_reservation => missing_reservation;
+    a_missing_reservation_before_a_settlement_closes_the_space => missing_reservation;
     concurrent_attempts_cannot_consume_one_approval_twice => consume_once;
     approval_consumption_survives_a_crash_before_apply => crash_consumption;
     e1_settlement_and_consumption_have_one_winner => e1_contention;
@@ -366,19 +366,27 @@ async fn missing_reservation(env: Env) {
     let mut client = Client::connect(broker.addr, &env.ca, &id).await;
     let request = reserve(&mut client, &id, space).await;
     let operation = e1_settle(space, request, ApprovalDigest([7; 32]));
-    open_or_refusal::<rtk_broker::wire::BudgetSettled>(&client.call(&operation).await).unwrap();
+    let settled =
+        open_or_refusal::<rtk_broker::wire::BudgetSettled>(&client.call(&operation).await).unwrap();
     client.close().await;
     broker.stop().await;
 
     let broker = env
         .start_with(&restored, env.seed, Start::default(), None)
         .await;
-    assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
-    assert!(broker.report.failures.contains(&(
-        rtk_store::JournalKind::Evidence,
-        rtk_proto::Scope::Space(space),
-        rtk_store::RestoreFailure::HashChainGap
-    )));
+    // Only this space stops: some member may hold the reservation the primary lacks.
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    let missing = settled.seq.0 - 1;
+    assert_eq!(
+        broker.report.closed_spaces,
+        [(space, rtk_types::Seq(missing))]
+    );
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    assert_eq!(
+        refused(&client.call(&operation).await),
+        Outcome::BrokerRecordRegressed
+    );
+    client.close().await;
     broker.stop().await;
 }
 

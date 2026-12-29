@@ -139,6 +139,15 @@ pub(crate) async fn apply(
     }
     let seq = send.item.seq;
     let before = crate::journal::replay_state(tx, seq, slots).await?;
+    if before.gap.is_some() {
+        // The close still stands. Its record would lie behind the gap, where no reader gets.
+        let state = crate::space::merge_replay_state(before, send.next, seq)?;
+        tx.put_sequenced(Registers, space_state_key(), state)
+            .await?;
+        return tx
+            .put_sequenced(Registers, key(), store_encode(&send.closed)?)
+            .await;
+    }
     if before.next_seq != seq {
         return Err(rtk_store::StoreError::EvidenceGap);
     }
