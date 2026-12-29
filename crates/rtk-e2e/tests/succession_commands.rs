@@ -2023,6 +2023,17 @@ async fn fresh_journey(env: Env, loss: Loss) {
         .unwrap();
     let mut altered: rtk_broker::succession::fresh::Ballot =
         rtk_codec::from_slice(&encoded).unwrap();
+    if !team && !offline {
+        let mut stripped = altered.clone();
+        assert!(stripped.vote.retirement.take().is_some());
+        let first = data_encoding::BASE64.encode(&rtk_codec::to_vec(&stripped).unwrap());
+        let rejected = recovery_step(
+            &a,
+            json!({"step":"certify","offer":offer["offer"],"ballots":[first, votes[1]]}),
+        )
+        .await;
+        assert_eq!(rejected["outcome"], "policy-denied", "{rejected}");
+    }
     altered.rules[0] ^= 1;
     changed[0] = json!(data_encoding::BASE64.encode(&rtk_codec::to_vec(&altered).unwrap()));
     let rejected = recovery_step(
