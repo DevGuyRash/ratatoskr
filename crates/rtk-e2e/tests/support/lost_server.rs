@@ -193,6 +193,11 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     // Its sender stays away after the loss, so no new send can reuse a position.
     let (sender, sender_daemon, sender_id) = old.enroll_agent();
     let shortened = open_direct(&erin, &sender_id);
+    // The sender did not open it, and may not have it yet.
+    sender.wait_for(&["space", "list"], |spaces| {
+        let mut items = spaces["items"].as_array()?.iter();
+        items.any(|item| item["space"] == shortened).then_some(())
+    });
     say(&sender, &shortened, "kept prefix");
     hears_once(&erin, "kept prefix");
     let kept = found(&erin, "kept prefix")[0]["message"]["seq"]
