@@ -2889,6 +2889,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     crate::label_state::advance(ctx, space)?;
     // The space's locator key exists from its creation; members receive it on admission.
     crate::ops::initial_locator_key(ctx, space)?;
+    crate::governance::share_restrictions(ctx, space)?;
     tracing::info!(target: "rtk_sdk", "created a space");
     Ok(space)
 }
@@ -5689,7 +5690,9 @@ pub(crate) fn commit_accepted(
             &removes,
         )?;
         if let (Some(mut welcome), [newcomer]) = (release, adds.as_slice()) {
-            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer)?;
+            let room = crate::identity_card::MAX_WELCOME
+                .saturating_sub(rtk_codec::to_vec(&welcome)?.len());
+            welcome.state = crate::newcomer::handoff(ctx, space, seq, *newcomer, room)?;
             if rtk_codec::to_vec(&welcome)?.len() > crate::identity_card::MAX_WELCOME {
                 return Err(crate::identity_card::TOO_LARGE.into());
             }
@@ -5700,7 +5703,6 @@ pub(crate) fn commit_accepted(
         // The newcomer gets the space's current locator key, so locators made from now on
         // resolve for it too (§6.12).
         crate::ops::redistribute_locator_key(ctx, space)?;
-        crate::governance::share_restrictions(ctx, space)?;
         // And every withdrawal this member holds, which it may have applied before the
         // newcomer could read the space (§23.4).
         crate::withdrawal::republish(ctx, space)?;
@@ -5950,9 +5952,6 @@ pub(crate) fn record_commit(
         let at = (seq, admitted_at);
         let removes = &summary.removes;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
-        if !adds.is_empty() {
-            crate::governance::share_restrictions(ctx, space)?;
-        }
         if !adds.is_empty() && record.policy.kind == SpaceKind::Solo {
             crate::reputation::pass_on(ctx, space)?;
         }
