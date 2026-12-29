@@ -2251,7 +2251,7 @@ async fn start_talking() {
     carol.narrow_consent(pki, vec![asks], &kept).await;
     let carols = Daemon::start_for(&r.base, carol, r.base.c.clone()).await;
     let carols_worker = BridgeWorker::start(carols.context.clone());
-    let other = "+15550100066";
+    let other = caller;
     let ask = format!("talk {}", world::CAROL_HANDLE);
     let ask = r
         .fake
@@ -2295,7 +2295,17 @@ async fn start_talking() {
     })
     .await;
     writes(&carols, theirs, "Carol here").await;
-    awaited("the other caller to read it", texted(other, "Carol here")).await;
+    awaited("the same caller to read it", texted(other, "Carol here")).await;
+    // Both pairs are open on this number. Refuse before queuing any text.
+    let ambiguous = r.fake.text_message(
+        &r.url,
+        "TALK4",
+        caller,
+        "which conversation?",
+        &[],
+        seconds(),
+    );
+    assert_eq!(r.delivers(&ambiguous).await, 403);
     // She takes it back, and what she writes afterwards does not reach the phone.
     let version = completed(
         carols
@@ -2348,6 +2358,24 @@ async fn start_talking() {
         .text_message(&r.url, "MSG1", PHONE, "still me", &[], seconds());
     assert_eq!(r.delivers(&there).await, 200);
     r.hears("still me").await;
+    for space in [pair, theirs] {
+        for row in r.base.member.endpoint.history(space).await.unwrap() {
+            if row.kind == rtk_types::Kind::External {
+                let view = r
+                    .base
+                    .member
+                    .endpoint
+                    .visible_message(row.message)
+                    .await
+                    .unwrap();
+                if let rtk_proto::Payload::External(data) = view.payload {
+                    assert!(
+                        !String::from_utf8_lossy(&data.content).contains("which conversation?")
+                    );
+                }
+            }
+        }
+    }
     r.close().await;
 }
 

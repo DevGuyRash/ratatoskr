@@ -182,6 +182,56 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
     assert_eq!(to_dan["channel"], "U-dan");
 }
 
+/// Neither the registration reading the connection nor the first pair gets priority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_pairs_for_one_platform_account_refuse_an_unqualified_reply() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    let mirror = s.adopted().await;
+    let mut readers = vec![mirror];
+    for counterpart in [s.bob.principal, s.carol.principal] {
+        let pair = s
+            .bridge
+            .start_talking(
+                &readers[0],
+                dan(),
+                counterpart,
+                s.world.pki.template(SpaceTemplate::Team),
+                false,
+            )
+            .await
+            .unwrap();
+        readers.push(
+            s.bridge
+                .registration(pair.registration.unwrap())
+                .await
+                .unwrap(),
+        );
+    }
+    assert_ne!(readers[1].config().space, readers[2].config().space);
+    for (index, reader) in readers.iter().enumerate() {
+        let id = format!("ambiguous-{index}");
+        let event = s
+            .slack_event(&id, "U-dan", "U-dan", &id, "private reply")
+            .await;
+        let outcome = s
+            .bridge
+            .ingest_event(reader, Inbound::Event(event), &NoFiles, &*s.m)
+            .await;
+        assert_eq!(outcome.unwrap_err().outcome(), Outcome::TargetMismatch);
+        for pair in &readers[1..] {
+            assert!(
+                s.member
+                    .endpoint
+                    .ingest_receipt(pair.config().id, id.clone())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
 /// Bob, who lets the bridge of `pair` carry what he says, writes `text` there.
 async fn writes_to_dan(s: &Scenario, pair: &rtk_bridges::registration::Registration, text: &str) {
     let candidate = rtk_sdk::BridgeCandidate {

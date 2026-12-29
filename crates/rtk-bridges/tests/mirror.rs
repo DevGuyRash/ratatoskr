@@ -251,6 +251,41 @@ async fn a_secret_crosses_only_as_the_fixed_placeholder_and_a_locator() {
             .any(|row| row.message.seq == seq)
     })
     .await;
+    let endpoint = &s.member.endpoint;
+    let message = endpoint
+        .history(s.space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|row| row.message.seq == seq)
+        .unwrap()
+        .message;
+    assert_eq!(
+        endpoint.message_facts(message).await.unwrap().kind,
+        rtk_types::Kind::Secret
+    );
+    let exported = endpoint
+        .bridge_message(message)
+        .await
+        .err()
+        .map(|e| e.outcome());
+    let visible = endpoint
+        .visible_message(message)
+        .await
+        .err()
+        .map(|e| e.outcome());
+    assert_eq!(
+        (exported, visible),
+        (
+            Some(rtk_types::Outcome::NotVisible),
+            Some(rtk_types::Outcome::NotVisible)
+        )
+    );
+    // A native member still gets the handle.
+    assert!(
+        matches!(s.bob.endpoint.visible_message(message).await.unwrap().payload,
+        rtk_proto::Payload::Secret(secret) if secret.handle.id() == SecretHandleId::from_bytes([19; 16]))
+    );
     let report = s.bridge.mirror_pass(&registration).await.unwrap();
     assert_eq!((report.posted, report.withheld), (0, 1), "{report:?}");
     // The fixed words and where the message is, and nothing else of the secret: not its envelope,
