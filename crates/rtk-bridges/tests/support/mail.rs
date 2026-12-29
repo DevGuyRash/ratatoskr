@@ -21,6 +21,14 @@ pub fn recipient_with(
     rng: &mut rtk_crypto::SeededRng,
     subkeys: Vec<KeyType>,
 ) -> pgp::composed::SignedSecretKey {
+    recipient_key(rng, KeyType::Ed25519Legacy, subkeys)
+}
+
+pub fn recipient_key(
+    rng: &mut rtk_crypto::SeededRng,
+    primary: KeyType,
+    subkeys: Vec<KeyType>,
+) -> pgp::composed::SignedSecretKey {
     use pgp::composed::{EncryptionCaps, SecretKeyParamsBuilder, SubkeyParamsBuilder};
     let subkeys = subkeys
         .into_iter()
@@ -33,7 +41,7 @@ pub fn recipient_with(
         })
         .collect::<Vec<_>>();
     SecretKeyParamsBuilder::default()
-        .key_type(KeyType::Ed25519Legacy)
+        .key_type(primary)
         .can_certify(true)
         .can_sign(true)
         .primary_user_id("Human <human@example.test>".into())

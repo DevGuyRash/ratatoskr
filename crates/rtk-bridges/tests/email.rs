@@ -426,3 +426,146 @@ fn mail_is_encrypted_only_to_keys_on_the_encryption_list() {
         );
     }
 }
+
+#[cfg(feature = "openpgp")]
+fn deliver_to_first_subkey(secret: &pgp::composed::SignedSecretKey, armored: &str) {
+    use pgp::{
+        composed::Message,
+        types::{KeyDetails, Password},
+    };
+    use rtk_bridges::email::{BoundEncryptionKey, protect};
+    let now = rtk_types::Timestamp::from_millis(5000);
+    let primary = secret.primary_key.fingerprint().as_bytes().to_vec();
+    let until = rtk_types::Timestamp::from_millis(10000);
+    let binding = rtk_sdk::MailEncryptionBinding {
+        principal: rtk_types::PrincipalId::from_bytes([5; 16]),
+        fingerprint: rtk_proto::KeyMaterial::OpenPgp {
+            fingerprint: primary.clone(),
+            primary,
+        }
+        .id()
+        .unwrap()
+        .0
+        .to_vec(),
+        expires_at: Some(until),
+    };
+    let fingerprint = secret.secret_subkeys[0].key.fingerprint();
+    let mut rng = rtk_crypto::SeededRng::from_u64(42);
+    for key in [
+        BoundEncryptionKey::parse(armored, fingerprint.as_bytes(), binding.principal, until)
+            .unwrap(),
+        BoundEncryptionKey::from_binding(armored, &binding, now).unwrap(),
+    ] {
+        let mail = protect(
+            "bridge@example.test",
+            "human@example.test",
+            "Thu, 9 Oct 2026 00:00:00 +0000",
+            "Private",
+            "message",
+            &[],
+            &key,
+            now,
+            &mut rng,
+            None,
+        )
+        .unwrap();
+        let wire = std::str::from_utf8(mail.bytes()).unwrap();
+        let start = wire.find("-----BEGIN PGP MESSAGE-----").unwrap();
+        let end =
+            wire.find("-----END PGP MESSAGE-----").unwrap() + "-----END PGP MESSAGE-----".len();
+        let (message, _) =
+            Message::from_armor(std::io::BufReader::new(&wire.as_bytes()[start..end])).unwrap();
+        let mut clear = message.decrypt(&Password::empty(), secret).unwrap();
+        let body = String::from_utf8(clear.as_data_vec().unwrap()).unwrap();
+        assert!(body.contains(&data_encoding::BASE64.encode(b"Private")));
+    }
+}
+
+#[cfg(feature = "openpgp")]
+#[test]
+fn unknown_subkey_after_a_usable_recipient_keeps_its_binding_separate() {
+    use pgp::ser::Serialize;
+    let mut rng = rtk_crypto::SeededRng::from_u64(21);
+    let secret = mail::recipient_with_two_encryption_subkeys(&mut rng);
+    let mut public = secret.to_public_key();
+    let last = public.public_subkeys.pop().unwrap();
+    let mut bytes = public.to_bytes().unwrap();
+    let mut extra = last.to_bytes().unwrap();
+    // New-format header with one length octet, followed by the v4 version.
+    assert_eq!(extra[0], 0xce);
+    assert_eq!(extra[2], 4);
+    extra[2] = 5;
+    bytes.extend(extra);
+    let armored = format!(
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n-----END PGP PUBLIC KEY BLOCK-----\n",
+        data_encoding::BASE64.encode(&bytes)
+    );
+    deliver_to_first_subkey(&secret, &armored);
+}
+
+#[cfg(feature = "openpgp")]
+#[test]
+fn third_party_p256_certification_neither_blocks_mail_nor_replaces_self_certification() {
+    use pgp::{
+        composed::KeyType,
+        crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm},
+        packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData},
+        types::{KeyDetails, Password, Tag, Timestamp},
+    };
+    let mut rng = rtk_crypto::SeededRng::from_u64(22);
+    let other = mail::recipient_key(&mut rng, KeyType::ECDSA(ECCCurve::P256), vec![]);
+    let issuer = &other.primary_key;
+    for kind in [
+        KeyType::ECDSA(ECCCurve::P384),
+        KeyType::ECDSA(ECCCurve::P521),
+        KeyType::Ed25519Legacy,
+    ] {
+        let secret = mail::recipient_key(
+            &mut rng,
+            kind,
+            vec![KeyType::ECDH(ECCCurve::Curve25519Legacy)],
+        );
+        let mut public = secret.to_public_key();
+        let user = &mut public.details.users[0];
+        let mut config = SignatureConfig::v4(
+            SignatureType::CertPositive,
+            issuer.algorithm(),
+            HashAlgorithm::Sha256,
+        );
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(issuer.fingerprint())).unwrap(),
+        ];
+        let sig = config
+            .sign_certification_third_party(
+                issuer,
+                &Password::empty(),
+                &public.primary_key,
+                Tag::UserId,
+                &user.id,
+            )
+            .unwrap();
+        sig.verify_third_party_certification(
+            &public.primary_key,
+            issuer.public_key(),
+            Tag::UserId,
+            &user.id,
+        )
+        .unwrap();
+        user.signatures.push(sig);
+        let armored = public.to_armored_string(Default::default()).unwrap();
+        let cert = rtk_crypto::OpenPgpCert::from_armored(&armored).unwrap();
+        cert.signing_key_expiry(&cert.fingerprint()).unwrap();
+        deliver_to_first_subkey(&secret, &armored);
+        public.details.users[0].signatures.remove(0);
+        assert!(
+            rtk_bridges::email::BoundEncryptionKey::parse(
+                &public.to_armored_string(Default::default()).unwrap(),
+                public.public_subkeys[0].key.fingerprint().as_bytes(),
+                rtk_types::PrincipalId::from_bytes([5; 16]),
+                rtk_types::Timestamp::from_millis(10000),
+            )
+            .is_err()
+        );
+    }
+}
