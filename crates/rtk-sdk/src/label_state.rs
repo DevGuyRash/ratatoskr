@@ -754,22 +754,23 @@ pub(crate) fn ledger(
     };
     for (index, event) in events.into_iter().enumerate() {
         let position = Seq(index as u64 + 1);
-        let link = match &event {
-            EvidenceEvent::Attempt(attempt) => attempt
-                .disclosure()
-                .filter(|intent| {
-                    matches!(intent.statement.path, rtk_proto::DisclosurePath::Link(_))
-                })
-                .and_then(|intent| links.bindings.get(&intent.statement.ledger_id)),
+        use rtk_labels::ledger::ExportedObjectId;
+        let object = match &event {
+            EvidenceEvent::Attempt(attempt) => match attempt.disclosure().map(|d| &d.statement) {
+                Some(d) if matches!(d.path, rtk_proto::DisclosurePath::Link(_)) => links
+                    .bindings
+                    .get(&d.ledger_id)
+                    .copied()
+                    .map(ExportedObjectId::Link),
+                Some(d) => crate::effect::source::binding(tx, d)?,
+                None => None,
+            },
             _ => None,
         };
-        match (event, link) {
-            (EvidenceEvent::Attempt(attempt), Some(link)) => ledger.replay_for_exported_object(
-                *attempt,
-                rtk_labels::ledger::ExportedObjectId::Link(*link),
-                position,
-                &mut history,
-            ),
+        match (event, object) {
+            (EvidenceEvent::Attempt(attempt), Some(object)) => {
+                ledger.replay_for_exported_object(*attempt, object, position, &mut history)
+            }
             (event, _) => ledger.replay(event, position, &mut history),
         }
         .map_err(refused)?;

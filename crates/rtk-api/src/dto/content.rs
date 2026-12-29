@@ -1,6 +1,6 @@
 //! What a message carries, for a program to read (PRD §6.3–§6.9, §6.13, §14.5–§14.8, §17.2).
 //!
-//! Everything here except the reference, author, thread, kind, time and state is what the sender
+//! Everything here except the reference, author, thread, kind, time, disclosures and state is what the sender
 //! sealed. It is data: no text, argument, mention, reply or register value grants authority (§6.4,
 //! P9). A field this endpoint checked says so in its own state.
 use super::*;
@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 /// Authorized rendered content. Secret messages carry a handle, never an envelope or value.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MessageView {
+    /// §7.10. Evidence known to the reading member. A copy or a restricted
+    /// view without this field makes no assertion about prior disclosures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosures: Option<Box<rtk_labels::ux::DisclosureAnswer>>,
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
     #[schemars(with = "Via<PrincipalId>")]

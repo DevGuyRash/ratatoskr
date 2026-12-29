@@ -55,6 +55,7 @@ use crate::space;
 use crate::store::kind;
 
 mod settlement;
+pub(crate) mod source;
 pub use settlement::Shown;
 pub(crate) use settlement::{EXTENSION_TARGET_CONTROL, receive_extension_target};
 
@@ -1007,6 +1008,9 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| {
                 persist_log(ctx, &mut saved)?;
+                if saved.outcome_acked {
+                    source::queue(ctx, &saved)?;
+                }
                 Ok(saved.revision)
             })
             .await?;
@@ -3132,6 +3136,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                 crate::approval::consume(ctx.tx, &approvals, space, request)?;
                 if let Some(intent) = &saved.disclosure {
                     record_disclosure(ctx, intent)?;
+                    source::queue(ctx, &saved)?;
                 }
                 Ok(saved.revision)
             })
@@ -4198,6 +4203,9 @@ pub(crate) fn receive_disclosure(
     sender: rtk_types::PrincipalId,
     bytes: &[u8],
 ) -> Result<()> {
+    if let Ok(copy) = rtk_codec::from_slice::<source::Copy>(bytes) {
+        return source::receive(ctx, space, sender, copy);
+    }
     // A standalone disclosure has no request whose claim can authenticate
     // a separate attempt control. Verify the pair before recording either half.
     if let Ok(event) = rtk_codec::from_slice::<rtk_proto::AttemptEvent>(bytes) {

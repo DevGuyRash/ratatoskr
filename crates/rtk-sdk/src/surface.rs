@@ -126,7 +126,7 @@ impl Endpoint {
             let mentions = mentions(&view, |target| {
                 crate::mention::held_result(ctx.tx, message, target)
             })?;
-            held_view(ctx, &held, view, mentions).map(Ok)
+            member_view(ctx, &held, view, mentions).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -158,6 +158,7 @@ impl Endpoint {
     pub fn archived_view(&self, held: HistoricalMessage) -> Result<MessageView> {
         let content = content(&self.inner.registry, None, held.body.payload)?;
         Ok(MessageView {
+            disclosures: None,
             message: held.message,
             author: held.author,
             on_behalf_of: held.on_behalf_of,
@@ -200,6 +201,7 @@ impl Endpoint {
         let kind = message.payload.kind();
         let content = content(&self.inner.registry, None, message.payload)?;
         Ok(MessageView {
+            disclosures: None,
             message: message.message,
             author: message.author,
             on_behalf_of: message.on_behalf_of,
@@ -300,7 +302,7 @@ pub(crate) fn local_view(
     let mentions = mentions(&view, |target| {
         crate::mention::held_result(ctx.tx, message, target)
     })?;
-    held_view(ctx, &held, view, mentions).map(Ok)
+    member_view(ctx, &held, view, mentions).map(Ok)
 }
 
 /// The mentions of a view, each with the result `resolve` gives its target.
@@ -326,6 +328,19 @@ pub(crate) fn mentions(
 }
 
 /// The full view of a held message whose content the caller may show.
+fn member_view(
+    ctx: &Ctx<'_>,
+    held: &MessageRecord,
+    view: SealedBodyView,
+    mentions: Vec<MentionView>,
+) -> Result<MessageView> {
+    let mut rendered = held_view(ctx, held, view, mentions)?;
+    if ctx.delegate.is_none() {
+        rendered.disclosures = Some(Box::new(crate::security_answers::disclosures(ctx, held)?));
+    }
+    Ok(rendered)
+}
+
 pub(crate) fn held_view(
     ctx: &Ctx<'_>,
     held: &MessageRecord,
@@ -446,6 +461,7 @@ fn withheld(
     let header = &held.header.statement;
     let space = crate::space::load(ctx.tx, header.space)?;
     Ok(MessageView {
+        disclosures: None,
         message: held.reference(),
         author: held.sender,
         on_behalf_of: crate::delegate::writer(ctx, header)?,

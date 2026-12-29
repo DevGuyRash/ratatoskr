@@ -180,3 +180,30 @@ pub(crate) fn count(
     }
     Ok(())
 }
+
+/// Resolve only names the space itself declared. The sink URL stays out of a message view.
+pub(crate) fn recipient(ctx: &Ctx<'_>, space: SpaceId, id: RegistrationId) -> Result<String> {
+    if let Some(held) = crate::bridge_approval::held(ctx.tx, space)?.get(&id) {
+        return Ok(format!("{} bridge {id}", held.attachment.platform));
+    }
+    if let Some(row) = rows(ctx, space)?.into_iter().find(|r| r.id == id) {
+        for signed in crate::egress::declarations(ctx, space)? {
+            let d = signed.declaration();
+            if d.device != row.device {
+                continue;
+            }
+            if let Some(destination) = d
+                .destinations
+                .iter()
+                .find(|dest| dest.id == row.destination)
+            {
+                return Ok(if row.notify {
+                    format!("{} registration {id}", destination.name)
+                } else {
+                    destination.name.clone()
+                });
+            }
+        }
+    }
+    Ok(format!("registration {id}"))
+}

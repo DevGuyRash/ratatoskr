@@ -575,6 +575,8 @@ Three things concern whoever runs the installation:
 
 ## Check where a message went
 
+Read the `disclosures` field on a message for the endpoint's declarations, broker observations and limits. A link's revocation stops future use. It cannot undo an earlier redemption. For the retained details of a single entry use `rtk explain disclosure LEDGER_ID`. An archive, link snapshot or restricted view may lack current evidence.
+
 Run `rtk security disclosures "$MESSAGE"` with the JSON message reference. A possible exposure means the endpoint prepared to release the content. A crash or a lost acknowledgment can leave that record even if nobody received it.
 
 A broker observation of a link redemption gives the time and coarse IP class. It cannot tell you whether the reader decrypted the content. `rtk explain link LINK_ID` also shows fetch and redemption totals and the latest page of signed receipts. A ping reports activity that may span several messages. Look in the space inventory for 2xx responses the broker observed. Those responses say nothing about later use by the sink.

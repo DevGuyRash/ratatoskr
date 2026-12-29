@@ -248,43 +248,14 @@ impl Endpoint {
                         {
                             return Err(Outcome::NotFound.into());
                         }
-                        let outcome: Option<rtk_proto::Signed<rtk_proto::OutcomeRecord>> =
-                            ctx.tx.get(
-                                crate::evidence::OUTCOME,
-                                &crate::evidence::outcome_key(
-                                    record.space,
-                                    intent.statement.attempt_id,
-                                ),
-                            )?;
-                        if let Some(outcome) = &outcome {
-                            outcome
-                                .verify(
-                                    &crate::evidence::historical_signer(
-                                        ctx,
-                                        outcome.statement.executor,
-                                        outcome,
-                                    )
-                                    .map_err(|_| {
-                                        crate::store::corrupt("disclosure outcome signer")
-                                    })?,
-                                )
-                                .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
-                        }
-                        let state = match outcome.as_ref().map(|record| record.statement.status) {
-                            Some(rtk_proto::OutcomeStatus::Done) => {
-                                rtk_proto::DisclosureState::Acknowledged
-                            }
-                            Some(rtk_proto::OutcomeStatus::FailedDefinite) => {
-                                rtk_proto::DisclosureState::Rejected
-                            }
-                            _ => rtk_proto::DisclosureState::Possible,
+                        let (ledger, _) = crate::label_state::ledger(ctx.tx, record.space)?;
+                        let Some(entry) = ledger.entry(id) else {
+                            continue;
                         };
-                        found = Some(Item::Disclosure(DisclosureReport {
-                            intent: intent.statement,
-                            state,
-                            destination: rtk_labels::DetailView::Reduced,
-                            revoked_at: None,
-                        }));
+                        let detail = crate::ledger_retention::detail(ctx, record.space, id)?;
+                        found = Some(Item::Disclosure(DisclosureReport::from_entry(
+                            entry, detail,
+                        )));
                     }
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }

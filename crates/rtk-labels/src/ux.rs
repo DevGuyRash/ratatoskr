@@ -293,6 +293,15 @@ impl DisclosureAnswer {
                 line.state
             ));
         }
+        for line in &self.declared {
+            if let Some(end) = line.revoked_at {
+                lines.push(format!(
+                    "{} was revoked at {}. Earlier copies may remain.",
+                    line.path,
+                    when(end)
+                ));
+            }
+        }
         if lines.is_empty() {
             lines.push(
                 "The ledger here records nothing that took this message out of the group.".into(),
