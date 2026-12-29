@@ -5,6 +5,8 @@
 //! survives a restart at every step, and ends for everybody when it is revoked.
 
 mod common;
+#[path = "common/join_runtime.rs"]
+mod join_runtime;
 #[path = "common/join_links.rs"]
 mod parties;
 #[path = "common/world.rs"]
@@ -22,8 +24,41 @@ use rtk_types::{
 };
 use world::*;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stranger_joins_by_link_after_the_code_is_compared_and_sends_only_where_the_link_says() {
+#[test]
+fn a_creator_can_reply_to_the_only_guest_without_treating_it_as_a_verifier() {
+    join_runtime::on_stack(creator_and_guest);
+}
+
+async fn creator_and_guest() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let host = &world.alice.endpoint;
+    let main = host.space_info(space).await.unwrap().main_thread;
+    let (guest, client) = stranger(&world, 313).await;
+    let (link, url) = create(&world, request(&world, space, &[main], true)).await;
+    admit(&world, link, &url, &guest, &client).await;
+    hears(&world.alice, &guest, &client, text(space, main, "hello")).await;
+    hears(
+        &guest,
+        &world.alice,
+        &world.client,
+        text(space, main, "welcome"),
+    )
+    .await;
+    assert!(!matches!(
+        host.peer_verification(space).await.unwrap(),
+        rtk_kt::VerificationState::Verified { .. }
+    ));
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[test]
+fn a_stranger_joins_by_link_after_the_code_is_compared_and_sends_only_where_the_link_says() {
+    join_runtime::on_stack(guest_permissions);
+}
+
+async fn guest_permissions() {
     let world = world().await;
     let (space, thread, bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 313).await;
@@ -102,8 +137,12 @@ async fn a_stranger_joins_by_link_after_the_code_is_compared_and_sends_only_wher
 /// An agent nobody decided anything for yet accepts, by the release's own consent rules, whom a
 /// member of its org may invite (§12.9, §25 F3). Whoever made a link it redeemed is one, although
 /// the invitation that answers it names nobody's rights.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_agent_under_the_release_consent_joins_by_a_link_of_its_own_org() {
+#[test]
+fn an_agent_under_the_release_consent_joins_by_a_link_of_its_own_org() {
+    join_runtime::on_stack(agent_consent);
+}
+
+async fn agent_consent() {
     let world = world().await;
     let (space, thread, bob, bob_client) = room(&world).await;
     let carol = Member::enroll_undecided(
@@ -133,8 +172,12 @@ async fn an_agent_under_the_release_consent_joins_by_a_link_of_its_own_org() {
 
 /// The Add went through, and the guest was away before it read its Welcome. It is a member by then,
 /// so it comes in when it is back, also after the link's end and that of its consent (§4.3, §13.8).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_guest_that_was_away_comes_in_after_the_links_end() {
+#[test]
+fn a_guest_that_was_away_comes_in_after_the_links_end() {
+    join_runtime::on_stack(offline_guest);
+}
+
+async fn offline_guest() {
     let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
@@ -182,8 +225,12 @@ async fn a_guest_that_was_away_comes_in_after_the_links_end() {
 
 /// Two people redeem one single-use link. The first holds it, the second gets the uniform
 /// not-found, and is let in once the creator refused the first, who stays out.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_single_use_link_is_held_by_one_redeemer_until_its_creator_decides() {
+#[test]
+fn a_single_use_link_is_held_by_one_redeemer_until_its_creator_decides() {
+    join_runtime::on_stack(exclusive_redemption);
+}
+
+async fn exclusive_redemption() {
     let clock = common::OffClock::default();
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
@@ -283,8 +330,12 @@ async fn gives_up_at_the_deadline(
 
 /// Both sides are restarted after every step of an approved join, and it still ends with one
 /// guest.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
+#[test]
+fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
+    join_runtime::on_stack(restart_join);
+}
+
+async fn restart_join() {
     let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
@@ -350,8 +401,12 @@ async fn an_approved_join_survives_a_restart_of_either_side_at_every_step() {
 
 /// A device whose sessions come too fast for the broker is told that, and gets the next one once its
 /// minute is over (§15.2).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_device_that_connects_too_often_is_told_so_and_comes_in_later() {
+#[test]
+fn a_device_that_connects_too_often_is_told_so_and_comes_in_later() {
+    join_runtime::on_stack(rate_limited_join);
+}
+
+async fn rate_limited_join() {
     let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
@@ -384,8 +439,12 @@ async fn a_device_that_connects_too_often_is_told_so_and_comes_in_later() {
 /// A link without approval makes the space open-sealed at every member while it is live, and for
 /// as long as a guest that came by it stays. It admits as many as it says. Revoking it keeps the
 /// guests, and with `remove` it takes them out.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_link_for_several_without_approval_opens_the_label_until_it_and_its_guests_are_gone() {
+#[test]
+fn a_link_for_several_without_approval_opens_the_label_until_it_and_its_guests_are_gone() {
+    join_runtime::on_stack(open_label);
+}
+
+async fn open_label() {
     let world = world().await;
     let (space, thread, bob, bob_client) = open_room(&world).await;
     let alice = &world.alice.endpoint;
@@ -456,8 +515,12 @@ async fn a_link_for_several_without_approval_opens_the_label_until_it_and_its_gu
 
 /// Revoked, a link admits nobody: not a device that already redeemed it, nor one that holds its
 /// opened ticket, and it cannot be declared again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_revoked_link_admits_nobody_not_even_who_redeemed_it_before() {
+#[test]
+fn a_revoked_link_admits_nobody_not_even_who_redeemed_it_before() {
+    join_runtime::on_stack(revoked_link);
+}
+
+async fn revoked_link() {
     let clock = common::OffClock::default();
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
@@ -493,8 +556,12 @@ async fn a_revoked_link_admits_nobody_not_even_who_redeemed_it_before() {
     shutdown(world).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn revocation_before_the_first_poll_answers_the_reserved_device() {
+#[test]
+fn revocation_before_the_first_poll_answers_the_reserved_device() {
+    join_runtime::on_stack(revoke_before_poll);
+}
+
+async fn revoke_before_poll() {
     let world = world().await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (carol, client) = stranger(&world, 355).await;
@@ -515,8 +582,12 @@ async fn revocation_before_the_first_poll_answers_the_reserved_device() {
 }
 
 /// The refusals of §13.6 and §13.8 that concern join links, before anything exists.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_join_link_the_policy_does_not_allow_is_refused_before_anything_exists() {
+#[test]
+fn a_join_link_the_policy_does_not_allow_is_refused_before_anything_exists() {
+    join_runtime::on_stack(disallowed_link);
+}
+
+async fn disallowed_link() {
     let world = world().await;
     let (space, thread, bob, bob_client) = room(&world).await;
     let refusal = async |by: &Endpoint, change: fn(&mut LinkCreate)| {
@@ -549,8 +620,12 @@ async fn a_join_link_the_policy_does_not_allow_is_refused_before_anything_exists
 /// A link enrolls a new principal in its creator's org (§4.2): the device that redeems it shows a
 /// code, the creator compares it, and the approval reaches that device through the link and
 /// nobody else. The new principal is in no space.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
+#[test]
+fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
+    join_runtime::on_stack(enroll_by_code);
+}
+
+async fn enroll_by_code() {
     let world = world().await;
     let space = bare_space(&world).await;
     let alice = &world.alice.endpoint;
@@ -582,7 +657,7 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
         .redeem_enrollment_link(link, *presentation)
         .await
         .unwrap();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     assert!(answer.is_none(), "its creator has not decided");
     alice.drive_pending_joins(&world.client).await.unwrap();
     let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
@@ -627,7 +702,7 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
     drop(device);
     let (store, config) = new(362);
     let device = Endpoint::open(store, config).await.unwrap();
-    let approval = device.enrollment_link_answer(link, &network).await.unwrap();
+    let approval = enrollment_answer(&device, link, &network).await;
     let Some(rtk_sdk::LinkAnswer::Approval(approval)) = approval else {
         panic!("the identity its creator made")
     };
@@ -665,8 +740,12 @@ enum TicketBox {
 /// The code cannot be gone around (§13.5): the ticket in the box opens nothing when it is carried to
 /// the creator as one handed over by hand, whoever does that. The link still enrolls the device whose
 /// code was compared.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_ticket_behind_a_link_is_not_redeemed_past_the_code() {
+#[test]
+fn the_ticket_behind_a_link_is_not_redeemed_past_the_code() {
+    join_runtime::on_stack(ticket_code_limit);
+}
+
+async fn ticket_code_limit() {
     let world = world().await;
     let space = bare_space(&world).await;
     let alice = &world.alice.endpoint;
@@ -703,7 +782,7 @@ async fn the_ticket_behind_a_link_is_not_redeemed_past_the_code() {
     let device = new_device(&world, 472).await;
     let (principal, seen) = redeem_enrollment(&world, &device, &url).await;
     let network = world.holder();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     assert!(answer.is_none());
     alice.drive_pending_joins(&world.client).await.unwrap();
     let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
@@ -718,8 +797,12 @@ async fn the_ticket_behind_a_link_is_not_redeemed_past_the_code() {
 
 /// Whoever found the URL can redeem it as somebody they made up. The creator keeps nothing about
 /// that and asks its human nothing, and the use is free again for a device that proves who it is.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_made_up_redeemer_leaves_nothing_behind() {
+#[test]
+fn a_made_up_redeemer_leaves_nothing_behind() {
+    join_runtime::on_stack(unknown_redeemer);
+}
+
+async fn unknown_redeemer() {
     let world = world().await;
     let (space, thread, _bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 491).await;
@@ -817,8 +900,12 @@ async fn a_guest_counts_once_among_those_being_admitted() {
 
 /// A guest that was removed does not come back by itself through a link that still admits others
 /// without asking (§13.8), and is not told that it is in.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_removed_guest_does_not_come_back_by_the_same_link() {
+#[test]
+fn a_removed_guest_does_not_come_back_by_the_same_link() {
+    join_runtime::on_stack(removed_guest);
+}
+
+async fn removed_guest() {
     let world = world().await;
     let (space, thread, bob, bob_client) = open_room(&world).await;
     let (carol, carol_client) = stranger(&world, 481).await;
@@ -856,8 +943,12 @@ async fn a_removed_guest_does_not_come_back_by_the_same_link() {
 /// A guest whose client was changed to forget what it is gets no further: the broker takes
 /// nothing of it outside the named threads, and what the broker cannot see, the members void. A
 /// false statement about the space's state would halt the space if a member made it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_modified_guest_neither_speaks_elsewhere_nor_halts_the_space() {
+#[test]
+fn a_modified_guest_neither_speaks_elsewhere_nor_halts_the_space() {
+    join_runtime::on_stack(modified_guest);
+}
+
+async fn modified_guest() {
     let world = world().await;
     let (space, thread, bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 373).await;
@@ -908,8 +999,12 @@ async fn a_modified_guest_neither_speaks_elsewhere_nor_halts_the_space() {
 
 /// Neither the box behind the URL nor the invitation that answers a redemption shows a stranger
 /// who the members are (§13.9): they name the link's creator and nobody else.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stranger_sees_no_member_but_the_creator_before_it_joins() {
+#[test]
+fn a_stranger_sees_no_member_but_the_creator_before_it_joins() {
+    join_runtime::on_stack(limited_roster);
+}
+
+async fn limited_roster() {
     let world = world().await;
     let (space, thread, bob, bob_client) = room(&world).await;
     let (carol, carol_client) = stranger(&world, 383).await;
@@ -1135,7 +1230,7 @@ async fn an_open_that_ends_late_does_not_undo_an_enrollment() {
         .redeem_enrollment_link(link, *presentation)
         .await
         .unwrap();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     assert!(answer.is_none());
     alice.drive_pending_joins(&world.client).await.unwrap();
     let authority = &world.pki.authority;
@@ -1158,7 +1253,7 @@ async fn an_open_that_ends_late_does_not_undo_an_enrollment() {
     drop(device);
     let (store, config) = start(442);
     let device = Endpoint::open(store, config).await.unwrap();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer else {
         panic!("the identity its creator made")
     };
@@ -1170,8 +1265,12 @@ async fn an_open_that_ends_late_does_not_undo_an_enrollment() {
 /// Once the use of an enrollment link was taken, nothing ends the enrollment: not the link's
 /// expiry, not that its creator loses the right, takes the yes back, leaves the space or starts
 /// again. The device gets its identity, and still can the next day (§4.2, §13.8).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
+#[test]
+fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
+    join_runtime::on_stack(finish_enrollment);
+}
+
+async fn finish_enrollment() {
     for (seed, what) in [
         (411, "taken back"),
         (412, "right lost"),
@@ -1269,7 +1368,7 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
 
         // The answer is there for the device that asked, also when it asks after the link's end.
         clock.advance(DurationMs::from_mins(45));
-        let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+        let answer = enrollment_answer(&device, link, &network).await;
         let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer else {
             panic!("{what}: the identity its creator made")
         };
@@ -1282,8 +1381,12 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
 
 /// A new machine's clock is a little off. Ahead of the creator's, its claim waits until the dates
 /// have passed; behind the ticket's, it dates its certificate with the ticket. Either is enrolled.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
+#[test]
+fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
+    join_runtime::on_stack(enrollment_clock);
+}
+
+async fn enrollment_clock() {
     use rtk_env::{Clock, ManualClock, SystemClock};
     let clock = ManualClock::new(SystemClock.now());
     let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
@@ -1306,8 +1409,8 @@ async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
         let device = new_device_at(&world, seed, std::sync::Arc::new(own.clone())).await;
         let (principal, _) = redeem_enrollment(&world, &device, &url).await;
         let network = world.holder();
-        let answer = device.enrollment_link_answer(link, &network).await;
-        assert!(answer.unwrap().is_none());
+        let answer = enrollment_answer(&device, link, &network).await;
+        assert!(answer.is_none());
         alice.drive_pending_joins(&world.client).await.unwrap();
         if ahead {
             let taken = world.client.approved_enrollments(authority).await.unwrap();
@@ -1327,8 +1430,8 @@ async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
             .answer_enrollment(link, approval)
             .await
             .unwrap();
-        let answer = device.enrollment_link_answer(link, &network).await;
-        let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer.unwrap() else {
+        let answer = enrollment_answer(&device, link, &network).await;
+        let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer else {
             panic!("the identity its creator made")
         };
         // A clock that is behind has to reach the credential's date first.
@@ -1341,8 +1444,12 @@ async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
 
 /// A claim that can never work is let go, and the creator sees why: here the device was enrolled
 /// already, by another link. The link is free for somebody else.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_claim_that_cannot_work_is_let_go_and_shown() {
+#[test]
+fn a_claim_that_cannot_work_is_let_go_and_shown() {
+    join_runtime::on_stack(failed_claim);
+}
+
+async fn failed_claim() {
     let world = world().await;
     let space = bare_space(&world).await;
     let alice = &world.alice.endpoint;
@@ -1402,8 +1509,12 @@ async fn a_claim_that_cannot_work_is_let_go_and_shown() {
 /// Two links hand over an org's tickets. An administrator revoked the first one, which the creator's
 /// endpoint has not heard of: the second one's device still gets its ticket. A ticket is behind
 /// one live link at a time.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_orgs_tickets_are_handed_over_one_link_each() {
+#[test]
+fn an_orgs_tickets_are_handed_over_one_link_each() {
+    join_runtime::on_stack(hand_over_tickets);
+}
+
+async fn hand_over_tickets() {
     let world = world().await;
     let (space, _, bob, bob_client) = room(&world).await;
     empower(&world, space, &bob, &["link:create:L1"]).await;
@@ -1437,7 +1548,7 @@ async fn an_orgs_tickets_are_handed_over_one_link_each() {
         let opened = device.open_enrollment_link(&url, None, &network).await;
         assert_eq!(opened.unwrap().1.principal, Some(agent));
         let seen = device.redeem_org_enrollment_link(link).await.unwrap();
-        let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+        let answer = enrollment_answer(&device, link, &network).await;
         assert!(answer.is_none(), "the box alone opens no ticket");
         made.push((device, link, agent, n, seen.code));
     }
@@ -1453,8 +1564,8 @@ async fn an_orgs_tickets_are_handed_over_one_link_each() {
     let (first, link, ..) = &made[0];
     assert!(ticket_gone(first, *link, &network).await);
     let (second, link, agent, n, _) = &made[1];
-    let answer = second.enrollment_link_answer(*link, &network).await;
-    let Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) = answer.unwrap() else {
+    let answer = enrollment_answer(second, *link, &network).await;
+    let Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) = answer else {
         panic!("the org's ticket")
     };
     assert_eq!(ticket.principal, Some(*agent));
@@ -1466,8 +1577,12 @@ async fn an_orgs_tickets_are_handed_over_one_link_each() {
 /// Revoking an enrollment link reaches whoever waited for it: its creator revokes it before their
 /// human answered, and an administrator does after they said yes, which the creator's device has
 /// not heard of. Nobody is enrolled from then on, and no principal was made (§13.8).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_revoked_enrollment_link_makes_nobody() {
+#[test]
+fn a_revoked_enrollment_link_makes_nobody() {
+    join_runtime::on_stack(revoked_enrollment);
+}
+
+async fn revoked_enrollment() {
     let world = world().await;
     let (space, _, bob, bob_client) = room(&world).await;
     empower(&world, space, &bob, &["link:create:L1"]).await;
@@ -1477,7 +1592,7 @@ async fn a_revoked_enrollment_link_makes_nobody() {
         let device = new_device(&world, seed).await;
         let (principal, seen) = redeem_enrollment(&world, &device, &url).await;
         let network = world.holder();
-        let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+        let answer = enrollment_answer(&device, link, &network).await;
         assert!(answer.is_none());
         alice.drive_pending_joins(&world.client).await.unwrap();
         let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
@@ -1510,8 +1625,12 @@ async fn a_revoked_enrollment_link_makes_nobody() {
 
 /// An enrollment link ends with its creator's right too, also when the creator hears of the loss
 /// and of the return at once, after both. Whoever kept its URL gets nothing by it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_enrollment_link_does_not_return_with_its_creators_right() {
+#[test]
+fn an_enrollment_link_does_not_return_with_its_creators_right() {
+    join_runtime::on_stack(creator_enrollment_right);
+}
+
+async fn creator_enrollment_right() {
     let world = world().await;
     let (space, _, bob, bob_client) = room(&world).await;
     let made = ["read", "send", "invite", "declassify", "link:create:L1"];
@@ -1548,7 +1667,7 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
     let device = new_device(&world, 431).await;
     redeem_enrollment(&world, &device, &url).await;
     let network = world.holder();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     assert!(answer.is_none());
 
     let bob_client = connect(&world, &bob);
@@ -1568,8 +1687,12 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
 
 /// A link ends with what its creator needed for it, and what gives the right back gives back no
 /// link (§13.6). It is one without approval, so the label tells whether it is open.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_link_does_not_return_with_its_creators_right() {
+#[test]
+fn a_link_does_not_return_with_its_creators_right() {
+    join_runtime::on_stack(creator_link_right);
+}
+
+async fn creator_link_right() {
     let world = world().await;
     let (space, thread, bob, bob_client) = open_room(&world).await;
     let made = ["read", "send", "invite", "declassify", "link:create:L1"];
@@ -1618,8 +1741,12 @@ async fn a_link_does_not_return_with_its_creators_right() {
 
 /// A yes can be taken back while the guest is not in yet, also the one a link without approval
 /// gives by itself. Once it is in, only removing it helps, and the answer says so.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_yes_is_taken_back_until_the_guest_is_in() {
+#[test]
+fn a_yes_is_taken_back_until_the_guest_is_in() {
+    join_runtime::on_stack(withdraw_approval);
+}
+
+async fn withdraw_approval() {
     // The MLS library asks the machine's own clock whether a KeyPackage is valid yet, so the minutes
     // that the test lets pass lie before now.
     let clock = common::OffClock::new(-5 * 60 * 1000);
@@ -1671,8 +1798,12 @@ async fn a_yes_is_taken_back_until_the_guest_is_in() {
 /// The clocks of two machines never agree exactly. A ticket carried by hand enrolls the device
 /// whichever of them is a little ahead: one waits until the date the other gave has come (§4.2).
 /// Further apart than a minute it is refused, and both say why.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_ticket_enrolls_a_machine_whose_clock_is_a_little_off() {
+#[test]
+fn a_ticket_enrolls_a_machine_whose_clock_is_a_little_off() {
+    join_runtime::on_stack(ticket_clock);
+}
+
+async fn ticket_clock() {
     let world = world().await;
     let alice = &world.alice.endpoint;
     for (seed, off) in [(461, -1_500), (462, 1_500), (463, -120_000), (464, 120_000)] {
@@ -1738,8 +1869,12 @@ async fn a_ticket_enrolls_a_machine_whose_clock_is_a_little_off() {
     shutdown(world).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_redeemers_card_dated_ahead_waits_for_the_creators_clock() {
+#[test]
+fn a_redeemers_card_dated_ahead_waits_for_the_creators_clock() {
+    join_runtime::on_stack(redeemer_clock);
+}
+
+async fn redeemer_clock() {
     use rtk_env::{Clock, ManualClock, SystemClock};
     let start = SystemClock.now();
     let clock = ManualClock::new(start);
@@ -1777,8 +1912,12 @@ async fn a_redeemers_card_dated_ahead_waits_for_the_creators_clock() {
 
 /// The network Welcome still needs the editor's facts after the editor has left.
 /// They are part of the signed handoff, outside the blob for current members.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_departed_signer_that_cannot_fit_refuses_before_the_add_or_ticket_use() {
+#[test]
+fn a_departed_signer_that_cannot_fit_refuses_before_the_add_or_ticket_use() {
+    join_runtime::on_stack(departed_signer);
+}
+
+async fn departed_signer() {
     let world = world().await;
     let (space, thread, bob, b) = room(&world).await;
     let alice = &world.alice.endpoint;

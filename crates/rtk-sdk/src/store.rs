@@ -142,6 +142,10 @@ pub(crate) mod kind {
     /// Enrollment tickets that re-issue a principal, by ticket ID: the principal and the
     /// re-issuance its identity authority announced for it.
     pub const REISSUE_TICKET: &str = "reissue-ticket";
+    /// Sealed grant awaiting redemption, indexed by the principal being replaced.
+    pub const PENDING_REISSUE: &str = "pending-reissue";
+    /// Principals already used in the complete key log when this authority resumed.
+    pub const LOGGED_AT_RESTORE: &str = "logged-at-restore";
     /// Ticket presentations this device made and has not installed, by presentation digest.
     pub const TICKET_PRESENTED: &str = "ticket-presented";
     /// Certificates a recovery signer issued for this device, by principal, not yet installed.
@@ -150,9 +154,11 @@ pub(crate) mod kind {
     pub const RECOVERY_HANDOFF: &str = "recovery-handoff";
     /// Confirmed identity decisions whose sequencer steps have not completed, by proposal.
     pub const IDENTITY_AUTHORIZED: &str = "identity-authorized";
-    /// Capability-token identifiers revoked in a space this endpoint is in, with the time from
-    /// which no token they name can be live.
+    /// Capability-token identifiers this endpoint revoked in a space, with the time from which no token
+    /// they name can be live, until the revocation is sequenced.
     pub const GRANT_REVOKED: &str = "grant-revoked-until";
+    /// The same for each revocation read in the log of a space, by space, position and identifier.
+    pub const GRANT_REVOKED_AT: &str = "grant-revoked-at";
     pub const CEREMONY_EVIDENCE: &str = "ceremony-evidence";
     pub const APPROVAL_CONSUMED: &str = "approval-consumed";
     pub const APPROVAL_REVOKED: &str = "approval-revoked";

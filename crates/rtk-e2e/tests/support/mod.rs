@@ -152,6 +152,7 @@ pub struct Daemon {
     pub authorization: zeroize::Zeroizing<String>,
     executable: PathBuf,
     failpoints: Option<String>,
+    partner_cli: Option<PathBuf>,
 }
 impl Daemon {
     pub async fn start() -> Self {
@@ -162,7 +163,7 @@ impl Daemon {
         let state = tempfile::tempdir().unwrap();
         let executable = binary("rtkd", "rtkd").await;
         let (process, client, authorization) =
-            Self::launch(state.path(), &executable, None, true).await;
+            Self::launch(state.path(), &executable, None, true, false, true).await;
         Self {
             state,
             process: Some(process),
@@ -170,6 +171,7 @@ impl Daemon {
             authorization,
             executable,
             failpoints: None,
+            partner_cli: None,
         }
     }
     /// The `rtkd` executable this daemon runs.
@@ -205,8 +207,23 @@ impl Daemon {
         executable: PathBuf,
         failpoints: Option<String>,
     ) -> Self {
-        let (process, client, authorization) =
-            Self::launch(state.path(), &executable, failpoints.as_deref(), false).await;
+        Self::launch_local(state, executable, failpoints, true).await
+    }
+    pub async fn launch_local(
+        state: tempfile::TempDir,
+        executable: PathBuf,
+        failpoints: Option<String>,
+        expect_custodian: bool,
+    ) -> Self {
+        let (process, client, authorization) = Self::launch(
+            state.path(),
+            &executable,
+            failpoints.as_deref(),
+            false,
+            false,
+            expect_custodian,
+        )
+        .await;
         Self {
             state,
             process: Some(process),
@@ -214,6 +231,7 @@ impl Daemon {
             authorization,
             executable,
             failpoints,
+            partner_cli: None,
         }
     }
     async fn launch(
@@ -221,6 +239,8 @@ impl Daemon {
         executable: &Path,
         failpoints: Option<&str>,
         person: bool,
+        partner_test: bool,
+        expect_custodian: bool,
     ) -> (Process, rtk_api::LocalClient, zeroize::Zeroizing<String>) {
         let mut seed = zeroize::Zeroizing::new([0; 32]);
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
@@ -238,6 +258,9 @@ impl Daemon {
             .env_clear();
         if let Some(spec) = failpoints {
             command.env("RTK_FAILPOINTS", spec);
+        }
+        if partner_test {
+            command.env("RTK_E2E_PARTNERS", "1");
         }
         // What the daemon logs, for whoever looks for the cause of a failure.
         if let Some(filter) = std::env::var_os("RTK_E2E_LOG") {
@@ -282,7 +305,7 @@ impl Daemon {
                         status
                             .running
                             .contains(&rtk_api::dto::DaemonRole::Custodian),
-                        !remote
+                        !remote && expect_custodian
                     );
                     assert!(status.running.contains(&rtk_api::dto::DaemonRole::Endpoint));
                     break;
@@ -294,18 +317,39 @@ impl Daemon {
         .expect("daemon readiness");
         (process, client, authorization)
     }
+    /// Only the two-server journey uses these test builds, from the next restart on.
+    pub async fn enable_partner_test(&mut self) {
+        let (daemon, cli) = tokio::task::spawn_blocking(|| {
+            let features = &["rtkd-core/test-support"];
+            (
+                rtk_testkit::bin_path_with_features("rtkd", "rtkd", features),
+                rtk_testkit::bin_path_with_features("rtk-cli", "rtk", features),
+            )
+        })
+        .await
+        .unwrap();
+        self.executable = daemon;
+        self.partner_cli = Some(cli);
+    }
     pub async fn restart(&mut self) {
         let failpoints = self.failpoints.clone();
-        self.relaunch(failpoints.as_deref()).await;
+        self.relaunch(failpoints.as_deref(), true).await;
     }
     /// Restart with failpoints configured (§15.4 fault injection) until the next restart.
     pub async fn restart_with_failpoints(&mut self, spec: &str) {
-        self.relaunch(Some(spec)).await;
+        self.relaunch(Some(spec), true).await;
     }
-    async fn relaunch(&mut self, failpoints: Option<&str>) {
+    pub(super) async fn relaunch(&mut self, failpoints: Option<&str>, expect_custodian: bool) {
         drop(self.process.take());
-        let (process, client, authorization) =
-            Self::launch(self.state.path(), &self.executable, failpoints, false).await;
+        let (process, client, authorization) = Self::launch(
+            self.state.path(),
+            &self.executable,
+            failpoints,
+            false,
+            self.partner_cli.is_some(),
+            expect_custodian,
+        )
+        .await;
         self.process = Some(process);
         self.client = client;
         self.authorization = authorization;
@@ -363,7 +407,10 @@ impl Daemon {
         args: &[&str],
         input: Option<&[u8]>,
     ) -> (ExitStatus, Vec<u8>) {
-        let mut command = Command::new(binary("rtk-cli", "rtk").await);
+        let mut command = match &self.partner_cli {
+            Some(cli) => Command::new(cli),
+            None => Command::new(binary("rtk-cli", "rtk").await),
+        };
         if json {
             command.arg("--json");
         }
@@ -381,6 +428,9 @@ impl Daemon {
             command
                 .current_dir(state)
                 .env("RTK_API_TOKEN", self.authorization.as_str());
+        }
+        if self.partner_cli.is_some() {
+            command.env("RTK_E2E_PARTNERS", "1");
         }
         command.args(args);
         let captures = tempfile::tempdir_in(self.state.path().join("captures")).unwrap();

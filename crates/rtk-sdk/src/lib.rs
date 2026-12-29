@@ -52,7 +52,7 @@ pub mod calls;
 pub mod public_fetch;
 mod push;
 /// Canonical managed-quote digest from the retention implementation (PRD §6.7).
-pub use org_reissue::{IssuedCredential, OrgCredentials};
+pub use org_reissue::{CarriedDecision, IssuedCredential, OrgCredentials};
 pub use rtk_retention::derivatives::excerpt_digest;
 
 /// Public service contracts for the separately built gateway (PRD B2). These are the
@@ -76,6 +76,7 @@ pub mod services {
     pub use rtk_policy as policy;
     pub use rtk_proto as proto;
     pub use rtk_retention as retention;
+    pub use rtk_secrets as secrets;
     pub use rtk_secrets::custody;
     pub use rtk_store as store;
     pub use rtk_types as types;
@@ -135,6 +136,8 @@ mod declaration;
 mod delegate;
 mod departure;
 mod derivation;
+mod device_changes;
+mod device_history;
 mod device_rotation;
 pub use device_rotation::{DEVICE_ROTATION_CONTROL, DeviceRotationNotice};
 mod diagnostics;
@@ -173,6 +176,7 @@ mod gateway_read;
 mod handling;
 mod handoff;
 mod identity_bindings;
+pub use identity_bindings::replay_authority;
 mod identity_card;
 mod identity_confirm;
 mod identity_journal;
@@ -207,12 +211,14 @@ pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
 mod local_delegate;
 mod mention;
+mod missed;
 mod monetary;
 mod native_broker;
 mod newcomer;
 mod partner;
 pub mod provision;
 mod sequencer;
+pub use native_broker::UnpublishedSpace;
 pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
 mod state_control;
 #[cfg(feature = "test-support")]
@@ -220,6 +226,7 @@ pub use newcomer::FalseState;
 pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
+pub use operator_labels::{GUEST_ROUTE, PARTNER_EXPOSURE};
 mod ops;
 mod org_reissue;
 mod quiet_hours;
@@ -241,7 +248,10 @@ mod read_claim;
 mod receive;
 mod recovery_evidence;
 mod recovery_handoff;
-pub use identity_ticket::{FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented};
+pub use identity_ticket::{
+    FirstDeviceDecision, TicketBearer, TicketHandoff, TicketPresented,
+    binding_of as presented_recovery_binding, presentation_rendering,
+};
 pub use recovery_handoff::{BackupRecipient, RECOVERY_CODE_CONTEXT, ReleasedCode};
 mod broker_consent;
 mod reinitialize;
@@ -267,7 +277,11 @@ mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 mod secret_consent;
+mod secret_delivery;
+#[cfg(feature = "secret-driver")]
+pub mod secret_driver;
 pub mod secret_gate;
+mod secret_proof;
 mod secret_standing;
 mod secret_word;
 mod space;
@@ -400,6 +414,7 @@ pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_delivery::SecretDeliveryRequest;
 pub use secret_gate::SecretGateState;
 pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use secret_word::SECRET_WORD_LASTS;

@@ -106,6 +106,9 @@ pub struct MirrorWait {
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    /// Why the custodian cannot serve secrets while messaging continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirror_waits: Vec<MirrorWait>,
     /// Controller, should this agent answer this message? Inspect it before directing a reply.
@@ -138,6 +141,10 @@ pub struct DaemonStatus {
     /// server says so without showing a member's signature. Absent while there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removals: Vec<RemovedFrom>,
+    /// Spaces made here that the server does not have, because publishing them failed. What is
+    /// written there waits on this device, and nobody can be let in. Absent while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unpublished: Vec<UnpublishedSpace>,
     /// Organizations whose root is another at the server than here (PRD §18.6). Absent while they
     /// agree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -190,6 +197,19 @@ pub struct RemovedFrom {
     pub space: SpaceId,
     pub name: String,
     pub removal: super::SpaceRemoval,
+}
+
+/// A space made here that the server does not have yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnpublishedSpace {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub name: String,
+    /// Why the last try to publish it failed.
+    #[schemars(with = "Via<Outcome>")]
+    pub outcome: Outcome,
+    /// What happens next and what to do, in words for a person.
+    pub remedy: String,
 }
 
 /// An organization of another server that the administrator trusts (PRD §18.1).
@@ -380,6 +400,10 @@ pub struct JoinRequest {
     /// Redeem a join link instead of asking (§13.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<JoinLinkInput>,
+    /// The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody
+    /// without this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_disclosure: bool,
     #[serde(default)]
     pub note: String,
     #[schemars(with = "Option<Via<MessageRef>>")]

@@ -24,6 +24,8 @@ const NATIVE_COMMIT: &str = "native-space-commit";
 const SETTLED: &str = "settled-space-policy";
 /// How long one round takes at most over the commits that were cut off.
 const FINISHING: std::time::Duration = std::time::Duration::from_secs(30);
+/// Pending commits the daemon retries concurrently per pass.
+pub(crate) const NATIVE_RETRIES: usize = 8;
 /// How long the removal of a device from its spaces keeps whoever decided it waiting, in all of them
 /// together. Whoever asked the daemon gives up after a minute, and the revocation came before this.
 const TAKING_OUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -525,8 +527,7 @@ impl Endpoint {
                 record.state = crate::SpaceState::Active;
                 space::store(ctx.tx, &record)?;
             }
-            ctx.tx
-                .put(crate::native_broker::PUBLISHED_SPACE, space.as_bytes(), &())
+            crate::native_broker::published(ctx.tx, space)
         })
         .await
     }
@@ -1148,9 +1149,18 @@ pub(crate) fn thread_envelope(
     record: &SpaceRecord,
     thread: ThreadId,
 ) -> Result<rtk_retention::policy::Envelope> {
-    let mut envelope = record.policy.envelope()?;
+    in_thread(tx, record.space, record.policy.envelope()?, thread)
+}
+
+/// What the rules `envelope` of `space` are in `thread`.
+fn in_thread(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    mut envelope: rtk_retention::policy::Envelope,
+    thread: ThreadId,
+) -> Result<rtk_retention::policy::Envelope> {
     if let Some(retention) =
-        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(record.space, thread))?
+        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(space, thread))?
     {
         envelope.retention = rtk_retention::policy::live_retention(envelope.retention, retention);
     }
@@ -1164,10 +1174,40 @@ pub(crate) fn message_envelope(
     record: &SpaceRecord,
     header: &rtk_proto::PublicHeader,
 ) -> Result<rtk_retention::policy::Envelope> {
-    let mut envelope = thread_envelope(tx, record, header.thread)?;
+    envelope_under(tx, record.policy.envelope()?, header)
+}
+
+/// [`message_envelope`] under the rules `envelope` of the message's space.
+pub(crate) fn envelope_under(
+    tx: &crate::store::Tx<'_>,
+    envelope: rtk_retention::policy::Envelope,
+    header: &rtk_proto::PublicHeader,
+) -> Result<rtk_retention::policy::Envelope> {
+    // A control has the ceiling of its thread in its header, unless all have to read it: then it names
+    // none and lasts as long as the space lets ([`crate::state_control::lasts`]).
+    let mut envelope = match header.kind {
+        rtk_types::Kind::Control => envelope,
+        _ => in_thread(tx, header.space, envelope, header.thread)?,
+    };
     envelope.retention =
         rtk_retention::policy::live_retention(envelope.retention, header.retention_class);
     Ok(envelope)
+}
+
+/// What `held` passes on to whatever is made of it: how long it lives now, which its header alone does
+/// not say (§6.6, §8.8).
+pub(crate) fn source_class(
+    tx: &crate::store::Tx<'_>,
+    record: &SpaceRecord,
+    held: &crate::receive::MessageRecord,
+) -> Result<rtk_retention::derivatives::SourceClass> {
+    let header = &held.header.statement;
+    Ok(rtk_retention::derivatives::SourceClass {
+        source: held.reference(),
+        sequenced_at: held.annotation.statement.delivered_at,
+        burn: header.burn_class.clone(),
+        retention: message_envelope(tx, record, header)?.retention,
+    })
 }
 
 pub(crate) fn apply_thread(
@@ -1675,8 +1715,19 @@ impl Endpoint {
     /// admission to the introduction that made it. What a call would have done after its commit is
     /// not done here. What is left after [`FINISHING`] waits for the next time.
     pub async fn finish_native_changes(&self, client: &crate::BrokerClient) -> Result<()> {
+        self.finish_pending(client, None).await
+    }
+
+    /// Limit the daemon's concurrent retries, rotating only among actual pending
+    /// commits. Each settlement lets departure processing recheck the space.
+    pub(crate) async fn finish_pending(
+        &self,
+        client: &crate::BrokerClient,
+        news: Option<&tokio::sync::mpsc::Sender<crate::departure::Affected>>,
+    ) -> Result<()> {
+        let limited = news.is_some();
         let left = self
-            .run(|ctx| {
+            .run(move |ctx| {
                 let mut left = Vec::new();
                 for record in space::all(ctx.tx)? {
                     if let Some(id) = pending_native(ctx.tx, record.space)?
@@ -1690,6 +1741,15 @@ impl Endpoint {
                             .is_empty()
                     {
                         left.push((record.space, None));
+                    }
+                }
+                if limited && left.len() > NATIVE_RETRIES {
+                    const LAST: &[u8] = b"native-retry-last";
+                    let after = ctx.tx.get::<SpaceId>(crate::store::kind::SINGLETON, LAST)?;
+                    left.sort_by_key(|(space, _)| (Some(*space) <= after, *space));
+                    left.truncate(NATIVE_RETRIES);
+                    if let Some((space, _)) = left.last() {
+                        ctx.tx.put(crate::store::kind::SINGLETON, LAST, space)?;
                     }
                 }
                 Ok(left)
@@ -1717,6 +1777,9 @@ impl Endpoint {
                 Err(error) => {
                     tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "a change of a space that was cut off was refused or is not finished");
                 }
+            }
+            if let Some(news) = news {
+                let _ = news.send([space].into()).await;
             }
         });
         let _ = tokio::time::timeout(FINISHING, futures::future::join_all(finished)).await;

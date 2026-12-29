@@ -112,6 +112,7 @@ pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::
 }
 
 pub(crate) struct Inner {
+    pub consent_trace: std::sync::OnceLock<Arc<rtk_env::MemorySink>>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
@@ -146,6 +147,9 @@ pub(crate) struct Inner {
     pub opened: std::sync::OnceLock<Box<dyn Fn(SpaceId) + Send + Sync>>,
     /// One sender at a time for each commit that `commit_native_change` sends.
     pub commit_locks: SharedLocks<crate::OutboxId>,
+    /// One member reader across endpoint clones. Only daemon maintenance may queue behind it.
+    pub member_reader: tokio::sync::Mutex<()>,
+    pub member_maintenance: tokio::sync::Mutex<()>,
     /// Outbound registrations share one policy generation per carrier space.
     pub outbound_policy_locks: SharedLocks<rtk_types::SpaceId>,
     /// One caller at a time takes the steps of a space's admission key (§13.9).
@@ -435,6 +439,7 @@ pub(crate) fn install(
         credential: identity.credential.clone(),
         authority: identity.authority.clone(),
         chain: vec![facts::ChainEntry {
+            proof: rtk_identity::DeviceProof::Enrollment,
             certificate: identity.certificate.clone(),
             signer: identity.certificate_signer,
         }],
@@ -712,6 +717,7 @@ impl Endpoint {
             delegate: None,
             v_quorum: None,
             inner: Arc::new(Inner {
+                consent_trace: Default::default(),
                 trace: Default::default(),
                 db,
                 keystore: config.keystore,
@@ -738,6 +744,8 @@ impl Endpoint {
                 #[cfg(feature = "test-support")]
                 opened: Default::default(),
                 commit_locks: Default::default(),
+                member_reader: Default::default(),
+                member_maintenance: Default::default(),
                 outbound_policy_locks: Default::default(),
                 admission_locks: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
@@ -894,6 +902,17 @@ impl Endpoint {
         self.inner.trace.set(sink).is_ok()
     }
 
+    /// Share the ordinary decision stream with service drivers of this endpoint.
+    pub fn decision_trace(&self) -> Option<&Arc<dyn rtk_env::TraceSink>> {
+        self.inner.trace.get()
+    }
+
+    /// Capture private rules and evaluation facts only for a disposable in-memory rehearsal.
+    /// Never send this stream to the ordinary daemon trace file.
+    pub fn trace_private_consent(&self, sink: Arc<rtk_env::MemorySink>) -> bool {
+        self.inner.consent_trace.set(sink).is_ok()
+    }
+
     /// Share the endpoint's injected clock with public service drivers, without retaining
     /// the endpoint's compute-pool owner inside one of that pool's jobs.
     pub fn clock(&self) -> Arc<dyn Clock> {
@@ -936,9 +955,7 @@ impl Endpoint {
         )?)
     }
 
-    /// Sign a device certificate as this device: either this device's own first certificate
-    /// (a new principal's first device admits itself) or, once enrolled, a certificate this
-    /// device admits for another device of the same principal (device linking, §4.3).
+    /// Sign this device's first certificate. Linking another device requires its signed offer.
     pub async fn certify_device(
         &self,
         certificate: DeviceCertificate,
@@ -946,15 +963,11 @@ impl Endpoint {
         let device = self.inner.device;
         let key = self.device_key();
         self.run(move |ctx| {
-            if certificate.admitted_by != Admitter::Device(device) {
+            if certificate.admitted_by != Admitter::Device(device) || certificate.device != device {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            if certificate.device == device {
-                if certificate.device_key != key {
-                    return Err(SdkError::Outcome(Outcome::SignatureInvalid));
-                }
-            } else if ctx.principal()? != certificate.principal {
-                return Err(SdkError::Outcome(Outcome::PolicyDenied));
+            if certificate.device_key != key {
+                return Err(SdkError::Outcome(Outcome::SignatureInvalid));
             }
             Ok(Signed::sign(certificate, ctx.inner.keys().signing())?)
         })
@@ -1026,12 +1039,15 @@ impl Endpoint {
     }
 
     /// Record authenticated identity facts about a principal (its credential and device-set
-    /// chain from KT, with KT inclusion evidence for its devices). The chain is append-only: a
-    /// shorter or diverging chain than the one recorded is refused.
+    /// chain from KT, with KT inclusion evidence for its devices). What they say beyond what is
+    /// recorded counts behind the principal's identity journal, as far as it checks there. Facts that
+    /// say only less are refused, and those with another first device or first recovery code.
     pub async fn record_principal(&self, facts: PrincipalFacts) -> Result<()> {
         let org = facts.credential.statement.org;
-        self.run_changed(
-            move |ctx| match facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts) {
+        self.run_changed(move |ctx| {
+            match crate::device_history::take_card(ctx, facts, |facts| {
+                facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+            }) {
                 Ok(()) => {
                     crate::receive::retry_waiting(ctx)?;
                     Ok(Ok(()))
@@ -1041,8 +1057,8 @@ impl Endpoint {
                     Ok(Err(Outcome::PolicyDenied))
                 }
                 Err(error) => Err(error),
-            },
-        )
+            }
+        })
         .await?
         .map_err(SdkError::Outcome)
     }
@@ -1061,6 +1077,7 @@ impl Endpoint {
                 after_certificates: facts.chain.len(),
                 removal,
                 signer,
+                signed_after: None,
             });
             facts::record(ctx.tx, &ctx.inner.trust, ctx.now, facts)
         })
@@ -1078,6 +1095,11 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let mut facts = facts::load(ctx.tx, rotation.statement.principal)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            facts.require_room(&rtk_identity::DeviceSetChange::RecoveryRotated {
+                rotation: rotation.clone(),
+                device_signature,
+                signer,
+            })?;
             facts.recovery_changes.push(crate::facts::RecoveryChange {
                 after_certificates: facts.chain.len(),
                 rotation,
@@ -1106,7 +1128,7 @@ impl Endpoint {
             else {
                 return Ok(Err(Outcome::PolicyDenied));
             };
-            let mut marks = facts::marks(ctx.tx)?;
+            let mut marks = facts::stored_marks(ctx.tx)?;
             marks.kt = Some(rtk_proto::KtTreeHead {
                 tree_size: head.head().size,
                 root_hash: head.head().root,

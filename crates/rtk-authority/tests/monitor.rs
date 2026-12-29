@@ -427,7 +427,7 @@ async fn monitor<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
         panic!("missing binding")
     };
     assert!(
-        matches!(&first.entry.attributes[0], rtk_kt::KtAttribute::ExternalKeyRole(binding) if binding.role == "controller")
+        first.entry.attributes.iter().any(|attribute| matches!(attribute, rtk_kt::KtAttribute::ExternalKeyRole(binding) if binding.role == "controller"))
     );
     f.clock.advance(DurationMs::from_millis(1));
     a.revoke(f.command(Revoke {

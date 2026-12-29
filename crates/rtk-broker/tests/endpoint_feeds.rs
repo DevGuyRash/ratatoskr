@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use rtk_broker::endpoint_feeds::{FeedCursor, FeedQuery, FeedSnapshot, RevokedSecret};
+use rtk_broker::endpoint_feeds::{FeedCursor, FeedSnapshot, RevokedSecret};
 use rtk_broker::wire::{AuthorityAck, BurnSubmit, RevokeSubmit, SecretRevocationAck};
 use rtk_proto::{
     BurnRequest, EntryHash, Frame, RevocationId, RevocationTarget, Scope, SendAccepted, Signed,
@@ -15,8 +15,35 @@ use rtk_types::{Generation, MessageRef, Outcome, SecretHandleId, SpaceId};
 
 on_both! {
     both_feeds_require_the_roster_identity_and_allow_rotation => roster_identity;
+    a_feed_checks_both_the_principal_and_its_device => same_number;
     burns_and_secret_revocations_are_read_incrementally_from_cursors => incremental;
+    a_burn_crossing_a_key_change_goes_by_the_journal_clock => across_rotation;
     a_member_gets_a_slow_answer_and_a_stranger_the_uniform_refusal => slow;
+}
+
+async fn same_number(env: Env) {
+    let _others = PAUSES.read().await;
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let mut other = env.org.identity();
+    other.device = owner.device;
+    other.certificate = env.org.enrolled(
+        other.principal,
+        other.device,
+        &other.key,
+        other.certificate.statement.client_class,
+    );
+    let mut member = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut member).await;
+    let mut stranger = Client::connect(broker.addr, &env.ca, &other).await;
+    assert_eq!(
+        feeds(&mut stranger, &broker.key, &[space], &[]).await.err(),
+        Some(Outcome::NotFound)
+    );
+    feeds(&mut member, &broker.key, &[space], &[])
+        .await
+        .unwrap();
+    broker.stop().await;
 }
 
 /// A store that answers late keeps no member from what it asked for. For everybody else a private
@@ -79,44 +106,6 @@ fn burn(by: &Identity, space: SpaceId, accepted: &SendAccepted) -> BurnSubmit {
     }
 }
 
-/// One `endpoint.feeds` exchange: the verified snapshot, or the refusal.
-async fn feeds(
-    client: &mut Client,
-    broker: &rtk_crypto::VerifyingKey,
-    spaces: &[SpaceId],
-    cursors: &[FeedCursor],
-) -> Result<FeedSnapshot, Outcome> {
-    let query = FeedQuery {
-        nonce: [random16(), random16()].concat().try_into().unwrap(),
-        device: client.id.device,
-        spaces: spaces.to_vec(),
-        cursors: cursors.to_vec(),
-    };
-    let frame = client.corr_frame(Frame {
-        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-        op: "endpoint.feeds".into(),
-        corr: 0,
-        body: rtk_codec::to_vec(&Signed::sign(query.clone(), &client.id.key).unwrap()).unwrap(),
-    });
-    let reply = client.call_frame(frame).await;
-    let Ok(signed) = rtk_codec::from_slice::<Signed<FeedSnapshot>>(&reply.body) else {
-        return Err(refused(&reply));
-    };
-    signed.verify(broker).unwrap();
-    let snapshot = signed.statement;
-    assert_eq!(
-        (
-            snapshot.nonce,
-            snapshot.device,
-            &snapshot.spaces,
-            &snapshot.after
-        ),
-        (query.nonce, query.device, &query.spaces, &query.cursors),
-        "the snapshot answers exactly this query"
-    );
-    Ok(snapshot)
-}
-
 fn space_cursor(snapshot: &FeedSnapshot, space: SpaceId) -> FeedCursor {
     *snapshot
         .cursors
@@ -170,9 +159,10 @@ async fn roster_identity(env: Env) {
     let mut change = commit(&id, space, 0, Generation(1), &[], &[]);
     change.rotation = Some(Box::new(rtk_broker::wire::KeyRotation {
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            id.principal,
             id.device,
             &id.key,
-            next.verifying_key(),
+            &next,
             now(),
         )
         .unwrap(),
@@ -478,4 +468,65 @@ async fn a_refresh_in_flight_at_removal_cannot_disclose_a_later_burn() {
     member.close().await;
     owner.close().await;
     broker.stop().await;
+}
+
+/// §4.5, §8.6. Both requests were signed before the rotation was sequenced.
+/// Only the one decided within the in-flight allowance may delete anything.
+async fn across_rotation(env: Env) {
+    use rtk_broker::wire::{IdentityReceipt, IdentitySubmit};
+    use rtk_identity::{DeviceKeyRotation, DeviceSetChange, IdentityEvent, IdentityRecord};
+    use rtk_types::DurationMs;
+    let _others = PAUSES.read().await;
+    let alice_id = env.org.identity();
+    let bob_id = env.org.identity();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let a = send_text(&mut alice, space, 1, b"first").await;
+    let b = send_text(&mut alice, space, 1, b"second").await;
+    let (first, second) = (burn(&alice_id, space, &a), burn(&alice_id, space, &b));
+    let new =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let rotated_at = alice_id
+        .certificate
+        .statement
+        .issued_at
+        .saturating_add(DurationMs::from_millis(1));
+    let rotation = DeviceKeyRotation::sign(
+        alice_id.principal,
+        alice_id.device,
+        &alice_id.key,
+        &new,
+        rotated_at,
+    )
+    .unwrap();
+    let change = DeviceSetChange::KeyRotated {
+        principal: alice_id.principal,
+        rotation,
+    };
+    let event = IdentityEvent::Record(IdentityRecord::DeviceSet(change))
+        .to_authority()
+        .unwrap();
+    clock.advance(DurationMs::from_secs(30));
+    let reply = alice
+        .call(&IdentitySubmit {
+            event,
+            authority: None,
+        })
+        .await;
+    let receipt = open_or_refusal::<IdentityReceipt>(&reply).unwrap();
+    assert!(first.request.statement.requested_at <= receipt.receipt.statement.sequenced_at);
+    open_or_refusal::<AuthorityAck>(&alice.call(&first).await).unwrap();
+    clock.advance(DurationMs::from_mins(6));
+    assert_eq!(
+        open_or_refusal::<AuthorityAck>(&alice.call(&second).await).err(),
+        Some(Outcome::PolicyInputStale)
+    );
 }

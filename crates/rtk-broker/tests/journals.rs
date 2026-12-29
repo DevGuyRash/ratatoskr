@@ -32,6 +32,11 @@ on_both! {
     an_objection_reaches_the_next_recovery_with_a_stolen_code => recovered_again;
     only_the_authority_announces_a_recovery => recovery_by_a_device;
     each_recovery_takes_the_code_the_last_one_brought => recovery_codes;
+    only_changes_that_count_for_readers_spend_codes_or_add_objectors => recorded_codes;
+    a_rotated_key_cannot_admit_another_device => rotated_key_owner;
+    a_listed_key_stays_taken_without_a_journal_admission => listed_without_admission;
+    a_linked_device_keeps_its_original_key_when_first_listed_after_rotation => linked_before_listing;
+    order_review_recovery_after_reversed_changes => reversed_changes;
     a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
     a_recovery_is_contested_also_once_the_log_drops_its_device => recovery_dropped;
     an_entry_that_no_reader_can_read_is_not_journaled => unreadable;
@@ -328,6 +333,7 @@ async fn broken_authority_chain(env: Env) {
             space: rtk_types::SpaceId::from_bytes(random16()),
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(bob_id.principal),
+            retention: None,
         })
         .await,
         "a space creation",
@@ -603,6 +609,7 @@ fn spent(
         principal: device.principal,
         new_key: next.verifying_key(),
         rotated_at: now(),
+        old_key: None,
     };
     let spent = rtk_identity::SpentCode {
         signer: code.verifying_key(),
@@ -1005,7 +1012,7 @@ async fn appealed(env: Env) {
             &later.key,
         );
         let rotation =
-            DeviceKeyRotation::sign(device.device, &device.key, later.key.verifying_key(), now())
+            DeviceKeyRotation::sign(principal, device.device, &device.key, &later.key, now())
                 .unwrap();
         let change = DeviceSetChange::KeyRotated {
             principal,
@@ -1380,6 +1387,7 @@ async fn recovery_by_a_device(env: Env) {
         code: None,
     };
     let admitted = IdentityRecord::DeviceSet(DeviceSetChange::Admitted {
+        proof: rtk_identity::DeviceProof::Enrollment,
         certificate: certificate.clone().unwrap(),
         signer: code.verifying_key(),
     });
@@ -1475,6 +1483,7 @@ async fn recovery_codes(env: Env) {
         principal: other.principal,
         new_key: next.verifying_key(),
         rotated_at: now(),
+        old_key: None,
     };
     let changed = |by: &rtk_crypto::SigningKey, code: &rtk_crypto::SigningKey| {
         IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated {
@@ -1543,6 +1552,7 @@ async fn recovery_settled(env: Env) {
         principal,
         new_key: settled.verifying_key(),
         rotated_at: now(),
+        old_key: None,
     };
     let settlement = RecoverySettlement {
         removal: Signed::sign(removal, &laptop.key).unwrap(),
@@ -1772,12 +1782,12 @@ async fn expelled(env: Env) {
     let expel = |access: PrincipalId, target: PrincipalId| MemberRevoke {
         access: env.org.authority_access(access, now()),
         credential: member.credential.clone(),
-        revocation: RevokeSubmit {
-            id: RevocationId::from_bytes(random16()),
-            target: RevocationTarget::Principal(target),
-            compromised_since: None,
-            requested_at: now(),
-        },
+        expulsion: env.org.sign_as_authority(rtk_identity::Expulsion {
+            principal: target,
+            org: env.org.id,
+            at: now(),
+            device: None,
+        }),
     };
     // Access to one principal expels no other.
     let reply = session
@@ -1786,7 +1796,12 @@ async fn expelled(env: Env) {
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
     // Another member asks without the authority's word.
     let reply = session
-        .call(&expel(member.principal, member.principal).revocation)
+        .call(&RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Principal(member.principal),
+            compromised_since: None,
+            requested_at: now(),
+        })
         .await;
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
     // The principal about to be expelled is the only administrator.
@@ -1801,16 +1816,46 @@ async fn expelled(env: Env) {
     let still = Client::connect(broker.addr, &env.ca, &member).await;
     still.close().await;
 
+    let decision = expel(member.principal, member.principal);
+    let reply = session.call(&decision).await;
+    let ack = open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    // The issuer goes away without submitting a second frame. The very entry
+    // that barred the member must carry its signed expulsion.
+    session.close().await;
+    let mut session = Client::connect(broker.addr, &env.ca, &operator).await;
     let reply = session
-        .call(&expel(member.principal, member.principal))
+        .call(&rtk_broker::wire::IdentityLogRead {
+            principal: member.principal,
+            after: ack.position - 1,
+            authority: Some(env.org.authority_access(member.principal, now())),
+            space: None,
+            org: None,
+        })
         .await;
-    open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    let log = open_or_refusal::<rtk_broker::wire::IdentityLog>(&reply).unwrap();
+    assert_eq!(log.entries.len(), 1);
+    assert_eq!(
+        log.entries[0].event,
+        rtk_identity::IdentityEvent::Record(rtk_identity::IdentityRecord::Expulsion {
+            expulsion: decision.expulsion.clone(),
+            authority: decision.access.authority.clone(),
+        })
+        .to_authority()
+        .unwrap()
+    );
+    let again = session.call(&decision).await;
+    assert!(
+        open_or_refusal::<AuthorityAck>(&again)
+            .unwrap()
+            .deduplicated
+    );
     open_or_refusal::<rtk_proto::SendAccepted>(&session.call(&removal).await).unwrap();
     // The members of its spaces read the authority's word in its journal. The authority of another
     // access puts none there.
     let word = |access: PrincipalId| {
         let access = env.org.authority_access(access, now());
         let expulsion = env.org.sign_as_authority(rtk_identity::Expulsion {
+            device: None,
             principal: member.principal,
             org: env.org.id,
             at: now(),
@@ -1833,11 +1878,26 @@ async fn expelled(env: Env) {
     session.close().await;
     broker.stop().await;
     let broker = env.start(Start::default()).await;
+    // Expulsion also withdraws the listing. After a restart the certificate
+    // therefore fails admission before the separate revocation check.
+    let mut session = Client::connect(broker.addr, &env.ca, &operator).await;
+    let current: KtCurrent = open_or_refusal(
+        &session
+            .call(&KtRead {
+                principal: member.principal,
+            })
+            .await,
+    )
+    .unwrap();
+    let entry = current.entry.unwrap();
+    assert!(entry.devices.is_empty());
+    assert!(entry.custodian_keys.is_empty());
+    session.close().await;
     assert_eq!(
         Client::establish(broker.addr, &env.ca, &member, Binding::Exporter)
             .await
             .err(),
-        Some(Outcome::PolicyDenied)
+        Some(Outcome::NotAdmitted)
     );
     broker.stop().await;
 }
@@ -1896,6 +1956,7 @@ async fn local_restore(env: Env) {
             space: rtk_types::SpaceId::from_bytes(random16()),
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+            retention: None,
         })
         .await;
     assert_eq!(
@@ -2106,7 +2167,7 @@ async fn kt_restored_locally(env: Env) {
         ("GET", "/v1/kt/checkpoint", Vec::new()),
         ("POST", "/v1/kt/lookup", lookup),
     ] {
-        assert_eq!(https.request(method, path, body, &[]).await.status, 404);
+        assert_eq!(https.request(method, path, body, &[]).await.status, 503);
     }
     let client = Client::connect(broker.addr, &env.ca, &alice).await;
     client.close().await;
@@ -2160,7 +2221,7 @@ async fn kt_record_forged(env: Env) {
             .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
             .await
             .status,
-        404
+        503
     );
     for device in [&stranger, &alice] {
         assert_eq!(
@@ -2496,6 +2557,7 @@ async fn journal_unavailable(env: Env) {
             space,
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+            retention: None,
         })
         .await;
     assert_eq!(
@@ -2635,4 +2697,495 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
     );
     phone.close().await;
     broker.stop().await;
+}
+
+/// §4.6. Two changes reached the journal in reverse order. After both arrived
+/// the next recovery uses the same code as a member reading that journal.
+async fn reversed_changes(env: Env) {
+    use rtk_identity::{DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceSetChange, IdentityRecord};
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let fresh = || env.org.device_of(founder.principal);
+    let (record, first) = recovery(&mut fresh(), &founder, &recovery_code());
+    journaled(&env, &mut session, record).await;
+    let change = |from: &rtk_crypto::SigningKey, to: &rtk_crypto::SigningKey| {
+        let rotation = rtk_identity::RecoveryKeyRotation {
+            principal: founder.principal,
+            old_key: Some(from.verifying_key()),
+            new_key: to.verifying_key(),
+            rotated_at: now(),
+        };
+        IdentityRecord::DeviceSet(DeviceSetChange::RecoveryRotated {
+            device_signature: founder
+                .key
+                .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+                .unwrap(),
+            rotation: rtk_proto::Signed::sign(rotation, from).unwrap(),
+            signer: founder.key.verifying_key(),
+        })
+    };
+    let (second, third) = (recovery_code(), recovery_code());
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let earlier = change(&first, &second);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let later = change(&second, &third);
+    for record in [later, earlier] {
+        offered(&env, &mut session, record, false).await.unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let (record, _) = recovery(&mut fresh(), &founder, &third);
+    offered(&env, &mut session, record, true).await.unwrap();
+}
+
+async fn linked_before_listing(env: Env) {
+    use rtk_identity::{DeviceKeyRotation, DeviceProof, DeviceSetChange, IdentityRecord};
+    use rtk_proto::Admitter;
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let principal = founder.principal;
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let digest = listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let mut linked = env.org.device_of(principal);
+    let original = certificate(
+        principal,
+        linked.device,
+        &linked.key,
+        Admitter::Device(founder.device),
+        &founder.key,
+    );
+    let admission = DeviceSetChange::Admitted {
+        proof: DeviceProof::direct(&original, &linked.key).unwrap(),
+        certificate: original,
+        signer: founder.key.verifying_key(),
+    };
+    offered(
+        &env,
+        &mut session,
+        IdentityRecord::DeviceSet(admission),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut other = env.org.device_of(principal);
+    let rotation =
+        DeviceKeyRotation::sign(principal, linked.device, &linked.key, &other.key, now()).unwrap();
+    let record = IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+        principal,
+        rotation,
+    });
+    let receipt = offered(&env, &mut session, record, false).await.unwrap();
+    std::mem::swap(&mut linked.key, &mut other.key);
+    linked.certificate = certificate(
+        principal,
+        linked.device,
+        &linked.key,
+        Admitter::Device(linked.device),
+        &linked.key,
+    );
+    listed(
+        &env,
+        &mut session,
+        &[&founder, &linked],
+        Some(digest),
+        receipt.statement.position,
+    )
+    .await
+    .unwrap();
+
+    // Only the journal has ever carried the original key.
+    let (record, _) = recovery(&mut other, &founder, &recovery_code());
+    assert_eq!(
+        offered(&env, &mut session, record, true).await.err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    assert_eq!(journal_end(&mut session).await, receipt.statement.position);
+}
+
+async fn rotated_key_owner(env: Env) {
+    use rtk_identity::{DeviceKeyRotation, DeviceSetChange, IdentityRecord};
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    listed(&env, &mut session, &[&founder], None, 0)
+        .await
+        .unwrap();
+    let mut other = env.org.device_of(founder.principal);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let rotation = DeviceKeyRotation::sign(
+        founder.principal,
+        founder.device,
+        &founder.key,
+        &other.key,
+        now(),
+    )
+    .unwrap();
+    let record = IdentityRecord::DeviceSet(DeviceSetChange::KeyRotated {
+        principal: founder.principal,
+        rotation,
+    });
+    offered(&env, &mut session, record, false).await.unwrap();
+    let end = journal_end(&mut session).await;
+    let code = recovery_code();
+    let (record, _) = recovery(&mut other, &founder, &code);
+    assert_eq!(
+        offered(&env, &mut session, record, true).await.err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    assert_eq!(journal_end(&mut session).await, end);
+    let mut fresh = env.org.device_of(founder.principal);
+    let (record, _) = recovery(&mut fresh, &founder, &code);
+    offered(&env, &mut session, record, true).await.unwrap();
+}
+
+/// §4.6. The server starts at the same certificate as the devices.
+async fn recorded_codes(env: Env) {
+    use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryBinding};
+    use rtk_proto::Signed;
+    let broker = env.start(Start::default()).await;
+    let founder = env.org.identity();
+    let principal = founder.principal;
+    let mut session = Client::connect(broker.addr, &env.ca, &founder).await;
+    let mut entry = kt_entry_of(principal, &founder.credential, &[&founder.certificate]);
+    entry
+        .attributes
+        .push(rtk_kt::KtAttribute::EnrollmentCertificate(Box::new(
+            founder.certificate.clone(),
+        )));
+    let publication = env.org.sign_as_authority(KtPublication {
+        org: env.org.id,
+        entry,
+        previous: None,
+        journal: 0,
+        issued_at: now(),
+    });
+    let reply = session.call(&KtPublish { publication }).await;
+    open_or_refusal::<KtPublished>(&reply).unwrap();
+    let code = recovery_code();
+    let binding = Signed::sign(
+        RecoveryBinding {
+            principal,
+            key: code.verifying_key(),
+            bound_at: now(),
+        },
+        &founder.key,
+    )
+    .unwrap();
+    offered(
+        &env,
+        &mut session,
+        IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound { binding }),
+        false,
+    )
+    .await
+    .unwrap();
+    // This key is known only through the recorded enrollment and the
+    // journal. No later directory entry lists the rotation.
+    let linked = env.org.device_of(principal);
+    let cert = certificate(
+        principal,
+        linked.device,
+        &linked.key,
+        rtk_proto::Admitter::Device(founder.device),
+        &founder.key,
+    );
+    let addition = DeviceSetChange::Admitted {
+        proof: rtk_identity::DeviceProof::direct(&cert, &linked.key).unwrap(),
+        certificate: cert,
+        signer: founder.key.verifying_key(),
+    };
+    offered(
+        &env,
+        &mut session,
+        IdentityRecord::DeviceSet(addition),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut other = env.org.device_of(principal);
+    let rotation = rtk_identity::DeviceKeyRotation::sign(
+        principal,
+        linked.device,
+        &linked.key,
+        &other.key,
+        now(),
+    )
+    .unwrap();
+    let changed = DeviceSetChange::KeyRotated {
+        principal,
+        rotation,
+    };
+    let receipt = offered(
+        &env,
+        &mut session,
+        IdentityRecord::DeviceSet(changed),
+        false,
+    )
+    .await
+    .unwrap();
+    let (duplicate, _) = recovery(&mut other, &founder, &code);
+    assert_eq!(
+        offered(&env, &mut session, duplicate, true).await.err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    assert_eq!(journal_end(&mut session).await, receipt.statement.position);
+    let mut first = env.org.device_of(principal);
+    let (record, next) = recovery(&mut first, &founder, &code);
+    let (_, at) = journaled(&env, &mut session, record).await;
+    assert_eq!(objects(&env, broker.addr, &founder, &first, at).await, 200);
+    let mut child = env.org.device_of(principal);
+    child.certificate = certificate(
+        principal,
+        child.device,
+        &child.key,
+        rtk_proto::Admitter::Device(first.device),
+        &first.key,
+    );
+    let linked = DeviceSetChange::Admitted {
+        certificate: child.certificate.clone(),
+        proof: rtk_identity::DeviceProof::direct(&child.certificate, &child.key).unwrap(),
+        signer: first.key.verifying_key(),
+    };
+    offered(&env, &mut session, IdentityRecord::DeviceSet(linked), false)
+        .await
+        .unwrap();
+    // This correctly signed rotation predates the change that brought its signer.
+    let rotation = rtk_identity::RecoveryKeyRotation {
+        principal,
+        old_key: Some(next.verifying_key()),
+        new_key: recovery_code().verifying_key(),
+        rotated_at: founder.certificate.statement.issued_at,
+    };
+    let changed = DeviceSetChange::RecoveryRotated {
+        device_signature: founder
+            .key
+            .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+            .unwrap(),
+        rotation: Signed::sign(rotation, &next).unwrap(),
+        signer: founder.key.verifying_key(),
+    };
+    offered(
+        &env,
+        &mut session,
+        IdentityRecord::DeviceSet(changed),
+        false,
+    )
+    .await
+    .unwrap();
+    let mut last = env.org.device_of(principal);
+    let (record, _) = recovery(&mut last, &founder, &next);
+    let (_, at) = journaled(&env, &mut session, record).await;
+    assert_ne!(objects(&env, broker.addr, &child, &last, at).await, 200);
+    assert_eq!(objects(&env, broker.addr, &founder, &last, at).await, 200);
+}
+
+/// §4.6. A device listed by the authority before this journal has a key
+/// even when the journal has no usable proof for its admission.
+async fn listed_without_admission(env: Env) {
+    use rtk_identity::{DeviceProof, DeviceSetChange, IdentityRecord};
+    let broker = env.start(Start::default()).await;
+    let first = env.org.identity();
+    let principal = first.principal;
+    let mut session = Client::connect(broker.addr, &env.ca, &first).await;
+    let mut linked = env.org.device_of(principal);
+    linked.certificate = certificate(
+        principal,
+        linked.device,
+        &linked.key,
+        rtk_proto::Admitter::Device(first.device),
+        &first.key,
+    );
+    let previous = listed(&env, &mut session, &[&first, &linked], None, 0)
+        .await
+        .unwrap();
+    // Same device and issue time as the listing, but no proof from
+    // the linked device. It cannot be replayed as an admission.
+    let change = DeviceSetChange::Admitted {
+        certificate: linked.certificate.clone(),
+        signer: first.key.verifying_key(),
+        proof: DeviceProof::Enrollment,
+    };
+    let receipt = offered(&env, &mut session, IdentityRecord::DeviceSet(change), false)
+        .await
+        .unwrap();
+    let end = receipt.statement.position;
+    let code = recovery_code();
+    let mut candidate = env.org.device_of(principal);
+    std::mem::swap(&mut candidate.key, &mut linked.key);
+    let (record, _) = recovery(&mut candidate, &first, &code);
+    assert_eq!(
+        offered(&env, &mut session, record.clone(), true)
+            .await
+            .err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    listed(&env, &mut session, &[&first], Some(previous), end)
+        .await
+        .unwrap();
+    assert_eq!(
+        offered(&env, &mut session, record, true).await.err(),
+        Some(Outcome::DeviceDuplicate)
+    );
+    assert_eq!(journal_end(&mut session).await, end);
+    let (fresh, _) = recovery(&mut env.org.device_of(principal), &first, &code);
+    offered(&env, &mut session, fresh, true).await.unwrap();
+}
+
+/// §19. Recover on an empty primary, including the last removal in a long
+/// independently witnessed suffix. One cold walk takes over ten seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_broker_serves_after_a_slow_object_journal_catch_up() {
+    use rtk_proto::{AuthorityEvent, BrokerId, EntryHash};
+    use rtk_store::{AppendOutcome, JournalStore, ObjectJournalStore, ObjectKey, SequencerLease};
+    use std::sync::Arc;
+
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let pg = env.pg.as_ref().unwrap();
+    let stores = Stores::main(&env);
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 16))
+        .await
+        .unwrap();
+    let (endpoint, _, server, client) = rtk_testkit::s3::fake_s3().await;
+    let open = async |name: &str, slow: bool| {
+        let client = client.clone();
+        let transport = move |request: http::Request<Vec<u8>>| {
+            let client = client.clone();
+            async move {
+                if slow && request.method() == http::Method::GET {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                }
+                let signed = rtk_testkit::s3::sign_request(request.try_into().unwrap());
+                let received = client.execute(signed).await.unwrap();
+                let mut response = http::Response::builder().status(received.status());
+                *response.headers_mut().unwrap() = received.headers().clone();
+                Ok(response
+                    .body(received.bytes().await.unwrap().to_vec())
+                    .unwrap())
+            }
+        };
+        let resources = |name: &str| rtk_store::StoreResources {
+            storage: [format!("{name}-storage")].into(),
+            credentials: [format!("{name}-role")].into(),
+            backup_repositories: [format!("{name}-backup")].into(),
+        };
+        ObjectJournalStore::new_independent(
+            &format!("{endpoint}/{name}"),
+            transport,
+            ObjectKey::new(zeroize::Zeroizing::new([7; 32])),
+            rtk_store::ObjectJournalDeployment {
+                primary: resources("primary"),
+                journal: resources(name),
+                synchronous_ack_domains: ["region-a".into(), "region-b".into()].into(),
+                backup_retention_days: 30,
+                compliance_retention_days: 37,
+            },
+            Arc::new(rtk_env::SystemClock),
+        )
+        .await
+        .unwrap()
+    };
+    let journal = open("authority", false).await;
+    let owner = env.org.identity();
+    let removed = env.org.device_of(owner.principal);
+    let scope = Scope::Principal(owner.principal);
+    let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    journal
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    // The original journal format for a revocation without supplementary records.
+    #[derive(serde::Serialize)]
+    struct Record {
+        event: AuthorityEvent,
+        data: Supplement,
+    }
+    #[derive(Default, serde::Serialize)]
+    struct Supplement {
+        card: Option<u8>,
+        credential: Option<u8>,
+        delivery: Option<u8>,
+    }
+    let mut previous = EntryHash::GENESIS;
+    for position in 1..=384 {
+        let device = if position == 384 {
+            removed.device
+        } else {
+            rtk_types::DeviceId::from_bytes(random16())
+        };
+        let event = AuthorityEvent::Revocation {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Device {
+                principal: owner.principal,
+                device,
+            },
+            compromised_since: None,
+            at: now(),
+        };
+        let key = event.dedup_key().unwrap();
+        let body = rtk_codec::to_vec(&Record {
+            event,
+            data: Supplement::default(),
+        })
+        .unwrap();
+        let AppendOutcome::Committed(head) = journal
+            .append_cas(scope, position, lease, previous, key, body)
+            .await
+            .unwrap()
+        else {
+            panic!("new entry")
+        };
+        previous = head.hash;
+    }
+    let head = journal.head(scope).await.unwrap();
+    drop(journal);
+    // The restored primary has no live recovery hints. Startup must discover
+    // this entire scope from the journal and its witness.
+    let index = Arc::new(rtk_store_pg::PostgresObjectIndex(
+        pg.pool(&stores.primary, 4),
+    ));
+    let broker = env
+        .run(
+            primary,
+            open("authority", true)
+                .await
+                .with_index(rtk_store::JournalKind::Authority, index.clone()),
+            open("evidence", false)
+                .await
+                .with_index(rtk_store::JournalKind::Evidence, index),
+            Start {
+                restored: true,
+                witnessed: Some(witnessed(&[head], &log_key(7))),
+                ..Start::default()
+            },
+            true,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.mode,
+        ServingMode::Serving,
+        "{:?}",
+        broker.report.failures
+    );
+    assert_eq!(
+        Client::establish(broker.addr, &env.ca, &removed, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::PolicyDenied)
+    );
+    let live = Client::connect(broker.addr, &env.ca, &owner).await;
+    live.close().await;
+    broker.stop().await;
+    server.abort();
+    let _ = server.await;
 }

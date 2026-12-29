@@ -27,8 +27,11 @@ fn expected_entry(ctx: &crate::endpoint::Ctx<'_>) -> Result<KtEntry> {
             }
         }
     };
+    crate::identity_kt::include_enrollment(ctx, expected.principal, &mut expected.attributes)?;
     // This device knows its own certificate, whichever key rotation it is on.
-    let own = ctx.identity()?.certificate.statement;
+    let identity = ctx.identity()?;
+    crate::identity_kt::include_credential_signature(&mut expected, identity.credential.signature);
+    let own = identity.certificate.statement;
     if !expected.devices.contains(&own) {
         expected.devices.push(own);
     }
@@ -122,15 +125,22 @@ pub(crate) fn raised(tx: &Tx<'_>) -> Result<Vec<MonitorAlert>> {
         .unwrap_or_default())
 }
 
-/// Raise an alert about a first recovery code, in the place of an earlier one about the same.
+/// Preserve the first report. Only an earlier, newly read counting occurrence
+/// can promote an alert that previously did not count.
 pub(crate) fn raise(ctx: &crate::endpoint::Ctx<'_>, alert: MonitorAlert) -> Result<()> {
-    let code = |alert: &MonitorAlert| match alert {
-        MonitorAlert::UnexpectedRecoveryKey { key, .. } => Some(*key),
-        _ => None,
-    };
     let mut status = status(ctx)?;
-    status.alerts.retain(|held| code(held) != code(&alert));
-    status.alerts.push(alert);
+    if let MonitorAlert::UnexpectedRecoveryKey { key, counts, .. } = &alert
+        && let Some(previous) = status.alerts.iter_mut().find(|held| {
+            matches!(held, MonitorAlert::UnexpectedRecoveryKey { key: old, .. } if old == key)
+        })
+    {
+        if !*counts || matches!(previous, MonitorAlert::UnexpectedRecoveryKey { counts: true, .. }) {
+            return Ok(());
+        }
+        *previous = alert;
+    } else {
+        status.alerts.push(alert);
+    }
     if status.state != MonitorState::Contradicted {
         status.state = MonitorState::Alert;
     }
@@ -172,7 +182,7 @@ pub fn describe_alert(alert: &MonitorAlert) -> String {
             let key = data_encoding::HEXLOWER.encode(&key.to_bytes());
             let then = if *counts {
                 format!(
-                    "Nobody confirmed it on a device of yours yet, and it is the code that counts for this identity: a recovery with it takes effect after 72 hours. Find out first whether it is yours. It is if `rtkd device check-code --key {key}`, on a computer of your own where no agent runs, says that it is the code on your paper, or if you know that your first computer was put back from a copy older than the code.\nIf it is yours: 1. Link a device that your agents cannot reach with `rtk enroll --add-device`, unless you have one. 2. Accept the code with `rtk device accept-alerts`, and confirm it on that device. If you do not have it on paper, you cannot recover with it, and there is no other: if you then lose every device, your organization has to issue you a new identity.\nIf it is not yours, somebody else has had the key of your first computer. Do not accept the code. 1. Link a device of yours with `rtk enroll --add-device`. If that is refused because there is one that you never linked, somebody else decides for this identity, and step 2 does not help: go on with step 3. 2. Give your first computer a new key with `rtk device rotate`. 3. Object to every recovery that you did not begin: `rtk` then tells you how. 4. Ask whoever runs your organization to issue this identity anew"
+                    "Nobody confirmed it on a device of yours yet, and the identity journal uses it. A separate authority must also have registered the same first code. After accepting it, run `rtk up` and check the recovery note. An admitted recovery takes effect after 72 hours. Find out first whether it is yours. It is if `rtkd device check-code --key {key}`, on a computer of your own where no agent runs, says that it is the code on your paper, or if you know that your first computer was put back from a copy older than the code.\nIf it is yours: 1. Link a device that your agents cannot reach with `rtk enroll --add-device`, unless you have one. 2. Accept the code with `rtk device accept-alerts`, and confirm it on that device. If you do not have it on paper, you cannot recover with it, and there is no other: if you then lose every device, your organization has to issue you a new identity.\nIf it is not yours, somebody else has had the key of your first computer. Do not accept the code. 1. Link a device of yours with `rtk enroll --add-device`. If that is refused because there is one that you never linked, somebody else decides for this identity, and step 2 does not help: go on with step 3. 2. Give your first computer a new key with `rtk device rotate`. 3. Object to every recovery that you did not begin: `rtk` then tells you how. 4. Ask whoever runs your organization to issue this identity anew"
                 )
             } else {
                 "It counts for nobody, because another code or a further device stood in the journal before it. If you did not make it, somebody else has the key of this identity's first device: remove that device with `rtk device revoke` on another one of yours, and link another one first if you have none".to_owned()
@@ -350,6 +360,21 @@ const ASKED: &str = "lookup-asked";
 /// tried every few seconds.
 const ASK_AGAIN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(15);
 const ASK_AGAIN_FOR_OWN: rtk_types::DurationMs = rtk_types::DurationMs::from_secs(1);
+
+/// When the log was last asked for a member only because it had grown. Kept apart from [`ASKED`]: it
+/// holds up no question that somebody waits for.
+const ASKED_ANEW: &str = "lookup-asked-anew";
+/// When the broker of a log last refused a lookup because it had answered this address too many.
+const LIMITED: &[u8] = b"lookup-limited";
+/// How long after that it is asked nothing that can wait, so that what cannot is answered.
+const GIVE_WAY: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+
+/// Whether the broker of `org`'s log refused a lookup a short time ago because there were too many.
+fn gives_way(ctx: &crate::endpoint::Ctx<'_>, org: OrgId) -> Result<bool> {
+    let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
+    let limited: Option<Timestamp> = ctx.tx.get(kind::SINGLETON, &log.key(LIMITED))?;
+    Ok(limited.is_some_and(|at| ctx.now.saturating_since(at) < GIVE_WAY))
+}
 
 /// Whether to ask the log for `principal` now, noting that it is.
 fn ask_again(ctx: &crate::endpoint::Ctx<'_>, principal: rtk_types::PrincipalId) -> Result<bool> {
@@ -643,8 +668,27 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
+        self.refresh_lookup(source, principal, TRIES).await
+    }
+
+    /// The same with at most `tries` questions.
+    async fn refresh_lookup(
+        &self,
+        source: &KtSource,
+        principal: rtk_types::PrincipalId,
+        tries: usize,
+    ) -> Result<()> {
         let source = self.log_source(source, principal).await?;
-        let proof = fetch_proof(&source.network, &source.broker, principal).await?;
+        let request = kt_lookup_request(principal)?;
+        let answer = look_up_within(&source.network, &source.broker, request, tries).await;
+        if let Err(SdkError::LookupLimited(_)) = answer {
+            self.run(move |ctx| {
+                let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
+                ctx.tx.put(kind::SINGLETON, &log.key(LIMITED), &ctx.now)
+            })
+            .await?;
+        }
+        let proof = answer?.ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
         let mut facts = self
             .run(move |ctx| crate::facts::load(ctx.tx, principal))
             .await?
@@ -735,7 +779,7 @@ impl Endpoint {
                 Ok(due)
             })
             .await?;
-        self.refresh_all(source, due).await;
+        self.refresh_all(source, due, TRIES).await;
         Ok(())
     }
 
@@ -769,60 +813,107 @@ impl Endpoint {
                 Ok(due)
             })
             .await?;
-        self.refresh_all(source, due).await;
+        self.refresh_all(source, due, TRIES).await;
         self.run(move |ctx| Ok(old(ctx, &principals)?.len())).await
     }
 
-    /// Keep what the log says of the members of `space` fresh, for somebody who names one of them
+    /// Keep what the log says of the members of `spaces` fresh, for somebody who names one of them
     /// ([`members_named`](Self::members_named)). A few lookups are read again at a time, those asked
-    /// longest ago first, so whoever repeats this spreads the questions about a large space.
+    /// longest ago first whatever their space, so whoever repeats this spreads the questions. After
+    /// those that age come those made before the log grew to where this endpoint has seen it: a name
+    /// may have been given or taken away since. They give way to every other question to the log.
     pub async fn keep_member_lookups(
         &self,
         source: &KtSource,
-        space: rtk_types::SpaceId,
+        spaces: &[rtk_types::SpaceId],
     ) -> Result<()> {
         const AT_A_TIME: usize = 8;
         /// How long a member whose lookup did not become fresh is left before it is asked again.
         const PAUSE: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
-        let due = self
-            .run(move |ctx| {
-                let me = ctx.principal()?;
-                let members: std::collections::BTreeSet<_> = crate::space::roster(ctx, space)?
-                    .into_iter()
-                    .map(|member| member.principal)
-                    .filter(|member| *member != me)
-                    .collect();
-                let mut due = Vec::new();
-                for member in members {
-                    let asked: Option<Timestamp> = ctx.tx.get(ASKED, member.as_bytes())?;
-                    if asked.is_some_and(|at| ctx.now.saturating_since(at) < PAUSE) {
-                        continue;
+        /// How many questions are asked within [`PAUSE`] only because the log grew: a third of what a
+        /// broker answers an address, which an endpoint on the same machine may share.
+        const ASKED_ANEW_IN_ALL: usize = 20;
+        for grown in [false, true] {
+            let spaces = spaces.to_vec();
+            let due = self
+                .run(move |ctx| {
+                    let now = ctx.now;
+                    let recent = |at: &Timestamp| now.saturating_since(*at) < PAUSE;
+                    let table = if grown { ASKED_ANEW } else { ASKED };
+                    let mut room = AT_A_TIME;
+                    if grown {
+                        let asked = ctx.tx.scan::<Timestamp>(table, &[])?;
+                        let asked = asked.iter().filter(|(_, at)| recent(at)).count();
+                        room = room.min(ASKED_ANEW_IN_ALL.saturating_sub(asked));
                     }
-                    if let Some(facts) = crate::facts::load(ctx.tx, member)?
-                        && !facts.log_current(ctx.tx, ctx.now, &ctx.inner.trust)?
-                    {
-                        due.push((asked, member));
+                    let me = ctx.principal()?;
+                    let mut members = std::collections::BTreeSet::new();
+                    for space in spaces {
+                        // This endpoint may not be in one of them yet. That holds up no other.
+                        match crate::receive::verdict(crate::space::roster(ctx, space))? {
+                            Ok(roster) => {
+                                members.extend(roster.into_iter().map(|one| one.principal));
+                            }
+                            Err(outcome) => {
+                                tracing::debug!(%space, %outcome, "members' names not read again");
+                            }
+                        }
                     }
-                }
-                due.sort_unstable();
-                due.truncate(AT_A_TIME);
-                for (_, member) in &due {
-                    ctx.tx.put(ASKED, member.as_bytes(), &ctx.now)?;
-                }
-                Ok(due.into_iter().map(|(_, member)| member).collect())
-            })
-            .await?;
-        self.refresh_all(source, due).await;
+                    members.remove(&me);
+                    let mut due = Vec::new();
+                    for member in members {
+                        let asked: Option<Timestamp> = ctx.tx.get(table, member.as_bytes())?;
+                        if asked.as_ref().is_some_and(recent) {
+                            continue;
+                        }
+                        let Some(facts) = crate::facts::load(ctx.tx, member)? else {
+                            continue;
+                        };
+                        let trust = &ctx.inner.trust;
+                        let judge = || {
+                            let current = facts.log_current(ctx.tx, now, trust)?;
+                            if !grown || !current {
+                                return Ok(!grown && !current);
+                            }
+                            let org = facts.credential.statement.org;
+                            Ok(!facts.log_seen(ctx.tx, trust)? && !gives_way(ctx, org)?)
+                        };
+                        // One that cannot be checked any more holds up no other.
+                        let is_due = crate::receive::verdict(judge())?.unwrap_or_else(|outcome| {
+                            tracing::debug!(%member, %outcome, "a member's lookup is not read again");
+                            false
+                        });
+                        if is_due {
+                            due.push((asked, member));
+                        }
+                    }
+                    due.sort_unstable();
+                    due.truncate(room);
+                    for (_, member) in &due {
+                        ctx.tx.put(table, member.as_bytes(), &now)?;
+                    }
+                    Ok(due.into_iter().map(|(_, member)| member).collect())
+                })
+                .await?;
+            // One that the log grew under is due again anyway.
+            let tries = if grown { 1 } else { TRIES };
+            self.refresh_all(source, due, tries).await;
+        }
         Ok(())
     }
 
     /// Ask the log for each of `principals`. It answers for one at a time, so several are asked at
     /// once.
-    async fn refresh_all(&self, source: &KtSource, principals: Vec<rtk_types::PrincipalId>) {
+    async fn refresh_all(
+        &self,
+        source: &KtSource,
+        principals: Vec<rtk_types::PrincipalId>,
+        tries: usize,
+    ) {
         use futures::{StreamExt, stream};
         stream::iter(principals)
             .for_each_concurrent(8, |principal| async move {
-                if let Err(error) = self.refresh_principal_kt(source, principal).await {
+                if let Err(error) = self.refresh_lookup(source, principal, tries).await {
                     tracing::debug!(%principal, outcome = %rtk_types::HasOutcome::outcome(&error), "lookup not refreshed");
                 }
             })
@@ -859,7 +950,7 @@ impl Endpoint {
     /// messaging; admission and host-confidential decisions read these same stored marks.
     pub async fn monitoring_unavailable(&self) -> Result<()> {
         self.run_changed(move |ctx| {
-            let mut marks = crate::facts::marks(ctx.tx)?;
+            let mut marks = crate::facts::stored_marks(ctx.tx)?;
             marks.kt_at = None;
             marks.kt_witnesses = 0;
             crate::facts::put_marks(ctx.tx, &marks)?;
@@ -973,7 +1064,7 @@ impl Endpoint {
                 };
             }
             status.at = ctx.now;
-            let mut marks = crate::facts::marks(ctx.tx)?;
+            let mut marks = crate::facts::stored_marks(ctx.tx)?;
             let anchor = fresh.cosigned_checkpoint().filter(|note| {
                 old.as_ref()
                     .is_none_or(|old| note.head().size >= old.head().size)
@@ -1110,8 +1201,20 @@ pub(crate) async fn look_up(
     broker: &str,
     request: Vec<u8>,
 ) -> Result<Option<crate::KtProof>> {
-    // The log can grow between the two reads; the pair is retried once before giving up.
-    for _ in 0..2 {
+    look_up_within(network, broker, request, TRIES).await
+}
+
+/// How often the log is asked at most for one lookup: it can grow between the two reads, and the pair
+/// is retried once before giving up.
+const TRIES: usize = 2;
+
+async fn look_up_within(
+    network: &rtk_net::Network,
+    broker: &str,
+    request: Vec<u8>,
+    tries: usize,
+) -> Result<Option<crate::KtProof>> {
+    for _ in 0..tries {
         let url = format!("{broker}{KT_LOOKUP_PATH}");
         let Some(lookup) = fetch_held(network, &url, request.clone()).await? else {
             return Ok(None);

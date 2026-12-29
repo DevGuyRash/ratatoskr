@@ -146,6 +146,9 @@ pub mod classes {
     /// cell's ephemeral key.
     pub const SECRET_USE: StatementClass =
         StatementClass::new("ratatoskr.secret-use", KeyClass::Session);
+    /// A recipient's consent to precisely one secret offer (§7.11).
+    pub const SECRET_ACCEPTANCE: StatementClass =
+        StatementClass::new("ratatoskr.secret-acceptance", KeyClass::Device);
     /// Whose the policy issuer of a secret is (§7.11), signed by its creator's device.
     pub const SECRET_AUTHORITY: StatementClass =
         StatementClass::new("ratatoskr.secret-authority", KeyClass::Device);
@@ -240,6 +243,7 @@ pub mod classes {
         HTTP_REQUEST,
         SECRET_USE,
         SECRET_AUTHORITY,
+        SECRET_ACCEPTANCE,
         CONSENT_NARROW,
         CONTROLLER_CONSENT_NARROW,
         CONTROLLER_CONSENT_SEALED,
