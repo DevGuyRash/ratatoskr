@@ -79,6 +79,10 @@ impl BoundaryChecks for NoticeBoundary {
         if status.removed {
             return Err(Outcome::PolicyDenied.into());
         }
+        self.endpoint
+            .authorize_egress_destination(config.space, registration.destination()?.id)
+            .await
+            .map_err(mapped)?;
         let flight = registration
             .flight()
             .await?

@@ -696,3 +696,25 @@ async fn resumed_digest_rechecks_even_the_message_without_the_locator() {
     assert_eq!(s.notices()[0]["count"], "1");
     assert!(s.registration.pending().await.unwrap().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notify_cannot_outlive_the_destination_visible_to_other_members() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(immediate(), true).await;
+    let destination = s.registration.destination().unwrap();
+    let id = s
+        .bob
+        .endpoint
+        .publish_notify_destination(s.space, destination, true)
+        .await
+        .unwrap();
+    s.b.wait_accepted(id, sdk::WAIT).await.unwrap();
+    s.peer_says("after the destination was withdrawn").await;
+    let report = s
+        .sender(clock())
+        .pass(&s.registration, &s.aliases)
+        .await
+        .unwrap();
+    assert!(!report.delivered);
+    assert_eq!(s.fake.count(), 0);
+}
