@@ -866,6 +866,11 @@ async fn group_journey(env: Env) {
     ballot.statement = rtk_proto::Signed::sign(ballot.statement.statement, &kc).unwrap();
     outsider["vote"] = json!(data_encoding::BASE64.encode(&rtk_codec::to_vec(&ballot).unwrap()));
     let unauthorized = env.path("unauthorized.json");
+    let request = rtk_proto::Signed::sign(rtk_broker::succession::RetireVote(ballot), &kc).unwrap();
+    let text = data_encoding::BASE64.encode(&rtk_codec::to_vec(&request).unwrap());
+    fs::write(&unauthorized, json!({"handovers":[{"text":text}]}).to_string()).unwrap();
+    let (_, refused) = a.cli(&["operator", "succession", "--config", config, "--retire", unauthorized.to_str().unwrap()], None).await;
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
     fs::write(&unauthorized, outsider.to_string()).unwrap();
     let (_, denied) = a
         .cli(

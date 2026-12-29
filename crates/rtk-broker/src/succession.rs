@@ -359,6 +359,17 @@ pub struct Proposal {
 
 pub type Devices = BTreeMap<DeviceId, (PrincipalId, VerifyingKey)>;
 
+/// A ballot can circulate freely. Withdrawing it needs a separate
+/// signature of the same voting device.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetireVote(pub SuccessionVote);
+
+impl Statement for RetireVote {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.retire-vote/1", KeyClass::Device)
+    }
+}
+
 /// The voted decision and the quorum signatures, retained through the journal commit.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Appointment {
