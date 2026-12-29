@@ -623,6 +623,7 @@ pub(crate) async fn commit_secret<P, J>(
     lease: SequencerLease,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: AuthorityEvent,
+    notice: Option<crate::journal::NoticeSlot>,
 ) -> BrokerResult<crate::wire::SecretRevocationAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -676,6 +677,7 @@ where
             )?),
             crate::journal::AuthorityData {
                 credential: Some(credential.clone()),
+                notice,
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),

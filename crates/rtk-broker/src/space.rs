@@ -1682,11 +1682,15 @@ where
             } => {
                 let result = match self.fence().await {
                     Ok(lease) => {
+                        // The log of a closed space takes no notice. If it comes back, this one goes behind it.
+                        let open = self.state.gap.is_none();
+                        let slot = open.then(|| self.notice_slot(self.now()));
                         let committed = crate::authority::commit_secret(
                             &self.shared,
                             lease,
                             &credential,
                             event,
+                            slot,
                         )
                         .await;
                         if matches!(
