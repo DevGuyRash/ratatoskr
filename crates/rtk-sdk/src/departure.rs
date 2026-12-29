@@ -504,14 +504,15 @@ fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
     Ok(false)
 }
 
-/// The next member of `space` to remove whose removal is this device's turn, if there is one.
-fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Departure>> {
+/// The next member of `space` to remove whose removal is this device's turn, if there is one, and how
+/// long the first turn of this device that is still to come takes.
+fn turns(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<(Option<Departure>, Option<DurationMs>)> {
     let Some(record) = space::find(ctx.tx, space)? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     // One commit at a time: what is on its way now changes the roster.
     if !record.is_operational() || record.pending_commit.is_some() {
-        return Ok(None);
+        return Ok((None, None));
     }
     let roster = space::roster(ctx, space)?;
     let leaving = departures(ctx, space, &roster)?;
@@ -522,7 +523,7 @@ fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Departure>> {
             ctx.tx.delete(KNOWN, &key)?;
         }
     }
-    let mut due = None;
+    let (mut due, mut soonest) = (None, None);
     for departure in &leaving {
         let Some(turn) = turn(ctx, &record, &roster, &leaving, departure)? else {
             continue;
@@ -539,15 +540,17 @@ fn next(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Departure>> {
                 ctx.now
             }
         };
-        let wait = TURN.as_millis().saturating_mul(turn);
-        if due.is_none()
-            && ctx.now.saturating_since(known).as_millis() >= wait
-            && covered(ctx, departure)?
-        {
+        let turn = known.saturating_add(DurationMs::from_millis(
+            TURN.as_millis().saturating_mul(turn),
+        ));
+        if ctx.now < turn {
+            let left = turn.saturating_since(ctx.now);
+            soonest = Some(soonest.map_or(left, |other: DurationMs| other.min(left)));
+        } else if due.is_none() && covered(ctx, departure)? {
             due = Some(*departure);
         }
     }
-    Ok(due)
+    Ok((due, soonest))
 }
 
 impl Endpoint {
@@ -622,6 +625,16 @@ impl Endpoint {
         self.drive_departures(client, changes).await
     }
 
+    /// How long until the next turn of this device comes to take somebody out who has to leave.
+    pub async fn next_departure_turn(&self) -> Result<Option<Duration>> {
+        let mut soonest = None;
+        for space in self.spaces().await? {
+            let (_, turn) = self.run(move |ctx| turns(ctx, space)).await?;
+            soonest = soonest.into_iter().chain(turn).min();
+        }
+        Ok(soonest.map(|left| Duration::from_millis(left.as_millis())))
+    }
+
     /// One daemon pass (§4.7). A second trigger shares the ongoing work. The
     /// endpoint is also the owner of the single ordered SDK reader.
     pub async fn maintain_members(&self, client: &BrokerClient) -> Result<()> {
@@ -649,7 +662,7 @@ impl Endpoint {
     async fn queue_departure(&self, space: SpaceId) -> Result<Option<OutboxId>> {
         let queued = self
             .run(move |ctx| {
-                let Some(departure) = next(ctx, space)? else {
+                let (Some(departure), _) = turns(ctx, space)? else {
                     return Ok(None);
                 };
                 if departure.reason == DepartureReason::AttachmentEnded

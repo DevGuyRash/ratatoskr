@@ -784,15 +784,18 @@ async fn member_rounds(runtime: &Arc<EndpointRuntime>, agents: &crate::api::Agen
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut running = std::collections::BTreeSet::new();
     let mut rounds = FuturesUnordered::new();
+    let mut turns = FuturesUnordered::new();
     let mut agents_due = false;
     loop {
         // Never wait for the directory lock inside a branch: an agent
         // being provisioned must not stop polling the existing readers.
         let endpoints = tokio::select! {
-            Some(key) = rounds.next(), if !rounds.is_empty() => {
+            Some((key, endpoint)) = rounds.next(), if !rounds.is_empty() => {
                 running.remove(&key);
+                turns.push(take_turn(endpoint));
                 continue;
             }
+            Some(()) = turns.next(), if !turns.is_empty() => continue,
             _ = tick.tick() => {
                 agents_due = true;
                 vec![runtime.clone()]
@@ -819,9 +822,29 @@ async fn member_rounds(runtime: &Arc<EndpointRuntime>, agents: &crate::api::Agen
                     }
                 }.await;
                 unfinished(&endpoint, result);
-                key
+                (key, endpoint)
             });
         }
+    }
+}
+
+/// Take out who has to leave when the turn of `endpoint` comes (§4.7). The rounds alone could miss by
+/// little a turn that ends just after one, and the member would stay for another whole interval. A
+/// turn further away is left to a later round.
+async fn take_turn(endpoint: Arc<EndpointRuntime>) {
+    let turn = endpoint.endpoint().next_departure_turn().await;
+    let Some(left) = turn
+        .ok()
+        .flatten()
+        .filter(|left| *left <= MAINTENANCE_INTERVAL)
+    else {
+        return;
+    };
+    tokio::time::sleep(left).await;
+    if let Ok(client) = endpoint.sequencer().await
+        && let Err(error) = endpoint.endpoint().remove_departed(&client).await
+    {
+        tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "a turn to take members out was missed");
     }
 }
 

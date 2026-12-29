@@ -318,8 +318,17 @@ async fn a_revoked_member_is_taken_out_while_everybody_who_administers_the_space
     drop(bob.process.take());
 
     expel(&alice, carol_up.principal).await;
-    // Dave may remove nobody who was not revoked.
+    let leaving = async || match view(&dave, space).await.leaving {
+        leaving if leaving.is_empty() => Err(json!("nobody has to leave")),
+        _ => Ok(()),
+    };
+    eventually("Dave knows that Carol has to leave", leaving).await;
+    let known = std::time::Instant::now();
+    // Bob comes before Dave, who waits a minute for him, and not until some later round.
     removed(&dave, space, carol_up.device).await;
+    let waited = known.elapsed();
+    assert!(waited.as_secs() < 85, "Dave took {waited:?}");
+    // Dave may remove nobody who was not revoked.
     assert!(view(&dave, space).await.leaving.is_empty());
 
     bob.restart().await;
