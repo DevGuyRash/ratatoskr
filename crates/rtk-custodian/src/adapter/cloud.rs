@@ -175,6 +175,18 @@ impl Custodian {
     ) -> Result<Phase> {
         let now = self.now();
         let bundle = PolicyBundle::decode(&plan.child.policy)?;
+        self.inner.designations.require_signed(&bundle.policy)?;
+        // The issuer must return the requested scope or omit it. Do not ask
+        // for a credential whose signed child policy lacks the required floor.
+        if self.inner.designations.unsigned_minting_scope(
+            rtk_net::Destination::parse(&plan.audience)?.origin(),
+            &plan.scope,
+            &bundle.policy.evidence,
+        ) {
+            return Err(Error::policy(
+                "minting scope outside the signed child policy",
+            ));
+        }
         if bundle.policy.creator != record.bundle.policy.creator
             || bundle.policy.recipients != record.bundle.policy.recipients
             || bundle.policy.handle == record.bundle.policy.handle

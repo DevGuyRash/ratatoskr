@@ -75,13 +75,21 @@ impl Designations {
         Ok(())
     }
 
-    pub(crate) fn mints(&self, origin: &rtk_net::Origin, scope: &str) -> bool {
-        self.minting_scopes
-            .get(origin.as_str())
-            .is_some_and(|names| {
-                scope
-                    .split_ascii_whitespace()
-                    .any(|name| names.contains(name))
-            })
+    pub(crate) fn unsigned_minting_scope(
+        &self,
+        origin: &rtk_net::Origin,
+        scope: &str,
+        evidence: &CapabilityEvidence,
+    ) -> bool {
+        !evidence.issuer_scope_mints
+            && !evidence.creator_declares_minting
+            && self
+                .minting_scopes
+                .get(origin.as_str())
+                .is_some_and(|names| {
+                    scope
+                        .split_ascii_whitespace()
+                        .any(|name| names.contains(name))
+                })
     }
 }

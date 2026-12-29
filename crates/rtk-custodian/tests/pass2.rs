@@ -6021,7 +6021,7 @@ async fn separate_registry_publication_grants_send_the_provider_wire_format() {
 async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_handles() {
     use rtk_custodian::adapter::cloud::Exchange;
     use std::process::{Command, Stdio};
-    for profile in ["gcp", "azure"] {
+    for (profile, minting) in [("gcp", true), ("gcp", false), ("azure", false)] {
         let mut env = Env::new();
         if profile == "azure" {
             env.key_store = key_file(env.dir.path());
@@ -6102,6 +6102,13 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             }
         })
         .await;
+        if minting {
+            std::fs::write(
+                env.dir.path().join("custody-policy.json"),
+                json!({"minting_scopes":{(issuer.origin.clone()):["read"]}}).to_string(),
+            )
+            .unwrap();
+        }
         let mut config = env.config();
         config.conformance.facts.claimed = rtk_types::CustodianClass::Sc1;
         config.network = Some(network(
@@ -6225,6 +6232,19 @@ async fn cloud_assertions_are_provider_bound_and_access_tokens_become_sealed_han
             user_verified: true,
             ceremony_completed: true,
         });
+        if minting {
+            let _ = gate.call(call).await;
+            assert!(
+                issuer.seen().is_empty(),
+                "the child did not carry a minting floor"
+            );
+            assert_eq!(
+                c.explain(child.handle).await.unwrap_err().outcome,
+                Outcome::NotFound
+            );
+            gate.close().await;
+            continue;
+        }
         let answer = if profile == "azure" {
             std::fs::write(env.dir.path().join("ca.der"), ca.cert_der().as_ref()).unwrap();
             std::fs::write(env.dir.path().join("origin"), &issuer.origin).unwrap();

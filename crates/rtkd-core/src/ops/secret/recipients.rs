@@ -3,7 +3,7 @@
 //! enforcement meet the policy, and whether the recipient's own endpoint takes such a secret.
 use super::*;
 use rtk_sdk::SecretRecipient;
-use rtk_secrets::custody::{CarryMode, ClassBasis, Custody, RecipientPath, check_recipient};
+use rtk_secrets::custody::{ClassBasis, Custody, check_s2};
 use rtk_types::{PrincipalId, SpaceId};
 
 /// How long a recipient's endpoint has to answer. One that is away answers when it returns, and
@@ -78,27 +78,17 @@ pub(super) async fn own_custodian(
 /// `policy`: `unsupported-for-recipient` otherwise (§7.11: never to X0 or SC-3).
 pub(crate) fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
     let evidence = rtk_custodian::adapter::observed_capabilities(policy);
-    for clause in &policy.uses {
-        let path = RecipientPath {
-            mode: if clause.class == UseClass::Mediated(MraClass::Mra4) {
-                CarryMode::S2Contained
-            } else {
-                CarryMode::S2Bound
-            },
-            agent: recipient.agent,
-            enforcement: recipient.enforcement,
-            custody: Custody {
-                class: recipient.class,
-                basis: ClassBasis::Declared,
-            },
-            veiled: clause.class == UseClass::Veiled,
-            signed_same_host_ack: policy.acknowledgments.same_host_custody,
-            require_attested: policy.require_attested,
-        };
-        check_recipient(&evidence, path)
-            .map_err(|error| Error::refused(error.outcome(), "secret recipient custody class"))?;
-    }
-    Ok(())
+    check_s2(
+        policy,
+        &evidence,
+        recipient.agent,
+        recipient.enforcement,
+        Custody {
+            class: recipient.class,
+            basis: ClassBasis::Declared,
+        },
+    )
+    .map_err(|error| Error::refused(error.outcome(), "secret recipient custody class"))
 }
 
 /// Whether each recipient's custody and enforcement allow a secret of `policy`, and then, by its

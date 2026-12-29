@@ -451,7 +451,6 @@ impl Custodian {
         (value, expires_in, issuer_scope): Issued,
         targets: Option<Vec<CustodianRecipient>>,
     ) -> Result<IngestAnswer> {
-        let policy = PolicyBundle::decode(&request.policy)?.policy;
         let issuer_expires =
             expires_in.and_then(|s| self.now().checked_add(rtk_types::DurationMs::from_secs(s)));
         let twin = match &spec.twin {
@@ -470,7 +469,7 @@ impl Custodian {
                     twin.request.clone(),
                     self.redeem_code(
                         spec,
-                        &policy.evidence,
+                        &PolicyBundle::decode(&twin.request.policy)?.policy.evidence,
                         crate::settle::companion_key(spec.ext_key)?,
                         twin.code.expose(),
                         twin.code_verifier.as_ref().map(SecretText::expose),
@@ -680,13 +679,11 @@ impl Custodian {
         let token = crate::issuer::decode(&response.body)
             .map_err(|_| Error::unknown("the issuer's credential cannot be read"))?;
         // A subject is needed for twin comparison, never for the custody floor.
-        if token
-            .scope
-            .as_ref()
-            .is_some_and(|scope| self.inner.designations.mints(&issuer, scope.as_str()))
-            && !evidence.issuer_scope_mints
-            && !evidence.creator_declares_minting
-        {
+        if token.scope.as_ref().is_some_and(|scope| {
+            self.inner
+                .designations
+                .unsigned_minting_scope(&issuer, scope.as_str(), evidence)
+        }) {
             return Err(Error::unknown(
                 "issuer reported minting authority outside the signed floor",
             ));

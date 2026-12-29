@@ -244,3 +244,33 @@ pub fn check_decryption(
     }
     Ok(())
 }
+
+/// A recipient must qualify for every clause before the value is sealed or opened (§25 F2).
+pub fn check_s2(
+    policy: &crate::policy::UsePolicy,
+    evidence: &CapabilityEvidence,
+    agent: bool,
+    enforcement: EnforcementClass,
+    custody: Custody,
+) -> Result<()> {
+    use rtk_types::{MraClass, UseClass};
+    for clause in &policy.uses {
+        check_recipient(
+            evidence,
+            RecipientPath {
+                mode: if clause.class == UseClass::Mediated(MraClass::Mra4) {
+                    CarryMode::S2Contained
+                } else {
+                    CarryMode::S2Bound
+                },
+                agent,
+                enforcement,
+                custody,
+                veiled: clause.class == UseClass::Veiled,
+                signed_same_host_ack: policy.acknowledgments.same_host_custody,
+                require_attested: policy.require_attested,
+            },
+        )?;
+    }
+    Ok(())
+}

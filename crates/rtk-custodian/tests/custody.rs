@@ -1766,12 +1766,34 @@ async fn origin_designations_must_travel_in_the_signed_policy() {
             .await
         };
         assert_eq!(put(&p).await, IngestAnswer::Refused(Outcome::PolicyDenied));
+        let observed = rtk_custodian::serve::answer_gate(
+            &home,
+            GateCall::Classify {
+                uses: p.uses.clone(),
+                evidence: p.evidence.clone(),
+            },
+        )
+        .await;
         p.evidence.destination_mints = designation == "minting";
         p.evidence.production = designation == "production";
+        assert_eq!(observed, GateAnswer::Classified(p.evidence.clone()));
         assert!(matches!(
             put(&p).await,
             IngestAnswer::PendingActivation { .. }
         ));
+    }
+}
+
+#[test]
+fn invalid_designations_cannot_silently_disable_the_floor() {
+    let env = Env::new();
+    for file in [
+        r#"{"mint":["https://api.acme.test"]}"#,
+        r#"{"production":["https://api.acme.test/path"]}"#,
+        r#"{"minting_scopes":{"https://api.acme.test":["read issue:keys"]}}"#,
+    ] {
+        std::fs::write(env.dir.path().join("custody-policy.json"), file).unwrap();
+        assert!(rtk_custodian::Designations::load(env.dir.path()).is_err());
     }
 }
 

@@ -307,7 +307,15 @@ impl Custodian {
         }
         // The receiver's custody floor applies before opening the envelope, not just at
         // its first use. The caller's actual execution class is checked again at use.
-        if !restored {
+        if !restored && mode == rtk_secrets::custody::CarryMode::S2Bound {
+            rtk_secrets::custody::check_s2(
+                &policy,
+                &self.observed_capabilities(&policy),
+                recipient.agent,
+                rtk_types::EnforcementClass::X1,
+                custody,
+            )?;
+        } else if !restored {
             rtk_secrets::custody::check_recipient(
                 &self.observed_capabilities(&policy),
                 rtk_secrets::custody::RecipientPath {
