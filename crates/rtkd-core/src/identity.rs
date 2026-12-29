@@ -1936,11 +1936,17 @@ pub(crate) async fn enroll_link(
     let endpoint = runtime.endpoint();
     let operation = OperationId::Enroll;
     match link {
-        EnrollLink::OrgSignIn => completed(operation, EnrollmentResult {
-            handover: Some(crate::oidc::begin(runtime).await?),
-            note: Some("Give the handover to the person. On their own connected computer where no agent runs, save it as start and run rtkd device enroll --state-dir DIR --oidc --handover start within ten minutes. They need a passkey or security key. Nobody is enrolled yet.".into()),
-            ..result(runtime)
-        }),
+        EnrollLink::OrgSignIn => completed(
+            operation,
+            EnrollmentResult {
+                handover: Some(crate::oidc::begin(runtime).await?),
+                note: Some(format!(
+                    "Tell the person before they sign in. {} Give the handover to the person. On their own connected computer where no agent runs, save it as start and run rtkd device enroll --state-dir DIR --oidc --handover start within ten minutes. They need a passkey or security key. Nobody is enrolled yet.",
+                    crate::oidc::NOTICE
+                )),
+                ..result(runtime)
+            },
+        ),
         EnrollLink::DeviceCode | EnrollLink::PollDeviceCode { .. } => {
             let ticket = match link {
                 EnrollLink::PollDeviceCode { ticket } => Some(ticket),

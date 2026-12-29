@@ -15,6 +15,8 @@ use zeroize::Zeroizing;
 
 mod browser;
 
+pub(crate) const NOTICE: &str = "Your organization can read all sign-in details the provider sends, which may include your name and email address. The provider learns when you enroll, and the server sees that an enrollment happens and when.";
+
 const OFFER: StatementClass =
     StatementClass::new("ratatoskr.oidc.offer", KeyClass::IdentityAuthority);
 const GRANT: StatementClass =

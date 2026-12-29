@@ -154,7 +154,7 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
     )
     .unwrap();
     let mut cmd = command(&person);
-    cmd.env("RTK_FAILPOINTS","first-device.before-install=error");
+    cmd.env("RTK_FAILPOINTS", "first-device.before-install=error");
     cmd.arg("--handover").arg("start");
     let page = std::fs::File::create(
         Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
@@ -174,12 +174,18 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
     exchange(&listener, &tls, &params, &good);
     client.confirm();
     let output = client.client.wait_with_output().unwrap();
-    assert!(!output.status.success(), "the admission answer should have been dropped");
+    assert!(
+        !output.status.success(),
+        "the admission answer should have been dropped"
+    );
     let saved = person.state.join("oidc-grant");
     assert!(saved.exists());
     std::fs::remove_file(person.disk.path().join("start")).unwrap();
     let mut retry = command(&person);
-    retry.env("RTK_E2E_LATE_ENROLLMENT","1").args(["--handover","start"]).stderr(Stdio::inherit());
+    retry
+        .env("RTK_E2E_LATE_ENROLLMENT", "1")
+        .args(["--handover", "start"])
+        .stderr(Stdio::inherit());
     let mut resumed = Enrolling::start(retry);
     resumed.line_with("Going on with what you confirmed earlier.");
     let (_, principal_line) = resumed.line_with("You are enrolled as ");
@@ -188,12 +194,12 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
     assert!(!resumed.client.wait().unwrap().success());
     assert!(saved.exists());
     let recovery = Enrolling::start(command(&person)).finish();
-    assert_eq!(first_code,recovery);
+    assert_eq!(first_code, recovery);
     assert!(!saved.exists());
     drop(page);
     assert_eq!(recovery.split('-').count(), 7);
     let (daemon, principal) = person.up();
-    assert_eq!(principal_line,format!("{principal}."));
+    assert_eq!(principal_line, format!("{principal}."));
     daemon.stop();
 
     let other = new_device();
@@ -238,16 +244,22 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
                     "nonce" => value["nonce"] = json!("different"),
                     "expired" => {
                         let now = value["iat"].as_u64().unwrap();
-                        value["iat"] = json!(now-10);
-                        value["auth_time"] = json!(now-10);
-                        value["exp"] = json!(now-1);
+                        value["iat"] = json!(now - 10);
+                        value["auth_time"] = json!(now - 10);
+                        value["exp"] = json!(now - 1);
                     }
-                    "missing-auth-time" => {value.as_object_mut().unwrap().remove("auth_time");}
+                    "missing-auth-time" => {
+                        value.as_object_mut().unwrap().remove("auth_time");
+                    }
                     "old-auth-time" => value["auth_time"] = json!(1),
                     _ => {}
                 }
                 let token = signed(&key, value);
-                let token = if case == "signature" { format!("{token}A") } else { token };
+                let token = if case == "signature" {
+                    format!("{token}A")
+                } else {
+                    token
+                };
                 exchange(&listener, &tls, &query, &token);
                 "not-admitted"
             }
@@ -278,29 +290,45 @@ fn org_sign_in_explains_disclosure_before_login_and_stops_on_decline() {
     std::fs::write(server.machine.state.join("oidc.json"), config.to_string()).unwrap();
     let running = server.run();
     let agent = server.join();
-    let request = json!({"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}).to_string();
+    let request =
+        json!({"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}).to_string();
     let start = agent.done(&["--start-daemon", "enroll", "--args", &request]);
     let person = server.join();
+    std::fs::write(person.state.join("oidc-grant"), "invalid saved grant").unwrap();
     let mut client = Enrolling::start(command(&person));
     let (text, link) = client.line_with("Sign in here: ");
     let url = Url::parse(&link).unwrap();
     let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
     let mut callback = Url::parse(&params["redirect_uri"]).unwrap();
-    callback.query_pairs_mut().append_pair("state",&params["state"]).append_pair("error","access_denied");
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &params["state"])
+        .append_pair("error", "access_denied");
     reqwest::blocking::get(callback).unwrap();
-    let until = Instant::now()+Duration::from_secs(5);
-    while client.client.try_wait().unwrap().is_none() && Instant::now()<until {
+    let until = Instant::now() + Duration::from_secs(5);
+    while client.client.try_wait().unwrap().is_none() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
     }
     let stopped = client.client.try_wait().unwrap().is_some();
-    if !stopped { client.client.kill().unwrap(); }
+    if !stopped {
+        client.client.kill().unwrap();
+    }
     let output = client.client.wait_with_output().unwrap();
     running.stop();
     let notice = "Your organization can read all sign-in details the provider sends, which may include your name and email address. The provider learns when you enroll, and the server sees that an enrollment happens and when.";
-    assert!(text.split_once("Sign in here: ").unwrap().0.contains(notice));
+    assert!(
+        text.split_once("Sign in here: ")
+            .unwrap()
+            .0
+            .contains(notice)
+    );
     assert!(start["note"].as_str().unwrap().contains(notice));
-    assert_eq!(params["prompt"],"login");
-    assert_eq!(params["max_age"],"0");
+    assert_eq!(params["prompt"], "login");
+    assert_eq!(params["max_age"], "0");
     assert!(stopped && !output.status.success());
-    assert!(String::from_utf8(output.stderr).unwrap().contains("declined"));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("declined")
+    );
 }

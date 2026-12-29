@@ -192,6 +192,8 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Organization, authority and root keys
 
+- **Organization sign-in** (PRD §4.2). An agent on the operator's own installation cannot start a handover. A malformed `oidc.json` looks like an absent file and gives the operator no diagnostic. Only one provider signing key is accepted, so rotation can interrupt sign-ins until the operator updates the file.
+
 - **A founded broker cannot replace its own signing and log keys.** Giving the organization another root does not replace the broker keys kept on the same machine.
 - **A device code approved before a root rotation** is refused for good if the agent asks for it only afterwards (PRD §4.2; `rtk-broker/src/kt.rs`), because the record holds the old certificate. *By hand:* begin a new code.
 - **A retired root can still declare itself compromised** (PRD §18.6; `rtk-identity/src/org.rs`). A member who has not heard of the rotation believes it, then refuses the rotation, and needs `rtkd org-root repin`. *By hand:* destroy the retired key directory once every member has followed. To do: let the signers' agreement outrank a later declaration by the root they replaced.

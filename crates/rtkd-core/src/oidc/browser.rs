@@ -15,7 +15,7 @@ fn random() -> String {
     URL.encode(bytes.as_ref())
 }
 
-fn callback(uri: &Uri, state: &str, issuer: &str) -> Option<Zeroizing<String>> {
+fn callback(uri: &Uri, state: &str, issuer: &str) -> Option<Result<Zeroizing<String>>> {
     let mut matched = false;
     let mut code = None;
     let mut returned_issuer = false;
@@ -23,7 +23,13 @@ fn callback(uri: &Uri, state: &str, issuer: &str) -> Option<Zeroizing<String>> {
         match name.as_ref() {
             "state" if !matched && value == state => matched = true,
             "code" if code.is_none() && !value.is_empty() && value.len() <= 4096 => {
-                code = Some(Zeroizing::new(value.into_owned()))
+                code = Some(Ok(Zeroizing::new(value.into_owned())))
+            }
+            "error" if code.is_none() && value == "access_denied" => {
+                code = Some(Err(Error::refused(
+                    Outcome::NotAdmitted,
+                    "sign-in was declined",
+                )))
             }
             "state" | "code" | "error" => return None,
             "iss" if !returned_issuer && value == issuer => returned_issuer = true,
@@ -67,7 +73,10 @@ async fn authorize(
             let accepted = headers
                 .get(header::HOST)
                 .is_some_and(|h| h == host.as_str())
-                && callback(&uri, &state, &issuer).is_some_and(|code| send.try_send(code).is_ok());
+                && callback(&uri, &state, &issuer).is_some_and(|code| {
+                    let granted = code.is_ok();
+                    send.try_send(code).is_ok() && granted
+                });
             async move {
                 let (status, message) = if accepted {
                     (
@@ -92,7 +101,7 @@ async fn authorize(
         }),
     );
     println!(
-        "Use your own browser on this computer. Check the organization's sign-in address before continuing. Never forward this URL. If the provider declines or does not load, stop with Ctrl-C and try again.\nSign in here: {url}"
+        "{NOTICE}\nUse your own browser on this computer. Check the organization's sign-in address before continuing. Never forward this URL. If the page does not load, stop with Ctrl-C and try again.\nSign in here: {url}"
     );
     let mut servers = tokio::task::JoinSet::new();
     servers.spawn(async move { axum::serve(listener, router).await });
@@ -101,7 +110,7 @@ async fn authorize(
         result = tokio::time::timeout(Duration::from_millis(WINDOW.as_millis()),received.recv()) => result.ok().flatten().ok_or_else(unavailable)?,
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
-    Ok((redirect, code))
+    Ok((redirect, code?))
 }
 
 // Internal network exceptions come from the local operator alone, bound to
@@ -208,12 +217,12 @@ mod tests {
     proptest! {
         #[test]
         fn one_state_and_one_code_only(value in "[A-Za-z0-9._~-]{1,128}") {
-            for extra in ["&state=expected", "&code=again", "&iss=other", "&error=denied"] {
+            for extra in ["&state=expected", "&code=again", "&iss=other", "&error=denied", "&error=access_denied"] {
                 let uri = format!("/oidc?state=expected&code={value}{extra}").parse().unwrap();
                 prop_assert!(callback(&uri,"expected","provider").is_none());
             }
             let uri = format!("/oidc?code={value}&state=expected").parse().unwrap();
-            let returned = callback(&uri,"expected","provider").unwrap();
+            let returned = callback(&uri,"expected","provider").unwrap().unwrap();
             prop_assert_eq!(returned.as_str(),value.as_str());
         }
     }
