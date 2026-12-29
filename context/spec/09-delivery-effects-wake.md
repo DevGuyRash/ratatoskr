@@ -17,7 +17,7 @@ This range defines how Ratatoskr accepts, deduplicates, schedules, retries, quar
 | Entity | Fields / content | Invariants |
 |---|---|---|
 | **Send idempotency key** (`idempotency_key` in the public header, §6.3) | Scope triple: sender device, space, request | Deduplicates *sends* only. Is NOT the identity of an external effect (that is `effect_id`, §10.3). |
-| **Acceptance record** | message, dedup key, schedule entry, sequence number at `next_seq`, sequencer generation | Acceptance, deduplication and scheduling commit in **one storage transaction**, under the fencing construction of §19. |
+| **Acceptance record** | message, dedup key, schedule entry, sequence number at `next_seq`, sequencer generation | Acceptance, file uses, deduplication and scheduling commit in **one storage transaction**, under the fencing construction of §19. |
 | **Per-request outcome record** | request_id, typed outcome (§6.5 list), deadline | Outcomes are tracked **per request**, not only through cursors. Every wait has a deadline. |
 | **Retry schedule** | attempt count, next-attempt time, backoff state (exponential with jitter), horizon | Retries are bounded. |
 | **Poison-message quarantine entry** | message ref, failed handling attempt count (≥ N), quarantine time | Applies after N failed handling attempts. |
@@ -191,7 +191,7 @@ Notation: **In** = inputs, **Pre** = preconditions, **Rights** = required rights
 - **In:** signed header (incl. `idempotency_key`, `wake_requested`, `wake_targets`, `request_id`, `parent_request`, `hop_count`), MLS ciphertext.
 - **Pre:** sequencer holds the current lease for the space (generation + holder match under row lock / SQLite write txn).
 - **Rights:** `send` (and wake rights, see 3.14).
-- **Effect:** acceptance + dedup + scheduling in one storage transaction under fencing; acknowledgement waits for durability on synchronous standbys.
+- **Effect:** acceptance + all validated file uses (§7.9) + dedup + scheduling in one storage transaction under fencing; acknowledgement waits for durability on synchronous standbys.
 - **Out:** `accepted-by-broker` receipt with sequence number and `wake_granted`; deduplicated earlier result on duplicate `idempotency_key`; `fenced` (stale generation/holder); `overloaded` (with retry-after); other §6.5 outcomes (`policy-denied`, `budget-denied`, `bound-violated`, `wake-denied`, `wake-downgraded`, …).
 
 ### 3.2 Retry delivery / handling
@@ -450,7 +450,7 @@ A configuration outside a security bound makes the dependent guarantee **unavail
 ## 6. Invariants & MUST rules
 
 ### Delivery (§10.1)
-1. Acceptance, deduplication, and scheduling MUST happen in one storage transaction, under the fencing construction of §19.
+1. Acceptance, file uses, deduplication, and scheduling MUST happen in one storage transaction, under the fencing construction of §19.
 2. Retries MUST be bounded and MUST use exponential backoff with jitter.
 3. Send idempotency keys MUST be scoped per sender device, per space, and per request.
 4. Send idempotency keys MUST deduplicate sends and MUST NOT be used as the identity of an external effect.
@@ -590,8 +590,8 @@ Favoring whole-path tests across broker + endpoint(s) + independent journal + fa
 
 ### 7.1 Delivery
 
-- **T-DLV-1 (atomic accept):** Given a sender submits a message, When the broker crashes at any point inside acceptance, Then either the message is accepted, deduped and scheduled together, or none of the three happened; no dedup key exists without a scheduled message.
-- **T-DLV-2 (send dedup):** Given the same `(sender device, space, request)` idempotency key is submitted twice, Then exactly one message is sequenced and the second submission returns the earlier result.
+- **T-DLV-1 (atomic accept):** Given a sender submits a message with files, When the broker crashes at any point inside acceptance, Then either the message is accepted, its uses recorded, deduped and scheduled together, or none happened; no dedup key exists without a scheduled message.
+- **T-DLV-2 (send dedup):** Given the same `(sender device, space, request)` idempotency key is submitted twice, Then exactly one message is sequenced and the second submission returns the earlier result. Lose the first reply and rotate the instruction key. Resolve prior acceptance before any reseal. Neither retry nor redrive adds a use or changes an end.
 - **T-DLV-3 (send key ≠ effect id):** Given device D1 sends request R with an E2 operation and a replacement device D2 later executes it, When both derive keys, Then their send idempotency keys differ but `effect_id` and `ext_key` are identical.
 - **T-DLV-4 (bounded retry):** Given a recipient whose handling always fails, Then retries follow exponential backoff with jitter, stop at the bound, the message is quarantined after N failed handling attempts, and it lands in the DLQ with a visible record.
 - **T-DLV-5 (safe redrive denies):** Given a dead-lettered message whose sender's authority was revoked (or budget exhausted, or message burned, or consent withdrawn), When an operator redrives it, Then redrive is refused with the corresponding typed outcome and nothing is delivered.

@@ -111,7 +111,7 @@ Rationale facts that shape tests: T-VSET-EQUIV is defeated only by witnesses ind
 | Request lifecycle windows | dispute window D = 30 d; `acceptance-deadline` = 14 d | Evidence reaches dispute-close by the request deadline + 44 d. |
 | Disclosure-ledger entry detail (xref §7.10) | object ID; path; recipient class; host-operated flag; time; **sealed detail** {sink identities, URLs} under a per-entry data key | Per-entry data key kept **outside the journal**. `ledger-detail-retention` = 90 d counted from the later of the entry's final state and the end of its exposure (link expiry or revocation). |
 | Day-cohort key | UTC day (retention-end day) | When an entry's retention end is fixed, its per-entry data key is re-wrapped under the key for that end's day cohort; the cohort key is destroyed when the day ends. |
-| Link serving lifetime | level; default; max | See §5. Drop boxes take their level's values. Every serving expiry is capped at the earliest included time-based trigger and at the remaining ceiling. Checked at every online redemption (§13.8 xref). Not §3.9 capability-token lifetimes. |
+| Link serving lifetime | level; default; max | See §5. Drop boxes take their level's values. Every serving expiry is capped at the earliest included message or file time limit and at the remaining ceiling. Checked at every online redemption (§13.8 xref). Not §3.9 capability-token lifetimes. |
 | Webhook attempt clock | absolute 20 s deadline; connect+TLS 5 s | Request upload and response status share the remaining time. (The former separate 15 s post-request clock is dropped.) |
 | Retry schedule | full-jitter exponential backoff; base 5 s; doubling; cap 1 h; horizon 24 h | Then dead-letter; manual redrive window 7 d after dead-lettering. |
 | Webhook registration challenge | re-verification cadence | Every 7 d and at every signing-key rotation, starting 24 h before lapse; deliveries pause only once verification has lapsed. |
@@ -324,9 +324,9 @@ Outcome strings are exact where the PRD gives one. Where the PRD requires a type
 
 **OP-C1-1 `set-space-ceiling` / create space with burn trigger.** Default C = 90 d when the policy enables a burn trigger. A default trigger longer than C requires explicitly raising C.
 
-**OP-C1-2 `create-request`.** If the acceptance contract requires independently reproducible evidence and evidence would burn before dispute closure (deadline + 14 d + 30 d > remaining C): reject with `burn-conflicts-acceptance-contract` (xref §8.4). With C = 90 d, a request deadline ≤ 46 d never hits it.
+**OP-C1-2 `create-request`.** For independently reproducible evidence the endpoint rejects the request with `burn-conflicts-acceptance-contract` if the deadline plus 14 d plus 30 d exceeds the remaining ceiling or the remaining lifetime of a required file (xref §8.4). With C = 90 d, a request deadline ≤ 46 d without earlier evidence expiry never hits it.
 
-**OP-C1-3 `create-link`.** Lifetime ≤ level max (table §5); default applied when unspecified; serving expiry capped at the earliest included time-based trigger and the remaining ceiling. L1/L2 join and enrollment tickets remain `once`. Exceeding max: refused (PRD gives no string here; **[impl note]** `bound-violated`-style naming is reserved for §3.9 bounds, so use a distinct `link-lifetime-exceeds-max`).
+**OP-C1-3 `create-link`.** Lifetime ≤ level max (table §5); default applied when unspecified; serving expiry capped at the earliest included message or file time limit and the remaining ceiling. L1/L2 join and enrollment tickets remain `once`. Exceeding max: refused (PRD gives no string here; **[impl note]** `bound-violated`-style naming is reserved for §3.9 bounds, so use a distinct `link-lifetime-exceeds-max`).
 
 **OP-C1-4 `redeem-link` (online).** Serving lifetime checked at every online redemption (§13.8 xref).
 
@@ -581,7 +581,7 @@ unissued ↔ reserved (resolves identically to unissued) ; unissued → issued (
 | Ceiling C (spaces with burn trigger) | 90 d | No default for other spaces | C1 |
 | Dispute window D | 30 d | — | C1 |
 | `acceptance-deadline` | 14 d | — | C1 |
-| Evidence reaches dispute-close | request deadline + 44 d | deadline ≤ 46 d never hits `burn-conflicts-acceptance-contract` (at C = 90 d) | C1 |
+| Evidence reaches dispute-close | request deadline + 44 d | deadline ≤ 46 d without earlier evidence expiry never hits `burn-conflicts-acceptance-contract` (at C = 90 d) | C1 |
 | `ledger-detail-retention` | 90 d | from later of entry's final state and end of exposure | C1 |
 | Detail unreadable after retention end | within 1 day | via day-cohort key destruction | C1 |
 | Link L0 serving lifetime | default 90 d / max 365 d | — | C1 |
@@ -589,7 +589,7 @@ unissued ↔ reserved (resolves identically to unissued) ; unissued → issued (
 | Link L3 | 1 h / 24 h | — | C1 |
 | L1/L2 join and enrollment tickets | 24 h / 7 d | still `once` | C1 |
 | Drop boxes | their level's values | — | C1 |
-| Serving expiry cap | earliest included time-based trigger; remaining ceiling | — | C1 |
+| Serving expiry cap | earliest included message or file time limit; remaining ceiling | — | C1 |
 | Airlock window | 14 d | operational default (xref §3.9, no bound) | C1 |
 | `max-auto-reply-depth` | 8 | — | C1 |
 | Unverified-depth automatic replies | 4 per sender per thread per 24 h | — | C1 |
@@ -728,13 +728,13 @@ unissued ↔ reserved (resolves identically to unissued) ; unissued → issued (
 
 ### C1
 63. C1-1: Spaces whose policy enables a burn trigger default to ceiling C = 90 d; other spaces get no default ceiling; a default trigger longer than C requires raising C explicitly.
-64. C1-2: D = 30 d; `acceptance-deadline` = 14 d; evidence reaches dispute-close by request deadline + 44 d; a request with a deadline ≤ 46 d never hits `burn-conflicts-acceptance-contract`.
+64. C1-2: D = 30 d; `acceptance-deadline` = 14 d; evidence reaches dispute-close by request deadline + 44 d; a request with a deadline ≤ 46 d without earlier evidence expiry never hits `burn-conflicts-acceptance-contract`.
 65. C1-3: `ledger-detail-retention` = 90 d, counted from the later of the entry's final state and the end of its exposure (link expiry or revocation).
 66. C1-4: Sink identities and URLs MUST be sealed under a per-entry data key kept outside the journal.
 67. C1-5: Once the entry's retention end is fixed, its key MUST be re-wrapped under the key for that end's day cohort, and the cohort key MUST be destroyed when the day ends; detail becomes unreadable within a day of its retention end.
 68. C1-6: Hash-chained or retention-locked records MUST NOT be rewritten; backup copies age out within the declared B.
 69. C1-7: Link serving lifetimes (default/max): L0 90 d/365 d; L1 and L2 7 d/30 d; L3 1 h/24 h; L1/L2 join and enrollment tickets 24 h/7 d, still `once`; drop boxes take their level's values.
-70. C1-8: Every serving expiry MUST be capped at the earliest included time-based trigger and at the remaining ceiling.
+70. C1-8: Every serving expiry MUST be capped at the earliest included message or file time limit and at the remaining ceiling.
 71. C1-9: Serving lifetimes MUST be checked at every online redemption (§13.8); they are not §3.9 capability-token lifetimes.
 72. C1-10: Airlock window = 14 d.
 73. C1-11: `max-auto-reply-depth` = 8; chains whose depth can't be verified get 4 automatic replies per sender per thread per 24 h.
@@ -743,7 +743,7 @@ unissued ↔ reserved (resolves identically to unissued) ; unissued → issued (
 76. C1-14: Retries MUST use full-jitter exponential backoff starting at 5 s and doubling to a 1 h cap, over a 24 h horizon.
 77. C1-15: Manual redrive is allowed for 7 d after dead-lettering; an E2 registration needs the sink to keep event IDs longer than the horizon plus the redrive window.
 78. C1-16: Signature freshness = 5 min.
-79. C1-17: Sizes: response-body read 64 KiB; ping 4 KiB; egress 1 MiB per event with attachments only as handles; an oversize message MUST be skipped and reported, never truncated; ingest 1 MiB, or up to 25 MiB where an adapter declares it; sink URLs at most 2,048 characters.
+79. C1-17: Sizes: response-body read 64 KiB; ping 4 KiB; egress 1 MiB per event with attachments only as handles (no storage references or file instructions); an oversize message MUST be skipped and reported, never truncated; ingest 1 MiB, or up to 25 MiB where an adapter declares it; sink URLs at most 2,048 characters.
 80. C1-18: Challenge re-verification MUST run every 7 d and at every signing-key rotation, starting 24 h before lapse; deliveries MUST pause only once verification has lapsed.
 81. C1-19: Bundles are limited to 256 MiB, 100,000 items, 256 QR parts per sequence and a 10-minute reassembly timeout; `rtk bundle export` MUST split a larger export into numbered bundles within those limits.
 
@@ -988,10 +988,10 @@ Each test names the decision rule(s) it covers. Tests are written against whole 
 
 ### C1
 - **AT-C1-01 Default ceiling.** Given a new space whose policy enables a burn trigger and no explicit C, Then C = 90 d; Given a space without burn triggers, Then no ceiling; When a default trigger of 120 d is set without raising C, Then it is refused.
-- **AT-C1-02 Acceptance contract.** Given C = 90 d and an acceptance contract requiring reproducible evidence, When a request is created with deadline 46 d, Then accepted; When with deadline 47 d, Then rejected with `burn-conflicts-acceptance-contract`.
+- **AT-C1-02 Acceptance contract.** Given C = 90 d and an acceptance contract requiring reproducible evidence, When a request is created with deadline 46 d and no earlier file end, Then accepted; When with deadline 47 d, Then rejected with `burn-conflicts-acceptance-contract`.
 - **AT-C1-03 Crypto-shred.** Given a ledger entry whose link expired on day T, When the clock passes T + 90 d and that cohort day ends, Then the entry's sink identity and URL are unreadable, the structural fields remain, and the hash chain verifies unchanged.
 - **AT-C1-04 Link lifetimes.** For each level, When created without expiry, Then default applies (L0 90 d, L1/L2 7 d, L3 1 h, L1/L2 join/enrollment ticket 24 h `once`); When created with expiry beyond max (L0 > 365 d, L1/L2 > 30 d, L3 > 24 h, ticket > 7 d), Then refused.
-- **AT-C1-05 Serving caps.** Given an L1 link over a message with a 2 d time-based trigger, Then serving expiry ≤ 2 d; Given remaining ceiling 3 d, Then ≤ 3 d; When redeemed online after expiry, Then refused.
+- **AT-C1-05 Serving caps.** Given an L1 link over a message with a 2 d time-based trigger, Then serving expiry ≤ 2 d; Given remaining ceiling 3 d, Then ≤ 3 d; When redeemed online after expiry, Then refused. Repeat with an included file ending in 1 d. Refuse at that end even with the creator offline.
 - **AT-C1-06 Auto-reply depth.** Given two agents auto-replying in a verifiable chain, When depth reaches 8, Then the endpoint stops and asks its controller; Given unverifiable depth, When a sender's 5th automatic reply in a thread within 24 h is attempted, Then it is suppressed.
 - **AT-C1-07 Connect timeout.** Given a sink that accepts TCP but stalls TLS 6 s, Then the attempt is a pre-send failure and is retried.
 - **AT-C1-08 Absolute deadline.** Given a sink that completes TLS in 1 s and delays the response status to 21 s, Then the attempt fails at 20 s from start.

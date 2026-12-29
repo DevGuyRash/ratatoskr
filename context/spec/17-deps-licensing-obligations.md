@@ -85,6 +85,7 @@ Decision kinds: **Adopt** (protocol + reviewed/maintained implementation), **Des
 | SRC-15 | Key transparency | **Adopt** the IETF KEYTRANS architecture and a reviewed construction, including its VRF-based indexing. Witness co-signing uses an established transparency-log witness protocol, under the witness model of §7.6. | — |
 | SRC-16 | Release transparency and operator statements | **Adopt** an established transparency-log design with the same witnesses. | — |
 | SRC-17 | Attachment and archive encryption | **Adopt** HPKE plus a STREAM-style streaming AEAD. The composition is Ratatoskr's. | RG (composition) |
+| SRC-32 | File-use instructions | **Adopt** HPKE. Review hiding and binding, recipient verification, transit length, key authority and retirement, retry, succession and recovery confidentiality together. | RG (composition) |
 | SRC-18 | Link boxes | **Adopt** the `age` format and a maintained implementation. The composition (an identity layer, an inner passphrase layer, and the signed provenance record) is Ratatoskr's. | RG (composition) |
 | SRC-19 | Call media | **Adopt** SFrame (RFC 9605) keyed through the MLS exporter, and a maintained real-time media transport. The keying integration is Ratatoskr's. | RG (keying integration) |
 | SRC-20 | Oblivious fetch | **Adopt** Oblivious HTTP (RFC 9458) and a maintained implementation. | — |
@@ -266,7 +267,7 @@ Cross-refs that add manifest entries: each **reach class** is a capability with 
 
 | ID | Group |
 |---|---|
-| NG-01 | federation × burn × sequencer succession × key rotation |
+| NG-01 | federation × burn × sequencer succession × key rotation (include file-use instructions) |
 | NG-02 | recovery × archive × burn |
 | NG-03 | delegates × revocation × durable workflows |
 | NG-04 | extension hot-swap × E3 effects |
@@ -276,7 +277,7 @@ Cross-refs that add manifest entries: each **reach class** is a capability with 
 | NG-08 | consent × anycast × wake × federation |
 | NG-09 | replies × burn × offline recipients × restore |
 | NG-10 | bundles × stale authority × E2 and E3 effects |
-| NG-11 | broker restore × attempt journal × authority journal × disclosure ledger |
+| NG-11 | broker restore × attempt journal × authority journal × disclosure ledger (include lost file uses) |
 | NG-12 | secrets × delegates × gateways × revocation × restore |
 | NG-13 | secrets × budgets × relay × custodian restore × sequencer equivocation |
 | NG-14 | bound-use adapters × reflecting destinations × redirects |
@@ -513,7 +514,7 @@ The request lifecycle (cross-ref §6.5: Submitted → OperationallyClosed → Ac
 
 ### 6.3 Security protocol provenance (§22.3, §22.4)
 
-- **SP-1** Each component in SRC-01…SRC-31 MUST be sourced per its decision (adopt / designed / build).
+- **SP-1** Each component in SRC-01…SRC-32 MUST be sourced per its decision (adopt / designed / build).
 - **SP-2** TLS MUST be rustls with a recorded provider, TLS 1.3 only, with recorded suites in the §22.4 record. "Pure Rust" MUST NOT be used as an assurance criterion.
 - **SP-3** Password hashing MUST be Argon2id with recorded parameters within §3.9 bounds; bcrypt MUST NOT be used.
 - **SP-4** If no balanced CFRG PAKE implementation meets §22.4, pairing codes MUST be unavailable in that build.
@@ -599,7 +600,7 @@ Privacy and security come first, so the code is written to make the safe thing t
 | PC-09 | A capability token whose lifetime exceeds the bound for its rights | §3.9, §4.10 |
 | PC-10 | Floor *F* > 0 with a trigger that may fire before *F*, without `hide-until-floor` | §8.3 |
 | PC-11 | An acknowledgment-based or request-based trigger with an infinite ceiling | §8.3 |
-| PC-12 | An acceptance contract requiring reproducible evidence, with evidence that burns before dispute closure | §8.4 |
+| PC-12 | An acceptance contract requiring reproducible evidence, with required evidence (including a file) that becomes unavailable before dispute closure | §8.4 |
 | PC-13 | A `long-term-confidential` space with a member device that lacks the approved hybrid suite | That device cannot join (§7.2) |
 | PC-14 | An E3 operation with automatic retry after an ambiguous outcome, unless declared `duplicate-tolerant` | §10.2, §17.3 |
 | PC-15 | A journal record that carries a bare digest of arguments, or any argument value | §10.3 |
@@ -787,7 +788,7 @@ For each row: **Given** the setup, **When** the configuration/policy/registratio
 | T-PC-09 | Issue a token with `spend` right and 2 h lifetime, or any right with 25 h | refused at issuance and at every boundary |
 | T-PC-10 | Space with *F* > 0; send with view-once trigger without `hide-until-floor` | `burn-conflicts-retention-floor` |
 | T-PC-11 | Space policy allowing after-ack trigger with no ceiling | rejected |
-| T-PC-12 | Acceptance contract requiring reproducible evidence whose evidence burns before dispute close | rejected (`burn-conflicts-acceptance-contract`, §8.4) |
+| T-PC-12 | Reproducible evidence required but a message burns or a required file ends before dispute close | rejected by the endpoint (`burn-conflicts-acceptance-contract`, §8.4) |
 | T-PC-13 | `long-term-confidential` space; device without approved hybrid suite attempts join; or build without suite creates the space | device cannot join; creation returns `unsupported-requirement` |
 | T-PC-14 | Register E3 operation with automatic retry after ambiguous outcome, not `duplicate-tolerant` | rejected |
 | T-PC-15 | Journal writer given an argument value or bare digest | impossible by type; any attempt path rejected |
@@ -874,6 +875,7 @@ For each row: **Given** the setup, **When** the configuration/policy/registratio
 - **T-CN-3** Given a broker that strips or modifies the required-capability extension in transit, When members process the commit/Welcome, Then the MLS key schedule mismatch makes the tampering detectable and the join/commit fails; requirements are never silently dropped.
 - **T-CN-4** Given an endpoint missing optional `webhook.ping`, When a peer attempts to use it, Then the operation returns `capability-absent` at that point; no alternative mechanism is substituted.
 - **T-CN-5** Given an endpoint that does not implement a mandatory-security capability (e.g. journal-first authority commit), When it negotiates, Then the session fails explicitly; it cannot be negotiated away.
+- **T-CN-5a** On each file-bearing route including federation and bundles, remove support for protected file use. Require the applicable §23.4 refusal without sending a readable declaration.
 - **T-CN-6** Given a peer offering withdrawn `bridge.notify`, `bridge.email.relay-sealed`, or `secret.s2`, When negotiation or a space requirement references it, Then it is refused.
 - **T-CN-7** Given a signed withdrawal statement for a mechanism, When endpoints receive it, Then they refuse the mechanism thereafter (offer, requirement, and use).
 - **T-CN-8** Given a bound-use adapter withdrawn after its destination violated its reflection declaration, and secret S whose policy allows only that adapter and secret T allowing it plus another adapter, When uses are attempted, Then S is unusable until its creator re-issues it, and T continues through its other adapter.
@@ -896,7 +898,7 @@ For each row: **Given** the setup, **When** the configuration/policy/registratio
 
 | Item | Gate | Exact refusal / label |
 |---|---|---|
-| Every Ratatoskr-designed security protocol or composition (SRC-03 enrollment/admission/recovery, SRC-04 bindings, SRC-05 relay-sealed use, SRC-07 OPAQUE uses, SRC-08 pairing flow, SRC-10, SRC-11, SRC-12, SRC-13, SRC-14, SRC-17, SRC-18, SRC-19 keying, SRC-21, SRC-22, SRC-25, SRC-26, B-21) | review gate | evidence status `unreviewed`; claims cannot carry an enforced label; label "unproven in this build" |
+| Every Ratatoskr-designed security protocol or composition (SRC-03 enrollment/admission/recovery, SRC-04 bindings, SRC-05 relay-sealed use, SRC-07 OPAQUE uses, SRC-08 pairing flow, SRC-10, SRC-11, SRC-12, SRC-13, SRC-14, SRC-17, SRC-32, SRC-18, SRC-19 keying, SRC-21, SRC-22, SRC-25, SRC-26, B-21) | review gate | evidence status `unreviewed`; claims cannot carry an enforced label; label "unproven in this build" |
 | S2 secrets | custodian protocol unreviewed | `unreviewed`; cannot be labeled enforced-conditional |
 | Bound-use adapters | per-adapter review + reflection declaration | uses cannot be labeled opaque; configuring opaque → PC-46 typed error |
 | Pairing codes (`rtk pair`, including bridge-entered codes) | no PAKE implementation with a current §22.4 record (§25 D1: FAIL) | unavailable in this build; `rtk pair` refuses with a typed outcome naming the missing record; capability not advertised. **[impl note]** `capability-absent` with reason `no-vetting-record:<component>` |

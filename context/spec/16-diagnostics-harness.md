@@ -392,7 +392,7 @@ Conventions: "harness" = deterministic simulation run under ≥ N seeds; "real-r
 - **AT-EXP-10** Given a webhook, a bridge, and a notify registration each with deliveries/notices, When explained, Then each shows level/kind/mode, declaration, deliveries, notices, redemptions observed, revocation state.
 - **AT-EXP-11** Given any explain result, When `--diagram` is passed, Then valid Mermaid source is emitted locally and no network request is made to any renderer (assert with a network-deny test harness).
 - **AT-EXP-12** Given a non-member, When it runs `rtk explain message <id>` for a sealed message, Then no sealed content appears; Given an unknown ID and a private ID, Then the responses are identical (cross-ref §13.9).
-- **AT-EXP-13** Given a burned message, When explained, Then the burn appears with its authorization (tombstone reference).
+- **AT-EXP-13** Given a burned message, When explained, Then the burn appears with its authorization (tombstone reference). Explain file access and cleanup only from authorized state. Never reconstruct forgotten associations.
 - **AT-EXP-14** Given a request whose budget reservation settled lower than reserved, When explained, Then reservation and settlement appear.
 - **AT-EXP-15** Given a delegation chain, When explained, Then the role version and authority generation governing each delegation are shown (§12.2 cross-ref).
 - **AT-EXP-16** Given `rtk explain disclosure <ref>` by a member who cannot see the object and lacks `inspect:disclosure`, Then the entry is not shown (§7.10).
@@ -417,7 +417,7 @@ Conventions: "harness" = deterministic simulation run under ≥ N seeds; "real-r
 - **H-ADV-9** Given a broker that changes its operator statement without logging it, Then **clients must flag it** (§3.8).
 
 **Races**
-- **H-RACE-1** Burn racing a retry: Then retries stop once burned; delivery outcome is exactly one of `delivered` then `burned`, or `burned-before-delivery` (§8.5).
+- **H-RACE-1** Burn racing a retry: Then retries stop once burned; delivery outcome is exactly one of `delivered` then `burned`, or `burned-before-delivery` (§8.5). Race a burn with the next file chunk and verify independent uses survive.
 - **H-RACE-2** Burn racing an egress delivery, a bridge post, or a notify notice between the burn check and the first byte: Then the burn check at `authorized` uses a feed within `burn-sync-max-staleness`, the in-flight window is the stated exposure, and the disclosure ledger records any delivery that started (§8.5, §17.3).
 - **H-RACE-3** Role revocation racing a dispatch: Then executors check the token at every action boundary; the revocation reaches disconnected executors within token lifetime (§4.7, §4.10).
 - **H-RACE-4** Lease expiry racing a result: Then a stale holder's E1 writes are rejected (`fenced`) and its journal writes are fenced (§10.4).
@@ -503,7 +503,7 @@ Conventions: "harness" = deterministic simulation run under ≥ N seeds; "real-r
 - **H-LNK-10** Relay-sealed mail checked on the wire: **the outer Subject is the placeholder, and only the listed fields are visible**.
 
 **Offline**
-- **H-OFF-1** A stale bundle imported into an endpoint with a newer high-water mark: rejected `bundle-stale` where it would roll state back, content accepted only as history; into a restored endpoint: accepted as `offline-stale` until feeds synchronize (§5.1).
+- **H-OFF-1** A stale bundle imported into an endpoint with a newer high-water mark: rejected `bundle-stale` where it would roll state back, content accepted only as history; into a restored endpoint: accepted as `offline-stale` until feeds synchronize (§5.1). Withhold files on untrusted import until burn and policy sync. Check individual ends on late decryption.
 - **H-OFF-2** An offline endpoint asked to start an E2 or E3 effect, or a secret use, from a signed request in a bundle: refused — a bundle carrying a signed request does not authorize an effect, and an endpoint disconnected from the authoritative attempt journal cannot journal the attempt, so it cannot perform the effect (embedded-broker case excepted per §5.1; §10.3).
 - **H-OFF-3** An offline custodian spending a partitioned slice past the revocation-feed bound: **refused**; a sequenced budget while offline: **refused** (`secret-budget-unreachable`).
 - **H-OFF-4** An oversized bundle (> 256 MiB or > 100,000 items), a QR sequence that never completes (> 256 parts, or past the reassembly timeout, default 10 minutes), and a crash in the middle of an import: Then oversize items/sequences are rejected with a typed error and never partially applied; the incomplete sequence is discarded at the timeout; the crashed import resumes from its durable processed-item table without re-applying items, and repeated imports are idempotent (§5.1).
@@ -552,7 +552,7 @@ Run each of the following on SQLite **and** PostgreSQL, under every fault class 
 
 - **AT-EVD-01** Given the real-runtime suite (real Tokio, SQLite, PostgreSQL, network) with process kill, full disk, database failover, and a lying-fsync file system, When recorded inputs are replayed through the deterministic core, Then decisions match (trace check), on both backends.
 - **AT-EVD-02** Given each of MLS, TLS, WebAuthn, Biscuit, KT, `age`, Standard Webhooks, OpenPGP (with header protection), SSH signatures, OPAQUE, SFrame, Oblivious HTTP, Then interop tests run against every independent implementation that exists and their status is recorded `interop-tested`.
-- **AT-EVD-03** Given the operational drills (backup and restore incl. journal loss; database failover; sequencer succession; recovery; controller-set recovery; certificate-renewal failure), Then each has an automated drill script whose result feeds `operationally-tested`.
+- **AT-EVD-03** Given the operational drills (backup and restore incl. journal loss; database failover; sequencer succession; recovery; controller-set recovery; certificate-renewal failure), Then each has an automated drill script whose result feeds `operationally-tested`. Include the file cases in AT-RST-12/13, AT-SEQ-10 and AT-SUC-11 (spec 15).
 - **AT-EVD-04** Given each tier-1 platform and install type, Then the real-runtime suite and `rtk up` scenario pass and reported classes equal the §17.5 table; a build never reports a class the table does not provide.
 - **AT-EVD-05** Given a capability lacking required evidence, Then the build labels it "unproven in this build", does not present its assurance label, and does not satisfy a peer's/space's requirement naming it as proven (§23.2).
 
@@ -566,7 +566,7 @@ Run each of the following on SQLite **and** PostgreSQL, under every fault class 
 - **AT-PRE-06 (unpublished rules)** Given a recipient with an unpublished consent rule that would deny, Then preflight never reveals the rule or the cause; it reports `unknown` or the published-rule result only.
 - **AT-PRE-07 (cached state)** Given a configuration that forbids network reads (or broker unreachable), Then preflight answers from cache and says it used only cached state.
 - **AT-PRE-08 (label and destinations)** Given a space with open paths and declared destinations, Then the report shows the label, open paths, history, and destinations that would receive content.
-- **AT-PRE-09 (burn conflicts)** Given a send whose trigger must fire before floor *F*, Then preflight reports the conflict (real send: `burn-conflicts-retention-floor`); Given evidence that would burn before dispute close under an acceptance contract, Then `burn-conflicts-acceptance-contract`; Given a quote weakening the target's class, Then `quote-weakens-class`.
+- **AT-PRE-09 (burn conflicts)** Given a send whose trigger must fire before floor *F*, Then preflight reports the conflict (real send: `burn-conflicts-retention-floor`); Given evidence that would burn before dispute close under an acceptance contract, Then `burn-conflicts-acceptance-contract`; Given a quote weakening the target's class, Then `quote-weakens-class`. Include file availability, protection, ends, envelope, evidence and consent. Verify parity without creating a use.
 - **AT-PRE-10 (registrations)** Given a proposed link/webhook/bridge/notify registration, Then the report shows level/kind/mode, who could read the result, the disclosure it would add, which authors would be withheld for lack of platform opt-in, and the forbidding rule if any.
 - **AT-PRE-11 (secret)** Given a proposed secret share to recipients at X0/SC-3 and X2/SC-2, Then the report lists which recipients receive which mode/use class, which are refused, whether any use is reveal-equivalent, and the aggregate rate across custodians; output contains no secret value.
 - **AT-PRE-12 (effect/approval)** Given an E3 operation requiring a human approval, Then the report names effect class E3, the approval, and that it is a ceremony.

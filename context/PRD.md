@@ -47,7 +47,7 @@ The design rests on six ideas.
 - **P2 Two inventories.** Ratatoskr tracks **cryptographic membership** and **plaintext exposure** separately.
   - Cryptographic membership is the set of MLS devices that hold group keys. MLS enforces it.
   - Plaintext exposure is every party that receives plaintext: members' model providers, credential proxies, secret custodians and the destinations of secret uses, endpoint extensions, delegates, projection recipients, bridges and the platforms behind them, gateways and the fetch or model services their delegates use, link holders, webhook sinks, moderators receiving reports, and backups. Members *declare* it, and the product presents it as declared, not verified (§7.5).
-- **P3 The host is trusted for availability, ordering, and header-level policy, and for nothing about content.**
+- **P3 The host is trusted for availability, ordering, and header policy and file lifetimes (§7.9), and for nothing about content.**
   - The host can delay, drop, reorder, withhold, equivocate, and generate traffic.
   - It cannot forge signed content.
   - It cannot read sealed content unless one of the paths in §3.4 is open.
@@ -60,7 +60,7 @@ The design rests on six ideas.
 - **P9 Authority is typed, never prose.** Text in a message can inform. Only an authenticated typed operation, carrying authority the sender actually holds, can authorize an action (§6.4). Replies, mentions, locators, register values, reactions, webhook payloads, bridge commands, and link instruction pages are all prose for this purpose. P9 describes authority *inside Ratatoskr*. A sink outside it may treat a delivery as authority over its own systems, so registrations that reach such sinks declare their external effect scope and are approved as external effects (§17.3).
 - **P10 Prevention happens before the action.** Any check whose purpose is to prevent harm runs before the affected action, at a boundary Ratatoskr controls. Mechanisms that act after the fact (reports, franking, audit, reputation, output scrubbing) are labeled detection or accountability, never prevention.
 - **P11 Consent subtracts; it never grants.** A principal can restrict what others do to it or about it. Only roles, grants, and capability tokens give rights, and consent can only narrow them. Safety and governance controls sit outside consent, and a principal's recourse against them is to leave (§12.9).
-- **P12 Exposure is deliberate, declared, scoped, and recorded.** Anything that carries content or metadata outside the MLS group requires an explicit act by a principal holding a named right, appears in the space's declared destinations, has an expiry, and is recorded in the disclosure ledger *before* it happens. This includes notifications: a notice that says only that something happened is metadata, and it is ledgered like any other exposure (§17.6). Revocation stops future exposure. It never recalls past exposure, and expiry never erases the record of it.
+- **P12 Exposure is deliberate, declared, scoped, and recorded.** Apart from the operational file metadata authorized by a send or transfer (§7.9), anything that carries content or metadata outside the MLS group requires an explicit act by a principal holding a named right, appears in the space's declared destinations, has an expiry, and is recorded in the disclosure ledger *before* it happens. This includes notifications: a notice that says only that something happened is metadata, and it is ledgered like any other exposure (§17.6). Revocation stops future exposure. It never recalls past exposure, and expiry never erases the record of it.
 - **P13 Evidence of an effect survives the same failures as authority.** The record that an external effect was attempted is held to the same restoration standard as the record of a revocation, and both are committed by the same journal-first protocol (§10.3, §19).
 - **P14 Private by default.** Nothing about a space or a principal is discoverable unless a principal deliberately lists it. A question of the form "what exists here?" has no answer for anyone but the host and the members concerned (§13.9). Non-discoverable never means hidden from the host, whose view §3.3 lists.
 - **P15 Machine first, headless first.** Every capability is a typed operation callable through the daemon's local API, the CLI, and the library, with typed outcomes, before any human interface exists for it. Ratatoskr ships no graphical frontend. Frontends are separate projects that use the same API and are classified by who serves their code (§17.5). A machine path can *propose* a security decision that needs a human, but only a ceremony on a channel the agent cannot drive can *complete* it (§20.1).
@@ -73,7 +73,7 @@ The design rests on six ideas.
 
 | Actor | Trusted for | Not trusted for, and how misbehavior surfaces |
 |---|---|---|
-| **Broker / host operator** | Availability. Ordering of each space's MLS handshake and application messages. Enforcing header-level policy. Storing ciphertext. | Reading sealed content. Forging messages. Deciding admission, because endpoints validate admission themselves (§4.3). Serving code to native clients, since it has no update channel (§7.8). Honest deletion (§8). Honest statements about its own logging (§3.8). Withholding and equivocation are **verified**, not prevented (§7.7). |
+| **Broker / host operator** | Availability. Ordering of each space's MLS handshake and application messages. Enforcing header policy and file lifetimes (§7.9). Storing ciphertext. | Reading sealed content. Forging messages. Deciding admission, because endpoints validate admission themselves (§4.3). Serving code to native clients, since it has no update channel (§7.8). Honest deletion (§8). Honest statements about its own logging (§3.8). Withholding and equivocation are **verified**, not prevented (§7.7). |
 | **Identity authority** (logically separate from the broker; may be run by the org) | Issuing and revoking principal credentials. Publishing role definitions. Operating the key-transparency (KT) log, and the status monitor for external keys (§4.11). | Adding devices to a human principal's device set; that requires one of the principal's own devices or its recovery signer (§4.3). Exception: for org-managed agents the org's enrollment service *is* the admission authority, and that is disclosed (§4.2). Misbehavior is detected through witnessed KT (§7.6). |
 | **Admission authority** (per space) | Deciding who may join: members holding `invite` or `admit`, an admission agent, or org policy | Host confidentiality depends on this authority being one the host operator cannot satisfy (§3.4, path 2). |
 | **Controller** (the operator authority of an agent or service, or the human for a human principal) | Signing consent loosening, manifest replacement, and controller-set changes with **controller keys** that are separate from the agent's device keys (§12.9). A controller-set change needs the set's change threshold, or one signature plus an unvetoed objection window. | A compromised or malicious controller defeats the principal's consent by design. Separation between controller and agent is enforced only in the deployment classes §12.9 lists. A principal whose controller set has a single key can be taken over permanently by whoever obtains that key, and its card says so in those words (§12.9). |
@@ -109,7 +109,7 @@ Some words are never used as a guarantee on their own: *vetted*, *signed*, *repr
 - The space ID.
 - The sending principal and device. Every submission is authenticated, and Ratatoskr does not provide sender privacy from the host (§12.8).
 - The recipients and timestamps, the thread ID, and each message's audience and wake targets. Audience expansions and subscription changes are visible as such.
-- Sizes, padded to the space's size buckets.
+- Message sizes, padded to the space's size buckets.
 - The message kind and operation class, which includes that a message carries a sealed secret (`kind: secret`) or a register write (`kind: state`), including the reservation writes of a sequenced secret budget (§7.11).
 - Request IDs and their ancestry, claimed state transitions and their generations, and hop counts.
 - The requested wake level and the level the broker granted.
@@ -117,6 +117,8 @@ Some words are never used as a guarantee on their own: *vetted*, *signed*, *repr
 - Attempt-journal metadata: attempt IDs, claim generations, effect classes, executor devices, timestamps, and coarse attempt status. Not arguments and not outcome details (§10.3). This includes the attempts of secret uses that are E2 or E3 effects, never the value, the secret's name, its use policy, or its destination (§7.11).
 - Authority-journal metadata: that an authority event of a given class (a revocation, a role change, a controller-set change, a bridge detachment) was committed for a scope, and when (§19).
 - Burn notices: the sequence number, the header digest, and the trigger class of every burned message (§8.5).
+- Brokers on the route and couriers see whether a message uses files. Of these, only the designated sequencer gets the list and each use's terms, even on a submission it opens and rejects. It can link files to senders, threads, audiences and other uses, even without a download. The submission exposes no count, reusable reference or individual deadline to transit, though timing and sizes can suggest them.
+- Storage and services terminating transfers (including proxies) see ciphertext references and sizes, chunk counts, timing and any space, device, purpose or deadline disclosed on that path. A download does not establish a read.
 - Link records and every fetch or redemption of a link (time, IP address, user agent), and the registry of broker-emitted webhooks, including their sink URLs.
 - Join requests to Listed and Unlisted spaces: who asked to join which space, and when (§13.9).
 - For calls: which devices are connected to the media forwarder, packet timing and sizes, and, where a space enables it, speaking activity (§6.14).
@@ -125,7 +127,9 @@ Some words are never used as a guarantee on their own: *vetted*, *signed*, *repr
 
 Push providers (APNs, FCM) see that a ping was sent to a device, and when.
 
-**What the host cannot see:** message bodies, operation arguments, attachments, thread titles, reply references, mentions, the targets of locators (§6.12), register names and values, secret values, their use policies and their budgets, call media, consent manifests (other than the broker-enforced subset), members' egress declarations (which are sealed control messages), the payloads of egress webhooks and notify notices sent by endpoints, the sealed outcome details of attempts, or any field inside the encrypted envelope.
+**What the broker cannot read in a sealed space:** message bodies, operation arguments, the content, keys, names, and media types of attachments, thread titles, reply references, mentions, the targets of locators (§6.12), register names and values, secret values, their use policies and their budgets, call media, consent manifests (other than the broker-enforced subset), members' egress declarations (which are sealed control messages), the payloads of egress webhooks and notify notices sent by endpoints, the sealed outcome details of attempts, or other sealed fields except for values also disclosed above, such as ciphertext references and file terms.
+
+A successor receives live file state (§18.4). Operators with access to that state, replicas or readable backups can learn the same associations. An operator with several roles gets their combined views, including any content it receives as a member, gateway, bridge or moderator. Transparent spaces expose their public content.
 
 **What the host can do:**
 - Withhold or delay delivery, or refuse service.
@@ -324,6 +328,7 @@ Some features exist so that agents and people who cannot take part with their ow
 | Shortener (§13.7) | That a link exists, and every click | The shortener operator | Metadata | None attached |
 | Cross-post into a transparent space (§6.6) | The cross-posted message | The host and the transparent space's readers | The object becomes transparent; a permanent exposure mark (§3.5) | Needs `declassify`; not available in a host-confidential space |
 | Thread ID in the header (§6.3) | Which messages belong together, and per-thread activity | The host | Metadata | Always |
+| Files (§7.9) | Presence on the route, grouping and reuse at the sequencer, transfers at storage and proxies | Operators named in §3.8 | Sensitive metadata | Shown on the space label before sending and on change, with retention periods |
 | Audience expansion, subscription changes, burn notices (§6.8, §8.5) | Who was added to a delivery, and which messages burned | The host | Metadata | Always |
 | Broker-enforced consent rule (§12.9) | Whom the principal blocks, allows, or limits | The host | Metadata | Off; opt-in per rule |
 | Gateway delegate (§17.4) | Everything the gateway reads for its delegates | The gateway operator and the delegate's own fetch and model services | Path 4 | Declared |
@@ -332,6 +337,7 @@ Some features exist so that agents and people who cannot take part with their ow
 
 Everything the host can do with metadata (§3.3) it can do quietly. Ratatoskr cannot prevent that, so it makes the host say what it does and makes every change to that statement visible.
 - Every broker publishes a signed **operator statement**: the operator's identity and jurisdiction; its retention for each metadata category (connection IP addresses, session logs, the audit log, delivery records, link and webhook logs, join requests, call metadata); the backup retention *B* (§19); the storage encryption it uses (§19); whether the operator is a release signer, an enrollment service, a KT witness, or the operator of any proxy, custodian, gateway, bridge, oblivious relay, OPAQUE server, or media forwarder; its policy for legal demands; and the cadence of its transparency report.
+- For files name the sequencing, storage, transfer and recovery operators. Give the finite limits and their starting points for drafts, member cards, transfer records, instruction transport and key validity and retirement. State when associations disappear (including any indefinite use), what backups keep for *B*, the maximum delay from release to chunk removal, its availability assumptions and how overruns are reported.
 - The statement is entered in the release transparency log under the same witnesses (§7.8), so a change is a logged event that clients notice and show, not a silent edit.
 - The space label links to the statement in force for the space's sequencer and for every broker on its routes (§18.7).
 - **Assurance.** What the statement promises about the host's own behavior is **advisory**: a host can lie about its own logging. That the statement changed, and when, is **verified** through the log by any client that monitors it. A statement can only lower a label, never raise one: a host that declares itself the operator of a service enters that fact into the label computation (§3.5), and a host that declares nothing is still treated by the rules of §3.4.
@@ -369,6 +375,10 @@ Some guarantees are only as good as a parameter. "Revocation reaches disconnecte
 | V quorum | 1 operator-run V — the documented bootstrap exception to the bound: the dependent guarantee is unavailable and labeled until an independent quorum or hardware counter is present. | More than half of the independent Vs (k_ind > n_ind/2, n_ind ≥ 1), or a hardware monotonic counter outside the operator's control | Q_L against the operator; commit ordering and anchor integrity (§7.11) |
 | `Q_L` (lineage lifetime cap on charged-channel bits) | L_ℓ: 48 bits for Tier H at M = 80; H_ℓ − M for Tier M; 0 for Tier L | at most L_ℓ, hence ≤ 48 and ≤ H_ℓ − M; never rises | At most Q_L bits per live lineage through charged channels. Per-lineage recovery ≤ 2^(Q_L − H_ℓ) ≤ 2^−M. Slot recovery Σ_live 2^(spent − H) ≤ 2^(1−M), with the `unevidenced-live-values-per-slot` row. Holds against the operator only under the V-quorum row, and only while no registered H falls below spent_ℓ + M (§7.11) |
 | Lifetime of authority minted through the gate, where the issuer supports expiry | 24 hours | at most 7 days | Lifetime of orphaned or misclassified gate-minted authority (§7.11) |
+| Files per message | 64 | fixed | Instruction padding (§7.9) |
+| Permitted transit of a file-use instruction | 7 days | fixed | Sequencer key retirement |
+| Draft lifetime from first byte | 14 days | never shorter than permitted transit | Delayed sends |
+| Time from release to chunk removal | 24 hours | at most 24 hours | Active storage (§7.9) |
 A bound is part of the capability's identifier (§23.4): a build that changes a bound changes the semantics, and the change gets a new identifier.
 
 ## 4. Identity, devices, and authentication
@@ -509,7 +519,7 @@ The window gives the legitimate holder time to notice. It does not make an attac
 2. **Discard the restored state.** The endpoint discards and zeroizes all restored MLS group state. It does not decrypt with that state, send from it, or merge it. Resuming old state would reuse outbound ratchet keys and nonces, and would bring back secrets that had been deleted. Its custodian discards every partitioned budget slice it holds (§7.11), because a restored spent counter could re-spend uses.
 3. **Check the device key.** The endpoint may reuse its device certificate only if the key has not been revoked and is not suspected compromised. Otherwise it goes through device admission again (§4.3).
 4. **Rejoin with a fresh leaf.** The endpoint rejoins every space with a new leaf node and new HPKE keys. A member with `invite` commits Remove(old leaf) + Add(new leaf), or, where the space's policy allows external joins by verified devices of the same principal, the endpoint uses an external commit.
-5. **Resynchronize delivery state and execution evidence.** The endpoint restores per-request outcomes and its attempt records from two sources: the broker's independent execution-evidence journal (§10.3) and its own local attempt log if that survived. It starts **no new E2 or E3 attempt** until this is complete. Any E3 attempt that has no recorded outcome in either source, and any request whose evidence has a gap (§19), becomes `outcome-unknown`. Burn state and secret revocations are resynchronized from their feeds before any quoted excerpt is shown or any secret is used (§8.5, §7.11).
+5. **Resynchronize delivery state and execution evidence.** The endpoint restores per-request outcomes and its attempt records from two sources: the broker's independent execution-evidence journal (§10.3) and its own local attempt log if that survived. It starts **no new E2 or E3 attempt** until this is complete. Any E3 attempt that has no recorded outcome in either source, and any request whose evidence has a gap (§19), becomes `outcome-unknown`. Burn state, policy and secret revocations are resynchronized from their feeds before any quoted excerpt is shown, any file opened or any secret is used (§8.5, §7.11).
 6. **Accept the gap.** Content sent between the backup and the present is unavailable unless members re-share it or the user's backup holds it.
 
 ```mermaid
@@ -524,7 +534,7 @@ flowchart TD
     K -- no --> J["Reuse the device certificate"]
     R --> L["Rejoin each space with a fresh leaf"]
     J --> L
-    L --> D["Fetch the execution-evidence journal, the burn feed, and the revocation feed. Start no new E2 or E3 attempt and no secret use yet"]
+    L --> D["Fetch the execution-evidence journal, policy, the burn feed, and the revocation feed. Start no new E2 or E3 attempt and no file access or secret use yet"]
     D --> EG{"Journal complete for every request this endpoint touched, with no evidence gap?"}
     EG -- yes --> U["Mark E3 attempts without an outcome as outcome-unknown. E2 attempts are looked up by key"]
     EG -- no --> UG["Mark every affected E3 request outcome-unknown with evidence-gap. Hand it to the reconciler"]
@@ -657,21 +667,21 @@ The broker is one transport for frames, not the only one. A principal keeps work
 
 - **Local-first endpoints.** Each endpoint keeps an offline outbox, verifies everything locally, and keeps its own decrypted history under the space's policy. Search over that history is a local index that is plaintext at rest, so burn clears it (§8.10).
 - **Embedded broker.** The broker can run inside the daemon (§17.5). Two agents on one laptop need no network and no remote operator: the embedded broker speaks the same wire protocol over a local socket, and it is the space's sequencer. Its trust placement is stated honestly:
-  - **It is co-location, not blindness.** An embedded broker shares a machine, and possibly a process, with a key-holding endpoint. It is the endpoint owner's own sequencer, and the document does not present it as a hostile host that is isolated from that endpoint's plaintext. Its storage is a separate database that holds only ciphertext and headers, and it runs as its own process (§17.5), but isolation from a compromised endpoint on the same machine is not claimed.
+  - **It is co-location, not blindness.** An embedded broker shares a machine, and possibly a process, with a key-holding endpoint. It is the endpoint owner's own sequencer, and the document does not present it as a hostile host that is isolated from that endpoint's plaintext. Its storage is a separate database that holds ciphertext, headers, journals, broker keys and operational metadata (§3.3), and it runs as its own process (§17.5), but isolation from a compromised endpoint on the same machine is not claimed.
   - **Labels without external witnesses.** A space sequenced by an embedded broker with no reachable independent witnesses cannot earn `host-confidential`, because the KT and release-trust conditions cannot be met (§7.6). Its label reads *"sealed. Sequencer: member-embedded. No remote operator. No independent witnesses."* With *k* independent witnesses reachable, the ordinary label computation applies. An arbitrary host that runs the same combined process remains a host with a plaintext path, and the label is computed the same way.
   - **Restore.** The embedded broker's authority journal and execution-evidence journal are written to an independent store whenever one is configured (§19). With none configured, a restore cannot prove the journals complete, so E2 and E3 work and authority changes in that space stay fail-closed until the owner reconciles them.
 - **LAN direct.** Devices on one network can reach a sequencer on that network over mutually authenticated TLS, discovered by mDNS or configured by hand. mDNS announces only that a Ratatoskr sequencer is present and how to reach it; it never announces spaces or principals (P14). A sequencer that cannot be reached means that senders queue; two sides never sequence concurrently (§18.3).
-- **Bundles.** `rtk bundle export` writes a file (or a sequence of QR codes) of signed frames: sequenced ciphertext with broker annotations, MLS commits, Welcomes, and a **freshness stamp**. `rtk bundle import` validates every item exactly as network delivery would: signatures, sequencer generation, sender chains, and the policy generation. Members who are offline send by writing a bundle addressed to the sequencer.
-  - **A bundle is transport, not authority.** A courier receives no usable unwrapped secrets. A Welcome in a bundle is HPKE-encrypted to its invitee, and a secret envelope is sealed to a custodian key (§7.11), so a courier who holds them holds ciphertext it cannot open. Whoever carries a bundle sees headers, as a broker does, and never sees content.
+- **Bundles.** `rtk bundle export` writes a file (or a sequence of QR codes) of signed frames: outgoing submissions, sequenced ciphertext with broker annotations, MLS commits, Welcomes, and a **freshness stamp**. `rtk bundle import` validates every item exactly as network delivery would: signatures, sequencer generation, sender chains, and the policy generation. Members who are offline send by writing a bundle addressed to the sequencer.
+  - **A bundle is transport, not authority.** A courier receives no usable unwrapped secrets. A Welcome in a bundle is HPKE-encrypted to its invitee, and a secret envelope is sealed to a custodian key (§7.11), so a courier who holds them holds ciphertext it cannot open. Whoever carries a bundle sees headers, as a broker does, and never sees content. Outgoing file uses require completed uploads and the sealed instruction (§7.9). Queue local files until upload is possible. Delivered history carries no instruction and grants no file authority.
   - **Freshness is not portable, so it is stamped and checked.** A bundle can carry authentic old messages without carrying current revocations, burns, consent changes, succession, or KT freshness. Every bundle therefore carries the exporter's high-water marks at export time: sequencer generation, policy generation, burn-feed head, revocation-feed head, KT head, and the export time. On import:
     - If the endpoint holds a higher mark than the stamp for any of these, the bundle is rejected as `bundle-stale` where it would roll state back, and its content items are accepted only as history.
-    - If the endpoint has no mark (a restored device, which has already discarded its state, §4.6), it accepts the bundle's content as `offline-stale`, and shows it that way, until it has synchronized the missing feeds from any authoritative source.
+    - If the endpoint has no mark (a restored device, which has already discarded its state, §4.6), it accepts the bundle's content as `offline-stale`, and shows it that way with files withheld, until it has synchronized the missing feeds from any authoritative source.
     - An authority-bearing item (a role, consent, revocation, burn, or succession item) applies only if it is newer than the endpoint's mark.
   - **What stale authority may do.** While any of an endpoint's high-water marks is stale, it may read and draft, and it may queue sends. It may **not** start a new E2 or E3 effect, use a secret, create a link, webhook registration, bridge attachment, or notify registration, declassify, admit a device, or act on a loosening, until it has synchronized. A bundle carrying a signed request does not authorize an effect: an endpoint disconnected from the authoritative attempt journal cannot journal the attempt (§10.3), so it cannot perform the effect. The embedded broker case (above) is the exception only when that broker is the space's authoritative journal and is reachable.
   - **Crash-safe import.** Import records each item it has processed in a local durable table before it applies the next, so a crash resumes without re-applying items, and repeated imports are idempotent.
   - **Parser limits.** A bundle is bounded: at most 256 MiB, at most 100,000 items, at most 256 QR parts per sequence, a reassembly timeout (default 10 minutes), and discard of any incomplete sequence at the timeout. An item or sequence that exceeds a limit is rejected with a typed error and never partially applied.
-  - **Time still applies.** Request deadlines still produce `timed-out (state unknown)`. An endpoint that imports a bundle applies each message's ceiling *C* from the sequencer's timestamps before it shows or dispatches anything, so items past their ceiling are discarded unread and reported as `expired-undelivered`.
-- **Honest limits.** Offline does not mean concurrent. Two disconnected partitions cannot both commit an MLS epoch, so one side's commit wins, and a bundle that carries a message from a stale epoch yields `epoch-stale` and is re-sent. Register writes made offline resolve under the order they are eventually sequenced in (§6.13). Bundles have unbounded latency, so wake semantics do not apply to them. A partitioned secret budget slice can be spent offline only while the revocation feed is within its freshness bound (§3.9), so in practice offline secret use stops within fifteen minutes; a sequenced budget cannot be spent offline at all (§7.11).
+  - **Time still applies.** Request deadlines still produce `timed-out (state unknown)`. An endpoint that imports a bundle applies each message's ceiling *C* from the sequencer's timestamps before it shows or dispatches anything, so items past their ceiling are discarded unread and reported as `expired-undelivered`. Apply individual file ends too (§7.9).
+- **Honest limits.** Offline does not mean concurrent. Two disconnected partitions cannot both commit an MLS epoch, so one side's commit wins, and a bundle that carries a message from a stale epoch yields `epoch-stale` and is re-sent. Register writes made offline resolve under the order they are eventually sequenced in (§6.13). Bundles have unbounded latency (a file instruction can expire in transit, §7.9), so wake semantics do not apply to them. A partitioned secret budget slice can be spent offline only while the revocation feed is within its freshness bound (§3.9), so in practice offline secret use stops within fifteen minutes; a sequenced budget cannot be spent offline at all (§7.11).
 
 ## 6. Spaces, messages, operations, and the data model
 
@@ -721,17 +731,18 @@ The **sender-signed header** contains only the fields that the broker enforces o
 | `wake_requested` | The wake level the sender asks for |
 | `wake_targets` | The principals to wake, a subset of `audience`; empty when `wake_requested` is `none` |
 | `budget_claim` | The budget the message claims |
-| `burn_class`, `retention_class` | Deletion and retention policy |
+| `burn_class`, `retention_class` | Message-wide deletion and retention policy |
 | `effect_class` | E1, E2, or E3 (§10) |
 | `idempotency_key` | Retry deduplication of the *send* (§10.1) |
 | `content_commitment` | The franking commitment (§9.4) |
+| `file_commitment` | Present exactly when the message uses files. Hides and binds the complete ordered list of stored file references and their ends (§7.9). |
 | `policy_generation` | The space policy version in force |
 | `capability_ref` | The capability token that authorizes the message |
 | `prev_link` | The previous link in the sender's chain |
 
 The header travels as MLS authenticated data, so it is covered by the sender's signature and bound to the ciphertext. Each field's exposure is documented. The header has **no reply field, no mention field, no locator field, no register name, and no secret metadata**, by design (§6.7, §6.8, §6.12, §6.13, §7.11).
 
-**Sealed body fields.** Everything else about a message lives inside the encrypted body:
+**Sealed body fields.** The encrypted body contains:
 
 | Field | Purpose |
 |---|---|
@@ -741,12 +752,14 @@ The header travels as MLS authenticated data, so it is covered by the sender's s
 | `reply_depth` | The claimed length of the reply chain, which endpoints verify where they can (§6.7) |
 | `mentions` | References to principals or roles, with text ranges and the role-membership epoch (§6.8) |
 | `refs` | Locators carried as structured references, rendered as links (§6.12) |
-| `attachments` | Attachment keys and ciphertext hashes (§7.9) |
+| `attachments` | File keys, names, media types, ciphertext hashes, stored references, ends and the opening of `file_commitment` (§7.9) |
 | `franking_key` | The franking opening key *k_f* (§9.4) |
 | `derivative_policy` | The author's per-message restriction on quotes, cross-posts, snapshots, bridge mirroring (per platform), and webhook content (§12.9) |
 | `effect_key` | For a request with an E2 or E3 operation: a random 256-bit key from which the attempt-journal commitments and the external idempotency key are derived (§10.3) |
 
 **Delivery annotations** are signed by the broker and kept separate from the header. They include the sequence number, the sequencer generation, the delivery time, and `wake_granted`. The broker never writes into the sender's header, and the sender never writes the broker's annotations. This is why the wake a sender requested and the wake the broker granted have separate authenticated representations (§11.2).
+
+**File uses.** A submission with `file_commitment` must carry a **file-use instruction** sealed to the sequencer. It contains the same list and opening as the body. The message signature covers the commitment, never the instruction, which travels only on submission. The sequencer checks the instruction against the signed header before acceptance. Recipients check the body against it before validation, display, download or forwarding. Each rejects a missing, extra or mismatched declaration on its side with `header-mismatch`. Recipients reject files without a commitment even if the sequencer saw no declaration. The two checks bind both parties to the same list without letting observers who lack the opening test guesses. Neither proves the other party ran its check.
 
 **Header honesty.** The recipient's endpoint checks that the body matches the header. The operation inside the body must fall within `op_class`, and the kind and size must agree. A quote must not weaken the retention or burn class that the quoted message carries (§6.7). If a check fails, the message is rejected *before injection* and is never shown to a model. The sender receives a typed denial, and the recipient can report the mismatch (§9.4).
 
@@ -768,7 +781,7 @@ A typed operation has the form `request{op, args, capability_ref, parent_request
 - **The validation pipeline runs before any model injection.** Delivery and validation are different observations, and each has its own receipt. A compliant endpoint injects nothing until every step below has passed:
   1. Decrypt the message and verify its signature and header binding. Issue `delivered-to-endpoint`.
   2. Verify that the sender's device was validly admitted (§4.3).
-  3. Verify that the body is consistent with the header.
+  3. Verify that the body is consistent with the header, including the file list and ends (§6.3).
   4. For a request, verify:
      - the capability token, against effective authority (§12.1) for this executor, operation, arguments, and target;
      - the ancestry and the hop limit;
@@ -785,12 +798,12 @@ sequenceDiagram
     participant B as Broker and sequencer
     participant R as Recipient endpoint
     participant A as Agent or human
-    S->>B: Submit signed header and MLS ciphertext
-    B->>B: Check header policy, wake rights, budget claim, and broker consent filters
+    S->>B: Submit signed header and MLS ciphertext with sealed file instruction if required
+    B->>B: Check header policy, wake rights, budget claim, and broker consent filters. Check file declaration and authority, commit uses with acceptance
     B-->>S: accepted-by-broker, sequence number, wake_granted
     B->>R: Deliver ciphertext with the broker annotation
     R-->>B: delivered-to-endpoint receipt
-    R->>R: Decrypt, verify signature, header binding, admission, and authority
+    R->>R: Decrypt, verify signature, header binding, file list and ends, admission, and authority
     R->>R: Apply the recipient consent manifest
     alt Any validation step fails
         R-->>S: Typed denial, nothing is injected
@@ -917,7 +930,7 @@ Each pattern below is built from the primitives above, and each has its own stat
 
 ### 6.7 Replies
 
-**Shape.** A reply is an ordinary message whose sealed body carries `reply_to`, a single reference `{space, seq, header_digest}` to one earlier message. The public header is unchanged. It has no reply field, so the broker learns nothing about reply structure beyond what it already sees: the space, the thread, the sender, and the audience.
+**Shape.** A reply is an ordinary message whose sealed body carries `reply_to`, a single reference `{space, seq, header_digest}` to one earlier message. The public header is unchanged. No field names the reply target. Routing, request ancestry and file reuse can suggest relationships (§3.3).
 
 **Rules.**
 1. **Reference by sequence and header digest.** The digest ties the reply to the exact signed header of its target, so a reply cannot be silently re-pointed at a different message. The digest binds the header. It does not prove that a quoted excerpt appears in the target (rule 8).
@@ -1241,7 +1254,7 @@ Each space sets one of these history policies:
 - **Archive** (opt-in). Declared archive custodians let new members read the archive (§7.9).
   - Forward secrecy is weaker, and this is labeled both when the space is configured and when anyone joins.
   - Messages that carry a burn class are never archived, and neither are secret envelopes.
-- **Re-share by a member.** An existing member selects messages and re-encrypts them to the newcomer, with provenance attached. Secrets are never re-shared; they are relayed under their own policy (§7.11).
+- **Re-share by a member.** An existing member selects messages and re-encrypts them to the newcomer, with provenance attached. Secrets are never re-shared; they are relayed under their own policy (§7.11). File access and inherited ends follow §7.9.
 
 ### 7.4 Forward secrecy and post-compromise security (enforced-conditional)
 
@@ -1345,8 +1358,16 @@ Members exchange epoch authenticators and sender-chain checkpoints inside the sp
 
 - **Attachments.**
   - Each attachment has its own random key. Its content is chunked under an adopted streaming-AEAD construction (a STREAM-style design, as used by the `age` format), with the chunk index and the final-chunk flag authenticated.
-  - The key and the ciphertext hash travel inside the message body, and the broker stores only the ciphertext chunks.
-  - Burning an attachment deletes its chunks at the broker and its key at every endpoint.
+  - **Upload.** Store the payload only as ciphertext chunks. A draft belongs to its uploading device. Only that device, while authorized, may read or first use it. Its lifetime (§3.9) starts at the first byte even for an incomplete upload or a space without *C*. Retries never reset it. First acceptance replaces it with the accepted uses. A file never returns to draft.
+  - **Newcomers' cards.** When creating an encrypted package of member cards for a Welcome, the preparer fixes its purpose, names the invited devices and protects the key and reference for them. Only they and the preparer may read it. It ends on cancellation or at its declared deadline, at most 28 days from the first byte. No conversion either way between cards and message files.
+  - **Submission.** Require protected file use (§23.4) on every route. Authenticate the instruction for the space, sending device, exact signed message and sequencer generation. Its length must not reveal the count within the §3.9 limit. Check the declaration under §6.3. Refuse duplicates, excess entries, incomplete or expired uploads, ended uses and unauthorized references with `policy-denied`. Accept the entire list or none. Discard rejected declarations after the decision.
+  - **Delayed sends.** Use a verified key of the authorized sequencer within its advertised validity, or queue. Allow the §3.9 transit time after the last valid sealing time, including for bundles. Refuse a stale key with `policy-input-stale`. Preserve `bundle-stale` and `epoch-stale`. After synchronization establish whether the send was accepted. Return an existing result without another use. Only for a known unaccepted send, recheck authority, policy, files and deadlines and reseal for a new key or successor with the same signed message and scoped send identity if still valid. If the upload ended before acceptance, upload again and send a new message. Never expose the list as a fallback.
+  - **One use per accepted message per stored file.** Record all uses with acceptance (§10.1). Each starts then and ends with the message or earlier, at a stated time or after a duration from acceptance (§8.4). The sequencer applies §8.3 to each use, including `burn-conflicts-retention-floor` and `hide-until-floor`. The endpoint checks each file against the sealed acceptance contract (§8.4).
+  - **Access after acceptance.** Each chunk request names the message. The sequencer serves a chunk only if that message's use is live and the device may currently fetch the message's own ciphertext. No other use can authorize the request. For `view-once` and `after-n-reads`, only the device holding the open attempt for that principal may fetch chunks, never before a claim (§8.4). Answer forbidden and unknown requests alike. Reveal no other uses.
+  - **Reuse.** Require current source access, destination authority and permission under §§7.3, 8.8 and 12.9. An edit that supersedes a message, a re-share or a forward creates a new message with its own uses. For a re-share or forward the sender refuses a consumption-limited source and sets each file's end no later than the source use's known end. The sequencer records no link from the new message to its source (§3.3). A later source burn does not close the new use at the broker. Encrypt a copy for another space afresh under a new key. Under the archive history policy, a newcomer reads through the archived message's own use.
+  - **Removal.** Stop issuing chunks through an ended use immediately. A floor or hold preserves bytes without granting access. Apply elapsed ends before policy changes. A hold can extend outstanding preservation, never revive a use or protect bytes already due for removal. Release chunks when the draft, card package or last use ends and all preservation duties (§19) have ended. Remove released chunks from active stores, replicas, caches and old versions within the §3.9 bound, even if no device returns. Enforce overdue ends before resuming service and report missed bounds. Backups age out under *B*.
+  - **Minimization.** Keep the association only for enforcement and recovery, as long as a decision still needs it. Never put the readable association in public headers, delivery metadata, tombstones, journals, audit records, logs, traces, diagnostics or extensions. A send or transfer authorizes its necessary operational metadata (§3.3) without a per-file disclosure entry. This exception excludes exports and notices.
+  - **At endpoints.** Before opening, dispatch, export or re-share, apply known ends and local consumption. After restore or import without trusted burn state, withhold files until burn and policy synchronization. An offline device learns an unseen burn only on synchronization. At a local end or on learning of a global end, remove that copy's active references, plaintext, previews, indexes and keys no other permitted use needs. Discard ended material even on late decryption. Keep the sealed body needed for reports (§9.4) while the message lives. For keys recoverable from it claim only loss of access (§8.1).
   - Attachments are never deduplicated across spaces (§6.10).
 - **Projections.**
   - A projection is a **separately keyed** sub-space with its own MLS group.
@@ -1356,7 +1377,7 @@ Members exchange epoch authenticators and sender-chain checkpoints inside the sp
   - Isolation comes from separate keys, not from instructions given to the projector. The projector is a **declassification authority**. It can still leak excluded content through quotes or summaries, and recipients cannot detect that. This limit is stated.
 - **Archives.**
   - Each archived message is encrypted under its own key. That key is wrapped under the current archive-epoch key, which the declared archive custodians hold.
-  - **Eligibility is decided at send time.** A message that carries any burn class, a secret envelope, or a ceiling shorter than the archive's retention is never archived.
+  - **Eligibility is decided at send time.** A message that carries any burn class, a secret envelope, or a ceiling shorter than the archive's retention is never archived. A file's own end is no burn class, but a message with a file that ends before the archive's retention is not archived, and a message with any file that has its own end is left out of endpoint history backups. A copy without the key would no longer open `content_commitment` (§9.4), and a copy with it would outlast the file. Apply later file restrictions to archive custodians too.
   - **When a policy change arrives after archival** (a message archived today acquires a burn trigger or a shorter ceiling tomorrow):
     - The custodians' compliant endpoints delete the wrapped per-message keys. This is compliant deletion.
     - At the next archive-epoch rotation, the surviving keys are re-wrapped and the old epoch key is destroyed. From then on, retained copies of the old wrapped keys are cryptographically erased, *provided that every copy of the old epoch key has been destroyed*.
@@ -1373,11 +1394,11 @@ Members exchange epoch authenticators and sender-chain checkpoints inside the sp
     - plaintext history, only if the user opts in. If they do, the backup appears in their plaintext declaration as "user backup."
   - A backup **never** contains MLS group state.
   - A backup is never trusted for freshness. A restored manifest can be older than the policy generation the space has seen, so consent restoration follows §12.9 (generation high-water marks, rejoin above the highest sequenced generation).
-  - Messages that carry a burn class are excluded when the backup is taken. A backup taken before a burn trigger fires keeps its copy until the backup itself expires. This is stated in §8.10.
+  - Messages that carry a burn class are excluded when the backup is taken. A backup taken before a burn trigger was added keeps its copy until the backup itself expires. This is stated in §8.10.
 
 ### 7.10 The disclosure ledger
 
-Every space keeps a **disclosure ledger**: an append-only record of each time an object, or metadata about it, left the group, or was made reachable from outside it. It answers one question honestly: *where has this gone?*
+Every space keeps a **disclosure ledger**: an append-only record of each time (apart from operational file metadata under §7.9) an object, or metadata about it, left the group, or was made reachable from outside it. It answers one question honestly: *where has this gone?*
 
 - **What it records.** For each exposure: the object (a message, a thread range, or the space), the path (a link and its level, an egress webhook delivery, a bridge delivery and its mode, a notify notice and its event type, a projection, a snapshot, a report, an archive, a gateway read, a call recording, a backup the user opted into), the recipient class (link holders, a named sink, a named platform, a custodian, a gateway and its operator), whether the recipient is host-operated, the time, the actor, the expiry, and whether it has been revoked. Secret uses are recorded separately, in the use ledger (§7.11), because the recipient of a use is its intended destination, not an exposure; a contained use is nonetheless marked in the use ledger as reveal-equivalent to the agent that drove it.
 - **Two kinds of entry, and issuer labels that are kept.** *Endpoint-declared* entries are sealed control messages signed by the endpoint that created the exposure. *Broker-observed* entries are broker-signed annotations, such as `link-redeemed` and `webhook-delivered` (§9.2). A broker-observed 2xx records that the broker saw a response, and nothing about what the sink did afterward. A claim by an endpoint is not the same entry as an observation by the broker, and the ledger never merges them.
@@ -1402,7 +1423,7 @@ Every space keeps a **disclosure ledger**: an append-only record of each time an
 - **Metadata it does retain, and who sees it.** Entries relate objects to sinks, platforms, gateways, archives, recipient classes, and times. That is information even without content. Entries are visible to members who can see the object itself and to holders of `inspect:disclosure`, and the broker sees only what it observed. After the `ledger-detail-retention` period (default 90 days), sink identities and URLs are removed from entries, and the entry keeps the object ID, the path, the recipient class, the host-operated flag, and the time. Exposure marks (§3.5) stay as long as the space exists. Detail retention is separate from the history guarantee: removing a sink's identity never clears a mark.
 - **Where it shows.**
   - On each message: *"This message has left the group via: link L (opened 3 times), webhook W (delivered 14:02), Slack mirror (posted 14:03). Its arrival was reported to Slack for 1 member (notify, 14:01)."*
-  - At burn time, which makes §8.10 specific instead of general: *"Deleted from compliant copies. Already left via: webhook W at 14:02. That copy cannot be recalled."*
+  - At burn time, where deletion applies: *"Deleted from compliant copies. Already left via: webhook W at 14:02. That copy cannot be recalled."* For files state which access ended and what remains under §7.9. Never imply all copies were deleted.
   - In the exported-objects line of the space's label, which counts live and historical exposures separately (§3.5).
   - In `rtk explain disclosure <ref>` (§21.1).
 - **Limits (stated).** The ledger records exposures that Ratatoskr created or observed. It cannot record a member's copy-paste, a screenshot, or a link that someone re-shared. **An empty ledger does not mean nothing was disclosed.**
@@ -1772,7 +1793,7 @@ No party gets implicit trust — not the agent, not the destination, not the hos
 | Authorization per use | Cached or ambient authority | Single-use passport per use; the custodian re-derives admission, charge, and Λ every time |
 | Custodian isolation | "The boundary holds" | Attested measured code; keys released only to the attested identity, re-attested on a schedule, fail-closed on expiry |
 | Host (storage, clock, network, DNS) | Honest host | Ciphertext only; trusted monotonic clock with epoch in attestation (or per-window V ack); ledger head anchored at V; non-replayable one-time leases; C-side TLS with pinned identity |
-| Broker | Honest relay | HPKE with AAD binding; policy as encrypted blob plus digest; broker holds no signing or unwrap key |
+| Broker | Honest relay | HPKE with AAD binding; policy as encrypted blob plus digest; broker holds no custodian signing or unwrap key |
 | Destination: misdirection | DNS/network trust | Pinned identity, no redirects, custodian-side TLS |
 | Destination: responses | Response content | Allowlist parsing, quarantine closure, seal-on-creation, charged release |
 | Destination: behavior | Honest use of the credential | Issuer-enforced scope, revocability, and per-class accounting bound the damage; twin gating (MRA-2) and AF5 detection; a weaponized destination is assumed adversarial and bounded, not trusted; local budgets never bound a destination holding a bearer value |
@@ -1780,7 +1801,7 @@ No party gets implicit trust — not the agent, not the destination, not the hos
 | Ledger | Honest/durable storage | Sealed to custodian, write-ahead, V-anchored head, atomic reserve-before-release |
 | Human approvals | Unauthenticated or ambiguous | Signed approvals over exact content; two-signer for large *use-count* top-ups (use counts, not leakage budgets, which ceremonies never mint) |
 
-**Assume-breach (what a compromised component gains, and what contains it):** a breached agent gains arbitrary requests and at most the per-class bound per lineage — the ledger bound through charged channels, the MRA class guarantee for mediated responses — never a credential (I-NOCRED, R-CONT, atomic admission). A breached gate gains requests within policy as the agent — never ops outside policy, budget beyond the ledger, or values (custodian-side passport validation, custodian-held ledger). A breached custodian *code* is contained per-slot by least-privilege provisioning and epoch ratchets; a breached TEE exposes that epoch's provisioned slots only. A breached host gains ciphertext, metadata, and rollback attempts — never plaintext or undetected rollback beyond one window. A breached broker gains metadata and DoS — never values, policies, or uses. A malicious destination gains the bearer value it was sent — never non-bearer private keys, and its misuse is bounded by scope, revocation, and per-class accounting (local budgets never bound a destination holding a bearer value). A breached V can mis-anchor. With an independent quorum or a hardware counter, the single-consumption invariant and Q_L still hold. Without either, a V breached by the operator who also controls the host and the custodian's storage voids rollback resistance, and with it Q_L against that operator.
+**Assume-breach (what a compromised component gains, and what contains it):** a breached agent gains arbitrary requests and at most the per-class bound per lineage — the ledger bound through charged channels, the MRA class guarantee for mediated responses — never a credential (I-NOCRED, R-CONT, atomic admission). A breached gate gains requests within policy as the agent — never ops outside policy, budget beyond the ledger, or values (custodian-side passport validation, custodian-held ledger). A breached custodian *code* is contained per-slot by least-privilege provisioning and epoch ratchets; a breached TEE exposes that epoch's provisioned slots only. A breached host gains ciphertext, metadata, and rollback attempts — never plaintext or undetected rollback beyond one window. A breached broker gains metadata and DoS — never secret values, secret policies, or secret uses. A malicious destination gains the bearer value it was sent — never non-bearer private keys, and its misuse is bounded by scope, revocation, and per-class accounting (local budgets never bound a destination holding a bearer value). A breached V can mis-anchor. With an independent quorum or a hardware counter, the single-consumption invariant and Q_L still hold. Without either, a V breached by the operator who also controls the host and the custodian's storage voids rollback resistance, and with it Q_L against that operator.
 
 **Residual trust assumptions (nothing silent).**
 - **T-ROOT:** the attestation root, the hardware vendor, and the verifier V (attestation verifier, freshness anchor, epoch source, per-commit authorizer). *Breach:* a rogue custodian receives keys; a forged anchor defeats rollback detection. *Blast radius:* that custodian's slots and epoch. **Composition:** suppose one operator controls the host, the custodian's storage, and every counted V, and no hardware counter outside that operator's control is bound into the ledger. Then rollback resistance and anchoring fall together, and the operator can re-spend every lineage's budget for a colluding agent. Q_L is not enforced against that operator, and the label says so — including for custodian fencing, which a compromised or equivocating V can fork exactly as it forks the anchored ledger. An independent V quorum, or a hardware counter the operator cannot reset, removes this composition.
@@ -1793,7 +1814,7 @@ No party gets implicit trust — not the agent, not the destination, not the hos
 - **T-REVOKE / T-RP:** issuer revocation/expiry and relying-party validation behave as documented.
 - **T-MEM / T-CELL:** clean restart and memory isolation hold; without clean-restart evidence, new lineages inherit old ledgers (availability cost, not safety).
 - **T-HUMAN:** owner keys, closed named set, ceremonies. A compromised owner can authorize anything within owner authority.
-- **T-META:** broker-visible metadata is not sensitive beyond traffic analysis.
+- **T-META:** apart from sensitive file associations (§3.3), broker-visible metadata is not sensitive beyond traffic analysis.
 - **Cross-slot identity:** no global budget principal; separately provisioned same-authority credentials are not linked.
 - **T6:** honest stateful redemption endpoint, required for at-most-once *external effect* (as opposed to at-most-once *creation*, which the mechanism guarantees alone).
 - **T-DNR (destination non-reflection, for bearer writes and twinless reads).** *Assumption:* for an MRA-3 operation, the destination computes no function of the credential, beyond the authentication decision, that reaches the declared outcome enumeration or the projected fields. *Assurance:* reviewed with the adapter and rehearsed against a reflecting fake (§21.2); not tested in production. *Breach:* up to log2 of the operation's projected alphabet in credential bits per call, undetected in-band. *Not a breach:* comparing an agent-supplied candidate against the *whole* credential (re-authentication, password change) is online guessing — each call tests one candidate, bounded by the rate and the attempt cap, so recovery ≤ N_try · 2^−H. *Narrowed by:* a twin (which moves reads to MRA-2), `charged` mode, and key-bound credentials where the issuer offers them.
@@ -1821,10 +1842,10 @@ No party gets implicit trust — not the agent, not the destination, not the hos
 Burn provides exactly three things.
 
 1. **Compliant deletion.**
-   - Software that follows the protocol (the broker, plus every compliant endpoint) deletes the ciphertext, the plaintext, the message keys, and the queue entries when a trigger fires.
+   - Software that follows the protocol (the broker, plus every compliant endpoint) stops access when a trigger fires and deletes the affected ciphertext, plaintext, message keys and queue entries subject to floors, holds, burn scope and the file rules (§§7.9, 8.3–8.5, 19).
    - Ratatoskr software does this unconditionally. Whether the host or an endpoint actually runs compliant software cannot be checked from outside. *Label: enforced within compliant software; advisory against hostile parties.*
 2. **Signed deletion claims.**
-   - The broker and each recipient endpoint return a signed burn receipt saying who deleted what, and when.
+   - The broker and each recipient endpoint return a signed burn receipt saying what the issuer did and when. Distinguish hidden, retained, pending removal and deleted.
    - These receipts are **claims, not proofs**. They serve accountability: a party that signed a false claim can be held to it. *Label: advisory.*
 3. **Cryptographic erasure.** *Label: enforced-conditional.*
    - Once every copy of every key that can decrypt a message has been destroyed, any retained ciphertext of that message, wherever it is, becomes unreadable. "Every copy" covers:
@@ -1835,6 +1856,7 @@ Burn provides exactly three things.
      - for a secret envelope, every custodian key it was sealed to.
    - Under MLS, a device's copy is erased once the device has consumed (or, on burn, deleted) the message key **and** the epoch has advanced past that message's epoch. Erasure is therefore not immediate: it waits for the epoch to advance, and a space's burn policy can force an MLS update after a burn to shorten that wait.
    - The condition depends on every other recipient behaving compliantly. Ratatoskr can confirm only the copies it controls.
+   - For a file this includes every file key and every way to recover it. While a retained body, another use, bundle, archive, backup or export can supply it, claim only loss of access through the ended use.
 
 ### 8.2 Granularity, and how group chats map onto it
 
@@ -1859,13 +1881,14 @@ Precedence, highest first:
 2. **The floor *F*.** No trigger deletes a message before *F*.
    - If a send carries a trigger that *must* fire before *F*, the send is rejected with `burn-conflicts-retention-floor`.
    - In a space where *F* > 0, a send carrying a trigger that *may* fire before *F* (view-once, after-ack, request-based) is also rejected, unless the sender explicitly chooses `hide-until-floor`. Under `hide-until-floor`, a fired trigger removes the message from all views and contexts immediately, and deletes it at *F*. The label says so.
-3. **Burn triggers.** Triggers are fixed at send time in the signed header. A later space policy change can make them stricter for existing messages, but never looser.
+3. **Burn triggers.** The signed header fixes message triggers and commits to individual file ends at send time. A later space policy change can make them stricter for existing messages, but never looser.
 4. **Delivery and acknowledgment.** These can make a message wait for its trigger, but they never extend its life past *C*.
 
 ### 8.4 Triggers and their exact semantics
 
 - **`view-once`.** At most one dispatch attempt per recipient principal, into a model context or a human view.
   - A recipient with several devices coordinates through a broker claim: only the device that obtains the claim may dispatch.
+  - Text and files form one view. The claim starts it. Only the winning device may present each part once, in any order, and resume an interrupted download within that attempt. The other devices of that principal get neither text nor files. The device's signed acknowledgment of that attempt closes it and ends file access. Without acknowledgment, access lasts until the message ends, subject to earlier file ends (§7.9) and restore (§19). No retry after a crash may start another view.
   - Before calling the model or rendering the view, the endpoint durably records `dispatch-attempted`.
   - **Crash before acknowledgment.** Suppose the endpoint injects the message, then crashes before it records the outcome or acknowledges.
     - The endpoint does **not** inject the message again.
@@ -1874,14 +1897,14 @@ Precedence, highest first:
     - This is an explicit choice: view-once means *at most one attempt*, so the trade is possible loss in exchange for no duplication. The sender may send the message again.
   - Ratatoskr claims no atomicity across the endpoint's database and the model provider.
   - Reaching an agent's context means the content reached that agent's model provider.
-- **`after-n-reads`.** The same rule as view-once, counted per attempt.
-- **`at-time` and `after-duration`.** Time-based. Anyone can check them against the sequencer's timestamps. They never wait for acknowledgment.
+- **`after-n-reads`.** The same rule as view-once, counted per attempt. Granting a later attempt for the same message and principal immediately closes the earlier one. Its late acknowledgment cannot close the new attempt.
+- **`at-time` and `after-duration`.** A message's time trigger appears in its signed header. Anyone can check it against the sequencer's timestamps. It burns the message without waiting for acknowledgment. A file's own end takes the same forms but only the sequencer and holders of the opening can check it. It closes just that use. The text, other files and independent uses survive. It produces no burn notice, tombstone or `burned` outcome. Derivatives follow §8.8.
 - **`after-ack`.** Fires when every recipient endpoint has acknowledged, or at *C*, whichever comes first.
 - **Request-based triggers.** Request-based triggers come in two forms, because secret inputs and acceptance evidence need independent lifetimes:
   - **`on-operational-close`**, for secret task inputs. Fires when the request is cancelled, dead-lettered, or completed.
   - **`on-dispute-close`**, for evidence. Fires when the request reaches *dispute-closed* (§6.5): after acceptance, or after lapse, and after the dispute window has closed. A request that is never accepted is not held open forever: it lapses at the `acceptance-deadline` and its window then runs out.
   - Cancellation and dead-lettering are exactly the cases where forensic evidence matters. For that reason, evidence is kept until dispute closure even when a request is cancelled.
-  - If an acceptance contract requires independently reproducible evidence, a request whose evidence would burn before dispute closure is rejected at creation with `burn-conflicts-acceptance-contract`.
+  - For a contract requiring independently reproducible evidence, the endpoint rejects the request at creation with `burn-conflicts-acceptance-contract` if any required evidence, including a file, would become unavailable before dispute closure.
 - **`on-space-close`.** Fires when the space's closure is sequenced under a signed close statement.
 - **Secrets** carry their own expiry in the use policy (§7.11), and the envelope also burns at that expiry.
 
@@ -1890,18 +1913,19 @@ Precedence, highest first:
 - The space sequencer, which is the single writer for the space, decides whether a message is burned or delivered. Each recipient's broker-side delivery outcome is therefore exactly one of `delivered`, then later `burned`, or `burned-before-delivery`. Burns never race the broker's own retries of that delivery. Sections 17.3 and 17.6 state what that does and does not cover for external HTTP deliveries and bridge posts, which the broker cannot serialize.
 - Retries stop as soon as a message is burned. That includes webhook and bridge retries (§17.3, §17.6).
 - Time-based triggers do not wait for delivery or acknowledgment.
+- A global burn ends the message's file uses in the same decision of the sequencer (§7.9). It takes effect even if no endpoint ever connects again. Even under a floor or hold, stop access through those uses immediately and preserve the required bytes. Other uses keep their own ends.
 
 **Burn scope.** A burn is one of two kinds, and the difference decides what happens to derivatives:
 
 | Event | Kind | Effect on others' copies and on managed derivatives |
 |---|---|---|
-| Explicit burn by a holder of `burn` | **Global** | Published in the burn feed. Every compliant endpoint deletes its copy. Quoted excerpts of the message are dropped everywhere (§6.7). |
+| Explicit burn by a holder of `burn` | **Global** | Published in the burn feed. Every compliant endpoint applies §§7.9 and 8.1 to its copy. Quoted excerpts of the message are dropped everywhere (§6.7). |
 | Ceiling `C` reached | Global | As above |
-| `at-time`, `after-duration` | Global | As above |
+| A message's `at-time` or `after-duration` | Global | As above |
 | `after-ack` firing (all recipients acknowledged) | Global | As above |
 | `on-operational-close`, `on-dispute-close` | Global | As above |
 | `on-space-close` | Global | As above |
-| `view-once`, `after-n-reads` consumed by one recipient principal | **Recipient-local** | Deletes that recipient's copy only. Others' copies, and excerpts others hold, are unaffected. That recipient's own endpoint drops excerpts of this message that it would render from its own burned copy. A reply carrying the same per-principal trigger burns per recipient by its own rules. |
+| `view-once`, `after-n-reads` consumed by one recipient principal | **Recipient-local** | Ends access for that recipient only, after the last permitted attempt (§8.4). Others' copies, and excerpts others hold, are unaffected. That recipient's own endpoint drops excerpts of this message that it would render from its own burned copy. A reply carrying the same per-principal trigger burns per recipient by its own rules. |
 | A recipient burning its own copy by choice (§8.2) | Recipient-local | As above |
 
 **The burn feed.** Every global burn is published as a **burn notice** in the space's ordered log, delivered to **all current members regardless of the burned message's audience**. A notice carries the sequence number, the header digest, the trigger class, and a reference to the authorization (§8.6). The full tombstone is retrievable. A notice tells members outside the audience that a message with that header digest existed and burned, which is metadata inside a group whose members share one set of epoch keys, and it is listed in §3.7. A member that is offline applies the feed from its cursor when it reconnects. This is how an endpoint that never held a message learns that it burned (§6.7). The burn feed is an authority stream, committed under the journal-first protocol (§19).
@@ -1925,6 +1949,7 @@ stateDiagram-v2
     Erased --> [*]
     note right of Delivered
         A recipient-local burn moves only this recipient's copy.
+        Each file use ends on its own timer or with the message. Shared bytes follow §7.9.
         A global burn moves every copy and is published in the burn feed.
     end note
 ```
@@ -1940,7 +1965,7 @@ stateDiagram-v2
 
   | Trigger | Authorization the tombstone carries |
   |---|---|
-  | Time-based | The header plus the sequencer timestamps |
+  | A message's time trigger | The header plus the sequencer timestamps |
   | Acknowledgment-based | References to the recipients' signed acknowledgments |
   | `view-once`, `after-n-reads` | The recipients' signed view claims (recipient-local) |
   | Explicit burn | A signed request from a principal holding `burn` |
@@ -1955,11 +1980,11 @@ stateDiagram-v2
 
 ### 8.7 Acceptance evidence after burn
 
-When evidence that a result cited has been burned, the citation becomes *"attested by X at T; content no longer available."* A third party can no longer re-verify it. The acceptance itself remains valid, as a statement that an authority accepted the result. It is not a statement that the work was correct.
+When evidence that a result cited has been burned or the cited file use has ended, the citation becomes *"attested by X at T; content no longer available."* A third party can no longer re-verify it. The acceptance itself remains valid, as a statement that an authority accepted the result. It is not a statement that the work was correct.
 
 ### 8.8 Derivatives and reposting
 
-- **Managed derivatives** are quotes (§6.7), summaries, forks, cross-posts, link snapshots (§13.4), webhook content (§17.3), bridge mirrors (§17.6), and artifacts that a compliant endpoint produces from a message. They inherit the strictest retention and burn class among their sources, because taint lineage carries the retention class (§14.8). A locator is not a managed derivative (§6.12), a notify notice carries no content and is a ledgered metadata exposure rather than a derivative (§17.6), and a secret object has no managed derivatives at all (§7.11).
+- **Managed derivatives** are quotes (§6.7), re-shares, forwards, summaries, forks, cross-posts, link snapshots (§13.4), webhook content (§17.3), bridge mirrors (§17.6), and artifacts that a compliant endpoint produces from a message. They inherit the strictest retention and burn class among their sources because taint lineage carries the retention class (§14.8). A file's own end passes only to derivatives containing the file or content taken from it. A quote of the message text alone does not inherit it. Compliant endpoints delete a re-share or forward when they learn that its source burned (§7.9). A locator is not a managed derivative (§6.12), a notify notice carries no content and is a ledgered metadata exposure rather than a derivative (§17.6), and a secret object has no managed derivatives at all (§7.11).
 - **Declassification relaxes space-level and retention-level restrictions only, and only where the author's consent already allows the export.** An exception to inheritance requires `declassify`. It is flagged and logged. It **never** overrides an author's `derivative_policy` or consent manifest: an authorized declassifier cannot export a message whose author denied that derivative. This holds at every export path (link creation, each webhook delivery, each bridge post, forks, cross-posts), and each path runs three separate checks: the registration or creation approval, the per-object author consent, and the per-delivery effective authority (§12.1). Passing one never substitutes for another.
 - A message's author can restrict derivatives of it with the sealed `derivative_policy` field, and a principal's consent manifest sets the default (§12.9). The strictest of space policy, author policy, and the deriving principal's rights applies, evaluated against a policy the deriving endpoint holds fresh (§12.9). Bridge mirroring and relay-sealing need the author's **platform-specific** opt-in; a general `allow` does not cover them (§12.9).
 - This is enforced only on controlled paths: endpoints at enforcement class X1 or X2, on their mediated paths. A recipient who has plaintext can always retype it, and cryptography cannot prevent that.
@@ -1976,7 +2001,7 @@ The product states plainly that burn cannot reach any of the following:
 - a compromised or non-compliant endpoint;
 - a host that copied ciphertext before deleting it;
 - user backups or archive copies taken before a trigger was added (§7.9);
-- broker backups, until their declared backup retention runs out (§19);
+- broker backups until their declared retention runs out (§19), file keys still recoverable through §8.1 and chunks already in flight;
 - webhook sinks that already received a delivery, including bytes already in flight when a burn was sequenced (§17.3);
 - content already mirrored to a bridge platform or relayed to a human's mailbox, and notices already sent to a platform (§17.6). The bridge's deletion request through the platform's API is E3 and advisory, with no bound;
 - a secret value already used at a destination, or echoed by one, or extractable by an agent that held a contained use (§7.11). Burning the envelope stops future uses; rotating the credential at its source is the only remedy for past ones;
@@ -2006,7 +2031,7 @@ Every receipt is issuer-labeled and states what its issuer observed:
 | `acknowledged-by-agent` | Agent | The agent acknowledged it. |
 | `acted-upon` | Agent (a claim) | The agent says it acted on it. |
 | `outcome-unknown` | Executor or reconciler | The effect's outcome cannot be determined. |
-| `burned` | Each issuer (a claim) | The issuer deleted its copy. |
+| `burned` | Each issuer (a claim) | The issuer states its action and time (§8.1). Hidden or retained bytes and pending removals cannot be claimed as deleted. |
 | `webhook-delivered` | Broker or emitting endpoint | The sink returned a 2xx response. The sink accepted the request, and nothing follows about what it did with it. |
 | `bridge-posted` | Bridge endpoint | The platform accepted the post. Nothing follows about who read it there, or how long the platform keeps it. |
 | `notice-sent` | The recipient's own endpoint | The platform accepted a notify notice. Nothing follows about who saw it. |
@@ -2029,7 +2054,7 @@ The audit log records metadata events only, never sealed content and never secre
 2. **Acceptance at the broker.** The broker stores the commitment together with the sender device, space, epoch, sequence number, and time. It issues a broker tag, `t = MAC_broker(commitment ‖ sender ‖ space ‖ epoch ‖ seq)`, which it includes in the delivery annotation.
 3. **Reporting.** A report consists of the plaintext, *k_f*, the header, and *t*. The moderator checks the commitment opening and the broker tag.
 
-A report binds the sender, space, epoch, header, the exact message, and the opening. It discloses only the reported message. It **never reveals an epoch secret**, so it cannot expose unrelated content. A report of a `secret` message discloses its handle and policy, never the envelope's value.
+A report binds the sender, space, epoch, header, the exact message, and the opening. It discloses the reported message, including all file keys, even for ended files. Warn the reporter before disclosure. It **never reveals an epoch secret**, but a file key can be shared across uses. A report of a `secret` message discloses its handle and policy, never the envelope's value.
 
 **Resistance to malicious reporters:**
 - A reporter cannot forge a report. The commitment sits in the sender-signed header and the tag comes from the broker.
@@ -2039,7 +2064,7 @@ A report binds the sender, space, epoch, header, the exact message, and the open
 **Costs, stated:**
 - Franking makes a reported message non-deniable to the moderator.
 - Reporting deliberately discloses the message to a moderator, so moderators are declared plaintext recipients for reports, with their own retention and egress policy. Each report is an entry in the disclosure ledger (§7.10). A report to a host-operated moderator is a host-readable disclosure and leaves a mark (§3.5).
-- Once the reporter's copy has burned, the message can no longer be reported. Before a burn, the UI offers "preserve for report." Using it is a declassification under the `report` right. A space may disable reporting, and its label then says so.
+- After the reporter's copy burns, reporting requires prior preservation. A file's own end does not prevent reporting. Omit the ended file itself. Never present a redaction as the authenticated opening. Before a burn, the UI offers "preserve for report." Using it is a declassification under the `report` right. A space may disable reporting, and its label then says so.
 
 **Status.** This construction, including its integration with MLS, must pass the review gate (§22.3) before the reporting claim can be labeled enforced.
 
@@ -2047,7 +2072,7 @@ A report binds the sender, space, epoch, header, the exact message, and the open
 
 ### 10.1 Delivery
 
-- Acceptance, deduplication, and scheduling happen in **one storage transaction**, under the fencing construction of §19.
+- Acceptance, file uses, deduplication, and scheduling happen in **one storage transaction**, under the fencing construction of §19.
 - Retries are bounded and use exponential backoff with jitter.
 - **Send idempotency keys** are scoped per sender device, per space, and per request. They deduplicate *sends*. They are not the identity of an external effect (§10.3).
 - Outcomes are tracked per request, not only through cursors.
@@ -2369,7 +2394,7 @@ A grant lets a principal do one specific thing without full membership. For exam
 
 **Reading needs keys.** Inside a single MLS group, reading is all-or-nothing: whoever holds the epoch keys can read everything sent in that epoch. Threads are not a read boundary. Secret envelopes are the one deliberate exception: they are sealed again to custodian keys, so holding the epoch keys gives the handle, not the value (§7.11).
 
-**Finer boundaries need separate keys.** A finer read boundary requires separately keyed groups or separately keyed objects, such as projections, per-attachment keys, or secret envelopes.
+**Finer boundaries need separate keys.** Use separately keyed groups or objects such as projections or secret envelopes. Everyone who can decrypt the ordinary sealed body has the file keys inside it.
 
 **The three forms of read grant:**
 - **(a) Delegate.** The parent's endpoint passes scoped plaintext to the subagent (§12.5).
@@ -2448,7 +2473,7 @@ Wake tier and enforcement class are separate properties, and each member publish
 | Inherited constraints and taint | Endpoint, at the gate | Yes, at the endpoint | By enforcement class |
 | Content moderation in sealed spaces | Reports by members (§9.4) | Yes, for the reported messages | Accountability only |
 | Content moderation in transparent spaces | Broker and moderators | Yes, at the broker | Enforced |
-| Burn | Broker (ciphertext) and endpoints (plaintext) | Endpoints only | §8.1 |
+| Burn | Broker (ciphertext and declared file uses) and endpoints (plaintext) | Endpoints only | §8.1 |
 | Consent over inbound delivery (wake, mention, reply flag, dispatch, admission) | Recipient endpoint on every tier, plus an opt-in coarse subset at the broker (§12.9) | At the endpoint | Enforced at the delivery boundary |
 | Consent loosening | Verification of a controller-key signature at every endpoint that holds the manifest (§12.9) | No | Enforced where the controller key is separated from the agent; not enforced otherwise |
 | Controller-set changes | Every endpoint, against the controller set's change threshold or an unvetoed objection window (§12.9) | No | Enforced; a one-key set is labeled as seizable by one key |
@@ -2722,10 +2747,10 @@ flowchart TD
     AP -- yes --> AP2["Obtain the approval over the resolved immutable scope"]
     AP2 --> L3["L3: the gateway serves plaintext to the credential holder"]
     AP -- no --> L3
-    L1 --> TB{"Includes a message with a time-based trigger?"}
+    L1 --> TB{"Includes a message or file with a time limit?"}
     L2 --> TB
     L3 --> TB
-    TB -- yes --> TS["Serving expiry is capped at the earliest trigger. Acquired copies are not recalled"]
+    TB -- yes --> TS["Serving expiry is capped at the earliest message or file limit. Acquired copies are not recalled"]
     TB -- no --> DONE["Record the intent in the disclosure ledger, then create the link"]
     TS --> DONE
 ```
@@ -2789,7 +2814,7 @@ Four events are kept apart in this table and in the ledger, because they are not
 | `once` mode on a `GET`-only reader | **Not available** | Single-use needs a `POST`. |
 | Snapshot of a `view-once` or `after-n-reads` message | **Forbidden** | Those triggers count per recipient principal. A bearer has no principal. |
 | Snapshot of a `secret` message | **Forbidden** | Secrets have no derivatives (§7.11). |
-| Snapshot of a message with a time-based trigger | **Labeled downgrade: serving expiry only** | The link's serving expiry is at most the earliest trigger. A holder who acquired the ciphertext and key before then can decrypt after it. The ledger and the burn UI say so. |
+| Snapshot of a message or file with a time limit | **Labeled downgrade: serving expiry only** | The link's serving expiry is at most the earliest included time trigger, file end or ceiling. A holder who acquired the ciphertext and key before then can decrypt after it. The ledger and the burn UI say so. |
 | Join link without approve-on-redeem, into a sealed space | **Labeled downgrade** | The space is open-sealed while the link is live, and joiners stay marked after it expires. |
 | Join link without approve-on-redeem, into a host-confidential space | **Forbidden** | Admission would not be host-independent. |
 | Any join link into a direct, solo, or bridged pair space | **Forbidden** | Its membership is locked (§6.11). |
@@ -2830,8 +2855,8 @@ Authors of the included messages can have restricted derivatives (§12.9). A sna
 **Declaration.** Creation writes the ledger intent first (§7.10) and then emits a sealed `link-created` control message: level, verb, retrieval mode, scope, expiry, uses, creator, gateway, and shortener if any. The link appears in the room indicator ("1 live link: snapshot, anyone holding it, expires Friday"), in the disclosure ledger, and in `rtk explain link ⟨id⟩`.
 
 **Action-time checks.** Link kinds differ, so their checks do not.
-- **Immutable snapshots (L1, L2, L3 `view`).** Creation fixes an authorized, immutable object. At serving time the broker or gateway checks that the link is live, unexpired, and not revoked, and that the creator's capability has not been revoked. The creator's endpoint also **revokes serving** when it learns of an applicable restriction: a burn of an included message, a tightening by an included author, or the loss of its own authority. Serving ends. Ciphertext and keys already acquired are not recalled (§13.6).
-- **Gateway reads (L3).** Every read is checked against the delegate's effective authority, the current burn state, and the author's consent for managed derivatives, and is written to the ledger before the response is sent. A read after a burn is refused.
+- **Immutable snapshots (L1, L2, L3 `view`).** Creation fixes an authorized, immutable object. A snapshot or paste contains a separate export, never a reusable storage reference. Exclude consumed, hidden and expired files. Apply the time cap (§13.6) even while the creator is offline. At serving time the broker or gateway checks that the link is live, unexpired, and not revoked, and that the creator's capability has not been revoked. The creator's endpoint also **revokes serving** when it learns of an applicable restriction: a burn of an included message, a tightening by an included author, or the loss of its own authority. Until revocation or expiry, serving can continue if the creator is offline. Ciphertext and keys already acquired are not recalled (§13.6).
+- **Gateway reads (L3).** Every read is checked against the delegate's effective authority, the current burn state and file limits, and the author's consent for managed derivatives, and is written to the ledger before the response is sent. A read after a burn is refused.
 - **Drop boxes.** Every deposit is screened by the receiving endpoint at deposit time.
 
 **Redemption.** `GET` returns instructions and non-consuming metadata, and, in `repeatable` mode, the object itself (ciphertext for L1 and L2, plaintext for L3 with a header), without consuming anything. Redemption is a `POST` that binds the redeemer's fresh public key to the ticket, so a replayed URL fails later. Single-use means one successful `POST`, in `once` mode. For an L1 `once` box, the broker deletes the ciphertext after the first confirmed redemption.
@@ -3099,7 +3124,7 @@ These are **tested, not replayed**. The real runtime path is exercised separatel
 
 ### 16.1 Where extensions run is decided by the trust boundary
 
-- **Broker-side extensions** see **only headers and metadata**. They are used for custom routing, reducers over metadata, rate and wake policy, admission logic for transparent spaces, and directory ranking. They cannot see sealed content, because no sealed content reaches the broker in decryptable form.
+- **Broker-side extensions** see **only headers and metadata** excluding file associations. They are used for custom routing, reducers over metadata, rate and wake policy, admission logic for transparent spaces, and directory ranking. They cannot see sealed content, because no sealed content reaches the broker in decryptable form.
 - **Endpoint-side extensions** see plaintext. Saying it plainly, they form a **plugin system**. They are acceptable only under the complete threat model below, and any endpoint-side extension that receives plaintext is a declared plaintext recipient (P2). No extension ever receives a secret value; an extension that needs a credential uses it through the gate like an agent (§7.11), under the same bound and contained classes.
 
 ### 16.2 Threat model for endpoint-side extensions
@@ -3293,7 +3318,7 @@ stateDiagram-v2
     Abandoned --> [*]
 ```
 
-**Ingest webhook (inbound).** An external system POSTs into a space. The broker has no key for the space and sees plaintext at the point of ingress, so there are two placements:
+**Ingest webhook (inbound).** An external system POSTs into a space. The broker has no MLS content key for the space and sees plaintext at the point of ingress, so there are two placements:
 - **I-1, through an endpoint.** The URL terminates at a member's endpoint on a domain the member controls, through a TLS-passthrough tunnel that the broker cannot read. The host sees the SNI, IP addresses, and sizes. A host-controlled domain does not qualify, because the host could obtain a certificate for it. **The member verifies the source's signature itself**, with a secret the host does not hold.
 - **I-2, terminated at the host.** The broker terminates TLS. The host sees every inbound payload. This is **a labeled downgrade, path 4**, and it is off in host-confidential spaces. **The host verifies the signature** and tells the ingest member that it did.
 
@@ -3441,7 +3466,7 @@ Adapter coverage grows per service, in priority order: cloud CLIs and SDKs (SigV
 |---|---|---|---|
 | **Endpoint** | Device keys, MLS state, the local store | The local API | Loads network-capable extension code (§16.6), holds a custodian key, or receives a secret value, including during creation |
 | **Custodian** | Custodian keys, secret envelopes, budget slices, and bound-use adapters (§7.11) | The use API, to the gate only; the ingest API, to a local creator only | Returns a value to any caller, except a `reveal` that a ceremony authorized (§20.1) |
-| **Embedded broker** (optional, §5.1) | Ciphertext, headers, journals | The wire protocol | Holds an endpoint key |
+| **Embedded broker** (optional, §5.1) | Ciphertext, headers, journals, broker keys and §3.3 metadata | The wire protocol | Holds an endpoint key |
 | **Gateway** (optional, §17.4) | MLS keys for its delegates' scope, and its own custodian | REST, SSE, MCP, instruction pages | Shares memory with the endpoint |
 | **Bridges** (optional, §17.6) | Platform credentials, as handles used through the custodian's bound adapters; MLS keys only for mirror and relay-sealed attachments | Platform connections | Receives a secret envelope |
 | **Sandbox launcher** (X2, §12.6) | Nothing persistent | Launches confined agent runs, with per-process secret mounts | Runs agent code with access to any key |
@@ -3498,7 +3523,7 @@ flowchart LR
         EP --> GW["Gateway process, optional: delegate scope checks, ledger before every reply"]
         EP --> BRG["Bridge processes, optional: declared plaintext recipients for mirror and relay-sealed, ledger before every post"]
         EP --> NT["Notify sender in the endpoint: fixed schema, ledger before every notice"]
-        EP --> EB["Embedded broker, optional: ciphertext and headers only"]
+        EP --> EB["Embedded broker, optional: ciphertext, headers, journals, broker keys and metadata"]
     end
     EP == "wire protocol over TLS, endpoints dial out" ==> BK["Remote broker"]
     GW == "HTTPS with delegate credentials" ==> R1["R1 agents"]
@@ -3670,6 +3695,8 @@ flowchart TD
 - Register values, including spend registers, are recomputed from the new history (§6.13). A secret use whose reservation fell after the anchor is reconciled like an E3 attempt.
 - E2 and E3 work is reconciled through the execution-evidence journal. For E3, journal entries made after the anchor become `outcome-unknown`.
 
+**Files.** Fence the former authority for transfers, new uses and cleanup. Seal the minimum live state to the validated successor under its new generation, including access to the bytes, pending removals and outstanding preservation duties. Only anchored uses may authorize access. Apply later restrictions and preservation duties first. If the predecessor is gone or state or bytes are missing, withhold affected files, report the loss and apply §19. A returning predecessor must verify current authority before serving or removing anything. Retire former copies under the disclosed transfer, retention and backup rules. A hostile or unreachable operator may keep copies. After succession, upload drafts and card packages again.
+
 **Why two partitions cannot both appoint a successor.** When *k* is more than half of the admins, at most one side of a partition can gather a quorum, so at most one valid successor exists. The side without a quorum stops issuing claims and grants. The cost is lost availability on that side, and it is stated. Without this rule, both partitions could issue plausible orders and claims, and reconciliation afterward would find duplicate consequential actions.
 
 ### 18.5 Byzantine sequencers: detected, not prevented
@@ -3695,8 +3722,8 @@ flowchart TD
 
 ### 18.7 Routing and metadata exposure
 
-- **Routing.** Each message's route header carries its path and a hop limit. This prevents routing loops. Every broker deduplicates by message ID.
-- **What each broker on a route sees.** Every broker on a route sees the header metadata of the traffic it handles. That includes each member's home broker and every forwarding broker. The **sequencer sees the metadata for the entire space.** Each of them publishes an operator statement (§3.8), and the space's label links to all of them.
+- **Routing.** Each message's route header carries its path and a hop limit. This prevents routing loops. Every broker deduplicates delivery by message ID. Forward a resealed instruction to the current sequencer even for the same message ID (§7.9).
+- **What each broker on a route sees.** Every broker on a route sees the header metadata of the traffic it handles. That includes each member's home broker and every forwarding broker. The **sequencer sees the metadata for the entire space**. All see file presence. Only the designated sequencer reads the submitted list, subject to the other observations in §3.3. Each of them publishes an operator statement (§3.8), and the space's label links to all of them.
 - **Links, webhooks, bridges, and consent filters** are homed on the creator's or registrant's home broker. The sequencer sees their sealed control messages' headers.
 - **Disclosure.** When a space is federated, its configuration states this exposure.
 
@@ -3715,6 +3742,7 @@ flowchart TD
   6. **Isolation.** READ COMMITTED is sufficient, because the row lock serializes every writer of the space and every read in step 4 happens after the lock is held. A duplicated process that holds the same lease serializes behind the lock and decides from the same stored state, and duplicates are rejected by the unique constraints.
   7. **Durability.** `synchronous_commit = on` with `synchronous_standby_names` set to a quorum of standbys.
 - Ledger slices, claims, partitioned and sequenced secret budgets, and approval consumption commit in transactions under this construction, with their deduplication key and fencing check (§10.2). SQLite needs no row lock because it has one writer per database, and it applies the same generation and holder check inside its write transaction.
+- **Files.** All processes check the same committed state under this fence for each chunk, acceptance, reuse, expiry, burn, hold, succession and retirement. No stale replica or unapplied journal decision may authorize access or removal. Failover preserves required chunks and pending removals. Never reuse a retired reference. Retrying cleanup may remove only the retired instance.
 - **Durability before acknowledgment.** Acknowledgments to senders wait for the commit to be durable on the configured synchronous standbys, because an acknowledged write lost in an asynchronous failover would break E1. A configuration with only asynchronous replication is labeled "acknowledged writes may be lost on failover" and cannot claim E1 for that deployment.
 - **The independent store** for the authority and execution-evidence journals (below) is never the same database as the primary store or its backups. It is a separately operated PostgreSQL cluster with synchronous quorum commit, or an append-only object store with retention locking and conditional writes.
 - Any other backend must implement the same interface and pass the same evidence set.
@@ -3725,9 +3753,9 @@ flowchart TD
 - revocations, including secret revocations and external-key binding revocations;
 - role downgrades;
 - controller-set changes, and their vetoes;
-- burns and the burn feed;
+- burns, the burn feed and view claims for `view-once` and `after-n-reads` (§8.4). Apply file consequences without journaling file lists or view acknowledgments;
 - device removals and custodian-key revocations;
-- policy generations and consent generations;
+- policy generations (including holds) and consent generations;
 - visibility changes (listing and unlisting, §13.9);
 - sequencer generations;
 - KT heads;
@@ -3785,9 +3813,15 @@ sequenceDiagram
 **Restoring a broker.**
 1. Load the backup.
 2. Apply every entry of both journals after the backup's `applied_through`. Burns, revocations, controller-set changes, link, webhook, bridge, and notify removals, attempt records, outcomes, and approval consumptions are applied before anything is served.
-3. **If either journal is unavailable, or a gap appears in its hash chain,** or the journal's head is behind the last head the witnesses co-signed, the broker starts **fail-closed**. It does no dispatch, no admission, no new claims, **serves no links, emits no webhooks, posts through no bridge, sends no notices, and accepts no E2 or E3 attempt and no authority event.** Cursor reads are allowed. It stays that way until an operator reconciles the journals to completeness.
+3. **If either journal is unavailable, or a gap appears in its hash chain,** or the journal's head is behind the last head the witnesses co-signed, the broker starts **fail-closed**. It does no dispatch, no admission, no new claims, **serves no links, emits no webhooks, posts through no bridge, sends no notices, and accepts no E2 or E3 attempt and no authority event.** Cursor reads are allowed. File access, new uses and removal remain blocked. It stays that way until an operator reconciles the journals to completeness.
 4. **Evidence gap.** If the execution-evidence journal cannot be shown complete up to the present, every E2 and E3 request that could have been claimed or attempted since the last witnessed journal head is marked **`outcome-unknown: evidence-gap`**. No executor re-executes any of them. E2 requests are resolved by outcome lookup by `ext_key` at the external system. E3 requests go to the reconciler. The restore report lists them.
 5. Endpoints that find the broker's record older than their own state or other members' checkpoints report `broker-record-regressed` (§4.6) and take no new E2 or E3 work from that broker until the report is resolved.
+
+**Files after a restore.** Restore uses from the same backup as the messages. Keep no additional recoverable record of uses. Before serving, accepting references or removing bytes, reconcile all surviving stores. Replay burns, view claims, holds and policy changes in order, applying elapsed ends at each step and up to the present. Count every granted attempt, but close all attempts before serving, including those apparently open in the backup. The backup may predate an acknowledgment. Serve a pre-restore file only through a use the backup shows and replay leaves in force. Withhold every other file even from its uploader. Refuse reuse, extension and redeclaration. Upload withheld files, including drafts and card packages, afresh.
+
+Preserve the bytes of every withheld file, even a draft or a file absent from the backup, and of every file whose shown uses have ended. Use the greatest floor *F* across all policy generations from the backup through replay, even without *C*. Measure it from the time the former broker was fenced or, if it was not fenced, from the start of restore. Draft and card deadlines cannot shorten this period. Honor any longer known obligation and every hold that could cover the file. Release the bytes under §7.9 only once all duties and uses end.
+
+Report the gap, number of withheld files and deferred cleanup date, without a file list. If a hold leaves the date open, say so and update it on release. Report missing protected bytes. Messages accepted after the backup are lost at the broker, and so are files used only by them. Even genuine drafts can be lost. Some unreadable bytes stay longer.
 
 Because the journal is the commit log, "the journal is complete" means exactly "its hash chain is unbroken and its head is at or beyond the last witnessed head." An event absent from an unbroken journal never committed.
 
@@ -3795,12 +3829,12 @@ Because the journal is the commit log, "the journal is complete" means exactly "
 flowchart TD
     L["Load the backup"] --> A["Apply both journals from the independent store, from the backup's applied_through onward"]
     A --> C{"Both journals available, hash chains unbroken, and heads at or beyond the last witnessed heads?"}
-    C -- yes --> S["Serve. Burns, revocations, controller-set changes, link, webhook, bridge, and notify removals, attempts, and approval consumptions are applied first"]
-    C -- "authority journal incomplete" --> F["Fail closed: no dispatch, admission, claims, authority events, links, webhooks, bridge posts, or notices"]
-    C -- "evidence journal incomplete" --> G["Mark E2 and E3 requests since the last witnessed head as outcome-unknown, evidence-gap. No re-execution. Refuse new E2 and E3 attempts"]
+    C -- yes --> S["Apply restrictions and file ends, withhold unaccounted files and defer cleanup before serving"]
+    C -- "authority journal incomplete" --> F["Fail closed: no file access or cleanup, dispatch, admission, claims, authority events, links, webhooks, bridge posts, or notices"]
+    C -- "evidence journal incomplete" --> G["Mark E2 and E3 requests since the last witnessed head as outcome-unknown, evidence-gap. No file access, cleanup or re-execution. Refuse new E2 and E3 attempts"]
     F --> R["Operator reconciles the journals to completeness"]
     G --> R
-    R --> S2["Resume. Reconciler resolves each evidence-gap request"]
+    R --> S2["Reapply restrictions and reconcile files before resuming. Reconciler resolves each evidence-gap request"]
 ```
 
 **Restoring a broker never revives revoked authority, revoked links or secrets, removed webhooks, bridges, or notify registrations, a replaced controller key, or burned ciphertext, and never causes an E3 effect to run twice,** provided the journals are complete. When they are not, the broker says so and fails closed, and nothing is silently assumed.
@@ -3809,9 +3843,9 @@ flowchart TD
 
 **Encryption at rest** for broker storage covers metadata, on either backend, through volume or storage-layer encryption. PostgreSQL provides no encryption of its own data files, so the operator statement names what is used (§3.8). Sealed content is already ciphertext.
 
-**Backup retention** is bounded and declared, for example *B* days, and the envelope disclosure states it: "broker backups may retain ciphertext for up to *B* days after deletion" (§8.10).
+**Backup retention** is bounded and declared, for example *B* days, and the envelope disclosure states it: "broker backups may retain ciphertext and file associations for up to *B* days after removal" (§8.10).
 
-**Expiry** deletes data from broker storage and from compliant endpoints, as described in §8.
+**Expiry** deletes data from broker storage and from compliant endpoints, as described in §§7.9 and 8, subject to the restore rule above.
 
 ## 20. Security UX: human workflows for distrust, compromise, evidence loss, and recovery
 
@@ -3821,7 +3855,7 @@ These are security decisions, not interface polish. Ratatoskr ships no graphical
 |---|---|
 | Is this a new person, a new device, a recovery, or a re-issue? | Four distinct event types, each with its own wording: *new principal*; *new device (approved by D2)*; *recovered with recovery key*; *identity re-issued by ⟨org⟩, no continuity*. |
 | Has membership, egress, or a bridge grown since I last sent here? | The pre-send rule (§4.3, §7.5). Under `hold`, sending pauses until the user confirms in a ceremony. The banner lists exactly what changed. For a bridge, it also asks whether the user's own messages may cross it, and silence means no (§12.9). |
-| Who can see this message? | The confidentiality label, with its open paths and its history line (§3.5). The MLS roster, with admission provenance and key custody. The declared-destinations line, with its staleness, every bridge by mode and platform, and every notify registration. The exported-objects line, live and historical. The operator statement in force (§3.8). |
+| Who can see this message? | The confidentiality label, with its open paths and its history line (§3.5). The MLS roster, with admission provenance and key custody. The declared-destinations line, with its staleness, every bridge by mode and platform, and every notify registration. The exported-objects line, live and historical. Who sees file presence, associations and transfers (§3.3). The operator statement in force (§3.8). |
 | Is this really a two-person conversation? | A direct space shows "locked to you and Q," and the lock is enforced (§6.11). A bridged pair space shows "bridged conversation with ⟨u⟩ through ⟨bridge⟩ on ⟨platform⟩; the bridge operator and ⟨platform⟩ read everything here," and never "direct." |
 | Who could find this space, or me? | The visibility line: Private, Unlisted (and who holds a handle or L0 link), or Listed (the card exactly as the public sees it) (§13.9). |
 | Has this message left the group? | The disclosure ledger on the message: links, webhooks, bridge posts, notify notices, projections, reports (§7.10), including possible exposures. |
@@ -3960,6 +3994,7 @@ The harness is a deterministic simulation with fault injection, operating within
 **Effects and burn:**
 - `outcome-unknown` for an E3 effect;
 - a crash before acknowledgment under view-once;
+- two devices competing for one view with files, an interrupted download, a burn between chunks, shared files with different ends and a restore across an acceptance and burn (§§7.9, 19);
 - an acknowledgment that never arrives before the ceiling;
 - a burn applied after archival;
 - a burn after a webhook delivery, and a webhook retry after a burn;
@@ -4076,7 +4111,7 @@ The harness establishes properties of the model. Other kinds of evidence (§23.2
 - the effect class and the approval it would need, and whether that approval is a ceremony;
 - any guarantee that would be unavailable because of a bound (§3.9).
 
-**Preflight changes no state.** It consumes no approval, no single-use link, no quota, no claim, no secret use or budget, and no view-once state, and it writes no ledger entry or journal record. **Explanations reveal only published rules.** A diagnostic never discloses an unpublished consent rule or the cause of a consent denial.
+**Preflight changes no state.** It consumes no approval, no single-use link, no quota, no claim, no secret use or budget, and no view-once state, and it writes no ledger entry or journal record. **Explanations reveal only published rules.** A diagnostic never discloses an unpublished consent rule or the cause of a consent denial. For files check availability, protection, ends, floors, ceilings, consent and evidence conflicts. Explain access and cleanup only from still-authorized information. Never reconstruct a forgotten association.
 
 Preflight is deterministic, so it runs inside the harness, and it uses the same evaluator as execution for the same policy snapshot. Each answer names its **snapshot ID**, and a test asserts that preflight and execution agree when given the same snapshot (§4.10). It is a typed tool that agents can call to check themselves before they act, and templates use it to preview what they would create (§6.15). Its answer is **advisory**: it uses cached policy and the consent that members published, and a broker's current state or a recipient's unpublished consent can differ. The real send evaluates everything again.
 
@@ -4141,6 +4176,7 @@ Writing code in-house moves the security burden onto Ratatoskr; it does not remo
 | Key transparency | **Adopt** the IETF KEYTRANS architecture and a reviewed construction, including its VRF-based indexing. Witness co-signing uses an established transparency-log witness protocol, under the witness model of §7.6. |
 | Release transparency and operator statements | **Adopt** an established transparency-log design with the same witnesses. |
 | Attachment and archive encryption | **Adopt** HPKE plus a STREAM-style streaming AEAD. The composition goes through the review gate. |
+| File-use instructions | **Adopt** HPKE. The hiding commitment, submission and retry binding, recipient check, length protection, key authorization and retirement, succession and recovery confidentiality (§7.9) form a Ratatoskr composition subject to the review gate. |
 | Link boxes | **Adopt** the `age` format and a maintained implementation. The composition (an identity layer, an inner passphrase layer, and the signed provenance record) goes through the review gate. |
 | Call media | **Adopt** SFrame (RFC 9605) keyed through the MLS exporter, and a maintained real-time media transport. The keying integration goes through the review gate. |
 | Oblivious fetch | **Adopt** Oblivious HTTP (RFC 9458) and a maintained implementation. |
@@ -4343,7 +4379,7 @@ Evidence status is recorded for each combination of capability, build, and confi
 | A capability token whose lifetime exceeds the bound for its rights | §3.9, §4.10 |
 | Floor *F* > 0 with a trigger that may fire before *F*, without `hide-until-floor` | §8.3 |
 | An acknowledgment-based or request-based trigger with an infinite ceiling | §8.3 |
-| An acceptance contract requiring reproducible evidence, with evidence that burns before dispute closure | §8.4 |
+| An acceptance contract requiring reproducible evidence, with required evidence (including a file) that becomes unavailable before dispute closure | §8.4 |
 | A `long-term-confidential` space with a member device that lacks the approved hybrid suite | That device cannot join (§7.2) |
 | An E3 operation with automatic retry after an ambiguous outcome, unless declared `duplicate-tolerant` | §10.2, §17.3 |
 | A journal record that carries a bare digest of arguments, or any argument value | §10.3 |
@@ -4509,7 +4545,7 @@ Each entry gives the pull in both directions, how the tension is currently handl
 - Residual: withholding until a time trigger fires is indistinguishable from delay.
 
 **T5: Enforcing rules without reading content.** *Settled.*
-- The broker enforces only header claims.
+- The broker enforces header claims and the authenticated file-use terms (§7.9) without reading sealed content.
 - Authority comes from typed operations that are validated **before** injection or action (§6.4).
 - Franking is accountability only (§9.4).
 - Requested and granted wake have separate authenticated representations.
@@ -4613,7 +4649,7 @@ Each entry gives the pull in both directions, how the tension is currently handl
 - A space may disable reporting, which keeps deniability and gives up accountability. The label shows which applies.
 
 **T23: Sealed conversation structure vs. broker-side enforcement.** *Settled, with the cost stated.*
-- Replies, mentions, locators, and register names live in the sealed body so the broker learns no conversation structure (§6.7, §6.8, §6.12, §6.13).
+- Replies, mentions, locators, and register names live in the sealed body although routing, request lineage and file reuse can suggest relationships (§6.7, §6.8, §6.12, §6.13).
 - Cost: the broker cannot cascade a burn from a target to its quoting replies, and cannot know that a message is a mention. Cascades run at compliant endpoints from a burn feed that does not depend on reply structure, with a staleness gate, and a mention that wakes or expands an audience discloses that routing change. Request lineage stays public because hop counts and fencing need it.
 
 **T24: Per-principal granularity vs. usability and metadata.** *Open.*
@@ -4790,7 +4826,7 @@ The first public release ships only once three such operators form the genesis l
 
 ### C1: Operational defaults
 
-**Decision.** Spaces whose policy enables a burn trigger default to ceiling C = 90 d. Other spaces get no default ceiling, and a default trigger longer than C requires raising C explicitly. The dispute window D is 30 d and `acceptance-deadline` is 14 d, so evidence reaches dispute-close by the request deadline + 44 d, and a request with a deadline of up to 46 d never hits `burn-conflicts-acceptance-contract`. `ledger-detail-retention` is 90 d, counted from the later of the entry's final state and the end of its exposure (link expiry or revocation). Sink identities and URLs are sealed under a per-entry data key kept outside the journal. Once the entry's retention end is fixed, that key is re-wrapped under the key for that end's day cohort, and the cohort key is destroyed when the day ends. Each entry's detail therefore becomes unreadable within a day of its own retention end, hash-chained or retention-locked records are never rewritten, and backup copies age out within the declared B like any other deletion. Link lifetimes (default/max): L0 90 d/365 d; L1 and L2 7 d/30 d; L3 1 h/24 h; L1/L2 join and enrollment tickets 24 h/7 d, still `once`. Drop boxes take their level's values, and every serving expiry is capped at the earliest included time-based trigger and at the remaining ceiling. These are serving lifetimes, checked at every online redemption (§13.8), not §3.9 capability-token lifetimes. The airlock window is 14 d. `max-auto-reply-depth` is 8, and chains whose depth can't be verified get 4 automatic replies per sender per thread per 24 h. Each outbound webhook attempt runs under one absolute 20 s deadline from its start: connect plus TLS must finish within 5 s (a miss is a pre-send failure and is retried), and the request upload and the response status share the remaining time. Ingest acknowledges within 3 s (durable accept first, then processing). Retries use full-jitter exponential backoff starting at 5 s and doubling to a 1 h cap, over a 24 h horizon. Manual redrive is allowed for 7 d after dead-lettering, so an E2 registration needs the sink to keep event IDs longer than the horizon plus the redrive window (§10.2). Signature freshness is 5 min. Sizes: response-body read 64 KiB; ping 4 KiB; egress 1 MiB per event, with attachments only as handles and an oversize message skipped and reported, never truncated; ingest 1 MiB, or up to 25 MiB where an adapter declares it (enough for GitHub's documented 25 MB cap); sink URLs at most 2,048 characters. Challenge re-verification runs every 7 d and at every signing-key rotation, starting 24 h before lapse, and deliveries pause only once verification has lapsed. Bundles are limited to 256 MiB, 100,000 items, 256 QR parts per sequence and a 10-minute reassembly timeout, and `rtk bundle export` splits a larger export into numbered bundles within those limits.
+**Decision.** Spaces whose policy enables a burn trigger default to ceiling C = 90 d. Other spaces get no default ceiling, and a default trigger longer than C requires raising C explicitly. The dispute window D is 30 d and `acceptance-deadline` is 14 d, so evidence reaches dispute-close by the request deadline + 44 d, and a request with a deadline of up to 46 d without earlier evidence expiry never hits `burn-conflicts-acceptance-contract`. `ledger-detail-retention` is 90 d, counted from the later of the entry's final state and the end of its exposure (link expiry or revocation). Sink identities and URLs are sealed under a per-entry data key kept outside the journal. Once the entry's retention end is fixed, that key is re-wrapped under the key for that end's day cohort, and the cohort key is destroyed when the day ends. Each entry's detail therefore becomes unreadable within a day of its own retention end, hash-chained or retention-locked records are never rewritten, and backup copies age out within the declared B like any other deletion. Link lifetimes (default/max): L0 90 d/365 d; L1 and L2 7 d/30 d; L3 1 h/24 h; L1/L2 join and enrollment tickets 24 h/7 d, still `once`. Drop boxes take their level's values, and every serving expiry is capped at the earliest included message or file time limit and at the remaining ceiling. These are serving lifetimes, checked at every online redemption (§13.8), not §3.9 capability-token lifetimes. The airlock window is 14 d. `max-auto-reply-depth` is 8, and chains whose depth can't be verified get 4 automatic replies per sender per thread per 24 h. Each outbound webhook attempt runs under one absolute 20 s deadline from its start: connect plus TLS must finish within 5 s (a miss is a pre-send failure and is retried), and the request upload and the response status share the remaining time. Ingest acknowledges within 3 s (durable accept first, then processing). Retries use full-jitter exponential backoff starting at 5 s and doubling to a 1 h cap, over a 24 h horizon. Manual redrive is allowed for 7 d after dead-lettering, so an E2 registration needs the sink to keep event IDs longer than the horizon plus the redrive window (§10.2). Signature freshness is 5 min. Sizes: response-body read 64 KiB; ping 4 KiB; egress 1 MiB per event, with attachments only as handles (never storage references or file-use instructions) and an oversize message skipped and reported, never truncated; ingest 1 MiB, or up to 25 MiB where an adapter declares it (enough for GitHub's documented 25 MB cap); sink URLs at most 2,048 characters. Challenge re-verification runs every 7 d and at every signing-key rotation, starting 24 h before lapse, and deliveries pause only once verification has lapsed. Bundles are limited to 256 MiB, 100,000 items, 256 QR parts per sequence and a 10-minute reassembly timeout, and `rtk bundle export` splits a larger export into numbered bundles within those limits.
 
 **Rationale.** The lifecycle values fit together (46 d deadline + 14 d + 30 d = the 90 d ceiling; 24 h + 7 d redrive + skew stays inside the 30 d dedup bound), the tighter windows shrink how long a sink, link or ticket can change hands, and every other value is confirmed because nothing argues for moving it.
 
@@ -5203,7 +5239,7 @@ This appendix records how each item from the owner's second round was resolved, 
 ### D.2 Collisions and the positions taken
 
 - **Sealed replies vs. public request lineage.** Results keep a public `parent_request`, because hop counts and fencing need it. Conversational replies are sealed. They are separate fields.
-- **Sealed replies vs. broker-side burn cascade.** The cascade runs at compliant endpoints from a burn feed that does not depend on reply structure. The broker enforces only inherited time-based triggers.
+- **Sealed replies vs. broker-side burn cascade.** The cascade runs at compliant endpoints from a burn feed that does not depend on reply structure. For quoting replies the broker enforces only the inherited time-based triggers of the quote.
 - **Reply notification vs. wake rights.** A reply sets a local flag. A wake needs a wake request and the sender's own right.
 - **"Thread membership" vs. reading.** The header carries a thread ID for policy and subscription, and threads are not a read boundary.
 - **Mention "presence" vs. no presence feed.** Presence means roster membership. Availability is static declared policy.
@@ -5228,7 +5264,7 @@ Each of these is labeled in the document and listed in §3.7. None is accommodat
 - **L3 gateway links, gateway delegates, and R1 agents.** Plaintext reaches a gateway operator, and the delegate's own fetch and model services, because an agent that cannot hold keys cannot decrypt. The gateway must declare an independent operator to avoid counting as host-operated.
 - **I-2 host-terminated ingest.** The host sees inbound external payloads, and host-asserted provenance is lower trust.
 - **Bearer join links without approval.** The space is open-sealed while they are live, and joiners stay marked.
-- **A public thread ID, audience and subscription changes, burn notices, and broker-enforced consent rules.** More metadata reaches the host.
+- **A public thread ID, audience and subscription changes, burn notices, and broker-enforced consent rules.** More metadata reaches the host. Storage sees encrypted transfers. The sequencer also sees the declared grouping and reuse of files (§7.9).
 - **An attached shortener.** A further party sees clicks and can redirect a browser.
 - **Removed:** host-served plaintext links (formerly L4) and bare-URL credential links (formerly L5), which the second adversarial review showed to contradict the compass and, for the second, its own requirements (§13.5).
 

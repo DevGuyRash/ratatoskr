@@ -75,7 +75,7 @@ The broker is one transport for frames, not the only one. A principal keeps work
 
 **Embedded broker**
 - Runs inside the daemon (§17.5) as its own process; speaks the same wire protocol over a local socket; is the space's sequencer.
-- Storage: a separate database holding only ciphertext and headers (SQLite per §19 [xref]).
+- Storage: a separate database holding ciphertext, headers, journals, broker keys and §3.3 metadata (SQLite per §19 [xref]).
 - Two agents on one laptop need no network and no remote operator.
 - Trust placement: "co-location, not blindness". An embedded broker shares a machine, and possibly a process, with a key-holding endpoint. It is the endpoint owner's own sequencer, and is never presented as a hostile host that is isolated from that endpoint's plaintext. Isolation from a compromised endpoint on the same machine is not claimed.
 - Authority journal and execution-evidence journal: written to an independent store whenever one is configured (§19).
@@ -87,10 +87,10 @@ The broker is one transport for frames, not the only one. A principal keeps work
 
 **Bundle**
 - Produced by `rtk bundle export`: a file, or a sequence of QR codes, of signed frames.
-- Item types: sequenced ciphertext with broker annotations; MLS commits; Welcomes (HPKE-encrypted to the invitee); secret envelopes (sealed to a custodian key, §7.11); signed requests (carry no authority by themselves); outbound items addressed to the sequencer (offline members send by writing a bundle addressed to the sequencer).
+- Item types: sequenced ciphertext with broker annotations; MLS commits; Welcomes (HPKE-encrypted to the invitee); secret envelopes (sealed to a custodian key, §7.11); signed requests (carry no authority by themselves); outbound items addressed to the sequencer (offline members send by writing a bundle addressed to the sequencer). Outgoing file submissions include the sealed instruction. History never does.
 - A bundle is transport, not authority. Whoever carries a bundle sees headers, as a broker does, and never sees content; a courier receives no usable unwrapped secrets.
 - **Freshness is not portable, so it is stamped and checked.** A bundle can carry authentic old messages without carrying current revocations, burns, consent changes, succession, or KT freshness.
-- Bundles have unbounded latency, so wake semantics do not apply to them.
+- Bundles have unbounded latency, so wake semantics do not apply to them. Instruction validity is bounded separately (§7.9).
 - **Freshness stamp** (exporter's high-water marks at export time), exactly six fields:
   1. sequencer generation
   2. policy generation
@@ -127,7 +127,7 @@ The broker is one transport for frames, not the only one. A principal keeps work
 - A subscription and ordering scope, **not** a read boundary: all threads share the space's MLS group; every member can read every thread (§12.4).
 - Thread ID: opaque random identifier in the public header. Thread title: sealed.
 
-**Message** — a signed envelope = public header + sealed body (+ broker delivery annotations, kept separate).
+**Message** — a signed envelope = public header + sealed body (+ broker delivery annotations, kept separate). A file-use instruction accompanies submission only, outside the message signature.
 
 **Kinds** (exact list): `text`, `request`, `result`, `progress`, `notice` (NOTAM-style), `defect-report`, `interrupt`, `control` (andon, cancel), `checkpoint`, `receipt`, `report`, `reaction`, `approval-request`, `approval`, `introduction`, `join-request` (§13.9), `secret` (§7.11), `state` (§6.13), `external` (untrusted input from outside the group, §13.5, §17.3, §17.6), and extension-defined kinds (namespaced and declared).
 
@@ -185,10 +185,11 @@ The header contains **only** the fields that the broker enforces or needs in ord
 | `wake_targets` | set of principals ⊆ `audience`; empty when `wake_requested` is `none` | Principals to wake |
 | `budget_claim` | | The budget the message claims |
 | `burn_class` | | Deletion policy (triggers fixed at send time, §8.3) |
-| `retention_class` | | Retention policy |
+| `retention_class` | | Message-wide retention policy, no individual file deadline |
 | `effect_class` | `E1` \| `E2` \| `E3` (§10) | Effect class |
 | `idempotency_key` | key | Retry deduplication of the *send* (§10.1) |
 | `content_commitment` | commitment | The franking commitment (§9.4) |
+| `file_commitment` | optional hiding commitment | Binds the complete ordered list of stored references and ends. Presence discloses file use. |
 | `policy_generation` | integer | The space policy version in force |
 | `capability_ref` | token reference | Capability token (Biscuit, §4.10) authorizing the message |
 | `prev_link` | link | Previous link in the sender's chain |
@@ -207,7 +208,7 @@ The header contains **only** the fields that the broker enforces or needs in ord
 | `reply_depth` | Claimed length of the reply chain; endpoints verify where they can (§6.7) |
 | `mentions` | References to principals or roles, with text ranges and the role-membership epoch (§6.8) |
 | `refs` | Locators carried as structured references, rendered as links (§6.12) |
-| `attachments` | Attachment keys and ciphertext hashes (§7.9) |
+| `attachments` | File keys, names, media types, ciphertext hashes, references, ends and commitment opening (§7.9) |
 | `franking_key` | Franking opening key *k_f* (§9.4) |
 | `derivative_policy` | Author's per-message restriction on quotes, cross-posts, snapshots, bridge mirroring (per platform), and webhook content (§12.9) |
 | `effect_key` | For a request with an E2 or E3 operation: random 256-bit key from which attempt-journal commitments and the external idempotency key are derived (§10.3) |
@@ -232,7 +233,7 @@ The header contains **only** the fields that the broker enforces or needs in ord
 
 No receipt implies another [xref §9.2].
 
-Routing per the §6.4 sequence diagram: the broker returns `accepted-by-broker`, the sequence number, and `wake_granted` to the sender after checking header policy, wake rights, budget claim, and broker consent filters; the broker delivers ciphertext with the broker annotation to the recipient; the recipient endpoint sends `delivered-to-endpoint`, `validated`, and the `injected-into-context` claim to the broker; a typed denial on any validation failure goes to the sender, and nothing is injected; a message a dispatch gate holds or discards becomes an inbox entry only, or `burned-before-delivery`, with nothing injected.
+Routing per the §6.4 sequence diagram: the broker returns `accepted-by-broker`, the sequence number, and `wake_granted` to the sender after checking header policy, wake rights, budget claim, and broker consent filters and file declarations (§7.9); the broker delivers ciphertext with the broker annotation to the recipient; the recipient endpoint sends `delivered-to-endpoint`, `validated`, and the `injected-into-context` claim to the broker; a typed denial on any validation failure goes to the sender, and nothing is injected; a message a dispatch gate holds or discards becomes an inbox entry only, or `burned-before-delivery`, with nothing injected.
 
 ### 2.9 Operation registry entry (§6.4)
 
@@ -301,8 +302,8 @@ Outcome strings are reproduced exactly. Where the PRD requires "a typed denial/e
 - Outcomes: session established; `unsupported-requirement:<id>` when an endpoint lacks a space-required capability (cannot join); `capability-absent` at point of use for a missing optional capability; withdrawn identifiers refused. Nothing is silently substituted.
 
 **OP-T2 Submit message (send)**
-- Inputs: sender-signed header (MLS authenticated data) + MLS ciphertext, `idempotency_key`.
-- Broker checks (sequence diagram §6.4): header policy, wake rights, budget claim, broker consent filters.
+- Inputs: sender-signed header (MLS authenticated data) + MLS ciphertext, `idempotency_key`. With `file_commitment`, require the sealed list and opening addressed to the sequencer.
+- Broker checks (sequence diagram §6.4): header policy, wake rights, budget claim, broker consent filters. Check the authenticated instruction and every use (§7.9). Reject missing, extra or mismatched instructions with `header-mismatch` before committing any part. Deliver no instruction.
 - Outcomes on success: `accepted-by-broker`, sequence number, `wake_granted` (with reason; e.g. `delivered, wake-downgraded: rate-limit`, `delivered, wake-denied: no-right`; recipient-policy reductions reported as `recipient-policy` [xref §11.2]).
 - Typed outcomes reachable at send: `policy-denied`, `policy-input-stale`, `budget-denied`, `budget-unboundable`, `bound-violated`, `wake-denied`, `wake-downgraded`, `declined-by-recipient-policy`, `epoch-stale`, `overloaded` (with retry-after [xref §15.2]), `unregistered-target`, `target-unavailable`, `durably-queued`, `capability-absent`, `unsupported-requirement`, `fenced`, `not-admitted`.
 
@@ -328,7 +329,7 @@ Outcome strings are reproduced exactly. Where the PRD requires "a typed denial/e
 ### 3.2 Offline-first operations (§5.1)
 
 **OP-O1 Start embedded broker** (e.g. by `rtk up` when no broker is configured [xref §4.2, §17.5])
-- Runs as its own process inside the daemon; separate DB (ciphertext + headers only); serves the same wire protocol over a local socket; is the space's sequencer. Two agents on one laptop need no network and no remote operator.
+- Runs as its own process inside the daemon; separate DB (ciphertext, headers, journals, broker keys and §3.3 metadata); serves the same wire protocol over a local socket; is the space's sequencer. Two agents on one laptop need no network and no remote operator.
 - Label output per §2.2.
 
 **OP-O2 Embedded broker restore**
@@ -340,7 +341,7 @@ Outcome strings are reproduced exactly. Where the PRD requires "a typed denial/e
 - If the sequencer cannot be reached: senders queue. Two sides never sequence concurrently.
 
 **OP-O4 `rtk bundle export`**
-- Inputs: selection of frames (sequenced ciphertext with broker annotations, MLS commits, Welcomes) and/or outbound items addressed to the sequencer; output target (file or QR sequence).
+- Inputs: selection of frames (sequenced ciphertext with broker annotations, MLS commits, Welcomes) and/or outbound items addressed to the sequencer; output target (file or QR sequence). Require completed uploads for OP-T2. Queue new local files until upload.
 - Output: signed frames + freshness stamp (six fields, §2.2). A larger export is split into numbered bundles within the limits.
 
 **OP-O5 `rtk bundle import`**
@@ -349,7 +350,7 @@ Outcome strings are reproduced exactly. Where the PRD requires "a typed denial/e
 - Per item validation, exactly as network delivery: signatures, sequencer generation, sender chains, policy generation.
 - Freshness rules (exact):
   1. If the endpoint holds a higher mark than the stamp for any of these: the bundle is rejected as `bundle-stale` where it would roll state back, and its content items are accepted only as history.
-  2. If the endpoint has no mark (restored device): accepts content as `offline-stale`, and shows it that way, until it has synchronized the missing feeds from any authoritative source.
+  2. If the endpoint has no mark (restored device): accepts content as `offline-stale`, and shows it with files withheld, until it has synchronized the missing feeds from any authoritative source.
   3. An authority-bearing item (role, consent, revocation, burn, or succession item) applies only if it is newer than the endpoint's mark.
 - Time: each message's ceiling *C* is applied from the sequencer's timestamps before showing or dispatching anything; items past their ceiling are discarded unread and reported as `expired-undelivered`. Request deadlines still produce `timed-out (state unknown)`.
 - Epoch: a message from a stale epoch yields `epoch-stale` and is re-sent.
@@ -393,14 +394,14 @@ Outcome strings are reproduced exactly. Where the PRD requires "a typed denial/e
 Steps (a compliant endpoint injects nothing until every step has passed):
 1. Decrypt the message and verify its signature and header binding. Issue `delivered-to-endpoint`.
 2. Verify that the sender's device was validly admitted (§4.3).
-3. Verify body–header consistency (header honesty: operation within `op_class`; kind agrees; size agrees with `size_bucket`; a quote must not weaken the quoted message's retention or burn class).
+3. Verify body–header consistency (header honesty: operation within `op_class`; kind agrees; size agrees with `size_bucket`; a quote must not weaken the quoted message's retention or burn class). Check the complete file list and ends against `file_commitment`. Reject absent, extra or mismatched declarations before validation, display, download or forwarding.
 4. For a request, verify: (a) the capability token against effective authority (§12.1) for this executor, operation, arguments, and target; (b) the ancestry and the hop limit; (c) the budget reservation (§14.3).
 5. Apply the recipient's consent (§12.9). Issue `validated`.
 6. Dispatch gates: burn state (burned before dispatch ⇒ never injected); `view-once` or `after-n-reads` claim (§8.4); wake minimum (§11.2); briefing rules; replace every secret envelope with its handle. Pass validation but fail a gate ⇒ held as an inbox entry or discarded as `burned-before-delivery`; not injected.
 7. Record `dispatch-attempted` where the trigger requires it (durably), then inject framed with provenance. Issue `injected-into-context`.
 
 - Failure of any step: not injected; sender receives a typed denial; for a header/body mismatch the recipient can also report the mismatch (§9.4).
-- Outcomes reachable: `policy-denied`, `policy-input-stale`, `budget-denied`, `budget-unboundable`, `bound-violated`, `declined-by-recipient-policy`, `burned-before-delivery`, `expired-undelivered`, `expired-unacknowledged`, `epoch-stale`, `not-admitted`, `capability-absent`, `unsupported-requirement`, `wake-denied`, `wake-downgraded`. [impl note] header-honesty failure and signature failure have no named string in the PRD; suggest `header-mismatch` and `signature-invalid`, documented as implementation-local.
+- Outcomes reachable: `policy-denied`, `policy-input-stale`, `budget-denied`, `budget-unboundable`, `bound-violated`, `declined-by-recipient-policy`, `burned-before-delivery`, `expired-undelivered`, `expired-unacknowledged`, `epoch-stale`, `not-admitted`, `capability-absent`, `unsupported-requirement`, `wake-denied`, `wake-downgraded`. For a missing, extra or mismatched file declaration return `header-mismatch`. [impl note] Other header-honesty and signature failures have implementation-local names.
 
 **OP-R2 Dispatch level computation** [xref §11.2] — dispatched level = min(requested, granted, recipient consent + local policy, level authorized by the sender's role proof as verified by the endpoint). `none` ⇒ inbox entry and flags only, no model run. `interrupt` ⇒ two-phase cooperative interrupt only if the sender holds the interrupt right and consent allows.
 
@@ -520,7 +521,7 @@ any step fails → Rejected (typed denial to sender; nothing injected)
 | StampCheck | endpoint mark higher than stamp for any mark, and item would roll state back → `bundle-stale` (content accepted only as history) |
 | StampCheck | endpoint has no mark → content accepted as `offline-stale` until feeds synchronized |
 | StampCheck | ok → ItemLoop |
-| ItemLoop (per item) | already in durable import table → skip; else validate (signatures, sequencer generation, sender chains, policy generation); apply ceiling *C* (past ⇒ discard, `expired-undelivered`); stale epoch ⇒ `epoch-stale` (re-sent); authority-bearing item applies only if newer than mark; record item in durable table; next |
+| ItemLoop (per item) | already in durable import table → skip; else validate (signatures, sequencer generation, sender chains, policy generation); apply individual file ends and ceiling *C* (message past ceiling ⇒ discard, `expired-undelivered`); stale epoch ⇒ `epoch-stale` (re-sent); authority-bearing item applies only if newer than mark; record item in durable table; next |
 | ItemLoop | crash → resume at first unrecorded item |
 | Done | repeated import → no-op (idempotent) |
 
@@ -604,14 +605,14 @@ Exactly one of: `delivered` then later `burned`, or `burned-before-delivery`.
 | `hop_count` | parent + 1 | root requests need `request:root` | §6.4 |
 | `acceptance-deadline` | 14 days default | operational default | §6.5, §25 C1 |
 | Dispute window *D* | 30 days | operational default | §25 C1 |
-| Burn ceiling *C* (spaces with a burn trigger) | 90 days | request deadline ≤ 46 d avoids `burn-conflicts-acceptance-contract` (deadline + 14 + 30 ≤ 90) | §25 C1, §8.4 |
+| Burn ceiling *C* (spaces with a burn trigger) | 90 days | request deadline ≤ 46 d without earlier evidence expiry avoids `burn-conflicts-acceptance-contract` (deadline + 14 + 30 ≤ 90) | §25 C1, §8.4 |
 | KT witnesses *k* of *n* | 2 of 3 | *k* ≥ 2 independent; embedded broker without them cannot earn host-confidential | §3.9, §5.1 |
 | `kt-max-staleness` | 1 hour | ≤ 24 hours | §3.9 |
 | `burn-sync-max-staleness` | 15 minutes | ≤ 24 hours | §3.9 |
 | Capability token lifetime | 1 hour | ≤ 24 h any right; ≤ 1 h for E2/E3, secret, spend, declassify, admit, invite, bridge attach, webhook register | §3.9 |
 | Dedup retention (effects/webhooks/ingest) | 30 days | ≥ longest retry/redrive horizon + max clock skew, and ≥ 7 days | §3.9 |
 | Certificate renewal | at 1/3 lifetime remaining | keep serving valid cert on failure | §4.9 |
-| Header fields | exactly the 24 listed fields (§2.5) | no reply/mention/locator/register-name/secret metadata | §6.3 |
+| Header fields | exactly the 25 listed fields including optional `file_commitment` (§2.5) | no reply/mention/locator/register-name/secret metadata | §6.3 |
 | Sealed body fields | exactly the 10 listed (§2.6) | — | §6.3 |
 | `wake_targets` | ⊆ `audience`; empty if `wake_requested` = `none` | — | §6.3 |
 | Default axes | Sealed + Private | change only by deliberate sequenced policy change | §6.2 |
@@ -647,7 +648,7 @@ Offline-first (§5.1)
 21. The broker is one transport for frames, not the only one; a principal keeps working with whatever connectivity exists. Each endpoint keeps an offline outbox, verifies everything locally, and keeps its own decrypted history under the space's policy.
 22. Local search over decrypted history is a local index, plaintext at rest, and burn clears it.
 23. The embedded broker speaks the same wire protocol over a local socket and is the space's sequencer.
-24. The embedded broker's storage is a separate database holding only ciphertext and headers, and it runs as its own process.
+24. The embedded broker's storage is a separate database holding ciphertext, headers, journals, broker keys and §3.3 metadata, and it runs as its own process.
 25. Ratatoskr never claims isolation of an embedded broker from a compromised endpoint on the same machine. The embedded broker shares a machine, and possibly a process, with a key-holding endpoint; it is the endpoint owner's own sequencer and is never presented as a hostile host isolated from that endpoint's plaintext ("co-location, not blindness").
 26. A space sequenced by an embedded broker with no reachable independent witnesses never earns `host-confidential`, because the KT and release-trust conditions cannot be met (§7.6); its label reads exactly *"sealed. Sequencer: member-embedded. No remote operator. No independent witnesses."*
 27. With *k* independent witnesses reachable, the ordinary label computation applies to an embedded-broker space.
@@ -657,13 +658,13 @@ Offline-first (§5.1)
 31. LAN-direct connections use mutually authenticated TLS.
 32. mDNS announces only that a Ratatoskr sequencer is present and how to reach it; never spaces or principals.
 33. An unreachable sequencer means senders queue; two sides never sequence concurrently.
-34. `rtk bundle export` writes signed frames (sequenced ciphertext with broker annotations, MLS commits, Welcomes) plus a freshness stamp.
+34. `rtk bundle export` writes signed frames (sequenced ciphertext with broker annotations, MLS commits, Welcomes, outgoing submissions under OP-T2) plus a freshness stamp.
 35. `rtk bundle import` validates every item exactly as network delivery would: signatures, sequencer generation, sender chains, and policy generation.
 36. A bundle is transport, not authority: a courier receives no usable unwrapped secrets; Welcomes are HPKE-encrypted to the invitee; secret envelopes are sealed to a custodian key.
 37. A bundle carrier sees headers (as a broker does) and never content.
 38. Freshness is not portable (a bundle can carry authentic old messages without carrying current revocations, burns, consent changes, succession, or KT freshness), so it is stamped and checked: every bundle carries the exporter's high-water marks at export time: sequencer generation, policy generation, burn-feed head, revocation-feed head, KT head, and export time.
 39. If the importing endpoint holds a higher mark than the stamp for any of these, the bundle is rejected as `bundle-stale` where it would roll state back, and its content items are accepted only as history.
-40. If the importing endpoint has no mark, it accepts bundle content as `offline-stale`, and shows it that way, until it has synchronized the missing feeds from an authoritative source.
+40. If the importing endpoint has no mark, it accepts bundle content as `offline-stale`, and shows it with files withheld, until it has synchronized the missing feeds from an authoritative source.
 41. An authority-bearing item (role, consent, revocation, burn, succession) applies only if it is newer than the endpoint's mark.
 42. While any high-water mark is stale, an endpoint may read, draft, and queue sends only.
 43. While stale, an endpoint never starts a new E2 or E3 effect, uses a secret, creates a link, webhook registration, bridge attachment, or notify registration, declassifies, admits a device, or acts on a loosening.
@@ -690,7 +691,7 @@ Data model (§6.1–§6.3)
 62. Listed sealed joining is request-to-join, approved by a holder of `admit` or `invite`, unless the policy explicitly chooses otherwise.
 63. Private spaces have no card, no handle, and are not enumerable; they are reached only by invitation or pairing.
 64. A transparent space is labeled as transparent everywhere it appears, and every member is told when they join.
-65. The sender-signed header contains only the fields the broker enforces or needs for routing (the 24 fields of §2.5).
+65. The sender-signed header contains only the fields the broker enforces or needs for routing (the 25 fields of §2.5).
 66. The header travels as MLS authenticated data, covered by the sender's signature and bound to the ciphertext.
 67. Each header field's exposure is documented.
 68. The header never contains a reply field, mention field, locator field, register name, or secret metadata.
@@ -698,7 +699,7 @@ Data model (§6.1–§6.3)
 70. `effect_key` is present in the sealed body of every request with an E2 or E3 operation and is a random 256-bit key.
 71. Delivery annotations (sequence number, sequencer generation, delivery time, `wake_granted`) are signed by the broker and kept separate from the header.
 72. The broker never writes into the sender's header, and the sender never writes the broker's annotations.
-73. The recipient endpoint checks that the body matches the header: the operation falls within `op_class`, and kind and size agree.
+73. The recipient endpoint checks that the body matches the header: the operation falls within `op_class`, kind and size agree and the actual files and ends open the signed commitment (§2.5).
 74. A quote never weakens the retention or burn class the quoted message carries.
 75. A header-honesty failure rejects the message before injection; it is never shown to a model; the sender receives a typed denial; the recipient can report the mismatch.
 
@@ -769,14 +770,14 @@ Tests are written for whole-path integration/e2e harnesses (real broker + endpoi
 ### 7.1 Transport
 
 - **T-TLS-1** Given a broker configured for TLS, When a client offers only TLS 1.2, Then the handshake fails; When it offers TLS 1.3 with 0-RTT early data, Then early data is not accepted.
-- **T-TLS-2** Given a broker behind a TLS-terminating proxy, When a message is sent, Then the proxy observes only ciphertext and headers for sealed spaces, and authentication relies on session-key proof of possession [xref §4.9].
+- **T-TLS-2** Given a broker behind a TLS-terminating proxy, When a message is sent, Then the proxy observes ciphertext, headers and any §3.3 transfer metadata for sealed spaces, and authentication relies on session-key proof of possession [xref §4.9].
 - **T-TLS-3** Given any HTTP surface, When a response is returned, Then it carries HSTS.
 - **T-NAT-1** Given two endpoints behind NAT with no inbound ports, When they exchange messages via a broker, Then delivery succeeds with only outbound connections.
 - **T-RESUME-1** Given a WSS session that drops after a send was transmitted but before acknowledgment, When the client reconnects and retries with the same idempotency key, Then the broker sequences the message exactly once and the client's outbox entry is cleared.
 - **T-RESUME-2** Given a client with cursor N, When it resumes, Then it receives every frame after N, with the burn feed applied first in catch-up.
 - **T-RESUME-3** Given a request with an E3 at-most-once operation sent twice due to reconnect, Then the send is deduplicated, and the effect is governed by the attempt journal (not by the send key).
 - **T-FALLBACK-1** Given a network that blocks WebSockets, When the client connects, Then it uses HTTPS long-poll or SSE and receives the same frames.
-- **T-BLOB-1** Given an attachment, When uploaded over HTTPS, Then the broker stores only encrypted chunks.
+- **T-BLOB-1** Given an attachment, When uploaded over HTTPS, Then the broker stores encrypted chunks and permitted metadata, never the file key.
 - **T-IPC-1** Given a sidecar and agent on one host, When the agent connects over the Unix socket with a different UID, Then the connection is refused (peer credential check).
 - **T-PUSH-1** Given a sleeping device, When a message arrives, Then the push ping contains no content beyond "you have something on broker X", and the device fetches the content over WSS.
 - **T-PUSH-2** Given a forged push ping, When the device fetches, Then it finds nothing new, no model run or briefing is launched, and repeated forged pings are locally rate-limited.
@@ -790,16 +791,16 @@ Tests are written for whole-path integration/e2e harnesses (real broker + endpoi
 ### 7.2 Offline-first
 
 - **T-LOCAL-1** Given an endpoint with decrypted history indexed locally, When a message is burned, Then the local search index no longer returns it.
-- **T-EMB-1** Given `rtk up` with no broker configured, When two agents exchange a DM, Then traffic flows over a local socket through an embedded broker running as its own process, and the embedded broker's DB contains only ciphertext and headers.
+- **T-EMB-1** Given `rtk up` with no broker configured, When two agents exchange a DM, Then traffic flows over a local socket through an embedded broker running as its own process, and the embedded broker's DB contains ciphertext, headers, journals, broker keys and §3.3 metadata.
 - **T-EMB-2** Given an embedded-broker space with no reachable independent witnesses, When its label is shown, Then it reads exactly "sealed. Sequencer: member-embedded. No remote operator. No independent witnesses." and never `host-confidential`.
 - **T-EMB-3** Given the same space with *k* independent witnesses reachable, Then the ordinary label computation is applied.
-- **T-EMB-4** Given an embedded broker with no independent store configured that is restored from backup, When an E3 request in that space is claimed or an authority change is attempted, Then it fails closed until the owner reconciles; affected attempts are `outcome-unknown: evidence-gap`.
+- **T-EMB-4** Given an embedded broker with no independent store configured that is restored from backup, When an E3 request in that space is claimed or an authority change is attempted, Then it fails closed until the owner reconciles; affected attempts are `outcome-unknown: evidence-gap`. Neither chunk reads nor cleanup may proceed through the restore gate.
 - **T-EMB-5** Given an embedded broker with an independent store configured, When restored, Then journals replay from the independent store and E2/E3 work proceeds.
 - **T-LAN-1** Given a LAN sequencer, When mDNS traffic is captured, Then announcements contain only presence and reachability, never space or principal identifiers.
 - **T-LAN-2** Given a LAN sequencer that becomes unreachable, When members send, Then sends queue in outboxes and no second sequencer starts sequencing that space.
 - **T-BUN-1** Given an exported bundle, When imported on a fresh-marks endpoint, Then every item is validated (signature, sequencer generation, sender chain, policy generation) and an item with a forged signature is rejected exactly as on the network.
 - **T-BUN-2 (stale bundle, newer marks)** Given an endpoint whose revocation-feed head is newer than the bundle stamp, When a bundle containing an older revocation-feed state is imported, Then the import yields `bundle-stale` for state it would roll back and its content items are accepted only as history.
-- **T-BUN-3 (restored endpoint)** Given a restored endpoint with no marks, When a bundle is imported, Then content is shown as `offline-stale` until the missing feeds are synchronized, after which the marking clears.
+- **T-BUN-3 (restored endpoint)** Given a restored endpoint with no marks, When a bundle is imported, Then content is shown as `offline-stale` until the missing feeds are synchronized, after which the marking clears. Withhold files until burn and policy synchronization and discard ended material.
 - **T-BUN-4** Given a bundle carrying a role grant older than the endpoint's mark, When imported, Then the role grant is not applied; a newer one is applied.
 - **T-BUN-5 (stale authority)** Given an offline endpoint with a stale mark that imports a bundle containing a signed request for an E2 or E3 operation, When it attempts to execute, Then it refuses and makes no external call (no attempt can be journaled).
 - **T-BUN-6** Given a stale endpoint, When it tries to use a secret, create a link, webhook registration, bridge attachment, or notify registration, declassify, admit a device, or act on a loosening, Then each is refused; reading, drafting, and queueing sends succeed.
@@ -812,6 +813,7 @@ Tests are written for whole-path integration/e2e harnesses (real broker + endpoi
 - **T-BUN-13 (deadline)** Given a bundle carrying a request whose deadline has passed, Then the outcome is `timed-out (state unknown)`.
 - **T-BUN-14 (epoch)** Given two partitions where both attempt an MLS commit, When they reconnect, Then exactly one commit wins and a bundled message from the stale epoch yields `epoch-stale` and is re-sent.
 - **T-BUN-15 (courier)** Given a bundle with a Welcome and a secret envelope, When a courier inspects it, Then it can read headers only; the Welcome is HPKE-sealed to the invitee and the envelope to a custodian key.
+- **T-BUN-16** Export an outgoing submission under a verified cached key. Rotate during transit. At the 7-day transit limit accept it once. Beyond retirement refuse an unaccepted submission sealed to that key with `policy-input-stale`. After confirming nonacceptance, re-export under the new key with identical signed message and send identity. Check that history conveys neither instruction nor access.
 - **T-BUN-16 (no wake)** Given a bundle with a message carrying `wake_requested=urgent`, When imported, Then no wake semantics apply.
 - **T-BUN-17 (offline register)** Given two offline register writes delivered via bundles, Then the current value is the latest valid write in eventual sequence order, and a conditional write that lost reports `cas-conflict`.
 - **T-SEC-OFF-1** Given a custodian holding a partitioned slice offline, When the revocation feed age exceeds the freshness bound (≤ 15 min), Then further offline uses are refused.
@@ -824,13 +826,15 @@ Tests are written for whole-path integration/e2e harnesses (real broker + endpoi
 - **T-AX-3** Given a transparent space, When a member joins, Then they are told it is transparent, and every surface labels it transparent.
 - **T-AX-4** Given a Listed sealed space, When a non-member requests to join, Then admission requires approval by a holder of `admit` or `invite`; decline or lapse returns `not-admitted`.
 - **T-THR-1** Given a member subscribed only to thread A, When it fetches thread B's messages, Then it can decrypt them (thread is not a read boundary); the broker sees only the opaque thread ID, never the title.
-- **T-HDR-1** Given a submitted message, When the broker stores it, Then the stored header contains exactly the 24 fields and none of reply/mention/locator/register name/secret metadata.
+- **T-HDR-1** Given a submitted message, When the broker stores it, Then the stored header contains only §2.5 fields, with `file_commitment` exactly for file use and none of reply/mention/locator/register name/secret metadata.
 - **T-HDR-2** Given a header with `wake_requested=none` and non-empty `wake_targets`, or `wake_targets` not ⊆ `audience`, Then it is rejected.
 - **T-HDR-3** Given a broker that alters a header field, When the recipient verifies, Then signature/header binding fails and nothing is injected.
 - **T-HDR-4** Given a broker annotation with `wake_granted` higher than `wake_requested`, Then the endpoint dispatches at most the requested level.
+- **T-HDR-5 Stripped instruction.** Forward a valid signed file submission through a broker that drops only the instruction. The sequencer returns `header-mismatch` without sequencing, scheduling or recording a use. Repeat with a different instruction and with an unsolicited one on a file-free send.
 - **T-HON-1** Given a request whose body op has registry `op_class=act` but header says `inform`, When received, Then it is rejected before injection, the sender gets a typed denial, and the recipient can file a franking report.
 - **T-HON-2** Given a header `kind=text` with a body `request`, or a `size_bucket` that does not match, Then rejected before injection.
 - **T-HON-3** Given a quote that would weaken the quoted message's retention or burn class, Then rejected before injection.
+- **T-HON-4 Inconsistent files.** A sender signs a message whose instruction opens the header commitment but whose sealed body changes one reference or only its end. After acceptance the recipient refuses before validation, display, download, dispatch or forwarding, returns `header-mismatch` and allows reporting under §9.4. Repeat with files and no commitment or instruction.
 
 ### 7.4 Validation pipeline and authority
 
@@ -929,7 +933,7 @@ Tests are written for whole-path integration/e2e harnesses (real broker + endpoi
 - **hyper** for HTTPS; **tungstenite-family** WebSocket implementation behind the transport interface [§22.6].
 - **tokio** async runtime; **rayon** or Tokio blocking pool for CPU-bound work [§22.6].
 - **OpenMLS** and its provider (MLS groups, authenticated data for headers, GroupContext extensions for space requirements and membership locks, Welcomes) [§22.3].
-- **HPKE** (the MLS provider's) — Welcomes in bundles, secret envelopes to custodian keys.
+- **HPKE** (the MLS provider's) — Welcomes in bundles, file-use instructions, secret envelopes to custodian keys.
 - **Biscuit** (`biscuit-auth`) — capability tokens referenced by `capability_ref` [§4.10].
 - **Oblivious HTTP (RFC 9458)** maintained implementation [§22.3].
 - **APNs** and **FCM** for content-free push pings.
@@ -964,7 +968,7 @@ Tests are written for whole-path integration/e2e harnesses (real broker + endpoi
 | §6.14 | Calls (SFrame) |
 | §6.15 | Space templates |
 | §7.6 | Independent witnesses; embedded-broker label |
-| §7.9 | Attachments as encrypted chunks |
+| §7.9 | Attachments as encrypted chunks, protected submissions and per-use access |
 | §7.11 | Secrets: envelopes, handles, budgets (partitioned / sequenced), custodian keys |
 | §8.3–§8.5 | Envelope (floor *F*, ceiling *C*), triggers (`view-once`, `after-n-reads`, `on-operational-close`, `on-dispute-close`), burn feed |
 | §8.10 | Burn clears local search index |
@@ -997,18 +1001,18 @@ All items in this section are **[impl note]** suggestions.
 
 **Crate placement (Rust workspace)**
 - `rtk-wire`: canonical deterministic binary codec (frames, header, body, annotations, signed statements). Use a hand-specified length-prefixed TLV or a strict deterministic CBOR subset (RFC 8949 §4.2 core deterministic encoding) with a single `Canonical` trait; reject non-canonical input on decode (re-encode and compare bytes). Golden-vector tests and fuzzing (`cargo fuzz`) live here; this codec is parser attack surface.
-- `rtk-model`: plain data types — `SpaceId`, `ThreadId` (random 128/256-bit), `Kind` (closed enum + `Extension(NamespacedName)`), `OpClass`, `WakeLevel`, `EffectClass`, `PublicHeader` (exactly 24 fields; no optional reply/mention/etc. so the type system enforces §6.3's absences), `SealedBody`, `DeliveryAnnotation`, `Discoverability`, `Confidentiality`, `Outcome` (one exhaustive enum including parameterized variants `BoundViolated(Param)`, `UnsupportedRequirement(CapId)`, `OutcomeUnknown(Option<Reason>)`, `TimedOutStateUnknown`), with `Display` producing the exact PRD strings.
+- `rtk-model`: plain data types — `SpaceId`, `ThreadId` (random 128/256-bit), `Kind` (closed enum + `Extension(NamespacedName)`), `OpClass`, `WakeLevel`, `EffectClass`, `PublicHeader` (25 fields including optional `file_commitment`; no optional reply/mention/etc. so the type system enforces §6.3's absences), `SealedBody`, `DeliveryAnnotation`, `Discoverability`, `Confidentiality`, `Outcome` (one exhaustive enum including parameterized variants `BoundViolated(Param)`, `UnsupportedRequirement(CapId)`, `OutcomeUnknown(Option<Reason>)`, `TimedOutStateUnknown`), with `Display` producing the exact PRD strings.
 - `rtk-proto` (sans-I/O deterministic core, §15.4): validation pipeline as a pure function `validate(msg, ctx: &EndpointView) -> PipelineResult` returning the receipts to emit and the dispatch decision; request lifecycle state machine with injected `Clock`; bundle import planner (stamp compare → per-item decisions); freshness/stale-authority gate `fn may(action, marks) -> Result<(), Outcome>`; patterns (floor control, quorum, commit-reveal, anycast, workflow, wait-for) as event-sourced state machines. This is the crate the simulation/rehearsal harness drives.
 - `rtk-registry`: operation registry with schema validation (args schema per op, `op_class`, effect class, approval flags); E3 default for undeclared external ops; header-honesty check (`body.op` registry `op_class` == header `op_class`).
 - `rtk-transport`: bindings behind one `FrameTransport` trait — WSS (tokio-tungstenite), HTTPS (hyper; blob chunks; long-poll; SSE), local IPC (Unix socket with `SO_PEERCRED`; named pipe on Windows), member delivery webhook client, OHTTP client. Cursor resume + outbox retry live in an endpoint-side `SessionManager` with bounded channels (backpressure, §15.2).
 - `rtk-tls`: rustls config builder (TLS 1.3 only, recorded provider, no early data), ACME manager with renew-at-1/3 and keep-serving-on-failure, SPKI pinning, private CA.
 - `rtk-bundle`: export (stamp, splitting, QR encoding) and import (reassembly with timeout, limits enforced before allocation — stream-parse with counted items and byte budget; durable import table keyed by item digest in the endpoint SQLite DB; transactional per-item apply + record).
-- `rtk-broker`: submission path (header policy, wake grant, budget claim, broker consent filter), sequencer (single writer per space, generation fencing), ancestry records + signed ancestry receipts, floor control and announcement send-right enforcement, quorum evaluation when visible in headers.
+- `rtk-broker`: submission path (header policy, wake grant, budget claim, broker consent filter, file instruction validation), sequencer (single writer per space, generation fencing), ancestry records + signed ancestry receipts, floor control and announcement send-right enforcement, quorum evaluation when visible in headers.
 - `rtkd`: embedded broker process launch (separate process, separate SQLite DB), LAN mDNS announcer (presence + address only), push ping dispatcher (APNs/FCM) with content-free payload.
 - `rtk` CLI: `rtk bundle export|import`, `rtk up`, `rtk dm`; JSON outcome output with exact outcome strings.
 
 **Where the risk lives**
-- *Header honesty and the 24-field header*: one shared definition for broker and endpoint; property tests that every registry op round-trips with a matching `op_class`; a test asserting the serialized header schema has no reply/mention/locator/register/secret fields.
+- *Header honesty and the 25-field header*: one shared definition for broker and endpoint; property tests that every registry op round-trips with a matching `op_class`; a test asserting the serialized header schema has no reply/mention/locator/register/secret fields.
 - *Receipt ordering ambiguity*: §6.4 step 1 says issue `delivered-to-endpoint` after decrypt + signature + header-binding verification, while the sequence diagram shows the receipt sent on receipt before the "Decrypt, verify" box. Choose the normative numbered list (issue after step 1) and record the choice in `rtk explain`.
 - *Bundle freshness*: comparing six marks with different semantics (generations are integers; feed heads are (seq, hash) positions; KT head is a tree head) — define a `HighWaterMarks` type with per-mark partial order and an explicit "would roll back" predicate per item kind; authority-bearing items compared against the mark individually.
 - *Crash-safe import*: per-item `BEGIN; apply; INSERT import_progress(bundle_id, item_idx, digest); COMMIT;` in the same SQLite transaction gives exactly-once local application; simulate crashes at every boundary in the harness.

@@ -411,7 +411,7 @@ Delivery stages as used for burn (§17.3 "Burn and webhooks" item 3): `queued`, 
 | Ingest dedup | ≥ adapter's declared retry horizon | never less than §3.9 bound; no horizon fixed → full deployment retention + label "retry horizon unknown" | §17.3, E4 |
 | Ingest ack | within 3 s | durable accept first, then processing | C1 |
 | Ping size | 4 KiB | — | C1 |
-| Egress event size | 1 MiB | attachments only as handles; oversize skipped and reported, never truncated | C1 |
+| Egress event size | 1 MiB | attachments only as handles, never reusable storage references or file-use instructions; oversize skipped and reported, never truncated | C1 |
 | Ingest size | 1 MiB | up to 25 MiB where an adapter declares it | C1 |
 | Sink URL length | ≤ 2,048 characters | — | C1 |
 | Challenge re-verification | every key rotation and at least every 30 days | C1: every 7 d and at every signing-key rotation, starting 24 h before lapse; deliveries pause only once lapsed | §17.3, C1 |

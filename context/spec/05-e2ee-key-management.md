@@ -156,8 +156,8 @@ Per **space** and per **comparison between members**: one of `verified` | `unche
 ### 2.13 Attachment (§7.9, §6.3)
 - `attachment_key`: per-attachment random key.
 - Ciphertext: chunked under an adopted **STREAM-style streaming AEAD** (as used by `age`), with **chunk index** and **final-chunk flag** authenticated.
-- Message body carries `{attachment_key, ciphertext_hash}` in the `attachments` header-body field (§6.3: "Attachment keys and ciphertext hashes").
-- Broker stores only the ciphertext chunks.
+- Sealed `attachments` holds the keys, names, media types, ciphertext hashes, stored references, ends and opening of the signed `file_commitment` (§6.3).
+- The broker stores ciphertext chunks and the minimum operational metadata (§3.3). A use binds one accepted message in a space to one stored file. It starts at acceptance and ends with the message or at an earlier declared time or duration.
 
 ### 2.14 Projection (§7.9, §12.4)
 - A **separately keyed sub-space** with its **own MLS group**.
@@ -182,10 +182,10 @@ Per **space** and per **comparison between members**: one of `verified` | `unche
 - Encrypted under the user's **backup key**.
 - Backup key wrapped by the **recovery key**, and where available by **WebAuthn PRF** output (§4.2). Optionally wrapped under a **passphrase**, locally or through **OPAQUE retrieval**, with the labels of §4.11.
 - Contents: contacts; verification state; device-set state; consent manifests; external-key bindings (§4.11); custodian keys **only if opted in** (wrapped under the recovery key, §7.11); plaintext history **only if opted in**.
-- Never contains: MLS group state; envelopes carrying a partitioned budget slice; messages that carry a burn class (excluded at backup time).
+- Never contains: MLS group state; envelopes carrying a partitioned budget slice; messages that carry a burn class (excluded at backup time). Exclude history that would preserve a file or its recoverable key beyond eligibility.
 
 ### 2.17 Disclosure ledger (§7.10)
-Per-space, **append-only** record of each time an object, or metadata about it, left the group or was made reachable from outside it.
+Per-space, **append-only** record of each time an object, or metadata about it, left the group or was made reachable from outside it. The necessary file metadata of a send or transfer (§7.9) creates no ledger entry. Exports and notices remain covered.
 
 **Entry fields:**
 - `ledger_id` (the `disclosure_ref` referenced by the attempt record, §10.3).
@@ -238,7 +238,7 @@ Outcome strings in `code font` are exact PRD strings. Names of operations are [i
 
 ### 3.5 Re-share messages to a newcomer (§7.3, §4.6)
 - Actor: an existing member. Inputs: selected messages, newcomer.
-- Effect: re-encrypt selected messages to the newcomer with provenance attached.
+- Effect: re-encrypt selected messages to the newcomer with provenance attached. Require current source access and §§8.8 and 12.9 permission. For file reuse apply §3.22.
 - Refusal: secret envelopes are never re-shared (relayed under §7.11 instead). [impl note] outcome name not given; suggest the item is skipped with a typed per-item reason (e.g. `secret-not-reshareable`) and a pointer to `secret.relay`.
 - [impl note] A re-share delivers content outside the original epoch's membership and should be treated by the sending endpoint as a deliberate exposure; the PRD does not list it as a ledger path, so do not invent a ledger entry — but surface provenance.
 
@@ -314,10 +314,15 @@ Outcome strings in `code font` are exact PRD strings. Names of operations are [i
 - On signer compromise, the remaining threshold rotates it out.
 
 ### 3.22 Attachment put / get / burn (§7.9)
-- Put: generate random key; STREAM-encrypt into chunks; upload ciphertext chunks; place key + ciphertext hash in message body.
-- Get: download chunks; verify ciphertext hash; decrypt with chunk index and final-flag authentication (truncation and reordering detected).
-- Burn: delete chunks at broker; delete key at every endpoint.
-- Never deduplicated across spaces.
+- Generate a fresh key, STREAM-encrypt and upload chunks as a draft (§2.13). Only the authorized uploading device may read it or first use it. Its lifetime (default 14 days, at least the permitted transit) runs from first byte, including incomplete uploads. Retries never restart it.
+- For a Welcome, the preparer may create a separate sealed member-card package readable only by that preparer and the invited devices. Fix purpose and name the invited devices at creation. Protect reference and key for those invitees. End on cancellation or the declared deadline within 28 days of first byte. Reject conversion in either direction.
+- Submit under §6.3 with protected file use required (§23.4). Verify the sequencer generation and key validity or queue. Authenticate the instruction for this space, sending device, signed message and generation. Check the 64-file limit before sending. At acceptance reject missing, extra or mismatched declarations with `header-mismatch`. Reject duplicates, excess entries, incomplete or expired uploads, ended uses and unauthorized references with `policy-denied`. Accept all entries or none. Replace draft expiry with accepted obligations atomically (§10.1). Discard rejected declarations.
+- Permit transit through 7 days after last valid sealing. Refuse retired keys with `policy-input-stale`. Resolve earlier acceptance before resealing. Only after confirmed nonacceptance and revalidation may the sender reseal the same signed message and send identity for a newer key or successor. Never downgrade or restart a deadline. If the upload ended before acceptance, upload again and send a new message. Upload drafts and card packages again after succession or broker restore.
+- Get: each chunk request names the message. Check only that use. Require a live use and current permission to fetch that message's ciphertext. For read-limited messages require the device's open attempt (§8.4). Answer unknown and forbidden alike. Disclose no other uses. Download chunks; verify ciphertext hash; decrypt with chunk index and final-flag authentication (truncation and reordering detected).
+- Reuse requires current source access, destination authority and permission under §§7.3, 8.8 and 12.9. Superseding edits, re-shares and forwards create independent uses. For re-shares and forwards refuse consumption-limited sources and cap each end at the source use's known end. Re-encrypt across spaces with a fresh key. The sequencer stores no source link and a later source burn does not close the new use there. Compliant endpoints delete the derived copy on learning of the burn. Under archive history use the archived message itself.
+- End access immediately through the affected use. Without endpoint help remove chunks from active stores, replicas, caches and superseded versions within 24 hours after the draft, card package or last use and all preservation duties (§19) end. Report overruns. Apply overdue ends before serving. Forget the association once enforcement no longer needs it. Backups are bounded by *B*.
+- Endpoints apply known ends and consumption before access, dispatch, re-share or export. On local end or learning of global end, clear that copy's references, plaintext, previews, indexes and keys no other permitted use needs. Drop ended material even on late decryption. Offline devices can miss burns until synchronization. Retain the sealed body for reporting while the message lives (§9.4). Claim only loss of access while it can supply the key.
+- Never deduplicated across spaces. Use fresh keys across spaces. Same-space reuse requires source access, destination authority and enforceable inherited limits (§8.8).
 
 ### 3.23 Create projection (§7.9, §12.4)
 - Required right: `project`, scoped to the source thread or space **and** to the destination audience.
@@ -327,7 +332,7 @@ Outcome strings in `code font` are exact PRD strings. Names of operations are [i
 - [impl note] Denials: missing right → standard authorization denial; retention too long → typed config error.
 
 ### 3.24 Archive a message (§7.9)
-- Eligibility decided **at send time**: not archived if it carries any burn class, is a secret envelope, or has a ceiling shorter than the archive's retention.
+- Eligibility decided **at send time**: not archived if it carries any burn class, is a secret envelope, or has a ceiling shorter than the archive's retention. Apply the file eligibility rule in E-7.9-11.
 - Effect: per-message key; wrapped under current archive-epoch key; ledger path "an archive".
 
 ### 3.25 Archive policy-change deletion (§7.9)
@@ -340,7 +345,7 @@ Outcome strings in `code font` are exact PRD strings. Names of operations are [i
 ### 3.27 Endpoint backup create / restore (§7.9, §4.6, §12.9)
 - Create: assemble allowed contents; exclude burn-class messages and partitioned-slice envelopes; never include MLS group state; encrypt under backup key; wrap key.
 - Opt-ins: custodian keys (→ declaration "secret custody backup"), plaintext history (→ declaration "user backup").
-- Restore: never trusted for freshness; consent restoration per §12.9 (generation high-water marks; rejoin above the highest sequenced generation); MLS state is never restored — safe rejoin with fresh leaves (§4.6).
+- Restore: never trusted for freshness; consent restoration per §12.9 (generation high-water marks; rejoin above the highest sequenced generation); MLS state is never restored — safe rejoin with fresh leaves (§4.6). Gate files on burn and policy resynchronization.
 
 ### 3.28 Disclosure-ledger write-before-effect (§7.10, §10.3, §19)
 1. Endpoint writes an **intent** entry (`authorized`) and the **attempt record** as **one append** to the execution-evidence journal. Attempt record carries `disclosure_ref`; intent carries the attempt ID.
@@ -579,8 +584,8 @@ Any configuration outside a security bound makes the dependent guarantee **unava
 
 ### §7.9 Key lifecycles
 - E-7.9-1. Each attachment MUST have its own random key and be chunked under an adopted STREAM-style streaming AEAD with chunk index and final-chunk flag authenticated.
-- E-7.9-2. The attachment key and ciphertext hash MUST travel inside the message body; the broker MUST store only ciphertext chunks.
-- E-7.9-3. Burning an attachment MUST delete its chunks at the broker and its key at every endpoint.
+- E-7.9-2. The sequencer and recipient MUST independently verify their respective openings (§6.3). Only the submission includes the sealed instruction. Its length MUST hide the count up to the published maximum.
+- E-7.9-3. Enforce §3.22 on every file path. No readable association may enter delivery metadata, tombstones, journals, logs, audit, extensions or diagnostics. An ended use MUST never revive or affect an independent use.
 - E-7.9-4. Attachments MUST never be deduplicated across spaces.
 - E-7.9-5. A projection MUST be a separately keyed sub-space with its own MLS group.
 - E-7.9-6. The projecting member MUST sign a projection manifest with source references, selection rule, destination audience, policy generation, retention (≤ shortest-lived source), and provenance.
@@ -588,8 +593,8 @@ Any configuration outside a security bound makes the dependent guarantee **unava
 - E-7.9-8. Projection recipients MUST appear in the source space's plaintext inventory as "projection to ⟨space⟩".
 - E-7.9-9. Projection isolation MUST come from separate keys, not from instructions given to the projector. The product MUST state the limit that the projector is a declassification authority who can still leak excluded content through quotes or summaries, and recipients cannot detect that.
 - E-7.9-10. Each archived message MUST be encrypted under its own key, wrapped under the current archive-epoch key held by the declared archive custodians.
-- E-7.9-11. Archive eligibility MUST be decided at send time; a message with any burn class, a secret envelope, or a ceiling shorter than the archive's retention MUST never be archived.
-- E-7.9-12. When a policy change after archival adds a burn trigger or shortens a ceiling, custodians' compliant endpoints MUST delete the wrapped per-message keys.
+- E-7.9-11. Archive eligibility MUST be decided at send time; a message with any burn class, a secret envelope, or a ceiling shorter than the archive's retention MUST never be archived. A message with a file that ends before the archive's retention MUST never be archived, and a message with any file that has its own end MUST never enter an endpoint history backup. Apply later restrictions to custodians too.
+- E-7.9-12. When a policy change after archival adds a burn trigger or shortens a ceiling or makes an included file ineligible, custodians' compliant endpoints MUST delete the wrapped per-message keys.
 - E-7.9-13. At the next archive-epoch rotation, surviving keys MUST be re-wrapped and the old epoch key destroyed; crypto-erasure of retained old wrapped keys MUST be claimed only conditional on every copy of the old epoch key being destroyed.
 - E-7.9-14. Broker backups of the archive store MUST age out according to the declared backup retention.
 - E-7.9-15. An endpoint backup MUST be encrypted under the user's backup key, wrapped by the recovery key and, where available, PRF; optional passphrase wrap locally or via OPAQUE retrieval with §4.11 labels.
@@ -598,10 +603,10 @@ Any configuration outside a security bound makes the dependent guarantee **unava
 - E-7.9-18. Plaintext history MUST be in a backup only on user opt-in; then the backup MUST appear in the declaration as "user backup".
 - E-7.9-19. A backup MUST never contain MLS group state.
 - E-7.9-20. A backup MUST never be trusted for freshness; consent restoration MUST follow §12.9.
-- E-7.9-21. Messages carrying a burn class MUST be excluded when the backup is taken; the product MUST state that a backup taken before a burn trigger fires keeps its copy until the backup expires (§8.10).
+- E-7.9-21. Messages carrying a burn class MUST be excluded when the backup is taken; the product MUST state that a backup taken before a burn trigger was added keeps its copy until the backup expires (§8.10).
 
 ### §7.10 Disclosure ledger
-- E-7.10-1. Every space MUST keep an append-only disclosure ledger recording each time an object, or metadata about it, left the group or was made reachable from outside it.
+- E-7.10-1. Every space MUST keep an append-only disclosure ledger recording each time an object, or metadata about it, left the group or was made reachable from outside it. The necessary file metadata of a send or transfer (§7.9) creates no ledger entry. Exports and notices remain covered.
 - E-7.10-2. Each entry MUST record object, path, recipient class, host-operated flag, time, actor, expiry, and revocation state.
 - E-7.10-3. Secret uses MUST be recorded in the use ledger (§7.11), not in the disclosure ledger, because the recipient of a use is its intended destination, not an exposure; a contained use MUST be marked in the use ledger as reveal-equivalent to the agent that drove it.
 - E-7.10-4. Endpoint-declared entries MUST be sealed control messages signed by the creating endpoint; broker-observed entries MUST be broker-signed annotations.
@@ -619,7 +624,7 @@ Any configuration outside a security bound makes the dependent guarantee **unava
 - E-7.10-16. Exposure marks MUST stay as long as the space exists; removing a sink's identity MUST never clear a mark.
 - E-7.10-17. The ledger MUST be shown on each message, at burn time (making §8.10 specific instead of general), in the exported-objects line of the space's label (live and historical exposures counted separately, §3.5), and in `rtk explain disclosure <ref>` (§21.1). PRD example renderings (normative shape):
   - On each message: *"This message has left the group via: link L (opened 3 times), webhook W (delivered 14:02), Slack mirror (posted 14:03). Its arrival was reported to Slack for 1 member (notify, 14:01)."*
-  - At burn time: *"Deleted from compliant copies. Already left via: webhook W at 14:02. That copy cannot be recalled."*
+  - At burn time, where deletion applies: *"Deleted from compliant copies. Already left via: webhook W at 14:02. That copy cannot be recalled."*
 - E-7.10-18. The product MUST state the limits: no record of copy-paste, screenshots, or re-shared links; **an empty ledger does not mean nothing was disclosed.**
 - E-7.10-19. Every disclosure intent and its state MUST be in the execution-evidence journal, which lives outside the backup set and is restored under the journal-first rule (§19).
 
@@ -696,18 +701,21 @@ Scenarios favor whole-path tests (CLI/daemon/local API against a real broker on 
 - T-7.8-07 operator statement change unlogged: a broker that changes its operator statement without logging is flagged by clients (§21.2).
 
 ### Attachments, projections, archives, backups
-- T-7.9-01 attachment roundtrip: attach a file; broker storage contains only ciphertext chunks; body contains key and ciphertext hash; the recipient decrypts.
+- T-7.9-01 attachment roundtrip. Verify encrypted chunks and allowed metadata at the broker, matching openings at acceptance and delivery, and recipient decryption. Compare instruction lengths for 1 and 64 files. Reject 65, a duplicate, an incomplete or expired upload, an ended use and an unauthorized reference with `policy-denied`. No partial acceptance.
+- T-7.9-01a chunk access. Check each device against current message ciphertext access, including a device outside the addressed audience with that access and one that loses access. For a live ordinary use the answers match. Compare forbidden, unknown and wrong-message requests for indistinguishable refusals.
 - T-7.9-02 truncation/reorder: dropping the final chunk or swapping chunks causes decryption failure.
-- T-7.9-03 attachment burn: burning removes broker chunks and the key at every compliant endpoint.
+- T-7.9-03 attachment end. Expire the file before the message. Late decryption yields no usable file. The next chunk is refused and active chunks disappear by the cleanup bound. Do not claim erasure while a retained body can supply the key.
 - T-7.9-04 no cross-space dedup: the same file attached in two spaces produces different ciphertexts and separate chunk storage.
 - T-7.9-05 projection: Given member A with `project` scoped to thread T and audience Z, When A projects T, Then a new MLS group exists, the manifest is signed with all six fields, the source inventory shows "projection to ⟨space⟩", and a disclosure-ledger entry with path projection precedes the first projected message.
 - T-7.9-06 projection denied: without `project` (or scope not covering the audience) → denied; retention longer than the shortest-lived source → refused.
-- T-7.9-07 archive eligibility at send: messages with a burn class, a secret envelope, or a ceiling shorter than archive retention are not archived.
+- T-7.9-07 archive eligibility at send: messages with a burn class, a secret envelope, or a ceiling shorter than archive retention are not archived. A message with a file that ends before the archive's retention is in no archive, and one with any file end of its own is in no history backup. A newcomer can fetch a file with no end of its own through the archived message.
 - T-7.9-08 burn after archival (harness "a burn applied after archival"): a message archived, then a burn trigger added → custodians' endpoints delete the wrapped per-message key; after the next archive-epoch rotation the old epoch key is destroyed and survivors re-wrapped; a retained copy of the old wrapped key cannot be opened once all old-epoch key copies are gone.
 - T-7.9-09 backup contents: a backup created without opt-ins contains contacts, verification state, device-set state, consent manifests, external-key bindings, and nothing else; never MLS group state; never partitioned-slice envelopes; never burn-class messages.
 - T-7.9-10 backup opt-ins: opting into custodian keys makes the declaration show "secret custody backup"; opting into history makes it show "user backup".
 - T-7.9-11 restore freshness: restore an endpoint from a backup whose consent manifest is older than the space's sequenced generation → the endpoint resumes above the highest sequenced `cg`; it never becomes more permissive; MLS state is rejoined with fresh leaves.
 - T-7.9-12 passphrase wrap: a user-chosen weak passphrase triggers the offline-guessing warning; OPAQUE retrieval through a host-operated server is labeled a host path.
+- T-7.9-13 drafts and cards. Without a ceiling, retry an incomplete upload. At defaults it expires 14 days from first byte. Reject a draft lifetime below 7 days. Delay a completed upload past expiry before acceptance. Require a fresh upload and new signed message. Check removal within 24 hours of release. Refuse a different device and both purpose conversions. Only preparer and invited devices can read the cards. Test cancellation, day 28 and an excessive deadline.
+- T-7.9-14 reuse. Supersede a message and check independent clocks. Re-share and forward eligible history with provenance. Check the original deadline even for a relative duration. Refuse a hidden or consumption-limited source even during an open view. Burn the source early. Verify compliant endpoint deletion on sync, no broker source link and no early closure of the new use at the broker.
 
 ### Disclosure ledger (harness + integration)
 - T-7.10-01 write-before-effect crash (harness "a crash between the ledger intent and the send"): crash after the intent append and before the send → on recovery the entry is `possible` (or `rejected` if provably not started), never missing.
@@ -720,7 +728,7 @@ Scenarios favor whole-path tests (CLI/daemon/local API against a real broker on 
 - T-7.10-08 no content: entries and `rtk explain disclosure` contain no content and no secret value (scan for planted canary strings).
 - T-7.10-09 visibility: a member who cannot see the object, and lacks `inspect:disclosure`, cannot read the entry; a holder of `inspect:disclosure` can.
 - T-7.10-10 detail retention: after 90 days (simulated clock) sink identities and URLs are removed; object ID, path, recipient class, host-operated flag, and time remain; the exposure mark remains.
-- T-7.10-11 burn rendering: burning a message that left via webhook W at 14:02 renders "Deleted from compliant copies. Already left via: webhook W at 14:02. That copy cannot be recalled."
+- T-7.10-11 burn rendering: burning a message that left via webhook W at 14:02 renders "Deleted from compliant copies. Already left via: webhook W at 14:02. That copy cannot be recalled." For a shared file identify the ended access without claiming deletion of all copies.
 - T-7.10-12 message rendering: "This message has left the group via: …" lists link opens, webhook delivery time, bridge post time, and notify reports.
 - T-7.10-13 exported-objects line: live vs historical counts are separate; expiry moves an item from live to historical, never removes it.
 - T-7.10-14 broker restore (harness "broker restore × attempt journal × authority journal × disclosure ledger"): after restoring from an older backup, every disclosure intent and its state is reapplied from the journal before serving; with the journal lost the broker fails closed (no links, webhooks, bridge posts, notices).
@@ -749,7 +757,7 @@ Scenarios favor whole-path tests (CLI/daemon/local API against a real broker on 
 | MLS state in backups / MLS state restore | never |
 | Partitioned-slice envelopes in backups | never (§23.3 prohibited) |
 | Ledger completeness for copy-paste, screenshots, re-shared links | not recorded; "An empty ledger does not mean nothing was disclosed." |
-| Security-protocol compositions (attachment/archive encryption composition, KT integration, device admission) | evidence status `unreviewed` until an independent review is recorded; claims cannot carry an enforced label (§22.3) |
+| Security-protocol compositions (file-use instructions, attachment/archive encryption composition, KT integration, device admission) | evidence status `unreviewed` until an independent review is recorded; claims cannot carry an enforced label (§22.3) |
 | Contradiction acknowledgment / growth-of-destinations confirmation via non-ceremony API | `ceremony-required` |
 | Ledger intent when the independent journal is unreachable | `journal-unavailable` (no exposure made) |
 
@@ -757,7 +765,7 @@ Scenarios favor whole-path tests (CLI/daemon/local API against a real broker on 
 
 - **MLS**: RFC 9420 protocol, RFC 9750 architecture; **OpenMLS** (MIT) with its provider and HPKE (license to verify; may be MPL-2.0). Includes validation and key-lifecycle behavior, exporter (SFrame keying, §6.14), reinitialization, GroupContext extensions, epoch authenticator.
 - **Ciphersuites**: X25519, Ed25519, AES-GCM, ChaCha20-Poly1305 (RFC 9420 registered); hybrid PQ KEM (classical + **ML-KEM**) per the IETF MLS post-quantum ciphersuite work — only once approved.
-- **HPKE** (RFC 9180) for envelopes and attachment/archive key wrapping; approved hybrid HPKE mode for `long-term-confidential` custodian envelopes.
+- **HPKE** (RFC 9180) for file-use instructions, envelopes and attachment/archive key wrapping; approved hybrid HPKE mode for `long-term-confidential` custodian envelopes.
 - **Streaming AEAD**: STREAM-style construction as used by `age` (chunk index + final flag). [impl note] RustCrypto `aead::stream` (`StreamBE32`) or the `age` crate's STREAM, recorded in §22.4.
 - **`age`** format (maintained implementation, e.g. `rage`/`age` crate) for link boxes.
 - **Key transparency**: IETF **KEYTRANS** architecture, a reviewed construction including **VRF**-based indexing; witness co-signing over an established transparency-log witness protocol — **C2SP tlog-witness** (§25 A2).
@@ -815,7 +823,7 @@ Scenarios favor whole-path tests (CLI/daemon/local API against a real broker on 
 - `rtk-release`: threshold-signature verification against the installer-pinned root, release-log inclusion + witness co-signature verification, monotonic installed-version store, downgrade-statement handling; shared transparency-log verification code with `rtk-kt`.
 - `rtk-core` (deterministic decision domain, §15.4): `VerificationState` machine (per space and per pair), `ContradictionEvidence` classification and attribution, `DeclarationFreshness`, `egress-expansion` gating, `LedgerEntryState` transitions, archive eligibility predicate, label-input derivation from ledger entries (exposure marks). All take injected clock/randomness so the harness can replay them.
 - `rtk-egress`: egress-declaration schema (canonical encoding, signing, org co-signing), room-indicator renderer (text in the CLI with exact wording; structured JSON for the API), approved-destination list evaluation.
-- `rtk-blob`: attachment STREAM encryption/decryption, chunk upload/download, ciphertext hash verification; broker side stores opaque chunks keyed per space (no content-addressed cross-space keys).
+- `rtk-blob`: attachment STREAM encryption/decryption, chunk upload/download, ciphertext hash verification; broker side enforces §3.22 and stores opaque chunks keyed per space (no content-addressed cross-space keys).
 - `rtk-archive`: per-message key generation, HPKE wrap to archive-epoch key, custodian-side compliant deletion, epoch rotation job.
 - `rtk-backup`: backup assembly with an allow-list of content types (so new state types are excluded by default), wrap layers (recovery key, PRF, passphrase/OPAQUE), restore that refuses to import any MLS state.
 - `rtk-ledger`: disclosure ledger on the endpoint (sealed control messages) plus broker-side annotations; the single journal append of intent + attempt record lives in the shared `rtk-journal` crate with the attempt journal (§10.3, §19).
