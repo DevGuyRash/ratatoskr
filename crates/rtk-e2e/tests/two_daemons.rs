@@ -1127,7 +1127,10 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
             Outcome::DurablyQueued
         );
         pair.reads(&pair.alice, "an answer").await;
-        for viewer in [&pair.alice, &pair.bob] {
+        for (viewer, own) in [
+            (&pair.alice, pair.people[0].1),
+            (&pair.bob, pair.people[1].1),
+        ] {
             let view = pair.view(viewer).await;
             for (principal, device) in pair.people {
                 let member = view
@@ -1137,6 +1140,8 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
                     .unwrap();
                 assert_eq!(member.principal, principal);
                 assert_eq!(member.endpoint_reach, rtk_types::ReachClass::R3);
+                let row = serde_json::to_value(member).unwrap();
+                assert_eq!(row["comparison"].is_string(), device != own);
             }
         }
     }
