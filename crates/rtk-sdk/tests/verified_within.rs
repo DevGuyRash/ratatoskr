@@ -550,3 +550,38 @@ async fn on_demand_comparison_also_travels_over_the_direct_channel() {
     .await;
     t.close().await;
 }
+
+/// §9.1. A recent comparison is not the exchange required for a named operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_send_requires_a_new_peer_response_even_while_verified() {
+    let mut t = Team::new(10_231, true).await;
+    t.verified(&t.alice).await;
+    t.verified(&t.bob).await;
+    let info = t.info(&t.alice).await;
+    let mut policy = serde_json::to_value(&info.template_policy).unwrap();
+    policy["checkpoint_before"] = serde_json::json!(["text"]);
+    let (change, _) = t
+        .alice
+        .endpoint
+        .change_space_policy(
+            t.space,
+            info.policy_generation,
+            PolicyChange {
+                policy: Some(serde_json::from_value(policy).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(change, WAIT).await.unwrap();
+    t.away().await;
+    t.clock.advance(DurationMs::from_mins(3));
+    t.verified(&t.alice).await;
+    let waiting = t.say(&t.alice, "after another comparison").await;
+    t.held(waiting).await;
+    assert_eq!(t.texts(&t.alice).await, 0);
+    t.back().await;
+    t.a.wait_accepted(waiting, WAIT).await.unwrap();
+    assert_eq!(t.texts(&t.alice).await, 1);
+    t.close().await;
+}
