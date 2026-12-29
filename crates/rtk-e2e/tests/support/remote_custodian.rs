@@ -101,7 +101,7 @@ pub fn beside(rtkd: &Path, custodian: &Path, state: &Path) -> (support::Process,
         &home,
         None,
     );
-    assert_eq!(recorded["states"], "SC-1", "{recorded}");
+    assert_eq!(recorded["states"], "SC-3", "{recorded}");
     let request = step(rtkd, &["request"], state, None);
     let answer = step(
         rtkd,
@@ -235,6 +235,15 @@ impl Machine {
     }
     /// Carry the daemon's request there and the answer back, each with its code.
     pub fn connect(&self, rtkd: &Path, state: &Path) -> Value {
+        // The test operator provisions the guest before handing it the daemon request.
+        let pins = rtk_sdk::provision::Connection {
+            broker: rtk_codec::from_slice(&std::fs::read(state.join("remote-broker.rce")).unwrap())
+                .unwrap(),
+            kt: rtk_codec::from_slice(&std::fs::read(state.join("kt-trust.rce")).unwrap()).unwrap(),
+            witness_routes: Default::default(),
+        };
+        std::fs::write(self.path("fingerprint"), pins.fingerprint().unwrap()).unwrap();
+        std::fs::write(self.path("recipients.toml"), pins.to_toml().unwrap()).unwrap();
         let request = step(rtkd, &["request"], state, None);
         std::fs::write(self.path("code"), request["code"].as_str().unwrap()).unwrap();
         std::fs::write(
@@ -243,13 +252,49 @@ impl Machine {
         )
         .unwrap();
         std::fs::rename(self.path("request.part"), self.path("request")).unwrap();
+        let proposal: Value = serde_json::from_slice(&self.wait("proposal")).unwrap();
+        let unsigned: Value = serde_json::from_slice(&self.wait("unsigned")).unwrap();
+        assert_eq!(unsigned["states"], "SC-3", "{unsigned}");
+        // Synthetic ownership for exercising the protocol. This guest is controlled by the test host.
+        let desk = rtk_testkit::private_tempdir().unwrap();
+        let endorsement = step(
+            rtkd,
+            &[
+                "endorse",
+                "--code",
+                proposal["code"].as_str().unwrap(),
+                "--daemon-controller",
+                "fixture-a",
+                "--custodian-controller",
+                "fixture-b",
+            ],
+            desk.path(),
+            proposal["handover"].as_str(),
+        );
+        let owner = endorsement["owner"].as_str().unwrap();
+        std::fs::write(self.path("owner"), owner).unwrap();
+        std::fs::write(
+            self.path("endorsement.part"),
+            endorsement["handover"].as_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(self.path("endorsement.part"), self.path("endorsement")).unwrap();
         let answer: Value = serde_json::from_slice(&self.wait("answer")).unwrap();
+        let placed: Value = serde_json::from_slice(&self.wait("placed")).unwrap();
+        assert_eq!(placed["states"], "SC-1", "{placed}");
+        assert_eq!(placed["basis"], "declared");
         // The custodian starts to serve once it has answered.
         let deadline = Instant::now() + PATIENCE;
         loop {
             let connected = step(
                 rtkd,
-                &["connect", "--code", answer["code"].as_str().unwrap()],
+                &[
+                    "connect",
+                    "--owner",
+                    owner,
+                    "--code",
+                    answer["code"].as_str().unwrap(),
+                ],
                 state,
                 answer["handover"].as_str(),
             );
@@ -264,6 +309,9 @@ impl Machine {
     pub fn stop(mut self) {
         std::fs::write(self.path("stop"), b"").unwrap();
         let console = self.guest.take().unwrap().join().unwrap();
+        let ended: Value = serde_json::from_slice(&self.wait("ended")).unwrap();
+        assert_eq!(ended["states"], "SC-3");
+        assert_eq!(ended["daemon_admitted"], false);
         assert!(
             self.path("finished").exists(),
             "the custodian's machine: {}\n{console}",

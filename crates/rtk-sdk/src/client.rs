@@ -208,6 +208,25 @@ pub enum ClientStatus {
     Closed,
 }
 
+/// Authority frames name the journal, not the optional mechanism. Check
+/// after dequeue so a waiting registration cannot outlive its permission.
+async fn control_allowed(endpoint: &Endpoint, frame: &Frame) -> Result<()> {
+    if frame.is::<rtk_broker::wire::NotifyDeclare>() {
+        endpoint.require_mechanism("bridge.notify.fixed").await?;
+    }
+    // Ping uses the authority envelope. Owners can still inspect, list and remove
+    // their registrations after withdrawal.
+    if frame.is::<rtk_broker::wire::PingHook>()
+        && !matches!(
+            frame.open::<rtk_broker::wire::PingHook>()?.action,
+            rtk_broker::wire::PingHookAction::Inspect(_)
+        )
+    {
+        endpoint.require_mechanism("webhook.ping").await?;
+    }
+    Ok(())
+}
+
 /// The space in which the broker would sequence what `frame` asks for. The outbox holds messages in
 /// a space whose record is short (§19); these take a position there without passing through it.
 fn sequenced_in(frame: &Frame) -> Result<Option<SpaceId>> {
@@ -445,7 +464,7 @@ impl BrokerClient {
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
         let mut tasks = JoinSet::new();
-        tasks.spawn(drive(
+        let driver = drive(
             endpoint.clone(),
             connector,
             Commands {
@@ -453,10 +472,15 @@ impl BrokerClient {
                 stop: stop.clone(),
             },
             flush.clone(),
-            status_tx,
+            status_tx.clone(),
             sending,
             native,
-        ));
+        );
+        tasks.spawn(async move {
+            driver.await;
+            // Whoever waits for the driver's end may open the endpoint anew: all of it is gone now.
+            drop(status_tx);
+        });
         BrokerClient {
             commands,
             stop,
@@ -672,10 +696,11 @@ impl BrokerClient {
         self.flush();
         let accepted = tokio::time::timeout(timeout, async {
             loop {
-                match self.endpoint.outbox_status(id).await? {
-                    OutboxStatus::Accepted { seq } => return Ok(seq),
-                    OutboxStatus::Failed(outcome) => return Err(SdkError::Outcome(outcome)),
-                    OutboxStatus::Queued | OutboxStatus::Held(_) => {}
+                match self.endpoint.known_status(id).await? {
+                    Some(OutboxStatus::Accepted { seq }) => return Ok(seq),
+                    Some(OutboxStatus::Failed(outcome)) => return Err(SdkError::Outcome(outcome)),
+                    // This session reads the log, which settles what is not known yet.
+                    Some(OutboxStatus::Queued | OutboxStatus::Held(_)) | None => {}
                 }
                 // A change wakes the driver as well, so only a wait without one asks again.
                 if tokio::time::timeout(Duration::from_millis(200), changes.changed())
@@ -690,7 +715,9 @@ impl BrokerClient {
         .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
         match (accepted, self.endpoint.outbox_status(id).await?) {
             // Say what it waits for: a broker that answers does not help it.
-            (Err(_), OutboxStatus::Held(outcome)) => Err(SdkError::Outcome(outcome)),
+            (Err(_), OutboxStatus::Held(outcome) | OutboxStatus::Failed(outcome)) => {
+                Err(SdkError::Outcome(outcome))
+            }
             (accepted, _) => accepted,
         }
     }
@@ -1417,7 +1444,9 @@ where
     if op.is_empty() || op.len() > 128 || op.starts_with("session.") {
         return Err(Outcome::Malformed.into());
     }
-    crate::withdrawal::require_usable(ctx.tx, [&cap])?;
+    if !rtk_links::endpoint::ends_serving(cap.as_str(), &op) {
+        crate::withdrawal::require_usable(ctx.tx, [&cap])?;
+    }
     let signed = Signed::sign(request, ctx.inner.keys().signing())?;
     let body = rtk_codec::to_vec(&signed)?;
     if body.len() > 1024 * 1024 {
@@ -1701,6 +1730,7 @@ impl ReportPause {
 struct Inflight {
     reader: Arc<()>,
     sends: BTreeMap<u64, Admission>,
+    sent_through: Option<SpaceId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
     // A cursor query receives a page of deliveries before its answer.
@@ -2122,6 +2152,10 @@ async fn run_session<T: FrameTransport>(
                 Some(Command::Control { mut frame, reply }) => {
                     inflight.control.retain(|_, waiting| !waiting.reply.is_closed());
                     if reply.is_closed() { continue; }
+                    if let Err(error) = control_allowed(endpoint, &frame).await {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
                     if inflight.control.len() >= COMMAND_CAPACITY {
                         let _ = reply.send(Err(Outcome::Overloaded.into()));
                     } else {
@@ -2247,6 +2281,7 @@ async fn resume<T: FrameTransport>(
                     || !crate::sequencer::followed(ctx, record.space)?
                     || crate::secret_gate::feeds_first(ctx, record.space)?
                     || !crate::device_rotation::resumable(ctx, &record)?
+                    || crate::native_broker::is_unpublished(ctx.tx, record.space)?
                 {
                     continue;
                 }
@@ -2353,10 +2388,10 @@ async fn flush<T: FrameTransport>(
 ) -> Result<Option<SessionEnd>> {
     let (retired, ready, unqueued) = match endpoint
         .prepare_sends(
-            SEND_WINDOW * 2,
             SEND_WINDOW,
             inflight.sends.values().copied().collect(),
             outbox::Reading {
+                after: inflight.sent_through,
                 applied: inflight
                     .subscribed
                     .iter()
@@ -2406,6 +2441,7 @@ async fn flush<T: FrameTransport>(
             }
         }
         inflight.sends.insert(corr, admission);
+        inflight.sent_through = Some(space);
         inflight.ids.insert(id);
     }
     session.send(frames).await?;
@@ -2435,8 +2471,8 @@ async fn send_frame(
         crate::space_management::self_remove_frame(endpoint, id, &message, corr).await?
     {
         Ok(frame)
-    } else if native {
-        crate::native_broker::outbox_frame(endpoint, id, message, corr).await
+    } else if native || message.header.statement.op_class == rtk_types::OpClass::Membership {
+        crate::native_broker::outbox_frame(endpoint, id, message, corr, native).await
     } else {
         Ok(Frame::wrap(corr, &message)?)
     }
@@ -2484,7 +2520,7 @@ async fn read_quorums<T: FrameTransport>(
     let mut frames = Vec::new();
     // Each is asked about anew, so an answer that never came is not waited for.
     inflight.quorums.clear();
-    for watch in endpoint.run(crate::quorum::due).await? {
+    for watch in endpoint.run_changed(crate::quorum::due).await? {
         let corr = session.corr();
         inflight.quorums.insert(corr, watch.id);
         frames.push(Frame::wrap(corr, &watch)?);
@@ -2621,17 +2657,35 @@ async fn handle_frame(
         return Ok(None);
     }
     if frame.is::<rtk_broker::wire::NoticeDeliver>() {
-        let notice: rtk_broker::wire::NoticeDeliver = frame.open()?;
-        let at = (
-            notice.annotation.statement.space,
-            notice.annotation.statement.seq,
-        );
-        // The burn and sender's signed report commit together. Read it even if the
-        // sender stayed online through expiry, racing an earlier empty report page.
-        if matches!(notice.notice, rtk_broker::wire::Notice::Burn(_)) {
-            inflight.kept.entry(at.0).or_insert(0);
-        }
-        match endpoint.apply_initial_broker_notice(notice).await {
+        use rtk_broker::wire::{Notice, NoticeDeliver};
+        let (at, result) = match frame.open::<NoticeDeliver>() {
+            Ok(notice) => {
+                let at = (
+                    notice.annotation.statement.space,
+                    notice.annotation.statement.seq,
+                );
+                // The burn and sender's signed report commit together. Read it even if the
+                // sender stayed online through expiry, racing an earlier empty report page.
+                if matches!(notice.notice, Notice::Burn(_)) {
+                    inflight.kept.entry(at.0).or_insert(0);
+                }
+                (at, endpoint.apply_initial_broker_notice(notice).await)
+            }
+            Err(error @ rtk_proto::ProtoError::Codec(rtk_codec::Error::UnknownVariant(_))) => {
+                let annotation = NoticeDeliver::unknown_position(&frame).ok_or(error)?;
+                let at = (annotation.statement.space, annotation.statement.seq);
+                let item = receive::Sequenced::UnknownNotice {
+                    annotation,
+                    frame: Box::new(frame),
+                };
+                let result = endpoint
+                    .run_changed(move |ctx| receive::take(ctx, item).map(drop))
+                    .await;
+                (at, result)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        match result {
             Ok(()) => {
                 attempts.applied(at);
                 inflight.came(at);
@@ -2992,9 +3046,7 @@ async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Deni
                     continue;
                 }
                 // A late individual refusal cannot undo the broker's final pool decision.
-                if crate::client::denial(ctx.tx, denial.message)?
-                    == Some(Outcome::NoWillingExecutor)
-                {
+                if crate::client::denial(ctx, denial.message)? == Some(Outcome::NoWillingExecutor) {
                     continue;
                 }
                 ctx.tx.put(
@@ -3092,19 +3144,39 @@ impl Endpoint {
     /// The typed denial a recipient returned for one of this endpoint's messages.
     /// It carries no signature: that a recipient returned it is the broker's word.
     pub async fn denial(&self, message: rtk_types::MessageRef) -> Result<Option<Outcome>> {
-        self.run(move |ctx| denial(ctx.tx, message)).await
+        self.run(move |ctx| denial(ctx, message)).await
+    }
+
+    /// Test support: refuse `message` with `outcome`, whatever this device knows of it, as a careless
+    /// recipient would.
+    #[cfg(feature = "test-support")]
+    pub async fn refuse(&self, message: rtk_types::MessageRef, outcome: Outcome) -> Result<()> {
+        self.run_changed(move |ctx| crate::receive::queue_denial(ctx.tx, message, outcome))
+            .await
     }
 }
 
-/// The typed denial a recipient returned for this endpoint's `message`.
+/// The typed denial a recipient returned for this endpoint's `message`, as [`crate::request::became`]
+/// reads it where that is a request.
 pub(crate) fn denial(
-    tx: &crate::store::Tx<'_>,
+    ctx: &crate::endpoint::Ctx<'_>,
     message: rtk_types::MessageRef,
 ) -> Result<Option<Outcome>> {
-    tx.get(
-        kind::DENIAL,
-        &crate::store::seq_key(message.space, message.seq),
-    )
+    let key = crate::store::seq_key(message.space, message.seq);
+    let Some(outcome) = ctx.tx.get(kind::DENIAL, &key)? else {
+        return Ok(None);
+    };
+    let asked = match crate::receive::message(ctx.tx, message.space, message.seq)? {
+        Some(sent) => {
+            let request = sent.header.statement.request_id;
+            crate::request::load(ctx.tx, message.space, request)?
+        }
+        None => None,
+    };
+    Ok(Some(match asked.filter(|held| held.message() == message) {
+        Some(held) => crate::request::became(ctx, &held, outcome),
+        None => outcome,
+    }))
 }
 
 #[cfg(test)]

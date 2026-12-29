@@ -499,6 +499,8 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ReportCommand>,
     },
+    /// Check daemon health, including unavailable secret custody.
+    Doctor(JsonArgs),
     /// Run, stop and inspect the daemon.
     Daemon {
         #[command(subcommand)]
@@ -567,6 +569,10 @@ pub struct LinkCreateArgs {
 /// a request body.
 #[derive(Args, Debug)]
 pub struct JoinLinkArgs {
+    /// Agree to what a link of another organization's server tells both servers, without being asked.
+    /// With --json such a link needs this. A link of your own server never does.
+    #[arg(long)]
+    pub accept_disclosure: bool,
     /// The join link's whole URL, with its fragment; `@FILE` reads it.
     #[arg(conflicts_with = "args")]
     pub url: Option<String>,
@@ -842,6 +848,7 @@ pub struct SendArgs {
 #[derive(Args, Debug)]
 pub struct ExplainArgs {
     pub target: Option<String>,
+    /// For secret history, use HANDLE@SEQUENCE with detail.observed.ledger_next.
     pub id: Option<String>,
     #[arg(long)]
     pub diagram: bool,
@@ -1113,6 +1120,12 @@ simple_group!(AuthorityCommand { Get => AuthorityGet, Set => AuthoritySet });
 simple_group!(CapabilityCommand { Withdraw => CapabilityWithdraw });
 #[derive(Subcommand, Debug)]
 pub enum ConsentCommand {
+    /// Start consent anew without standing allowances. Read the proposed rules,
+    /// then repeat with the displayed code to sign them.
+    Reset {
+        #[arg(long)]
+        code: Option<String>,
+    },
     /// Show what this agent accepts, and approve it for another 90 days with the printed code.
     Review {
         #[arg(long)]
@@ -1160,7 +1173,7 @@ impl From<WidenTo> for rtk_proto::DerivativeValue {
 impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
-            Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Review { .. } | Self::Reset { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
             Self::Widen { .. } | Self::AllowPull { .. } => OperationId::ConsentLoosen,
             Self::Operation(command) => command.request().0,
@@ -1169,7 +1182,7 @@ impl ConsentCommand {
 }
 simple_group!(ConsentOperation { BrokerFilter => ConsentBrokerFilter, List ("ls") => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, Publish => ConsentPublish, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
-simple_group!(StateCommand { Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
+simple_group!(StateCommand { List => StateList, Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
 simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 #[derive(Subcommand, Debug)]
@@ -1556,6 +1569,12 @@ pub enum BackupCommand {
         /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
+        /// Also replace the authority's backup (960 KiB via OPAQUE). The host can test guesses offline.
+        #[arg(long, requires = "passphrase_file")]
+        at_authority: bool,
+        /// Add a FIDO2 passkey with PIN and hmac-secret. Carry this new credential file with the backup.
+        #[arg(long)]
+        passkey: Option<PathBuf>,
         /// How long the backup stays readable.
         #[arg(long, default_value = "365d")]
         expire: String,
@@ -1565,8 +1584,14 @@ pub enum BackupCommand {
     },
     /// Restore a backup of this principal. Its spaces are rejoined, never restored.
     Restore {
-        #[arg(long)]
-        backup: PathBuf,
+        #[arg(long, required_unless_present = "at_authority")]
+        backup: Option<PathBuf>,
+        /// Fetch the backup from the organization's OPAQUE authority.
+        #[arg(long, conflicts_with = "backup", requires = "passphrase_file")]
+        at_authority: bool,
+        /// The credential file created with --passkey. Plug in the same security key.
+        #[arg(long, conflicts_with_all=["key_file","passphrase_file"])]
+        passkey: Option<PathBuf>,
         /// The file with the backup's key that `rtkd recovery open-backup` wrote.
         #[arg(long)]
         key_file: Option<PathBuf>,
@@ -1588,6 +1613,15 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         read_secret_value_with_capacity(Some(path), None)
             .map(|bytes| stage(crate::transfer::Source::Bytes(bytes)))
     };
+    let authenticator = |path: &std::path::Path, create| {
+        use rtk_types::HasOutcome;
+        let key = rtkd_core::recovery_key::backup_passkey(path, create).map_err(|e| {
+            SurfaceError::BackupPasskey(e.outcome(), e.context().unwrap_or_default().to_owned())
+        })?;
+        Ok::<_, SurfaceError>(stage(crate::transfer::Source::Bytes(
+            zeroize::Zeroizing::new(key.expose_secret().to_vec()),
+        )))
+    };
     let encode = |operation, request: Value, uploads, output| {
         let mut invocation = Invocation::new(
             operation,
@@ -1603,6 +1637,8 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             space,
             with_history,
             passphrase_file,
+            passkey,
+            at_authority,
             expire,
             output_dir,
         } => {
@@ -1612,7 +1648,12 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                 .map(|text| serde_json::from_value(Value::String(text.trim().to_owned())))
                 .transpose()
                 .map_err(|_| SurfaceError::Malformed)?;
+            let prf = passkey
+                .as_deref()
+                .map(|p| authenticator(p, true))
+                .transpose()?;
             let request = BackupCreateRequest {
+                at_authority,
                 space,
                 history: if with_history {
                     BackupHistory::Recent
@@ -1620,28 +1661,33 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     BackupHistory::None
                 },
                 recovery_key,
+                prf: prf.as_ref().map(|u| u.id),
                 passphrase: passphrase.as_ref().map(|upload| upload.id),
                 expires: rtk_env::SystemClock.now().saturating_add(lifetime),
             };
             encode(
                 OperationId::BackupCreate,
                 serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
-                passphrase.into_iter().collect(),
+                passphrase.into_iter().chain(prf).collect(),
                 Some(output_dir),
             )
         }
         BackupCommand::Restore {
             backup,
+            at_authority: _,
             key_file,
             passphrase_file,
+            passkey,
         } => {
             // `create` writes into a new directory, so that directory names its file too.
-            let backup = if backup.is_dir() {
-                backup.join("000001.rtk")
-            } else {
-                backup
-            };
-            let backup = stage(crate::transfer::Source::File(backup));
+            let backup = backup.map(|path| {
+                let file = if path.is_dir() {
+                    path.join("000001.rtk")
+                } else {
+                    path
+                };
+                stage(crate::transfer::Source::File(file))
+            });
             let (key, upload) = match (key_file, passphrase_file) {
                 (Some(path), None) => {
                     let upload = private(&path)?;
@@ -1651,17 +1697,21 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     let upload = private(&path)?;
                     (BackupKey::Passphrase { upload: upload.id }, upload)
                 }
-                (None, None) => return Err(SurfaceError::NoBackupKey),
+                (None, None) => {
+                    let upload =
+                        authenticator(passkey.as_deref().ok_or(SurfaceError::NoBackupKey)?, false)?;
+                    (BackupKey::Passkey { upload: upload.id }, upload)
+                }
                 _ => return Err(SurfaceError::Malformed),
             };
             let request = BackupRestoreRequest {
-                backup: backup.id,
+                backup: backup.as_ref().map(|u| u.id),
                 key,
             };
             encode(
                 OperationId::BackupRestore,
                 serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
-                vec![backup, upload],
+                backup.into_iter().chain([upload]).collect(),
                 None,
             )
         }
@@ -2105,7 +2155,13 @@ fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
         "webhook" => Ok(ExplainTarget::Webhook(parse_id(id)?)),
         "bridge" => Ok(ExplainTarget::Bridge(parse_id(id)?)),
         "notify" => Ok(ExplainTarget::Notify(parse_id(id)?)),
-        "secret" => Ok(ExplainTarget::Secret(parse_id(id)?)),
+        "secret" => match id.split_once('@') {
+            Some((handle, cursor)) => Ok(ExplainTarget::SecretLedger {
+                handle: parse_id(handle)?,
+                after: cursor.parse().map_err(|_| SurfaceError::Malformed)?,
+            }),
+            None => Ok(ExplainTarget::Secret(parse_id(id)?)),
+        },
         "locator" => Ok(ExplainTarget::Locator(parse_value(id)?)),
         "join-request" => Ok(ExplainTarget::JoinRequest(parse_id(id)?)),
         "consent" => Ok(ExplainTarget::Consent(parse_id(id)?)),
@@ -2498,6 +2554,25 @@ fn redeemed_link(
     Ok((link, uploads))
 }
 
+/// Say in `invocation`, a `join`, that the caller agreed to the notice about a partner's link.
+fn accept_disclosure(invocation: &mut Invocation) -> bool {
+    let Ok(mut join) = serde_json::from_slice::<JoinRequest>(&invocation.arguments) else {
+        return false;
+    };
+    join.accept_disclosure = true;
+    serde_json::to_vec(&join)
+        .map(|arguments| invocation.arguments = arguments)
+        .is_ok()
+}
+
+fn confirm_join() -> bool {
+    use std::io::BufRead;
+    eprintln!("Send the join request? Type yes to continue.");
+    let mut answer = String::new();
+    io::stdin().lock().take(16).read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("yes")
+}
+
 /// `rtk join <URL>` (§13.5).
 fn join_link_invocation(
     url: &str,
@@ -2508,6 +2583,7 @@ fn join_link_invocation(
         space: None,
         link: Some(link),
         note: String::new(),
+        accept_disclosure: false,
         introduction: None,
     };
     let mut invocation = Invocation::new(
@@ -3462,6 +3538,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 JoinLinkArgs {
                     url: Some(url),
                     passphrase_file,
+                    ..
                 },
             ..
         } => join_link_invocation(&url, passphrase_file.as_deref()).map(Some),
@@ -3567,6 +3644,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Authority { command } => generic(operation, command.request().1).map(Some),
         Command::Capability { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => match command {
+            ConsentCommand::Reset { code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Reset { code },
+            ))),
             ConsentCommand::Review { code } => Ok(Some(consent_step(
                 operation,
                 rtkd_core::consent::Step::Review { code },
@@ -3698,6 +3779,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Report { args, command } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }
+        Command::Doctor(args) => generic(OperationId::DaemonStatus, &args).map(Some),
         Command::Daemon { command } => match command {
             DaemonCommand::Run => return Ok(None),
             DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
@@ -3884,6 +3966,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Report { command, .. } => command
             .as_ref()
             .map_or(OperationId::Report, |c| c.request().0),
+        Command::Doctor(_) => OperationId::DaemonStatus,
         Command::Daemon { command } => match command {
             DaemonCommand::Run | DaemonCommand::Start(_) => OperationId::DaemonStart,
             DaemonCommand::Stop(_) => OperationId::DaemonStop,
@@ -4093,7 +4176,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
         Some(value) => {
             emit_line(render(&value, json_mode));
             // Keep stdout a single schema-checked response for JSON consumers.
-            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. See rtk-e2e for separate process tests.";
+            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. Separate runtime trace tests sample sequencing, claims, ledger reservations, burn, wake, private consent, claim authorization, cost bounds, register resolution, retries and activation recovery. H-LNK-7 checks bridge expiry. Coverage excludes controller objection windows, secret use policy, secret spend registers, reconciliation and remaining authorization, adapter and bridge transitions. See rtk-e2e for separate process tests.";
             if json_mode {
                 eprintln!("{scope}");
             } else {
@@ -4206,6 +4289,12 @@ async fn warn_expiring(client: &SurfaceClient) {
             other.org, other.remedy
         );
     }
+    for waiting in result.unpublished {
+        eprintln!(
+            "The space {} ({}) is not published ({}), so what you write there stays on this device: {}.",
+            waiting.name, waiting.space, waiting.outcome, waiting.remedy
+        );
+    }
     if let Some(refused) = result.partners_refused {
         eprintln!(
             "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",
@@ -4218,7 +4307,8 @@ async fn warn_expiring(client: &SurfaceClient) {
         .filter(|partner| partner.contradicted)
     {
         eprintln!(
-            "The key-transparency log of the partner organization {} contradicted itself. Nobody of it is admitted any more: speak with its operator.",
+            "Partner {} ({}) signed conflicting key histories. Affected spaces have stopped. Keep working in your other spaces and contact your administrator to compare the signed checkpoints with the partner before trusting it again.",
+            partner.domain.as_deref().unwrap_or("no domain"),
             partner.org
         );
     }
@@ -4249,6 +4339,14 @@ async fn warn_expiring(client: &SurfaceClient) {
 fn emit_line(value: impl AsRef<str>) {
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{}", value.as_ref());
+}
+
+fn malformed_arguments(operation: OperationId, bytes: &[u8]) -> String {
+    let help = expected_arguments(operation);
+    match operation.spec().invalid_argument_path(bytes) {
+        Some(path) => format!("Check the argument at {path:?} (JSON Pointer). {help}"),
+        None => help,
+    }
 }
 
 /// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
@@ -4496,7 +4594,15 @@ fn apply_ingest_answer(
 ) -> Result<(), SurfaceError> {
     match answer {
         IngestAnswer::Refused(outcome) => {
-            *value = reported(operation, outcome, Some("custodian ingestion"));
+            let message = match outcome {
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::QL,
+                } => {
+                    "The value is too weak for the requested q_l or its existing ceiling is lower. Choose a stronger value or lower q_l."
+                }
+                _ => "custodian ingestion",
+            };
+            *value = reported(operation, outcome, Some(message));
         }
         IngestAnswer::Restored { custodian } => {
             let result = value
@@ -4900,6 +5006,7 @@ where
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
     };
+    let agreed = matches!(&cli.command, Command::Join { link, .. } if link.accept_disclosure);
     let mut invocation = match invocation(cli.command) {
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
@@ -4914,6 +5021,11 @@ where
         }
     };
     let operation = invocation.operation;
+    if agreed && !accept_disclosure(&mut invocation) {
+        let value = reported(operation, Outcome::Malformed, Some("join arguments"));
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     let installed = match cli.service.as_deref().map(installed_service).transpose() {
         Ok(installed) => installed,
         Err(error) => {
@@ -5215,7 +5327,7 @@ where
         if let Err(error) = result {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
             let reason = match error {
-                SurfaceError::Malformed => expected_arguments(operation),
+                SurfaceError::Malformed => malformed_arguments(operation, &invocation.arguments),
                 _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&reason));
@@ -5236,6 +5348,13 @@ where
         _ => 1,
     };
     let call_timeout = Duration::from_secs(cli.timeout_seconds.max(least));
+    if let Some(warning) = invocation
+        .invited
+        .as_ref()
+        .and_then(crate::invite_link::Told::warning)
+    {
+        eprintln!("{warning}");
+    }
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.
     for (index, upload) in invocation.uploads.iter().enumerate() {
@@ -5327,6 +5446,34 @@ where
                 continue;
             }
         }
+        // Only the daemon knows whose link it is. It has sent nothing yet (§18.7).
+        if operation == OperationId::Join
+            && let Ok(body) = &result
+            && let Ok(value) = serde_json::from_slice::<Value>(body)
+            && value["reply"]["reason"] == rtk_sdk::GUEST_ROUTE
+        {
+            if !cli.json {
+                eprintln!("{}", rtk_sdk::GUEST_ROUTE);
+                let answer = tokio::task::spawn_blocking(confirm_join);
+                match await_with_daemon_shutdown(&mut stop, &mut lease, answer).await {
+                    Ok(Ok(true)) if accept_disclosure(&mut invocation) => continue,
+                    Ok(_) => {}
+                    Err(()) => {
+                        for upload in &invocation.uploads {
+                            let wait = Duration::from_secs(1);
+                            crate::transfer::discard(&client, upload.id, wait).await;
+                        }
+                        return 130;
+                    }
+                }
+            }
+            let reason = format!(
+                "{} To agree, run rtk join again with --accept-disclosure.",
+                rtk_sdk::GUEST_ROUTE
+            );
+            let value = reported(operation, Outcome::CeremonyRequired, Some(&reason));
+            break Ok(vec![value.to_string().into_bytes()]);
+        }
         break result.map(|body| vec![body]);
     };
     for staged in &invocation.uploads {
@@ -5341,7 +5488,9 @@ where
                     format!("The paste was not confirmed in time. {PASTE_UNFINISHED}")
                 }
                 _ if paste => format!("{error}. {PASTE_UNFINISHED}"),
-                (SurfaceError::Malformed, _) => expected_arguments(operation),
+                (SurfaceError::Malformed, _) => {
+                    malformed_arguments(operation, &invocation.arguments)
+                }
                 (SurfaceError::DaemonDied, _) => error.to_string(),
                 (_, OperationId::Up) => format!(
                     "{error}. The installation is not finished: `rtk up` goes on where it stopped"
@@ -5878,6 +6027,15 @@ mod tests {
     }
 
     #[test]
+    fn explain_secret_continues_at_the_requested_sequence() {
+        let id = rtk_types::SecretHandleId::from_bytes([8; 16]);
+        assert!(
+            matches!(explain_target("secret",&format!("{id}@17")).unwrap(), ExplainTarget::SecretLedger {handle,after:17} if handle==id)
+        );
+        assert!(explain_target("secret", &format!("{id}@-1")).is_err());
+    }
+
+    #[test]
     fn typed_explain_supports_bound_and_link() {
         let bound = explain_invocation(&ExplainArgs {
             target: Some("bound".to_owned()),
@@ -5992,6 +6150,15 @@ mod tests {
         .unwrap();
         assert_eq!(value["reply"]["outcome"], "policy-denied");
         assert_eq!(response_exit_code(&value), 3);
+        apply_ingest_answer(
+            OperationId::SecretPut,
+            &mut value,
+            IngestAnswer::Refused(Outcome::BoundViolated {
+                parameter: rtk_types::Param::QL,
+            }),
+        )
+        .unwrap();
+        assert!(value.to_string().contains("too weak"));
     }
 
     #[test]

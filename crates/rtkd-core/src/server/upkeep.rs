@@ -165,9 +165,13 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
         let names: Vec<_> = partners
             .iter()
             .map(|(_, partner)| {
-                partner
-                    .domain()
-                    .unwrap_or("an organization without a domain")
+                format!(
+                    "{} ({})",
+                    partner
+                        .domain()
+                        .unwrap_or("an organization without a domain"),
+                    partner.broker.anchor.org
+                )
             })
             .collect();
         let chain = layout.broker().join("peering/tls.pem");
@@ -312,7 +316,9 @@ pub fn follow_root(layout: &Layout) -> Result<Option<Connection>> {
         rtk_codec::from_slice(&std::fs::read(layout.broker().join(super::TRUST))?)
             .map_err(domain)?;
     let same = |other: &rtk_broker::TrustAnchor| {
-        other.root == anchor.root && other.generation == anchor.generation
+        other.root == anchor.root
+            && other.generation == anchor.generation
+            && other.signers == anchor.signers
     };
     if same(&connection.broker.anchor) && same(&pinned) {
         return Ok(None);

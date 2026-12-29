@@ -93,6 +93,20 @@ async fn backups<P, J>(
         expires: pki.now().saturating_add(DurationMs::from_days(2)),
     };
     let passphrase = Passphrase::generate(&mut SeededRng::from_u64(6303), 128).unwrap();
+    // §4.11: enabling host retrieval must respect a space that does not grant host export.
+    let remote = alice
+        .endpoint
+        .create_portable_backup(
+            plan.clone(),
+            Some(Passphrase::new(passphrase.expose_secret().to_owned())),
+            None,
+            true,
+        )
+        .await;
+    assert_eq!(
+        remote.err().unwrap().outcome(),
+        rtk_types::Outcome::PolicyDenied
+    );
     let passphrase_copy = Passphrase::new(passphrase.expose_secret().to_owned());
     let system = alice
         .endpoint
@@ -322,6 +336,11 @@ async fn backups<P, J>(
         let Some(rtk_explain::explain::Item::Bound(bound)) = explanation.detail() else {
             panic!("expected the burn bound");
         };
+        let burn = &bound.by_space[&space]["burn-and-expiry"];
+        assert_eq!(
+            burn["endpoints sync within the configured freshness bound"],
+            Some(false)
+        );
         assert_eq!(bound.observations.get(&space), Some(&Some(false)));
         assert!(bound.guarantees.iter().flatten().any(|view| {
             view.record.id == "burn-and-expiry"
@@ -524,7 +543,7 @@ async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_cei
     let mut history = Vec::new();
     for (text, ceiling) in [
         ("kept", None),
-        ("the original", None),
+        ("burned passage", None),
         ("one day", Some(day)),
     ] {
         let (text, supersedes) = (text.into(), None);
@@ -537,6 +556,32 @@ async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_cei
         a.wait_accepted(id, WAIT).await.unwrap();
         history.push(alice.endpoint.sent_ref(id).await.unwrap());
     }
+    let target = history[1];
+    for text in ["surviving reply", "another reply"] {
+        let id = alice
+            .endpoint
+            .reply(target, thread, text.into(), Some("burned passage".into()))
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        history.push(alice.endpoint.sent_ref(id).await.unwrap());
+    }
+    alice.endpoint.burn_local(target).await.unwrap();
+    // Keep a separate intact message for the ordinary signature check.
+    let id = alice
+        .endpoint
+        .send(Compose::new(
+            space,
+            thread,
+            Payload::Text(TextPayload {
+                text: "the original".into(),
+                supersedes: None,
+            }),
+        ))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    history.push(alice.endpoint.sent_ref(id).await.unwrap());
     let recovery = || X25519Secret::generate(&mut SeededRng::from_u64(6324));
     let plan = BackupPlan {
         space,
@@ -551,6 +596,12 @@ async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_cei
         .unwrap()
         .envelope;
     let backup = rewritten(&genuine, &recovery(), |plaintext| {
+        assert!(!plaintext.windows(14).any(|w| w == b"burned passage"));
+        let at = plaintext
+            .windows(13)
+            .position(|w| w == b"another reply")
+            .unwrap();
+        plaintext[at] = b'A';
         let (from, to) = (b"the original", b"the ORIGINAL");
         let at = plaintext.windows(from.len()).rposition(|w| w == from);
         plaintext[at.unwrap()..][..to.len()].copy_from_slice(to);
@@ -568,7 +619,7 @@ async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_cei
         let opened = second.endpoint.open_backup(backup.clone(), recovery());
         let restored = second.endpoint.restore_backup(opened.await.unwrap()).await;
         let restored = restored.unwrap();
-        assert_eq!((restored.consent, restored.messages), (true, 2));
+        assert_eq!((restored.consent, restored.messages), (true, 3));
 
         // Alice's backed-up manifest allowed everybody but Mallory. Mallory is turned away again
         // on both. Bob's invitation is decided as it was before the restore: by the manifest that
@@ -595,6 +646,7 @@ async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_cei
         }
         let shown = async || -> Vec<String> {
             let held = second.endpoint.restored_messages(None, 16).await.unwrap();
+            assert!(held.iter().all(|message| message.body.reply.is_none()));
             held.into_iter()
                 .map(|message| match message.body.payload {
                     Payload::Text(text) => text.text,
@@ -602,10 +654,10 @@ async fn a_backup_restores_no_allowance_no_altered_text_and_nothing_past_its_cei
                 })
                 .collect()
         };
-        assert_eq!(shown().await, ["kept", "one day"]);
+        assert_eq!(shown().await, ["kept", "one day", "surviving reply"]);
         if starts_open {
             clock.advance(day);
-            assert_eq!(shown().await, ["kept"]);
+            assert_eq!(shown().await, ["kept", "surviving reply"]);
         }
     }
     a.close().await;

@@ -413,22 +413,60 @@ pub(crate) async fn redeemable(
     Ok((url, passphrase, network))
 }
 
+/// A link this endpoint redeemed.
+pub(super) struct Joined {
+    pub progress: rtk_sdk::JoinProgress,
+    pub redemption: rtk_sdk::LinkRedemption,
+    /// The server of another organization issued it.
+    partner: bool,
+}
+
+impl Joined {
+    pub fn next_step(&self) -> Option<String> {
+        let state = super::governance::exchange_view(self.progress.clone()).state;
+        let step = rtk_api::dto::JoinView::next_step(&state);
+        if !self.partner {
+            return step;
+        }
+        let told = format!("{} {}", rtk_sdk::GUEST_ROUTE, step.unwrap_or_default());
+        Some(told.trim_end().to_owned())
+    }
+}
+
 /// `join` with a link (§13.5, §13.8): fetch and open its ticket box, then redeem it. The join
-/// driver carries the redemption to the broker and the exchange to its end.
+/// driver carries the redemption to the broker and the exchange to its end. What a partner's link
+/// tells the two servers is `agreed` to before anything is sent (§18.7).
 pub(super) async fn join(
     input: rtk_api::dto::JoinLinkInput,
+    agreed: bool,
     endpoint: &Arc<EndpointRuntime>,
     context: &Arc<DispatchContext>,
-) -> Result<(rtk_sdk::JoinProgress, rtk_sdk::LinkRedemption)> {
+) -> Result<Joined> {
     let (url, passphrase, network) = redeemable(&input, endpoint, context).await?;
-    // The broker the link is on also carries the exchange, so this endpoint has to be its client.
-    let origin = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
-    if origin.destination().origin().as_str() != broker_origin(endpoint, context).await? {
-        return Err(Error::refused(
-            Outcome::TargetMismatch,
-            "a join link is redeemed at the broker that serves it",
-        ));
-    }
+    // Fetch only the public box at the exact pinned origin. The SDK checks
+    // the creator and sends the redemption over the authenticated peer link.
+    let parsed = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
+    let origin = parsed.destination().origin().as_str();
+    let partner = origin != broker_origin(endpoint, context).await?;
+    let network = if !partner {
+        network
+    } else {
+        let broker = endpoint
+            .endpoint()
+            .partner_broker_at(origin.to_owned())
+            .await
+            .map_err(domain)?
+            .ok_or_else(|| {
+                Error::refused(
+                    Outcome::TargetMismatch,
+                    "a join link needs this organization's broker or an installed partner",
+                )
+            })?;
+        if !agreed {
+            return Err(Error::refused(Outcome::PolicyDenied, rtk_sdk::GUEST_ROUTE));
+        }
+        crate::endpoint::pinned_network(parsed.destination(), broker.ca, broker.addresses, None)?
+    };
     let ticket = endpoint
         .endpoint()
         .open_join_ticket(&url, passphrase, &network)
@@ -436,11 +474,16 @@ pub(super) async fn join(
         .map_err(domain)?;
     frontend(context, ticket.declaration.source_label)?;
     refresh_card(endpoint).await;
-    endpoint
+    let (progress, redemption) = endpoint
         .endpoint()
         .redeem_join_ticket(ticket)
         .await
-        .map_err(domain)
+        .map_err(domain)?;
+    Ok(Joined {
+        progress,
+        redemption,
+        partner,
+    })
 }
 
 /// Read what the transparency log shows of this device now. The other side of a ticket may know
@@ -664,10 +707,6 @@ fn gateway_of(
     }
 }
 
-/// The most deposits of one box whose secrets are declared as strong as a generated key: strangers
-/// make them, and each uses up a twentieth of what this custodian imports in one epoch.
-const STRONG_USES: u32 = 5;
-
 /// A secret box's intake and the age recipient its custodian derives for it.
 async fn intake_of(
     input: &rtk_api::dto::LinkCreateRequest,
@@ -683,19 +722,6 @@ async fn intake_of(
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
     custodian.ingests_locally()?;
-    // Every import of a value as strong as a generated key counts against an allowance of the
-    // whole custodian (§7.11 T-IMPORT-ORACLE), which its creator's own imports need too.
-    if metadata.declared_entropy_bits.unwrap_or(0)
-        >= rtk_types::defaults::RESIDUAL_SECURITY_MARGIN_BITS
-        && input.uses.is_some_and(|uses| uses > STRONG_USES)
-    {
-        return Err(Error::refused(
-            Outcome::BoundViolated {
-                parameter: rtk_types::Param::NImport,
-            },
-            "a box for strong secrets takes at most five deposits",
-        ));
-    }
     crate::ops::secret::check_intake(metadata, endpoint, context).await?;
     // The same request names the same box, so a retried creation finds the same link.
     let drop_box = rtk_proto::tagged_digest(

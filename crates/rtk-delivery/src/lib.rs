@@ -48,8 +48,8 @@ pub use budget::{
 pub use claim::{Claim, ClaimCoordinator, ClaimState, QuorumStatus};
 pub use control::{
     Andon, Cancellation, CancellationState, CancellationTree, CleanupStep, CooperativeInterrupt,
-    ExecutionScope, ForceCloseRecord, InterruptState, Notice, NoticeBoard, TaintLineage,
-    TrustFloor,
+    ExecutionScope, ForceCloseRecord, GenerationStop, InterruptState, Notice, NoticeBoard,
+    TaintLineage, TrustFloor,
 };
 pub use delegation::{
     Constraint, DelegationChain, InheritedConstraints, Workflow, WorkflowStep, WorkflowStepState,

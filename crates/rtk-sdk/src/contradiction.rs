@@ -3,8 +3,9 @@
 //!
 //! * **Whose evidence conflicts.** [`fork`] names a party only on evidence that convicts it without
 //!   anybody else's word: two items the broker signed for one position, two checkpoints one device
-//!   signed that cannot both be true, or a commit that breaks the membership lock every member's
-//!   MLS state carries. That a committer had no right to its commit is no such evidence. A right is
+//!   signed in one admission that cannot both be true, or a commit that breaks the membership lock every member's
+//!   MLS state carries. Across a proven readmission the device may have lost its earlier history.
+//!   That a committer had no right to its commit is no such evidence. A right is
 //!   known from controls the broker delivers and dates, so it, or a member who helps it, could
 //!   make everybody miss the grant an honest administrator acts on. Such a commit is refused and
 //!   stops the space, and its committer is shown as disputed ([`concerns`]), which proves
@@ -103,11 +104,49 @@ pub(crate) fn reject_commit(
         )?;
         mark(ctx, space, true)?;
     }
-    // One that missed a control may be judging without what the commit rests on.
-    if crate::newcomer::misses_any(ctx.tx, space)? {
-        return space::contradict_with(ctx, space, "missing-control");
+    // One that missed a control may be judging without what the commit rests on. The lock is in the
+    // group's own state.
+    if !breaks_lock && crate::missed::any(ctx.tx, space)? {
+        return space::contradict_with(ctx, space, crate::missed::BEHIND);
     }
     space::contradict_with(ctx, space, "invalid-commit")
+}
+/// Whether the space of `record` stopped here for nothing but that this device missed a control. That
+/// is a doubt about its own state and evidence against nobody, so it may be admitted again with a
+/// fresh leaf and take the members' state (§4.6). Any other reason beside it keeps the space stopped.
+/// Until it returns it reads no further: what follows is for the group it comes back to.
+pub(crate) fn only_behind(tx: &Tx<'_>, record: &space::SpaceRecord) -> Result<bool> {
+    if record.state != SpaceState::Contradicted || lost(tx, record.space)? {
+        return Ok(false);
+    }
+    let reasons = tx.scan::<String>(kind::CONTRADICTION, record.space.as_bytes())?;
+    Ok(!reasons.is_empty()
+        && reasons
+            .iter()
+            .all(|(_, reason)| reason == crate::missed::BEHIND))
+}
+/// This device was let into `space` again and holds what one member handed it. What it has against
+/// somebody it keeps until another member confirms that state ([`confirmed_by`]).
+pub(crate) fn returned(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    if concerned(tx, space)?.is_empty() {
+        settled(tx, space)?;
+    }
+    Ok(())
+}
+/// `principal` confirmed the state that this device was handed in `space`.
+pub(crate) fn confirmed_by(tx: &Tx<'_>, space: SpaceId, principal: PrincipalId) -> Result<()> {
+    if concerned(tx, space)?.contains(&principal) {
+        return Ok(());
+    }
+    settled(tx, space)
+}
+/// Nothing is left of what stopped `space` here.
+pub(crate) fn settled(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete_prefix(kind::CONTRADICTION, space.as_bytes())?;
+    for of in [FORK_POINT, CONCERNS, CONTRADICTION_SEEN] {
+        tx.delete(of, space.as_bytes())?;
+    }
+    Ok(())
 }
 /// `space` stops at the item being applied: everything before it is from before the fork, whatever
 /// position a member's own statements name. What this device holds is kept now, because the log
@@ -133,7 +172,7 @@ pub(crate) fn concerns(ctx: &Ctx<'_>, space: SpaceId, principal: PrincipalId) ->
     all.insert(principal);
     ctx.tx.put(CONCERNS, space.as_bytes(), &all)
 }
-fn concerned(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeSet<PrincipalId>> {
+pub(crate) fn concerned(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeSet<PrincipalId>> {
     Ok(tx.get(CONCERNS, space.as_bytes())?.unwrap_or_default())
 }
 /// Whom a decision about `space` shows as disputed: nobody where the evidence names somebody.
@@ -495,10 +534,7 @@ impl Endpoint {
                 }
             }
             Ok(Trouble {
-                disputed_with: match contradiction {
-                    Some(_) => concerned(ctx.tx, space)?,
-                    None => BTreeSet::new(),
-                },
+                disputed_with: concerned(ctx.tx, space)?,
                 contradiction,
                 regressions,
                 evidence_gaps,

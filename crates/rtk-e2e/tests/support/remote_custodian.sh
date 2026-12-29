@@ -68,8 +68,16 @@ bin/rtkd remote-custodian init --state-dir "$state" "${options[@]}" < "$pin" --u
   --conformance records/conformance.rce > status.part
 mv status.part status
 until [ -e request ]; do sleep 0.1; done
-bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > answer.part
+bin/rtkd remote-custodian trust --state-dir "$state" --connection recipients.toml --fingerprint "$(cat fingerprint)" > trusted
+bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > proposal.part
+mv proposal.part proposal
+bin/rtkd remote-custodian status --state-dir "$state" > unsigned.part
+mv unsigned.part unsigned
+until [ -e endorsement ]; do sleep 0.1; done
+bin/rtkd remote-custodian place --state-dir "$state" --owner "$(cat owner)" < endorsement > answer.part
 mv answer.part answer
+bin/rtkd remote-custodian status --state-dir "$state" > placed.part
+mv placed.part placed
 serve=(bin/rtkd remote-custodian serve --state-dir "$state")
 refuses() {
   if timeout 60 "${serve[@]}" < "$pin" > /root/refusal 2>&1; then exit 1; fi
@@ -96,4 +104,5 @@ esac
 until [ -e stop ]; do kill -0 $!; keep_time; sleep 0.2; done
 kill $!
 wait $!
+bin/rtkd remote-custodian disconnect --state-dir "$state" > ended
 touch finished

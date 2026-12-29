@@ -18,16 +18,25 @@ const BOUND: &str = "bridge-admission";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Binding {
     registration: RegistrationId,
+    // Sender chains continue across stays. The Add, not a later observer's
+    // Welcome, determines which positions belong to the previous stay.
+    heard_before: u64,
     // Once announced, absence from the current attachments also proves expiry to a newcomer.
     announced: bool,
 }
 
 impl Binding {
-    pub(crate) fn new(registration: RegistrationId) -> Self {
-        Self {
+    pub(crate) fn at_add(
+        tx: &Tx<'_>,
+        space: SpaceId,
+        device: DeviceId,
+        registration: RegistrationId,
+    ) -> Result<Self> {
+        Ok(Self {
             registration,
+            heard_before: crate::chain::load(tx, space, device)?.map_or(0, |head| head.position),
             announced: false,
-        }
+        })
     }
 }
 
@@ -41,6 +50,19 @@ pub(crate) fn bindings(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<DeviceId,
         .collect()
 }
 
+/// Hold `bindings` in `space` and no other.
+pub(crate) fn restore(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    bindings: &BTreeMap<DeviceId, Binding>,
+) -> Result<()> {
+    tx.delete_prefix(BOUND, space.as_bytes())?;
+    for (device, binding) in bindings {
+        bind(tx, space, *device, *binding)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn bind(tx: &Tx<'_>, space: SpaceId, device: DeviceId, binding: Binding) -> Result<()> {
     tx.put(BOUND, &key(space, device), &binding)
 }
@@ -51,7 +73,7 @@ const LET_IN: &str = "member-device-let-in";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct LetIn {
-    /// Who committed it, and where. `None` where only [`Endpoint::note_let_in`] says so.
+    /// Who committed it, and where, if this endpoint saw the admission.
     committed: Option<(DeviceId, Seq)>,
     /// The attachment it was let in for.
     pub attachment: Option<RegistrationId>,
@@ -144,6 +166,33 @@ pub(crate) fn is_person(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<
 }
 
 impl Endpoint {
+    /// Whether a current device of the bridge has spoken since its admission
+    /// for the bridge (§17.6). For an existing member, earlier speech counts.
+    pub async fn heard_bridge_this_stay(
+        &self,
+        space: SpaceId,
+        bridge: PrincipalId,
+    ) -> Result<bool> {
+        self.run(move |ctx| {
+            for member in crate::space::shown_roster(ctx, space)? {
+                if member.principal != bridge {
+                    continue;
+                }
+                let before = ctx
+                    .tx
+                    .get::<Binding>(BOUND, &key(space, member.device))?
+                    .map_or(0, |binding| binding.heard_before);
+                if crate::chain::load(ctx.tx, space, member.device)?
+                    .is_some_and(|head| head.position > before)
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
+
     /// Remember that `registration` let the devices of `bridge` into `space`: said by the endpoint
     /// that admitted them for it, and by the bridge itself. What is known of a device already stays,
     /// and whom another device let in did not come in by this endpoint.

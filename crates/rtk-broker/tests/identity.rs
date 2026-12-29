@@ -28,6 +28,7 @@ on_both! {
     a_device_its_principal_removed_is_added_to_no_space => removed_device;
     a_clock_set_back_leaves_the_identity_journal_in_order => clock_set_back;
     a_run_of_large_entries_leaves_the_identity_journal_readable => large_entries;
+    a_consent_statement_is_journaled_only_as_its_commitment => sealed_consent;
 }
 
 fn statement(principal: rtk_types::PrincipalId, body: ControllerStatementBody) -> AuthorityEvent {
@@ -47,6 +48,71 @@ fn statement(principal: rtk_types::PrincipalId, body: ControllerStatementBody) -
     } else {
         AuthorityEvent::ControllerSetChange(statement)
     }
+}
+
+/// §12.9, §3.3: the journal goes to everybody who shares a space with the principal, so the broker
+/// takes no statement that says in it whom they refuse, neither readable nor with its opening.
+async fn sealed_consent(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let alice = env.org.identity();
+    let mut laptop = Client::connect(broker.addr, &env.ca, &alice).await;
+    let manifest = rtk_proto::ConsentManifest {
+        principal: alice.principal,
+        version: 2,
+        base_version: Some(1),
+        rules: Vec::new(),
+        issued_at: now(),
+    };
+    let narrow = ControllerStatementBody::ConsentNarrow(manifest.clone());
+    let pull = ControllerStatementBody::MentionPull {
+        space: rtk_types::SpaceId::from_bytes(random16()),
+        sender: PrincipalId::from_bytes(random16()),
+        device: alice.device,
+        base: 0,
+        expiry: now().saturating_add(DurationMs::from_days(1)),
+    };
+    let answer = ControllerStatementBody::AskAnswer {
+        proposal: rtk_types::ProposalId::from_bytes(random16()),
+        answer: rtk_proto::AskAnswer::Deny,
+    };
+    let readable = ControllerStatementBody::ConsentReplace(manifest);
+    let opened = readable.clone().sealed(&mut OsRng).unwrap();
+    let submit = |event| IdentitySubmit {
+        event,
+        authority: None,
+    };
+    let sealed = statement(alice.principal, opened.clone());
+    let AuthorityEvent::ControllerSetChange(signed) = &sealed else {
+        unreachable!()
+    };
+    let closed = AuthorityEvent::ControllerSetChange(signed.closed());
+    for said in [
+        statement(alice.principal, readable),
+        sealed,
+        statement(alice.principal, narrow),
+        statement(alice.principal, pull),
+        statement(alice.principal, answer),
+    ] {
+        assert_eq!(
+            refused(&laptop.call(&submit(said)).await),
+            Outcome::PolicyDenied
+        );
+    }
+    let _: IdentityReceipt = open_or_refusal(&laptop.call(&submit(closed.clone())).await).unwrap();
+    let log: IdentityLog = open_or_refusal(
+        &laptop
+            .call(&IdentityLogRead {
+                principal: alice.principal,
+                after: 0,
+                authority: None,
+                space: None,
+                org: None,
+            })
+            .await,
+    )
+    .unwrap();
+    let held: Vec<_> = log.entries.iter().map(|entry| &entry.event).collect();
+    assert_eq!(held, [&closed]);
 }
 
 async fn identity_journal(env: Env) {
@@ -132,6 +198,7 @@ async fn identity_journal(env: Env) {
     assert_eq!(log.entries[0].receipt.statement, sequenced);
     assert_eq!(log.entries[1].event, veto);
     log.entries[1].receipt.verify(&broker.key).unwrap();
+    let reading = now();
     let rest: IdentityLog = open_or_refusal(
         &laptop
             .call(&IdentityLogRead {
@@ -144,6 +211,15 @@ async fn identity_journal(env: Env) {
             .await,
     )
     .unwrap();
+    let read_at = rest
+        .progress
+        .as_ref()
+        .unwrap()
+        .verify(&broker.key)
+        .unwrap()
+        .read_at
+        .unwrap();
+    assert!(reading <= read_at && read_at <= now());
     assert!(rest.entries.is_empty());
     assert_eq!(rest.through, log.through);
     // The home authenticates both device keys before either leaf upgrades its journal
@@ -602,6 +678,7 @@ async fn authority_journal(env: Env) {
         device: None,
         approving_device: None,
         removed_device: None,
+        replacement: None,
         org: Some(env.org.id),
         controller_set: None,
         proposed_at: now(),

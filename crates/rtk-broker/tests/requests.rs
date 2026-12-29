@@ -121,6 +121,7 @@ async fn space_with_policy(
             space,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<SpaceCreated>(&reply).unwrap();
@@ -1388,13 +1389,22 @@ async fn shared_wake_budget(env: Env) {
             .await
             .unwrap()
         };
-        let mut client = Client::connect(broker.addr, &env.ca, device).await;
-        send_text(&mut client, space, 1, b"load actor").await;
+        let client = Client::connect(broker.addr, &env.ca, device).await;
         (broker, client)
     };
-    // Neither contender should reuse the setup broker’s older tenure marker.
-    let ((a, mut first), (b, mut second)) =
-        tokio::join!(load("first-state", &owner), load("other-state", &sibling));
+    // Transfer the journal tenure in order. The two space actors still race at the
+    // barrier before either can advance the space generation.
+    common::carry_tenure(
+        &env.path(&Stores::main(&env).state),
+        &env.path("first-state"),
+    );
+    let (a, mut first) = load("first-state", &owner).await;
+    common::carry_tenure(&env.path("first-state"), &env.path("other-state"));
+    let (b, mut second) = load("other-state", &sibling).await;
+    tokio::join!(
+        send_text(&mut first, space, 1, b"load actor"),
+        send_text(&mut second, space, 1, b"load actor")
+    );
 
     // Reverse the winner in the next budget window to exercise both caches.
     for (via_first, elapsed_ms, granted) in [
@@ -1439,6 +1449,10 @@ async fn another_broker(env: Env) {
         state: "other-state".into(),
         ..Stores::main(&env)
     };
+    common::carry_tenure(
+        &env.path(&Stores::main(&env).state),
+        &env.path(&stores.state),
+    );
     let telling = env.start_with(&stores, env.seed, start(), None).await;
     let owner_id = env.org.identity();
     let member_id = env.org.identity();
@@ -1756,7 +1770,7 @@ async fn push_pings(env: Env) {
     let pings = push.pings();
     assert_eq!(pings.len(), 2, "rate-limited per device");
     for ping in pings {
-        assert_eq!(ping.device, member_id.device);
+        assert_eq!(ping.device, (member_id.principal, member_id.device));
         assert_eq!(ping.platform, PushPlatform::Apns);
         assert_eq!(
             ping.broker, broker.id,
@@ -1959,8 +1973,7 @@ async fn push_absent(env: Env) {
 }
 
 /// A readmission replaces a device's leaf in one commit (§4.6 step 4), once for each request of
-/// that device, by a holder of `invite` or, where the device's principal is the only one, by any
-/// member. Neither may remove a device alone, nor add anybody else.
+/// that device, by a holder of `invite`. Readmission authorizes no separate removal.
 async fn readmission(env: Env) {
     let broker = env.start(Start::default()).await;
     let ids: Vec<Identity> = (0..4).map(|_| env.org.identity()).collect();
@@ -1990,32 +2003,29 @@ async fn readmission(env: Env) {
         open_or_refusal::<rtk_broker::wire::Readmitters>(&reply).map(|named| named.principals)
     };
 
-    // The owner alone holds `invite`: any other member may readmit its device, once it asked.
-    let mut others = vec![holder_id.principal, bob_id.principal];
-    others.sort_unstable();
-    assert_eq!(named(&mut owner).await.unwrap(), others);
+    // Even when the owner alone holds `invite`, no ordinary member can readmit it.
+    assert!(named(&mut owner).await.unwrap().is_empty());
     assert_eq!(named(&mut bob).await.unwrap(), [owner_id.principal]);
     assert_eq!(named(&mut stranger).await, Err(Outcome::NotFound));
     let early = bob.call(&swap(bob_id, owner_id, 1, 1)).await;
     assert_eq!(refused(&early), Outcome::PolicyDenied);
-    open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
+    let request = ask(space);
+    open_or_refusal::<Accepted>(&owner.call(&request).await).unwrap();
+    let reply = rtk_broker::wire::JoinRequestSubmit {
+        sealed: Vec::new(),
+        response: Some(b"answer".to_vec()),
+        recipient: Some(owner_id.principal),
+        ..request
+    };
+    assert_eq!(refused(&bob.call(&reply).await), Outcome::PolicyDenied);
     let removal = commit(bob_id, space, 1, Generation(1), &[], &[owner_id.device]);
     assert_eq!(refused(&bob.call(&removal).await), Outcome::PolicyDenied);
     let both = [owner_id, stranger_id];
     let smuggled = commit(bob_id, space, 1, Generation(1), &both, &[owner_id.device]);
     assert_eq!(refused(&bob.call(&smuggled).await), Outcome::PolicyDenied);
-    let swapped = bob.call(&swap(bob_id, owner_id, 1, 1)).await;
-    let swapped: SendAccepted = open_or_refusal(&swapped).unwrap();
-    let again = bob.call(&swap(bob_id, owner_id, 2, 1)).await;
-    assert_eq!(
-        refused(&again),
-        Outcome::PolicyDenied,
-        "one request, one leaf"
-    );
-    // It is a member throughout.
-    assert_eq!(named(&mut owner).await.unwrap(), others);
+    let denied = bob.call(&swap(bob_id, owner_id, 1, 1)).await;
+    assert_eq!(refused(&denied), Outcome::PolicyDenied);
 
-    // With another holder there, a member without `invite` stands in for nobody.
     let mut policy = SpacePolicy::new_private(owner_id.principal);
     policy.generation = Generation(2);
     let inviter = [right("invite"), right("send"), right("read")];
@@ -2025,6 +2035,19 @@ async fn readmission(env: Env) {
     let change = rtk_broker::wire::PolicyChange { space, policy };
     open_or_refusal::<AuthorityAck>(&owner.call(&change).await).unwrap();
     assert_eq!(named(&mut owner).await.unwrap(), [holder_id.principal]);
+    let swapped = holder.call(&swap(holder_id, owner_id, 1, 2)).await;
+    let swapped: SendAccepted = open_or_refusal(&swapped).unwrap();
+    assert_eq!(
+        swapped.annotation.statement.readmitted,
+        Some(owner_id.device)
+    );
+    let again = holder.call(&swap(holder_id, owner_id, 2, 2)).await;
+    assert_eq!(
+        refused(&again),
+        Outcome::PolicyDenied,
+        "one request, one leaf"
+    );
+    open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
     // One commit ended its old stay and began the new one. Asked from right before it, the space
     // is the new stay: that commit, everything since, and where the record ends now.
     let at = swapped.annotation.statement.seq;
@@ -2036,8 +2059,12 @@ async fn readmission(env: Env) {
     let corr = read.corr;
     owner.send_frames(vec![read]).await;
     let first = owner.response(corr).await.expect("an answer");
-    let welcome: rtk_broker::wire::WelcomeDeliver = open_or_refusal(&first).unwrap();
-    assert_eq!(welcome.annotation.statement.seq, at);
+    let swap_commit: rtk_proto::Deliver = open_or_refusal(&first).unwrap();
+    assert_eq!(swap_commit.annotation.statement.seq, at);
+    assert_eq!(
+        swap_commit.annotation.statement.readmitted,
+        Some(owner_id.device)
+    );
     let end = loop {
         let frame = owner.response(corr).await.expect("the read completes");
         if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
@@ -2045,6 +2072,25 @@ async fn readmission(env: Env) {
         }
     };
     assert!(end.through > at, "not the end of the old stay");
+    // From further back it is the old stay, which ends with that commit, whole: the old leaf judges it.
+    let read = owner.frame(&rtk_proto::CursorRead {
+        space,
+        after: Seq(at.0 - 2),
+        max: 64,
+    });
+    let corr = read.corr;
+    owner.send_frames(vec![read]).await;
+    let mut last = None;
+    let end = loop {
+        let frame = owner.response(corr).await.expect("the read completes");
+        if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
+            break end;
+        }
+        last = frame.open::<rtk_proto::Deliver>().ok().or(last);
+    };
+    let last = last.expect("the commit");
+    assert_eq!((last.annotation.statement.seq, end.through), (at, at));
+    assert!(!last.mls.is_empty());
     open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
     let denied = bob.call(&swap(bob_id, owner_id, 2, 2)).await;
     assert_eq!(refused(&denied), Outcome::PolicyDenied);
@@ -2289,6 +2335,7 @@ async fn header_only(env: Env) {
             space: direct,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<SpaceCreated>(&reply).unwrap();
@@ -2526,11 +2573,17 @@ async fn push_apns(env: Env) {
         serde_json::json!({"aps":{"content-available":1},"broker":data_encoding::HEXLOWER.encode(broker.id.as_bytes())})
     );
     let ping = rtk_broker::PushPing {
-        device: member_id.device,
+        device: (member_id.principal, member_id.device),
         platform: PushPlatform::Apns,
         broker: broker.id,
         at: now(),
     };
+    // Another owner registering and withdrawing the same local device ID
+    // must leave the member's real provider registration intact.
+    let other = (owner_id.principal, member_id.device);
+    push.register(other, PushPlatform::Apns, device_token.as_bytes())
+        .unwrap();
+    push.withdraw(other, PushPlatform::Apns);
     private_file(&path, &[b'x'; 8193]);
     let reader = push.clone();
     std::thread::spawn(move || {
@@ -2758,7 +2811,8 @@ async fn key_rotation(env: Env) {
             rotating
         };
     let sign = |device, old: &rtk_crypto::SigningKey| {
-        rtk_identity::DeviceKeyRotation::sign(device, old, next.verifying_key(), now()).unwrap()
+        rtk_identity::DeviceKeyRotation::sign(alice_id.principal, device, old, &next, now())
+            .unwrap()
     };
     let own = sign(alice_id.device, &alice_id.key);
     for (rotation, certificate, refusal) in [

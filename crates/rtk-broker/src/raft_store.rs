@@ -121,6 +121,33 @@ fn io(error: impl std::fmt::Display) -> StorageError<NodeId> {
 }
 
 impl Storage {
+    /// A possibly stale replica suffices to skip work still leased elsewhere.
+    pub(crate) async fn available(
+        &self,
+        scopes: std::collections::BTreeSet<rtk_proto::Scope>,
+        holder: rtk_proto::BrokerId,
+        now: rtk_types::Timestamp,
+    ) -> crate::error::BrokerResult<std::collections::BTreeSet<rtk_proto::Scope>> {
+        self.access(false, move |state| {
+            let mut available = std::collections::BTreeSet::new();
+            for scope in scopes {
+                let key =
+                    data_encoding::HEXLOWER.encode(&rtk_codec::to_vec(&scope).map_err(invalid)?);
+                if !state
+                    .machine
+                    .leases
+                    .get(&key)
+                    .is_some_and(|slot| slot.expires > now && slot.lease.holder != holder)
+                {
+                    available.insert(scope);
+                }
+            }
+            Ok(available)
+        })
+        .await
+        .map_err(|_| crate::error::BrokerError::refused(rtk_types::Outcome::TargetUnavailable))
+    }
+
     // OpenRaft prescribes this error type; preserving the full pinned broker ID makes it large.
     #[allow(clippy::result_large_err)]
     pub(crate) async fn open(

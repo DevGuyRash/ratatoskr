@@ -116,6 +116,7 @@ async fn sdk_wss_batches_interoperate_with_the_real_broker_and_replays_are_refus
                         space,
                         epoch: 0,
                         policy: SpacePolicy::new_private(alice.principal),
+                        retention: None,
                     },
                 )
                 .unwrap(),
@@ -247,6 +248,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         .unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            home_nonce: None,
             principal_id: principal,
             kind: PrincipalKind::Agent,
             org: pki.org,
@@ -315,11 +317,13 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         space: SpaceId::from_bytes([50; 16]),
         epoch: 0,
         policy: SpacePolicy::new_private(principal),
+        retention: None,
     };
     let right = SpaceCreate {
         space: SpaceId::from_bytes([51; 16]),
         epoch: 0,
         policy: SpacePolicy::new_private(principal),
+        retention: None,
     };
     let (a, b) = tokio::join!(
         client.request::<_, SpaceCreated>(&left, WAIT),
@@ -343,6 +347,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         space: SpaceId::from_bytes([52; 16]),
         epoch: 0,
         policy: SpacePolicy::new_private(PrincipalId::from_bytes([53; 16])),
+        retention: None,
     };
     assert_eq!(
         client

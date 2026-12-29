@@ -145,6 +145,7 @@ impl Pair {
             space: Some(self.space),
             link: None,
             note: "it is me".into(),
+            accept_disclosure: false,
             introduction: None,
         };
         // The space takes requests once Alice's daemon has published the key they are sealed to.
@@ -548,6 +549,16 @@ async fn a_call_is_forwarded_by_somebody_who_is_not_in_it() {
         calls.items.len() == 1
     })
     .await;
+    let inventory = completed(
+        pair.alice
+            .call::<ops::SpaceInventory>(&SpaceRequest { space: pair.space })
+            .await,
+    );
+    assert!(
+        inventory.exported_objects.contains("call forwarding"),
+        "{}",
+        inventory.exported_objects
+    );
     // Before he joins, his inbox tells him who will see him connect.
     let told = format!("started a call that {} forwards", forwarder::OPERATOR);
     until("Bob is told who forwards it", || async {
@@ -947,6 +958,47 @@ fn copy_state(from: &std::path::Path, to: &std::path::Path) {
     }
 }
 
+/// §3.9. The shipped custodian has one operator-run verifier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bootstrap_verifier_names_the_unavailable_guarantees() {
+    let pair = pair().await;
+    let parameter = rtk_types::Param::VQuorum;
+    let report = completed(
+        pair.alice
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Bound(parameter),
+                diagram: false,
+            })
+            .await,
+    );
+    let ids = report
+        .bounds
+        .iter()
+        .map(|bound| {
+            assert_eq!(bound.parameter, Some(parameter));
+            bound.condition.split_once(" — ").unwrap().0
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let answer = completed(
+        pair.alice
+            .call::<ops::SecurityAnswer>(&SecurityQuestion::Guarantee {
+                space: pair.space,
+                guarantee: None,
+            })
+            .await,
+    );
+    let rtk_labels::TypedAnswer::Guarantee(answer) = answer.answer() else {
+        panic!("expected guarantee answer")
+    };
+    let expected = ["secrets-budgets", "secrets-opacity-veiled"];
+    assert_eq!(ids, expected.into());
+    for id in expected {
+        let line = answer.guarantees.iter().find(|line| line.id == id).unwrap();
+        assert_eq!(line.in_force, Some(false));
+        assert_eq!(line.conditions["bound:v-quorum"], Some(false));
+    }
+}
+
 /// What happened while a daemon was off reaches the person when it is on again: that a message of
 /// theirs arrived (PRD §9.2), and that they were removed from the space, by whom (§4.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1075,6 +1127,18 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
             Outcome::DurablyQueued
         );
         pair.reads(&pair.alice, "an answer").await;
+        for viewer in [&pair.alice, &pair.bob] {
+            let view = pair.view(viewer).await;
+            for (principal, device) in pair.people {
+                let member = view
+                    .member_classes
+                    .iter()
+                    .find(|row| row.device == device)
+                    .unwrap();
+                assert_eq!(member.principal, principal);
+                assert_eq!(member.endpoint_reach, rtk_types::ReachClass::R3);
+            }
+        }
     }
 }
 

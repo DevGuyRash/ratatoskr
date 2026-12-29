@@ -32,6 +32,13 @@ pub const REVOKE: &str = "link.revoke";
 /// the reply is a [`LinkRevoked`].
 pub const INVALIDATE: &str = "link.invalidate";
 
+/// End-only operations remain available after withdrawal (§23.4). These
+/// still require the ordinary signed request and the broker's owner checks.
+pub fn ends_serving(cap: &str, op: &str) -> bool {
+    matches!(cap, "link.l0" | "link.l1" | "link.l2" | "link.l3")
+        && matches!(op, REVOKE | INVALIDATE)
+}
+
 /// The capability a frame about a link of `level` travels under.
 pub fn capability(level: LinkLevel) -> &'static str {
     match level {

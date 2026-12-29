@@ -217,6 +217,38 @@ impl SealedCode {
 #[cfg(any(unix, windows))]
 #[derive(Subcommand)]
 enum OrgRootStep {
+    /// Create the operator key whose public half goes in the org's operators list.
+    OperatorKey {
+        #[arg(long)]
+        key_dir: PathBuf,
+    },
+    /// Invite a person to enroll a first device. Give the private file only to that person.
+    Invite {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// List current members and devices as an organization operator.
+    Members {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+    },
+    /// End a membership, or revoke just one device, at the local authority service.
+    Revoke {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        #[arg(long)]
+        device: Option<rtk_types::DeviceId>,
+    },
     /// Make an org root, or with `--signer` one of the org's signer keys, in a directory of its
     /// own, and print its public key.
     Create {
@@ -227,8 +259,13 @@ enum OrgRootStep {
     },
     /// Certify a new org's identity authority, described as JSON, and print the org's trust.
     Certify {
-        #[arg(long)]
-        key_dir: PathBuf,
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        /// Pin the first signer set of a stopped founder.
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        #[command(flatten)]
+        signers: NextSigners,
     },
     /// Certify the identity authority for another year. The root stays, and nobody pins anything
     /// again. Give what it prints to `install`.
@@ -240,11 +277,14 @@ enum OrgRootStep {
     /// Make the next root and sign the change with the present one.
     Rotate {
         /// The present root's directory.
-        #[arg(long)]
-        key_dir: PathBuf,
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
         /// The next root's directory.
-        #[arg(long)]
-        new_key_dir: PathBuf,
+        #[arg(long, required_unless_present = "state_dir")]
+        new_key_dir: Option<PathBuf>,
+        /// A stopped founder keeps both keys locally.
+        #[arg(long, conflicts_with_all = ["key_dir", "new_key_dir"])]
+        state_dir: Option<PathBuf>,
         #[command(flatten)]
         signers: NextSigners,
     },
@@ -278,6 +318,17 @@ enum OrgRootStep {
         /// every space for good, and would need a new identity to come back.
         #[arg(long, requires = "state_dir")]
         without: Vec<rtk_types::PrincipalId>,
+        /// Retain this suspect transfer of identity or controllers. Repeat for each decision.
+        #[arg(
+            long,
+            requires = "state_dir",
+            conflicts_with = "resume",
+            value_name = "PRINCIPAL:POSITION"
+        )]
+        keep_decision: Vec<String>,
+        /// Recover the committed replacement pin without making another root.
+        #[arg(long, requires = "state_dir", conflicts_with = "without")]
+        resume: bool,
         #[command(flatten)]
         signers: NextSigners,
     },
@@ -417,14 +468,74 @@ enum RemoteStep {
         #[arg(long)]
         code: String,
     },
+    /// At the infrastructure authority, sign a verified placement proposal.
+    Endorse {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        daemon_controller: String,
+        #[arg(long)]
+        custodian_controller: String,
+    },
+    /// Install the signed declaration and print the answer to carry to the daemon.
+    Place {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        owner: String,
+    },
     /// On the agent's machine: use the custodian whose answer is on the input, from the daemon's
     /// next start.
     Connect {
         #[arg(long)]
         state_dir: PathBuf,
+        /// Independent authority public key. Without it an unsigned pairing stays SC-3.
+        #[arg(long)]
+        owner: Option<String>,
         /// The code the answer was printed with.
         #[arg(long)]
         code: String,
+    },
+    /// On the custodian host, compare and pin the recovery code's public backup key.
+    BackupKey {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    /// On a fresh custodian host, stage a local backup before init.
+    Restore {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        backup: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// After stopping the remote service, end the admitted daemon's access.
+    Disconnect {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// On the custodian machine, pin the organization and log for recipient checks.
+    Trust {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        connection: PathBuf,
+        #[arg(long)]
+        fingerprint: String,
+    },
+    /// On the custodian machine, replace the signed partner list and restart to apply.
+    Partners {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        partner_orgs: PathBuf,
     },
     /// On the custodian's machine: serve the use API.
     Serve {
@@ -717,10 +828,41 @@ enum Command {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    Verifier,
+    /// Pin a signed initial V set from stdin before custody first starts.
+    #[cfg(any(unix, windows))]
+    VerifierInit(VerifierArgs),
+    /// Print the public key for a single-transition log. Supply its origin on stdin.
+    #[cfg(any(unix, windows))]
+    VerifierLogKey(VerifierArgs),
+    /// Freeze, witness and adopt the successor plan from stdin, or resume that handover.
+    #[cfg(any(unix, windows))]
+    VerifierChange(VerifierArgs),
+    /// Check the active V set with a fresh signed challenge.
+    #[cfg(any(unix, windows))]
+    VerifierCheck(VerifierArgs),
+    /// Install a dedicated HTTPS verifier from a JSON declaration on stdin.
+    #[cfg(any(unix, windows))]
+    VerifierInstall {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Serve the installed verifier.
+    Verifier {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Install, upgrade or remove the Linux system install as root, or stage its files for
     /// review (§17.5). Options left out of an upgrade keep what is installed.
     Install(Box<InstallArgs>),
+}
+#[cfg(any(unix, windows))]
+#[derive(clap::Args)]
+struct VerifierArgs {
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Use the gateway custodian state directory and key layout.
+    #[arg(long)]
+    gateway: bool,
 }
 #[derive(clap::Args)]
 struct InstallArgs {
@@ -948,10 +1090,7 @@ fn execute(cli: Cli) -> Result<()> {
                 DeviceStep::Enroll {
                     state_dir,
                     invitation,
-                } => {
-                    let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
-                    rtkd_core::first_device::enroll(&state_dir, &invitation).await
-                }
+                } => rtkd_core::first_device::enroll_from_file(&state_dir, &invitation).await,
                 DeviceStep::CheckCode { key } => rtkd_core::recovery::check_code(&key).await,
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1032,17 +1171,54 @@ fn execute(cli: Cli) -> Result<()> {
             use rtkd_core::org_root;
             let which = |what| Error::refused(Outcome::Malformed, what);
             match step {
+                OrgRootStep::Invite {
+                    state_dir,
+                    key_dir,
+                    out,
+                } => rtkd_core::org_operator::invite(&state_dir, &key_dir, &out).await,
+                OrgRootStep::Members { state_dir, key_dir } => {
+                    rtkd_core::org_operator::members(&state_dir, &key_dir).await
+                }
+                OrgRootStep::OperatorKey { key_dir } => rtkd_core::org_operator::create(&key_dir),
+                OrgRootStep::Revoke {
+                    state_dir,
+                    key_dir,
+                    principal,
+                    device,
+                } => rtkd_core::org_operator::revoke(&state_dir, &key_dir, principal, device).await,
                 OrgRootStep::Create { key_dir, signer } => org_root::create(&key_dir, signer),
-                OrgRootStep::Certify { key_dir } => org_root::certify(&key_dir).await,
+                OrgRootStep::Certify {
+                    key_dir,
+                    state_dir,
+                    signers,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _)
+                        if signers.signers.is_empty() && signers.threshold.is_none() =>
+                    {
+                        org_root::certify(&keys).await
+                    }
+                    (_, Some(state)) => {
+                        rtkd_core::founded_root::certify(&state, signers.keys()?, signers.threshold)
+                            .await
+                    }
+                    _ => Err(which("--key-dir with JSON or --state-dir with signers")),
+                },
                 OrgRootStep::Renew { key_dir } => org_root::renew(&key_dir).await,
                 OrgRootStep::Rotate {
                     key_dir,
                     new_key_dir,
+                    state_dir,
                     signers,
-                } => {
-                    org_root::rotate(&key_dir, &new_key_dir, signers.keys()?, signers.threshold)
-                        .await
-                }
+                } => match (state_dir, key_dir, new_key_dir) {
+                    (Some(state), _, _) => {
+                        rtkd_core::founded_root::rotate(&state, signers.keys()?, signers.threshold)
+                            .await
+                    }
+                    (_, Some(keys), Some(next)) => {
+                        org_root::rotate(&keys, &next, signers.keys()?, signers.threshold).await
+                    }
+                    _ => Err(which("--state-dir or both key directories")),
+                },
                 OrgRootStep::Sign { key_dir } => org_root::cosign(&key_dir).await,
                 OrgRootStep::Compromise {
                     key_dir,
@@ -1062,12 +1238,17 @@ fn execute(cli: Cli) -> Result<()> {
                     new_key_dir,
                     state_dir,
                     without,
+                    keep_decision,
                     signers,
+                    resume,
                 } => match (new_key_dir, state_dir) {
+                    (_, Some(state)) if resume => rtkd_core::founded_root::resume(&state).await,
                     (Some(keys), _) => {
                         org_root::replace(&keys, signers.keys()?, signers.threshold).await
                     }
-                    (None, Some(state)) => rtkd_core::founded_root::replace(&state, &without).await,
+                    (None, Some(state)) => {
+                        rtkd_core::founded_root::replace(&state, &without, &keep_decision).await
+                    }
                     (None, None) => Err(which("--new-key-dir or --state-dir")),
                 },
                 OrgRootStep::Install { state_dir, anchor } => {
@@ -1231,6 +1412,43 @@ fn execute(cli: Cli) -> Result<()> {
         Command::StartService { state_dir } => {
             let service = rtkd_core::user_service::UserService::new(&state_dir)?;
             runtime()?.block_on(service.start())
+        }
+        #[cfg(any(unix, windows))]
+        Command::VerifierInit(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::initialize(
+                &args.state_dir,
+                args.gateway,
+                verifier_input()?,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
+        Command::VerifierLogKey(args) => verifier_output(rtkd_core::roles::verifiers::log_key(
+            &args.state_dir,
+            args.gateway,
+            verifier_input()?,
+        )?),
+        #[cfg(any(unix, windows))]
+        Command::VerifierChange(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::change(
+                &args.state_dir,
+                args.gateway,
+                verifier_input()?,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
+        Command::VerifierCheck(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::check(
+                &args.state_dir,
+                args.gateway,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
+        Command::VerifierInstall { state_dir } => verifier_output(
+            rtkd_core::roles::verifiers::install(&state_dir, verifier_input()?)?,
+        ),
+        #[cfg(any(unix, windows))]
+        Command::Verifier { state_dir } => {
+            runtime()?.block_on(rtkd_core::roles::verifiers::serve(&state_dir))
         }
         #[cfg(any(unix, windows))]
         Command::VerifierKey { state_dir } => {
@@ -1639,12 +1857,32 @@ fn execute(cli: Cli) -> Result<()> {
             Outcome::CapabilityAbsent,
             "extension process isolation construction",
         )),
-        Command::Authority | Command::Witness { .. } | Command::Verifier => Err(Error::refused(
+        #[cfg(not(any(unix, windows)))]
+        Command::Verifier { .. } => Err(Error::refused(Outcome::CapabilityAbsent, "verifier")),
+        Command::Authority | Command::Witness { .. } => Err(Error::refused(
             Outcome::TargetUnavailable,
             "role requires authenticated deployment configuration",
         )),
     }
 }
+#[cfg(any(unix, windows))]
+fn verifier_input() -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(1_048_577)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        return Err(Error::refused(Outcome::Overloaded, "verifier installation"));
+    }
+    Ok(bytes)
+}
+#[cfg(any(unix, windows))]
+fn verifier_output(report: serde_json::Value) -> Result<()> {
+    serde_json::to_writer(std::io::stdout().lock(), &report)
+        .map_err(|_| Error::refused(Outcome::Failed, "verifier report"))
+}
+
 fn daemon_config(state_dir: &std::path::Path) -> Result<rtkd_core::config::DaemonConfig> {
     let path = state_dir.join("daemon.toml");
     if path.try_exists()? {
@@ -1822,7 +2060,40 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
         RemoteStep::Status { state_dir } => remote_host::status(&state_dir),
         RemoteStep::Request { state_dir } => remote_host::request(&state_dir),
         RemoteStep::Admit { state_dir, code } => remote_host::admit(&state_dir, &code).await,
-        RemoteStep::Connect { state_dir, code } => remote_host::connect(&state_dir, &code).await,
+        RemoteStep::Endorse {
+            state_dir,
+            code,
+            daemon_controller,
+            custodian_controller,
+        } => {
+            remote_host::endorse(&state_dir, &code, [daemon_controller, custodian_controller]).await
+        }
+        RemoteStep::Place { state_dir, owner } => remote_host::place(&state_dir, &owner).await,
+        RemoteStep::Connect {
+            state_dir,
+            code,
+            owner,
+        } => remote_host::connect(&state_dir, &code, owner.as_deref()).await,
+        RemoteStep::BackupKey {
+            state_dir,
+            file,
+            name,
+        } => remote_host::backup_key(&state_dir, &file, &name),
+        RemoteStep::Restore {
+            state_dir,
+            backup,
+            key_file,
+        } => remote_host::restore(&state_dir, &backup, &key_file),
+        RemoteStep::Disconnect { state_dir } => remote_host::disconnect(&state_dir),
+        RemoteStep::Partners {
+            state_dir,
+            partner_orgs,
+        } => remote_host::partners(&state_dir, &partner_orgs),
+        RemoteStep::Trust {
+            state_dir,
+            connection,
+            fingerprint,
+        } => remote_host::trust(&state_dir, &connection, &fingerprint),
         RemoteStep::Serve { state_dir } => {
             remote_host::serve(&state_dir, async {
                 let _ = shutdown_signal().await;
@@ -2017,6 +2288,11 @@ async fn run(
     // authority calls are refused, with the typed reason where it is known, and the supervisor
     // restarts a failed role with backoff.
     let mut plan = SupervisorPlan::user(std::env::current_exe()?);
+    for child in &mut plan.children {
+        if child.role == ProcessRole::Custodian {
+            child.required = false;
+        }
+    }
     if remote.is_some() || installed.is_some() {
         plan.children
             .retain(|child| child.role != ProcessRole::Custodian);
@@ -2055,7 +2331,7 @@ async fn run(
     let supervisor = if plan.children.is_empty() {
         None
     } else {
-        Some(Supervisor::start_in(
+        Some(Supervisor::start_for(
             plan,
             RestartPolicy {
                 start_timeout: rtkd_core::supervisor::START_PATIENCE,
@@ -2063,6 +2339,7 @@ async fn run(
             },
             Arc::new(rtk_env::SystemClock),
             state_dir.clone(),
+            bridge.is_some(),
         )?)
     };
     let supervised = |role: ProcessRole| match &supervisor {
@@ -2070,7 +2347,6 @@ async fn run(
         None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
     };
     let result = async {
-        let mut veiled_unavailable = false;
         let (custodian_peer, mut peers) = match &remote {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             None if installed.is_some() => {
@@ -2078,30 +2354,20 @@ async fn run(
                     unreachable!("an installed custodian")
                 };
                 let peer = rtkd_core::custody::CustodianPeer::Service(peer.clone());
-                // Its unit started first; without it nothing here can serve (§17.5).
-                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
-                    veiled_unavailable = true;
-                }
+                // Its unit started first. Without it, or with somebody else on its socket, an
+                // installed service does not serve (§17.5): the service manager starts it again.
+                peer.describe().await?;
                 (peer, Vec::new())
             }
             None => {
-                let mut custodian = supervised(ProcessRole::Custodian)?;
-                custodian.wait_running().await?;
+                let custodian = supervised(ProcessRole::Custodian)?;
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
-                // Veiled use is reported unavailable, with the custodian's reason, where this
-                // host constructs no T-CELL (§7.11). Most people's machines construct none, so the
-                // default log says it only when a secret is refused for it.
-                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(%reason, "veiled use is unavailable");
-                    veiled_unavailable = true;
-                }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
             }
             #[cfg(feature = "remote-custodian")]
             Some(remote) => (
                 rtkd_core::custody::CustodianPeer::Remote(Arc::new(
-                    rtkd_core::custody::RemoteCustodian::connect(remote).await?,
+                    rtkd_core::custody::RemoteCustodian::configured(remote.clone()),
                 )),
                 Vec::new(),
             ),
@@ -2122,7 +2388,6 @@ async fn run(
         );
         // Without a separated custodian; `current_classes` adds what one earns now. No cell runs
         // beside a remote one (§7.11 T-CELL).
-        let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         let (changes, _) = tokio::sync::watch::channel(0);
         let config_store = rtkd_core::config::ConfigStore::open(
             state_dir.join("daemon.toml"),
@@ -2151,6 +2416,9 @@ async fn run(
         };
         rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
+        let lifecycle = rtkd_core::ops::daemon::Lifecycle::default();
+        let veiled_unavailable = lifecycle.prepare_custody(&custodian_peer, &endpoint).await;
+        let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         if rtk_env::JsonLinesSink::requested() {
             let sink = rtk_env::JsonLinesSink::create_run(&state_dir.join("endpoint-decisions.jsonl"), |path| rtk_crypto::private_fs::create(path))?;
             endpoint.endpoint().trace_decisions(Arc::new(sink));
@@ -2262,7 +2530,7 @@ async fn run(
             tokens: tokens.clone(),
             agents,
             caller: None,
-            lifecycle: Default::default(),
+            lifecycle,
         });
         context.agents.attach().await;
         context.resume_joins().await;
