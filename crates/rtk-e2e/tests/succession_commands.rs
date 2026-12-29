@@ -220,11 +220,12 @@ async fn check_installation_conflict(
     proof: rtk_broker::succession::Installed,
     key: &rtk_crypto::SigningKey,
 ) {
+    let source = proof.0.space;
     let signed = rtk_proto::Signed::sign(proof, key).unwrap();
     let proof = data_encoding::BASE64.encode(&rtk_codec::to_vec(&signed).unwrap());
     let rejected = recovery_step(
         person,
-        json!({"step":"decision","space":space,"proof":proof}),
+        json!({"step":"decision","space":source,"proof":proof}),
     )
     .await;
     assert_eq!(rejected["outcome"], "fenced", "{rejected}");
@@ -232,6 +233,11 @@ async fn check_installation_conflict(
     let status = done(person, &["space", "recovery", space]).await;
     assert_eq!(
         status["contradiction"]["fault"]["party"], "broker",
+        "{status}"
+    );
+    assert_eq!(
+        status["contradiction"]["fault"]["broker"],
+        data_encoding::HEXLOWER.encode(rtk_proto::BrokerId::from_key(&key.verifying_key()).as_bytes()),
         "{status}"
     );
     let stopped = recovery_step(person, json!({"step":"propose","space":space,"members":[]})).await;
@@ -1656,6 +1662,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
     let space_name = space.to_string();
     let name = space_name.as_str();
     let (state, config, _) = replacement_config(&env, &remote);
+    let writer = (!team).then(|| test_replacement(&state));
     let config = config.to_str().unwrap();
     let (_, candidate) = a
         .cli(&["operator", "succession", "--config", config], None)
@@ -2673,6 +2680,16 @@ async fn fresh_journey(env: Env, loss: Loss) {
                 .1["reply"]["status"],
             "completed"
         );
+    }
+    if let Some(writer) = writer {
+        let saved = recovery_step(&b, json!({"step":"decision","space":name})).await;
+        let text = saved["result"]["handovers"][0]["text"].as_str().unwrap();
+        let bytes = data_encoding::BASE64.decode(text.as_bytes()).unwrap();
+        let signed: rtk_proto::Signed<rtk_broker::succession::Installed> =
+            rtk_codec::from_slice(&bytes).unwrap();
+        let mut proof = signed.verify(&writer.verifying_key()).unwrap().clone();
+        proof.0.anchor.hash[0] ^= 1;
+        check_installation_conflict(&mut b, dest, proof, &writer).await;
     }
     if different {
         let query = rtk_api::dto::AuthorityRequest {
