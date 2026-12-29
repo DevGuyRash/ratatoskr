@@ -125,6 +125,8 @@ pub fn evaluate(
 /// Use `Denial::from_consent` to discard decision and manifest before reporting a denial.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConsentView {
+    /// These obligations hold even when no consent rule is published.
+    pub non_waivable: &'static str,
     principal: PrincipalId,
     action: ConsentAction,
     outcome: Option<Outcome>,
@@ -182,6 +184,7 @@ impl ConsentView {
             _ => (None, None),
         };
         Self {
+            non_waivable: "Consent can only restrict what others may do. It cannot veto andon, cancellation, revocation, removal or safety notices from space:admin. These protect members and stop unsafe work. The audit and envelope duties disclosed before joining are conditions of membership. To leave, use `rtk space leave SPACE`. If already removed, you need not leave again.",
             principal,
             action,
             outcome,

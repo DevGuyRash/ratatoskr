@@ -156,6 +156,8 @@ With `rtk consent broker-filter`, the broker learns the rules you select. Contac
 
 ### Leaving a space
 
+`rtk explain consent PRINCIPAL` explains which duties remain even if contact is denied. A block cannot veto an emergency stop, cancellation, revocation, removal, an administrator’s safety notice or the audit and envelope obligations declared before joining. You can leave. If already removed, no further request is needed.
+
 `rtk space leave SPACE` stops local work immediately. While a member must still commit the removal, `rtk space get SPACE` shows `pending_leaves` with a deadline and an `overdue` flag. The default window is one hour from submission. Set `leave_window_minutes` in the space template policy to a value from 1 to 1440. The first deadline stands across retries. An online peer can commit the removal without administrative rights. If overdue, ask a member to reconnect. A deadline cannot remove a member while every peer is offline.
 
 ### Stop sending when a space changes

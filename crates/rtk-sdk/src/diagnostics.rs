@@ -191,7 +191,20 @@ impl Endpoint {
                     Item::JoinRequest(crate::join_flow::explain_request(ctx, id)?)
                 }
                 Target::Consent(principal) => {
-                    let mut selected = None;
+                    // Membership can have ended in every space. The caller can still
+                    // ask about their own duties without learning a former peer's rules.
+                    let mut selected = if principal == me {
+                        Some(Item::Consent(rtk_explain::consent::ConsentView::evaluate(
+                            me,
+                            None,
+                            ctx.now,
+                            rtk_proto::ConsentAction::Contact,
+                            &Default::default(),
+                            ctx.identity()?.credential.statement.kind,
+                        )))
+                    } else {
+                        None
+                    };
                     for (_, record) in ctx.tx.scan::<crate::space::SpaceRecord>(kind::SPACE, &[])? {
                         if !record.policy.holds_at(me, "read", ctx.now)
                             || !crate::space::info(ctx, record.space)?
