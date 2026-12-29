@@ -2090,11 +2090,18 @@ async fn conflicts(
     seq: rtk_types::Seq,
     expected: rtk_types::HeaderDigest,
 ) -> rtk_store::StoreResult<bool> {
-    let Some(bytes) = tx.ciphertext(seq).await? else {
-        return Ok(false);
-    };
-    let item = crate::wire::LogRecord::decode(&bytes).map_err(store_invalid)?;
-    Ok(item.digest().map_err(store_invalid)? != expected)
+    if let Some(bytes) = tx.ciphertext(seq).await? {
+        let item = crate::wire::LogRecord::decode(&bytes).map_err(store_invalid)?;
+        return Ok(item.digest().map_err(store_invalid)? != expected);
+    }
+    // A burn leaves no content. Its delivery record still names the message.
+    let history = tx
+        .get_sequenced(StateTable::Registers, crate::delivery_outcome::key(seq))
+        .await?
+        .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
+        .transpose()
+        .map_err(store_invalid)?;
+    Ok(history.is_some_and(|held| held.burned && held.target.header_digest != expected))
 }
 
 /// Close the space at `seq` if another history's item already stands there (§19).
