@@ -821,8 +821,8 @@ pub(super) async fn confirm(
         TypedDecision::AcknowledgeEvidenceGap(decision) => Some(decision.space),
         TypedDecision::AcknowledgeRegression(decision) => decision.space,
         TypedDecision::Reinitialize(decision) => Some(decision.plan.source),
-        TypedDecision::FreshAppointment(plan) | TypedDecision::FreshMembership(plan) => {
-            if matches!(&decision, TypedDecision::FreshMembership(_)) {
+        TypedDecision::FreshAppointment(plan) | TypedDecision::FreshMembership(plan, _) => {
+            if matches!(&decision, TypedDecision::FreshMembership(..)) {
                 endpoint
                     .confirm_membership(proposal.id, confirmation.clone())
                     .await

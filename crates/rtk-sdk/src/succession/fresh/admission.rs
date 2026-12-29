@@ -550,7 +550,11 @@ fn activate(
     let header = plan
         .initial_header(&policy, &ready.remaining)
         .map_err(super::refused)?;
-    let mut old = space::load(ctx.tx, source)?;
+    // The signed opening and checked inspection authorize discarding
+    // this device's pending commit before disabling the source MLS group.
+    ctx.recovery_start = Some(source);
+    crate::outbox::retire_sends(ctx, source)?;
+    ctx.recovery_start = Some(dest);
     let held = crate::andon::held(ctx.tx, source)?;
 
     ctx.tx.put(
@@ -565,8 +569,7 @@ fn activate(
     )?;
     crate::burn_sync::retire(ctx.tx, source)?;
     ctx.tx.put(RETIRED, source.as_bytes(), &dest)?;
-    old.state = crate::SpaceState::Closed;
-    space::store(ctx.tx, &old)?;
+    crate::space_close::finish(ctx, source)?;
     rtk_env::failpoint!("succession.endpoint_closed").map_err(|_| Outcome::Fenced)?;
     ctx.tx
         .put(crate::join::BROKER_POLICY, dest.as_bytes(), &header)?;

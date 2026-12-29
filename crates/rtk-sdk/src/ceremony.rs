@@ -80,7 +80,7 @@ pub enum TypedDecision {
     Reinitialize(crate::ReinitializationDecision),
     /// Appoint a fresh destination. Each member still has to join separately.
     FreshAppointment(rtk_broker::succession::fresh::Plan),
-    FreshMembership(rtk_broker::succession::fresh::Plan),
+    FreshMembership(rtk_broker::succession::fresh::Plan, u64),
     /// CER-7c. Appoint a replacement at the verified tip (§18.4).
     Succession {
         previous: rtk_proto::BrokerId,
@@ -188,7 +188,7 @@ impl TypedDecision {
             TypedDecision::IntroductionAccept(_) => CeremonyClass::IntroductionAccept,
             TypedDecision::AcknowledgeContradiction(_)
             | TypedDecision::Reinitialize(_)
-            | TypedDecision::FreshMembership(_)
+            | TypedDecision::FreshMembership(..)
             | TypedDecision::FreshAppointment(_)
             | TypedDecision::Succession { .. } => CeremonyClass::AcknowledgeContradiction,
             TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
@@ -600,7 +600,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 intro.sender, intro.space
             ));
         }
-        TypedDecision::FreshAppointment(plan) | TypedDecision::FreshMembership(plan) => {
+        TypedDecision::FreshAppointment(plan) | TypedDecision::FreshMembership(plan, _) => {
             let at = plan.statement.anchor.seq.0;
             let members = plan
                 .members
@@ -635,7 +635,9 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str("The new space starts private, by invitation only. The creator stays the same. The organizer may bring each named device into this group exactly once. This gives no continuing right to invite. No organizer gains rights. The approval threshold, retention, role limits and expiry dates stay in force. The new space drops old grants, export exceptions, automatic admission, public listings, invitations, report recipients and successor lists. Old links and drop boxes stay with the old space.\n");
             text.push_str("Entering the new space abandons any unanswered membership change or key renewal in the old space.\n");
             text.push_str("The old server can never take the conversation back. The operator can close the old space and open the agreed destination. Each person needs a new admission. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
-            if matches!(decision, TypedDecision::FreshMembership(_)) {
+            if let TypedDecision::FreshMembership(_, pending) = decision {
+                let noun = if *pending == 1 { "send" } else { "sends" };
+                text.push_str(&format!("This device has {pending} pending {noun} in the old space. On entry, messages that never left it will be reported as not sent. Delivery of unanswered sends will be reported as unknown. Nothing queued here will move to the new space. "));
                 let eligible = plan
                     .eligible
                     .iter()

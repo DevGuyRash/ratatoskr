@@ -106,7 +106,7 @@ pub(crate) fn apply(
     }
     let space = header.statement.space;
     let annotated = crate::sequencer::verify_item(ctx, annotation)?;
-    let mut record = space::load(ctx.tx, space)?;
+    let record = space::load(ctx.tx, space)?;
     if record.state == SpaceState::Removed || load(ctx.tx, space)?.is_some() {
         return Ok(());
     }
@@ -124,9 +124,14 @@ pub(crate) fn apply(
         },
     )?;
     outbox::cancel_space_sends(ctx, space)?;
-    record = space::load(ctx.tx, space)?;
-    // A conflict stays visible: closing the space does not settle it (§7.7).
-    if record.state != SpaceState::Contradicted {
+    finish(ctx, space)
+}
+
+/// Both a sequenced close and a verified fresh opening end calls and
+/// disable further sends. Only a verified succession can archive a fork.
+pub(crate) fn finish(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let mut record = space::load(ctx.tx, space)?;
+    if record.state != SpaceState::Contradicted || crate::succession::retired(ctx.tx, space)? {
         record.state = SpaceState::Closed;
         space::store(ctx.tx, &record)?;
     }

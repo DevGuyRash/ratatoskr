@@ -2853,6 +2853,21 @@ pub(crate) fn cancel_space_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     Ok(())
 }
 
+/// A fresh opening ends retries. Its verified inspection excluded any
+/// pending MLS commit. Other sends may have reached the discarded tail.
+pub(crate) fn retire_sends(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    cancel_unsent(ctx, space)?;
+    for mut entry in entries(ctx.tx, space)?.into_iter().rev() {
+        if matches!(entry.kind, EntryKind::Commit(_)) {
+            cancel(ctx, entry)?;
+        } else if entry.waits() {
+            entry.state = EntryState::Failed(Outcome::OutcomeUnknown { reason: None });
+            store(ctx.tx, &entry)?;
+        }
+    }
+    Ok(())
+}
+
 /// Cancel what surely was not sequenced in `space`. What may have been stays, with everything
 /// signed before it: whatever this device signs next follows it, or the members would find two of
 /// its messages in one place of its chain (§6.3).

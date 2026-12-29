@@ -689,6 +689,13 @@ fn verify_agreements(ctx: &mut Ctx<'_>, plan: &Plan, agreements: &[Agreement]) -
     Ok(())
 }
 
+fn pending_sends(ctx: &Ctx<'_>, space: SpaceId) -> Result<u64> {
+    Ok(crate::outbox::entries(ctx.tx, space)?
+        .iter()
+        .filter(|e| e.waits() && matches!(e.kind, crate::outbox::EntryKind::Message))
+        .count() as u64)
+}
+
 fn request_agreement(
     ctx: &mut Ctx<'_>,
     draft: &FreshDraft,
@@ -705,7 +712,7 @@ fn request_agreement(
     }
     let (id, _) = ceremony::require_once(
         ctx,
-        TypedDecision::FreshMembership(plan.clone()),
+        TypedDecision::FreshMembership(plan.clone(), pending_sends(ctx, plan.statement.space)?),
         INSPECTION_LIFETIME,
     )?;
     ctx.tx.put(JOIN_REVIEW, id.as_bytes(), draft)?;
@@ -774,7 +781,8 @@ impl Endpoint {
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let pending = ceremony::pending(ctx.tx, id)?.ok_or(Outcome::CeremonyRequired)?;
-            let TypedDecision::FreshMembership(wanted) = ceremony::decision(&pending)? else {
+            let TypedDecision::FreshMembership(wanted, count) = ceremony::decision(&pending)?
+            else {
                 return Err(Outcome::HeaderMismatch.into());
             };
             let plan = if let Some(receipt) = renewal(ctx.tx, wanted.destination)? {
@@ -790,7 +798,7 @@ impl Endpoint {
                 fresh(ctx, &draft.offer.statement)?;
                 plan
             };
-            if plan != wanted {
+            if plan != wanted || count != pending_sends(ctx, plan.statement.space)? {
                 return Err(Outcome::HeaderMismatch.into());
             }
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;
