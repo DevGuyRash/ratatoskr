@@ -2260,10 +2260,6 @@ where
         ),
     };
     let handoff = frame.is::<wire::BridgeHandoffRead>();
-    let private_lookup = matches!(
-        frame.op.as_str(),
-        "endpoint.feeds" | "burn.sync" | wire::ops::BRIDGE_GET
-    );
     let mut held = Held {
         visibility: &visibility,
         abroad: partners
@@ -2315,7 +2311,7 @@ where
             {
                 // A nonmember can still have an invitation. An incomplete scan cannot
                 // withdraw a question that the controller is deciding.
-                Err(if (stranger || private_lookup) && !partners && !handoff {
+                Err(if stranger && !partners && !handoff {
                     BrokerError::not_found()
                 } else {
                     BrokerError::refused(Outcome::TargetUnavailable)
