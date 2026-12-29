@@ -119,7 +119,7 @@ impl PasteDraft {
             PublicLinkUrl::new(self.fragment.origin().clone(), self.plan.declaration().link)?;
         let url = self.fragment.share(public.as_str())?;
         let live = self.plan.activate(ledger, key, now)?;
-        let row = NewLink::new(live, Some(self.ciphertext), None)?;
+        let row = NewLink::view(live, self.ciphertext, linkbox::ViewKind::Paste)?;
         Ok(CreatedPaste {
             message: self.message,
             row,

@@ -1748,7 +1748,7 @@ impl CreationSystem<'_> {
                             ctx.rng,
                         )
                         .map_err(mapped)?;
-                        rtk_links::machine::NewLink::new(active, Some(ciphertext), None)
+                        rtk_links::machine::NewLink::view(active, ciphertext, kind)
                             .map_err(mapped)?
                     }
                 };

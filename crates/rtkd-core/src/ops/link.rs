@@ -1077,9 +1077,9 @@ async fn open(
     let url = holder_url(endpoint, context, input.link, input.credential_transfer).await?;
     let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
     let network = network_for(endpoint, &url).await?;
-    let opened = endpoint
+    let snapshot = endpoint
         .endpoint()
-        .open_link(
+        .open_snapshot(
             &url,
             passphrase,
             operation == OperationId::LinkRedeem,
@@ -1087,13 +1087,6 @@ async fn open(
         )
         .await
         .map_err(domain)?;
-    if opened.view_kind() != Some(rtk_links::linkbox::ViewKind::Snapshot) {
-        return Err(Error::refused(
-            Outcome::TargetMismatch,
-            "the link holds pasted bytes or a drop box, not messages",
-        ));
-    }
-    let snapshot = rtk_links::snapshot::Snapshot::decode(opened.content()).map_err(domain)?;
     let items = snapshot
         .messages
         .into_iter()

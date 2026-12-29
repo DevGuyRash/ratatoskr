@@ -657,6 +657,9 @@ impl IpClass {
 /// Serializable broker data; L3 plaintext and every fragment are structurally absent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkRecord {
+    /// Signed at creation so the service can reject message-only reads before redemption.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) view_kind: Option<crate::linkbox::ViewKind>,
     pub(crate) declaration: Declaration,
     pub(crate) state: State,
     pub(crate) ciphertext: Option<Vec<u8>>,
@@ -699,6 +702,24 @@ impl NewLink {
             return Err(Error::denied());
         }
         Self::construct(link, ciphertext, credential.map(|c| c.0))
+    }
+    pub fn view(
+        link: LedgeredLink,
+        ciphertext: Vec<u8>,
+        kind: crate::linkbox::ViewKind,
+    ) -> Result<Self> {
+        let mut row = Self::new(link, Some(ciphertext), None)?;
+        row.set_view_kind(kind)?;
+        Ok(row)
+    }
+    pub(crate) fn set_view_kind(&mut self, kind: crate::linkbox::ViewKind) -> Result<()> {
+        if self.declaration.verb != LinkVerb::View
+            || !matches!(self.declaration.level, LinkLevel::L1 | LinkLevel::L2)
+        {
+            return Err(Error::denied());
+        }
+        self.0.view_kind = Some(kind);
+        Ok(())
     }
     pub fn dropbox(link: LedgeredLink, descriptor: crate::dropbox::SealedDropBox) -> Result<Self> {
         if link.0.verb != LinkVerb::Post
@@ -746,6 +767,7 @@ impl NewLink {
             crate::linkbox::bounded_age(boxed)?;
         }
         Ok(Self(LinkRecord {
+            view_kind: None,
             declaration: link.0,
             state: State::Live,
             ciphertext_digest: ciphertext.as_ref().map(|b| sha256(b)),

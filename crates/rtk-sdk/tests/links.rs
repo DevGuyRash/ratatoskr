@@ -518,6 +518,33 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_reader_can_open_a_snapshot_and_redeem_one_exactly_once() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    for mode in [
+        rtk_links::RetrievalMode::Repeatable,
+        rtk_links::RetrievalMode::Once,
+    ] {
+        let made = made(&world, LinkLevel::L1, mode, None).await;
+        let once = mode == rtk_links::RetrievalMode::Once;
+        let snapshot = endpoint
+            .open_snapshot(&made.url, None, once, &world.holder())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].message, made.message);
+        if once {
+            let error = endpoint
+                .open_snapshot(&made.url, None, true, &world.holder())
+                .await
+                .unwrap_err();
+            assert_eq!(error.outcome(), Outcome::NotFound);
+        }
+    }
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_withdrawn_link_can_still_be_ended() {
     let world = world().await;
     let made = made(
