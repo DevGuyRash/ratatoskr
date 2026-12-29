@@ -2196,15 +2196,16 @@ async fn egress() {
     let view = r.prove(&view).await;
     assert_eq!(view.state, WebhookState::Verified);
     // Every member is told who receives their words, not only that a webhook does.
-    let declared = completed(
+    let inventory = completed(
         r.bob
             .call::<ops::SpaceInventory>(&rtk_api::dto::SpaceRequest {
                 space: r.base.space,
             })
             .await
             .reply,
-    )
-    .declared_destinations;
+    );
+    assert!(inventory.exported_objects.contains("1 live egress webhook"));
+    let declared = inventory.declared_destinations;
     assert!(
         declared.contains("Acme Operations") && declared.contains("Acme Cloud"),
         "{declared}"

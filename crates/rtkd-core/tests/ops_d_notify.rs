@@ -286,6 +286,19 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
     other.cadence = DigestCadence::Hourly;
     let hourly = completed(api.call::<ops::NotifyAdd>(&other).await);
     assert_ne!(hourly.registration, registration.registration);
+    let schedules = async || {
+        let held = runtime
+            .endpoint()
+            .space_inventories(space)
+            .await
+            .unwrap()
+            .exported;
+        let count = |map: &std::collections::BTreeMap<String, usize>| {
+            map.get("notify registration").copied().unwrap_or_default()
+        };
+        (count(&held.live), count(&held.revoked))
+    };
+    assert_eq!(schedules().await, (2, 0));
     completed(
         api.call::<ops::NotifyRemove>(&RegistrationRequest {
             registration: registration.registration,
@@ -297,6 +310,7 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         vec![hourly.clone()]
     );
     let active = runtime.endpoint().gateway_inventories(space).await.unwrap();
+    assert_eq!(schedules().await, (1, 1));
     assert_eq!(
         active
             .iter()
@@ -310,6 +324,7 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         registration: hourly.registration,
     };
     let committed = completed(api.call::<ops::NotifyRemove>(&remove).await);
+    assert_eq!(schedules().await, (0, 2));
     assert!(committed.seq.0 > 0);
     let after = runtime.endpoint().gateway_inventories(space).await.unwrap();
     assert_eq!(
