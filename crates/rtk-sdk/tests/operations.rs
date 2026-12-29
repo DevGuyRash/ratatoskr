@@ -1278,6 +1278,69 @@ async fn locators_carry_no_content_resolve_only_for_members_and_survive_rotation
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reactions_inherit_deadlines_and_burning_the_latest_clears_the_count() {
+    use rtk_types::BurnTrigger;
+    let p = Pair::direct(193).await;
+    let mut compose = Compose::new(
+        p.space,
+        p.thread,
+        Payload::Text(TextPayload {
+            text: "temporary".into(),
+            supersedes: None,
+        }),
+    );
+    let reads = BurnTrigger::AfterNReads { n: 3 };
+    let after = DurationMs::from_hours(1);
+    compose.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([reads, BurnTrigger::AfterDuration { after }]),
+        hide_until_floor: false,
+    });
+    let id = p.alice.endpoint.send(compose).await.unwrap();
+    let target = p.delivered(&p.alice, id, &p.bob).await;
+    let at = p
+        .alice
+        .endpoint
+        .history_entry(target)
+        .await
+        .unwrap()
+        .unwrap()
+        .at
+        .saturating_add(after);
+    let mut copies = Vec::new();
+    for _ in 0..2 {
+        let id = p
+            .bob
+            .endpoint
+            .react(target, p.thread, ReactionToken::Seen)
+            .await
+            .unwrap();
+        let sent = p.delivered(&p.bob, id, &p.alice).await;
+        let trace = p.alice.endpoint.message_trace(sent).await.unwrap();
+        assert!(trace.burn.triggers.triggers().contains(&reads));
+        assert!(
+            trace
+                .burn
+                .triggers
+                .triggers()
+                .contains(&BurnTrigger::AtTime { at })
+        );
+        copies.push(sent);
+    }
+    for (copy, count) in copies.into_iter().zip([1, 0]) {
+        p.alice.endpoint.burn_local(copy).await.unwrap();
+        assert_eq!(
+            p.alice
+                .endpoint
+                .reactions(target, ReactionToken::Seen)
+                .await
+                .unwrap(),
+            count
+        );
+    }
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mentions_reactions_and_approvals_carry_no_authority() {
     let p = Pair::direct(193).await;
     let stranger = PrincipalId::from_bytes([0x42; 16]);
