@@ -1154,6 +1154,13 @@ async fn explain_endpoint(
         _ => return Err(Error::refused(Outcome::NotFound, "explain target")),
     };
     let trace = endpoint.message_trace(message).await.map_err(domain)?;
+    let lineage = match request_target {
+        Some(request) => endpoint
+            .request_diagnostic_lineage(message.space, request)
+            .await
+            .map_err(domain)?,
+        None => Vec::new(),
+    };
     let ExecutionEvidence {
         cached,
         attempts: attempt_records,
@@ -1330,6 +1337,9 @@ async fn explain_endpoint(
         rtk_api::dto::ExplainResult {
             unknown: {
                 let mut missing = Vec::new();
+                if trace.generation.0 == 0 || lineage.iter().any(|entry| entry.3.0 == 0) {
+                    missing.push("authority generation at sequencing".into());
+                }
                 if trace.roles.is_none() {
                     missing.push("role version at sequencing".into());
                 }
@@ -1349,6 +1359,12 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                if !lineage.is_empty() {
+                    let roles = lineage.iter().map(|(request,_,_,_,roles)| {
+                        serde_json::json!({"request":request,"roles":roles})
+                    }).collect::<Vec<_>>();
+                    detail["delegation_roles"] = Value::Array(roles);
+                }
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
@@ -1397,25 +1413,18 @@ async fn explain_endpoint(
                         .map_err(|_| Error::malformed("burn tombstone"))
                 })
                 .collect::<Result<_>>()?,
-            delegations: if let Some(request) = request_target {
-                endpoint
-                    .request_diagnostic_lineage(message.space, request)
-                    .await
-                    .map_err(domain)?
-                    .into_iter()
-                    .map(|(request, principal, role_version, generation)| {
-                        rtk_api::dto::DelegationTrace {
-                            request,
-                            principal,
-                            role_version,
-                            generation,
-                        }
-                    })
-                    .collect()
-            } else {
-                vec![]
-            },
-            generation: Some(trace.generation),
+            delegations: lineage
+                .into_iter()
+                .map(|(request, principal, role_version, generation, _)| {
+                    rtk_api::dto::DelegationTrace {
+                        request,
+                        principal,
+                        role_version,
+                        generation,
+                    }
+                })
+                .collect(),
+            generation: (trace.generation.0 != 0).then_some(trace.generation),
             role_version: trace.role_version(),
             registration: None,
             secret: None,

@@ -507,7 +507,11 @@ async fn charge(t: &Team, capability: CapabilityRef) -> (MessageRef, RequestId) 
     charge_under(t, capability, None).await
 }
 
-async fn charge_under(t: &Team, capability: CapabilityRef, parent: Option<RequestId>) -> (MessageRef, RequestId) {
+async fn charge_under(
+    t: &Team,
+    capability: CapabilityRef,
+    parent: Option<RequestId>,
+) -> (MessageRef, RequestId) {
     let (id, request) = t
         .alice
         .endpoint
@@ -608,11 +612,37 @@ async fn replacement_authority_fences_old_tokens_and_grants_but_in_flight_work_c
     assert!(late.is_err(), "an old-generation token starts no new work");
     let (fresh, child) = charge_under(&t, token(&t).await, Some(stopped_id)).await;
     tool(&t, fresh).await.unwrap();
-    let lineage = t.bob.endpoint.request_diagnostic_lineage(t.space, child).await.unwrap();
+    let lineage = t
+        .bob
+        .endpoint
+        .request_diagnostic_lineage(t.space, child)
+        .await
+        .unwrap();
     assert_eq!(lineage.len(), 1);
     assert_eq!((lineage[0].0, lineage[0].3), (stopped_id, Generation(1)));
-    assert_eq!(t.bob.endpoint.message_trace(fresh).await.unwrap().generation, Generation(2));
-    assert_eq!(tool(&t, stopped).await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    assert_eq!(lineage[0].2, Some(Generation(1)));
+    assert_eq!(
+        t.bob
+            .endpoint
+            .message_trace(fresh)
+            .await
+            .unwrap()
+            .role_version(),
+        Some(Generation(2))
+    );
+    assert_eq!(
+        t.bob
+            .endpoint
+            .message_trace(fresh)
+            .await
+            .unwrap()
+            .generation,
+        Generation(2)
+    );
+    assert_eq!(
+        tool(&t, stopped).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
     // A grant issued under the new generation counts.
     t.grant(&["call:join"], None).await.unwrap();
     t.bob_reaches("call:join", None, None).await;

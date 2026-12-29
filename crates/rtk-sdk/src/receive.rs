@@ -89,6 +89,9 @@ pub(crate) struct MessageRecord {
     /// Sender's live named roles before applying this position (§12.2, §21.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roles: Option<Vec<(String, rtk_types::Generation)>>,
+    /// Authority in force before this position, independent of sequencer succession.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_generation: Option<rtk_types::Generation>,
 }
 
 fn sender_roles(
@@ -274,6 +277,7 @@ fn deny(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: Some(step),
+            authority_generation: policy.map(crate::SpacePolicy::authority_generation),
             roles: policy
                 .map(|policy| sender_roles(policy, sender, annotation.statement.delivered_at)),
         },
@@ -2222,6 +2226,7 @@ fn header_only(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: None,
+            authority_generation: None,
             roles: None,
         },
     )?;
@@ -2362,6 +2367,7 @@ fn settle_own(
                 let identity = ctx.identity()?;
                 let principal = identity.certificate.statement.principal;
                 let at = sequenced.statement.delivered_at;
+                let current = space::find(ctx.tx, message.space)?;
                 ctx.tx.put(
                     kind::MESSAGE,
                     &key,
@@ -2375,8 +2381,10 @@ fn settle_own(
                         received_at: ctx.now,
                         superseded_by: None,
                         refused_at: None,
-                        roles: space::find(ctx.tx, message.space)?
-                            .map(|record| sender_roles(&record.policy, principal, at)),
+                        authority_generation: current
+                            .as_ref()
+                            .map(|record| record.policy.authority_generation()),
+                        roles: current.map(|record| sender_roles(&record.policy, principal, at)),
                     },
                 )?;
             }
@@ -2471,6 +2479,7 @@ pub(crate) fn accept_entry(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    authority_generation: None,
                     roles: None,
                 },
             )?;
@@ -2499,6 +2508,7 @@ pub(crate) fn accept_entry(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    authority_generation: Some(record.policy.authority_generation()),
                     roles: Some(sender_roles(
                         &record.policy,
                         identity.certificate.statement.principal,
@@ -2802,6 +2812,7 @@ fn foreign_delivery(
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
+                    authority_generation: None,
                     roles: None,
                 },
             )?;
@@ -3128,6 +3139,7 @@ fn take_opened(
                     sender: sender.principal,
                     sender_certificate: Some(sender.clone()),
                     status: MessageStatus::Withheld,
+                    authority_generation: Some(record.policy.authority_generation()),
                     received_at: ctx.now,
                     superseded_by: None,
                     refused_at: None,
@@ -3254,6 +3266,7 @@ fn take_opened(
             received_at: ctx.now,
             superseded_by: None,
             refused_at: None,
+            authority_generation: (!history_only).then(|| record.policy.authority_generation()),
             roles: (!history_only).then(|| {
                 sender_roles(
                     &record.policy,
