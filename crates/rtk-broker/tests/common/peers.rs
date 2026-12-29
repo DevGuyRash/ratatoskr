@@ -433,6 +433,21 @@ impl FakePeer {
         Some(peer)
     }
 
+    pub async fn expect_resume(&mut self, within: Duration) {
+        let frame = tokio::time::timeout(within, self.ws.next())
+            .await
+            .expect("resume deadline")
+            .unwrap()
+            .unwrap();
+        let Message::Binary(bytes) = frame else {
+            panic!("expected a binary resume")
+        };
+        assert!(matches!(
+            PeerMessage::decode(&bytes).unwrap(),
+            PeerMessage::AuthorityResume { .. }
+        ));
+    }
+
     /// Observe an actual disconnect, distinguishing it from a quiet socket.
     pub async fn expect_reset(&mut self, within: Duration) {
         tokio::time::timeout(within, async {

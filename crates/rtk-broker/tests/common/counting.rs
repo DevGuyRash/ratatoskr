@@ -105,6 +105,7 @@ pub struct Counting<S> {
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     begin_stall: Arc<Mutex<Option<ScopeStall>>>,
+    slow_keys: Arc<Mutex<Vec<DedupKey>>>,
     state_stall: Arc<Mutex<Option<(DedupKey, ScopeStall)>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
     begin_waiters: Arc<Mutex<Vec<Scope>>>,
@@ -137,6 +138,7 @@ impl<S> Counting<S> {
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             begin_stall: Arc::default(),
+            slow_keys: Arc::default(),
             state_stall: Arc::default(),
             register_failure: Arc::default(),
             begin_waiters: Arc::default(),
@@ -348,6 +350,22 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.begin_stall, scope)
+    }
+
+    pub fn delay_single_read(&self, key: DedupKey) {
+        self.slow_keys.lock().unwrap().push(key);
+    }
+
+    async fn pause_state(&self, scope: Scope, keys: &[DedupKey]) {
+        let stall = self
+            .state_stall
+            .lock()
+            .unwrap()
+            .take_if(|(held, pending)| keys.contains(held) && pending.scope == scope);
+        if let Some((_, stall)) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
     }
 
     /// Pause before the next read of what `scope` keeps under `key`.
@@ -817,16 +835,21 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         scope: Scope,
         key: DedupKey,
     ) -> StoreResult<Option<Vec<u8>>> {
-        let stall = self
-            .state_stall
-            .lock()
-            .unwrap()
-            .take_if(|(held, pending)| *held == key && pending.scope == scope);
-        if let Some((_, stall)) = stall {
-            let _ = stall.observed.send(());
-            let _ = stall.released.await;
+        self.pause_state(scope, &[key]).await;
+        if self.slow_keys.lock().unwrap().contains(&key) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         self.inner.state(kind, scope, key).await
+    }
+
+    async fn states(
+        &self,
+        kind: JournalKind,
+        scope: Scope,
+        keys: &[DedupKey],
+    ) -> StoreResult<Vec<Option<Vec<u8>>>> {
+        self.pause_state(scope, keys).await;
+        self.inner.states(kind, scope, keys).await
     }
 }
 

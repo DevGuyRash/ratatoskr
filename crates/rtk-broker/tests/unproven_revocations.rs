@@ -2343,6 +2343,52 @@ async fn full_pages(excluded: bool) {
     first.stop().await;
 }
 
+fn checkpoint_key(partner: &Partner, scope: Scope) -> DedupKey {
+    let mut input = Vec::new();
+    let peer = BrokerId::from_key(&partner.pin.key);
+    for part in [
+        b"ratatoskr.federation.replay-checkpoint-v2".as_slice(),
+        partner.site.id().as_bytes(),
+        peer.as_bytes(),
+        &rtk_codec::to_vec(&partner.pin.orgs).unwrap(),
+    ] {
+        rtk_codec::write_bytes(&mut input, part);
+    }
+    let id = rtk_codec::to_vec(&(rtk_crypto::sha256(&input), scope)).unwrap();
+    place("replay-position", &id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_resume_with_many_principals() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let settings = FederationSettings {
+        listen: partner.site.address(),
+        identity: partner.site.cert.identity(),
+        peers: vec![partner.pin.clone()],
+    };
+    let options = partner.options(&env, partner.org.anchor.clone());
+    let (broker, primary, _) = counting::start_with(&env, options, Some(settings)).await;
+    for _ in 0..12 {
+        let (scope, _) = withdraw(&env, &broker).await;
+        primary.delay_single_read(checkpoint_key(&partner, scope));
+    }
+    let mut peer = FakePeer::before_resume(
+        &partner.site,
+        &partner.ca,
+        &partner.cert,
+        partner.key.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    peer.expect_resume(Duration::from_secs(10)).await;
+    drop(peer);
+    broker.stop().await;
+}
+
 #[derive(Clone, Copy)]
 enum Stall {
     Checkpoint,
@@ -2393,18 +2439,7 @@ async fn replay_after(stall: Stall) {
     let mut gate = None;
     let blocked = match stall {
         Stall::Checkpoint => {
-            let mut input = Vec::new();
-            let peer = BrokerId::from_key(&partner.pin.key);
-            for part in [
-                b"ratatoskr.federation.replay-checkpoint-v2".as_slice(),
-                partner.site.id().as_bytes(),
-                peer.as_bytes(),
-                &rtk_codec::to_vec(&partner.pin.orgs).unwrap(),
-            ] {
-                rtk_codec::write_bytes(&mut input, part);
-            }
-            let id = rtk_codec::to_vec(&(rtk_crypto::sha256(&input), scope)).unwrap();
-            Some(primary.hold_next_state(Scope::Deployment, place("replay-position", &id)))
+            Some(primary.hold_next_state(Scope::Deployment, checkpoint_key(&partner, scope)))
         }
         Stall::Cursor => {
             gate = Some(primary.hold_revocations().await);
