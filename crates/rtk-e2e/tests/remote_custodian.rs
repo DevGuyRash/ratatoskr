@@ -114,7 +114,7 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
 
     // ---- On another machine ----
     let machine = tokio::task::block_in_place(|| remote::Machine::start(&rtkd, BEHIND));
-    assert_eq!(machine.status["states"], "SC-1", "{}", machine.status);
+    assert_eq!(machine.status["states"], "SC-3", "{}", machine.status);
     let state = rtk_testkit::private_tempdir().unwrap();
     provision(&desk, state.path());
     let connected = tokio::task::block_in_place(|| machine.connect(&rtkd, state.path()));
@@ -213,7 +213,7 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
     remote::write_proof(&rtkd);
 }
 
-/// PRD §7.11. Only the machine marks are simulated. The daemon, both CLI invocations,
+/// PRD §7.11. The machine marks and separate operators are simulated. The daemon, both CLI invocations,
 /// TLS gate, local ingest, separate confirmation and signing adapter all run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_entry_at_the_remote_custodian() {
@@ -248,14 +248,8 @@ async fn local_entry_at_the_remote_custodian() {
     drop(desk.daemon.process.take());
     let state = desk.daemon.state.path();
     let directory = rtk_testkit::private_tempdir().unwrap();
-    let (home, port, answer) = tokio::task::block_in_place(|| {
-        remote::provision(
-            &rtkd,
-            &std::env::current_exe().unwrap(),
-            directory.path(),
-            state,
-        )
-    });
+    let (home, port, answer, owner) =
+        tokio::task::block_in_place(|| remote::placed(&rtkd, directory.path(), state));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = home.clone();
     let serving = tokio::spawn(async move {
@@ -278,7 +272,13 @@ async fn local_entry_at_the_remote_custodian() {
     let connected = tokio::task::block_in_place(|| {
         remote::step(
             &rtkd,
-            &["connect", "--code", answer["code"].as_str().unwrap()],
+            &[
+                "connect",
+                "--owner",
+                &owner,
+                "--code",
+                answer["code"].as_str().unwrap(),
+            ],
             state,
             answer["handover"].as_str(),
         )
@@ -401,4 +401,44 @@ async fn local_entry_at_the_remote_custodian() {
     );
     stop.send(()).unwrap();
     serving.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_outage_retries_remote_files_without_local_fallback() {
+    let rtkd = support::binary("rtkd", "rtkd").await;
+    let home = rtk_testkit::private_tempdir().unwrap();
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let (_serving, connected) =
+        tokio::task::block_in_place(|| remote::beside(&rtkd, home.path(), state.path()));
+    assert_eq!(connected["reached"], true);
+    let certificate = state.path().join("remote-custodian/authority.der");
+    let unavailable = home.path().join("unavailable.der");
+    std::fs::rename(&certificate, &unavailable).unwrap();
+    let daemon = Daemon::resume_binary(state, rtkd).await;
+    let (_, report) = daemon.cli(&["doctor"], None).await;
+    assert!(report["reply"]["result"]["secrets_unavailable"].is_string());
+    completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    std::fs::rename(unavailable, certificate).unwrap();
+    eventually("the configured custodian answers again", async || {
+        let status = completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await);
+        assert!(!status.running.contains(&DaemonRole::Custodian));
+        if let Some(why) = status.secrets_unavailable {
+            return Err(json!(why));
+        }
+        completed(
+            daemon
+                .call::<ops::CustodianGet>(&CustodianKeyRequest::default())
+                .await,
+        );
+        Ok(())
+    })
+    .await;
+    assert!(!daemon.state.path().join("custodian").exists());
 }

@@ -46,12 +46,21 @@ bin/rtkd remote-custodian init --state-dir $state --url "$(cat url)" --address 1
   --conformance records/conformance.rce > status.part
 mv status.part status
 until [ -e request ]; do sleep 0.1; done
-bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > answer.part
+bin/rtkd remote-custodian trust --state-dir "$state" --connection recipients.toml --fingerprint "$(cat fingerprint)" > trusted
+bin/rtkd remote-custodian admit --state-dir $state --code "$(cat code)" < request > proposal.part
+mv proposal.part proposal
+bin/rtkd remote-custodian status --state-dir "$state" > unsigned.part
+mv unsigned.part unsigned
+until [ -e endorsement ]; do sleep 0.1; done
+bin/rtkd remote-custodian place --state-dir "$state" --owner "$(cat owner)" < endorsement > answer.part
 mv answer.part answer
+bin/rtkd remote-custodian status --state-dir "$state" > placed.part
+mv placed.part placed
 bin/rtkd remote-custodian serve --state-dir $state &
 until [ -e stop ]; do kill -0 $!; keep_time; sleep 0.2; done
 kill $!
 wait $!
+bin/rtkd remote-custodian disconnect --state-dir "$state" > ended
 touch finished
 "#;
 
@@ -232,6 +241,10 @@ impl Machine {
     }
     /// Carry the daemon's request there and the answer back, each with its code.
     pub fn connect(&self, rtkd: &Path, state: &Path) -> Value {
+        // The test operator provisions the guest before handing it the daemon request.
+        let pins = recipient_pins(state);
+        std::fs::write(self.path("fingerprint"), pins.fingerprint().unwrap()).unwrap();
+        std::fs::write(self.path("recipients.toml"), pins.to_toml().unwrap()).unwrap();
         let request = step(rtkd, &["request"], state, None);
         std::fs::write(self.path("code"), request["code"].as_str().unwrap()).unwrap();
         std::fs::write(
@@ -240,13 +253,34 @@ impl Machine {
         )
         .unwrap();
         std::fs::rename(self.path("request.part"), self.path("request")).unwrap();
+        let proposal: Value = serde_json::from_slice(&self.wait("proposal")).unwrap();
+        let unsigned: Value = serde_json::from_slice(&self.wait("unsigned")).unwrap();
+        assert_eq!(unsigned["states"], "SC-3", "{unsigned}");
+        let endorsement = endorse(rtkd, &proposal);
+        let owner = endorsement["owner"].as_str().unwrap();
+        std::fs::write(self.path("owner"), owner).unwrap();
+        std::fs::write(
+            self.path("endorsement.part"),
+            endorsement["handover"].as_str().unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(self.path("endorsement.part"), self.path("endorsement")).unwrap();
         let answer: Value = serde_json::from_slice(&self.wait("answer")).unwrap();
+        let placed: Value = serde_json::from_slice(&self.wait("placed")).unwrap();
+        assert_eq!(placed["states"], "SC-1", "{placed}");
+        assert_eq!(placed["basis"], "declared");
         // The custodian starts to serve once it has answered.
         let deadline = Instant::now() + PATIENCE;
         loop {
             let connected = step(
                 rtkd,
-                &["connect", "--code", answer["code"].as_str().unwrap()],
+                &[
+                    "connect",
+                    "--owner",
+                    owner,
+                    "--code",
+                    answer["code"].as_str().unwrap(),
+                ],
                 state,
                 answer["handover"].as_str(),
             );
@@ -261,6 +295,9 @@ impl Machine {
     pub fn stop(mut self) {
         std::fs::write(self.path("stop"), b"").unwrap();
         let console = self.guest.take().unwrap().join().unwrap();
+        let ended: Value = serde_json::from_slice(&self.wait("ended")).unwrap();
+        assert_eq!(ended["states"], "SC-3");
+        assert_eq!(ended["daemon_admitted"], false);
         assert!(
             self.path("finished").exists(),
             "the custodian's machine: {}\n{console}",
@@ -278,7 +315,7 @@ impl Drop for Machine {
 }
 
 /// Register the build that will serve and admit this daemon.
-pub fn provision(
+fn provision(
     rtkd: &Path,
     executable: &Path,
     custodian: &Path,
@@ -318,9 +355,7 @@ pub fn provision(
         &home,
         None,
     );
-    if executable == rtkd {
-        assert_eq!(recorded["states"], "SC-1", "{recorded}");
-    }
+    assert_eq!(recorded["states"], "SC-3", "{recorded}");
     let request = step(rtkd, &["request"], state, None);
     let answer = step(
         rtkd,
@@ -329,4 +364,61 @@ pub fn provision(
         request["handover"].as_str(),
     );
     (home, port, answer)
+}
+
+fn recipient_pins(state: &Path) -> rtk_sdk::provision::Connection {
+    rtk_sdk::provision::Connection {
+        broker: rtk_codec::from_slice(&std::fs::read(state.join("remote-broker.rce")).unwrap())
+            .unwrap(),
+        kt: rtk_codec::from_slice(&std::fs::read(state.join("kt-trust.rce")).unwrap()).unwrap(),
+        witness_routes: Default::default(),
+    }
+}
+fn endorse(rtkd: &Path, proposal: &Value) -> Value {
+    // Synthetic ownership for exercising the protocol. This guest is controlled by the test host.
+    let desk = rtk_testkit::private_tempdir().unwrap();
+    step(
+        rtkd,
+        &[
+            "endorse",
+            "--code",
+            proposal["code"].as_str().unwrap(),
+            "--daemon-controller",
+            "fixture-a",
+            "--custodian-controller",
+            "fixture-b",
+        ],
+        desk.path(),
+        proposal["handover"].as_str(),
+    )
+}
+
+/// Exercise the same independent placement and broker trust checks as the guest.
+pub fn placed(rtkd: &Path, custodian: &Path, state: &Path) -> (PathBuf, u16, Value, String) {
+    let (home, port, proposal) =
+        provision(rtkd, &std::env::current_exe().unwrap(), custodian, state);
+    let pins = recipient_pins(state);
+    let path = custodian.join("recipients.toml");
+    std::fs::write(&path, pins.to_toml().unwrap()).unwrap();
+    step(
+        rtkd,
+        &[
+            "trust",
+            "--connection",
+            path.to_str().unwrap(),
+            "--fingerprint",
+            &pins.fingerprint().unwrap(),
+        ],
+        &home,
+        None,
+    );
+    let endorsement = endorse(rtkd, &proposal);
+    let owner = endorsement["owner"].as_str().unwrap();
+    let answer = step(
+        rtkd,
+        &["place", "--owner", owner],
+        &home,
+        endorsement["handover"].as_str(),
+    );
+    (home, port, answer, owner.to_owned())
 }

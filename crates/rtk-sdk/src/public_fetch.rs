@@ -78,7 +78,19 @@ impl PublicFetcher {
                 Ok(())
             })?
             .await??;
-        Ok(client.send(request, limits, disclose).await?)
+        let lookup = request.destination.url().ends_with(crate::KT_LOOKUP_PATH);
+        let fetched = match client.send(request, limits, disclose).await {
+            Err(error) if lookup && error.response_status == Some(429) => {
+                return Err(crate::SdkError::LookupLimited(
+                    "The relay path reached its envelope limit before a KT answer was received.",
+                ));
+            }
+            result => result?,
+        };
+        if lookup {
+            crate::transparency::check_lookup_limit(&fetched.response)?;
+        }
+        Ok(fetched)
     }
 }
 

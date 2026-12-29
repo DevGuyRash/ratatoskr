@@ -51,7 +51,7 @@ pub(super) async fn answer(custodian: &Custodian, call: GateCall) -> GateAnswer 
             }
             GateAnswer::Activated(Box::new(
                 custodian
-                    .activate_named(
+                    .activate_delivery(
                         &creator,
                         handle,
                         &confirmation,
@@ -76,7 +76,7 @@ async fn reserve(custodian: &Custodian, plan: Plan) -> Result<RequestId> {
     }
     let now = custodian.now();
     let bundle = PolicyBundle::decode(&request.policy)?;
-    custodian.check_metadata(&plan.creator, request, &bundle)?;
+    custodian.check_request(&plan.creator, request, &bundle)?;
     let policy = bundle.policy;
     let key = custodian.identity().custodian_key;
     let owner = plan.creator.principal;

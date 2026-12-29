@@ -9,13 +9,9 @@ use rtk_api::{
 };
 use rtk_types::{LinkId, LinkLevel, SpaceId, ThreadId, Timestamp};
 
-/// The longest a join link works.
-const LONGEST: &str = "24h";
-
 #[derive(clap::Args, Debug)]
 pub struct Terms {
-    /// With `--link`: how long the link works, such as `30m` or `12h`. At most 24h, which is also
-    /// what it gets without this.
+    /// With `--link`: how long the link works, such as `30m` or `2d`. Defaults to 24h, at most 7d.
     #[arg(long, value_name = "TIME", requires = "link")]
     pub expires: Option<String>,
     /// With `--link`: how many may come in by it. One without this.
@@ -56,13 +52,23 @@ pub struct Told {
 
 /// The `link.create` of a link into `space`, or of an enrollment link that `space` knows of.
 pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceError> {
-    let lifetime = terms.expires.clone().unwrap_or_else(|| LONGEST.to_owned());
-    let length = crate::link::parse_expiry(&lifetime).ok_or(SurfaceError::Malformed)?;
-    if crate::link::parse_expiry(LONGEST).is_none_or(|longest| length > longest) {
-        return Err(SurfaceError::BoundViolated(
-            rtk_types::Param::TicketLifetime,
-        ));
-    }
+    use rtk_types::{
+        Param,
+        defaults::{TICKET_LIFETIME, Value},
+    };
+    let (lifetime, length) = match &terms.expires {
+        Some(text) => (
+            text.clone(),
+            crate::link::parse_expiry(text).ok_or(SurfaceError::Malformed)?,
+        ),
+        None => (
+            format!("{}h", TICKET_LIFETIME.as_millis() / 3_600_000),
+            TICKET_LIFETIME,
+        ),
+    };
+    Param::TicketLifetime
+        .check(Value::Duration(length))
+        .map_err(|_| SurfaceError::BoundViolated(Param::TicketLifetime))?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()

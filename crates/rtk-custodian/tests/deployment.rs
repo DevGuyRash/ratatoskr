@@ -59,6 +59,7 @@ async fn shared_register(store: Option<StoreConfig>) {
         first_env.now(),
     );
     p.recipients.push(Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: second.identity().custodian_key.into(),
@@ -108,6 +109,27 @@ async fn shared_register(store: Option<StoreConfig>) {
         .accept(payload, creator.facts(IngestOrigin::Import))
         .await
         .unwrap();
+    // Both names are public in the same policy. Each inventory shows only the
+    // recipient whose envelope this custodian actually holds.
+    for (local, here, elsewhere) in [(&first, AGENT, 3), (&second, 3, AGENT)] {
+        assert_eq!(
+            local.inventory(principal(here), None).await.unwrap()[0]
+                .0
+                .id(),
+            p.handle
+        );
+        assert!(
+            local
+                .inventory(principal(elsewhere), None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            local.explain(p.handle).await.unwrap().held_for,
+            principal(here)
+        );
+    }
     // An unchanged anchor is a cache hit. Temporarily make the records table
     // unavailable; public reads must need only the head row, on both backends.
     first.explain(p.handle).await.unwrap();
@@ -424,6 +446,7 @@ async fn concurrent_uses(store: Option<StoreConfig>) {
         first_env.now(),
     );
     p.recipients.push(Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: second.identity().custodian_key.into(),

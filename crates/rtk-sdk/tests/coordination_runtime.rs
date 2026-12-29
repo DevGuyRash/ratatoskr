@@ -537,10 +537,15 @@ async fn burned_summaries(prepared: bool) {
         let after = common::exported_messages(&member, space).await;
         assert!(after.is_empty(), "old suffix must not leave the endpoint");
     }
+    // Whoever got the exported copies may still submit them, until the log shows what took their place.
+    let until_settled = match prepared {
+        true => Outcome::OutcomeUnknown { reason: None },
+        false => Outcome::TargetBurned,
+    };
     for id in [draft, second] {
         assert_eq!(
             member.endpoint.outbox_status(id).await.unwrap(),
-            rtk_sdk::OutboxStatus::Failed(Outcome::TargetBurned)
+            rtk_sdk::OutboxStatus::Failed(until_settled.clone())
         );
     }
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
@@ -550,6 +555,12 @@ async fn burned_summaries(prepared: bool) {
     assert!(
         matches!(member.endpoint.visible_message(message).await.unwrap().payload,rtk_proto::Payload::Text(t) if t.text=="survives")
     );
+    for id in [draft, second] {
+        assert_eq!(
+            member.endpoint.outbox_status(id).await.unwrap(),
+            rtk_sdk::OutboxStatus::Failed(Outcome::TargetBurned)
+        );
+    }
     client.close().await;
     assert!(
         !member

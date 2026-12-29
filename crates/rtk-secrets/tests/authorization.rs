@@ -524,6 +524,7 @@ fn policy_verification_enforces_its_own_stricter_feed_window() {
 fn verified_policy_caller_must_match_the_passport_caller() {
     let mut p = policy();
     p.recipients.push(Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: CustodianId([1; 32]),
