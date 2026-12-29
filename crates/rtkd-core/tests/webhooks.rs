@@ -4116,7 +4116,7 @@ async fn provider_call() {
     use rtk_testkit::credential_api::{COMPLETION_TOKENS, CredentialApi, PROMPT_TOKENS};
     let _serial = SERIAL.lock().await;
     let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
-    r.grant(&["secret:use"]).await;
+    r.grant(&["secret:use", "spend"]).await;
     let key = data_encoding::HEXLOWER.encode(&random());
     let api = CredentialApi::start(&r.base.world.ca, key.as_bytes()).await;
     let origin = api.origin();
