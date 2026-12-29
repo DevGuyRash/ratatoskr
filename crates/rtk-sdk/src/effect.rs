@@ -468,7 +468,7 @@ struct AttemptLog {
     duplicates: u64,
     /// The evidence of earlier attempts is incomplete: never executed again until reconciled.
     evidence_gap: bool,
-    /// The reconciler's resolutions, in order.
+    /// Current resolutions for choosing the final decision about each attempt.
     resolutions: Vec<Signed<ReconciliationRecord>>,
 }
 
@@ -574,6 +574,46 @@ fn disclosed_space(object: Option<&DisclosedObject>, carrier: SpaceId) -> SpaceI
     }
 }
 
+/// §10.3. Restore the round that determines the outside key. A decision
+/// changes the key of the *next* attempt. Only the signed epoch orders
+/// these decisions across devices, never the recorder's clock or the ID.
+fn attempt_round(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    effect: EffectId,
+    classification: rtk_delivery::EffectClassification,
+    for_attempt: Option<AttemptId>,
+) -> Result<EffectMachine> {
+    let records = ctx
+        .tx
+        .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &log_key(space, request))?;
+    let mut epochs = Vec::new();
+    for (_, record) in records {
+        if record.statement.resolution != Resolution::ConfirmedNotDone {
+            continue;
+        }
+        let device = record.statement.reconciler;
+        let key = crate::evidence::historical_signer(ctx, device, &record)?;
+        epochs.push(EpochResolution {
+            record,
+            binding: SignerBinding { device, key },
+            decision: ReconcilerDecision::Authorized,
+        });
+    }
+    epochs.sort_by_key(|entry| entry.record.statement.next_attempt_epoch);
+    if let Some(attempt) = for_attempt
+        && let Some(index) = epochs
+            .iter()
+            .position(|entry| entry.record.statement.attempt_id == attempt)
+    {
+        epochs.truncate(index);
+    }
+    let mut machine = EffectMachine::new(effect, request, classification)?;
+    machine.restore_epochs(&epochs)?;
+    Ok(machine)
+}
+
 /// SDK-owned adapters verify the durable call state as well as the argument commitment;
 /// calling their public trait method directly cannot manufacture a journaled authorization.
 pub(crate) fn verify_local_permit(
@@ -618,12 +658,15 @@ pub(crate) fn verify_local_permit(
         return Err(Outcome::Fenced.into());
     }
     let secret = crate::request::effect_key(ctx.tx, permit.space, permit.request)?;
-    let epoch = log
-        .resolutions
-        .iter()
-        .filter(|r| r.statement.resolution == Resolution::ConfirmedNotDone)
-        .count() as u64;
-    if rtk_crypto::ext_key(&secret, &permit.effect, epoch) != permit.ext_key.0
+    let round = attempt_round(
+        ctx,
+        permit.space,
+        permit.request,
+        permit.effect,
+        classify_operation(None)?,
+        None,
+    )?;
+    if round.external_key(&secret) != permit.ext_key
         || rtk_crypto::args_commitment(&secret, op, args, target, &permit.effect)?
             != record.statement.args_commitment.0
     {
@@ -1241,19 +1284,10 @@ impl EffectRunner {
         log: &AttemptLog,
         classification: rtk_delivery::EffectClassification,
     ) -> Result<EffectMachine> {
-        let mut machine = EffectMachine::new(log.effect, log.request, classification)?;
-        let mut epochs = Vec::new();
-        for record in &log.resolutions {
-            if record.statement.resolution == Resolution::ConfirmedNotDone {
-                epochs.push(EpochResolution {
-                    record: record.clone(),
-                    binding: self.binding(record.statement.reconciler, record).await?,
-                    decision: ReconcilerDecision::Authorized,
-                });
-            }
-        }
-        machine.restore_epochs(&epochs)?;
-        Ok(machine)
+        let (space, request, effect) = (log.space, log.request, log.effect);
+        self.endpoint
+            .run(move |ctx| attempt_round(ctx, space, request, effect, classification, None))
+            .await
     }
 
     /// Run the effect of a held, claimed request, or resume it after a crash: the local attempt
@@ -1857,7 +1891,8 @@ impl EffectRunner {
             }
         }
         if changed {
-            log.resolutions.sort_by_key(|r| r.statement.time);
+            log.resolutions
+                .sort_by_key(|r| r.statement.next_attempt_epoch.unwrap_or(u64::MAX));
             self.save(log).await?;
         }
         Ok(())
@@ -2416,35 +2451,27 @@ impl EffectRunner {
             .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
             .await?;
         let attempt_id = attempt.unwrap_or(NO_ATTEMPT);
-        let previous: Vec<Signed<ReconciliationRecord>> = self
+        // The machine checks the record against the effect it resolves.
+        let descriptor = self.endpoint.inner.registry.resolve(&held.op);
+        let settings = self.endpoint.operational_defaults().await?;
+        let classification = classify_operation(Some(EffectDeclaration {
+            class: Some(descriptor.effect_class),
+            stance: descriptor.e3_stance,
+            duplicate_tolerant: descriptor.e3_stance == E3Stance::AtLeastOnce,
+            internal_transaction_dedup_fence: false,
+            synchronous_durability: false,
+            durable_external_keys: false,
+            external_lookup: false,
+            external_retention: DurationMs::ZERO,
+            retry_horizon: settings.retry_horizon,
+            redrive_horizon: settings.redrive_window,
+            clock_skew: settings.signature_freshness,
+        }))?;
+        let mut machine = self
             .endpoint
-            .run(move |ctx| {
-                ctx.tx
-                    .scan::<Signed<ReconciliationRecord>>(
-                        kind::RECONCILIATION,
-                        &log_key(space, request),
-                    )?
-                    .into_iter()
-                    .map(|(_, record)| {
-                        record
-                            .verify(
-                                &crate::receive::verdict(crate::evidence::historical_signer(
-                                    ctx,
-                                    record.statement.reconciler,
-                                    &record,
-                                ))?
-                                .map_err(|_| crate::store::corrupt("reconciliation signer"))?,
-                            )
-                            .map_err(|_| crate::store::corrupt("reconciliation record"))?;
-                        Ok(record)
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
+            .run(move |ctx| attempt_round(ctx, space, request, effect, classification, None))
             .await?;
-        let epoch = previous
-            .iter()
-            .filter(|r| r.statement.resolution == Resolution::ConfirmedNotDone)
-            .count() as u64;
+        let epoch = machine.attempt_epoch();
         let now = self.endpoint.now();
         let decided = ceremony
             .as_ref()
@@ -2463,37 +2490,6 @@ impl EffectRunner {
             },
             self.endpoint.keys().signing(),
         )?;
-        // The machine checks the record against the effect it resolves.
-        let descriptor = self.endpoint.inner.registry.resolve(&held.op);
-        let settings = self.endpoint.operational_defaults().await?;
-        let classification = classify_operation(Some(EffectDeclaration {
-            class: Some(descriptor.effect_class),
-            stance: descriptor.e3_stance,
-            duplicate_tolerant: descriptor.e3_stance == E3Stance::AtLeastOnce,
-            internal_transaction_dedup_fence: false,
-            synchronous_durability: false,
-            durable_external_keys: false,
-            external_lookup: false,
-            external_retention: DurationMs::ZERO,
-            retry_horizon: settings.retry_horizon,
-            redrive_horizon: settings.redrive_window,
-            clock_skew: settings.signature_freshness,
-        }))?;
-        let mut machine = EffectMachine::new(effect, request, classification)?;
-        let mut epochs = Vec::new();
-        for previous in previous
-            .iter()
-            .filter(|r| r.statement.resolution == Resolution::ConfirmedNotDone)
-        {
-            epochs.push(EpochResolution {
-                record: previous.clone(),
-                binding: self
-                    .binding(previous.statement.reconciler, previous)
-                    .await?,
-                decision: ReconcilerDecision::Authorized,
-            });
-        }
-        machine.restore_epochs(&epochs)?;
         let key = match self.effect_key(space, request).await {
             Ok(key) => key,
             // A burn took the request's content and with it the key of a further call, which a
@@ -2930,11 +2926,15 @@ fn deciding(log: &AttemptLog) -> Option<&Signed<ReconciliationRecord>> {
     let last_of = |attempt: AttemptId| {
         log.resolutions
             .iter()
-            .rfind(|resolution| resolution.statement.attempt_id == attempt)
+            .filter(|resolution| resolution.statement.attempt_id == attempt)
+            .max_by_key(|resolution| resolution.statement.time)
     };
     let own = match current {
         Some(attempt) => last_of(attempt),
-        None => log.resolutions.last(),
+        None => log
+            .resolutions
+            .last()
+            .and_then(|r| last_of(r.statement.attempt_id)),
     };
     // What this log itself saw happen needs nobody's word.
     let known = log
@@ -4186,7 +4186,7 @@ fn standing(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<EffectS
 }
 
 fn pending_reconciliation(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<bool>> {
-    if log.resolutions.last().is_some_and(|resolution| {
+    if log.resolutions.iter().any(|resolution| {
         log.record
             .as_ref()
             .is_none_or(|record| resolution.statement.attempt_id == record.statement.attempt_id)

@@ -474,18 +474,18 @@ impl EffectRunner {
         attempt: AttemptId,
     ) -> Result<Option<EffectPermit>> {
         let (space, request) = (log.space, log.request);
-        // Each `confirmed-not-done` before this attempt gave the effect a new key (§10.3). One
-        // about this attempt changes the key of the next.
-        let epoch = self
+        let effect = log.effect;
+        let round = self
             .endpoint
             .run(move |ctx| {
-                Ok(resolutions(ctx, space, request)?
-                    .iter()
-                    .filter(|record| {
-                        record.resolution == Resolution::ConfirmedNotDone
-                            && record.attempt_id != attempt
-                    })
-                    .count() as u64)
+                attempt_round(
+                    ctx,
+                    space,
+                    request,
+                    effect,
+                    classify_operation(None)?,
+                    Some(attempt),
+                )
             })
             .await?;
         let key = match self.effect_key(space, request).await {
@@ -494,7 +494,7 @@ impl EffectRunner {
             Err(SdkError::Outcome(Outcome::TargetBurned)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let ext_key = ExtKey(rtk_crypto::ext_key(&key, &log.effect, epoch));
+        let ext_key = round.external_key(&key);
         permit_of(log, ext_key).map(Some)
     }
 }
