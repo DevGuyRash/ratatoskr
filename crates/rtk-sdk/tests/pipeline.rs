@@ -130,6 +130,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     let header_template = header.clone();
     let body = SealedBody::new(
         Payload::Request(RequestPayload {
+            feedback_key: None,
             independently_reproducible_evidence: false,
             op: "send".into(),
             args: Vec::new(),
@@ -196,6 +197,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     };
     let mut body = SealedBody::new(
         Payload::Request(RequestPayload {
+            feedback_key: None,
             independently_reproducible_evidence: false,
             op: common::CHARGE_E2.into(),
             args: Vec::new(),
@@ -393,6 +395,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         space,
         info.main_thread,
         Payload::Request(RequestPayload {
+            feedback_key: None,
             op: "send".into(),
             args: args.clone(),
             deadline,
@@ -444,6 +447,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         };
         let body = SealedBody::new(
             Payload::Request(RequestPayload {
+                feedback_key: None,
                 op: "send".into(),
                 args: args.clone(),
                 deadline,
@@ -1054,6 +1058,25 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
         alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
     })
     .await;
+    assert!(
+        alice
+            .endpoint
+            .message_trace(message)
+            .await
+            .unwrap()
+            .refusal_rule
+            .is_none()
+    );
+    assert_eq!(
+        bob.endpoint
+            .message_trace(message)
+            .await
+            .unwrap()
+            .refusal_rule
+            .unwrap()
+            .subject,
+        alice.principal.to_string()
+    );
     // The bounce is a local signal that cites the refused message, and its sender sees it (§13.3).
     for endpoint in [&bob.endpoint, &alice.endpoint] {
         eventually(endpoint, || async {
@@ -1239,17 +1262,35 @@ async fn the_operators_operation_list_caps_a_blanket_dispatch_allow() {
     let mut next = common::consent::manifest(&agent).await;
     next.base_version = Some(next.version);
     next.version += 1;
-    next.rules.push(common::consent::rule(
+    let reveal = rtk_proto::ConsentRule::new(
         rtk_proto::ConsentSubject::Operation {
             name: "send".into(),
             principal: Some(sender.principal),
         },
         rtk_proto::ConsentAction::Dispatch,
         rtk_proto::ConsentDecision::Deny,
-    ));
+        None,
+        rtk_proto::ConsentScope::Global,
+        None,
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    next.rules.push(reveal.clone());
     agent.endpoint.narrow_consent(next).await.unwrap();
     let refused = typed_request(&sender, &agent, &a, space, "send", "send").await;
     assert!(agent.endpoint.inbox_entry(refused).await.unwrap().is_none());
+    eventually(&sender.endpoint, || async {
+        sender
+            .endpoint
+            .message_trace(refused)
+            .await
+            .unwrap()
+            .refusal_rule
+            == Some(rtk_policy::RuleRef::from_rule(&reveal))
+    })
+    .await;
     a.close().await;
     b.close().await;
 }

@@ -148,6 +148,8 @@ For agents, `operations` under `[consent]` in `daemon.toml` and the operations y
 
 To decline relays from a principal while still receiving direct offers, use `"action":"secrets"` and `"subject":{"secret":{"principal":"PRINCIPAL","relay":true}}`. You can combine this with `"sealed":true` for S2 (`false` for S1), a use `name`, and a `class` such as `"MRA-3"` or `"veiled"`. Each use must pass. For agents, contained S2 uses require the operator to list the sender in `contained_secrets_from`. The recipient checks both creator and relayer before accepting a relay.
 
+A request refused before dispatch reads `declined-by-recipient-policy` at the sender. To share which dispatch rule refused it, mark that rule `"reveal":true`. The sender’s `rtk explain message` then shows the rule reference under `published_reason`. The server forwards an encrypted reference. A refusal is advisory and carries no signature.
+
 With `rtk consent broker-filter`, the broker learns the rules you select. Contact rules and their rate limit apply to new introductions before delivery. Retrying an accepted introduction costs no extra slot. After one hour, your endpoint decides on its own again.
 
 ### Stop sending when a space changes

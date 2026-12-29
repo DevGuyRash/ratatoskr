@@ -308,3 +308,7 @@ Who may claim follows from the space's rights at that position. A device that we
 A generation-zero cancellation is the requester's instruction to stop. The lease at delivery decides whether the root closes immediately. While a claim stands, the sequencer and members retain a pending stop across admissions. Acknowledging the instruction keeps the input available. The holder's signed stop or decline closes it. A decline in that position records cancellation even if another executor would have been eligible.
 
 An appointment publishes only a salted commitment bound to the space, request and principal. The opening travels inside the sealed coordination control until the appointee accepts or resolves. At use the sequencer and readers recompute the latest commitment against the actual signer. They learn the appointment was exercised by that signer. No evidence, reasons or arguments are disclosed. The authority journal's signed force-close notice or the requester's signed cancellation of an ancestor can close work that has no separate completion message. A child that still has a claimant waits for its own stop.
+
+## Consent refusals (§12.9)
+
+A request refused on consent before a claim tells the sender `declined-by-recipient-policy` at either boundary, the executor keeps `declined-by-executor` and its local rule, and only a rule marked `reveal` sends its reference sealed to the requester, while an actual claim returned to the pool keeps `declined-by-executor` without a reason (§6.5), missing rights keep `policy-denied` and wake decisions follow §11.2.

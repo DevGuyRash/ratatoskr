@@ -10,6 +10,8 @@ pub struct RoleObservation {
 }
 
 pub struct MessageTrace {
+    /// Rule the recipient elected to disclose, never an authorization.
+    pub refusal_rule: Option<rtk_policy::RuleRef>,
     pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
     pub generation: Generation,
@@ -450,6 +452,15 @@ impl Endpoint {
                 })
                 .transpose()?;
             let trace = MessageTrace {
+                refusal_rule: if own {
+                    crate::request::published_rule(ctx, reference)?
+                } else {
+                    crate::request::disclosure(
+                        ctx.tx,
+                        &crate::store::seq_key(reference.space, reference.seq),
+                    )?
+                    .map(|(rule, _)| rule)
+                },
                 roles,
                 wake_outcome: if own {
                     crate::outbox::wake_outcome(

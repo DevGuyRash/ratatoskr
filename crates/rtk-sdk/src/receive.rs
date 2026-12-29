@@ -281,7 +281,7 @@ fn deny(
     Ok(DeliveryReport {
         message,
         receipts,
-        denial: Some(Denial { message, outcome }),
+        denial: Some(feedback(ctx.tx, message, outcome)?),
         expired_undelivered: false,
     })
 }
@@ -316,7 +316,23 @@ pub(crate) fn queue_feedback(
     outcome: Outcome,
 ) -> Result<()> {
     tx.put(kind::DENIAL_SENT, key, &())?;
-    tx.put(kind::DENIAL_OUT, key, &Denial { message, outcome })
+    tx.put(kind::DENIAL_OUT, key, &feedback(tx, message, outcome)?)
+}
+
+fn feedback(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -> Result<Denial> {
+    let mut denial = Denial {
+        message,
+        outcome,
+        sealed_rule: None,
+    };
+    if denial.outcome == Outcome::DeclinedByExecutor
+        || denial.outcome == Outcome::DeclinedByRecipientPolicy
+    {
+        denial.outcome = Outcome::DeclinedByRecipientPolicy;
+        denial.sealed_rule = crate::request::disclosure(tx, &seq_key(message.space, message.seq))?
+            .and_then(|(_, sealed)| sealed);
+    }
+    Ok(denial)
 }
 
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
@@ -559,8 +575,18 @@ fn apply_consent(
                 opened.annotation().statement.message_ref(),
             )
             .map_err(at_step(5))?;
-            if let Some(outcome) = result.sender_outcome(rtk_proto::ConsentAction::Dispatch) {
-                return Err(Rejection::Step(5, outcome));
+            if !result.is_allow() {
+                crate::request::refused(
+                    ctx,
+                    opened.annotation().statement.message_ref(),
+                    payload,
+                    &result,
+                    record,
+                    sender.principal,
+                    header.thread,
+                )
+                .map_err(Rejection::Local)?;
+                return Err(Rejection::Step(5, Outcome::DeclinedByExecutor));
             }
         }
         Payload::Secret(secret) => {

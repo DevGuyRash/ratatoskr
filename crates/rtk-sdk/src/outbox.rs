@@ -1099,6 +1099,9 @@ pub(crate) fn send_envelope(
 /// As [`queue`], for wake targets that were checked when they were named. The sequencer's answer
 /// names one that has left since.
 pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<OutboxId> {
+    if let Payload::Request(request) = &mut compose.payload {
+        request.feedback_key = Some(crate::request::feedback_key(ctx)?);
+    }
     if let Payload::Secret(secret) = &compose.payload {
         // What this device seals to itself is no gift: a bridge's own platform credential.
         let given = secret.envelopes.iter();

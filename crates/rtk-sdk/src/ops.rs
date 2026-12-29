@@ -3749,6 +3749,7 @@ pub(crate) fn queue_request(
         spec.space,
         spec.thread,
         Payload::Request(RequestPayload {
+            feedback_key: None,
             op: spec.op.clone(),
             args: spec.args,
             deadline: spec.deadline,

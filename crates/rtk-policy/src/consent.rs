@@ -85,7 +85,6 @@ impl ConsentResult {
                     reason: Some(rtk_types::WakeReason::RecipientPolicy),
                 },
                 ConsentAction::Mention => rtk_types::Outcome::NotNotifiedRecipientPolicy,
-                ConsentAction::Dispatch => rtk_types::Outcome::DeclinedByExecutor,
                 _ => rtk_types::Outcome::DeclinedByRecipientPolicy,
             }),
             Self::Unknown => Some(rtk_types::Outcome::Unknown),
@@ -266,11 +265,16 @@ struct BrokerProjection {
     wake_ceiling: Option<WakeLevel>,
 }
 fn broker_projection(manifest: &ConsentManifest) -> Result<BrokerProjection, PolicyError> {
-    if manifest
-        .rules
-        .iter()
-        .any(|rule| rule.bridge().is_some() || rule.derivative().is_some())
-    {
+    if manifest.rules.iter().any(|rule| {
+        rule.bridge().is_some()
+            || rule.derivative().is_some()
+            || matches!(
+                rule.subject(),
+                ConsentSubject::Operation { .. }
+                    | ConsentSubject::Secret { .. }
+                    | ConsentSubject::DirectIntroduction { .. }
+            )
+    }) {
         return Err(PolicyError::PolicyDenied);
     }
     Ok(BrokerProjection {
@@ -857,7 +861,18 @@ pub fn withdraws(
     action: ConsentAction,
     world: &ConsentWorld,
 ) -> bool {
-    manifest.rules.iter().any(|rule| {
+    denial_rule(now, manifest, action, world).is_some()
+}
+
+/// A matching denial for the recipient's private record. Only the rule selected
+/// by `ConsentResult::Deny` may be disclosed to a sender.
+pub fn denial_rule<'a>(
+    now: Timestamp,
+    manifest: &'a ConsentManifest,
+    action: ConsentAction,
+    world: &ConsentWorld,
+) -> Option<&'a ConsentRule> {
+    manifest.rules.iter().find(|rule| {
         rule.action() == action
             && rule.decision() == ConsentDecision::Deny
             && rule_live(rule, now)

@@ -2275,6 +2275,7 @@ fn unconfirmed(tx: &Tx<'_>, key: &[u8]) -> Result<()> {
             kind::DENIAL_OUT,
             key,
             &rtk_proto::Denial {
+                sealed_rule: None,
                 message: entry.message,
                 outcome: Outcome::ViewConsumedUnconfirmed,
             },

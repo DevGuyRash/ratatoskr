@@ -3934,6 +3934,7 @@ where
         {
             closed = true;
             let denial = rtk_proto::Denial {
+                sealed_rule: None,
                 message,
                 outcome: Outcome::NoWillingExecutor,
             };
