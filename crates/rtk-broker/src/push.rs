@@ -29,8 +29,9 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
+use crate::DeviceAddress;
 use rtk_proto::BrokerId;
-use rtk_types::{DeviceId, DurationMs, HasOutcome, Outcome, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
 
 use crate::error::{BrokerError, BrokerResult};
 use crate::wire::PushPlatform;
@@ -39,7 +40,7 @@ use crate::wire::PushPlatform;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PushPing {
     /// The device pinged.
-    pub device: DeviceId,
+    pub device: DeviceAddress,
     /// The platform it registered with.
     pub platform: PushPlatform,
     /// "You have something on broker X."
@@ -54,13 +55,13 @@ pub trait PushDispatcher: Send + Sync {
     /// credentials are not configured.
     fn register(
         &self,
-        device: DeviceId,
+        device: DeviceAddress,
         platform: PushPlatform,
         token: &[u8],
     ) -> Result<(), Outcome>;
 
     /// Forget `device`'s token on `platform`.
-    fn withdraw(&self, device: DeviceId, platform: PushPlatform);
+    fn withdraw(&self, device: DeviceAddress, platform: PushPlatform);
 
     /// Send a content-free ping to a registered device; `capability-absent` when it has no
     /// registration.
@@ -436,7 +437,7 @@ fn apns_registration(token: &[u8]) -> bool {
         && token.iter().all(u8::is_ascii_hexdigit)
 }
 
-type ProviderRegistrations = BTreeMap<(DeviceId, PushPlatform), Zeroizing<Vec<u8>>>;
+type ProviderRegistrations = BTreeMap<(DeviceAddress, PushPlatform), Zeroizing<Vec<u8>>>;
 
 /// APNs and FCM as configured. Missing credentials yield `capability-absent`.
 pub struct ProviderPush {
@@ -459,7 +460,7 @@ impl ProviderPush {
 impl PushDispatcher for ProviderPush {
     fn register(
         &self,
-        device: DeviceId,
+        device: DeviceAddress,
         platform: PushPlatform,
         token: &[u8],
     ) -> Result<(), Outcome> {
@@ -488,7 +489,7 @@ impl PushDispatcher for ProviderPush {
         }
     }
 
-    fn withdraw(&self, device: DeviceId, platform: PushPlatform) {
+    fn withdraw(&self, device: DeviceAddress, platform: PushPlatform) {
         self.registrations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -540,7 +541,7 @@ impl PushDispatcher for ProviderPush {
 /// A recording fake: accepts every registration and records every ping.
 #[derive(Default)]
 pub struct RecordingPush {
-    registrations: Mutex<BTreeMap<DeviceId, (PushPlatform, Vec<u8>)>>,
+    registrations: Mutex<BTreeMap<DeviceAddress, (PushPlatform, Vec<u8>)>>,
     pings: Mutex<Vec<PushPing>>,
 }
 
@@ -559,7 +560,7 @@ impl RecordingPush {
 impl PushDispatcher for RecordingPush {
     fn register(
         &self,
-        device: DeviceId,
+        device: DeviceAddress,
         platform: PushPlatform,
         token: &[u8],
     ) -> Result<(), Outcome> {
@@ -570,7 +571,7 @@ impl PushDispatcher for RecordingPush {
         Ok(())
     }
 
-    fn withdraw(&self, device: DeviceId, _: PushPlatform) {
+    fn withdraw(&self, device: DeviceAddress, _: PushPlatform) {
         self.registrations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -606,25 +607,25 @@ impl PushDispatcher for RecordingPush {
 /// Which platform each device registered (kept by the broker to address pings).
 #[derive(Default)]
 pub(crate) struct Registrations {
-    devices: Mutex<BTreeMap<DeviceId, PushPlatform>>,
+    devices: Mutex<BTreeMap<DeviceAddress, PushPlatform>>,
 }
 
 impl Registrations {
-    pub(crate) fn insert(&self, device: DeviceId, platform: PushPlatform) {
+    pub(crate) fn insert(&self, device: DeviceAddress, platform: PushPlatform) {
         self.devices
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(device, platform);
     }
 
-    pub(crate) fn remove(&self, device: DeviceId) {
+    pub(crate) fn remove(&self, device: DeviceAddress) {
         self.devices
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&device);
     }
 
-    pub(crate) fn platform(&self, device: DeviceId) -> Option<PushPlatform> {
+    pub(crate) fn platform(&self, device: DeviceAddress) -> Option<PushPlatform> {
         self.devices
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -639,7 +640,7 @@ impl Registrations {
 /// hint, and the device fetches everything on its next connection anyway.
 pub(crate) struct PushQueue {
     tx: mpsc::Sender<PushPing>,
-    pending: Mutex<HashSet<DeviceId>>,
+    pending: Mutex<HashSet<DeviceAddress>>,
 }
 
 impl PushQueue {
@@ -663,12 +664,12 @@ impl PushQueue {
         }
         if self.tx.try_send(ping).is_err() {
             pending.remove(&ping.device);
-            tracing::debug!(device = %ping.device, "push queue full; ping not sent");
+            tracing::debug!(device = ?ping.device, "push queue full; ping not sent");
         }
     }
 
     /// A worker took the device's ping.
-    pub(crate) fn taken(&self, device: DeviceId) {
+    pub(crate) fn taken(&self, device: DeviceAddress) {
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
