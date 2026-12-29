@@ -1253,7 +1253,7 @@ async fn admit_elsewhere(
     }
 }
 
-const TICKET_REFUSED: &str = "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.";
+pub(crate) const TICKET_REFUSED: &str = "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.";
 
 /// What the org's identity authority approves of `step`, asked through the broker.
 async fn approved_remotely(

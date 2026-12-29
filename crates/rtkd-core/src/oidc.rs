@@ -331,7 +331,13 @@ fn verify(
 async fn ask(runtime: &EndpointRuntime, request: Request) -> Result<String> {
     let reply = identity::ask_authority(runtime, &request)
         .await
-        .map_err(|_| unavailable())?;
+        .map_err(|error| match error {
+            Error::Refused {
+                context: identity::ENROLL_TLS,
+                ..
+            } => error,
+            _ => unavailable(),
+        })?;
     if let Some(text) = reply["answer"].as_str() {
         return Ok(text.to_owned());
     }
@@ -365,8 +371,35 @@ pub(crate) fn forget(state: &std::path::Path) {
     let _ = std::fs::remove_file(state.join(SAVED));
 }
 
-/// Only a sealed ticket survives interruption. In particular, a lost admission
-/// reply can be recovered with the same confirmed presentation.
+/// A grant belongs to this organization and this device. A changed trust
+/// anchor or damaged file must not prevent a new sign-in.
+pub(crate) fn saved(
+    runtime: &EndpointRuntime,
+    recipient: &crate::recovery::CodeRecipient,
+) -> Result<Option<Zeroizing<String>>> {
+    let text = match std::fs::read_to_string(runtime.state_directory().join(SAVED)) {
+        Ok(text) => text,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let Ok((_, target, grant)) =
+        decode::<Grant>(&text).and_then(|grant| grant.check(runtime, GRANT))
+    else {
+        return Ok(None);
+    };
+    if target != recipient.public_key() {
+        return Ok(None);
+    }
+    Ok(recipient.invitation(grant).ok())
+}
+
 pub(crate) async fn sign_in(
     runtime: &EndpointRuntime,
     handover: Option<&std::path::Path>,
@@ -374,13 +407,6 @@ pub(crate) async fn sign_in(
 ) -> Result<Zeroizing<String>> {
     let recipient = secret.public_key();
     let file = runtime.state_directory().join(SAVED);
-    if let Ok(text) = std::fs::read_to_string(&file) {
-        let (_, target, grant) = decode::<Grant>(&text)?.check(runtime, GRANT)?;
-        if target == recipient && grant.ticket.expiry > runtime.endpoint().now() {
-            println!("Resuming the enrollment you signed in for earlier.");
-            return secret.invitation(grant);
-        }
-    }
     let text = match handover {
         Some(path) => std::fs::read_to_string(path)?,
         None => ask(runtime, Request::Start).await?,
