@@ -31,7 +31,7 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 
 pub(crate) const CONTROL: &str = "rtk-sdk.comparison/2";
-const PEER: &str = "peer-checkpoint";
+pub(crate) const PEER: &str = "peer-checkpoint";
 /// How many of each device's claims are kept to compare its next one with.
 const CLAIMS: usize = 16;
 const VIEW: &str = "verification-view";
