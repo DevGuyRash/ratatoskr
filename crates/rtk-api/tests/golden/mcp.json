@@ -22798,7 +22798,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.create/7:request",
+      "$id": "urn:ratatoskr:cli.json.link.create/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an authorized link; secrets and generated credentials are delivered separately.",
@@ -22964,7 +22964,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.get/7:request",
+      "$id": "urn:ratatoskr:cli.json.link.get/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a link by its public non-credential ID.",
@@ -23024,7 +23024,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.list/7:request",
+      "$id": "urn:ratatoskr:cli.json.link.list/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -23658,7 +23658,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.paste/9:request",
+      "$id": "urn:ratatoskr:cli.json.paste/12:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "An authenticated paste built from a transient space and snapshot link.",

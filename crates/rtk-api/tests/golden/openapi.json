@@ -11631,6 +11631,13 @@
               "null"
             ]
           },
+          "short_url_cleanup": {
+            "description": "Outstanding short URL removal and what the creator can do.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "shortener_outcome": {
             "anyOf": [
               {
@@ -11640,7 +11647,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why a requested short URL is missing: the link itself is live without it."
+            "description": "Why shortening or cleanup failed on the creating endpoint."
           },
           "uses": {
             "description": "How many redemptions the link takes in all, and how many it has taken.",
@@ -58474,7 +58481,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create/7"
+                          "const": "cli.json.link.create/9"
                         }
                       }
                     }
@@ -58499,7 +58506,7 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create/7",
+        "x-rtk-json-capability": "cli.json.link.create/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -58626,7 +58633,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.get/7"
+                          "const": "cli.json.link.get/9"
                         }
                       }
                     }
@@ -58651,7 +58658,7 @@
         },
         "summary": "Read public link metadata.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.get/7",
+        "x-rtk-json-capability": "cli.json.link.get/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -58770,7 +58777,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.list/7"
+                          "const": "cli.json.link.list/9"
                         }
                       }
                     }
@@ -58795,7 +58802,7 @@
         },
         "summary": "List links visible to the caller.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.list/7",
+        "x-rtk-json-capability": "cli.json.link.list/9",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -63233,7 +63240,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste/9"
+                          "const": "cli.json.paste/12"
                         }
                       }
                     }
@@ -63258,7 +63265,7 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste/9",
+        "x-rtk-json-capability": "cli.json.paste/12",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",

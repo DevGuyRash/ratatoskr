@@ -309,27 +309,43 @@ impl Endpoint {
     /// The creator's outstanding cleanup, including a key that can no longer be used.
     pub async fn short_cleanup(&self, link: LinkId) -> Result<Option<(ShortUrl, ShortCleanup)>> {
         self.run(move |ctx| {
-            let Some(state) = ctx.tx.get::<State>(STATE, link.as_bytes())? else { return Ok(None) };
-            if state.deleted || !saved(ctx, link)?.over(ctx.now) { return Ok(None); }
-            Ok(state.short.map(|url| (url, state.cleanup.unwrap_or(ShortCleanup::Pending))))
-        }).await
+            let Some(state) = ctx.tx.get::<State>(STATE, link.as_bytes())? else {
+                return Ok(None);
+            };
+            if state.deleted || !saved(ctx, link)?.over(ctx.now) {
+                return Ok(None);
+            }
+            Ok(state
+                .short
+                .map(|url| (url, state.cleanup.unwrap_or(ShortCleanup::Pending))))
+        })
+        .await
     }
 
     /// Retire only a known end of this key. Uncertain standing and a rotation
     /// must allow a later attempt with fresh authority.
-    pub async fn stop_short_cleanup(&self, link: LinkId, end: crate::SecretEnd) -> Result<()> {
+    pub async fn stop_short_cleanup(&self, link: LinkId, end: crate::SecretEnd) -> Result<bool> {
         let reason = match end {
-            crate::SecretEnd::Revoked { .. } | crate::SecretEnd::Burned => ShortCleanup::KeyWithdrawn,
+            crate::SecretEnd::Revoked { .. } | crate::SecretEnd::Burned => {
+                ShortCleanup::KeyWithdrawn
+            }
             crate::SecretEnd::Expired => ShortCleanup::KeyExpired,
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
         self.run_changed(move |ctx| {
-            let mut state: State = ctx.tx.get(STATE, link.as_bytes())?.ok_or(Outcome::NotFound)?;
-            if !saved(ctx, link)?.over(ctx.now) { return Err(Outcome::PolicyDenied.into()); }
+            let mut state: State = ctx
+                .tx
+                .get(STATE, link.as_bytes())?
+                .ok_or(Outcome::NotFound)?;
+            if !saved(ctx, link)?.over(ctx.now) {
+                return Err(Outcome::PolicyDenied.into());
+            }
             state.delete = None;
             state.cleanup = Some(reason);
-            ctx.tx.put(STATE, link.as_bytes(), &state)
-        }).await
+            ctx.tx.put(STATE, link.as_bytes(), &state)?;
+            Ok(true)
+        })
+        .await
     }
 
     /// The calls to shorteners that ended without a record here, or have not run yet.
@@ -403,7 +419,10 @@ impl Endpoint {
         self.run(|ctx| {
             let mut due = Vec::new();
             for (_, state) in ctx.tx.scan::<State>(STATE, &[])? {
-                if state.short.is_none() || state.deleted || state.cleanup.as_ref().is_some_and(ShortCleanup::stopped) {
+                if state.short.is_none()
+                    || state.deleted
+                    || state.cleanup.as_ref().is_some_and(ShortCleanup::stopped)
+                {
                     continue;
                 }
                 let link = state.args.link;
@@ -571,7 +590,7 @@ impl BrokerClient {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 if state.cleanup.as_ref().is_some_and(ShortCleanup::stopped) {
-                    return Err(Outcome::SecretUseDenied {reason: None}.into());
+                    return Err(Outcome::SecretUseDenied { reason: None }.into());
                 }
                 if class != EffectClass::E2 {
                     return Err(Outcome::CapabilityAbsent.into());
@@ -590,7 +609,11 @@ impl BrokerClient {
                         let request = RequestId::from_bytes(ctx.random());
                         let (outbox, deadline) =
                             queue(ctx, &held, UNSHORTEN, rtk_codec::to_vec(&args)?, request)?;
-                        state.delete = Some(Deletion {request, outbox, deadline});
+                        state.delete = Some(Deletion {
+                            request,
+                            outbox,
+                            deadline,
+                        });
                         ctx.tx.put(STATE, link.as_bytes(), &state)?;
                         (request, outbox)
                     }
@@ -601,25 +624,39 @@ impl BrokerClient {
         let Some((space, request, outbox, origin)) = pending else {
             return Ok(());
         };
-        let (result, retire) = match self.run_effect(space, request, outbox, &origin, false, system).await {
+        let (result, retire) = match self
+            .run_effect(space, request, outbox, &origin, false, system)
+            .await
+        {
             Ok(EffectOutcome::Done { .. }) => (Ok(()), false),
-            Ok(EffectOutcome::FailedDefinite { response, .. }) => (Err(refusal(&response).into()), true),
+            Ok(EffectOutcome::FailedDefinite { response, .. }) => {
+                (Err(refusal(&response).into()), true)
+            }
             Ok(_) => (Err(Outcome::OutcomeUnknown { reason: None }.into()), false),
             Err(error) => (Err(error), false),
         };
         let failure = result.as_ref().err().map(HasOutcome::outcome);
-        self.endpoint.run_changed(move |ctx| {
-            let mut state: State = ctx.tx.get(STATE, link.as_bytes())?.ok_or(Outcome::NotFound)?;
-            // An older worker must not retire another worker's replacement.
-            if let Some(reason) = failure {
-                if state.deleted || !state.delete.is_some_and(|d| d.request == request) { return Ok(()); }
-                state.cleanup = Some(ShortCleanup::Retry(reason));
-                if retire { state.delete = None; }
-            } else {
-                state.deleted = true;
-            }
-            ctx.tx.put(STATE, link.as_bytes(), &state)
-        }).await?;
+        self.endpoint
+            .run_changed(move |ctx| {
+                let mut state: State = ctx
+                    .tx
+                    .get(STATE, link.as_bytes())?
+                    .ok_or(Outcome::NotFound)?;
+                // An older worker must not retire another worker's replacement.
+                if let Some(reason) = failure {
+                    if state.deleted || state.delete.is_none_or(|d| d.request != request) {
+                        return Ok(());
+                    }
+                    state.cleanup = Some(ShortCleanup::Retry(reason));
+                    if retire {
+                        state.delete = None;
+                    }
+                } else {
+                    state.deleted = true;
+                }
+                ctx.tx.put(STATE, link.as_bytes(), &state)
+            })
+            .await?;
         result
     }
 

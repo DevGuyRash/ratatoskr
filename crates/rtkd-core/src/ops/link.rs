@@ -132,7 +132,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let mut view = link_view(summary, None);
-            add_redeemers(&endpoint, space, &mut view).await?;
+            add_local_details(&endpoint, space, &mut view).await?;
             crate::api::completed(operation, view)
         }
         (OperationId::LinkList, Request::LinkList(input)) => {
@@ -183,7 +183,7 @@ pub(super) async fn dispatch(
                 for row in rows {
                     next_cursor = Some(format!("{}/{}", space, row.declaration.link));
                     let mut view = link_view(row, None);
-                    add_redeemers(&endpoint, space, &mut view).await?;
+                    add_local_details(&endpoint, space, &mut view).await?;
                     items.push(view);
                 }
                 if items.len() == input.limit as usize {
@@ -325,6 +325,7 @@ fn link_view(
         ),
         short_url: None,
         shortener_outcome: None,
+        short_url_cleanup: None,
         uses: d.uses,
         redemptions: summary.redemptions,
         join: (d.verb == rtk_policy::LinkVerb::JoinGuest).then(|| rtk_api::dto::LinkJoinView {
@@ -343,14 +344,37 @@ fn link_view(
     }
 }
 
-/// Who redeemed a link of this endpoint's and waits for its decision, and who came in by it
+/// Cleanup on the creating endpoint, who waits for a decision and who came in by this link
 /// (§13.8).
-async fn add_redeemers(
+async fn add_local_details(
     endpoint: &EndpointRuntime,
     space: rtk_types::SpaceId,
     view: &mut rtk_api::dto::LinkView,
 ) -> Result<()> {
     let endpoint = endpoint.endpoint();
+    if let Some((url, status)) = endpoint.short_cleanup(view.link).await.map_err(domain)? {
+        use rtk_sdk::links::ShortCleanup;
+        view.short_url = Some(url.as_str().to_owned());
+        let reason = match status {
+            ShortCleanup::Pending => {
+                "Cleanup is pending. The daemon will try automatically.".to_owned()
+            }
+            ShortCleanup::Retry(outcome) => {
+                let reason = format!("The daemon will retry after {outcome}.");
+                view.shortener_outcome = Some(outcome);
+                reason
+            }
+            ShortCleanup::KeyWithdrawn => {
+                "The key was withdrawn. Automatic cleanup has stopped.".to_owned()
+            }
+            ShortCleanup::KeyExpired => {
+                "The key expired. Automatic cleanup has stopped.".to_owned()
+            }
+        };
+        view.short_url_cleanup = Some(format!(
+            "Short URL removal is unconfirmed. {reason} Check the mapping in Shlink and remove it only if it still points to this link, or ask the operator."
+        ));
+    }
     view.leaked = endpoint.link_leaked(view.link).await.map_err(domain)?;
     if let Some(join) = &mut view.join {
         let waiting = endpoint.link_redeemers(view.link).await.map_err(domain)?;

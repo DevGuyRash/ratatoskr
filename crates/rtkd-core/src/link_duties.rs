@@ -119,10 +119,19 @@ async fn unshorten(
             .await
             .map_err(domain)?
             .ok_or_else(|| Error::refused(Outcome::NotFound, "link shortener"))?;
+        if let Ok(Some(end)) = key_end(context, endpoint, spec.credential).await
+            && endpoint
+                .endpoint()
+                .stop_short_cleanup(link, end)
+                .await
+                .map_err(domain)?
+        {
+            retries.remove(&link);
+            continue;
+        }
         let system = shortener(context, endpoint, uses, &spec).for_deletion(endpoint.endpoint());
         if let Err(error) = client.unshorten_link(link, &system).await {
-            let delay = (retries.get(&link).map_or(TICK, |(_, delay)| *delay) * 2)
-                .min(Duration::from_secs(3600));
+            let delay = retry_delay(retries.get(&link).map(|(_, delay)| *delay));
             retries.insert(link, (tokio::time::Instant::now() + delay, delay));
             tracing::debug!(outcome = %error.outcome(), "short URL cleanup deferred");
         } else {
@@ -130,6 +139,39 @@ async fn unshorten(
         }
     }
     Ok(())
+}
+
+fn retry_delay(previous: Option<Duration>) -> Duration {
+    (previous.unwrap_or(TICK) * 2).min(Duration::from_secs(3600))
+}
+
+// Only positive evidence ends retries. Missing records and stale authority
+// cannot establish revocation, and every use still goes through the gate.
+async fn key_end(
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    handle: SecretHandleId,
+) -> Result<Option<rtk_sdk::SecretEnd>> {
+    let state = &context.state_dir;
+    if let Some(end) = crate::secret_state::load_end(state, handle)? {
+        return Ok(Some(rtk_sdk::SecretEnd::Revoked { burned: end.burned }));
+    }
+    let gift = match crate::secret_state::load_received(state, handle)?.filter(|held| held.accepted)
+    {
+        Some(received) => received.gift,
+        None => crate::secret_state::load(state, handle)?.gift()?,
+    };
+    Ok(
+        match endpoint
+            .endpoint()
+            .secret_standing(gift)
+            .await
+            .map_err(domain)?
+        {
+            rtk_sdk::SecretStanding::Ended(end) => Some(end),
+            _ => None,
+        },
+    )
 }
 
 /// Have the custodian import the secret deposits that wait, and let go of those whose link ended
@@ -307,6 +349,15 @@ pub struct ShlinkAnswer {
     pub before_call: bool,
 }
 
+impl ShlinkAnswer {
+    fn refused(outcome: Outcome) -> Self {
+        Self {
+            result: rtk_proto::UseResult::Refused(outcome),
+            before_call: true,
+        }
+    }
+}
+
 /// The daemon's custodian as the shortener's key is used through it.
 pub(crate) struct Custody<'a> {
     context: &'a Arc<DispatchContext>,
@@ -335,7 +386,10 @@ impl ShlinkUse for Custody<'_> {
         parameters: BTreeMap<String, Parameter>,
         permit: &EffectPermit,
     ) -> Result<ShlinkAnswer> {
-        let custodian = custodian(self.context)?;
+        let custodian = match custodian(self.context) {
+            Ok(peer) => peer,
+            Err(error) => return Ok(ShlinkAnswer::refused(error.outcome())),
+        };
         let name = &clause.name;
         // Every other operation changes something at the shortener and is journaled.
         let (effect, request) = if name == "bound:shlink:lookup" {
@@ -346,7 +400,7 @@ impl ShlinkUse for Custody<'_> {
                 Some((permit.space, permit.request)),
             )
         };
-        let (call, record) = self
+        let prepared = self
             .uses
             .call(
                 self.context,
@@ -359,9 +413,13 @@ impl ShlinkUse for Custody<'_> {
                 request,
                 None,
             )
-            .await?;
-        if record.policy.clause(name).map_err(domain)? != clause {
-            return Err(Error::denied("shortener policy changed during use"));
+            .await;
+        let (call, record) = match prepared {
+            Ok(value) => value,
+            Err(error) => return Ok(ShlinkAnswer::refused(error.outcome())),
+        };
+        if record.policy.clause(name).ok() != Some(clause) {
+            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
         }
         let GateAnswer::Use(answer) = custodian.gate(GateCall::Use(Box::new(call))).await? else {
             return Err(Error::malformed("shortener use reply"));
@@ -465,21 +523,21 @@ impl<U: ShlinkUse> Shortener<U> {
         mut parameters: BTreeMap<String, Parameter>,
         permit: &EffectPermit,
     ) -> Result<ShlinkAnswer> {
-        let clause = self.uses.clause(operation).await?;
+        let clause = match self.uses.clause(operation).await {
+            Ok(clause) => clause,
+            Err(error) => return Ok(ShlinkAnswer::refused(error.outcome())),
+        };
         let Some(rtk_secrets::policy::ParameterRule::Enumeration(modes)) =
             clause.parameters.get("hosting")
         else {
-            return Err(Error::denied("missing shortener hosting policy"));
+            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
         };
-        let mode = modes
-            .first()
-            .filter(|_| modes.len() == 1)
-            .ok_or_else(|| Error::denied("ambiguous shortener hosting policy"))?;
+        let Some(mode) = modes.first().filter(|_| modes.len() == 1) else {
+            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
+        };
         if !matches!(&clause.destination, rtk_secrets::policy::Destination::Origin {origin, ..} if origin == &self.origin)
         {
-            return Err(Error::denied(
-                "shortener origin differs from the key policy",
-            ));
+            return Ok(ShlinkAnswer::refused(Outcome::PolicyDenied));
         }
         parameters.insert("hosting".into(), Parameter::Text(mode.clone()));
         self.uses.send(&clause, parameters, permit).await
@@ -671,4 +729,19 @@ pub(crate) fn shortener_at<'a>(
         },
         origin,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_wait_doubles_then_stays_at_an_hour() {
+        let mut last = None;
+        for seconds in [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 3600, 3600] {
+            let delay = retry_delay(last);
+            assert_eq!(delay, Duration::from_secs(seconds));
+            last = Some(delay);
+        }
+    }
 }

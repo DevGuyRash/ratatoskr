@@ -1354,16 +1354,42 @@ mod shortening {
             assert_eq!(rtk_types::HasOutcome::outcome(&error), unlisted());
             assert_eq!(redirects(short.as_str().to_owned()).await, 302);
         }
+        assert_eq!(refused, vec![Outcome::PolicyDenied; 3]);
         let view = completed(api.call::<ops::LinkGet>(&LinkRequest { link }).await);
+        assert_eq!(view.short_url.as_deref(), Some(short.as_str()));
+        assert_eq!(view.shortener_outcome, Some(unlisted()));
+        let advice = view.short_url_cleanup.unwrap();
+        assert!(advice.contains("retry") && advice.contains("Shlink"));
+
+        // A known end survives a restart. The mapping remains visible for
+        // manual removal and even a direct retry cannot reach the server.
+        for (end, reason) in [
+            (rtk_sdk::SecretEnd::Expired, "expired"),
+            (rtk_sdk::SecretEnd::Revoked { burned: false }, "withdrawn"),
+        ] {
+            let ended = create().await;
+            let address = client.shorten_link(ended, &system).await.unwrap();
+            client.revoke_link(space, ended).await.unwrap();
+            let before = fake.authenticated_requests();
+            assert!(
+                runtime
+                    .endpoint()
+                    .stop_short_cleanup(ended, end)
+                    .await
+                    .unwrap()
+            );
+            assert!(client.unshorten_link(ended, &system).await.is_err());
+            assert_eq!(fake.authenticated_requests(), before);
+            let view = completed(api.call::<ops::LinkGet>(&LinkRequest { link: ended }).await);
+            assert_eq!(view.short_url.as_deref(), Some(address.as_str()));
+            let advice = view.short_url_cleanup.unwrap();
+            assert!(
+                advice.contains(reason)
+                    && advice.contains("stopped")
+                    && advice.contains("operator")
+            );
+        }
         api.close().await;
-        assert_eq!(
-            (refused, view.short_url, view.shortener_outcome),
-            (
-                vec![Outcome::PolicyDenied; 3],
-                Some(short.as_str().to_owned()),
-                Some(unlisted())
-            )
-        );
         let (pending, address) = (link, short);
         drop((runner, system, losing, client));
         runtime.shutdown().await;

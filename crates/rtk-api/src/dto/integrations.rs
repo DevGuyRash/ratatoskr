@@ -207,10 +207,13 @@ pub struct LinkView {
     /// its fragment, which the shortener never sees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_url: Option<String>,
-    /// Why a requested short URL is missing: the link itself is live without it.
+    /// Why shortening or cleanup failed on the creating endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
     pub shortener_outcome: Option<rtk_types::Outcome>,
+    /// Outstanding short URL removal and what the creator can do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_url_cleanup: Option<String>,
     /// How many redemptions the link takes in all, and how many it has taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uses: Option<u32>,
