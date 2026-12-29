@@ -1,13 +1,55 @@
 //! Retire one exact binding vote before replacing it (PRD §§7.7, 18.4–5).
 use super::{APPROVED, VOTE, fresh};
 use crate::{Endpoint, Result, endpoint::Ctx, store::Tx};
-use rtk_broker::succession::{Proposal, RetireVote, fresh::Ballot};
+use rtk_broker::succession::{Installed, Proposal, RetireVote, fresh::Ballot};
 use rtk_delivery::{Retirement, SuccessionStatement, SuccessionVote};
 use rtk_proto::{BrokerId, Signed};
 use rtk_types::{Outcome, SpaceId};
 
 const RELEASE: &str = "succession-voter-release";
 const RETIRED: &str = "succession-retired-decision";
+const CONFLICT: &str = "succession-conflict";
+
+fn installations(
+    tx: &Tx<'_>,
+    space: SpaceId,
+) -> Result<Vec<(rtk_crypto::VerifyingKey, Signed<Installed>)>> {
+    let mut entries: Vec<_> = super::moves(tx, space)?
+        .into_iter()
+        .map(|m| (m.successor, m.installed))
+        .collect();
+    if let Some((dest, _, key)) = super::archive(tx, space)? {
+        let active = fresh::live(tx, dest)?.ok_or(Outcome::Fenced)?;
+        entries.push((key, active.receipt.statement.installed));
+    }
+    Ok(entries)
+}
+
+fn contradict(ctx: &mut Ctx<'_>, source: SpaceId, proof: &impl serde::Serialize) -> Result<()> {
+    let key = rtk_proto::tagged_digest("ratatoskr.succession.conflict/1", proof)?;
+    if ctx.tx.exists(CONFLICT, &key)? {
+        return Ok(());
+    }
+    ctx.tx.put(CONFLICT, &key, proof)?;
+    let affected = super::archive(ctx.tx, source)?.map_or(source, |(dest, _, _)| dest);
+    if crate::space::find(ctx.tx, affected)?.is_some() {
+        crate::space::contradict_with(ctx, affected, "conflicting-succession")?;
+    }
+    ctx.next_generation()?;
+    Ok(())
+}
+
+/// Save the previous receipts carried by a verified quorum, including
+/// those of other principals. No such receipt releases this device's vote.
+pub(super) fn remember<'a>(
+    tx: &Tx<'_>,
+    votes: impl Iterator<Item = &'a SuccessionVote>,
+) -> Result<()> {
+    for receipt in votes.filter_map(|vote| vote.retirement.as_ref()) {
+        tx.put(RETIRED, &id(&receipt.statement.decision)?, receipt)?;
+    }
+    Ok(())
+}
 
 fn id(statement: &SuccessionStatement) -> Result<[u8; 32]> {
     Ok(rtk_proto::tagged_digest(
@@ -53,6 +95,51 @@ pub(crate) fn sign(ctx: &Ctx<'_>, statement: SuccessionStatement) -> Result<Succ
 }
 
 impl Endpoint {
+    /// Carry the signed decision across different destination IDs.
+    pub async fn installation(&self, source: SpaceId) -> Result<Signed<Installed>> {
+        self.run(move |ctx| {
+            installations(ctx.tx, source)?
+                .pop()
+                .map(|(_, i)| i)
+                .ok_or(Outcome::NotFound.into())
+        })
+        .await
+    }
+
+    /// Compare before attempting adoption. A later refusal of the carried
+    /// package must not roll back the evidence or the §7.7 stop.
+    pub async fn compare_installation(&self, proof: Signed<Installed>) -> Result<()> {
+        let conflict = self
+            .run_changed(move |ctx| {
+                let decision = &proof.statement.0;
+                let space = decision.space;
+                if let Some(retirement) =
+                    ctx.tx.get::<Signed<Retirement>>(RETIRED, &id(decision)?)?
+                {
+                    proof.verify(&retirement.statement.server)?;
+                    contradict(ctx, space, &(&retirement, &proof))?;
+                    return Ok(true);
+                }
+                for (server, earlier) in installations(ctx.tx, space)? {
+                    let prior = &earlier.statement.0;
+                    if prior.generation == decision.generation
+                        && prior.new_broker == decision.new_broker
+                    {
+                        proof.verify(&server)?;
+                        if prior != decision {
+                            contradict(ctx, space, &(&earlier, &proof))?;
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            })
+            .await?;
+        if conflict {
+            return Err(Outcome::Fenced.into());
+        }
+        Ok(())
+    }
     /// A conflict or longer history may have made the ballot unusable.
     /// Its signer can still ask the candidate to exclude it.
     pub async fn retire_vote(&self, space: SpaceId) -> Result<Signed<RetireVote>> {
@@ -80,6 +167,28 @@ impl Endpoint {
 
     /// An old receipt can be imported again but never releases a later vote.
     pub async fn record_retirement(&self, receipt: Signed<Retirement>) -> Result<SpaceId> {
+        let observed = receipt.verify(&receipt.statement.server)?;
+        if BrokerId::from_key(&observed.server) != observed.decision.new_broker {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let check = receipt.clone();
+        if self
+            .run_changed(move |ctx| {
+                let space = check.statement.decision.space;
+                for (key, proof) in installations(ctx.tx, space)? {
+                    if key == check.statement.server
+                        && proof.statement.0 == check.statement.decision
+                    {
+                        contradict(ctx, space, &(&check, &proof))?;
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await?
+        {
+            return Err(Outcome::Fenced.into());
+        }
         self.run_changed(move |ctx| {
             let retired = receipt.verify(&receipt.statement.server)?;
             let decision = &retired.decision;
@@ -90,7 +199,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let digest = id(decision)?;
-            if ctx.tx.exists(RETIRED, &digest)? {
+            if ctx.tx.get::<Signed<Retirement>>(RELEASE, key)?.as_ref() == Some(&receipt) {
                 return Ok(space);
             }
             let vote = live(ctx.tx, space)?;

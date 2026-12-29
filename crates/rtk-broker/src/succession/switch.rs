@@ -213,20 +213,24 @@ where
     {
         return Err(fenced());
     }
-    let receipt = fresh::Receipt {
-        remaining: cut.header.budgets,
-        opening: cut.opening,
-        destination: cut.plan.destination,
-        generation: cut.plan.statement.generation,
-        at: files(journals, source)
-            .await?
-            .decided_at
-            .ok_or_else(fenced)?,
-    };
+    let at = files(journals, source)
+        .await?
+        .decided_at
+        .ok_or_else(fenced)?;
     let signing = keys.signing().clone();
     Ok(journals
         .compute()
-        .submit(move || Signed::sign(receipt, &signing))?
+        .submit(move || {
+            let receipt = fresh::Receipt {
+                remaining: cut.header.budgets,
+                opening: cut.opening,
+                destination: cut.plan.destination,
+                generation: cut.plan.statement.generation,
+                at,
+                installed: Signed::sign(Installed(cut.plan.statement, at), &signing)?,
+            };
+            Signed::sign(receipt, &signing)
+        })?
         .await??)
 }
 

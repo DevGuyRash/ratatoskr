@@ -227,6 +227,39 @@ async fn recover(
         )
     };
     match step {
+        SpaceRecoverRequest::Decision { space, proof } => {
+            let local = endpoint.installation(space).await.map_err(fresh_error)?;
+            if let Some(text) = proof {
+                let other: rtk_proto::Signed<rtk_broker::succession::Installed> =
+                    parse(&text, "Give the signed decision from the other device.")?;
+                if other.statement.0.space != space
+                    || other.statement.0.generation != local.statement.0.generation
+                {
+                    return Err(Error::refused(
+                        Outcome::Fenced,
+                        "Compare the same original space and generation.",
+                    ));
+                }
+                endpoint
+                    .compare_installation(other.clone())
+                    .await
+                    .map_err(fresh_error)?;
+                if other.statement.0 != local.statement.0 {
+                    return Err(Error::refused(
+                        Outcome::Fenced,
+                        "The decisions name different servers. Keep both and alert the operator.",
+                    ));
+                }
+            }
+            crate::api::completed(
+                operation,
+                SpaceRecoverResult {
+                    space,
+                    proposal: None,
+                    handovers: handovers(vec![(runtime.principal(), local)])?,
+                },
+            )
+        }
         SpaceRecoverRequest::RetireVote { space } => {
             let request = endpoint.retire_vote(space).await.map_err(fresh_error)?;
             crate::api::completed(

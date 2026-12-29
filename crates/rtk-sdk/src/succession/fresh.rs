@@ -292,6 +292,7 @@ fn checked(
     let plan = certificate
         .verify(&here.policy, &here.devices, &here.signers)
         .map_err(refused)?;
+    super::retirement::remember(ctx.tx, certificate.ballots.iter().map(|b| &b.vote))?;
     let source = plan.statement.space;
     let at = plan.statement.anchor.seq;
     verify_admissions(ctx, source, certificate.ballots.iter().map(|b| &b.report))?;

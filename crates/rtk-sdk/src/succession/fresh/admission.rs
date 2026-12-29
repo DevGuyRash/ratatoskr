@@ -438,6 +438,11 @@ pub(super) fn decision(ctx: &mut Ctx<'_>, receipt: &Signed<Receipt>) -> Result<(
     // The transfer already happened. Only quorum eligibility is historical.
     // Today's membership, consent and effective rights still apply.
     let plan = super::participant(ctx, &saved.certificate, Some(ready.at))?;
+    if ready.installed.verify(&key)?
+        != &rtk_broker::succession::Installed(plan.statement.clone(), ready.at)
+    {
+        return Err(Outcome::Fenced.into());
+    }
     let source = plan.statement.space;
     let device = agreed_device(ctx, dest, plan.organizer)?;
     let issuer =
@@ -613,6 +618,8 @@ fn activate(
 
 impl Endpoint {
     pub async fn activate_fresh(&self, receipt: Signed<Receipt>) -> Result<SpaceId> {
+        self.compare_installation(receipt.statement.installed.clone())
+            .await?;
         let dest = self
             .run_changed(move |ctx| activate(ctx, receipt, None))
             .await?;
@@ -848,6 +855,8 @@ impl Endpoint {
         receipt: Signed<Receipt>,
         welcome: crate::Welcome,
     ) -> Result<SpaceId> {
+        self.compare_installation(receipt.statement.installed.clone())
+            .await?;
         let dest = self
             .run_changed(move |ctx| activate(ctx, receipt, Some(welcome)))
             .await?;

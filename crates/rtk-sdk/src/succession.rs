@@ -530,6 +530,7 @@ impl Endpoint {
         decision: Appointment,
         installed: Signed<Installed>,
     ) -> Result<()> {
+        self.compare_installation(installed.clone()).await?;
         self.run_changed(move |ctx| {
             let space = proposal.space;
             let mut moves = moves(ctx.tx, space)?;
@@ -547,6 +548,7 @@ impl Endpoint {
             if proof.0 != statement {
                 return Err(Outcome::Fenced.into());
             }
+            retirement::remember(ctx.tx, decision.votes.iter())?;
             let approved = ctx.tx.get::<Proposal>(APPROVED, space.as_bytes())?;
             if approved.as_ref() != Some(&proposal) {
                 return Err(Outcome::PolicyDenied.into());

@@ -663,6 +663,7 @@ impl Statement for Opening {
 /// Returned only after the old scope is fenced and the new roster committed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
+    pub installed: Signed<super::Installed>,
     pub remaining: BTreeMap<String, crate::budget::BudgetSlice>,
     pub opening: Signed<Opening>,
     pub destination: SpaceId,

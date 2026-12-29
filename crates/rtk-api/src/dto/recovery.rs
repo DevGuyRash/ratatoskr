@@ -131,6 +131,13 @@ pub struct RecoveredFromView {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SpaceRecoverRequest {
+    /// Exchange signed installations under the original space ID.
+    Decision {
+        #[schemars(with = "Via<SpaceId>")]
+        space: SpaceId,
+        #[serde(default)]
+        proof: Option<String>,
+    },
     /// Request permanent exclusion of this device's exact binding vote.
     RetireVote {
         #[schemars(with = "Via<SpaceId>")]
