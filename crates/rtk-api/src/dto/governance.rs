@@ -145,6 +145,12 @@ pub struct DaemonStatus {
     /// written there waits on this device, and nobody can be let in. Absent while there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unpublished: Vec<UnpublishedSpace>,
+    /// Spaces that stopped because evidence in them conflicts (PRD §7.7): those of this
+    /// installation until a person acknowledges it or goes on in a new space, and, where this is
+    /// the organization's identity authority, those that members' devices reported within the last
+    /// 30 days. Absent while there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped: Vec<StoppedSpace>,
     /// Organizations whose root is another at the server than here (PRD §18.6). Absent while they
     /// agree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -209,6 +215,25 @@ pub struct UnpublishedSpace {
     #[schemars(with = "Via<Outcome>")]
     pub outcome: Outcome,
     /// What happens next and what to do, in words for a person.
+    pub remedy: String,
+}
+
+/// A space that stopped because evidence in it conflicts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoppedSpace {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    /// Its name; absent where another installation reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Whose device found it.
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    /// The kind of evidence, as `space.recovery` names it.
+    pub evidence: String,
+    #[schemars(with = "Via<Timestamp>")]
+    pub found_at: Timestamp,
+    /// What it means and what to do, in words for a person.
     pub remedy: String,
 }
 

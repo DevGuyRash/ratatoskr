@@ -4295,6 +4295,16 @@ async fn warn_expiring(client: &SurfaceClient) {
             waiting.name, waiting.space, waiting.outcome, waiting.remedy
         );
     }
+    for stopped in result.stopped {
+        let space = match stopped.name {
+            Some(name) => format!("{name} ({})", stopped.space),
+            None => stopped.space.to_string(),
+        };
+        eprintln!(
+            "The space {space} stopped for {}, because evidence in it conflicts ({}): {}.",
+            stopped.principal, stopped.evidence, stopped.remedy
+        );
+    }
     if let Some(refused) = result.partners_refused {
         eprintln!(
             "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",

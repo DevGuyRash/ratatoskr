@@ -851,11 +851,11 @@ catalogue! {
     HandleRename: "handle.rename", 3, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
     Up: "up", 8, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
     Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
-    DaemonStart: "daemon.start", 8, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
-    DaemonStop: "daemon.stop", 8, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
+    DaemonStart: "daemon.start", 9, DaemonRequest => crate::dto::DaemonStatus, Identity, false, "Start a daemon role through the supervisor.";
+    DaemonStop: "daemon.stop", 9, DaemonRequest => crate::dto::DaemonStatus, Write, false, "Stop a daemon role with owned-task cleanup.";
     AdapterStatus: "adapter.status", 2, Empty => AdapterStatusResult, Read, false, "Read each local agent's wake tier, classes, activation state and file drop.";
     AdapterHooks: "adapter.hooks", 1, AdapterHooksRequest => AdapterHooksResult, Registration, false, "Install, inspect or remove Ratatoskr's lifecycle hooks in Claude Code's or Codex's own settings; runs where the settings are, in the rtk CLI.";
-    DaemonStatus: "daemon.status", 8, Empty => crate::dto::DaemonStatus, Read, false, "Inspect roles, platform classes and delivery holds after restart. A controller should inspect reply_review and decide whether to direct an answer.";
+    DaemonStatus: "daemon.status", 9, Empty => crate::dto::DaemonStatus, Read, false, "Inspect roles, platform classes and delivery holds after restart. A controller should inspect reply_review and decide whether to direct an answer.";
     Run: "run", 5, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
     SpaceCreate: "space.create", 9, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
     SpaceList: "space.list", 8, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";

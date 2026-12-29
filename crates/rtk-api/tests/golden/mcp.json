@@ -3394,7 +3394,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.start/8:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.start/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -3446,7 +3446,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.stop/8:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.stop/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request a daemon role transition through its supervisor.",
@@ -3564,7 +3564,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.daemon.status/8:request",
+      "$id": "urn:ratatoskr:cli.json.daemon.status/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object"
     },

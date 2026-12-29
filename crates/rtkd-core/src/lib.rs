@@ -28,6 +28,7 @@ pub mod config;
 pub mod connection;
 #[cfg(any(unix, windows))]
 pub mod consent;
+mod contradictions;
 #[cfg(any(unix, windows))]
 pub mod custody;
 #[cfg(any(unix, windows))]

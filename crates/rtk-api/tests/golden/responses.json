@@ -1035,7 +1035,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.start/8"
+    "schema": "cli.json.daemon.start/9"
   },
   "daemon.status": {
     "operation": "daemon.status",
@@ -1057,7 +1057,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.status/8"
+    "schema": "cli.json.daemon.status/9"
   },
   "daemon.stop": {
     "operation": "daemon.stop",
@@ -1079,7 +1079,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.daemon.stop/8"
+    "schema": "cli.json.daemon.stop/9"
   },
   "delegate.create": {
     "operation": "delegate.create",

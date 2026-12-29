@@ -146,7 +146,17 @@ pub(crate) fn settled(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     for of in [FORK_POINT, CONCERNS, CONTRADICTION_SEEN] {
         tx.delete(of, space.as_bytes())?;
     }
-    Ok(())
+    crate::contradiction_notice::settled(tx, space)
+}
+/// Whether this device's human acknowledged `evidence` in `space`.
+pub(crate) fn acknowledged(tx: &Tx<'_>, space: SpaceId, evidence: [u8; 32]) -> Result<bool> {
+    Ok(seen(tx, space, evidence)?.is_some())
+}
+fn seen(tx: &Tx<'_>, space: SpaceId, evidence: [u8; 32]) -> Result<Option<Timestamp>> {
+    Ok(tx
+        .get::<([u8; 32], Timestamp)>(CONTRADICTION_SEEN, space.as_bytes())?
+        .filter(|(seen, _)| *seen == evidence)
+        .map(|(_, at)| at))
 }
 /// `space` stops at the item being applied: everything before it is from before the fork, whatever
 /// position a member's own statements name. What this device holds is kept now, because the log
@@ -518,11 +528,8 @@ impl Endpoint {
         self.run(move |ctx| {
             let contradiction = match fork(ctx, space)? {
                 Some(fork) => {
-                    let seen = ctx
-                        .tx
-                        .get::<([u8; 32], Timestamp)>(CONTRADICTION_SEEN, space.as_bytes())?
-                        .filter(|(evidence, _)| *evidence == fork.evidence);
-                    Some((fork, seen.map(|(_, at)| at)))
+                    let seen = seen(ctx.tx, space, fork.evidence)?;
+                    Some((fork, seen))
                 }
                 None => None,
             };

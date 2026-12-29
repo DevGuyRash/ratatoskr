@@ -317,6 +317,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         .map(|(by, ahead)| rtk_api::dto::ClockDifference { by, ahead });
     let mut expiring: Vec<rtk_api::dto::Expiring> = Vec::new();
     let (mut foreign_codes, mut accepted_codes) = (Vec::new(), Vec::new());
+    let mut stopped: Vec<rtk_api::dto::StoppedSpace> = Vec::new();
     for agent in context
         .endpoint
         .iter()
@@ -328,6 +329,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 expiring.push(overdue);
             }
         }
+        stopped.extend(crate::contradictions::stopped(&agent).await?);
         let accepted = agent.endpoint().accepted_first_codes().await;
         for code in accepted.map_err(domain)? {
             let mut description = code.describe();
@@ -423,6 +425,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             rejoining,
             removals,
             unpublished,
+            stopped,
             org_roots,
             partners,
             partners_refused,

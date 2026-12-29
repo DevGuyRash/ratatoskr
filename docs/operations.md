@@ -366,11 +366,30 @@ rtk confirm PROPOSAL                                                         # s
 
 **If the old machine turns up again,** its server refuses to start and says that the journals went on without it. If it still runs somewhere, it stops accepting anything within about ten seconds, and what it accepted in that time is lost. It learns this from the object store: one that cannot reach the store does not notice. So `--original-is-gone` remains your word. Switch the old machine off if you can.
 
+### When a space stops because evidence conflicts
+
+A space stops at a member's device when it holds two signed things that cannot both be true. Nothing is sent there any more and no agent works in it. Nobody has to look for it:
+
+- **The person at that device** sees it in `rtk daemon status`, and every other command of `rtk` says so too, until they acknowledge it or the members go on in a new space.
+- **The owners of the space** get one message from each member who found it, in their direct conversation. If there is none yet, it comes with a request for one.
+- **You, as the operator of the server,** find it in `rtk daemon status` on the server, once for each member who found it, for 30 days. You learn the ID of the space, who reported it and the kind of evidence, not the name and nothing that was written there.
+
+These messages travel through the server. If the server itself is at fault, it can hold them back, but not what the device tells its own person. In a conversation of two only the two people and the operator learn of it.
+
+Then run `rtk space recovery SPACE` on the device that stopped. It says whose evidence conflicts and how to go on.
+
 ### When two uses claim the same allowance
 
-Run `rtk space recovery SPACE` on the device that stopped. A duplicate use ordinal means one custodian signed two debits for the same place in its slice. Overlapping winning reservations mean two claims on a shared count. The creator and recipients compare signed use records, including late deliveries. A repeated message spends nothing extra. A new generation has its own count. The device keeps both conflicting records and stops sending and running automation in the space.
+The creator of a counted secret and its recipients compare the signed records of its uses, also those that arrive late or in another order. A repeated record, a retried use, a reservation that was given back and a count that its creator raised are no conflict. Two uses of the same place are one, and stop the space. The device keeps both records. `rtk space recovery SPACE` shows one of two kinds:
 
-For a duplicate ordinal, recovery identifies the custodian key this device revoked, the creator and the handle. Replace that custodian with fresh keys. The creator must rotate the credential at its source, such as the service that issued it, before sharing a replacement. Revoking the key cannot take back a value a custodian already held. For competing reservations, compare the members’ sequencing evidence independently. Two custodians claiming the same slot alone cannot prove which party caused it. Agree on who continues, then use `rtk space recover` with step `propose` and list the members.
+- `duplicate-use-ordinal`: one custodian signed two uses of the same place. It was put back from an old copy, or it runs twice. The answer names its key, the secret and who created it. That key does not count any more on this device.
+- `overlapping-winning-reservations`: two custodians each say that they won the same use. That alone does not show who is wrong, because the server may have shown them different histories. Compare over another channel what the other members see.
+
+What to do:
+
+1. Whoever created the secret rotates the credential at its source, that is at the service that issued it. Only this ends what a custodian already holds.
+2. Whoever runs a custodian that was named sets up a new one with keys of its own. `rtk custodian rotate` is not enough, because the key it signs with stays the same. On an ordinary installation stop the daemon, move the folder `custodian` out of its state directory and start the daemon again. The secrets in it are gone from there, so put them in again.
+3. Agree over another channel who goes on. One of you runs `rtk space recover` with the step `propose` and names them in `members`.
 
 ### Get both journals back from a partner
 

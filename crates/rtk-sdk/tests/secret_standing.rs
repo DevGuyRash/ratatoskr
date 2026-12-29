@@ -942,6 +942,56 @@ async fn conflicting_uses(again: Again) {
             .outcome(),
         Outcome::PolicyDenied
     );
+
+    // The recipient found it too. It tells the owner and the operator, each once.
+    eventually(&first.endpoint, || async {
+        first.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Contradicted
+    })
+    .await;
+    for _ in 0..2 {
+        let direct = world.pki.template(rtk_policy::SpaceTemplate::Direct);
+        first
+            .endpoint
+            .tell_owners_of_contradictions(direct)
+            .await
+            .unwrap();
+        let told = first.endpoint.sent_introductions().await.unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].recipient, creator.principal);
+    }
+    let owed = first.endpoint.owed_contradiction_notices().await.unwrap();
+    let [notice] = owed.as_slice() else {
+        panic!("one finding: {owed:?}");
+    };
+    let mut forged = notice.clone();
+    forged.statement.principal = other.principal;
+    let refused = creator.endpoint.take_contradiction_notice(forged).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    for _ in 0..2 {
+        creator
+            .endpoint
+            .take_contradiction_notice(notice.clone())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        creator.endpoint.contradiction_notices().await.unwrap(),
+        std::slice::from_ref(&notice.statement)
+    );
+    first
+        .endpoint
+        .contradiction_notice_taken(&notice.statement)
+        .await
+        .unwrap();
+    assert!(
+        first
+            .endpoint
+            .owed_contradiction_notices()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(first.endpoint.stopped_spaces().await.unwrap().len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
