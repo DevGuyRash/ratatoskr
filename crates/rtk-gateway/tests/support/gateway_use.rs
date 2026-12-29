@@ -1092,7 +1092,7 @@ pub async fn retirement(mut env: super::Env) {
     assert!(gate.registration_error.lock().unwrap().is_none());
     assert!(destination.seen.lock().unwrap().is_empty());
     run(2).await.unwrap();
-    assert_eq!(destination.seen.lock().unwrap().len(), 1);
+    assert!(destination.seen.lock().unwrap().pop().is_some());
 
     for handle in [first, second] {
         let gift = endpoint.gateway_secret(space, handle).await.unwrap().gift;

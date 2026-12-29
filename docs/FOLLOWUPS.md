@@ -595,6 +595,7 @@ The daemon creates, lists, opens, revokes and explains handles (L0), snapshots a
 
 ## Gateway and delegates
 
+- **Gateway recovery during ordinary traffic** (§17.4, §10.2). A request sent without a class digest leaves a concurrent refresh free to restore the class. A temporary failure before the SDK hands a use to the custodian lets the caller repeat the same request with the same credential and arguments. A policy refusal stays final. After handoff, retry requires the custodian’s confirmation that nothing was sent.
 - **An old inbox cursor can expire** (§17.4). All readers of a gateway delegate share 64 pending checkpoints and 16 MiB of encoded snapshots. The least recently used checkpoints expire first. Cleanup of the last expired registration for a delegate in a space also removes its checkpoints there. An expired cursor returns `not-found`. Resume from another saved cursor or rescan and deduplicate by message reference. A single snapshot above 8 MiB returns `overloaded` before the page is released. Retry the previous cursor after some permissions renew.
 
 - **A header-only assistant may claim a request** (reading of PRD §13.5 against §17.4). §13.5 closes every right to act, and §17.4 has such an agent claim and return a result. A gateway's credential may carry `claim` and no other (`gateway_bearer_allowed` in `rtk-policy`).
