@@ -5250,7 +5250,10 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    if statement.invitee != identity.certificate.statement.principal {
+    if statement.invitee != identity.certificate.statement.principal
+        || (identity.certificate.statement.client_class == rtk_types::ClientClass::HostTrusting
+            && statement.policy.policy.min_label == ConfidentialityLabel::HostConfidential)
+    {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     // The position the invitee's history starts after: the Add commit's broker-signed
