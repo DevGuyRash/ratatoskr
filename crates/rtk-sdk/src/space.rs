@@ -2597,19 +2597,28 @@ pub(crate) fn growth_separation(
 /// Before joining we have only the signed floor. Existing members also enforce the
 /// protection the space currently earns, before adding the new leaf (§3.4).
 pub(crate) fn protection(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<ConfidentialityLabel> {
-    let policy = &record.policy;
+    let current = crate::label_state::live_label(ctx, record)?;
+    Ok(required_label(&record.policy, current))
+}
+
+fn required_label(policy: &SpacePolicy, current: ConfidentialityLabel) -> ConfidentialityLabel {
     if policy.policy.min_label == ConfidentialityLabel::HostConfidential {
-        return Ok(ConfidentialityLabel::HostConfidential);
+        ConfidentialityLabel::HostConfidential
+    } else {
+        current
     }
-    if let Some((label, _)) = bridged_label(&record.group.membership) {
-        return Ok(label);
+}
+
+fn check_client_floor(policy: &SpacePolicy, candidate: &DeviceCertificate) -> Result<()> {
+    if candidate.client_class == rtk_types::ClientClass::HostTrusting
+        && policy.policy.min_label == ConfidentialityLabel::HostConfidential
+    {
+        return Err(rtk_identity::IdentityError::AdmissionRejected {
+            check: rtk_identity::AdmissionCheck::ClientClass,
+        }
+        .into());
     }
-    let snapshot =
-        crate::endpoint::with_mls_read(
-            ctx,
-            |p, v| Ok(Group::from_space(record.space).info(p, v)?),
-        )?;
-    Ok(earned_label(ctx, record.space, policy, &snapshot.members, snapshot.epoch)?.label)
+    Ok(())
 }
 
 fn separation_for(
@@ -4460,7 +4469,7 @@ pub(crate) fn check_admission(
     tx: &Tx<'_>,
     (now, at): (Timestamp, Timestamp),
     trust: &crate::endpoint::TrustAnchors,
-    (record, label): (&SpaceRecord, ConfidentialityLabel),
+    (record, current): (&SpaceRecord, ConfidentialityLabel),
     policy: &EndpointAdmissionPolicy,
     candidate: &DeviceCertificate,
     key_package_ref: KeyPackageRef,
@@ -4506,7 +4515,9 @@ pub(crate) fn check_admission(
         .map(rtk_identity::Device::current_certificate)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let org = candidate_facts.credential.statement.org;
-    let (log, witness_k) = crate::partner::admission_log(tx, trust, record, org)?;
+    check_client_floor(&record.policy, candidate)?;
+    let label = required_label(&record.policy, current);
+    let (log, witness_k) = crate::partner::admission_log(tx, trust, record, org, current)?;
     let kt = candidate_facts.kt_evidence_at(
         data.candidate.as_ref().map(IdentityCard::lookups),
         &certificate,
@@ -4592,7 +4603,9 @@ pub(crate) fn check_admission(
             confirmed_by,
         )?,
         committer_device_key: committer.device_key,
-        label,
+        // §7.6 permits a founding log without witnesses only while the
+        // space does not earn host confidentiality, even for a Team.
+        label: current,
         lock: admission_lock(&record.group),
         space: record.space,
         key_package_ref,
@@ -4722,7 +4735,7 @@ fn right_name(right: AdmissionRight) -> &'static str {
 /// answers this device's own live invitation, by a right this device still holds, and everything
 /// [`check_admission`] reads about the newcomer is on record.
 struct Staged {
-    label: ConfidentialityLabel,
+    current: ConfidentialityLabel,
     record: SpaceRecord,
     committer: DeviceCertificate,
     admission: AdmissionData,
@@ -4845,7 +4858,8 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         let own = std::slice::from_ref(&me);
         admitter = crate::authority::postures(ctx, &record, own, &conferred)?.pop();
     }
-    let label = protection(ctx, &record)?;
+    let current = crate::label_state::live_label(ctx, &record)?;
+    let label = required_label(&record.policy, current);
     // The admission data reaches every current member before the commit that needs it.
     crate::egress::check_join_declaration(
         offer.egress.as_ref(),
@@ -4932,7 +4946,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         )?;
     }
     Ok(Staged {
-        label,
+        current,
         record,
         committer: me,
         admission,
@@ -4966,7 +4980,7 @@ pub(crate) fn link_grant(
         ctx.tx,
         (ctx.now, ctx.now),
         &ctx.inner.trust,
-        (&staged.record, staged.label),
+        (&staged.record, staged.current),
         &policy,
         &offer.certificate.statement,
         offer.consent.statement.key_package_ref,
@@ -5022,7 +5036,7 @@ pub(crate) fn admit_device(
     bridge: Option<rtk_types::RegistrationId>,
 ) -> Result<PendingAdmission> {
     let Staged {
-        label,
+        current,
         mut record,
         committer: me,
         mut admission,
@@ -5074,12 +5088,15 @@ pub(crate) fn admit_device(
                 .map(|(_, principal)| *principal),
             std::iter::once(offer.certificate.statement.principal),
         )?;
+        // MLS has room for the outcome only. Preserve the endpoint's
+        // explanation for the person deciding how to retry an admission.
+        let mut refusal = None;
         let check = |candidate: &DeviceCertificate| {
             check_admission(
                 tx,
                 (now, now),
                 &inner.trust,
-                (&record_for_check, label),
+                (&record_for_check, current),
                 &policy,
                 candidate,
                 reference,
@@ -5087,12 +5104,17 @@ pub(crate) fn admit_device(
                 &me_for_check,
             )
             .map(|_| ())
-            .map_err(|error| rtk_mls::Error::Refused(rtk_types::HasOutcome::outcome(&error)))
+            .map_err(|error| {
+                let outcome = rtk_types::HasOutcome::outcome(&error);
+                refusal = Some(error);
+                rtk_mls::Error::Refused(outcome)
+            })
         };
-        Ok(match replaces {
-            Some(_) => group.replace_member(p, signer, &header, &consent, v, check)?,
-            None => group.add_member(p, signer, &header, &consent, v, check)?,
-        })
+        match replaces {
+            Some(_) => group.replace_member(p, signer, &header, &consent, v, check),
+            None => group.add_member(p, signer, &header, &consent, v, check),
+        }
+        .map_err(|error| refusal.unwrap_or_else(|| error.into()))
     })?;
     let mls = messages.welcome.len();
     let commit = outbox::queue_commit(
@@ -5253,10 +5275,8 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    if statement.invitee != identity.certificate.statement.principal
-        || (identity.certificate.statement.client_class == rtk_types::ClientClass::HostTrusting
-            && statement.policy.policy.min_label == ConfidentialityLabel::HostConfidential)
-    {
+    check_client_floor(&statement.policy, &identity.certificate.statement)?;
+    if statement.invitee != identity.certificate.statement.principal {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
     // The position the invitee's history starts after: the Add commit's broker-signed

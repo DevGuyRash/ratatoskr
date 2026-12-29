@@ -331,6 +331,7 @@ pub(crate) fn admission_log(
     trust: &TrustAnchors,
     record: &SpaceRecord,
     org: OrgId,
+    current: rtk_types::ConfidentialityLabel,
 ) -> Result<(KtTrust, usize)> {
     // An org the list does not name yet is an input to wait for, like a root nobody told this
     // endpoint of: the others may have taken the commit already.
@@ -342,6 +343,11 @@ pub(crate) fn admission_log(
     let founding = listed(log_of_principal(tx, trust, record.policy.creator))?;
     let mut kt = log.kt;
     if founding.kt.witnesses.is_member_operated() {
+        if !record.group.witness_keys.is_empty()
+            || current == rtk_types::ConfidentialityLabel::HostConfidential
+        {
+            return Err(rtk_kt::KtError::NoQuorum.into());
+        }
         return Ok((kt, 0));
     }
     let asked = u8::try_from(record.policy.witness_k)

@@ -2719,7 +2719,7 @@ fn foreign_delivery(
         // Use the pre-commit roster at the sequenced time. The proposed leaf must
         // never be able to lower the very label deciding whether it may enter.
         let label = if labeled_commit {
-            space::protection(ctx, record)?
+            crate::label_state::live_label(ctx, record)?
         } else {
             record.policy.policy.min_label
         };

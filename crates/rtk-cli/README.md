@@ -264,6 +264,8 @@ A message can no longer be reported once the reporter's copy has burned. `rtk re
 
 Run `rtk space get SPACE` for the current label and `rtk security readers SPACE` for devices, plaintext recipients, operators and history. The label describes new content. A host-served device cannot join while the policy minimum or the current label is host-confidential. A host-trusting device already present prevents that label for as long as it remains. Removing it cannot erase earlier exposure. An enrollment service whose independence is unknown also prevents the claim.
 
+A local Team or direct space founded on a member-operated key log can admit native clients without independent witnesses. It stays sealed. Once the space requires independent witnesses or earns host confidentiality, admission needs a fresh checkpoint with the required signatures. If the witnesses are unavailable, restore contact and refresh the key log before retrying.
+
 A sealed space still reveals metadata. Run `rtk security guarantee SPACE --guarantee metadata` for the broker's view, including the policy it enforces. Run `rtk security guarantee SPACE` for the full list and the limits of each kind of secret use. `rtk explain secret` shows the risks for the uses allowed on a particular handle. A hosted model processes the plaintext sent to it.
 
 Forwarding brokers see headers. Their signed operator statements appear as inline data links when observed by the sequencer. A sequencer restart clears its observations until traffic resumes. This endpoint keeps statements it already saw. Conflicting orders become detectable when members compare records.

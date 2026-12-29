@@ -216,24 +216,42 @@ fn observe(
 }
 
 pub(crate) fn lost_protection(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+    Ok(live(ctx, record)?.1)
+}
+
+pub(crate) fn live_label(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+) -> Result<rtk_types::ConfidentialityLabel> {
+    Ok(live(ctx, record)?.0)
+}
+
+fn live(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+) -> Result<(rtk_types::ConfidentialityLabel, bool)> {
     let snapshot = with_mls_read(ctx, |p, v| {
         Ok(rtk_mls::Group::from_space(record.space).info(p, v)?)
     })?;
     let cached = cached_inputs(ctx, record, &snapshot.members, snapshot.epoch)?;
-    let decision = current_decision(
+    let mut decision = current_decision(
         ctx,
         &cached.input,
         &cached.facts,
         &history(ctx.tx, record.space)?,
         snapshot.epoch,
     );
-    observe(
+    if let Some((label, _)) = space::bridged_label(&record.group.membership) {
+        decision.label = label;
+    }
+    let lost = observe(
         ctx,
         record.space,
         record.policy.generation,
         &cached.input,
         &decision,
-    )
+    )?;
+    Ok((decision.label, lost))
 }
 
 pub(crate) fn current_decision(
