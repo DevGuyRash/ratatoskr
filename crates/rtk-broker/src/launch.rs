@@ -69,6 +69,7 @@ impl Launched {
 /// metadata category, storage encryption, backup retention *B*, roles, legal-demand policy and
 /// transparency-report cadence.
 pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
+    let backups=config.backup_retention_days.map_or_else(||"Backup retention is unknown".to_owned(),|days|format!("broker backups may retain ciphertext and file associations for up to {days} days after removal"));
     OperatorStatement {
         operator: config.operator.clone(),
         jurisdiction: config.jurisdiction.clone(),
@@ -76,7 +77,13 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
         client_ip_retention: config.client_ip_retention.clone(),
         session_log_retention: config.session_log_retention.clone(),
         audit_log_retention: config.audit_log_retention.clone(),
-        delivery_record_retention: config.delivery_record_retention.clone(),
+        delivery_record_retention: format!(
+            "{}. {} {}. Sequencing, storage, transfers and recovery here are operated by {}.",
+            config.delivery_record_retention,
+            crate::blob::FILE_DISCLOSURE,
+            backups,
+            config.operator
+        ),
         link_webhook_log_retention: config.link_webhook_log_retention.clone(),
         join_request_retention: config.join_request_retention.clone(),
         call_metadata_retention: config.call_metadata_retention.clone(),

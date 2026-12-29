@@ -452,7 +452,7 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
     let direct = ctx
         .tx
         .get::<(String, Option<u64>)>("broker-storage", &home.to_bytes())?;
-    let mut facts = Vec::new();
+    let mut facts = vec![rtk_broker::blob::FILE_DISCLOSURE.to_owned()];
     let brokers = if home == sequencer {
         vec![("home broker and sequencer", home)]
     } else {
@@ -488,11 +488,11 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
             .unwrap_or("unknown");
         let backup = match statement.and_then(|(_, retention)| retention) {
             Some(ms) if ms.is_multiple_of(86_400_000) => format!(
-                "broker backups may retain ciphertext for up to {} days after deletion",
+                "broker backups may retain ciphertext and file associations for up to {} days after removal",
                 ms / 86_400_000
             ),
             Some(ms) => format!(
-                "broker backups may retain ciphertext for up to {ms} milliseconds after deletion"
+                "broker backups may retain ciphertext and file associations for up to {ms} milliseconds after removal"
             ),
             None => "backup retention after deletion: unknown".into(),
         };

@@ -519,7 +519,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let storage = inventory["operator_statements"].to_string();
     assert!(storage.contains("LUKS2 on both volumes"), "{storage}");
     assert!(
-        storage.contains("up to 13 days after deletion"),
+        storage.contains("file associations for up to 13 days after removal"),
         "{storage}"
     );
     let query =
@@ -529,7 +529,8 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let explained = bob.done(&["explain", "message", &id]);
     let limits = explained["detail"]["message"]["disclosures"]["limits"].to_string();
     assert!(
-        limits.contains("LUKS2 on both volumes") && limits.contains("up to 13 days after deletion"),
+        limits.contains("LUKS2 on both volumes")
+            && limits.contains("file associations for up to 13 days after removal"),
         "{limits}"
     );
     say(&bob, &space, "hello back from the second machine");
@@ -795,6 +796,16 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     assert!(!twice && said.contains("is running"), "{said}");
     let (copied, said) = keep(&["backup", "--dir", &directory, "--to", &path("copy")]);
     assert!(copied, "{said}");
+    assert!(
+        std::path::Path::new(&directory)
+            .join("broker/blobs/keys")
+            .is_dir()
+    );
+    assert!(
+        !std::path::Path::new(&path("copy"))
+            .join("broker/blobs/keys")
+            .exists()
+    );
     let (moved, said) = keep(&[
         "backup",
         "--final",

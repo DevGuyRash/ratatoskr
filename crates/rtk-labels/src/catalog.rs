@@ -106,9 +106,8 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "The sending principal and device (every submission is authenticated; no sender privacy from the host, §12.8).",
     "Recipients and timestamps, the thread ID, each message's audience and wake targets. Audience expansions and subscription changes are visible as such.",
     "Sizes, padded to the space's size buckets.",
-    "For ordinary uploads, the upload time, each ciphertext hash and which stored files belong to which message, including same-space copies. The file list omits order, names, media types, contents and keys (§7.9, §8.3).",
-    "Whether an upload holds introductions for a newcomer.",
-    "For timed uploads, each ciphertext hash and deletion deadline, and which uploads belong to the same message (§7.9, §8.3).",
+    "Brokers and couriers see file presence. The designated sequencer sees the ordered references, reuse and each deadline, even on submissions it opens and refuses. A successor and anyone with readable backups can learn the associations.",
+    "Storage and transfer operators see ciphertext references, sizes, chunk counts, timing and any space, device, card purpose or deadline on their path. Timing and size can suggest associations. A download does not establish a read.",
     "The message kind and operation class, including that a message carries a sealed secret (kind: secret) or a register write (kind: state), including the reservation writes of a sequenced secret budget (§7.11).",
     "Request IDs and their ancestry, claimed state transitions and their generations, and hop counts.",
     "The requested wake level and the level the broker granted.",
@@ -127,7 +126,7 @@ pub const HOST_INVISIBLE: &[&str] = &[
     "Message bodies, operation arguments, attachment contents and filenames, thread titles, reply references, and mentions.",
     "Locator targets, register names and values, secret values, use policies, and budgets.",
     "Call media, consent manifests except for the broker-enforced subset, and member egress declarations.",
-    "Egress webhook and notify payloads, sealed outcome details, and the private fields inside encrypted envelopes. The host also sees the ciphertext hashes listed separately on submission.",
+    "Egress webhook and notify payloads, sealed outcome details, and the private fields inside encrypted envelopes.",
 ];
 
 pub const HOST_CAPABILITIES: &[&str] = &[

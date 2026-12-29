@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{BrokerError, BrokerResult};
 use crate::wire::ops;
 
+/// Signed operator disclosure and endpoint limits for this build (§3.8).
+pub const FILE_DISCLOSURE: &str = "The space sequencer sees ordered file uses and deadlines even on rejected sends. Relays and couriers see file presence. Storage and transfer operators see ciphertext references, sizes and timing. The server keeps no separate transfer log. Drafts last up to 14 days and member cards up to 28 days from first byte. Instructions travel up to 7 days from sealing. Keys rotate every 21 days, expire 28 days from the start of their slot and retire 7 days later. Live associations can last indefinitely without a ceiling. An hourly sweep forgets ended associations and removes released chunks within 24 hours while storage and authority are available. Outages can delay removal. The server warns on overdue removal. Successors and recovery operators with readable backups can recover associations.";
+
 /// A blob's name: the SHA-256 of its ciphertext chunks, in order.
 pub type BlobName = [u8; 32];
 

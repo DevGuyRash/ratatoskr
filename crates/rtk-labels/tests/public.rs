@@ -2026,18 +2026,17 @@ fn normative_catalogs_and_status_registries_are_complete() {
         assert!(carry.exposed.contains(field));
     }
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
+    assert!(rtk_labels::HOST_VISIBLE_METADATA.iter().any(|entry| {
+        entry.contains("couriers see file presence")
+            && entry.contains("ordered references")
+            && entry.contains("deadline")
+            && entry.contains("readable backups")
+    }));
     assert!(
         rtk_labels::HOST_VISIBLE_METADATA
             .iter()
-            .any(|entry| entry.contains("timed uploads")
-                && entry.contains("same message")
-                && entry.contains("deadline"))
+            .any(|entry| entry.contains("transfer operators") && entry.contains("timing"))
     );
-    assert!(rtk_labels::HOST_VISIBLE_METADATA.iter().any(
-        |entry| entry.contains("ordinary uploads")
-            && entry.contains("which stored files belong to which message")
-            && entry.contains("same-space copies")
-    ));
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
     assert!(
