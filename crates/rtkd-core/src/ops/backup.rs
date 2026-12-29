@@ -8,7 +8,6 @@ use rtk_api::dto::{
     BackupCreateRequest, BackupEntry, BackupHistory, BackupHistoryView, BackupKey,
     BackupManageRequest, BackupManageView, BackupOmission, BackupOmittedView, BackupReadRequest,
     BackupRestoreRequest, BackupRestoreView, BackupSpaceView, BackupView, CompletedTransfer,
-    TransferId,
 };
 use rtk_sdk::{BackupEnvelope, BackupPlan, SpaceContents};
 use rtk_types::SpaceId;
