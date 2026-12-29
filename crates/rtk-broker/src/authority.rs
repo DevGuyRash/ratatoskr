@@ -677,6 +677,9 @@ where
             )?),
             crate::journal::AuthorityData {
                 credential: Some(credential.clone()),
+                // While closed there is no slot, but the decision already
+                // has a time. A later restore must not date it anew.
+                sequenced_at: notice.is_none().then(|| shared.now()),
                 notice,
                 ..Default::default()
             },

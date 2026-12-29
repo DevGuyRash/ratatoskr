@@ -7172,7 +7172,7 @@ where
                         notice_dedup_key(entry.position())?,
                         NoticeRecord {
                             legacy_encoding: false,
-                            accepted_at: self.now(),
+                            accepted_at: data.sequenced_at.unwrap_or_else(|| self.now()),
                             epoch: self.state.epoch,
                             notice,
                             burn_proof: data.burn_proof,
