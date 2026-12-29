@@ -194,6 +194,10 @@ const PARTIES: &str = "request-parties";
 const DEPENDENT: &str = "request-dependent";
 /// The requests whose state changed since [`settle`] looked at them.
 const CHANGED: &str = "request-changed";
+/// A requester stop sequenced after a possible change of claim rights. The local lifecycle
+/// keeps the stop even if replay finds a running claim. Only the repaired timeline can then
+/// establish the close and the start of its dispute window.
+const PROVISIONAL: &str = "request-provisional-stop";
 
 /// Check a resolution body against the same appointment as the signed timeline.
 pub(crate) fn proves_resolution(
@@ -338,6 +342,12 @@ fn take(
             change,
             rtk_proto::StateChange::Cancel | rtk_proto::StateChange::CancelDescendants
         );
+    let provisional = !again
+        && cancels_tree
+        && crate::missed::hole(ctx.tx, space)?.is_some_and(|hole| hole < annotated.seq);
+    if provisional {
+        ctx.tx.put(PROVISIONAL, &key, &annotated.seq)?;
+    }
     if !again && cancels_tree && replay {
         crate::safety::stop_known(ctx, space, request)?;
     }
@@ -363,6 +373,9 @@ fn take(
                 let Some(mut party) = ctx.tx.get::<RequestParties>(PARTIES, &child)? else {
                     continue;
                 };
+                if provisional {
+                    ctx.tx.put(PROVISIONAL, &child, &annotated.seq)?;
+                }
                 let closed = party.cancel(at);
                 ctx.tx.put(PARTIES, &child, &party)?;
                 if closed {
@@ -542,10 +555,22 @@ pub(crate) fn changed(tx: &Tx<'_>, space: SpaceId, request: RequestId) -> Result
 /// closure deletes when it happens, not when somebody next reads.
 pub(crate) fn settle(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     for (request, ()) in ctx.tx.scan::<()>(CHANGED, space.as_bytes())? {
+        if waiting(ctx.tx, space, &request)? {
+            continue;
+        }
         ctx.tx.delete(CHANGED, &request)?;
         dependents(ctx, space, &request)?;
     }
     Ok(())
+}
+
+fn waiting(tx: &Tx<'_>, space: SpaceId, key: &[u8]) -> Result<bool> {
+    let Some(hole) = crate::missed::hole(tx, space)? else {
+        return Ok(false);
+    };
+    Ok(tx
+        .get::<Seq>(PROVISIONAL, key)?
+        .is_some_and(|stop| hole < stop))
 }
 
 fn dependents(ctx: &mut Ctx<'_>, space: SpaceId, prefix: &[u8]) -> Result<()> {
@@ -609,8 +634,9 @@ pub(crate) fn fired_at(
     now: Timestamp,
 ) -> Result<Option<Timestamp>> {
     let request = header.subject_request();
+    let key = crate::request::key(header.space, request);
     let timeline = tx
-        .get::<RequestTimeline>(TIMELINE, &crate::request::key(header.space, request))?
+        .get::<RequestTimeline>(TIMELINE, &key)?
         .unwrap_or_default();
     // A member need not have seen the sealed appointment. Keep evidence
     // even when the objection could not change the local acceptance state.
@@ -618,6 +644,10 @@ pub(crate) fn fired_at(
         return Ok(None);
     }
     let stated = timeline.closes_at(trigger)?.filter(|at| *at <= now);
+    // This gate also covers a direct read, a timer and verification of a tombstone.
+    if tx.exists(PROVISIONAL, &key)? && (stated.is_none() || waiting(tx, header.space, &key)?) {
+        return Ok(None);
+    }
     let Some(held) = crate::request::load(tx, header.space, request)? else {
         return Ok(stated);
     };
