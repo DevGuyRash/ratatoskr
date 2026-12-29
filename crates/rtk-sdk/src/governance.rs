@@ -783,8 +783,9 @@ const LONGEST_TOKEN: rtk_types::DurationMs = rtk_types::DurationMs::from_hours(2
 /// a grant that ended because something else changed: where that change is undone, so is this. What
 /// somebody revoked is for the caller to remember, which gets the identifiers back.
 ///
-/// What was made of one capability shares its first identifier. So all grants of it end together, and the
-/// space never holds a grant beside its own revocation ([`verify_held`]).
+/// What was made of one capability shares its first identifier. So all grants of it end together, also
+/// where one comes after its revocation ([`retire_with`]), and the space never holds a grant beside its own
+/// revocation ([`verify_held`]).
 fn retire(
     policy: &mut SpacePolicy,
     grants: Vec<Signed<GrantIssuance>>,
@@ -814,6 +815,37 @@ fn retire(
     }
     policy.revoked.extend(ended.clone());
     ended.into_iter().collect()
+}
+
+/// End what shares the capability of `late`, a grant that was revoked before it came, as if it had come
+/// before that. Its first identifier stays revoked, so that nothing made of that capability counts later
+/// either. That takes room only where no grant of it is held, and is refused like another grant if there
+/// is none.
+fn retire_with(
+    policy: &mut SpacePolicy,
+    late: &GrantIssuance,
+    at: Timestamp,
+) -> Result<Vec<(Vec<u8>, Timestamp)>> {
+    let (shared, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut policy.grants)
+        .into_iter()
+        .partition(|grant| {
+            let ids = &grant.statement.revocation;
+            ids.iter().any(|id| late.revocation.contains(id))
+        });
+    policy.grants = kept;
+    let mut ended = retire(policy, shared, at);
+    let (Some(first), until) = (late.revocation.first(), first_expiry(late)) else {
+        return Err(Outcome::Malformed.into());
+    };
+    let known = (policy.all_revoked()).any(|(id, held)| id == first && *held >= until);
+    if until > at && !known {
+        if !policy.revoked.contains_key(first) && policy.reserved() >= MAX_REVOKED {
+            return Err(Outcome::Overloaded.into());
+        }
+        policy.revoked.insert(first.clone(), until);
+        ended.push((first.clone(), until));
+    }
+    Ok(ended)
 }
 
 /// Remember the identifiers that somebody revoked in the log of a space at a position, until no token they
@@ -1430,8 +1462,12 @@ pub(crate) fn apply_grant_issuance(
     let at = ctx.now;
     let grants = &mut record.policy.grants;
     grants.retain(|held| first_expiry(&held.statement) > at);
-    if record.policy.revokes(issuance)
-        || first_expiry(issuance) <= at
+    if record.policy.revokes(issuance) {
+        let ended = retire_with(&mut record.policy, issuance, at)?;
+        remember_revoked(ctx, (space, seq), ended.into_iter())?;
+        return space::store(ctx.tx, &record);
+    }
+    if first_expiry(issuance) <= at
         || record
             .policy
             .grants

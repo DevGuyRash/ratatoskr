@@ -9493,3 +9493,99 @@ async fn a_revocation_ends_what_comes_after_it_and_what_shares_its_capability() 
     t.confirmed(&erin).await;
     t.close(vec![d, e]).await;
 }
+
+/// Two grants of one capability and a revocation that names only the first of them. In whatever order the
+/// three come, everybody ends up with neither, and whoever joins later as well. Dave, who may not grant
+/// anything, ends nothing by naming a grant before it comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revocation_ends_the_same_grants_in_whatever_order_they_come() {
+    enum Sent {
+        First,
+        Second,
+        End,
+    }
+    use Sent::{End, First, Second};
+    let t = team(13_941).await;
+    let (dave, d) = carol_of(&t, 13_943).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    let all = [&t.alice, &t.bob, &dave];
+    t.caught_up(&all).await;
+    common::confirm_growth(&t.bob, t.space).await;
+    let lead = write("lead", 0, &["grant:issue", "andon"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, lead, &all).await;
+    let key = rtk_policy::CapabilityIssuer::from_bytes(&[8; 32]);
+    let certificate = certificate_of(&t, &t.bob, &key);
+    let sent = t.bob_sends(CERTIFICATE, certificate, |_| (), |_| ()).await;
+    sent.unwrap();
+    let bob = (&t.bob, t.bob.device, &key);
+    // Each time of another capability, minted in another second.
+    let start = t.bob.endpoint.now().as_millis();
+    let parts = async |of: u64| {
+        let minted = rtk_types::Timestamp::from_millis(start - of * 1000);
+        let first = grants_andon_part(&t, bob, &dave, Some((minted, 1))).await;
+        let second = grants_andon_part(&t, bob, &dave, Some((minted, 2))).await;
+        let ids = [&first, &second].map(|grant| grant_in(grant).statement.revocation);
+        assert_eq!(ids[0][0], ids[1][0]);
+        assert_ne!(ids[0][1], ids[1][1]);
+        (first, second, ids)
+    };
+
+    let orders = [
+        [First, Second, End],
+        [Second, End, First],
+        [First, End, Second],
+        [End, First, Second],
+        [End, Second, First],
+    ];
+    let mut shared = Vec::new();
+    for (of, order) in (1..).zip(orders) {
+        let (first, second, ids) = parts(of).await;
+        for sent in order {
+            match sent {
+                First => drop(t.bob_sends(GRANT, first.clone(), |_| (), |_| ()).await),
+                Second => drop(t.bob_sends(GRANT, second.clone(), |_| (), |_| ()).await),
+                End => t.bob_revokes(vec![ids[0][1].clone()]).await.unwrap(),
+            }
+        }
+        t.caught_up(&all).await;
+        for member in all {
+            let policy = member.endpoint.managed_policy(t.space).await.unwrap();
+            assert!(policy.grants.is_empty(), "a grant is left in order {of}");
+        }
+        assert!(!shared.contains(&ids[0][0]), "the same capability again");
+        shared.push(ids[0][0].clone());
+    }
+
+    let (first, second, ids) = parts(20).await;
+    t.bob_sends(GRANT, second, |_| (), |_| ()).await.unwrap();
+    let ends = Revocation {
+        space: t.space,
+        issuer: dave.device,
+        ids: vec![ids[0][1].clone()],
+    };
+    let ends = Signed::sign(ends, &device_key(&dave)).unwrap();
+    let ends = rtk_codec::to_vec(&ends).unwrap();
+    let ends = t.send_raw(&dave, "rtk-sdk.grant-revoke", ends).await;
+    let ended = d.wait_accepted(ends, WAIT).await.map(drop);
+    assert_eq!(
+        ended.map_err(|error| error.outcome()),
+        Err(Outcome::PolicyDenied)
+    );
+    t.bob_sends(GRANT, first, |_| (), |_| ()).await.unwrap();
+
+    let (erin, e) = person(&t, 13_944, &all).await;
+    t.admit(&erin).await;
+    t.confirmed(&erin).await;
+    let all = [&t.alice, &t.bob, &dave, &erin];
+    t.caught_up(&all).await;
+    for member in all {
+        let policy = member.endpoint.managed_policy(t.space).await.unwrap();
+        let held: Vec<_> = (policy.grants.iter())
+            .map(|grant| grant.statement.revocation[1].clone())
+            .collect();
+        assert_eq!(held, [ids[1][1].clone(), ids[0][1].clone()]);
+        assert!(shared.iter().all(|id| policy.revoked.contains_key(id)));
+    }
+    t.close(vec![d, e]).await;
+}
