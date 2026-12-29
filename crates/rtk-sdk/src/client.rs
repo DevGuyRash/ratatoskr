@@ -996,14 +996,17 @@ impl BrokerClient {
 
     /// Cancel a pending dial or close the established session, then wait for the driver to end.
     pub async fn stop(&self) -> Result<()> {
-        if self.commands.is_closed() {
-            return Err(Outcome::TargetUnavailable.into());
+        let already_closed = self.commands.is_closed();
+        if !already_closed {
+            self.stop.notify_one();
         }
-        self.stop.notify_one();
-        // Closing admission precedes sending session.close. Wait for the driver
-        // to drop its status sender before the last handle can abort it.
+        // Admission closes before session.close is sent. Even a second caller
+        // must wait for the driver to release its endpoint and status sender.
         let mut status = self.status();
         while status.changed().await.is_ok() {}
+        if already_closed {
+            return Err(Outcome::TargetUnavailable.into());
+        }
         Ok(())
     }
 
