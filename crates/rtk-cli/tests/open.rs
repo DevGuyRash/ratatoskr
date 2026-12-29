@@ -272,6 +272,7 @@ async fn native_open_scenario(oblivious: bool) {
     let relay_requests = relay_captures.clone();
     let mut boxes = std::collections::BTreeMap::new();
     let mut links = Vec::new();
+    let pasted = rtk_links::snapshot::Snapshot::default().encode().unwrap();
     let large_snapshot = vec![b'X'; 2 * 1024 * 1024];
     for (n, level) in [
         (1, LinkLevel::L1),
@@ -281,11 +282,14 @@ async fn native_open_scenario(oblivious: bool) {
         (5, LinkLevel::L1),
         (6, LinkLevel::L1),
         (7, LinkLevel::L2),
+        (8, LinkLevel::L1),
     ] {
         let fragment = Fragment::generate(origin.clone());
         let public = PublicLinkUrl::new(origin.clone(), LinkId::from_bytes([n; 16])).unwrap();
         let content = if n == 1 {
             large_snapshot.as_slice()
+        } else if n == 8 {
+            pasted.as_slice()
         } else {
             b"verified creation-time snapshot".as_slice()
         };
@@ -499,6 +503,22 @@ async fn native_open_scenario(oblivious: bool) {
     }
 
     for (index, url) in links.iter().enumerate() {
+        if index == 7 {
+            let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
+                .env_clear()
+                .arg("--state-dir")
+                .arg(state.path())
+                .args(["open", url.as_str()])
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout),
+                pasted
+            );
+            continue;
+        }
         let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));
         command
             .env_clear()
@@ -627,7 +647,7 @@ async fn native_open_scenario(oblivious: bool) {
     server.await.unwrap();
     if oblivious {
         let relay_captures = relay_captures.lock().unwrap();
-        assert_eq!(relay_captures.len(), 20);
+        assert_eq!(relay_captures.len(), 23);
         for body in relay_captures.iter() {
             for private in [
                 b"/v1/kt/lookup".as_slice(),
@@ -641,7 +661,7 @@ async fn native_open_scenario(oblivious: bool) {
     let captures = captured.lock().unwrap();
     assert_eq!(
         captures.len(),
-        20,
+        23,
         "verified and forged boxes fetch actual KT evidence; redirects and hostile work stop before KT"
     );
     for bytes in captures.iter() {
