@@ -2244,13 +2244,18 @@ fn rejected_disclosures_never_claim_delivery() {
                 &mut replayed_history,
             )
             .unwrap();
-        // D8: restore cannot know the attempt never started; its conservative mark survives.
-        assert_eq!(replayed_history.exposures().len(), 1);
-        assert_eq!(history.exposures().is_empty(), !started);
-        assert!(replayed_history.render().contains("possibly delivered"));
-        assert!(!history.render().contains("was delivered"));
-        assert_eq!(history.render().contains("possibly delivered"), started);
-        assert_eq!(history.exposures().len(), usize::from(started));
+        // Replay retains its conservative mark, qualified by the definite refusal.
+        assert!(
+            replayed_history
+                .exposures()
+                .iter()
+                .any(|record| matches!(record, labels::ExposureRecord::Mark(_)))
+        );
+        for evidence in [&history, &replayed_history] {
+            assert!(evidence.render().contains("refused"));
+            assert!(!evidence.render().contains("possibly delivered"));
+            assert!(!evidence.render().contains("was delivered"));
+        }
         assert!(!ledger.entry(id).unwrap().counts_as_exposure());
         assert_eq!(
             ledger
@@ -2512,6 +2517,7 @@ fn live_and_replayed_outcomes_and_reconciliations_agree() {
                     }
                     Resolution::ConfirmedNotDone => {
                         assert!(rendered.contains("did not occur"));
+                        assert!(!rendered.contains("possibly delivered"));
                     }
                     Resolution::Abandoned => assert_eq!(reconciled_history, history),
                 }
