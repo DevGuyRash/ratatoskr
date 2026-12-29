@@ -174,6 +174,23 @@ async fn role_mutations_and_reads_use_rights_and_role_versions() {
             .policy_generation,
         Generation(1)
     );
+    // The broker records each sequenced role control once, without the sealed role or reason.
+    let scope = rtk_proto::Scope::Space(f.space);
+    for _ in 0..2 {
+        let mut log = rtk_retention::audit::AuditLog::new(scope);
+        let mut changes = Vec::new();
+        for row in f.broker.audit_records(scope, 1).await.unwrap() {
+            let event = log.apply(&row, &f.broker_signer.verifying_key()).unwrap();
+            if event.kind == rtk_retention::audit::AuditKind::RoleChanged {
+                assert_eq!(event.actor, Some(f.members[0].device()));
+                changes.push(event.subject);
+            }
+        }
+        assert_eq!(changes.len(), 3, "{changes:?}");
+        assert!(changes.iter().all(|subject| matches!(subject, rtk_retention::audit::AuditSubject::Message(m) if m.space == f.space)));
+        assert_ne!(changes[0], changes[1]);
+        assert_ne!(changes[1], changes[2]);
+    }
     // A member can submit opaque control bytes to the broker. Every endpoint still rejects a
     // signed role control from an editor who lacks role:create; this reaches the receive guard.
     #[derive(serde::Serialize)]
