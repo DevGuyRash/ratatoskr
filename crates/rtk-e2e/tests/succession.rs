@@ -559,7 +559,7 @@ async fn interrupted_removal(before_loss: bool) {
     let vote = a.vote(&proposal).await;
     let decision = Appointment {
         continuity: None,
-        statement: vote.statement.statement.clone(),
+        statement: vote.statement.decision.clone(),
         votes: vec![vote],
     };
     let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
@@ -744,7 +744,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
             let key = signer(&SECOND);
             let receipt = rtk_proto::Signed::sign(
                 rtk_delivery::Retirement {
-                    decision: request.statement.0.statement.statement,
+                    decision: request.statement.0.statement.decision,
                     server: key.verifying_key(),
                 },
                 &key,
@@ -936,7 +936,7 @@ async fn interrupted_posts() {
     let vote = a.vote(&proposal).await;
     let decision = Appointment {
         continuity: None,
-        statement: vote.statement.statement.clone(),
+        statement: vote.statement.decision.clone(),
         votes: vec![vote],
     };
     let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
@@ -1425,7 +1425,7 @@ async fn temporary_administrator(expire_before_transfer: bool) {
     let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
     let decision = Appointment {
         continuity: None,
-        statement: votes[0].statement.statement.clone(),
+        statement: votes[0].statement.decision.clone(),
         votes,
     };
     if expire_before_transfer {
@@ -1874,11 +1874,15 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             hash: [61; 32],
         },
     };
-    let old_vote = rtk_delivery::SuccessionVote {
-        retirement: None,
-        device: a.member.device,
-        statement: rtk_proto::Signed::sign(obsolete.clone(), &voter.key).unwrap(),
-    };
+    let old_vote = rtk_proto::Signed::sign(
+        rtk_delivery::BindingVote {
+            retirement: None,
+            device: a.member.device,
+            decision: obsolete.clone(),
+        },
+        &voter.key,
+    )
+    .unwrap();
     let refused = world
         .start(
             SECOND,
@@ -2050,15 +2054,15 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .approve_succession(proposal.clone(), None)
         .await
         .unwrap();
-    assert_eq!(retry.statement, vote.statement);
+    assert_eq!(retry, vote);
     assert_eq!(
-        vote.statement.statement.generation,
+        vote.statement.decision.generation,
         Generation(old.generation.0 + 1)
     );
-    let new = SequencerLease::new(vote.statement.statement.generation, successors[0]);
+    let new = SequencerLease::new(vote.statement.decision.generation, successors[0]);
     let mut appointment = Appointment {
         continuity: None,
-        statement: vote.statement.statement.clone(),
+        statement: vote.statement.decision.clone(),
         votes: vec![vote.clone()],
     };
     assert!(
@@ -2099,7 +2103,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     drop(empty);
     // A vote replayed with the other member's device ID contributes no signature.
     let mut invented = appointment.clone();
-    invented.votes[1].statement = invented.votes[0].statement.clone();
+    invented.votes[1].signature = invented.votes[0].signature;
     assert!(world.start(SECOND, Some(invented)).await.is_err());
     let mut stale = appointment.clone();
     stale.statement.generation = old.generation;
@@ -2601,7 +2605,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
     let later = Appointment {
         continuity: None,
-        statement: votes[0].statement.statement.clone(),
+        statement: votes[0].statement.decision.clone(),
         votes,
     };
     failpoints::set("succession.after_apply", Action::Error);
@@ -2722,7 +2726,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let votes = vec![a.vote(&after).await, b.vote(&after).await];
     let next = Appointment {
         continuity: None,
-        statement: votes[0].statement.statement.clone(),
+        statement: votes[0].statement.decision.clone(),
         votes,
     };
     let fourth = world.start(FOURTH, Some(next.clone())).await.unwrap();

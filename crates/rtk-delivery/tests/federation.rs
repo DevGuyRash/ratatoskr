@@ -1,7 +1,7 @@
 mod common;
 use common::*;
 use rtk_delivery::*;
-use rtk_proto::{BrokerId, Signed};
+use rtk_proto::BrokerId;
 use rtk_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 fn setup() -> (SuccessionStatement, Vec<SuccessionVote>, SuccessionPolicy) {
@@ -27,11 +27,17 @@ fn setup() -> (SuccessionStatement, Vec<SuccessionVote>, SuccessionPolicy) {
                 verified_anchor: statement.anchor,
             },
         );
-        votes.push(SuccessionVote {
-            retirement: None,
-            device: d(i),
-            statement: Signed::sign(statement.clone(), &key).unwrap(),
-        });
+        votes.push(
+            rtk_proto::Signed::sign(
+                rtk_delivery::BindingVote {
+                    retirement: None,
+                    device: d(i),
+                    decision: statement.clone(),
+                },
+                &key,
+            )
+            .unwrap(),
+        );
     }
     let policy = SuccessionPolicy {
         space: s(1),
@@ -50,11 +56,9 @@ fn succession_verifies_signatures_quorum_broker_generation_and_common_anchor() {
     let (statement, votes, policy) = setup();
     verify_succession(&statement, &votes, &policy).unwrap();
     let mut noisy = votes.clone();
-    noisy.push(SuccessionVote {
-        retirement: None,
-        device: d(99),
-        statement: votes[0].statement.clone(),
-    });
+    let mut unknown = votes[0].clone();
+    unknown.statement.device = d(99);
+    noisy.push(unknown);
     verify_succession(&statement, &noisy, &policy).unwrap();
     assert!(verify_succession(&statement, &votes[..1], &policy).is_err());
     let mut view = SequencerView::new(s(1), Generation(1), BrokerId([1; 32]));

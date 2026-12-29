@@ -281,7 +281,7 @@ impl Proposal {
         let first = ballots.first().ok_or_else(denied)?;
         let checkpoint = first.checkpoint;
         if ballots.iter().any(|b| {
-            b.vote.device != b.report.statement.device
+            b.vote.statement.device != b.report.statement.device
                 || b.checkpoint != checkpoint
                 || b.organizer != first.organizer
                 || b.rules != first.rules

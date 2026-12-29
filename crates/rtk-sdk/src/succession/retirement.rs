@@ -127,7 +127,7 @@ pub(super) fn remember<'a>(
     tx: &Tx<'_>,
     votes: impl Iterator<Item = &'a SuccessionVote>,
 ) -> Result<()> {
-    for receipt in votes.filter_map(|vote| vote.retirement.as_ref()) {
+    for receipt in votes.filter_map(|vote| vote.statement.retirement.as_ref()) {
         tx.put(RETIRED, &id(&receipt.statement.decision)?, receipt)?;
     }
     Ok(())
@@ -169,11 +169,14 @@ pub(crate) fn sign(ctx: &Ctx<'_>, statement: SuccessionStatement) -> Result<Succ
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    Ok(SuccessionVote {
-        retirement: release(ctx.tx, &statement)?,
-        device: ctx.inner.device,
-        statement: Signed::sign(statement, ctx.inner.keys().signing())?,
-    })
+    Ok(Signed::sign(
+        rtk_delivery::BindingVote {
+            retirement: release(ctx.tx, &statement)?,
+            device: ctx.inner.device,
+            decision: statement,
+        },
+        ctx.inner.keys().signing(),
+    )?)
 }
 
 impl Endpoint {
@@ -237,13 +240,13 @@ impl Endpoint {
         self.run(move |ctx| {
             let vote = live(ctx.tx, space)?;
             if ctx.delegate.is_some()
-                || vote.device != ctx.inner.device
+                || vote.statement.device != ctx.inner.device
                 || super::retired(ctx.tx, space)?
             {
                 return Err(Outcome::PolicyDenied.into());
             }
             let key = ctx.inner.keys();
-            let statement = vote.statement.verify(&key.signing().verifying_key())?;
+            let statement = &vote.verify(&key.signing().verifying_key())?.decision;
             if statement.space != space
                 || super::moves(ctx.tx, space)?
                     .iter()
@@ -292,10 +295,10 @@ impl Endpoint {
                 return Ok(space);
             }
             let vote = live(ctx.tx, space)?;
-            if vote.device != ctx.inner.device
-                || vote
-                    .statement
+            if vote.statement.device != ctx.inner.device
+                || &vote
                     .verify(&ctx.inner.keys().signing().verifying_key())?
+                    .decision
                     != decision
             {
                 return Err(Outcome::CasConflict.into());

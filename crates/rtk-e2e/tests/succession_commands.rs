@@ -924,8 +924,8 @@ async fn group_journey(env: Env) {
         .decode(outsider["vote"].as_str().unwrap().as_bytes())
         .unwrap();
     let mut ballot: rtk_delivery::SuccessionVote = rtk_codec::from_slice(&original).unwrap();
-    ballot.device = absent.device;
-    ballot.statement = rtk_proto::Signed::sign(ballot.statement.statement, &kc).unwrap();
+    ballot.statement.device = absent.device;
+    ballot = rtk_proto::Signed::sign(ballot.statement, &kc).unwrap();
     outsider["vote"] = json!(data_encoding::BASE64.encode(&rtk_codec::to_vec(&ballot).unwrap()));
     let unauthorized = env.path("unauthorized.json");
     let request = rtk_proto::Signed::sign(rtk_broker::succession::RetireVote(ballot), &kc).unwrap();
@@ -2122,7 +2122,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
         rtk_codec::from_slice(&encoded).unwrap();
     if !team && !offline {
         let mut stripped = altered.clone();
-        assert!(stripped.vote.retirement.take().is_some());
+        assert!(stripped.vote.statement.retirement.take().is_some());
         let first = data_encoding::BASE64.encode(&rtk_codec::to_vec(&stripped).unwrap());
         let rejected = recovery_step(
             &a,

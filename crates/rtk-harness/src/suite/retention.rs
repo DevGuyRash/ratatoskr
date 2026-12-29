@@ -875,7 +875,7 @@ fn succession_after_burn(
 ) -> Result<bool, Error> {
     use rtk_delivery::{
         Anchor, SequencerView, SuccessionPolicy, SuccessionQuorum, SuccessionSigner,
-        SuccessionStatement, SuccessionVote,
+        SuccessionStatement,
     };
     let head = checkpoint.verify(&message.broker_key)?;
     let anchor = Anchor {
@@ -941,11 +941,14 @@ fn succession_after_burn(
         .into(),
     };
     let vote = |device, key: &SigningKey| -> Result<_, Error> {
-        Ok(SuccessionVote {
-            retirement: None,
-            device,
-            statement: Signed::sign(statement.clone(), key)?,
-        })
+        Ok(rtk_proto::Signed::sign(
+            rtk_delivery::BindingVote {
+                retirement: None,
+                device,
+                decision: statement.clone(),
+            },
+            key,
+        )?)
     };
     let home = BrokerId::from_key(&message.broker_key);
     let mut view = SequencerView::new(space(), Generation(1), home);

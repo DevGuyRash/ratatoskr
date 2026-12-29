@@ -46,7 +46,7 @@ pub(super) fn require_uncommitted(
 ) -> Result<()> {
     if tx
         .get::<Ballot>(SIGNED, space.as_bytes())?
-        .is_some_and(|b| b.vote.statement.statement.generation >= generation)
+        .is_some_and(|b| b.vote.statement.decision.generation >= generation)
     {
         return Err(Outcome::CasConflict.into());
     }
@@ -275,7 +275,7 @@ fn ready_to_vote(
     if ctx
         .tx
         .get::<SuccessionVote>(VOTE, source.as_bytes())?
-        .is_some_and(|vote| vote.statement.statement.generation >= plan.statement.generation)
+        .is_some_and(|vote| vote.statement.decision.generation >= plan.statement.generation)
     {
         return Err(Outcome::CasConflict.into());
     }
@@ -307,7 +307,7 @@ fn checked(
     if let Some(own) = certificate
         .ballots
         .iter()
-        .find(|b| b.vote.device == ctx.inner.device)
+        .find(|b| b.vote.statement.device == ctx.inner.device)
         && own.report.statement != here.history
     {
         return Err(Outcome::Fenced.into());
@@ -347,7 +347,7 @@ impl Endpoint {
             own.ok_or(Outcome::PolicyDenied)?;
             let source = plan.statement.space;
             if let Some(ballot) = ctx.tx.get::<Ballot>(SIGNED, source.as_bytes())? {
-                if ballot.vote.statement.statement != plan.statement {
+                if ballot.vote.statement.decision != plan.statement {
                     return Err(Outcome::CasConflict.into());
                 }
                 return Ok((plan, Ok(ballot)));
@@ -448,7 +448,7 @@ impl Endpoint {
 
     pub async fn certify_fresh(&self, mut certificate: Certificate) -> Result<(Plan, Certificate)> {
         self.run_changed(move |ctx| {
-            certificate.ballots.sort_by_key(|b| b.vote.device);
+            certificate.ballots.sort_by_key(|b| b.vote.statement.device);
             let plan = checked(ctx, &certificate, None)?;
             let source = plan.statement.space;
             if let Some(old) = ctx.tx.get::<Certificate>(CERTIFIED, source.as_bytes())?
@@ -456,7 +456,7 @@ impl Endpoint {
                 && old
                     .ballots
                     .first()
-                    .is_some_and(|b| b.vote.statement.statement == plan.statement)
+                    .is_some_and(|b| b.vote.statement.decision == plan.statement)
             {
                 checked(ctx, &old, None)?;
                 return Ok((plan, old));
@@ -835,7 +835,7 @@ impl Endpoint {
                         || old
                             .ballots
                             .first()
-                            .is_none_or(|b| b.vote.statement.statement != plan.statement)
+                            .is_none_or(|b| b.vote.statement.decision != plan.statement)
                 })
             {
                 ctx.tx.put(CERTIFIED, source, &certificate)?;

@@ -1348,7 +1348,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     let ballot = &request.statement.0;
-    let decision = &ballot.statement.statement;
+    let decision = &ballot.statement.decision;
     let space = decision.space;
     let scope = Scope::Space(space);
     let primary = &journals.primary;
@@ -1361,13 +1361,13 @@ where
     let (eligible, required) = plan.quorum(&source.policy.lock)?.required()?;
     let (person, key) = source
         .devices
-        .get(&ballot.device)
+        .get(&ballot.statement.device)
         .copied()
         .or_else(|| {
             plan.pair
                 .as_ref()?
                 .represented
-                .filter(|(_, d, _)| *d == ballot.device)
+                .filter(|(_, d, _)| *d == ballot.statement.device)
                 .map(|(p, _, k)| (p, k))
         })
         .ok_or_else(denied)?;
@@ -1386,7 +1386,7 @@ where
         .compute()
         .submit(move || -> BrokerResult<_> {
             let signed = request.verify(&key)?;
-            Ok(signed.0.statement.verify(&key)?.clone())
+            Ok(signed.0.verify(&key)?.decision.clone())
         })?
         .await??;
     // The same predecessor lease and row lock guard transfer_space. A

@@ -1225,7 +1225,9 @@ async fn succession(
     };
     if let Some(vote) = &own
         && !input.follow
-        && !votes.iter().any(|v| v.device == vote.device)
+        && !votes
+            .iter()
+            .any(|v| v.statement.device == vote.statement.device)
     {
         votes.push(vote.clone())
     }
@@ -1313,7 +1315,7 @@ async fn succession(
         "The creator or a group administrator must name replacements before the original server is lost."
     } else if own
         .as_ref()
-        .is_some_and(|vote| vote.statement.statement.new_broker == current)
+        .is_some_and(|vote| vote.statement.decision.new_broker == current)
     {
         "This device has verified the installation. The former server can never take this conversation back."
     } else if own.is_some() {

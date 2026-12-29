@@ -28,11 +28,6 @@ pub struct SuccessionStatement {
     pub generation: Generation,
     pub anchor: Anchor,
 }
-impl Statement for SuccessionStatement {
-    fn statement_class(&self) -> StatementClass {
-        StatementClass::new("ratatoskr.sequencer-succession", KeyClass::Device)
-    }
-}
 /// An eligible device's key and the checkpoint it actually verified, supplied from authenticated
 /// roster and checkpoint records. These facts never come from the succession statement itself.
 #[derive(Clone, Copy, Debug)]
@@ -106,13 +101,23 @@ impl Statement for Retirement {
         StatementClass::new("ratatoskr.succession.retired/1", KeyClass::Broker)
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SuccessionVote {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retirement: Option<Signed<Retirement>>,
+/// A voter's signature covers the decision and that voter's prior receipt,
+/// including its absence. The decision alone is shared by the whole quorum.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingVote {
     pub device: DeviceId,
-    pub statement: Signed<SuccessionStatement>,
+    pub decision: SuccessionStatement,
+    pub retirement: Option<Signed<Retirement>>,
 }
+
+impl Statement for BindingVote {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.succession.vote/1", KeyClass::Device)
+    }
+}
+
+pub type SuccessionVote = Signed<BindingVote>;
+
 /// Every device signature is checked independently; multiple devices of one principal count once.
 pub fn verify_succession(
     statement: &SuccessionStatement,
@@ -133,7 +138,7 @@ pub fn verify_succession(
     }
     let mut principals = BTreeSet::new();
     for vote in votes {
-        let Some(signer) = policy.devices.get(&vote.device) else {
+        let Some(signer) = policy.devices.get(&vote.statement.device) else {
             continue;
         };
         if !eligible.contains(&signer.principal)
@@ -142,14 +147,14 @@ pub fn verify_succession(
                 .as_ref()
                 .is_some_and(|s| !s.voters.contains(&signer.principal))
             || signer.verified_anchor != statement.anchor
-            || vote.statement.statement != *statement
+            || vote.statement.decision != *statement
         {
             continue;
         }
-        if vote.statement.verify(&signer.key).is_err() {
+        if vote.verify(&signer.key).is_err() {
             continue;
         }
-        if let Some(receipt) = &vote.retirement {
+        if let Some(receipt) = &vote.statement.retirement {
             let retired = &receipt.statement;
             let old = &retired.decision;
             if receipt.verify(&retired.server).is_err()

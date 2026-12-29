@@ -102,7 +102,7 @@ pub(super) async fn dispatch(
                             .as_ref()
                             .is_some_and(|held| held != &ballot.continuity)
                             || ballot.continuity.statement.statement
-                                != ballot.vote.statement.statement
+                                != ballot.vote.statement.decision
                         {
                             return Err(Error::refused(Outcome::PolicyInputStale, REPORT));
                         }

@@ -737,7 +737,7 @@ async fn elect(
         .chain(linked.then_some(&s.carol.endpoint))
     {
         let vote = endpoint.pair_ballot(space).await.unwrap().unwrap();
-        assert_eq!(vote.vote.statement.statement.new_broker, expected);
+        assert_eq!(vote.vote.statement.decision.new_broker, expected);
         assert_eq!(
             BrokerId::from_key(&vote.continuity.statement.previous),
             previous

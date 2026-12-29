@@ -381,11 +381,11 @@ impl Endpoint {
             let statement = proof.statement.statement.clone();
             let space = statement.space;
             if let Some(old) = ctx.tx.get::<SuccessionVote>(crate::succession::VOTE, space.as_bytes())? {
-                if old.statement.statement == statement {
+                if old.statement.decision == statement {
                     ctx.tx.put(READY, &statement.anchor.hash, proof)?;
                     return Ok(Ok(old));
                 }
-                if proof.statement.prior.as_ref().map(|p| &p.statement.0) != Some(&old.statement.statement) {
+                if proof.statement.prior.as_ref().map(|p| &p.statement.0) != Some(&old.statement.decision) {
                     return Err(Outcome::CasConflict.into());
                 }
             }
@@ -435,7 +435,7 @@ impl Endpoint {
         };
         self.run(move |ctx| {
             let continuity =
-                held(ctx.tx, &vote.statement.statement)?.ok_or(Outcome::DependencyMissing)?;
+                held(ctx.tx, &vote.statement.decision)?.ok_or(Outcome::DependencyMissing)?;
             Ok(Some(PairBallot { vote, continuity }))
         })
         .await
@@ -451,9 +451,9 @@ fn check_counterpart(ctx: &Ctx<'_>, ballot: &PairBallot) -> Result<PairService> 
         ctx.now,
         &ctx.inner.trust,
         rule.counterpart,
-        ballot.vote.device,
+        ballot.vote.statement.device,
     )?;
-    if ballot.vote.statement.verify(&counterpart_key)? != statement {
+    if &ballot.vote.verify(&counterpart_key)?.decision != statement {
         return Err(Outcome::HeaderMismatch.into());
     }
     let (principal, device, key) = rule.represented.ok_or(Outcome::NotAdmitted)?;

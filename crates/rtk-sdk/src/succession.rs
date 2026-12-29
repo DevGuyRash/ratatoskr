@@ -280,8 +280,8 @@ impl Endpoint {
             if let Some(old) = ctx
                 .tx
                 .get::<SuccessionVote>(VOTE, proposal.space.as_bytes())?
-                && old.statement.statement.generation >= decision.generation
-                && old.statement.statement != decision
+                && old.statement.decision.generation >= decision.generation
+                && old.statement.decision != decision
             {
                 return Err(Outcome::CasConflict.into());
             }
@@ -383,7 +383,7 @@ impl Endpoint {
             }
             let vote = ctx.tx.get::<SuccessionVote>(VOTE, space.as_bytes())?;
             if let Some(vote) = &vote {
-                let decision = &vote.statement.statement;
+                let decision = &vote.statement.decision;
                 // Retain the durable one-vote constraint even when the former
                 // writer returned and advanced before installation. Never hand
                 // out that vote as permission to cut off the new end.
@@ -465,9 +465,9 @@ impl Endpoint {
                 crate::pair_service::require(ctx, &statement)?;
             }
             if let Some(old) = ctx.tx.get::<SuccessionVote>(VOTE, space.as_bytes())?
-                && old.statement.statement.generation >= statement.generation
+                && old.statement.decision.generation >= statement.generation
             {
-                if old.statement.statement == statement {
+                if old.statement.decision == statement {
                     return Ok(Ok(old));
                 }
                 return Err(Outcome::CasConflict.into());
@@ -562,7 +562,7 @@ impl Endpoint {
                     .tx
                     .get(VOTE, space.as_bytes())?
                     .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
-                if voted.statement.statement != statement {
+                if voted.statement.decision != statement {
                     return Err(Outcome::CasConflict.into());
                 }
             }

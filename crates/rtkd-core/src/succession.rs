@@ -133,12 +133,12 @@ pub async fn operator(
                 rtk_codec::from_slice(&bytes).map_err(|_| invalid())
             };
             let votes = files.iter().map(decode).collect::<Result<Vec<_>>>()?;
-            let statement = votes[0].statement.statement.clone();
+            let statement = votes[0].statement.decision.clone();
             let mut seen = std::collections::BTreeSet::new();
             if statement.new_broker != keys.broker_id()
                 || votes
                     .iter()
-                    .any(|v| v.statement.statement != statement || !seen.insert(v.device))
+                    .any(|v| v.statement.decision != statement || !seen.insert(v.statement.device))
             {
                 return Err(Error::refused(
                     Outcome::PolicyDenied,

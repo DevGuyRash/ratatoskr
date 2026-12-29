@@ -841,7 +841,7 @@ where
                 if let Some(first) = assembly.certificate.ballots.first()
                     && crate::succession::was_retired(
                         &journals.primary,
-                        &first.vote.statement.statement,
+                        &first.vote.statement.decision,
                     )
                     .await?
                 {
