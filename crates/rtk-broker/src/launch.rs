@@ -390,6 +390,7 @@ enum Job {
         rtk_delivery::VoterSelection,
     ),
     Install(Box<crate::succession::Appointment>),
+    Retire(Box<rtk_proto::Signed<crate::succession::RetireVote>>),
     Open(Box<rtk_proto::Signed<fresh::Opening>>),
 }
 enum Opened {
@@ -400,6 +401,7 @@ enum Opened {
     ),
     Certified(Box<crate::succession::fresh::Inspection>),
     Installed,
+    Retired(Box<rtk_proto::Signed<rtk_delivery::Retirement>>),
     Receipt(Box<rtk_proto::Signed<fresh::Receipt>>),
 }
 
@@ -507,6 +509,17 @@ pub async fn open_successor(
     match offline(config, Job::Open(Box::new(opening))).await? {
         Opened::Receipt(receipt) => Ok(*receipt),
         _ => Err(BrokerError::Failed("expected successor receipt")),
+    }
+}
+
+/// Permanently exclude a decision before the signer votes again (§18.4).
+pub async fn retire_vote(
+    config: &BrokerConfig,
+    request: rtk_proto::Signed<crate::succession::RetireVote>,
+) -> BrokerResult<rtk_proto::Signed<rtk_delivery::Retirement>> {
+    match offline(config, Job::Retire(Box::new(request))).await? {
+        Opened::Retired(receipt) => Ok(*receipt),
+        _ => Err(BrokerError::Failed("expected retirement receipt")),
     }
 }
 
@@ -790,7 +803,12 @@ where
             let path = config
                 .signing_directory()
                 .join(format!("members-{space}.rce"));
-            let prior = fresh::accepted(&path, &keys.verifying_key(), space)?;
+            let mut prior = fresh::accepted(&path, &keys.verifying_key(), space)?;
+            if let Some(saved) = &prior
+                && crate::succession::was_retired(&journals.primary, &saved.plan.statement).await?
+            {
+                prior = None;
+            }
             let destination = prior.as_ref().map(|a| a.plan.destination);
             let (mut offer, policy, devices, signers) = crate::succession::inspect(
                 &journals,
@@ -803,6 +821,15 @@ where
             )
             .await?;
             if let Some(assembly) = submitted {
+                if let Some(first) = assembly.certificate.ballots.first()
+                    && crate::succession::was_retired(
+                        &journals.primary,
+                        &first.vote.statement.statement,
+                    )
+                    .await?
+                {
+                    return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+                }
                 let held = &assembly.certificate.offer.statement;
                 if held.proposal != offer.proposal || held.epoch != offer.epoch {
                     return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
@@ -881,6 +908,12 @@ where
             .boxed()
             .await?;
             Ok(Opened::Receipt(Box::new(receipt)))
+        }
+        Job::Retire(request) => {
+            let receipt = crate::succession::retire_vote(&journals, &keys, *request)
+                .boxed()
+                .await?;
+            Ok(Opened::Retired(Box::new(receipt)))
         }
         Job::Install(decision) => {
             let leases = Leases::single(keys.broker_id());

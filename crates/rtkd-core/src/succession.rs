@@ -51,6 +51,19 @@ fn refusal(error: BrokerError) -> Error {
     Error::refused(error.outcome(), reason)
 }
 
+/// Carry the appointed server's refusal back to the withdrawing voter.
+pub async fn retire(config: &Path, text: &str) -> Result<serde_json::Value> {
+    let config = BrokerConfig::load(config).map_err(refusal)?;
+    let invalid = || Error::malformed("Give the signed request from retire-vote.");
+    let bytes = BASE64.decode(text.as_bytes()).map_err(|_| invalid())?;
+    let request = rtk_codec::from_slice(&bytes).map_err(|_| invalid())?;
+    let receipt = rtk_broker::retire_vote(&config, request)
+        .await
+        .map_err(refusal)?;
+    let encoded = rtk_codec::to_vec(&receipt).map_err(|_| invalid())?;
+    Ok(serde_json::json!({"retirement":BASE64.encode(&encoded)}))
+}
+
 /// Prepare an identity before the outage, inspect the surviving state after
 /// stopping the former service, or commit a quorum of signed votes.
 pub async fn operator(

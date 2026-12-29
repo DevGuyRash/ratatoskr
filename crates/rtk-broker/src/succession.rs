@@ -1307,6 +1307,108 @@ pub(crate) struct Archive {
     pub lease: SequencerLease,
 }
 
+fn retirement_key(statement: &SuccessionStatement) -> BrokerResult<DedupKey> {
+    Ok(state_key(
+        "succession.retirement",
+        &tagged_digest("ratatoskr.succession.statement", statement)?,
+    ))
+}
+
+pub(crate) async fn was_retired<P: JournalApplier>(
+    primary: &P,
+    statement: &SuccessionStatement,
+) -> BrokerResult<bool> {
+    Ok(primary
+        .read_register(statement.space, retirement_key(statement)?)
+        .await?
+        .is_some())
+}
+
+/// A partial vote suffices. There may be no offer on this machine, and
+/// the voter may have discovered a different history after signing it.
+pub(crate) async fn retire_vote<P, J>(
+    journals: &Journals<P, J>,
+    keys: &crate::BrokerKeys,
+    request: Signed<RetireVote>,
+) -> BrokerResult<Signed<rtk_delivery::Retirement>>
+where
+    P: JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let ballot = &request.statement.0;
+    let decision = &ballot.statement.statement;
+    let space = decision.space;
+    let scope = Scope::Space(space);
+    let primary = &journals.primary;
+    let mut read = primary
+        .begin_apply(JournalKind::Authority, scope, None)
+        .await?;
+    let source = source(&mut read).await?;
+    drop(read);
+    let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
+    let (eligible, required) = plan.quorum(&source.policy.lock)?.required()?;
+    let (person, key) = source
+        .devices
+        .get(&ballot.device)
+        .copied()
+        .or_else(|| {
+            plan.pair
+                .as_ref()?
+                .represented
+                .filter(|(_, d, _)| *d == ballot.device)
+                .map(|(p, _, k)| (p, k))
+        })
+        .ok_or_else(denied)?;
+    let named = &decision.selection.as_ref().ok_or_else(denied)?.voters;
+    if decision.new_broker != keys.broker_id()
+        || !plan.brokers.contains(&decision.new_broker)
+        || named.len() != required
+        || !named.is_subset(&eligible)
+        || !named.contains(&person)
+    {
+        return Err(denied());
+    }
+    let previous = Generation(decision.generation.0.checked_sub(1).ok_or_else(fenced)?);
+    let marker = retirement_key(decision)?;
+    let decision = journals
+        .compute()
+        .submit(move || -> BrokerResult<_> {
+            let signed = request.verify(&key)?;
+            Ok(signed.0.statement.verify(&key)?.clone())
+        })?
+        .await??;
+    // The same predecessor lease and row lock guard transfer_space. A
+    // transfer changes that lease in its commit, excluding a late receipt.
+    let mut tx = primary
+        .sequenced(space, SequencerLease::new(previous, source.previous))
+        .await?;
+    tx.require_e1().await?;
+    if tx
+        .get(StateTable::Registers, pending_transfer())
+        .await?
+        .is_some()
+        || tx
+            .get(StateTable::Registers, crate::space::roster_key())
+            .await?
+            != Some(encode(&source.roster)?)
+        || tx.get(StateTable::Registers, space_state_key()).await? != Some(encode(&source.state)?)
+    {
+        return Err(fenced());
+    }
+    tx.put(StateTable::Registers, marker, encode(&decision)?)
+        .await?;
+    tx.commit().await?;
+    let signing = keys.signing().clone();
+    let receipt = rtk_delivery::Retirement {
+        decision,
+        server: keys.verifying_key(),
+    };
+    Ok(journals
+        .compute()
+        .submit(move || Signed::sign(receipt, &signing))?
+        .await??)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn install<P, J>(
     journals: &Journals<P, J>,
@@ -1407,6 +1509,13 @@ where
     let plan = source.policy.succession.as_ref().ok_or_else(denied)?;
     if !resuming {
         let mut tx = journals.primary.sequenced(space, previous).await?;
+        if tx
+            .get(StateTable::Registers, retirement_key(&decision.statement)?)
+            .await?
+            .is_some()
+        {
+            return Err(fenced());
+        }
         let current = tx
             .get(StateTable::Registers, space_state_key())
             .await?
