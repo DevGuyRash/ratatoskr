@@ -1,17 +1,9 @@
-//! Attachment ciphertext (§7.9, §5): the broker stores only encrypted chunks, per space.
-//!
-//! An attachment is sealed by its sender under its own key with a STREAM AEAD (chunk index and
-//! final flag authenticated); the sealed body carries the key and the SHA-256 of the ciphertext
-//! chunks. The broker keeps the chunks under that hash, scoped to one space (no cross-space
-//! deduplication, T-7.9-04), and never sees a key. The first device to write a blob owns it;
-//! the owner seals it once every chunk is stored, and the broker serves a blob only after it
-//! checked that the chunks hash to its name, so a partial or substituted upload is never
-//! served. The owner, or a member holding `burn`, deletes it (a burn deletes the chunks at the
-//! broker, E-7.9-3). An owner that may be gone by then says beforehand when a blob ends. Only members of the space read or write its blobs; anyone else gets the
-//! uniform not-found.
-//!
-//! Chunks live in files under the broker's state directory: one directory per space and blob,
-//! written to a temporary file and renamed, so a crash never leaves a torn chunk.
+//! Ciphertext storage and sealed use enforcement (§§6.3, 7.9, 8.3, 19).
+//! The immutable instance is the space and ciphertext digest. A first
+//! write fixes its purpose. Acceptance replaces draft authority and only
+//! a message-scoped read can fetch an accepted file. A burn takes its
+//! ciphertext and therefore its authority in the journal apply transaction.
+//! The sweep drops spent associations and retires before unlinking.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,9 +22,18 @@ use crate::wire::ops;
 /// A blob's name: the SHA-256 of its ciphertext chunks, in order.
 pub type BlobName = [u8; 32];
 
+/// Fixed at the first byte, including on incomplete packages (§7.9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPackage {
+    pub devices: std::collections::BTreeSet<DeviceId>,
+    pub until: Timestamp,
+}
+
 /// Store one ciphertext chunk.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobPut {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cards: Option<CardPackage>,
     /// The space.
     pub space: SpaceId,
     /// The blob.
@@ -126,7 +127,9 @@ pub(crate) struct BlobStore {
     deadlines: Mutex<HashMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
+const CARDS: &str = "cards";
 const UPLOADED: &str = "uploaded";
+const DRAFT: rtk_types::DurationMs = rtk_types::DurationMs::from_days(14);
 const OWNER: &str = "owner";
 const SEALED: &str = "sealed";
 const UNTIL: &str = "until";
@@ -168,11 +171,13 @@ async fn read_optional(path: &Path) -> BrokerResult<Option<Vec<u8>>> {
 #[derive(Default, Serialize, Deserialize)]
 struct Binding {
     uses: Vec<Use>,
+    recovery: Option<Timestamp>,
+    retired: Option<Timestamp>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Use {
-    message: rtk_types::MessageRef,
+    message: Option<rtk_types::MessageRef>,
     accepted: Timestamp,
     class: rtk_types::RetentionClass,
     end: Option<Timestamp>,
@@ -186,10 +191,13 @@ impl Use {
 
 impl Binding {
     fn lifetime(&self, changes: &AttachmentFloors) -> (Timestamp, Timestamp) {
-        self.uses.iter().map(|u| u.lifetime(changes)).fold(
-            (Timestamp::UNIX_EPOCH, Timestamp::UNIX_EPOCH),
-            |(end, floor), (next, duty)| (end.max(next), floor.max(duty)),
-        )
+        let recovery = self.recovery.unwrap_or_default();
+        self.uses
+            .iter()
+            .map(|u| u.lifetime(changes))
+            .fold((recovery, recovery), |(end, floor), (next, duty)| {
+                (end.max(next), floor.max(duty))
+            })
     }
 }
 
@@ -222,6 +230,9 @@ pub(crate) fn floors_key() -> rtk_proto::DedupKey {
 // The marker and timer are published by one rename. Older eight-byte
 // records are ordinary timers and never grant access to other members.
 async fn deadline(dir: &Path) -> BrokerResult<(Option<Timestamp>, bool)> {
+    if let Some(cards) = read_optional(&dir.join(CARDS)).await? {
+        return Ok((Some(decode::<CardPackage>(&cards)?.until), true));
+    }
     let Some(bytes) = read_optional(&dir.join(UNTIL)).await? else {
         return Ok((None, false));
     };
@@ -256,7 +267,12 @@ async fn upload_lifetime(
     Ok(if introduction {
         changes.introduction_lifetime(uploaded, original.ok_or_else(BrokerError::not_found)?)
     } else {
-        changes.file_lifetime(uploaded, Default::default(), original)
+        let end = uploaded.saturating_add(DRAFT);
+        changes.file_lifetime(
+            uploaded,
+            Default::default(),
+            Some(original.unwrap_or(end).min(end)),
+        )
     })
 }
 
@@ -363,21 +379,44 @@ impl BlobStore {
     /// Store chunk `index` for `device`. A chunk is written once: the same bytes again are an
     /// idempotent retry, other bytes are refused, as is any write to a sealed blob or to a blob
     /// another device owns.
-    pub(crate) async fn put(
+    pub(crate) async fn put<P, J>(
         &self,
+        journals: &crate::journal::Journals<P, J>,
         device: DeviceId,
         put: &BlobPut,
         now: Timestamp,
         max_chunks: u32,
-    ) -> BrokerResult<()> {
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+        J: rtk_store::JournalStore + Clone + 'static,
+    {
         if put.index >= max_chunks {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         let _guard = self.deadlines(put.space).lock_owned().await;
+        let mut tx = file_tx(journals, put.space).await?;
         let dir = self.path(put.space, &put.blob);
+        if tx
+            .get_sequenced(StateTable::Registers, binding_key(&put.blob))
+            .await?
+            .is_some()
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        if let Some(cards) = &put.cards
+            && (cards.devices.is_empty()
+                || cards.until <= now
+                || cards.until > now.saturating_add(rtk_types::DurationMs::from_days(28)))
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         tokio::fs::create_dir_all(&dir).await.map_err(io)?;
         match self.owner(put.space, &put.blob).await? {
             None => {
+                if let Some(cards) = &put.cards {
+                    write_atomic(&dir.join(CARDS), &encode(cards)?).await?;
+                }
                 write_atomic(&dir.join(UPLOADED), &encode(&now)?).await?;
                 let mut owner = [0; 32];
                 owner[..16].copy_from_slice(device.as_bytes());
@@ -387,7 +426,16 @@ impl BlobStore {
                 );
                 write_atomic(&dir.join(OWNER), &owner).await?;
             }
-            Some(owner) if owner == device => {}
+            Some(owner) if owner == device => {
+                let cards = read_optional(&dir.join(CARDS))
+                    .await?
+                    .as_deref()
+                    .map(decode::<CardPackage>)
+                    .transpose()?;
+                if cards != put.cards || !upload_open(&dir, now).await? {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+            }
             Some(_) => return Err(BrokerError::refused(Outcome::PolicyDenied)),
         }
         let chunk = dir.join(put.index.to_string());
@@ -398,17 +446,34 @@ impl BlobStore {
                 Err(BrokerError::refused(Outcome::CasConflict))
             }
             None => write_atomic(&chunk, &put.chunk).await,
-        }
+        }?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Seal a blob its owner finished: every chunk is present and they hash to its name.
-    pub(crate) async fn seal(
+    pub(crate) async fn seal<P, J>(
         &self,
+        journals: &crate::journal::Journals<P, J>,
+        now: Timestamp,
         device: DeviceId,
         seal: &BlobSeal,
         max_chunks: u32,
-    ) -> BrokerResult<()> {
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+        J: rtk_store::JournalStore + Clone + 'static,
+    {
         let dir = self.path(seal.space, &seal.blob);
+        if !upload_open(&dir, now).await?
+            || journals
+                .primary
+                .read_register(seal.space, binding_key(&seal.blob))
+                .await?
+                .is_some()
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         let owner = read_optional(&dir.join(OWNER)).await?;
         if owner.as_deref().and_then(owner_id) != Some(device) {
             return Err(BrokerError::not_found());
@@ -437,6 +502,14 @@ impl BlobStore {
         // Chunks are write-once within an upload. Deletion and replacement
         // during hashing invalidate the result, even for the same owner.
         let _guard = self.deadlines(seal.space).lock_owned().await;
+        let mut tx = file_tx(journals, seal.space).await?;
+        if tx
+            .get_sequenced(StateTable::Registers, binding_key(&seal.blob))
+            .await?
+            .is_some()
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         if read_optional(&dir.join(OWNER)).await? != owner {
             return Err(BrokerError::not_found());
         }
@@ -447,7 +520,9 @@ impl BlobStore {
                 Err(BrokerError::refused(Outcome::CasConflict))
             };
         }
-        write_atomic(&dir.join(SEALED), &seal.chunks.to_be_bytes()).await
+        write_atomic(&dir.join(SEALED), &seal.chunks.to_be_bytes()).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Bind uploads only in the transaction accepting their message (§7.9,
@@ -500,15 +575,18 @@ impl BlobStore {
                     let existing = self.binding(space, blob, &bytes)?;
                     let mut allowed = false;
                     for prior in &existing.uses {
+                        let Some(source) = prior.message else {
+                            continue;
+                        };
                         if prior.end.is_some_and(|e| e <= sent)
                             || prior.lifetime(&changes).0 <= sent
                         {
                             continue;
                         }
-                        if let Some(item) = tx.ciphertext(prior.message.seq).await?
+                        if let Some(item) = tx.ciphertext(source.seq).await?
                             && let crate::wire::LogRecord::Message(m) =
                                 crate::wire::LogRecord::decode(&item)?
-                            && m.header.digest()? == prior.message.header_digest
+                            && m.header.digest()? == source.header_digest
                             && !m.header.statement.burn_class.is_per_principal()
                         {
                             allowed = true;
@@ -522,6 +600,7 @@ impl BlobStore {
                 }
                 None => {
                     if self.owner(space, blob).await? != Some(header.sender_device)
+                        || !upload_open(&dir, sent).await?
                         || upload_lifetime(&dir, &changes, original, false).await?.0 <= sent
                     {
                         return Err(denied());
@@ -530,7 +609,7 @@ impl BlobStore {
                 }
             };
             binding.uses.push(Use {
-                message: reference,
+                message: Some(reference),
                 accepted: sent,
                 class,
                 end,
@@ -569,11 +648,15 @@ impl BlobStore {
             let binding = self.binding(space, blob, &bytes)?;
             return Ok(binding.lifetime(&changes));
         }
-        if let Some(device) = reader
-            && !introduction
-            && self.owner(space, blob).await? != Some(device)
-        {
-            return Err(BrokerError::not_found());
+        if let Some(device) = reader {
+            if self.owner(space, blob).await? != Some(device) {
+                let Some(cards) = read_optional(&dir.join(CARDS)).await? else {
+                    return Err(BrokerError::not_found());
+                };
+                if !decode::<CardPackage>(&cards)?.devices.contains(&device) {
+                    return Err(BrokerError::not_found());
+                }
+            }
         }
         upload_lifetime(&dir, &changes, original, introduction).await
     }
@@ -596,11 +679,12 @@ impl BlobStore {
         device: DeviceId,
         now: Timestamp,
     ) -> BrokerResult<BlobChunk> {
-        if self
-            .lifetime(primary, get.space, &get.blob, Some(device))
-            .await?
-            .0
-            <= now
+        if !upload_open(&self.path(get.space, &get.blob), now).await?
+            || self
+                .lifetime(primary, get.space, &get.blob, Some(device))
+                .await?
+                .0
+                <= now
         {
             return Err(BrokerError::not_found());
         }
@@ -622,7 +706,7 @@ impl BlobStore {
         let usage = binding
             .uses
             .iter()
-            .find(|u| u.message == message)
+            .find(|u| u.message == Some(message))
             .ok_or_else(BrokerError::not_found)?;
         let changes: AttachmentFloors = tx
             .get(StateTable::Registers, floors_key())
@@ -669,7 +753,13 @@ impl BlobStore {
         }
         let blob = self.path(expire.space, &expire.blob);
         let (previous, introduction) = deadline(&blob).await?;
-        if previous.is_some() && introduction != expire.introduction {
+        if primary
+            .read_register(expire.space, binding_key(&expire.blob))
+            .await?
+            .is_some()
+            || introduction != expire.introduction
+            || (introduction && previous != Some(expire.until))
+        {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         if previous.is_some_and(|until| until <= expire.until) {
@@ -680,13 +770,7 @@ impl BlobStore {
             until.push(1);
         }
         until.extend_from_slice(&expire.until.as_millis().to_be_bytes());
-        if primary
-            .read_register(expire.space, binding_key(&expire.blob))
-            .await?
-            .is_some()
-        {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        } else if self.ended(primary, expire.space, &expire.blob, now).await? {
+        if self.ended(primary, expire.space, &expire.blob, now).await? {
             return Err(BrokerError::refused(Outcome::TargetBurned));
         }
         write_atomic(&blob.join(UNTIL), &until).await
@@ -706,7 +790,6 @@ impl BlobStore {
         if journals.mode() != crate::ServingMode::Serving {
             return Ok(());
         }
-        let primary = &journals.primary;
         let mut failure = None;
         for space in entries(&self.dir).await? {
             let Some(id) = directory_id(&space).map(SpaceId::from_bytes) else {
@@ -717,16 +800,6 @@ impl BlobStore {
                 let Some(hash) = directory_id(&blob) else {
                     continue;
                 };
-                // A live file needs no writer lock. A pending hold can
-                // change the answer, so only the locked recheck can delete.
-                match self.ended(primary, id, &hash, now).await {
-                    Ok(false) => continue,
-                    Err(error) => {
-                        failure = Some(error);
-                        continue;
-                    }
-                    Ok(true) => {}
-                }
                 // Don't queue every later space behind a stalled journal.
                 // Reads enforce expiry even if physical cleanup must wait
                 // for the next sweep in this space.
@@ -792,13 +865,7 @@ impl BlobStore {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
         }
-        journals.require_serving()?;
-        let scope = rtk_proto::Scope::Space(space);
-        let begin = journals
-            .primary
-            .begin_apply(rtk_store::JournalKind::Authority, scope, None);
-        // A different server can own the database row without holding
-        // this process's mutex. Only bound the wait before any mutation.
+        let begin = file_tx(journals, space);
         let mut tx = if caller.is_none() {
             let Ok(result) =
                 tokio::time::timeout(std::time::Duration::from_millis(250), begin).await
@@ -809,16 +876,6 @@ impl BlobStore {
         } else {
             begin.await?
         };
-        tx.release_writer().await?;
-        let head = journals.authority.head(scope).await?;
-        let applied = tx.head();
-        if applied.position != head.position
-            || applied.hash != head.hash
-            || applied.generation > head.generation
-        {
-            return Err(BrokerError::refused(Outcome::JournalUnavailable));
-        }
-        tx.reacquire_writer().await?;
         let changes: AttachmentFloors = tx
             .get_sequenced(StateTable::Registers, floors_key())
             .await?
@@ -830,9 +887,32 @@ impl BlobStore {
         let binding = tx.get_sequenced(StateTable::Registers, key).await?;
         let dir = self.path(space, blob);
         let (original, introduction) = deadline(&dir).await?;
-        let (end, floor) = match binding.as_deref() {
-            Some(bytes) => self.binding(space, blob, bytes)?.lifetime(&changes),
-            None => upload_lifetime(&dir, &changes, original, introduction).await?,
+        let (end, floor) = if let Some(bytes) = binding {
+            let mut bound = self.binding(space, blob, &bytes)?;
+            let changed = bound.settle(&mut tx, &changes, now).await?;
+            let (end, floor) = bound.lifetime(&changes);
+            if end > now {
+                if caller.is_some() {
+                    return Err(BrokerError::refused(if floor > now {
+                        Outcome::BurnConflictsRetentionFloor
+                    } else {
+                        Outcome::PolicyDenied
+                    }));
+                }
+                if changed {
+                    tx.put_sequenced(
+                        StateTable::Registers,
+                        key,
+                        self.protect(space, blob, &bound)?,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                }
+                return Ok(());
+            }
+            (bound.retired.unwrap_or(end), floor)
+        } else {
+            upload_lifetime(&dir, &changes, original, introduction).await?
         };
         if caller.is_none() && end > now {
             return Ok(());
@@ -841,22 +921,218 @@ impl BlobStore {
             return Err(BrokerError::refused(Outcome::BurnConflictsRetentionFloor));
         }
         journals.require_serving()?;
-        tokio::fs::remove_dir_all(dir).await.map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                BrokerError::not_found()
-            } else {
-                io(error)
-            }
-        })?;
-        if binding.is_some() {
-            tx.put_sequenced(
-                StateTable::Registers,
-                key,
-                self.protect(space, blob, &Binding::default())?,
-            )
-            .await?;
-        }
+        // A durable empty binding permanently retires this reference. A
+        // crash before unlink leaves its directory for the next sweep.
+        let retired = Binding {
+            retired: Some(end.min(now)),
+            ..Default::default()
+        };
+        tx.put_sequenced(
+            StateTable::Registers,
+            key,
+            self.protect(space, blob, &retired)?,
+        )
+        .await?;
         tx.commit().await?;
+        if now > end.saturating_add(rtk_types::DurationMs::from_days(1)) {
+            tracing::warn!("file removal exceeded 24 hours");
+        }
+        match tokio::fs::remove_dir_all(dir).await {
+            Ok(()) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(io(error)),
+        }
         Ok(())
     }
+}
+
+/// What a restore can disclose without reconstructing a lost association (§19).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileRecovery {
+    pub withheld: u64,
+    pub missing: u64,
+    pub deferred_until: Option<Timestamp>,
+}
+
+fn recovery_key() -> rtk_proto::DedupKey {
+    state_key("file-recovery", b"")
+}
+
+/// A replayed burn is already an immediate denial because the transaction
+/// erases its ciphertext. Keep the time, never a list, for floor replay.
+pub(crate) fn burned_at(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
+    state_key("file-burned-at", &seq.0.to_be_bytes())
+}
+
+impl Binding {
+    /// Forget the message as soon as only a preservation duty remains.
+    /// A later policy change must apply to outstanding duties only.
+    async fn settle(
+        &mut self,
+        tx: &mut impl ApplyTxn,
+        changes: &AttachmentFloors,
+        now: Timestamp,
+    ) -> BrokerResult<bool> {
+        let mut changed = false;
+        for usage in &mut self.uses {
+            if let Some(message) = usage.message {
+                if let Some(bytes) = tx
+                    .get_sequenced(StateTable::Registers, burned_at(message.seq))
+                    .await?
+                {
+                    let at: Timestamp = decode(&bytes)?;
+                    usage.end = Some(usage.end.map_or(at, |prior| prior.min(at)));
+                }
+                if usage.end.is_some_and(|at| at <= now) || usage.lifetime(changes).0 <= now {
+                    usage.message = None;
+                    changed = true;
+                }
+            }
+        }
+        let before = self.uses.len();
+        self.uses.retain(|usage| usage.lifetime(changes).0 > now);
+        Ok(changed || self.uses.len() != before)
+    }
+}
+
+impl BlobStore {
+    /// Invoked after replay, before starting a listener or sweeper. Even an
+    /// apparently unused draft might have been accepted after the snapshot.
+    pub(crate) async fn reconcile<P: rtk_store::JournalApplier>(
+        &self,
+        primary: &P,
+        mut backups: std::collections::BTreeMap<SpaceId, usize>,
+        start: Timestamp,
+        now: Timestamp,
+    ) -> BrokerResult<FileRecovery> {
+        let mut report = FileRecovery::default();
+        for path in entries(&self.dir).await? {
+            if let Some(id) = directory_id(&path) {
+                backups.entry(SpaceId::from_bytes(id)).or_default();
+            }
+        }
+        for (space, checkpoint) in backups {
+            let scope = rtk_proto::Scope::Space(space);
+            let mut tx = primary
+                .begin_apply(rtk_store::JournalKind::Authority, scope, None)
+                .await?;
+            let changes: AttachmentFloors = tx
+                .get_sequenced(StateTable::Registers, floors_key())
+                .await?
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default();
+            let until = start.saturating_add(changes.peak_since(checkpoint));
+            let prior: Timestamp = tx
+                .get_sequenced(StateTable::Registers, recovery_key())
+                .await?
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default();
+            let until = prior.max(until);
+            tx.put_sequenced(StateTable::Registers, recovery_key(), encode(&until)?)
+                .await?;
+            let key = crate::read_claim::restore_key();
+            let epoch: u64 = tx
+                .get_sequenced(StateTable::Registers, key)
+                .await?
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default();
+            let epoch = epoch
+                .checked_add(1)
+                .ok_or(BrokerError::Failed("restore epoch overflow"))?;
+            tx.put_sequenced(StateTable::Registers, key, encode(&epoch)?)
+                .await?;
+            for dir in entries(&self.dir.join(hex(space.as_bytes()))).await? {
+                let Some(blob) = directory_id(&dir) else {
+                    continue;
+                };
+                let key = binding_key(&blob);
+                let mut binding =
+                    if let Some(bytes) = tx.get_sequenced(StateTable::Registers, key).await? {
+                        self.binding(space, &blob, &bytes)?
+                    } else {
+                        Binding::default()
+                    };
+                binding.settle(&mut tx, &changes, now).await?;
+                let complete = match self.sealed(space, &blob).await? {
+                    Some(chunks) => {
+                        let mut complete = true;
+                        for index in 0..chunks {
+                            if !tokio::fs::try_exists(dir.join(index.to_string()))
+                                .await
+                                .map_err(io)?
+                            {
+                                complete = false;
+                                break;
+                            }
+                        }
+                        complete
+                    }
+                    None => false,
+                };
+                if !complete && !binding.uses.is_empty() {
+                    report.missing += 1;
+                    for usage in &mut binding.uses {
+                        usage.message = None;
+                    }
+                }
+                if !binding.uses.iter().any(|usage| usage.message.is_some()) {
+                    report.withheld += 1;
+                }
+                binding.recovery = Some(until);
+                let due = binding.lifetime(&changes).1.max(until);
+                report.deferred_until = Some(report.deferred_until.map_or(due, |old| old.max(due)));
+                tx.put_sequenced(
+                    StateTable::Registers,
+                    key,
+                    self.protect(space, &blob, &binding)?,
+                )
+                .await?;
+            }
+            tx.commit().await?;
+        }
+        Ok(report)
+    }
+}
+
+async fn upload_open(dir: &Path, now: Timestamp) -> BrokerResult<bool> {
+    let Some(bytes) = read_optional(&dir.join(UPLOADED)).await? else {
+        return Ok(false);
+    };
+    let start: Timestamp = decode(&bytes)?;
+    let (until, cards) = deadline(dir).await?;
+    Ok((cards || now < start.saturating_add(DRAFT)) && until.is_none_or(|end| now < end))
+}
+
+async fn file_tx<P, J>(
+    journals: &crate::journal::Journals<P, J>,
+    space: SpaceId,
+) -> BrokerResult<P::ApplyTxn>
+where
+    P: PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+    J: rtk_store::JournalStore + Clone + 'static,
+{
+    journals.require_serving()?;
+    let scope = rtk_proto::Scope::Space(space);
+    let mut tx = journals
+        .primary
+        .begin_apply(rtk_store::JournalKind::Authority, scope, None)
+        .await?;
+    tx.release_writer().await?;
+    let head = journals.authority.head(scope).await?;
+    let applied = tx.head();
+    if applied.position != head.position
+        || applied.hash != head.hash
+        || applied.generation > head.generation
+    {
+        return Err(BrokerError::refused(Outcome::JournalUnavailable));
+    }
+    tx.reacquire_writer().await?;
+    journals.require_serving()?;
+    Ok(tx)
 }

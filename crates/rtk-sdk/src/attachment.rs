@@ -21,6 +21,12 @@ pub trait BlobTransport: Send + Sync {
     ) -> impl Future<Output = Result<Signed<SequencerKey>>> + Send {
         async { Err(Outcome::CapabilityAbsent.into()) }
     }
+    fn put_cards(
+        &self,
+        _put: rtk_broker::blob::BlobPut,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { Err(Outcome::CapabilityAbsent.into()) }
+    }
     fn put(
         &self,
         space: SpaceId,
@@ -493,11 +499,26 @@ impl Endpoint {
     pub async fn prepare_attachment<R: Read + Send + 'static, B: BlobTransport>(
         &self,
         space: SpaceId,
+        reader: R,
+        name: String,
+        media_type: String,
+        max_bytes: u64,
+        blobs: &B,
+    ) -> Result<PreparedAttachment> {
+        self.prepare_upload(space, reader, name, media_type, max_bytes, blobs, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn prepare_upload<R: Read + Send + 'static, B: BlobTransport>(
+        &self,
+        space: SpaceId,
         mut reader: R,
         name: String,
         media_type: String,
         max_bytes: u64,
         blobs: &B,
+        cards: Option<rtk_broker::blob::CardPackage>,
     ) -> Result<PreparedAttachment> {
         validate_metadata(&name, &media_type)?;
         let (sealer, buckets) = self
@@ -567,6 +588,7 @@ impl Endpoint {
             file,
             chunks,
             blobs,
+            cards,
         )
         .await?;
         Ok(PreparedAttachment {
@@ -611,6 +633,7 @@ impl Endpoint {
         mut file: std::fs::File,
         chunks: u32,
         blobs: &B,
+        cards: Option<rtk_broker::blob::CardPackage>,
     ) -> Result<()> {
         for index in 0..chunks {
             let (returned, bytes) = self
@@ -623,10 +646,25 @@ impl Endpoint {
                 })?
                 .await??;
             file = returned;
-            blobs.put(space, hash, index, bytes).await?;
+            if let Some(cards) = &cards {
+                blobs
+                    .put_cards(rtk_broker::blob::BlobPut {
+                        space,
+                        blob: hash,
+                        index,
+                        chunk: bytes,
+                        cards: Some(cards.clone()),
+                    })
+                    .await?;
+            } else {
+                blobs.put(space, hash, index, bytes).await?;
+            }
         }
         blobs.seal(space, hash, chunks).await?;
-        self.refresh_file_key(space, blobs).await
+        if cards.is_none() {
+            self.refresh_file_key(space, blobs).await?;
+        }
+        Ok(())
     }
 
     /// Copy a stored attachment into a new message of the same space (§7.9): the original's
@@ -734,8 +772,15 @@ impl Endpoint {
         self.run_changed(move |ctx| read_gate(ctx, source, None))
             .await?
             .map_err(SdkError::Outcome)?;
-        self.upload(destination, sealed.ciphertext_hash, file, chunks, blobs)
-            .await?;
+        self.upload(
+            destination,
+            sealed.ciphertext_hash,
+            file,
+            chunks,
+            blobs,
+            None,
+        )
+        .await?;
         Ok(PreparedAttachment {
             source: Some(source),
             space: destination,
@@ -939,6 +984,11 @@ impl BlobTransport for crate::BrokerClient {
         .await
         .map(|_: rtk_broker::wire::Accepted| ())
     }
+    async fn put_cards(&self, put: rtk_broker::blob::BlobPut) -> Result<()> {
+        self.request(&put, std::time::Duration::from_secs(10))
+            .await
+            .map(|_: rtk_broker::wire::Accepted| ())
+    }
     async fn put(
         &self,
         space: rtk_types::SpaceId,
@@ -948,6 +998,7 @@ impl BlobTransport for crate::BrokerClient {
     ) -> crate::Result<()> {
         self.request(
             &rtk_broker::blob::BlobPut {
+                cards: None,
                 space,
                 blob: hash,
                 index,

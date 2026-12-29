@@ -3278,6 +3278,7 @@ where
             shared
                 .blobs
                 .put(
+                    &shared.journals,
                     caller.device,
                     &put,
                     shared.now(),
@@ -3297,7 +3298,13 @@ where
             member_of(shared, &caller, seal.space).await?;
             shared
                 .blobs
-                .seal(caller.device, &seal, shared.limits.max_blob_chunks)
+                .seal(
+                    &shared.journals,
+                    shared.now(),
+                    caller.device,
+                    &seal,
+                    shared.limits.max_blob_chunks,
+                )
                 .await?;
             Ok(vec![Frame::wrap(
                 0,
@@ -4627,6 +4634,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    shared.journals.require_serving()?;
     loop {
         let rights = member_of(shared, caller, space).await?;
         let guard = shared.blobs.deadlines(space).lock_owned().await;

@@ -56,6 +56,7 @@ pub struct BrokerBuilder<P, J> {
     state_dir: PathBuf,
     kt_origin: String,
     restored: bool,
+    file_fence: Option<rtk_types::Timestamp>,
     embedded: bool,
     postgres: bool,
     behind_proxy: bool,
@@ -139,6 +140,7 @@ where
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
+            file_fence: None,
             embedded: false,
             postgres: false,
             behind_proxy: false,
@@ -309,6 +311,14 @@ where
         self
     }
 
+    /// When the former writer was fenced (§19). Without evidence of that
+    /// cut, preservation starts at the beginning of this restore.
+    pub fn restored_after_fencing(mut self, at: rtk_types::Timestamp) -> Self {
+        self.restored = true;
+        self.file_fence = Some(at);
+        self
+    }
+
     /// Run inside a member's own daemon (§5.1): restored over journals without an independent store,
     /// it keeps messages flowing for its owner and refuses effects and authority changes.
     pub fn embedded(mut self, embedded: bool) -> Self {
@@ -387,6 +397,23 @@ where
             compute,
             tracker.clone(),
         );
+        let start = self.clock.now();
+        let mut backups = std::collections::BTreeMap::new();
+        if self.restored {
+            for (_, scope) in journals.registry().await? {
+                if let rtk_proto::Scope::Space(space) = scope {
+                    let changes: rtk_retention::policy::AttachmentFloors = journals
+                        .primary
+                        .read_register(space, crate::blob::floors_key())
+                        .await?
+                        .as_deref()
+                        .map(decode)
+                        .transpose()?
+                        .unwrap_or_default();
+                    backups.insert(space, changes.checkpoint());
+                }
+            }
+        }
         let mut report = journals
             .restore(
                 self.restored,
@@ -420,6 +447,17 @@ where
         )?;
         let blobs =
             crate::blob::BlobStore::new(self.state_dir.join("blobs"), self.keys.file_state.clone());
+        if self.restored && report.mode == ServingMode::Serving {
+            report.files = blobs
+                .reconcile(
+                    &journals.primary,
+                    backups,
+                    self.file_fence.unwrap_or(start),
+                    self.clock.now(),
+                )
+                .await?;
+            tracing::warn!(withheld=report.files.withheld, missing=report.files.missing, deferred_until=?report.files.deferred_until,"restore gap in file uses");
+        }
         let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
             self.witnessing.as_ref(),
             &self.state_dir,

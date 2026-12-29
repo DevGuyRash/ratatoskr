@@ -1553,15 +1553,21 @@ where
         ));
         let offer = CapabilityOffer::local(
             rtk_proto::mandatory().map(|d| d.capability_id()).chain(
-                ["space.direct", "locator", "register", "store.e1"]
-                    .into_iter()
-                    .chain(
-                        self.inner
-                            .offers_joins
-                            .load(Ordering::SeqCst)
-                            .then_some(rtk_types::capabilities::WAKE_JOIN),
-                    )
-                    .filter_map(|id| id.parse().ok()),
+                [
+                    "space.direct",
+                    "locator",
+                    "register",
+                    "store.e1",
+                    rtk_types::capabilities::FILE_USE,
+                ]
+                .into_iter()
+                .chain(
+                    self.inner
+                        .offers_joins
+                        .load(Ordering::SeqCst)
+                        .then_some(rtk_types::capabilities::WAKE_JOIN),
+                )
+                .filter_map(|id| id.parse().ok()),
             ),
         )
         .map_err(TransportError::Frame)?;
@@ -2329,6 +2335,31 @@ where
             let append: AttemptAppend = frame.open().ok()?;
             return Some(vec![self.evidence(frame.corr, append).await]);
         }
+        if frame.is::<rtk_broker::sequencer_key::KeyRequest>() {
+            let request: rtk_broker::sequencer_key::KeyRequest = frame.open().ok()?;
+            let key = rtk_proto::files::SequencerKey {
+                space: request.space,
+                generation: rtk_types::Generation(1),
+                broker: self.inner.id,
+                public: rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(
+                    88,
+                ))
+                .public_key(),
+                starts: rtk_types::Timestamp::UNIX_EPOCH,
+                expires: rtk_types::Timestamp::from_millis(u64::MAX),
+            };
+            let signed = Signed::sign(key, &self.inner.key).ok()?;
+            return Some(vec![
+                Frame::wrap(
+                    frame.corr,
+                    &rtk_broker::wire::Accepted {
+                        seq: None,
+                        data: Some(rtk_codec::to_vec(&signed).ok()?),
+                    },
+                )
+                .ok()?,
+            ]);
+        }
         if frame.is::<rtk_broker::blob::BlobPut>() {
             let put: rtk_broker::blob::BlobPut = frame.open().ok()?;
             self.inner
@@ -2396,8 +2427,18 @@ where
                 .ok()?,
             ]);
         }
-        if frame.is::<rtk_broker::blob::BlobGet>() {
-            let input: rtk_broker::blob::BlobGet = frame.open().ok()?;
+        if frame.is::<rtk_broker::blob::BlobGet>()
+            || frame.is::<rtk_broker::sequencer_key::FileRead>()
+        {
+            let input: rtk_broker::blob::BlobGet =
+                if frame.is::<rtk_broker::sequencer_key::FileRead>() {
+                    frame
+                        .open::<rtk_broker::sequencer_key::FileRead>()
+                        .ok()?
+                        .get
+                } else {
+                    frame.open().ok()?
+                };
             let chunks = self.inner.blobs.lock().unwrap();
             let chunk = chunks.get(&(input.space, input.blob, input.index))?.clone();
             let count = chunks

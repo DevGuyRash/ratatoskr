@@ -347,6 +347,7 @@ impl WitnessedHeads {
 pub struct RestoreReport {
     /// The mode the broker serves in.
     pub mode: ServingMode,
+    pub files: crate::blob::FileRecovery,
     /// Every journal problem found, by journal and scope.
     pub failures: Vec<(JournalKind, Scope, RestoreFailure)>,
     /// Every request marked `outcome-unknown: evidence-gap`, by space.
@@ -525,7 +526,7 @@ where
         Ok(())
     }
 
-    async fn registry(&self) -> BrokerResult<BTreeSet<(u8, Scope)>> {
+    pub(crate) async fn registry(&self) -> BrokerResult<BTreeSet<(u8, Scope)>> {
         match self
             .primary
             .state(
@@ -1308,6 +1309,7 @@ where
         self.set_mode(mode);
         Ok(RestoreReport {
             mode,
+            files: Default::default(),
             failures,
             evidence_gaps,
             unwitnessed,
@@ -1859,6 +1861,18 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                     )
                     .await?;
                 }
+                let ended = data
+                    .burn_proof
+                    .as_ref()
+                    .map(|proof| proof.0.statement.time)
+                    .or(data.sequenced_at)
+                    .unwrap_or_default();
+                tx.put_sequenced(
+                    StateTable::Registers,
+                    crate::blob::burned_at(notice.seq),
+                    store_encode(&ended)?,
+                )
+                .await?;
                 tx.burn_ciphertext(notice.seq).await?;
                 crate::posts::burned(tx, notice.seq).await?;
                 tx.put(burn_key(notice.seq), store_encode(notice)?).await

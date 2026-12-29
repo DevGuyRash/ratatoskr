@@ -197,6 +197,27 @@ type FileLimits = (DurationMs, Option<DurationMs>);
 pub struct AttachmentFloors(std::collections::BTreeMap<Timestamp, Vec<FileLimits>>);
 
 impl AttachmentFloors {
+    /// Index of the last policy already in the primary backup (§19).
+    pub fn checkpoint(&self) -> usize {
+        self.0
+            .values()
+            .map(Vec::len)
+            .sum::<usize>()
+            .saturating_sub(1)
+    }
+
+    /// Count the policy in the backup and every intervening publication,
+    /// including a rise and fall at one timestamp with no ceiling.
+    pub fn peak_since(&self, checkpoint: usize) -> DurationMs {
+        self.0
+            .values()
+            .flatten()
+            .skip(checkpoint)
+            .map(|&(floor, _)| floor)
+            .max()
+            .unwrap_or_default()
+    }
+
     pub fn record(&mut self, at: Timestamp, floor: DurationMs) {
         let ceiling = self
             .0

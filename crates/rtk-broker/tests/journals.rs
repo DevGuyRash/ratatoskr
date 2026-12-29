@@ -224,6 +224,7 @@ async fn broken_authority_chain(env: Env) {
     let chunk = vec![3u8; 64];
     let blob = rtk_crypto::sha256(&chunk);
     let put = rtk_broker::blob::BlobPut {
+        cards: None,
         space,
         blob,
         index: 0,
@@ -342,6 +343,7 @@ async fn broken_authority_chain(env: Env) {
     unavailable(&bob.call(&revoke).await, "an authority event");
     unavailable(
         &bob.call(&rtk_broker::blob::BlobPut {
+            cards: None,
             space,
             blob: [4; 32],
             index: 0,
@@ -2561,6 +2563,7 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
     let chunk = b"sealed attachment".to_vec();
     let blob = rtk_crypto::sha256(&chunk);
     let put = rtk_broker::blob::BlobPut {
+        cards: None,
         space,
         blob,
         index: 0,

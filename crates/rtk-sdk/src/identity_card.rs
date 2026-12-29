@@ -313,6 +313,8 @@ pub(crate) struct Introductions {
 /// joined since, or has something new to show, is introduced beside them.
 #[derive(Clone, Serialize, Deserialize)]
 struct Stored {
+    newcomer: PrincipalId,
+    devices: BTreeSet<rtk_types::DeviceId>,
     place: StoredIntroductions,
     members: BTreeMap<PrincipalId, [u8; 32]>,
     until: Timestamp,
@@ -371,6 +373,12 @@ pub(crate) fn introductions(
     }
 }
 
+fn invitees(ctx: &Ctx<'_>, newcomer: PrincipalId) -> Result<BTreeSet<rtk_types::DeviceId>> {
+    let facts = facts::load(ctx.tx, newcomer)?.ok_or(Outcome::PolicyInputStale)?;
+    let devices = facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
+    Ok(devices.active_devices().collect())
+}
+
 fn prepared(ctx: &mut Ctx<'_>, space: SpaceId, newcomer: PrincipalId) -> Result<Introductions> {
     let cards = members(ctx, space, newcomer)?;
     if size(&cards)? <= MAX_INLINE {
@@ -383,7 +391,9 @@ fn prepared(ctx: &mut Ctx<'_>, space: SpaceId, newcomer: PrincipalId) -> Result<
         .tx
         .get(STORED, space.as_bytes())?
         .ok_or(Outcome::CasConflict)?;
-    if stored.until < ctx.now.saturating_add(EXCHANGE)
+    if stored.newcomer != newcomer
+        || stored.devices != invitees(ctx, newcomer)?
+        || stored.until < ctx.now.saturating_add(EXCHANGE)
         || !ctx.tx.exists(SNAPSHOT, &stored.place.hash)?
     {
         return Err(Outcome::CasConflict.into());
@@ -706,23 +716,31 @@ impl Endpoint {
                     .iter()
                     .map(|card| Ok((card.principal(), digest(card)?)))
                     .collect::<Result<BTreeMap<_, _>>>()?;
-                Ok(Some((rtk_codec::to_vec(&cards)?, digests)))
+                Ok(Some((
+                    rtk_codec::to_vec(&cards)?,
+                    digests,
+                    invitees(ctx, newcomer)?,
+                )))
             })
             .await?;
-        let Some((cards, members)) = large else {
+        let Some((cards, members, devices)) = large else {
             return Ok(());
         };
         // Count from before the upload so the reusable interval never
         // includes time spent transferring or confirming the snapshot.
         let until = self.now().saturating_add(KEPT);
         let blob = self
-            .prepare_attachment(
+            .prepare_upload(
                 space,
                 std::io::Cursor::new(cards.clone()),
                 "introductions".into(),
                 "application/octet-stream".into(),
                 MAX_STORED,
                 client,
+                Some(rtk_broker::blob::CardPackage {
+                    devices: devices.clone(),
+                    until,
+                }),
             )
             .await?
             .attachment;
@@ -775,6 +793,8 @@ impl Endpoint {
                 STORED,
                 space.as_bytes(),
                 &Stored {
+                    newcomer,
+                    devices,
                     place,
                     members,
                     until,

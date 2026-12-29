@@ -5441,6 +5441,7 @@ async fn fail_closed_relay(env: Env) {
     open_or_refusal::<Accepted>(
         &alice
             .call(&rtk_broker::blob::BlobPut {
+                cards: None,
                 space,
                 blob,
                 index: 0,

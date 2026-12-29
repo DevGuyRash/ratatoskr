@@ -366,6 +366,7 @@ async fn files_in_one_view(env: Env) {
             open_or_refusal::<Accepted>(
                 &owner
                     .call(&BlobPut {
+                        cards: None,
                         space,
                         blob,
                         index: i as u32,
