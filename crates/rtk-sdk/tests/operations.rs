@@ -953,10 +953,9 @@ async fn edits_of_stale_versions_share_one_sequence_order() {
             assert!(
                 p.bob
                     .endpoint
-                    .message_view(*prior)
+                    .superseded_by(*prior)
                     .await
                     .unwrap()
-                    .superseded_by
                     .is_some()
             );
         }
@@ -1539,6 +1538,14 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
     let notice = p.delivered(&p.alice, id, &p.bob).await;
     let pinned = p.bob.endpoint.notices(p.space).await.unwrap();
     assert_eq!(pinned.len(), 1);
+    assert_eq!(
+        p.bob
+            .endpoint
+            .search(p.space, "frozen".into(), 10)
+            .await
+            .unwrap(),
+        vec![notice]
+    );
     assert_eq!(pinned[0].text, "deploys frozen");
     assert_eq!(
         p.bob
@@ -1558,6 +1565,16 @@ async fn notices_reminders_burn_requests_and_defect_reports() {
         .unwrap();
     p.delivered(&p.alice, id, &p.bob).await;
     assert!(p.bob.endpoint.notices(p.space).await.unwrap().is_empty());
+
+    p.bob.endpoint.burn_local(notice).await.unwrap();
+    assert!(
+        p.bob
+            .endpoint
+            .search(p.space, "frozen".into(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Reminders are local; one that came due while the endpoint was away fires late.
     let soon = p
