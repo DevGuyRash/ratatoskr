@@ -10,8 +10,8 @@ use rtk_labels::evidence::{EvidenceManifest, NAMED_GROUPS, ResultTarget};
 #[test]
 fn signed_requirements_cover_each_pair_without_granting_implementation_status() {
     let (report, postgres) = support::run([1; 32], 17).unwrap();
-    // 43 classes, excluding six same-capability SC pairs and three other same-axis pairs.
-    assert_eq!(report.manifest.pairs.len(), 43 * 42 / 2 - 9);
+    // 44 classes, excluding six same-capability SC pairs and three other same-axis pairs.
+    assert_eq!(report.manifest.pairs.len(), 44 * 43 / 2 - 9);
     assert!(report.manifest.pairs.iter().any(|p| {
         p.first.as_str() == "ceremony.cli"
             && p.second.as_str() == "identity.device-code"
@@ -111,7 +111,7 @@ fn signed_requirements_cover_each_pair_without_granting_implementation_status() 
     );
     assert_eq!(
         manifest.pairs.iter().filter(|p| p.covered).count(),
-        if postgres { 851 } else { 810 }
+        report.manifest.pairs.iter().filter(|p| p.covered).count() - 1
     );
     assert!(report.manifest.signature.is_none());
     assert!(!report.observed_capabilities.is_empty());

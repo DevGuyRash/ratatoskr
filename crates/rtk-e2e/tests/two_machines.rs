@@ -65,6 +65,7 @@ struct Machine {
     state: PathBuf,
     /// A file with this machine's ID, where the test needs one that differs.
     id: Option<PathBuf>,
+    partners: bool,
 }
 impl Machine {
     fn new() -> Self {
@@ -74,6 +75,7 @@ impl Machine {
             disk,
             state,
             id: None,
+            partners: false,
         }
     }
     /// A machine that another ID tells apart from every other one.
@@ -85,7 +87,26 @@ impl Machine {
         machine.id = Some(file);
         machine
     }
+    fn partner() -> Self {
+        Self {
+            partners: true,
+            ..Self::new()
+        }
+    }
     fn command(&self, program: PathBuf) -> Command {
+        let mut daemon = rtkd();
+        let mut program = program;
+        if self.partners {
+            let features = &["rtkd-core/test-support"];
+            let is_daemon = program == daemon;
+            daemon = rtk_testkit::bin_path_with_features("rtkd", "rtkd", features);
+            program = if is_daemon {
+                daemon.clone()
+            } else {
+                assert_eq!(program, rtk());
+                rtk_testkit::bin_path_with_features("rtk-cli", "rtk", features)
+            };
+        }
         let mut command = match &self.id {
             None => Command::new(program),
             Some(id) => {
@@ -99,8 +120,11 @@ impl Machine {
         command
             .current_dir(self.disk.path())
             .env_clear()
-            .env("RTKD_BIN", rtkd())
+            .env("RTKD_BIN", daemon)
             .env("RUST_LOG", "warn");
+        if self.partners {
+            command.env("RTK_E2E_PARTNERS", "1");
+        }
         command
     }
     /// Run `rtk` on this machine and return its whole JSON answer.
@@ -203,7 +227,12 @@ impl Machine {
         let proposal = asked["reply"]["proposal_id"].as_str().unwrap();
         let shown = self.rtk(&["confirm", proposal]);
         let decision = shown["reply"]["reason"].as_str().unwrap();
-        assert!(decision.contains(member), "{decision}");
+        let (hints, signed) = decision
+            .split_once("\nDecision covered by the code:\n")
+            .unwrap();
+        assert!(hints.starts_with("Local hints only (not covered by the code)"));
+        assert!(hints.contains(member), "{hints}");
+        assert!(signed.contains(member), "{signed}");
         let (_, code) = decision.rsplit_once("Code: ").unwrap();
         let confirmed = self.rtk(&["confirm", proposal, "--code", code]);
         assert_eq!(
@@ -318,7 +347,10 @@ impl Server {
     }
     /// A new machine whose user compared the connection file with what the operator told them.
     fn join(&self) -> Machine {
-        let machine = Machine::new();
+        let machine = Machine {
+            partners: self.machine.partners,
+            ..Machine::new()
+        };
         let file = machine.receive(&self.directory.join("connection.toml"), "connection.toml");
         let shown = machine.rtk(&["connect", &file]);
         assert_eq!(shown["installed"], false);
@@ -577,14 +609,23 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     ada.review_consent(&["--agent", "carol"]);
     let space = open_direct(&bob, "carolyn@example.org");
     say(&bob, &space, "welcome to the first machine");
-    let query = json!({"query": "welcome", "page": {"limit": 10}}).to_string();
-    let args = ["--agent", "carol", "message", "search", "--args", &query];
-    ada.wait_for(&args, |found| {
-        found
-            .to_string()
-            .contains("welcome to the first machine")
-            .then_some(())
-    });
+    let carol_hears = |text: &str| {
+        let query = json!({"query": text, "page": {"limit": 10}}).to_string();
+        let args = ["--agent", "carol", "message", "search", "--args", &query];
+        ada.wait_for(&args, |found| {
+            found.to_string().contains(text).then_some(())
+        });
+    };
+    carol_hears("welcome to the first machine");
+
+    // The machine starts while the server is away. Once the server is there again, every agent of
+    // the machine is reached, and nobody has to bring one up.
+    ada_daemon.stop();
+    running.stop();
+    let ada_daemon = ada.daemon();
+    let running = server.run();
+    say(&bob, &space, "the server is back");
+    carol_hears("the server is back");
 
     ada_daemon.stop();
     bob_daemon.stop();
@@ -596,7 +637,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         .map(|entry| entry.unwrap().path())
         .find(|agent| std::fs::read(agent.join("name")).unwrap() == b"carol")
         .unwrap();
-    for state in [ada.state.clone(), bob.state.clone(), further] {
+    for state in [ada.state.clone(), bob.state.clone(), further.clone()] {
         let output = ada
             .command(rtkd())
             .args(["transparency-status", "--state-dir"])
@@ -605,8 +646,21 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
             .unwrap();
         let seen: Value = serde_json::from_slice(&output.stdout)
             .unwrap_or_else(|_| panic!("{state:?}: {}", String::from_utf8_lossy(&output.stderr)));
-        assert_eq!(seen["state"], "Fresh", "{state:?}: {seen}");
-        assert_eq!(seen["alerts"], json!([]), "{state:?}: {seen}");
+        // Carol looked again when her machine was back, and is told of the names the operator gave
+        // her, which she did not add herself.
+        let (expected, names): (_, &[_]) = if state == further {
+            ("Alert", &["carol@example.org", "carolyn@example.org"])
+        } else {
+            ("Fresh", &[])
+        };
+        assert_eq!(seen["state"], expected, "{state:?}: {seen}");
+        let told: Vec<_> = seen["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|alert| &alert["unexpected-attribute"]["handle"]["handle"])
+            .collect();
+        assert_eq!(told, names, "{state:?}: {seen}");
     }
 }
 
@@ -776,9 +830,8 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     assert!(restored, "{said}");
     let elsewhere = Server {
         machine: Machine {
-            disk: tempfile::tempdir().unwrap(),
             state: PathBuf::from(path("new")).join("operator"),
-            id: None,
+            ..Machine::new()
         },
         directory: path("new").into(),
         fingerprint: server.fingerprint.clone(),
@@ -1483,9 +1536,13 @@ fn independent_witnesses_watch_a_server() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "watched by two");
     hears(&bob, "watched by two");
-    assert!(server.directory.join("witnessed/heads.rce").exists());
-    // The operator sees whether the witnesses keep up.
+    // The journals' heads go to the witnesses once a minute.
     let deadline = Instant::now() + Duration::from_secs(130);
+    while !server.directory.join("witnessed/heads.rce").exists() {
+        assert!(Instant::now() < deadline, "no head was witnessed");
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    // The operator sees whether the witnesses keep up.
     let check = || {
         let mut check = server.machine.command(rtkd());
         check.args(["server", "check", "--dir"]);
@@ -1530,10 +1587,9 @@ fn step(machine: &Machine, args: &[&str]) {
 /// the commands and the files they send each other. Then a person of one writes to a person of the
 /// other by their name there.
 #[test]
-#[ignore = "switched off (rtkd_core::partners::offered): the journey across two servers has not passed"]
 fn people_of_two_servers_talk_once_their_operators_peered() {
-    let mut here = Server::set_up(rtk_testkit::free_port());
-    let there = Machine::new();
+    let mut here = Server::set_up_on(Machine::partner(), rtk_testkit::free_port());
+    let there = Machine::partner();
     let mut there = Server::set_up_for(there, rtk_testkit::free_port(), "example.net");
     let _watching = [watched(&mut here), watched(&mut there)];
     let running = [here.run(), there.run()];
@@ -1618,10 +1674,9 @@ fn people_of_two_servers_talk_once_their_operators_peered() {
 /// Whoever sets up a server says which domain is theirs. An organization that says ours is refused
 /// as a partner, or `rtk dm` to a name of ours could lead to its people (§13.9, §18.1).
 #[test]
-#[ignore = "switched off (rtkd_core::partners::offered): the journey across two servers has not passed"]
 fn a_partner_that_claims_our_domain_is_refused() {
-    let ours = Server::set_up(rtk_testkit::free_port());
-    let theirs = Server::set_up(rtk_testkit::free_port());
+    let ours = Server::set_up_on(Machine::partner(), rtk_testkit::free_port());
+    let theirs = Server::set_up_on(Machine::partner(), rtk_testkit::free_port());
     let place = format!("127.0.0.1:{}", rtk_testkit::free_port());
     for server in [&ours, &theirs] {
         let dir = server.directory.to_str().unwrap();

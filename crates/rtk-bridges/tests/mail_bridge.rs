@@ -518,7 +518,7 @@ async fn signed_mail() {
     };
     let pgp_part = |entity: &str| {
         let signature = DetachedSignature::sign_binary_data(
-            SeededRng::from_u64(31),
+            &mut SeededRng::from_u64(31),
             &openpgp.primary_key,
             &Password::empty(),
             HashAlgorithm::Sha256,
@@ -577,7 +577,7 @@ async fn signed_mail() {
     let old_pgp_part = {
         use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
         let mut config = SignatureConfig::from_key(
-            SeededRng::from_u64(37),
+            &mut SeededRng::from_u64(37),
             &openpgp.primary_key,
             SignatureType::Binary,
         )
@@ -685,7 +685,8 @@ async fn signed_mail() {
     for text in ["signed last week", "for Carol and the space"] {
         assert_eq!(trust(text), std::slice::from_ref(&bob), "{text}");
     }
-    // A reader is told so, by an endpoint that knows the bridge.
+    // A reader is told so, by an endpoint that knows the bridge and asked whether it still is one.
+    s.a.confirm_bridge_messages(s.space).await.unwrap();
     let told = |text: &'static str| {
         let s = &s;
         async move {

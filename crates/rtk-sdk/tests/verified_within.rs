@@ -148,6 +148,23 @@ impl Team {
         b.connected(WAIT).await.unwrap();
         self.b = Some(b);
     }
+    /// A batch offers only the first eligible entry per space (outbox::first_open).
+    /// After Bob disconnects, read his last comparisons and wait for a checkpoint
+    /// queued behind Alice's replies. The broker head alone misses an unsent reply.
+    async fn alice_holds(&mut self) {
+        self.a.read_through(self.space, WAIT).await.unwrap();
+        let checkpoint = self
+            .alice
+            .endpoint
+            .send_checkpoint(self.space)
+            .await
+            .unwrap();
+        self.a.wait_accepted(checkpoint, WAIT).await.unwrap();
+        self.a.read_through(self.space, WAIT).await.unwrap();
+        let holding =
+            BrokerClient::start_bootstrap(self.alice.endpoint.clone(), self.broker.connector());
+        std::mem::replace(&mut self.a, holding).close().await;
+    }
     async fn require(&self, within: VerifiedWithin) -> OutboxId {
         self.alice
             .endpoint
@@ -254,9 +271,8 @@ async fn a_courier_can_deliver_the_original_link_after_verification_expires() {
     let mut t = Team::new(10_106, true).await;
     t.verified(&t.alice).await;
     t.verified(&t.bob).await;
-    let holding = BrokerClient::start_bootstrap(t.alice.endpoint.clone(), t.broker.connector());
-    std::mem::replace(&mut t.a, holding).close().await;
     t.away().await;
+    t.alice_holds().await;
 
     let sealed = t.say(&t.alice, "sealed in time").await;
     let (_, original) = t

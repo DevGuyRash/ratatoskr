@@ -1,4 +1,8 @@
-use rtk_types::{HasOutcome, Outcome};
+use rtk_types::{DurationMs, HasOutcome, Outcome};
+
+/// What a holder can know of a link its server did not find. The server answers alike, and in the
+/// same time, for a link that is not there and for one it could not look up in time (§13.4).
+pub const LINK_MISSING: &str = "The link was not found, or its server was too slow to look it up. Trying again is safe. If it stays like this, the link has ended, was used up or never existed.";
 
 /// Errors contain fixed diagnostic labels and non-secret ceremony bindings, never URLs,
 /// keys or decrypted content.
@@ -39,10 +43,23 @@ impl Error {
     pub(crate) fn hidden() -> Self {
         Self::new(Outcome::NotFound, "not found")
     }
+    /// For the creator of a ticket alone: the use it asks for was not taken and cannot be any more.
+    pub(crate) fn unused() -> Self {
+        Self::new(Outcome::NotAdmitted, "the ticket was not used")
+    }
+    fn is_missing(&self) -> bool {
+        self.reason == LINK_MISSING
+    }
 }
 impl HasOutcome for Error {
     fn outcome(&self) -> Outcome {
         self.outcome.clone()
+    }
+    fn explanation(&self) -> Option<String> {
+        self.is_missing().then(|| LINK_MISSING.to_owned())
+    }
+    fn retry_after(&self) -> Option<DurationMs> {
+        self.is_missing().then(|| DurationMs::from_secs(1))
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;

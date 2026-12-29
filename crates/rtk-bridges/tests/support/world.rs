@@ -1,6 +1,7 @@
 //! The shared mirror-bridge world: a real in-process broker, three humans, one bridge member and
 //! an HTTPS platform fake. Alice owns the space and attaches the bridge; Bob has opted in to it.
 #![allow(dead_code)]
+pub use super::deployment::OffsetClock;
 use super::{deployment, enrollment, platform, sdk};
 use platform::{FakeTransport, HttpsFake};
 use rtk_bridges::{
@@ -859,7 +860,12 @@ impl Base {
                 9201,
                 kind,
                 KeyCustody::PrincipalHeld,
-                vec![opt_in_for(platform)],
+                // Agent enrollment cannot stand in for a controller-signed bridge opt-in.
+                if kind == PrincipalKind::Agent {
+                    Vec::new()
+                } else {
+                    vec![opt_in_for(platform)]
+                },
             )
             .await;
             world.register(&member).await;
@@ -1480,26 +1486,6 @@ where
     })
     .await;
     slot.into_inner().unwrap().unwrap()
-}
-
-/// The system clock plus an offset the test can move forward: time passes as it does for the
-/// other endpoints, and a test can add more.
-#[derive(Clone, Default)]
-pub struct OffsetClock(Arc<std::sync::atomic::AtomicU64>);
-impl OffsetClock {
-    pub fn advance(&self, by: DurationMs) {
-        self.0
-            .fetch_add(by.as_millis(), std::sync::atomic::Ordering::SeqCst);
-    }
-}
-impl rtk_env::Clock for OffsetClock {
-    fn now(&self) -> Timestamp {
-        rtk_env::SystemClock
-            .now()
-            .saturating_add(DurationMs::from_millis(
-                self.0.load(std::sync::atomic::Ordering::SeqCst),
-            ))
-    }
 }
 
 impl Base {

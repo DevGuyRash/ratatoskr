@@ -727,14 +727,13 @@ impl<T: PlatformTransport> Bridge<T> {
                  this, ignore it.",
                 code.as_str()
             ));
-            progress = Some(LinkProgress {
+            let begun = LinkProgress {
                 proposal,
                 delivered: false,
                 sent: false,
-            });
-            self.store
-                .put(progress_key.clone(), progress.clone())
-                .await?;
+            };
+            self.store.put(progress_key.clone(), begun.clone()).await?;
+            progress = Some(begun);
         }
         let Some(mut progress) = progress else {
             return Err(Outcome::Failed.into());
