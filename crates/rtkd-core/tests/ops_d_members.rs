@@ -1369,14 +1369,10 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         .unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
     team.settle().await;
-    refused(
-        b.call::<ops::Preflight>(&PreflightRequest {
+    assert!(matches!(b.call::<ops::Preflight>(&PreflightRequest {
             action: PreflightAction::Send(send(team.space, "not authorized")),
             cached_only: true,
-        })
-        .await,
-        Outcome::PolicyDenied,
-    );
+        }).await.reply, Reply::Reported {outcome: Outcome::PolicyDenied, result: Some(report), ..} if report.snapshot.0 != [0; 32] && report.recipients.is_empty()));
     refused(
         b.call::<ops::MessageSend>(&send(team.space, "not authorized"))
             .await,
