@@ -111,6 +111,56 @@ fn as_projection(fields: &BTreeMap<String, Vec<u8>>) -> rtk_secrets::twin::Proje
 }
 
 impl Custodian {
+    pub(crate) fn check_pair_release(
+        &self,
+        txn: &crate::commit::Txn<'_>,
+        primary: &HandleRecord,
+    ) -> Result<()> {
+        let twin = primary
+            .twin
+            .and_then(|id| txn.handle(&id))
+            .ok_or_else(|| Error::denied("missing companion"))?;
+        self.check_pair(txn, primary, twin, self.now())
+    }
+
+    /// Fence a prepared comparison to the policies and actual lineages that
+    /// were admitted. Repeat at both sends and while committing each result.
+    fn check_pair(
+        &self,
+        txn: &crate::commit::Txn<'_>,
+        primary: &HandleRecord,
+        twin: &HandleRecord,
+        as_of: Timestamp,
+    ) -> Result<()> {
+        let now = self.now();
+        crate::pair::validate(&primary.bundle.policy, &twin.bundle.policy)?;
+        let binding = primary
+            .bundle
+            .pair
+            .as_ref()
+            .ok_or(rtk_types::Outcome::TwinNotIndependent)?;
+        if primary.bundle.pair != twin.bundle.pair || binding.proof.statement.expires <= now {
+            return Err(Error::denied("expired or superseded pair"));
+        }
+        for expected in [primary, twin] {
+            let current = txn
+                .handle(&expected.bundle.policy.handle)
+                .ok_or_else(|| Error::denied("missing pair member"))?;
+            if current.version != expected.version
+                || current.lineage != expected.lineage
+                || current.bundle.pair != expected.bundle.pair
+                || current.envelope.is_none()
+                || current.revoked
+            {
+                return Err(Error::denied("pair changed"));
+            }
+            self.check_feed(current, now)?;
+            current.state.live(&current.bundle.policy, now, as_of)?;
+            txn.registry().usable(current.version, now)?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn settle_pending_twins(&self) -> Result<()> {
         self.transact(|txn, _| {
             for id in txn.handle_ids() {
@@ -134,8 +184,10 @@ impl Custodian {
         prepared: &Prepared,
         admitted: &AdmittedUse,
         value: SecretValue,
-        now: Timestamp,
     ) -> Result<Release> {
+        // Keep a recipient-key rotation out until both comparisons have settled.
+        let _active = crate::settle::InFlight::hold(&self.inner, self.random())
+            .map_err(|_| Error::from(rtk_types::Outcome::Overloaded))?;
         let primary_id = request.handle;
         let twin_id = record.twin.ok_or_else(|| Error::denied("no twin"))?;
         let twin = self
@@ -154,18 +206,7 @@ impl Custodian {
             custodian: self.inner.keys.ledger_owner(),
         };
         self.transact(|txn, _| {
-            let current = txn
-                .handle(&twin_id)
-                .ok_or_else(|| Error::denied("twin missing"))?;
-            current
-                .state
-                .live(&current.bundle.policy, now, prepared.revocation_as_of)?;
-            if current.version != twin.version {
-                return Err(rtk_types::Outcome::EpochStale.into());
-            }
-            if txn.registry().version(twin.version).is_some() {
-                txn.registry().usable(twin.version, now)?;
-            }
+            self.check_pair(txn, record, &twin, prepared.revocation_as_of)?;
             let mut gate = txn
                 .twin(&primary_id)
                 .cloned()
@@ -192,6 +233,15 @@ impl Custodian {
                 .clone()
                 .ok_or_else(|| Error::denied("adapter absent"))?;
             for _ in 0..2 {
+                self.read(|state, _| {
+                    self.check_pair(
+                        &crate::commit::Txn::new(state),
+                        record,
+                        &twin,
+                        prepared.revocation_as_of,
+                    )
+                })
+                .await?;
                 // Random order, independent connections, no role metadata.
                 let primary_first = self.random::<1>()[0] & 1 == 0;
                 let primary_received = Received::for_release(
@@ -223,9 +273,9 @@ impl Custodian {
                     &twin_received,
                 );
                 let (primary, twin_projection) = if primary_first {
-                    tokio::join!(run_primary, run_twin)
+                    tokio::join!(biased; run_primary, run_twin)
                 } else {
-                    let (t, p) = tokio::join!(run_twin, run_primary);
+                    let (t, p) = tokio::join!(biased; run_twin, run_primary);
                     (p, t)
                 };
                 // Both requests finished, including any rejected reply. Preserve their scans
@@ -239,6 +289,7 @@ impl Custodian {
                 let twin_fields = twin_projection.canonical_fields();
                 let decision = self
                     .transact(|txn, _| {
+                        self.check_pair(txn, record, &twin, prepared.revocation_as_of)?;
                         let mut gate = txn
                             .twin(&primary_id)
                             .cloned()
@@ -271,6 +322,13 @@ impl Custodian {
                             Scrubber::for_kind(value.expose(), record.bundle.policy.evidence.kind);
                         let (output, found) =
                             scrubber.scrub(&output, request.handle.to_string().as_bytes());
+                        echo |= found;
+                        let other = Scrubber::for_kind(
+                            twin_value.expose(),
+                            twin.bundle.policy.evidence.kind,
+                        );
+                        let (output, found) =
+                            other.scrub(&output, request.handle.to_string().as_bytes());
                         echo |= found;
                         return Ok(output);
                     }

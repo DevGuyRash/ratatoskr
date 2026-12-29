@@ -271,15 +271,20 @@ pub async fn session<P: PrimaryStore + JournalApplier + Clone + 'static>(
 
 /// A client of the world's broker for `member`, whose KT entry it holds already.
 pub fn connect<P>(world: &World<P>, member: &Member) -> BrokerClient {
+    connect_by(connector(world), member)
+}
+
+pub fn connector<P>(world: &World<P>) -> WssConnector {
     let port = world.port;
-    let client = BrokerClient::start_bootstrap(
-        member.endpoint.clone(),
-        WssConnector::new(
-            loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
-            Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
-            frame_limits(),
-        ),
-    );
+    WssConnector::new(
+        loopback_network(&world.ca, world.pki.clock.clone(), &[port]),
+        Destination::parse(&format!("wss://127.0.0.1:{port}/v1/ws")).unwrap(),
+        frame_limits(),
+    )
+}
+
+pub fn connect_by(connector: impl rtk_sdk::Connector, member: &Member) -> BrokerClient {
+    let client = BrokerClient::start_bootstrap(member.endpoint.clone(), connector);
     // As every program does once it is attached: from here on it reads and sends.
     client.flush();
     client
@@ -327,4 +332,27 @@ pub async fn give_role(world: &World, space: SpaceId, member: &Member, rights: &
         .await
         .unwrap();
     world.client.wait_accepted(id, WAIT).await.unwrap();
+}
+
+/// A session of `other`, which is another device of `member`'s.
+pub async fn second_session(world: &World, member: &Member, other: &Member) -> BrokerClient {
+    let mut devices = Vec::new();
+    for endpoint in [&member.endpoint, &other.endpoint] {
+        devices.push(endpoint.identity().await.unwrap().certificate.statement);
+    }
+    let credential = &member.facts.credential.statement;
+    let entry = rtk_kt::KtEntry {
+        principal: member.principal,
+        devices,
+        custodian_keys: Vec::new(),
+        credentials: vec![credential.clone()],
+        controller_set: credential.controller_set.clone(),
+        attributes: Vec::new(),
+    };
+    let of = rtk_kt::LookupIdentifier::Principal(member.principal);
+    let listed = world.broker.kt_append(of, entry, world.pki.now()).await;
+    listed.unwrap();
+    let client = connect(world, other);
+    client.connected(WAIT).await.unwrap();
+    client
 }
