@@ -309,7 +309,9 @@ fn plan_named(
         .group
         .required_proven
         .extend(options.group.required_proven);
-    planned.group.witness_keys = options.group.witness_keys;
+    if !options.group.witness_keys.is_empty() {
+        planned.group.witness_keys = options.group.witness_keys;
+    }
     if let Some(k) = options.witness_k {
         planned.policy.witness_k = k;
     }
@@ -366,8 +368,15 @@ impl Endpoint {
                 Group::check_creation(&creator, &planned.group, validation)?;
                 Ok(())
             })?;
-            let earned_label =
-                space::earned_label(ctx, planned.space, &planned.policy, &[creator], 0)?.label;
+            let earned_label = space::label_for_group(
+                ctx,
+                planned.space,
+                &planned.policy,
+                &planned.group,
+                &[creator],
+                0,
+            )?
+            .label;
             let policy = planned.policy;
             let retention = RetentionClass::new(policy.retention_floor, policy.retention_ceiling)
                 .ok_or(Outcome::PolicyDenied)?;
@@ -433,8 +442,15 @@ impl Endpoint {
             }
             let planned = plan_named(ctx, template, SpaceKind::Group, options)?;
             let certificate = ctx.identity()?.certificate.statement.clone();
-            let destination_label =
-                space::earned_label(ctx, planned.space, &planned.policy, &[certificate], 0)?.label;
+            let destination_label = space::label_for_group(
+                ctx,
+                planned.space,
+                &planned.policy,
+                &planned.group,
+                &[certificate],
+                0,
+            )?
+            .label;
             let audience = BTreeSet::from([ctx.principal()?]);
             let mut weaker = crate::derivation::requires_declassification(
                 ctx,

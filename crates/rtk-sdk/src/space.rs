@@ -2720,6 +2720,22 @@ pub(crate) fn controller_label(policy: &SpacePolicy) -> String {
 pub(crate) const WITHOUT_SEPARATION: &str =
     "Members may hold administrative rights without controller separation.";
 
+fn pin_witnesses(
+    policy: &mut SpacePolicy,
+    group: &mut GroupPolicy,
+    pins: &rtk_kt::WitnessPolicy,
+) -> Result<()> {
+    if !pins.is_member_operated() {
+        group.witness_keys = pins
+            .witnesses
+            .iter()
+            .map(|w| rtk_crypto::VerifyingKey::from_bytes(&w.public_key.to_bytes()))
+            .collect::<std::result::Result<_, _>>()?;
+        policy.witness_k = u64::from(pins.k);
+    }
+    Ok(())
+}
+
 /// The policy a new space starts with, from its template and who creates it alone.
 fn initial_policy(
     template: TemplateDocument,
@@ -2844,7 +2860,9 @@ pub(crate) fn plan_edited_space(
         space.as_bytes(),
         &seed,
     )?;
-    let (policy, group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    let (mut policy, mut group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    let pins = &ctx.inner.trust.kt.witnesses;
+    pin_witnesses(&mut policy, &mut group, pins)?;
     let statement = Signed::sign(
         PolicyStatement {
             generation: Generation(1),
@@ -3073,7 +3091,21 @@ pub(crate) fn earned_label(
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
-    let (input, declarations) = label_inputs(ctx, space, policy, roster, epoch)?;
+    let group = load(ctx.tx, space)?.group;
+    label_for_group(ctx, space, policy, &group, roster, epoch)
+}
+
+pub(crate) fn label_for_group(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    policy: &SpacePolicy,
+    group: &GroupPolicy,
+    roster: &[DeviceCertificate],
+    epoch: u64,
+) -> Result<rtk_labels::LabelDecision> {
+    let declarations = crate::egress::declarations(ctx, space)?;
+    let input =
+        crate::label_state::inputs(ctx, space, policy, group, roster, epoch, &declarations)?;
     let generations = input
         .roster
         .iter()
@@ -3112,7 +3144,15 @@ pub(crate) fn label_inputs(
     Vec<rtk_labels::inventory::SequencedDeclaration>,
 )> {
     let declarations = crate::egress::declarations(ctx, space)?;
-    let input = crate::label_state::inputs(ctx, space, policy, roster, epoch, &declarations)?;
+    let input = crate::label_state::inputs(
+        ctx,
+        space,
+        policy,
+        &load(ctx.tx, space)?.group,
+        roster,
+        epoch,
+        &declarations,
+    )?;
     Ok((input, declarations))
 }
 
@@ -6254,7 +6294,16 @@ fn recovery_policy(
 ) -> Result<(SpacePolicy, GroupPolicy)> {
     let source = load(ctx.tx, recovery.source)?.policy;
     let (kind, auditor) = recovery_kind(&source, &template, &recovery.participants, creator);
-    let (mut policy, group) = initial_policy(template, kind, creator, capability_root, auditor)?;
+    let (mut policy, mut group) =
+        initial_policy(template, kind, creator, capability_root, auditor)?;
+    let founding = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, creator)?;
+    let previous = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, source.creator)?;
+    if founding.partner() == previous.partner() {
+        group.witness_keys = load(ctx.tx, recovery.source)?.group.witness_keys;
+        policy.witness_k = source.witness_k;
+    } else {
+        pin_witnesses(&mut policy, &mut group, &founding.kt.witnesses)?;
+    }
     policy.name = source.name;
     policy.recovery = Some(recovery);
     Ok((policy, group))

@@ -291,7 +291,10 @@ fn key(space: SpaceId, device: DeviceId) -> Vec<u8> {
 /// head and what is held against it are heads of the log of its own org.
 fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<VerificationState> {
     let log = log_of_principal(ctx.tx, &ctx.inner.trust, pair.right_device.principal)?;
-    let trust = &log.kt;
+    let record = crate::space::load(ctx.tx, pair.left.checkpoint.statement.space)?;
+    let founder = log_of_principal(ctx.tx, &ctx.inner.trust, record.policy.creator)?;
+    let same_log = log.partner() == founder.partner();
+    let trust = log.kt;
     let state = rtk_kt::compare_views(
         &VerificationState::Unchecked,
         &pair.left,
@@ -303,15 +306,29 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         &trust.log_key,
         &trust.origin,
         now,
-        crate::space::load(ctx.tx, pair.left.checkpoint.statement.space)?
-            .policy
-            .kt_max_staleness,
+        record.policy.kt_max_staleness,
     )?;
     // A broker-relayed agreement cannot restore contact with the witnesses (§7.6).
-    if matches!(state, VerificationState::Verified { .. }) && crate::transparency::isolated(ctx)? {
-        return Ok(VerificationState::Stale {
-            last_verified: None,
-        });
+    if matches!(state, VerificationState::Verified { .. }) {
+        let mut pins = trust.witnesses;
+        if same_log {
+            crate::partner::select_pins(&mut pins, &record.group);
+        }
+        if crate::transparency::isolated(ctx)?
+            || (!record.group.witness_keys.is_empty()
+                && [&pair.left, &pair.right].iter().any(|view| {
+                    (pins.count_independent(
+                        &view.kt_checkpoint,
+                        now,
+                        record.policy.kt_max_staleness,
+                    ) as u64)
+                        < record.policy.witness_k
+                }))
+        {
+            return Ok(VerificationState::Stale {
+                last_verified: None,
+            });
+        }
     }
     Ok(state)
 }

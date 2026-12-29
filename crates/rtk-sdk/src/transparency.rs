@@ -974,6 +974,7 @@ impl Endpoint {
             let mut marks = crate::facts::stored_marks(ctx.tx)?;
             marks.kt_at = None;
             marks.kt_witnesses = 0;
+            marks.observed.clear();
             crate::facts::put_marks(ctx.tx, &marks)?;
             let old: Option<TransparencyStatus> = ctx.tx.get(kind::SINGLETON, STATUS)?;
             let status = match old {
@@ -1104,6 +1105,7 @@ impl Endpoint {
                     .saturating_sub(rtk_types::defaults::KT_MAX_STALENESS.as_millis()),
             ));
             marks.kt_witnesses = fresh.counted() as u64;
+            marks.observed = fresh.observations().to_vec();
             crate::facts::put_marks(ctx.tx, &marks)?;
             ctx.tx.put(kind::SINGLETON, STATUS, &status)?;
             crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;

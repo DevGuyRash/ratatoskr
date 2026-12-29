@@ -16,6 +16,8 @@ pub struct FreshHead {
     note: CheckpointNote,
     cosigned: Option<CheckpointNote>,
     counted: usize,
+    #[serde(skip)]
+    observations: Vec<([u8; 32], Timestamp)>,
     checked_at: Timestamp,
     expires_at: Timestamp,
 }
@@ -30,6 +32,11 @@ impl FreshHead {
     /// A consistent, log-signed extension can be monitored without becoming a trust anchor.
     pub fn cosigned_checkpoint(&self) -> Option<&CheckpointNote> {
         self.cosigned.as_ref()
+    }
+    /// Pinned keys actually reached and the time of their valid signatures. A
+    /// space can require a different subset and lifetime from the deployment.
+    pub fn observations(&self) -> &[([u8; 32], Timestamp)] {
+        &self.observations
     }
     pub fn counted(&self) -> usize {
         self.counted
@@ -236,6 +243,22 @@ pub fn evaluate_observed_freshness(
         note: note.clone(),
         cosigned,
         counted,
+        observations: policy
+            .witnesses
+            .iter()
+            .filter_map(|record| {
+                let latest = observations
+                    .iter()
+                    .filter(|(_, name)| name.is_none_or(|n| n == record.name))
+                    .filter_map(|(head, _)| record.timely_signature(head, now, max_staleness))
+                    .filter_map(|signature| crate::Cosignature::from_note_signature(signature).ok())
+                    .map(|signature| {
+                        Timestamp::from_millis(signature.timestamp.saturating_mul(1000))
+                    })
+                    .max()?;
+                Some((record.public_key.to_bytes(), latest))
+            })
+            .collect(),
         checked_at: now,
         expires_at,
     }))

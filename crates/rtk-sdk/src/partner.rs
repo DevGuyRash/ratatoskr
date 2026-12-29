@@ -313,6 +313,16 @@ pub(crate) fn log_of_principal(
     }
 }
 
+/// The GroupContext selects a subset of the authenticated log registry.
+pub(crate) fn select_pins(policy: &mut rtk_kt::WitnessPolicy, group: &rtk_mls::GroupPolicy) {
+    policy.witnesses.retain(|witness| {
+        group
+            .witness_keys
+            .iter()
+            .any(|key| key.to_bytes() == witness.public_key.to_bytes())
+    });
+}
+
 /// How the log of `org` is judged for an admission to `record`'s space, and how many independent
 /// witnesses the space asks for (§7.6).
 ///
@@ -341,23 +351,20 @@ pub(crate) fn admission_log(
     let log = listed(log_of(tx, trust, org))?;
     let founding = listed(log_of_principal(tx, trust, record.policy.creator))?;
     let mut kt = log.kt;
-    if founding.kt.witnesses.is_member_operated() {
+    // An empty snapshot is an unwitnessed space. A later installation change
+    // cannot silently opt it into a quorum, or opt a witnessed space out.
+    if record.group.witness_keys.is_empty() {
         return Ok((kt, 0));
+    }
+    if founding.kt.witnesses.is_member_operated() {
+        return Err(Outcome::PolicyInputStale.into());
     }
     let asked = u8::try_from(record.policy.witness_k)
         .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
     if log.partner == founding.partner {
-        if !record.group.witness_keys.is_empty() {
-            kt.witnesses.witnesses.retain(|witness| {
-                record
-                    .group
-                    .witness_keys
-                    .iter()
-                    .any(|key| key.to_bytes() == witness.public_key.to_bytes())
-            });
-        }
-    } else if kt.witnesses.is_member_operated() || kt.witnesses.witnesses.len() < usize::from(asked)
-    {
+        select_pins(&mut kt.witnesses, &record.group);
+    }
+    if kt.witnesses.is_member_operated() || kt.witnesses.witnesses.len() < usize::from(asked) {
         return Err(Outcome::PolicyDenied.into());
     }
     kt.witnesses.k = asked;
