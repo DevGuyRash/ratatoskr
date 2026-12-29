@@ -127,12 +127,15 @@ pub enum ExporterPurpose {
     SFrame,
     /// The sealed space state a committer hands a newcomer in its Welcome.
     StateHandoff,
+    /// Transport of broker-readable messages between members (§5.1).
+    Bundle,
 }
 impl ExporterPurpose {
     fn label(self) -> &'static str {
         match self {
             Self::Locator => "ratatoskr.locator.v1",
             Self::SFrame => "ratatoskr.sframe.v1",
+            Self::Bundle => "ratatoskr.bundle.v1",
             Self::StateHandoff => "ratatoskr.state-handoff.v1",
         }
     }

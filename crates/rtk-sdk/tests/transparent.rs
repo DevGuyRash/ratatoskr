@@ -1140,7 +1140,8 @@ async fn a_burned_quote_leaves_no_clear_frame_behind() {
                 &frames.find(|(seq, _)| *seq == message.seq).unwrap().1
             };
             assert!(frame(reply).is_empty(), "late: {late}");
-            assert!(holds(frame(other), "something else"));
+            assert!(!frame(other).is_empty());
+            assert!(!holds(frame(other), "something else"));
             assert!(!holds(&member.snapshot(), SAID), "late: {late}");
         }
         b.close().await;
@@ -1161,7 +1162,11 @@ async fn a_file_prepared_before_a_burn_is_not_handed_over() {
         files.await.unwrap()
     };
     let (files, receipt) = prepared().await;
-    assert!(files.iter().any(|file| holds(file, SAID)));
+    assert!(!files.iter().any(|file| holds(file, SAID)));
+    assert!(files.iter().any(|file| {
+        let bundle = rtk_proto::UnverifiedBundle::decode(file).unwrap().verify(&endpoint.device_key()).unwrap();
+        bundle.items().iter().any(|item| matches!(item, rtk_proto::BundleItem::Sequenced(delivery) if !delivery.mls.is_empty()))
+    }));
     let burn = pair.pki.global_burn(&pair.broker, &pair.alice, target, 2);
     endpoint.apply_feeds(burn.await).await.unwrap();
     let given = endpoint.publish_bundles(vec![receipt]).await;

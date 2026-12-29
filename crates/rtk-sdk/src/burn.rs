@@ -182,7 +182,7 @@ pub(crate) fn discard_timed_evidence(tx: &Tx<'_>) -> Result<()> {
                         tx.delete(kind::QUOTE, &quote_key(target, held.reference()))?;
                     }
                     if matches!(held.status, MessageStatus::Denied(_)) && in_the_clear(&held) {
-                        held.mls.clear();
+                        held.erase_frame();
                         tx.put(kind::MESSAGE, &key, &held)?;
                     }
                 }
@@ -298,7 +298,7 @@ fn redact(tx: &Tx<'_>, reply: MessageRef, target: MessageRef, digest: [u8; 32]) 
     if let Some(record) = &mut record
         && in_the_clear(record)
     {
-        record.mls.clear();
+        record.erase_frame();
         tx.put(kind::MESSAGE, &key, record)?;
     }
     if let Some(record) = record
@@ -351,6 +351,7 @@ pub(crate) fn remaining(tx: &Tx<'_>, record: &MessageRecord) -> Result<bool> {
         || tx.get_secret(kind::MESSAGE, &key)?.is_some()
         || tx.exists(crate::reporting::EVIDENCE, &key)?
         || !record.mls.is_empty()
+        || !record.bundled.is_empty()
         || request_left
         || outbox_left
         || tx.exists(kind::THREAD_TITLE_INDEX, &key)?
