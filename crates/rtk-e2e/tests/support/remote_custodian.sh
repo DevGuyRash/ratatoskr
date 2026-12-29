@@ -34,20 +34,27 @@ random_hex() {
 }
 case "$driver" in
   pkcs11)
-    module=/usr/lib/softhsm/libsofthsm2.so
+    module=/root/modules/token.so
+    install -Dm755 /usr/lib/softhsm/libsofthsm2.so "$module"
     export SOFTHSM2_CONF=/root/softhsm2.conf
     mkdir /root/tokens
     echo 'directories.tokendir = /root/tokens' > "$SOFTHSM2_CONF"
-    token=(pkcs11-tool --module "$module")
     so=$(random_hex | cut -c1-16)
     user=$(random_hex | cut -c1-16)
-    SO="$so" "${token[@]}" --init-token --slot-index 0 --label custody --so-pin env:SO
-    token+=(--token-label custody)
-    SO="$so" PIN="$user" "${token[@]}" --init-pin --login --so-pin env:SO --pin env:PIN
-    PIN="$user" "${token[@]}" --login --pin env:PIN --keygen --key-type GENERIC:32 --id 01 --sensitive --private --usage-sign
+    create_token() (
+      local token=(pkcs11-tool --module "$module")
+      SO="$so" "${token[@]}" --init-token --slot-index 0 --label custody --so-pin env:SO
+      token+=(--token-label custody)
+      SO="$so" PIN="$user" "${token[@]}" --init-pin --login --so-pin env:SO --pin env:PIN
+      PIN="$user" "${token[@]}" --login --pin env:PIN --keygen --key-type GENERIC:32 --id 01 --sensitive --private --usage-sign
+    )
+    create_token
     pin=/root/pin
     echo "$user" > "$pin"
-    unset so user
+    chmod 0777 "$module"
+    if bin/rtkd remote-custodian init --state-dir /root/bad --url https://localhost --address 127.0.0.1 --pkcs11-module "$module" --pkcs11-token custody --pkcs11-id 01 < "$pin" 2> /root/denied; then exit 1; fi
+    grep -q 'policy-denied.*PKCS#11 module' /root/denied
+    chmod 0755 "$module"
     options=(--pkcs11-module "$module" --pkcs11-token custody --pkcs11-id 01)
     ;;
   secret-service)
@@ -90,10 +97,21 @@ refuses() {
 }
 case "$driver" in
   pkcs11)
+    chmod 0777 /root/modules
+    refuses 'policy-denied.*PKCS#11 module'
+    chmod 0755 /root/modules
+    chown 12345 "$module"
+    refuses 'policy-denied.*PKCS#11 module'
+    chown 0 "$module"
+    echo wrong > /root/wrong
+    pin=/root/wrong refuses 'target-unavailable.*PKCS#11'
     mv /root/tokens /root/removed
     mkdir /root/tokens
     refuses 'target-unavailable.*PKCS#11'
-    rmdir /root/tokens
+    create_token
+    unset so user
+    refuses 'decrypt-failed.*unlock'
+    mv /root/tokens /root/replaced
     mv /root/removed /root/tokens
     ;;
   secret-service)
