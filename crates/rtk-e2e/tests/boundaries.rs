@@ -3129,12 +3129,14 @@ impl Provider {
     }
     /// The provider fixture whose bound use allows `uses` calls a minute.
     async fn with_rate(backend: common::Backend, uses: u64) -> Self {
-        Self::for_model(backend, uses, "gpt-test").await
+        Self::for_model(backend, uses, "gpt-test", false).await
     }
-    async fn for_model(backend: common::Backend, uses: u64, model: &str) -> Self {
+    async fn for_model(backend: common::Backend, uses: u64, model: &str, stream: bool) -> Self {
         // The custodian's conversation type, by its RCE field and variant names.
         #[derive(serde::Serialize)]
         struct Conversation {
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            stream: bool,
             messages: Vec<Message>,
         }
         #[derive(serde::Serialize)]
@@ -3219,6 +3221,7 @@ impl Provider {
             );
         }
         let conversation = rtk_codec::to_vec(&Conversation {
+            stream,
             messages: vec![Message {
                 role: Role::User,
                 text: "say hello".into(),
@@ -3328,7 +3331,7 @@ impl Provider {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provider_call_needs_a_price_for_the_actual_model() {
-    let mut provider = Provider::for_model(common::Backend::Sqlite, 10, "unpriced").await;
+    let mut provider = Provider::for_model(common::Backend::Sqlite, 10, "unpriced", false).await;
     let refused = provider.run(true).await;
     assert_eq!(
         refused["reply"]["outcome"], "budget-unboundable",
@@ -3464,7 +3467,7 @@ async fn cancelling_a_running_generation_closes_the_provider_socket_postgres() {
 
 #[cfg(target_os = "linux")]
 async fn cancel_generation(backend: common::Backend) {
-    let mut provider = Provider::start(backend).await;
+    let mut provider = Provider::for_model(backend, 10, "gpt-test", true).await;
     provider.fixture.api.hold_completion();
     let run = provider.start_run().await;
     provider.accepted().await;

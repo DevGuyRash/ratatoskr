@@ -158,14 +158,16 @@ pub const PROMPT_TOKENS: u64 = 12;
 /// Completion tokens a chat completion reports, at most its `max_tokens`.
 pub const COMPLETION_TOKENS: u64 = 5;
 
-/// An OpenAI-style chat completion for the expected bearer key, non-streaming, with usage.
+/// An OpenAI-style completion, optionally suspended between a delta and final usage.
 async fn chat_completion(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
     body: String,
-) -> Json {
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use futures::StreamExt;
+    let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
     let answer = acme(&state, &headers, || {
-        let request: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
         let Some(limit) = request["max_tokens"].as_u64() else {
             return (StatusCode::BAD_REQUEST, "{}".into());
         };
@@ -187,7 +189,38 @@ async fn chat_completion(
         });
         (StatusCode::OK, body.to_string())
     });
-    if answer.0 == StatusCode::OK && state.hold.load(Ordering::SeqCst) {
+    if answer.0 == StatusCode::OK && request["stream"] == true {
+        if request["stream_options"]["include_usage"] != true {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let output = request["max_tokens"]
+            .as_u64()
+            .unwrap()
+            .min(COMPLETION_TOKENS);
+        let first = futures::stream::once(async {
+            Ok::<_, std::convert::Infallible>(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n".to_owned(),
+            )
+        });
+        let last = futures::stream::once(async move {
+            wait_for_completion(&state).await;
+            let counts = serde_json::json!({"choices":[], "usage":{"prompt_tokens":PROMPT_TOKENS,"completion_tokens":output}});
+            Ok::<_, std::convert::Infallible>(format!("data: {counts}\n\ndata: [DONE]\n\n"))
+        });
+        return (
+            [(CONTENT_TYPE, "text/event-stream")],
+            axum::body::Body::from_stream(first.chain(last)),
+        )
+            .into_response();
+    }
+    if answer.0 == StatusCode::OK {
+        wait_for_completion(&state).await;
+    }
+    answer.into_response()
+}
+
+async fn wait_for_completion(state: &ApiState) {
+    if state.hold.load(Ordering::SeqCst) {
         struct Waiting<'a>(Option<&'a tokio::sync::Notify>);
         impl Drop for Waiting<'_> {
             fn drop(&mut self) {
@@ -201,7 +234,6 @@ async fn chat_completion(
         state.release.notified().await;
         waiting.0 = None;
     }
-    answer
 }
 
 /// An OAuth 2.0 token endpoint: [`AUTHORIZATION_CODE`] for [`OAUTH_CLIENT`] is redeemed once,
