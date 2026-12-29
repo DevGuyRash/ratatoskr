@@ -3327,13 +3327,24 @@ async fn webhook_registration_and_preflight_refuse_missing_rights_without_contac
             approval: None,
             age_recipient: None,
         };
-        refused(
-            b.call::<ops::Preflight>(&PreflightRequest {
+        let preview = b
+            .call::<ops::Preflight>(&PreflightRequest {
                 action: PreflightAction::Webhook(request.clone()),
                 cached_only: true,
             })
-            .await,
-            Outcome::PolicyDenied,
+            .await;
+        let Reply::Reported {
+            outcome: Outcome::PolicyDenied,
+            result: Some(report),
+            ..
+        } = preview.reply
+        else {
+            panic!("expected denial with snapshot: {:?}", preview.reply)
+        };
+        assert_ne!(report.snapshot.0, [0; 32]);
+        assert_eq!(
+            report.registration.unwrap().forbidding_rule.as_deref(),
+            Some("webhook registration authority")
         );
         refused(
             b.call::<ops::WebhookRegister>(&request).await,

@@ -158,6 +158,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                 let result = completed(response);
                 let registration = result.registration.unwrap();
                 assert_eq!(registration.kind, Some(RegistrationKind::Bridge));
+                assert!(registration.forbidding_rule.is_some());
                 assert!(result.approval_required && result.ceremony_required);
                 assert_eq!(result.effect, EffectClass::E3);
                 assert!(

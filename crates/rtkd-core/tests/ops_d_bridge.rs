@@ -171,7 +171,18 @@ async fn scenario() {
         .expect("a bridge attachment predicts its registration");
     assert_eq!(registration.kind, Some(RegistrationKind::Bridge));
     assert_eq!(registration.readers, [bridge]);
+    assert!(
+        !registration
+            .withheld_authors
+            .contains(&base.alice.principal)
+    );
     assert!(registration.withheld_authors.contains(&base.bob.principal));
+    assert!(
+        predicted
+            .unknown
+            .iter()
+            .any(|item| item.contains(&base.bob.principal.to_string()))
+    );
     assert!(
         completed(daemon.call::<ops::BridgeList>(&page()).await)
             .items
