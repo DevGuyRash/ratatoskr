@@ -2376,6 +2376,26 @@ async fn attachments(env: Env) {
         index: 0,
     };
     assert_eq!(refused(&alice.call(&unknown).await), Outcome::NotFound);
+    // T-7.9-01a. Outsiders and members who guess wrong get the one answer for what is not there.
+    let named = |id: &Identity, message, blob| {
+        let get = BlobGet {
+            space,
+            blob,
+            index: 0,
+        };
+        rtk_broker::sequencer_key::FileRead::seal(key, id.device, message, get).unwrap()
+    };
+    let wrong = MessageRef {
+        header_digest: rtk_types::HeaderDigest::from_bytes([7; 32]),
+        ..target
+    };
+    for answer in [
+        outsider.call(&named(&outsider.id, target, blob)).await,
+        alice.call(&named(&alice_id, wrong, blob)).await,
+        alice.call(&named(&alice_id, target, [9; 32])).await,
+    ] {
+        assert_eq!(refused(&answer), Outcome::NotFound);
+    }
     let delete = BlobDelete { space, blob };
     let replies = https
         .frames(vec![rtk_proto::Frame::wrap(1, &delete).unwrap()])
