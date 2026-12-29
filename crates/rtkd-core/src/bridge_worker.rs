@@ -237,6 +237,12 @@ async fn keep(
         if !attach::never_came(endpoint, &registration).await? {
             return attach::note_from_before(endpoint, &registration).await;
         }
+        // The journal can answer before this endpoint has caught up with
+        // the bridge's declaration. A failed read leaves it for the next pass.
+        client.read_through(space, TICK).await.map_err(refused)?;
+        if attach::has_come(endpoint, &registration).await? {
+            return Ok(());
+        }
         record.stood = false;
         over = Some(NEVER_CAME.to_owned());
     }

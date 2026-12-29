@@ -835,7 +835,8 @@ fn transition_quorum(
     }
     Ok(())
 }
-fn transition_witness_policy(
+/// Joint A3 exclusions for a handover, also used by dedicated HTTPS verifiers.
+pub fn transition_witness_policy(
     old: &VerifierConfiguration,
     successor: &VerifierConfiguration,
 ) -> Result<(rtk_kt::WitnessPolicy, rtk_kt::TransparencyPublicKey)> {

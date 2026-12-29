@@ -501,6 +501,7 @@ async fn ends(env: Env) {
                 space,
                 epoch: 0,
                 policy,
+                retention: None,
             })
             .await,
     )

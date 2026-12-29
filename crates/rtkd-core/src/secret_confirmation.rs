@@ -348,7 +348,17 @@ pub async fn confirm_device(state: &Path, reveal: bool) -> Result<()> {
             }
         }
     }
-    let (text, digest) = crate::ops::secret::render_activation(&proposal, &grants)?;
+    let (mut text, digest) = crate::ops::secret::render_activation(&proposal, &grants)?;
+    // Only the deciding device supplies names. Keep each signed ID visible
+    // even when the local credential has a familiar handle.
+    for target in policy.relay.iter().flat_map(|r| &r.targets) {
+        if let rtk_proto::RelayTarget::Principal(id) = target
+            && let Ok(facts) = endpoint.endpoint().identity_facts(*id).await
+            && let Some(name) = facts.credential.statement.handle
+        {
+            text.push_str(&format!("{} is principal {id}.\n", name.escape_default()));
+        }
+    }
     let confirmation = confirmed(endpoint, key, &mut input, &proposal, &text, digest).await?;
     print_confirmation(&proposal, &confirmation, &grants)
 }
