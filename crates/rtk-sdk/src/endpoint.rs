@@ -1227,6 +1227,7 @@ impl Inner {
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
         let result = self.db.transaction(preview.is_some(), |tx| {
+            rejoin::require_unsuspected(tx)?;
             if self.is_duplicate(tx)? {
                 return Err(Outcome::DeviceDuplicate.into());
             }

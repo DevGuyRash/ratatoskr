@@ -22,6 +22,12 @@ struct Cli {
 #[cfg(any(unix, windows))]
 #[derive(Subcommand)]
 enum DeviceStep {
+    /// Permanently stop this copy from using a suspected key. Stop the daemon first.
+    /// Revoke the device separately and enroll a replacement in a fresh directory.
+    Suspect {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Enroll this computer as your first device in an organization whose operator invited you.
     /// Run `rtk connect` for the same state directory first, and only on a computer of your own
     /// where no agent runs.
@@ -1073,6 +1079,11 @@ fn execute(cli: Cli) -> Result<()> {
         Command::Device { step } => runtime()?.block_on(async {
             use rtkd_core::second_device;
             match step {
+                DeviceStep::Suspect { state_dir } => {
+                    rtkd_core::endpoint::EndpointRuntime::suspect_device(&state_dir)?;
+                    println!("Device retired locally. Revoke it from a trusted device and enroll again in a fresh directory.");
+                    Ok(())
+                }
                 DeviceStep::Enroll {
                     state_dir,
                     invitation,

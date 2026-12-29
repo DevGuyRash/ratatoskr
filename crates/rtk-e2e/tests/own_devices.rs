@@ -201,7 +201,10 @@ async fn suspected_device_cannot_resume_with_its_certificate() {
             .output()
             .unwrap();
         assert!(report.status.success(), "{report:?}");
-        let error = EndpointRuntime::open(state).await.err().expect("must readmit");
+        let error = EndpointRuntime::open(state)
+            .await
+            .err()
+            .expect("must readmit");
         assert_eq!(error.outcome(), Outcome::NotAdmitted);
     }
 }
