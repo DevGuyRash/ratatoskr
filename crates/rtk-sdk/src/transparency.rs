@@ -341,7 +341,28 @@ fn halt(ctx: &mut crate::endpoint::Ctx<'_>, partner: Option<OrgId>) -> Result<()
     ctx.tx.put(kind::SINGLETON, STATUS, &status)
 }
 
-/// What the watch over the own org's log last found.
+/// A pinned checkpoint restores KT contact without claiming a full principal audit.
+pub(crate) fn checkpoint_received(ctx: &crate::endpoint::Ctx<'_>) -> Result<()> {
+    let mut current = status(ctx)?;
+    if current.state == MonitorState::Stale {
+        current.state = MonitorState::Unchecked;
+        current.at = ctx.now;
+        ctx.tx.put(kind::SINGLETON, STATUS, &current)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn isolated(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
+    Ok(match status(ctx)?.state {
+        MonitorState::Stale => true,
+        MonitorState::Alert | MonitorState::Contradicted => {
+            crate::facts::stored_marks(ctx.tx)?.kt_at.is_none()
+        }
+        _ => false,
+    })
+}
+
+/// What the watch over the own org’s log last found.
 fn status(ctx: &crate::endpoint::Ctx<'_>) -> Result<TransparencyStatus> {
     Ok(ctx
         .tx

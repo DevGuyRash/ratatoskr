@@ -1145,6 +1145,7 @@ impl Endpoint {
             facts::put_marks(ctx.tx, &marks)?;
             crate::verification::keep_verified(ctx.tx, &log, &checkpoint)?;
             crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
+            crate::transparency::checkpoint_received(ctx)?;
             crate::verification::judge_waiting(ctx)?;
             crate::receive::retry_waiting(ctx)?;
             Ok(Ok(()))

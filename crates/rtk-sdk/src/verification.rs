@@ -292,7 +292,7 @@ fn key(space: SpaceId, device: DeviceId) -> Vec<u8> {
 fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<VerificationState> {
     let log = log_of_principal(ctx.tx, &ctx.inner.trust, pair.right_device.principal)?;
     let trust = &log.kt;
-    Ok(rtk_kt::compare_views(
+    let state = rtk_kt::compare_views(
         &VerificationState::Unchecked,
         &pair.left,
         &pair.left_device,
@@ -306,7 +306,14 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         crate::space::load(ctx.tx, pair.left.checkpoint.statement.space)?
             .policy
             .kt_max_staleness,
-    )?)
+    )?;
+    // A broker-relayed agreement cannot restore contact with the witnesses (§7.6).
+    if matches!(state, VerificationState::Verified { .. }) && crate::transparency::isolated(ctx)? {
+        return Ok(VerificationState::Stale {
+            last_verified: None,
+        });
+    }
+    Ok(state)
 }
 /// Keep the first attributed contradiction as the fork report, but retain a proof for each
 /// conflicting principal for recovery. A later comparison must not erase an earlier exclusion.
