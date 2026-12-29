@@ -36,7 +36,7 @@ rtk-testkit.workspace = true
 # The packages a release ships, for the installation from one.
 xtask.workspace = true
 rtk-sdk = { workspace = true, features = ["gateway", "ohttp", "test-support"] }
-rtk-broker = { workspace = true, features = ["postgres"] }
+rtk-broker = { workspace = true, features = ["postgres", "raft"] }
 rtk-types.workspace = true
 rtk-codec.workspace = true
 rtk-env.workspace = true

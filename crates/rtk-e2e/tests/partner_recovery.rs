@@ -816,8 +816,8 @@ async fn journey(case: Return) {
         let offline = rtk_broker::BrokerConfig::load(&path).unwrap();
         let rejected = recover(&offline, Source::File(&earlier)).await;
         assert!(
-            rejected.is_err_and(|error| error.to_string().contains("same target")),
-            "accepted a downgrade or failed before comparing the selected target"
+            rejected.as_ref().is_err_and(|error| error.to_string().contains("same target")),
+            "accepted a downgrade or failed before comparing the selected target: {rejected:?}"
         );
         assert_eq!(deployment().unwrap().head.position, 0);
         let holder = remote.start(&env, pins.clone(), options()).await;
