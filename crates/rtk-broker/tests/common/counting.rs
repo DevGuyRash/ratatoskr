@@ -738,7 +738,7 @@ pub async fn restore_files(
     stores: &super::Stores,
     space: SpaceId,
     mut options: Start,
-) -> TestBroker {
+) -> rtk_broker::BrokerResult<TestBroker> {
     fn retained<J>(store: J) -> Counting<J> {
         let mut journal = Counting::new(store);
         journal.retained = true;
@@ -771,7 +771,6 @@ pub async fn restore_files(
             None,
         )
         .await
-        .unwrap()
     } else {
         let primary = SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
         let authority = SqliteJournalStore::open(env.path(&stores.authority)).unwrap();
@@ -787,6 +786,5 @@ pub async fn restore_files(
             None,
         )
         .await
-        .unwrap()
     }
 }

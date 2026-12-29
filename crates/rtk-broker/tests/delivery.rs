@@ -52,6 +52,7 @@ on_both! {
     kept_files_do_not_revive_between_equal_policy_timestamps => same_tick;
     file_repair_restored_upload => restored_upload;
     lost_second_use_never_supplies_authority => lost_second_use;
+    later_holds_cover_withheld_bytes => held_restore;
     file_repair_stored_introductions => stored_introductions;
     file_repair_unbound_deadline => unbound_deadline;
     file_repair_replaced_file => replaced_file;
@@ -5327,7 +5328,8 @@ async fn file_repair_restore_preserves_expired_bytes() {
     broker.stop().await;
     assert!(path.join("0").exists());
     let broker = env.start(start()).await;
-    wait_for_sweep(&path).await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
+    assert!(path.join("0").exists());
     broker.stop().await;
 }
 
@@ -5507,16 +5509,19 @@ async fn file_repair_live_sweep_does_not_block_upload() {
 }
 
 async fn restored_upload(env: Env) {
-    restore_gap(env, false).await;
+    restore_gap(env, false, false).await;
 }
 
 async fn lost_second_use(env: Env) {
-    restore_gap(env, true).await;
+    restore_gap(env, true, false).await;
 }
 
 // AT-RST-12/13. A surviving upload directory is not evidence of a use.
 // The same verified journal replays a burn and both sides of a policy peak.
-async fn restore_gap(env: Env, shown: bool) {
+async fn held_restore(env: Env) {
+    restore_gap(env, false, true).await;
+}
+async fn restore_gap(env: Env, shown: bool, hold: bool) {
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let start = || Start {
         clock: Some(clock.clone()),
@@ -5574,7 +5579,33 @@ async fn restore_gap(env: Env, shown: bool) {
         file_fence: (!shown).then_some(fence),
         ..start()
     };
-    let broker = counting::restore_files(&env, &backup, space, restore).await;
+    let retry = env.path("retry-directory");
+    if !shown && !hold {
+        // Force an I/O failure after replay and retry on the same primary.
+        let root = env.path("state").join("blobs");
+        std::fs::rename(&root, &retry).unwrap();
+        std::fs::write(&root, []).unwrap();
+        let interrupted = counting::restore_files(&env, &backup, space, restore).await;
+        std::fs::remove_file(&root).unwrap();
+        std::fs::rename(&retry, &root).unwrap();
+        assert!(interrupted.is_err());
+        std::fs::rename(&path, &retry).unwrap();
+    }
+    let broker = counting::restore_files(
+        &env,
+        &backup,
+        space,
+        Start {
+            file_fence: hold.then_some(fence),
+            ..start()
+        },
+    )
+    .await
+    .unwrap();
+    if !shown && !hold {
+        assert_eq!(broker.report.files.missing, 1);
+        std::fs::rename(&retry, &path).unwrap();
+    }
     assert_eq!(
         broker.mode,
         rtk_broker::ServingMode::Serving,
@@ -5635,6 +5666,16 @@ async fn restore_gap(env: Env, shown: bool) {
     );
     let fresh = upload_file(&mut a, space).await;
     assert_ne!(blob, fresh);
+    if hold {
+        let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+        policy.generation = Generation(4);
+        let class = rtk_types::RetentionClass::new(DurationMs::from_days(9), None).unwrap();
+        open_or_refusal::<AuthorityAck>(
+            &a.call_frame(envelope_frame(&owner, space, policy, class))
+                .await,
+        )
+        .unwrap();
+    }
     a.close().await;
     b.close().await;
     broker.stop().await;
@@ -5648,6 +5689,18 @@ async fn restore_gap(env: Env, shown: bool) {
     assert!(path.join("0").exists());
     broker.stop().await;
     clock.advance(DurationMs::from_millis(1));
+    if hold {
+        let broker = env.start_with(&backup, env.seed, start(), None).await;
+        let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+        assert_eq!(
+            refused(&a.call(&BlobDelete { space, blob }).await),
+            Outcome::BurnConflictsRetentionFloor
+        );
+        assert!(path.join("0").exists());
+        a.close().await;
+        broker.stop().await;
+        clock.advance(DurationMs::from_days(2));
+    }
     let broker = env.start_with(&backup, env.seed, start(), None).await;
     wait_for_sweep(&path).await;
     broker.stop().await;
@@ -5942,6 +5995,8 @@ where
     let key = attach(&mut a, &mut first, &[(blob, None)], now()).await;
     let one = open_or_refusal::<SendAccepted>(&a.call(&first).await).unwrap();
     let through = one.annotation.statement.message_ref();
+    let tail = send_text(&mut a, space, 0, b"removed tail").await;
+    open_or_refusal::<AuthorityAck>(&a.call(&burn_of(&owner, space, &tail)).await).unwrap();
     let mut second = message(&owner, space, 0, &Spec::text(), b"later");
     attach(&mut a, &mut second, &[(blob, None)], now()).await;
     let two = open_or_refusal::<SendAccepted>(&a.call(&second).await).unwrap();
@@ -5955,7 +6010,7 @@ where
     let decision = Appointment {
         former,
         successor,
-        through,
+        through: tail.annotation.statement.message_ref(),
     };
     let path = env.path("state");
     let source = FileServer {
@@ -5970,6 +6025,12 @@ where
         state_dir: &path,
         keys: &new,
     };
+    let draft_path = path
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&draft));
+    let apart = env.path("stale-replica");
+    std::fs::rename(&draft_path, &apart).unwrap();
     let transfer = if intact {
         let publication = next.publication(decision, now()).unwrap();
         let sealed = source
@@ -5978,11 +6039,11 @@ where
             .unwrap();
         let bytes = rtk_codec::to_vec(&sealed).unwrap();
         assert!(!bytes.windows(32).any(|w| w == blob));
-        assert!(open_or_refusal::<BlobChunk>(&a.call(&before).await).is_err());
         Some(sealed)
     } else {
         None
     };
+    assert!(open_or_refusal::<BlobChunk>(&a.call(&before).await).is_err());
     a.close().await;
     broker.stop().await;
     primary
@@ -5994,6 +6055,8 @@ where
         .await
         .unwrap();
     assert_eq!(report.withheld, if intact { 1 } else { 2 });
+    assert_eq!(report.missing, 1);
+    std::fs::rename(&apart, &draft_path).unwrap();
     assert!(
         next.install(decision, &old.verifying_key(), transfer.as_ref(), now())
             .await
