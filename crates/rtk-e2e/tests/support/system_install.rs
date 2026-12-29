@@ -32,7 +32,7 @@ use std::{
     fs,
     io::Write,
     os::unix::{
-        fs::{MetadataExt, PermissionsExt, chown},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt, chown},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -2029,6 +2029,80 @@ fn veiled(api: &CredentialApi, value: &str) {
         concurrent.join().unwrap();
     });
     assert_eq!(spent(), 6.0);
+    // Hold the image read open until the space has applied a stop. Opening the
+    // write end nonblocking succeeds only once a reader has reached startup.
+    let stop = |raised: bool| {
+        let space = &up["solo"]["space"];
+        let request = json!({"space": space, "control": "stop-execution", "scope": "space", "raised": raised});
+        let reply = rtk(
+            OPERATOR,
+            &[
+                "--service",
+                "endpoint",
+                "andon",
+                "--args",
+                &request.to_string(),
+            ],
+            b"",
+        );
+        refused(&reply, "durably-queued");
+        eventually("space stop applied", || {
+            let list = result(rtk(
+                OPERATOR,
+                &[
+                    "--service",
+                    "endpoint",
+                    "andon",
+                    "list",
+                    "--args",
+                    &json!({"space": space}).to_string(),
+                ],
+                b"",
+            ));
+            let active = list["andons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["scope"] == "space" && item["stop_execution"] == true);
+            (active == raised)
+                .then_some(())
+                .ok_or_else(|| list.to_string())
+        });
+    };
+    let mut answers = Vec::new();
+    for tool in [false, true] {
+        fs::remove_file(&program).unwrap();
+        nix::unistd::mkfifo(&program, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o644)).unwrap();
+        let answer = std::thread::scope(|scope| {
+            let pending = scope.spawn(|| {
+                if tool {
+                    mounted()
+                } else {
+                    secret_use(&up, &handle, "veiled-0", json!({}))
+                }
+            });
+            let writer = eventually("custodian reading the image", || {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(&program)
+                    .map_err(|error| error.to_string())
+            });
+            let mut image = fs::OpenOptions::new().write(true).open(&program).unwrap();
+            drop(writer);
+            stop(true);
+            image.write_all(&bash).unwrap();
+            drop(image);
+            pending.join().unwrap()
+        });
+        stop(false);
+        answers.push((answer, spent()));
+    }
+    for (answer, bits) in answers {
+        refused(&answer, "policy-denied");
+        assert_eq!(bits, 6.0, "{answer}");
+    }
     assert_eq!(api.authorized(), before);
 }
 fn custody_root() -> PathBuf {
