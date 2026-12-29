@@ -81,9 +81,7 @@ impl ProxyInfo {
 
 fn request_deadline(veiled: bool) -> std::time::Duration {
     if veiled {
-        crate::cells::START_BUDGET
-            + std::time::Duration::from_millis(crate::cells::RUN_BUDGET_MS)
-            + std::time::Duration::from_secs(5)
+        crate::cells::VEILED_USE_WAIT
     } else {
         REQUEST_DEADLINE
     }

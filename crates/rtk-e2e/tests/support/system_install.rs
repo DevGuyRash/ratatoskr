@@ -2004,11 +2004,15 @@ fn veiled(api: &CredentialApi, value: &str) {
         .open(&program)
         .unwrap();
     let began = Instant::now();
-    let failed = mounted();
+    let (failed, direct) = std::thread::scope(|scope| {
+        let api_call = scope.spawn(|| secret_use(&up, &handle, "veiled-0", json!({})));
+        (mounted(), api_call.join().unwrap())
+    });
     drop(stalled);
     fs::remove_file(&program).unwrap();
     fs::write(&program, &bash).unwrap();
     refused(&failed, "capability-absent");
+    refused(&direct, "capability-absent");
     assert!(began.elapsed() >= Duration::from_secs(40));
     assert_eq!(spent(), 2.0);
     // Two concurrent uses by the same principal must both receive their

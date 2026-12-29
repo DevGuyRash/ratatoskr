@@ -233,13 +233,12 @@ impl CellBackend {
 
 /// The in-process stand-in's short run budget.
 pub const VEILED_RUN_BUDGET_MS: u64 = 300;
-pub(crate) const START_BUDGET: Duration = Duration::from_secs(40);
-#[cfg(any(
-    feature = "egress-proxy",
-    feature = "cell-test-backend",
-    all(feature = "cell-hypervisor", target_os = "linux")
-))]
+const START_BUDGET: Duration = Duration::from_secs(40);
 pub(crate) const RUN_BUDGET_MS: u64 = 15_000;
+/// Caller allowance for one veiled use, including five seconds for the surrounding work.
+pub const VEILED_USE_WAIT: Duration = START_BUDGET
+    .saturating_add(Duration::from_millis(RUN_BUDGET_MS))
+    .saturating_add(Duration::from_secs(5));
 
 enum Machine {
     #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]

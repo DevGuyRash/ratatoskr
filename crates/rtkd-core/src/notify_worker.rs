@@ -760,11 +760,12 @@ impl<G: Gate> SecretUse<G> {
         let answer = match refused {
             Some(answer) => answer,
             None => {
-                let answer = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    self.gate.call(GateCall::Use(Box::new(call))),
-                )
-                .await;
+                let wait = match wanted.answers {
+                    Answers::Symbol => rtk_custodian::cells::VEILED_USE_WAIT,
+                    _ => Duration::from_secs(30),
+                };
+                let answer =
+                    tokio::time::timeout(wait, self.gate.call(GateCall::Use(Box::new(call)))).await;
                 match answer {
                     Ok(Ok(GateAnswer::Use(answer))) => answer,
                     Ok(Ok(GateAnswer::Refused(outcome))) => return Performed::refused(outcome),
