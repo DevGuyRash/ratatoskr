@@ -38,6 +38,17 @@ where
     })
     .await;
     let view = bob.endpoint.comparison(space).await.unwrap();
+    let mine = alice
+        .endpoint
+        .chain_checkpoint(space)
+        .await
+        .unwrap()
+        .statement;
+    let number = mine.safety_number().unwrap();
+    assert_eq!(number, view.checkpoint.statement.safety_number().unwrap());
+    let mut different = mine;
+    different.epoch_authenticator[0] ^= 1;
+    assert_ne!(number, different.safety_number().unwrap());
     assert!(matches!(
         alice.endpoint.compare_peer(view.clone()).await.unwrap(),
         rtk_kt::VerificationState::Verified { .. }
