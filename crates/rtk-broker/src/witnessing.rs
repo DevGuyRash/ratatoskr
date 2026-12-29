@@ -458,7 +458,7 @@ impl Publisher {
                 );
             for (kind, head) in inputs {
                 let index = log.append_once(rtk_kt::encode_journal_head(head)?)?;
-                indexed.push((kind, head.clone(), index));
+                indexed.push((kind, *head, index));
             }
             let mut audit_proofs = Vec::new();
             for head in audit.heads()? {
