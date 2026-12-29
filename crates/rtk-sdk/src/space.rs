@@ -471,6 +471,15 @@ impl SpacePolicy {
         requested: bool,
         now: Timestamp,
     ) -> Result<AdmissionRight> {
+        // The signed Invite path also carries an explicit device exchange under
+        // a fixed lock. It grants no right over principals (§6.11).
+        if self.kind != SpaceKind::Group {
+            return if !requested && self.rights.contains_key(&principal) {
+                Ok(AdmissionRight::Invite)
+            } else {
+                Err(Outcome::PolicyDenied.into())
+            };
+        }
         // What the space's admission agent approves, it approves by the space's rule (§13.2).
         if requested && crate::auto_admit::is_agent(self, principal) {
             return if self.holds_at(principal, "admit", now) {
@@ -722,7 +731,7 @@ pub(crate) fn rights(names: &[&str]) -> BTreeSet<Right> {
 }
 
 /// The rights a principal holds in a space, derived from its policy alone (§6.15): every member
-/// of a locked space holds the member rights with `invite` and `admit`; in a general space the
+/// of a locked space holds the member rights without admission rights. In a general space the
 /// creator adds the owner rights, a declared auditor adds `audit`, and the template shapes the
 /// member rights (`announce` keeps `send` for its publishers, so members read and react;
 /// `incident` pre-wires `andon` for everyone).
@@ -732,7 +741,7 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
         return rights(
             &[
                 MEMBER_RIGHTS,
-                &["invite", "admit", "secret:create", "secret:use"],
+                &["secret:create", "secret:use"],
                 // A paste is an L1 or L2 link of a note (§13.10).
                 &["declassify", "link:create:L1", "link:create:L2"],
                 // What this principal's endpoint did outside, for a webhook or a notice, is
@@ -743,7 +752,7 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
         );
     }
     if !matches!(policy.kind, SpaceKind::Group) {
-        return rights(&[MEMBER_RIGHTS, &["invite", "admit"]].concat());
+        return rights(MEMBER_RIGHTS);
     }
     if policy.is_guest(principal) {
         return crate::join_link::guest_rights();
@@ -2171,7 +2180,7 @@ impl Endpoint {
         .await
     }
 
-    /// Invite `invitee` into `space`. Requires `invite`; a locked space admits only its locked
+    /// Invite `invitee` into `space`. Groups require `invite`. A locked space admits only its locked
     /// principals.
     pub async fn invite(&self, space: SpaceId, invitee: PrincipalId) -> Result<Signed<Invitation>> {
         self.run(move |ctx| invite(ctx, space, invitee, None)).await
@@ -4686,7 +4695,13 @@ fn admission_policy(
         space: record.space,
         generation: record.policy.generation.0,
         members: roster.iter().map(|m| (m.device, m.principal)).collect(),
-        invite_holders: holders("invite"),
+        // This projection is used only to check this Add. Check (e) still
+        // requires the candidate's principal and custody to satisfy the lock.
+        invite_holders: if record.policy.kind == SpaceKind::Group {
+            holders("invite")
+        } else {
+            roster.iter().map(|member| member.principal).collect()
+        },
         admit_holders: holders("admit"),
         approved_joins: BTreeSet::new(),
         auto_admit: BTreeSet::new(),
@@ -4802,7 +4817,11 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
             .policy
             .invitation_right(me.principal, requested.is_some(), ctx.now)?;
     let right = right_name(admission_right);
-    outbox::require_lasting(ctx, &record, right)?;
+    if record.policy.kind == SpaceKind::Group {
+        outbox::require_lasting(ctx, &record, right)?;
+    } else {
+        crate::missed::require_rights_known(ctx, space)?;
+    }
     let mut compared = None;
     if let Some(intent) = requested {
         crate::join::verify_intent(
@@ -5087,8 +5106,9 @@ pub(crate) fn admit_device(
         },
     )?;
     crate::identity_card::hold(ctx, space, commit, &offer, &admission, mls, &introduced)?;
-    let right = right_name(admission.committer.statement.right);
-    outbox::commit_rests_on(ctx, &record, commit, Some(right), Some(until))?;
+    let right = (record.policy.kind == SpaceKind::Group)
+        .then(|| right_name(admission.committer.statement.right));
+    outbox::commit_rests_on(ctx, &record, commit, right, Some(until))?;
     record.pending_commit = Some(commit);
     store(ctx.tx, &record)?;
     Ok(PendingAdmission {
