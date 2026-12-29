@@ -264,6 +264,10 @@ impl TryFrom<RawControllerSet> for ControllerSet {
 /// A principal credential (§4.1), issued by the identity authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalCredential {
+    /// Random public opening of the principal's binding to its home (§4.1, §18.1).
+    /// Older credentials without it can be used within their own org only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_nonce: Option<[u8; 16]>,
     /// The principal.
     pub principal_id: PrincipalId,
     /// Its kind.
@@ -279,6 +283,41 @@ pub struct PrincipalCredential {
     pub issued_at: Timestamp,
     /// When it expires.
     pub expiry: Timestamp,
+}
+
+impl PrincipalCredential {
+    /// Mint a random 128-bit principal ID from a fresh, uniformly random nonce. The two
+    /// fixed-width inputs bind the ID to the org across device, handle and root changes.
+    pub fn id_for_home(org: OrgId, nonce: [u8; 16]) -> PrincipalId {
+        let input = [
+            b"ratatoskr.principal-home/1".as_slice(),
+            org.as_bytes(),
+            &nonce,
+        ]
+        .concat();
+        let mut id = [0; 16];
+        id.copy_from_slice(&rtk_crypto::sha256(&input)[..16]);
+        PrincipalId::from_bytes(id)
+    }
+
+    /// Check the ID independently of who signed the credential. An absent opening
+    /// requires fresh evidence. A different opening cannot transfer the principal.
+    pub fn require_home(&self) -> Result<(), rtk_types::Outcome> {
+        Self::check_home(self.principal_id, self.org, self.home_nonce)
+    }
+
+    /// The same check for a home-signed admission carrying the public opening.
+    pub fn check_home(
+        principal: PrincipalId,
+        org: OrgId,
+        nonce: Option<[u8; 16]>,
+    ) -> Result<(), rtk_types::Outcome> {
+        let nonce = nonce.ok_or(rtk_types::Outcome::PolicyInputStale)?;
+        if principal != Self::id_for_home(org, nonce) {
+            return Err(rtk_types::Outcome::SignatureInvalid);
+        }
+        Ok(())
+    }
 }
 
 impl Statement for PrincipalCredential {

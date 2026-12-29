@@ -90,10 +90,7 @@ where
             .and_then(Weak::upgrade)
             .ok_or(BrokerError::refused(Outcome::TargetUnavailable))?;
         shared.journals.require_not_fail_closed()?;
-        if shared
-            .is_revoked(request.caller.principal, request.caller.device)
-            .await?
-        {
+        if shared.caller_revoked(&request.caller).await? {
             return Err(BrokerError::not_found());
         }
         if matches!(

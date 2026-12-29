@@ -577,6 +577,23 @@ async fn a_member_is_not_readmitted_into_an_epoch_it_was_in() {
     let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    // A signed Add at the removal position itself cannot reopen the space. That
+    // refusal leaves the original consent available for the independent epoch check.
+    assert!(welcome.commit.statement.seq > left);
+    let mut earlier = welcome.clone();
+    earlier.commit.statement.seq = left;
+    earlier.commit = Signed::sign(earlier.commit.statement, &pki.broker).unwrap();
+    earlier.checkpoint.statement.position = left;
+    let key = alice
+        .keystore
+        .signing_key(rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    earlier.checkpoint = Signed::sign(earlier.checkpoint.statement, &key).unwrap();
+    let refused = bob.endpoint.accept_welcome(earlier).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CasConflict);
+    assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, left);
+
     let refused = bob.endpoint.accept_welcome(welcome).await.unwrap_err();
     assert_eq!(refused.outcome(), Outcome::EpochStale);
     assert_eq!(

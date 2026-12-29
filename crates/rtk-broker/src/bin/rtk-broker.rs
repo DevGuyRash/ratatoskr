@@ -2,6 +2,11 @@
 //!
 //! ```text
 //! rtk-broker [--restore] [--parent-stdin] <config.toml>
+//! rtk-broker --continue-journal-log <new-origin> <config.toml>
+//! rtk-broker --recover-journals <peer> <config.toml>
+//! rtk-broker --import-journals <file> <config.toml>
+//! rtk-broker --mirror-status <owner> <config.toml>
+//! rtk-broker --export-mirror <owner> <new-file> <config.toml>
 //! rtk-broker --export-journal-key <state-dir> <new-file>
 //! ```
 //!
@@ -20,6 +25,11 @@ use rtk_types::HasOutcome;
 fn usage() -> ExitCode {
     eprintln!(
         "usage: rtk-broker [--restore] [--parent-stdin] <config.toml>\n       \
+         rtk-broker --continue-journal-log <new-origin> <config.toml>\n       \
+         rtk-broker --recover-journals <peer> <config.toml>\n       \
+         rtk-broker --import-journals <file> <config.toml>\n       \
+         rtk-broker --mirror-status <owner> <config.toml>\n       \
+         rtk-broker --export-mirror <owner> <new-file> <config.toml>\n       \
          rtk-broker --export-journal-key <state-dir> <new-file>"
     );
     ExitCode::from(2)
@@ -47,9 +57,29 @@ fn serve() -> ExitCode {
     if args.next_if(|arg| arg == "--export-journal-key").is_some() {
         return export_journal_key(args);
     }
+    let action = args.next_if(|arg| {
+        matches!(
+            arg.to_str(),
+            Some(
+                "--continue-journal-log"
+                    | "--recover-journals"
+                    | "--import-journals"
+                    | "--mirror-status"
+                    | "--export-mirror"
+            )
+        )
+    });
     let mut restore = false;
     let mut parent_stdin = false;
     let mut path: Option<PathBuf> = None;
+    let mut operands = Vec::new();
+    if let Some(option) = &action {
+        let count = if option == "--export-mirror" { 2 } else { 1 };
+        operands.extend(args.by_ref().take(count));
+        if operands.len() != count || args.len() != 1 {
+            return usage();
+        }
+    }
     for arg in args {
         if arg == "--restore" {
             restore = true;
@@ -89,6 +119,37 @@ fn serve() -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        if let Some(action) = action {
+            use rtk_broker::mirror::{self, Source};
+            let Some(input) = operands.first() else { return usage() };
+            if action=="--continue-journal-log" {
+                let Some(origin)=input.to_str() else {return usage()};
+                return match mirror::continue_log(&config,origin).await {
+                    Ok(())=> {println!("Signed journal succession. Set the new origin and fresh retained heads path before starting."); ExitCode::SUCCESS}
+                    Err(e)=>{eprintln!("rtk-broker: {e}");ExitCode::FAILURE}
+                };
+            }
+            let result = match (action.to_str(), input.to_str(), operands.get(1)) {
+                (Some("--recover-journals"), Some(name), None) => mirror::recover(&config, Source::Partner(name)).await.map(Some),
+                (Some("--import-journals"), _, None) => mirror::recover(&config, Source::File(input.as_ref())).await.map(Some),
+                (Some("--mirror-status"), Some(name), None) => mirror::status(&config, name).map(|report| {println!("{name} {report}");None}),
+                (Some("--export-mirror"), Some(name), Some(file)) => mirror::export(&config, name, file.as_ref()).map(|report|{println!("{name} {report}");None}),
+                _ => return usage(),
+            };
+            return match result {
+                Ok(None)=>ExitCode::SUCCESS,
+                Ok(Some([authority,evidence])) => {
+                    println!("Verified through witnessed positions, authority={authority} evidence={evidence}");
+                    if let Ok(summary) = std::fs::read_to_string(config.state.dir.join(mirror::RETURN_REPORT)) {println!("{summary}");}
+                    println!("Later activity is unknown. Run the ordinary --restore checks before serving.");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("rtk-broker: {error} ({})",error.outcome());
+                    ExitCode::FAILURE
+                }
+            };
+        }
         let broker = match rtk_broker::launch(&config, restore).await {
             Ok(broker) => broker,
             Err(error) => {

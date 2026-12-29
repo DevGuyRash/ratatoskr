@@ -472,6 +472,86 @@ async fn ending_a_secret_whose_message_may_be_out_does_not_break_the_space() {
     }
 }
 
+/// A bridge records its platform credential in a team space of its own (§17.5).
+/// Once another principal joined, that one gives the bridge no secret there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridges_local_credential_is_not_a_shared_gift() {
+    use rtk_policy::SpaceTemplate;
+    use rtk_sdk::SpaceKind;
+    let world = Deployment::start().await;
+    let bridge = world
+        .member(
+            8021,
+            PrincipalKind::Service,
+            rtk_types::KeyCustody::OperatedBy("Partner Bridges".parse().unwrap()),
+        )
+        .await;
+    let client = world.client(&bridge).await;
+    let endpoint = &bridge.endpoint;
+    let team = endpoint
+        .create_space(world.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    world.publish(&bridge, &client, team).await;
+    let mut rights = endpoint
+        .authority_view(team, bridge.principal)
+        .await
+        .unwrap()
+        .rights;
+    for right in ["secret:create", "secret:use"] {
+        rights.insert(rtk_policy::Right::new(right).unwrap());
+    }
+    let change = endpoint
+        .publish_authority(
+            team,
+            bridge.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(rights),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    client.wait_accepted(change, WAIT).await.unwrap();
+    endpoint
+        .publish_managed_policy(&client, team)
+        .await
+        .unwrap();
+    let (payload, _) = sealed(&bridge, team, 71, 1, &[&bridge]).await;
+    post((&bridge, &client), team, payload).await;
+
+    let other = member(&world, 8022, PrincipalKind::Human).await;
+    introduce(&bridge, &other).await;
+    let other_client = world.client(&other).await;
+    world.admit_member(&bridge, &client, &other, team).await;
+    assert!(
+        endpoint
+            .space_info(team)
+            .await
+            .unwrap()
+            .members
+            .contains(&other.principal)
+    );
+    assert!(
+        other
+            .endpoint
+            .space_info(team)
+            .await
+            .unwrap()
+            .members
+            .contains(&bridge.principal)
+    );
+    let (payload, _) = sealed(&other, team, 72, 1, &[&bridge]).await;
+    let thread = endpoint.space_info(team).await.unwrap().main_thread;
+    let compose = rtk_sdk::Compose::new(team, thread, rtk_proto::Payload::Secret(payload));
+    assert_eq!(
+        other.endpoint.send(compose).await.unwrap_err().outcome(),
+        Outcome::UnsupportedForRecipient
+    );
+    close_broker_client(other_client).await;
+    close_broker_client(client).await;
+}
+
 /// A repair is an answer about one envelope, never a second secret message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_envelope_changes_only_its_seal_and_missing_custody_is_final() {

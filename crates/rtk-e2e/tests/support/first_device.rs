@@ -33,7 +33,7 @@ impl Enrolling {
                 return (all, rest.trim().to_owned());
             }
         }
-        panic!("the client never said {start:?}: {all}");
+        panic!("the client never said {start:?}");
     }
     /// Read the decision, type its code and use the passkey.
     pub fn confirm(&mut self) {
@@ -50,8 +50,10 @@ impl Enrolling {
     /// The recovery code it shows at the end.
     pub fn finish(mut self) -> String {
         let (_, code) = self.line_with("Recovery code");
+        let (_, confirm) = self.line_with("written it down, type: CONFIRM ");
+        writeln!(self.client.stdin.as_mut().unwrap(), "CONFIRM {confirm}").unwrap();
         for line in self.said.by_ref() {
-            line.unwrap();
+            assert!(!line.unwrap().contains("Recovery code"));
         }
         assert!(self.client.wait().unwrap().success());
         code

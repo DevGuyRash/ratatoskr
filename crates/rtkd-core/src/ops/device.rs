@@ -61,10 +61,7 @@ pub(super) async fn dispatch(
             }
             runtime.set_display_name(input.display_name)?;
             let proposal = crate::recovery::prepare_handoff(&runtime).await?;
-            let note = match proposal {
-                None => Some(crate::recovery::no_handoff(endpoint).await?),
-                Some(_) => None,
-            };
+            let note = crate::recovery::handoff_note(&runtime, proposal.is_some()).await?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::EnrollmentResult {
