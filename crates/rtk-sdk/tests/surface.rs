@@ -353,6 +353,11 @@ async fn replies_mentions_and_edits_carry_what_this_endpoint_established() {
     ];
     let reply = w.send(reply).await;
     let view = w.bob.endpoint.message_view(reply).await.unwrap();
+    let rendered = json!(view.mentions);
+    assert_eq!(rendered[0]["org"], json!(w._pki.org));
+    assert!(rendered[1].get("org").is_none());
+    let sent = w.alice.endpoint.message_view(reply).await.unwrap();
+    assert_eq!(json!(sent.mentions)[0]["org"], json!(w._pki.org));
     let states: Vec<_> = view.mentions.iter().map(|mention| mention.state).collect();
     assert_eq!(
         states,
