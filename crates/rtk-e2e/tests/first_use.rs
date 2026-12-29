@@ -331,7 +331,7 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
             .as_str()
             .map(str::to_owned)
     });
-    assert_eq!(outcome, "declined-by-executor");
+    assert_eq!(outcome, "declined-by-recipient-policy");
     assert!(
         machine
             .inbox(Some("bob"))
@@ -402,7 +402,7 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     let request = machine.request(id, thread, bob, 3);
     machine.eventually("the blocked request is declined", || {
         let args = ["request", "get", "--args", &request.to_string()];
-        (machine.rtk(None, &args)["result"]["status"]["outcome"] == "declined-by-executor")
+        (machine.rtk(None, &args)["result"]["status"]["outcome"] == "declined-by-recipient-policy")
             .then_some(())
     });
 

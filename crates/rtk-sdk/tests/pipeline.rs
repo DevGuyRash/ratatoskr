@@ -940,7 +940,7 @@ async fn typed_request(
                 .now()
                 .saturating_add(DurationMs::from_hours(1)),
             parent: None,
-            audience: Audience::ThreadSubscribers,
+            audience: Audience::Principals([bob.principal].into()),
             wake: WakeLevel::None,
             wake_targets: BTreeSet::new(),
         })
@@ -1051,7 +1051,7 @@ async fn authority_and_consent_failures_are_refused_before_injection_and_the_sen
         HistoryStatus::Denied(Outcome::DeclinedByExecutor)
     );
     eventually(&alice.endpoint, || async {
-        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByExecutor)
+        alice.endpoint.denial(message).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
     })
     .await;
     // The bounce is a local signal that cites the refused message, and its sender sees it (§13.3).

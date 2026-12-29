@@ -313,7 +313,7 @@ async fn offline_reports(cut: bool, refuse: bool) {
     .await;
     sent(&alice, &a, healthy).await;
     eventually(&alice.endpoint, || async {
-        alice.endpoint.denial(asked).await.unwrap() == Some(Outcome::DeclinedByExecutor)
+        alice.endpoint.denial(asked).await.unwrap() == Some(Outcome::DeclinedByRecipientPolicy)
     })
     .await;
     eventually(&alice.endpoint, || async {
