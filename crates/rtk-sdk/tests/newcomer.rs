@@ -10104,10 +10104,55 @@ async fn a_revocation_ends_the_same_grants_in_whatever_order_they_come() {
 /// next commit confirms it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_claim_counts_once_the_missed_right_to_it_is_known() {
-    let (t, agent, c, _) = asked(12_801).await;
+    missed_claim(12_801, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellation_waits_for_the_claim_that_a_missed_control_allowed() {
+    missed_claim(12_821, true).await;
+}
+
+async fn missed_claim(seed: u64, cancel: bool) {
+    let (t, agent, c, _) = asked(seed).await;
     let b = t.b.as_ref().unwrap();
     let all = [&t.alice, &t.bob, &agent];
     let (_, request) = request_of(&t, &t.alice, &t.a).await;
+    let thread = t
+        .alice
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let input = if cancel {
+        let mut input = Compose::new(
+            t.space,
+            thread,
+            Payload::Text(rtk_proto::TextPayload {
+                text: "working input".into(),
+                supersedes: None,
+            }),
+        );
+        input.request = Some(rtk_sdk::RequestHeader {
+            request_id: request,
+            parent: None,
+            op_class: rtk_types::OpClass::Inform,
+            effect_class: None,
+            capability: None,
+            effect_key: None,
+        });
+        input.retention =
+            rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(90)));
+        input.burn = Some(rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::OnOperationalClose]),
+            hide_until_floor: false,
+        });
+        let id = t.alice.endpoint.send(input).await.unwrap();
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+        Some(t.alice.endpoint.sent_ref(id).await.unwrap())
+    } else {
+        None
+    };
     let rules = async |denied: &[&str]| {
         let rules = AuthorityRules {
             restrictions: rtk_policy::MandatoryRestrictions {
@@ -10127,20 +10172,72 @@ async fn a_claim_counts_once_the_missed_right_to_it_is_known() {
     let missing = rules(&[]).await;
     t.caught_up(&[&t.alice, &t.bob]).await;
     let bob = &t.bob.endpoint;
-    let thread = bob.space_info(t.space).await.unwrap().main_thread;
     let claim = bob.claim(t.space, thread, request, Generation(1)).await;
     b.wait_accepted(claim.unwrap(), WAIT).await.unwrap();
     t.caught_up(&[&t.alice, &t.bob]).await;
+    if cancel {
+        let command = rtk_delivery::SafetyCommand::Cancel {
+            request,
+            cleanup: vec![],
+            reason: "stop".into(),
+        };
+        let id = t
+            .alice
+            .endpoint
+            .safety_control(t.space, command)
+            .await
+            .unwrap();
+        t.a.wait_accepted(id, WAIT).await.unwrap();
+        t.caught_up(&[&t.alice, &t.bob]).await;
+    }
     let held = t.digest(&t.alice).await;
     assert_eq!(t.digest(&t.bob).await, held);
 
     deliver_altered(&t, &agent, &[missing], withhold).await;
     assert_ne!(t.digest(&agent).await, held);
+    if let Some(input) = input {
+        assert!(
+            agent
+                .endpoint
+                .cancellation(t.space, request)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        agent.endpoint.settle_due_burns().await.unwrap();
+        agent
+            .endpoint
+            .body(input)
+            .await
+            .expect("the holder has not stopped");
+    }
     let c = t.connect(&agent).await;
     t.ask(&[(&agent, &c)]).await;
     t.released(&agent).await;
     t.agree(&[&t.alice, &agent]).await;
     assert_eq!(t.digest(&agent).await, t.digest(&t.alice).await);
+
+    if let Some(input) = input {
+        agent
+            .endpoint
+            .body(input)
+            .await
+            .expect("the replay found a running claim");
+        let id = bob
+            .release_claim(t.space, thread, request, Generation(1))
+            .await
+            .unwrap();
+        b.wait_accepted(id, WAIT).await.unwrap();
+        t.caught_up(&all).await;
+        for member in all {
+            assert_eq!(
+                member.endpoint.body(input).await.unwrap_err().outcome(),
+                Outcome::TargetBurned
+            );
+        }
+        t.close(vec![c]).await;
+        return;
+    }
 
     // This burns what the request brought, and with it begins a new epoch.
     let done = rtk_proto::ResultStatus::Completed;
@@ -10183,5 +10280,80 @@ async fn a_withheld_cancellation_still_stops_the_parts_of_a_request() {
             rtk_delivery::RequestState::OperationallyClosed
         );
     }
+    t.close(vec![]).await;
+}
+
+/// Alice holds the full sender chains, but missed a consent change just before Bob's request.
+/// Compacting his burned message must leave the replay enough to reconstruct the shared state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compacted_request_still_counts_after_a_missed_control() {
+    use rtk_sdk::space_management::{PolicyChange, RetentionOptions};
+    let mut t = team(12_831).await;
+    let space = t.space;
+    t.role(
+        RoleMutation::Create,
+        write("deputy", 0, &["space:admin"], &[t.bob.principal]),
+        &[&t.alice, &t.bob],
+    )
+    .await;
+    let base = t
+        .alice
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .policy_generation;
+    let (edit, _) = t
+        .alice
+        .endpoint
+        .change_space_policy(
+            space,
+            base,
+            PolicyChange {
+                retention_options: Some(RetentionOptions {
+                    allowed_triggers: Default::default(),
+                    compact_tombstones: true,
+                    force_mls_update: false,
+                    reporting: true,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(edit, WAIT).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    let spare = t.alice_away(12_833).await;
+    let b = t.b.as_ref().unwrap();
+    let edit = t
+        .bob
+        .endpoint
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Deny)
+        .await
+        .unwrap();
+    let missing = b.wait_accepted(edit, WAIT).await.unwrap();
+    let (message, _) = request_of(&t, &t.bob, b).await;
+    deliver_altered(&t, &t.alice, &[missing], withhold).await;
+    let alice = &t.alice.endpoint;
+    let feed = t.pki.global_burn(&t.broker, &t.bob, message, 2).await;
+    alice.apply_feeds(feed).await.unwrap();
+    let checkpoints = vec![
+        alice.chain_checkpoint(space).await.unwrap(),
+        t.bob.endpoint.chain_checkpoint(space).await.unwrap(),
+    ];
+    assert_eq!(
+        alice.compact_tombstones(space, checkpoints).await.unwrap(),
+        1
+    );
+    assert!(alice.history_entry(message).await.unwrap().is_none());
+    t.alice_back(spare).await;
+    t.ask(&[(&t.alice, &t.a)]).await;
+    t.released(&t.alice).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    assert_eq!(t.digest(&t.alice).await, t.digest(&t.bob).await);
+    assert_eq!(
+        t.alice.endpoint.body(message).await.unwrap_err().outcome(),
+        Outcome::TargetBurned
+    );
     t.close(vec![]).await;
 }

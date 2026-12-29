@@ -69,6 +69,7 @@ enum Poll {
     Floor,
     Failure,
     Removed,
+    RemovedWithDamagedTime,
     RemovedWithProof,
     RemovedWithFiles,
 }
@@ -569,7 +570,7 @@ async fn derivatives<P, J>(
                     .unwrap())
                 }),
             );
-        } else if !matches!(case, Poll::Removed) {
+        } else if !matches!(case, Poll::Removed | Poll::RemovedWithDamagedTime) {
             c.burn_copies().await.unwrap();
             assert_eq!(queries.load(SeqCst), 1);
         }
@@ -582,7 +583,10 @@ async fn derivatives<P, J>(
         }
         if matches!(
             case,
-            Poll::Removed | Poll::RemovedWithProof | Poll::RemovedWithFiles
+            Poll::Removed
+                | Poll::RemovedWithDamagedTime
+                | Poll::RemovedWithProof
+                | Poll::RemovedWithFiles
         ) {
             let removal = alice
                 .endpoint
@@ -596,15 +600,19 @@ async fn derivatives<P, J>(
             })
             .await;
             clock.advance(DurationMs::from_secs(20));
-            c.burn_copies().await.unwrap();
-            assert_eq!(
-                queries.load(SeqCst) + attempts.load(SeqCst),
-                if matches!(case, Poll::Removed | Poll::RemovedWithFiles) {
-                    0
-                } else {
-                    1 + before
-                }
-            );
+            // A check while away unschedules the copy. Leave the schedule in place
+            // when testing a Welcome that needs to replace a damaged visit.
+            if !matches!(case, Poll::RemovedWithDamagedTime) {
+                c.burn_copies().await.unwrap();
+                assert_eq!(
+                    queries.load(SeqCst) + attempts.load(SeqCst),
+                    if matches!(case, Poll::Removed | Poll::RemovedWithFiles) {
+                        0
+                    } else {
+                        1 + before
+                    }
+                );
+            }
             // The old session must not consume the new Add before the Welcome.
             c.stop().await.unwrap();
             let invite = alice
@@ -622,12 +630,28 @@ async fn derivatives<P, J>(
             let pending = alice.endpoint.admit(offer).await.unwrap();
             a.wait_accepted(pending.commit, WAIT).await.unwrap();
             let welcome = alice.endpoint.welcome(pending).await.unwrap();
+            if matches!(case, Poll::RemovedWithDamagedTime) {
+                // Only the reverse index was damaged while Carol was away.
+                DamagedBody::record_changed(
+                    &carol,
+                    "projection-check-time",
+                    DamagedBody::message_key(copy),
+                    |bytes| bytes.clear(),
+                );
+            }
             carol.endpoint.accept_welcome(welcome).await.unwrap();
             let back = BrokerClient::start(carol.endpoint.clone(), broker.connector());
             back.connected(WAIT).await.unwrap();
             clock.advance(DurationMs::from_secs(20));
             back.burn_copies().await.unwrap();
             back.close().await;
+            if matches!(case, Poll::RemovedWithDamagedTime) {
+                assert_eq!(
+                    queries.load(SeqCst),
+                    1,
+                    "one new visit replaced the old one"
+                );
+            }
             assert_eq!(
                 attempts.load(SeqCst),
                 before + 1,
@@ -946,6 +970,11 @@ async fn projection_backs_off_after_refusal() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projection_stops_checks_after_removal() {
     poll(Poll::Removed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_projection_check_time_does_not_block_readmission() {
+    poll(Poll::RemovedWithDamagedTime).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

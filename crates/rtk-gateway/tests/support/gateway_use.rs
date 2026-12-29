@@ -597,6 +597,7 @@ pub async fn carried(
     member: &Member,
     sender: (&Member, &BrokerClient),
     (source, space, elsewhere): (SpaceId, SpaceId, SpaceId),
+    gateway: &mut tokio::process::Child,
 ) -> (Vec<Canary>, Vec<Value>) {
     let mut answers = Vec::new();
     let (maker, client) = sender;
@@ -622,7 +623,16 @@ pub async fn carried(
     assert_eq!(used["reply"]["status"], "completed", "{used}");
     let mut canaries = std::mem::take(&mut *destination.seen.lock().unwrap());
     assert_eq!(canaries.len(), 1);
-    answers.push(used);
+    gateway.kill().await.unwrap();
+    *gateway = Box::pin(super::start_with_class(
+        &config.state.join("config.json"),
+        rtk_types::CustodianClass::Sc1,
+    ))
+    .await;
+    let repeated = curl(config, &own, space, handle, 1).await;
+    assert_eq!(used, repeated);
+    assert!(destination.seen.lock().unwrap().is_empty());
+    answers.extend([used, repeated]);
 
     // Nobody finds it anywhere else: not in the space it was made in, not under the name that stands
     // for that space, and not in another space that the gateway serves.
@@ -667,6 +677,13 @@ pub async fn carried(
     }
     canaries.append(&mut destination.seen.lock().unwrap());
     assert_eq!(canaries.len(), 2);
+    let spent = curl(config, &own, space, handle, 4).await;
+    assert_eq!(
+        spent["reply"]["outcome"], "secret-budget-exhausted",
+        "{spent}"
+    );
+    answers.push(spent);
+    assert!(destination.seen.lock().unwrap().is_empty());
     for principal in [agent, other] {
         answers.push(withdraw(config, principal).await);
     }
@@ -1250,6 +1267,34 @@ pub async fn retirement(mut env: super::Env) {
     assert!(destination.seen.lock().unwrap().is_empty());
     run(2).await.unwrap();
     assert!(destination.seen.lock().unwrap().pop().is_some());
+
+    // Two failed TLS handshakes leave a journaled attempt but no HTTP call.
+    // The next attempt is definitely refused. The gateway reads that same
+    // refusal from the journal when it cannot release a result.
+    use rtk_sdk::secret_driver::bound;
+    use std::sync::atomic::Ordering;
+    destination.handshake_failures.store(2, Ordering::SeqCst);
+    assert_eq!(run(3).await.err(), Some(Outcome::TargetUnavailable));
+    assert_eq!(destination.handshake_failures.load(Ordering::SeqCst), 0);
+    *gate.registration_error.lock().unwrap() = Some(Outcome::PolicyDenied);
+    assert_eq!(run(3).await.err(), Some(Outcome::PolicyDenied));
+    let request = bound::gateway_request(
+        [11; 32],
+        PrincipalId::from_bytes([151; 16]),
+        space,
+        RequestId::from_bytes([3; 16]),
+    )
+    .unwrap();
+    let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
+    assert_eq!(
+        runner.known_attempts(space, request).await.unwrap().len(),
+        2
+    );
+    assert!(destination.seen.lock().unwrap().is_empty());
+    assert_eq!(
+        bound::recorded(&runner, space, request).await.0,
+        Outcome::PolicyDenied
+    );
 
     for handle in [first, second] {
         let gift = endpoint.gateway_secret(space, handle).await.unwrap().gift;

@@ -2222,6 +2222,7 @@ async fn scenario(mut env: Env) {
         &member,
         (&sender, &sender_client),
         (made_in, space, elsewhere),
+        &mut qualified,
     ))
     .await;
     let scan = Box::pin(gateway_use::journey(
