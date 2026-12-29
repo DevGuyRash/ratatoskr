@@ -1121,3 +1121,350 @@ async fn regression_window_edits_follow_the_limit_and_keep_current_charges() {
     );
     p.close().await;
 }
+
+impl Probe {
+    async fn lend_urgent(&self, holder: &Member) {
+        let right = Right::new("wake:urgent").unwrap();
+        let grant = self
+            .b
+            .issue_grant(
+                self.space,
+                holder.principal,
+                holder.endpoint.device_key(),
+                [right].into(),
+                self.clock.now().saturating_add(DurationMs::from_mins(20)),
+                None,
+            )
+            .await
+            .unwrap();
+        for member in [holder, &self.bob] {
+            eventually(&member.endpoint, || async {
+                member
+                    .endpoint
+                    .grant_records(self.space)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|record| record.capability == grant)
+            })
+            .await;
+        }
+    }
+
+    async fn edit_interval(&self, window: DurationMs) {
+        let edit = RoleWrite {
+            role: "interval".into(),
+            expected: Generation(1),
+            rights: [Right::new("send").unwrap()].into(),
+            constraints: [Constraint::WakeBudgetOver { maximum: 5, window }].into(),
+            holders: [self.world.alice.principal].into(),
+            parents: vec![],
+            expires: None,
+            reason: "adjust a live interval".into(),
+            stop: Default::default(),
+        };
+        let id = self
+            .bob
+            .endpoint
+            .write_role(self.space, edit, RoleMutation::Edit)
+            .await
+            .unwrap();
+        let seq = self.b.wait_accepted(id, WAIT).await.unwrap();
+        for member in [&self.world.alice, &self.bob] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(self.space).await.unwrap().cursor >= seq
+            })
+            .await;
+        }
+    }
+
+    async fn check_wake(&self, asked: WakeLevel, server: WakeLevel, device: WakeLevel) {
+        let (grant, message) = self.wake(&self.bob, asked).await;
+        assert_eq!(grant, server, "broker grant for {asked:?}");
+        self.arrived(message).await;
+        assert_eq!(
+            self.bob.endpoint.dispatch(message).await.unwrap().level,
+            device,
+            "device admission for {asked:?}"
+        );
+    }
+
+    async fn send_normal(
+        &self,
+        from: &Member,
+        client: &BrokerClient,
+        to: &Member,
+    ) -> (WakeLevel, MessageRef) {
+        let thread = from
+            .endpoint
+            .space_info(self.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let mut compose = Compose::new(
+            self.space,
+            thread,
+            Payload::Text(TextPayload {
+                text: "wake".into(),
+                supersedes: None,
+            }),
+        );
+        compose.wake = WakeLevel::Normal;
+        compose.wake_targets = [to.principal].into();
+        let id = from.endpoint.send(compose).await.unwrap();
+        client.wait_accepted(id, WAIT).await.unwrap();
+        (
+            from.endpoint.wake_granted(id).await.unwrap(),
+            from.endpoint.sent_ref(id).await.unwrap(),
+        )
+    }
+}
+
+fn daily() -> Constraint {
+    Constraint::WakeBudgetOver {
+        maximum: 1,
+        window: DurationMs::from_days(1),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_last_a_publisher_offline_during_a_loan() {
+    let p = probe().await;
+    p.role(
+        "lender",
+        &["grant:issue", "wake:urgent"],
+        Some(daily()),
+        &p.bob,
+    )
+    .await;
+    p.world.client.stop().await.unwrap();
+    p.lend_urgent(&p.carol).await;
+    p.carol
+        .endpoint
+        .acknowledge_membership(p.space, None)
+        .await
+        .ok();
+    common::confirm_growth(&p.carol, p.space).await;
+    for _ in 0..2 {
+        let (grant, message) = p.send_normal(&p.carol, &p.c, &p.bob).await;
+        assert_eq!(grant, WakeLevel::Normal);
+        p.arrived(message).await;
+        assert_eq!(
+            p.bob.endpoint.dispatch(message).await.unwrap().level,
+            WakeLevel::Normal
+        );
+        p.clock.advance(DurationMs::from_mins(2));
+    }
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_last_b_server_minute_ends_before_publication() {
+    use WakeLevel::Normal;
+    let p = probe().await;
+    p.role("editor", &["role:edit", "send"], None, &p.bob).await;
+    p.role(
+        "interval",
+        &["send"],
+        Some(Constraint::WakeBudget(5)),
+        &p.world.alice,
+    )
+    .await;
+    p.check_wake(Normal, Normal, Normal).await;
+    p.edit_interval(DurationMs::from_hours(1)).await;
+    p.clock.advance(DurationMs::from_secs(61));
+    p.check_wake(Normal, Normal, Normal).await;
+    assert_eq!(p.align(&p.bob, &p.b).await, Ok(true));
+    for expected in [Normal, Normal, Normal, WakeLevel::None] {
+        p.clock.advance(DurationMs::from_secs(3));
+        p.check_wake(Normal, Normal, expected).await;
+    }
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_last_c_shortening_waits_with_an_undecided_wake() {
+    use WakeLevel::Normal;
+    let p = probe().await;
+    p.role("editor", &["role:edit", "send"], None, &p.bob).await;
+    p.role(
+        "interval",
+        &["send"],
+        Some(Constraint::WakeBudgetOver {
+            maximum: 5,
+            window: DurationMs::from_hours(1),
+        }),
+        &p.world.alice,
+    )
+    .await;
+    let (grant, first) = p.wake(&p.bob, Normal).await;
+    assert_eq!(grant, Normal);
+    p.arrived(first).await;
+    p.edit_interval(DurationMs::from_mins(1)).await;
+    assert_eq!(p.align(&p.bob, &p.b).await, Err(Outcome::PolicyDenied));
+    p.clock.advance(DurationMs::from_secs(61));
+    p.check_wake(Normal, Normal, Normal).await;
+    assert_eq!(p.bob.endpoint.dispatch(first).await.unwrap().level, Normal);
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_last_direct_and_borrowed_charges_are_independent() {
+    use WakeLevel::{Normal, Urgent};
+    let mut p = probe().await;
+    let alice = &p.world.alice;
+    p.role("direct", &["send"], Some(Constraint::WakeBudget(2)), alice)
+        .await;
+    p.role(
+        "lender",
+        &["grant:issue", "wake:urgent"],
+        Some(daily()),
+        &p.bob,
+    )
+    .await;
+    p.lend_urgent(alice).await;
+    assert_eq!(p.align(alice, &p.world.client).await, Ok(true));
+    p.check_wake(Normal, Normal, Normal).await;
+    p.clock.advance(DurationMs::from_secs(3));
+    p.check_wake(Urgent, Urgent, Urgent).await;
+    p.clock.advance(DurationMs::from_secs(3));
+    p.check_wake(Normal, WakeLevel::None, WakeLevel::None).await;
+    p.restart_bob().await;
+    p.clock.advance(DurationMs::from_mins(2));
+    p.check_wake(Urgent, Normal, Normal).await;
+    p.clock.advance(DurationMs::from_secs(3));
+    p.check_wake(Normal, Normal, Normal).await;
+    p.clock.advance(DurationMs::from_mins(1));
+    p.lend_urgent(&p.world.alice).await;
+    assert_eq!(p.align(&p.world.alice, &p.world.client).await, Ok(true));
+    p.check_wake(Urgent, Urgent, Urgent).await;
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_last_loop_ends_only_after_quiet_across_restart() {
+    use WakeLevel::Normal;
+    let mut p = probe().await;
+    // Bob observes eight requests, but the server coalesces his burst into one.
+    for i in 0..8 {
+        let (grant, _) = p.send_normal(&p.bob, &p.b, &p.world.alice).await;
+        assert_eq!(grant, if i == 0 { Normal } else { WakeLevel::None });
+    }
+    for i in 0..8 {
+        p.clock.advance(DurationMs::from_secs(3));
+        p.check_wake(
+            Normal,
+            Normal,
+            if i == 7 { WakeLevel::None } else { Normal },
+        )
+        .await;
+    }
+    for _ in 0..2 {
+        p.clock.advance(DurationMs::from_secs(90));
+        p.check_wake(Normal, Normal, WakeLevel::None).await;
+    }
+    p.restart_bob().await;
+    p.clock.advance(DurationMs::from_secs(120));
+    p.check_wake(Normal, Normal, Normal).await;
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_last_lowered_request_pays_at_handling_retry() {
+    let p = probe().await;
+    let alice = &p.world.alice.endpoint;
+    let bob = &p.bob.endpoint;
+    p.role(
+        "once",
+        &["send"],
+        Some(Constraint::WakeBudget(1)),
+        &p.world.alice,
+    )
+    .await;
+    bob.set_wake_ceiling(WakeLevel::None);
+    let capability = alice
+        .request_capability(p.space, "send".into(), DurationMs::from_mins(10))
+        .await
+        .unwrap();
+    let (sent, request) = alice
+        .request(rtk_sdk::RequestSpec {
+            space: p.space,
+            thread: alice.space_info(p.space).await.unwrap().main_thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: p.clock.now().saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [p.bob.principal].into(),
+        })
+        .await
+        .unwrap();
+    p.world.client.wait_accepted(sent, WAIT).await.unwrap();
+    let message = alice.sent_ref(sent).await.unwrap();
+    assert_eq!(alice.wake_granted(sent).await.unwrap(), WakeLevel::Normal);
+    p.arrived(message).await;
+    assert!(bob.next_dispatch().await.unwrap().is_none());
+    assert_eq!(
+        bob.inbox_entry(message).await.unwrap().unwrap().state,
+        rtk_sdk::InboxState::InboxOnly
+    );
+    p.clock.advance(DurationMs::from_secs(61));
+    rtk_sdk::EffectRunner::new(bob.clone())
+        .claim(&p.b, p.space, request, Generation(1))
+        .await
+        .unwrap();
+    bob.begin_handling(p.space, request).await.unwrap();
+    let failed = bob
+        .report_handling(p.space, request, Generation(1), Some(Outcome::Failed))
+        .await
+        .unwrap();
+    assert_eq!(failed.state(), rtk_delivery::DeliveryState::RetryPending);
+    bob.set_wake_ceiling(WakeLevel::Urgent);
+    p.clock.advance(DurationMs::from_secs(5));
+    let retry = bob.next_dispatch().await.unwrap();
+    assert_eq!(
+        retry.map(|d| (d.message, d.level)),
+        Some((message, WakeLevel::Normal))
+    );
+    // The server's first minute is over. The retry consumed the device's new minute.
+    p.check_wake(WakeLevel::Normal, WakeLevel::Normal, WakeLevel::None)
+        .await;
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_last_future_local_bucket_expires_across_restart() {
+    let mut p = probe().await;
+    let start = p.clock.now();
+    for seconds in [40, 10] {
+        p.b.stop().await.unwrap();
+        p.bob
+            .reopen_with_wake(
+                &p.world.pki,
+                rtk_sdk::WakeLimits {
+                    per_sender: 1,
+                    per_recipient: 1,
+                    ..Default::default()
+                },
+            )
+            .await;
+        p.b = world::connect(&p.world, &p.bob);
+        p.b.connected(WAIT).await.unwrap();
+        let (grant, message) = p.wake(&p.bob, WakeLevel::Normal).await;
+        assert_eq!(grant, WakeLevel::Normal);
+        p.arrived(message).await;
+        // Move only the time of dispatch. Both deliveries have valid server stamps.
+        p.clock
+            .set(start.saturating_add(DurationMs::from_secs(seconds)));
+        assert_eq!(
+            p.bob.endpoint.dispatch(message).await.unwrap().level,
+            WakeLevel::Normal
+        );
+    }
+    p.clock.advance(DurationMs::from_secs(35));
+    p.check_wake(WakeLevel::Normal, WakeLevel::Normal, WakeLevel::None)
+        .await;
+    p.close().await;
+}
