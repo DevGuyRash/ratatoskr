@@ -1905,7 +1905,10 @@ async fn a_member_that_was_away_learns_the_closure(closure: Closure) {
             // Whoever was away has to learn of a stop, so nobody can burn it.
             let burn = owner.request_burn(cancellation).await.unwrap();
             let refused = life.f.members[0].sequencer().await.unwrap().burn(burn);
-            assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
+            assert_eq!(
+                rtk_types::HasOutcome::outcome(&refused.await.unwrap_err()),
+                Outcome::PolicyDenied
+            );
             assert!(life.host(cancellation).await.is_some());
         }
     } else {
