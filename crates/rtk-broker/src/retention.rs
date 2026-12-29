@@ -650,6 +650,8 @@ where
                     .await?;
                 if matches!(outcome, rtk_store::AppendOutcome::Committed(_)) {
                     self.unpublished += 1;
+                    // Taking the lease may have cleared it since the scan began.
+                    self.notices_pending = true;
                 }
                 self.state.stamp(now);
                 self.burns.burn(item.seq);
