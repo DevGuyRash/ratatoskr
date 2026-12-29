@@ -486,7 +486,7 @@ impl Endpoint {
     /// and every member drops the sequenced grant it carried when the revocation reaches it.
     pub async fn revoke_grant(&self, space: SpaceId, capability: CapabilityRef) -> Result<()> {
         self.run_changed(move |ctx| {
-            let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())
+            let (_, token) = crate::capability::request_token(&capability, ctx.inner.device)
                 .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
             let record = space::load(ctx.tx, space)?;
             require_right(ctx, &record, ctx.principal()?, "grant:issue")?;

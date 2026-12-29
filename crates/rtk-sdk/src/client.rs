@@ -1381,7 +1381,7 @@ async fn drive<C: Connector>(
 
 pub(crate) struct Session<T: FrameTransport> {
     transport: T,
-    key: SigningKey,
+    key: Arc<SigningKey>,
     session: SessionId,
     batch: u64,
     corr: u64,
@@ -1616,7 +1616,7 @@ async fn handshake<T: FrameTransport>(
     }
     Ok(Ok(Session {
         transport,
-        key,
+        key: Arc::new(key),
         session: statement.session,
         batch: 0,
         corr: 0,
@@ -1946,6 +1946,8 @@ async fn run_session<T: FrameTransport>(
     if rotated {
         endpoint.switch_device_key().await?;
     }
+    *endpoint.inner.session_key.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Arc::downgrade(&session.key);
     // Whatever was acknowledged or claimed between two sessions was not announced here.
     endpoint
         .run(|ctx| {

@@ -118,6 +118,8 @@ pub(crate) struct Inner {
     pub keystore: Arc<dyn KeyStore>,
     /// The device keys in use: replaced once a device-key rotation completes (§4.5).
     keys: std::sync::RwLock<Arc<DeviceKeys>>,
+    /// Only the authenticated driver owns its ephemeral signing key.
+    pub session_key: Mutex<Weak<rtk_crypto::SigningKey>>,
     pub device: DeviceId,
     pub clock: Arc<dyn Clock>,
     rng: Mutex<Box<dyn Rng + Send>>,
@@ -197,6 +199,10 @@ impl Inner {
             let verifier: &dyn rtk_identity::WebAuthnVerifier = verifier.as_ref();
             verifier
         })
+    }
+
+    pub(crate) fn live_key(&self) -> Option<Arc<rtk_crypto::SigningKey>> {
+        self.session_key.lock().unwrap_or_else(PoisonError::into_inner).upgrade()
     }
 
     /// The device keys in use now.
@@ -737,6 +743,7 @@ impl Endpoint {
                 regressed: std::sync::atomic::AtomicBool::new(false),
                 clock_ahead: std::sync::atomic::AtomicI64::new(0),
                 read_to_end: Default::default(),
+                session_key: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),
                 effect_locks: Default::default(),
                 evidence_locks: Default::default(),
