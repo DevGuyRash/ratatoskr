@@ -152,6 +152,7 @@ async fn a_stranger_joins_a_forum_knowing_who_reads_it_and_a_moderator_moderates
                 space: Some(forum),
                 link: None,
                 note: "let me in".into(),
+                accept_disclosure: false,
                 introduction: None,
             })
             .await,

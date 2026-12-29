@@ -1573,6 +1573,11 @@
         "additionalProperties": false,
         "description": "Back up this endpoint: contacts, device sets, verification state, the consent manifest and\nexternal-key bindings, with the history opted into. Never MLS state, never a secret.",
         "properties": {
+          "at_authority": {
+            "default": false,
+            "description": "Also replace the authority backup via OPAQUE. Requires a passphrase. The host can test guesses offline.",
+            "type": "boolean"
+          },
           "expires": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "When the backup, and every copy restored from it, stops being readable."
@@ -1594,6 +1599,18 @@
             ],
             "default": null,
             "description": "A completed private transfer holding a passphrase that opens it as well. It is needed where\nthe recovery code opens none."
+          },
+          "prf": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Private transfer holding the 32-byte passkey wrapping key."
           },
           "recovery_key": {
             "anyOf": [
@@ -1743,6 +1760,24 @@
               "upload"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Private transfer holding the 32-byte passkey wrapping key.",
+            "properties": {
+              "kind": {
+                "const": "passkey",
+                "type": "string"
+              },
+              "upload": {
+                "$ref": "#/components/schemas/TransferId"
+              }
+            },
+            "required": [
+              "kind",
+              "upload"
+            ],
+            "type": "object"
           }
         ]
       },
@@ -1829,15 +1864,21 @@
         "description": "Restore a backup of this endpoint's principal. The key that opens it reaches the daemon as a\nprivate transfer, never in this request.",
         "properties": {
           "backup": {
-            "$ref": "#/components/schemas/TransferId",
-            "description": "A completed transfer holding the backup."
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A completed transfer holding the backup. Omit to retrieve it from the authority with a passphrase."
           },
           "key": {
             "$ref": "#/components/schemas/BackupKey"
           }
         },
         "required": [
-          "backup",
           "key"
         ],
         "type": "object"
@@ -5654,6 +5695,13 @@
               "string",
               "null"
             ]
+          },
+          "unpublished": {
+            "description": "Spaces made here that the server does not have, because publishing them failed. What is\nwritten there waits on this device, and nobody can be let in. Absent while there are none.",
+            "items": {
+              "$ref": "#/components/schemas/UnpublishedSpace"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -10484,6 +10532,10 @@
         "additionalProperties": false,
         "description": "Request admission. The endpoint supplies identity, client class and a fresh KeyPackage,\nthen signs join consent only after approval and the admission checks.",
         "properties": {
+          "accept_disclosure": {
+            "description": "The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody\nwithout this.",
+            "type": "boolean"
+          },
           "introduction": {
             "anyOf": [
               {
@@ -34838,6 +34890,32 @@
         ],
         "type": "object"
       },
+      "UnpublishedSpace": {
+        "description": "A space made here that the server does not have yet.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/Outcome",
+            "description": "Why the last try to publish it failed."
+          },
+          "remedy": {
+            "description": "What happens next and what to do, in words for a person.",
+            "type": "string"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "name",
+          "outcome",
+          "remedy"
+        ],
+        "type": "object"
+      },
       "UpRequest": {
         "additionalProperties": false,
         "description": "Bootstrap a local identity and solo space. Recovery material is delivered on a separated channel.",
@@ -39533,7 +39611,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.backup.create/1"
+                          "const": "cli.json.backup.create/2"
                         }
                       }
                     }
@@ -39558,7 +39636,7 @@
         },
         "summary": "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.backup.create/1",
+        "x-rtk-json-capability": "cli.json.backup.create/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -39828,7 +39906,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.backup.restore/1"
+                          "const": "cli.json.backup.restore/2"
                         }
                       }
                     }
@@ -39853,7 +39931,7 @@
         },
         "summary": "Restore a backup of this principal; its spaces are rejoined, never restored.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.backup.restore/1",
+        "x-rtk-json-capability": "cli.json.backup.restore/2",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -48660,7 +48738,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.start/7"
+                          "const": "cli.json.daemon.start/8"
                         }
                       }
                     }
@@ -48685,7 +48763,7 @@
         },
         "summary": "Start a daemon role through the supervisor.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.start/7",
+        "x-rtk-json-capability": "cli.json.daemon.start/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -48813,7 +48891,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.status/7"
+                          "const": "cli.json.daemon.status/8"
                         }
                       }
                     }
@@ -48838,7 +48916,7 @@
         },
         "summary": "Inspect roles, platform classes and delivery holds after restart. A controller should inspect reply_review and decide whether to direct an answer.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.status/7",
+        "x-rtk-json-capability": "cli.json.daemon.status/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -48957,7 +49035,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.daemon.stop/7"
+                          "const": "cli.json.daemon.stop/8"
                         }
                       }
                     }
@@ -48982,7 +49060,7 @@
         },
         "summary": "Stop a daemon role with owned-task cleanup.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.daemon.stop/7",
+        "x-rtk-json-capability": "cli.json.daemon.stop/8",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -55374,7 +55452,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.handle.resolve/3"
+                          "const": "cli.json.handle.resolve/4"
                         }
                       }
                     }
@@ -55399,7 +55477,7 @@
         },
         "summary": "Resolve a known handle exactly without enumeration.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.handle.resolve/3",
+        "x-rtk-json-capability": "cli.json.handle.resolve/4",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",
@@ -55417,6 +55495,7 @@
           "policy-input-stale",
           "policy-stale",
           "quote-hidden",
+          "signature-invalid",
           "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
@@ -57428,7 +57507,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.join/6"
+                          "const": "cli.json.join/7"
                         }
                       }
                     }
@@ -57451,9 +57530,9 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Ask for admission or redeem a link. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
+        "summary": "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.join/6",
+        "x-rtk-json-capability": "cli.json.join/7",
         "x-rtk-outcome-families": [
           "bound-violated",
           "broker-record-regressed",
@@ -57480,6 +57559,7 @@
           "prohibited-combination",
           "separation-required",
           "signature-invalid",
+          "target-mismatch",
           "target-unavailable",
           "timed-out (state unknown)",
           "unsupported-for-reach-class",

@@ -166,12 +166,14 @@ fn hold_partners(tx: &Tx<'_>, restored: bool) -> Result<()> {
 }
 
 /// Whether this endpoint reads `record`'s authority feeds: a space it is a member of, closed or not, or
-/// one it can no longer rejoin but whose burns it still owes its own copies.
+/// one it can no longer rejoin but whose burns it still owes its own copies. The broker has none of a
+/// space it does not know yet.
 pub(crate) fn reads_feeds(
     ctx: &crate::endpoint::Ctx<'_>,
     record: &space::SpaceRecord,
 ) -> Result<bool> {
-    Ok(record.is_followed() || stranded(ctx, record)?)
+    Ok((record.is_followed() || stranded(ctx, record)?)
+        && !crate::native_broker::is_unpublished(ctx.tx, record.space)?)
 }
 
 /// The spaces of the own broker whose execution evidence a resynchronization needs: all this device
@@ -181,6 +183,7 @@ pub(crate) fn resynced(tx: &Tx<'_>) -> Result<Vec<SpaceId>> {
     for record in space::all(tx)? {
         if record.state != SpaceState::Removed
             && crate::sequencer::partner(tx, record.space)?.is_none()
+            && !crate::native_broker::is_unpublished(tx, record.space)?
         {
             spaces.push(record.space);
         }
@@ -587,8 +590,7 @@ impl Endpoint {
     }
 
     /// Readmit a restored device: replace its old leaf with the fresh one it asks for, in one
-    /// commit (§4.6 step 4). An `invite` holder may, or, where the device's principal is the only
-    /// one, any other member.
+    /// commit (§4.6 step 4). The committer must hold `invite`.
     pub async fn readmit(&self, request: RejoinRequest) -> Result<PendingAdmission> {
         self.run_changed(move |ctx| space::readmit(ctx, request))
             .await
@@ -666,10 +668,10 @@ fn readmit_key(space: SpaceId, request: rtk_types::RequestId) -> Vec<u8> {
 }
 
 /// The principal a restored device asks to readmit it: one the sequencer named, the next one after
-/// each that let a request lapse. A holder of `invite` this device knows comes before a member
-/// the sequencer names only because it knows of none. One this device did not know as a member
-/// ([`space::knew_member`]), one whose act or statement it disagreed with there, and one its
-/// controller has since denied (§12.9), are never asked: `not-admitted` when that leaves nobody.
+/// each that let a request lapse. Prefer those who already held `invite` at the snapshot.
+/// One this device did not know as a member ([`space::knew_member`]), one whose act or statement it
+/// disagreed with there, and one its controller has since denied (§12.9), are never asked:
+/// `not-admitted` when that leaves nobody.
 fn readmitter(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
@@ -732,7 +734,7 @@ pub(crate) fn receive_rejoin_notice(
         return Ok(true);
     }
     let record = space::load(ctx.tx, space)?;
-    space::readmission_right(ctx, &record, requester)?;
+    record.policy.invitation_right(me, false, ctx.now)?;
     if rejoin.space != space
         || consent.space != space
         || certificate.principal != requester
