@@ -5515,6 +5515,48 @@ async fn lost_second_use(env: Env) {
     restore_gap(env, true, false).await;
 }
 
+// §19. A restore that did not finish keeps its starting point for a retry. A server that then runs
+// normally ends that attempt, and the next restore counts from its own start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restore_after_normal_service_counts_from_its_own_start() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let owner = env.org.identity();
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    upload_file(&mut a, space).await;
+    let floor = DurationMs::from_days(7);
+    open_or_refusal::<AuthorityAck>(&a.call_frame(floor_frame(&owner, space, floor)).await)
+        .unwrap();
+    a.close().await;
+    broker.stop().await;
+    let backup = older_primary(&env).await;
+    let root = env.path("state").join("blobs");
+    let aside = env.path("aside");
+    std::fs::rename(&root, &aside).unwrap();
+    std::fs::write(&root, []).unwrap();
+    let interrupted = counting::restore_files(&env, &backup, space, start()).await;
+    assert!(interrupted.is_err());
+    std::fs::remove_file(&root).unwrap();
+    std::fs::rename(&aside, &root).unwrap();
+    let broker = env.start_with(&backup, env.seed, start(), None).await;
+    broker.stop().await;
+    clock.advance(DurationMs::from_days(3));
+    let broker = counting::restore_files(&env, &backup, space, start())
+        .await
+        .unwrap();
+    assert_eq!(
+        broker.report.files.deferred_until,
+        Some(clock.now().saturating_add(floor))
+    );
+    broker.stop().await;
+}
+
 // AT-RST-12/13. A surviving upload directory is not evidence of a use.
 // The same verified journal replays a burn and both sides of a policy peak.
 async fn held_restore(env: Env) {
