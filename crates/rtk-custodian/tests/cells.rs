@@ -52,7 +52,7 @@ fn veiled_policy(creator: &Creator, custodian: &Custodian, env: &Env) -> UsePoli
         custodian.identity().custodian_key,
         SecretKind::Token,
         vec![clause],
-        None,
+        Some(2),
         env.now(),
     )
 }
@@ -236,5 +236,169 @@ async fn slow_boot_leaves_a_full_run_and_one_slot_for_every_end() {
         (60_000, 3, 1),
     ] {
         assert_eq!(timed_use(30_000, run, result, Some(expected)).await, quick);
+    }
+}
+
+async fn timed_custodian(env: &Env, start: u64, run: u64) -> Custodian {
+    let mut config = env.config();
+    config.cells = CellBackend::TimedTest {
+        start: Duration::from_secs(start),
+        run: Duration::from_secs(run),
+        symbol: 2,
+    };
+    Custodian::open(config).await.unwrap()
+}
+
+async fn timed_call(
+    custodian: &Custodian,
+    creator: &Creator,
+    env: &Env,
+) -> (UsePolicy, Cell, rtk_custodian::protocol::UseCall) {
+    let mut policy = veiled_policy(creator, custodian, env);
+    policy.uses[0].rate = Some(rtk_secrets::budget::Rate {
+        count: 1,
+        per: rtk_types::DurationMs::from_mins(1),
+    });
+    import(custodian, creator, &policy, &token_value(), env.now()).await;
+    let cell = Cell::register(custodian, env.now()).await;
+    let call = cell.call(
+        creator,
+        &policy,
+        "veiled:check",
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    (policy, cell, call)
+}
+
+#[tokio::test]
+async fn another_cell_cannot_start_until_the_fixed_slot() {
+    for run in [0, 90] {
+        let env = Env::new();
+        let custodian = timed_custodian(&env, 2, run).await;
+        let creator = Creator::new(1);
+        let (_, _, first) = timed_call(&custodian, &creator, &env).await;
+        let (_, _, second) = timed_call(&custodian, &creator, &env).await;
+        let began = tokio::time::Instant::now();
+        let use_at = |call| async {
+            let answer = custodian.use_secret(call).await;
+            let expected = if run == 0 { 2 } else { 1 };
+            assert_eq!(symbol(&done(&answer)), expected);
+            began.elapsed().as_millis()
+        };
+        let (first, second) = tokio::join!(use_at(first), use_at(second));
+        assert!(
+            (17_000..21_000).contains(&first.min(second)),
+            "{first}, {second}"
+        );
+        assert!(
+            (34_000..38_000).contains(&first.max(second)),
+            "{first}, {second}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_two_wait_for_the_core_and_the_wait_counts_as_startup() {
+    let env = Env::new();
+    let custodian = timed_custodian(&env, 30, 0).await;
+    let creator = Creator::new(1);
+    let (_, cell, first) = timed_call(&custodian, &creator, &env).await;
+    let (p, _, second) = timed_call(&custodian, &creator, &env).await;
+    let (q, _, third) = timed_call(&custodian, &creator, &env).await;
+    let (r, _, fourth) = timed_call(&custodian, &creator, &env).await;
+    let (s, _, _) = timed_call(&custodian, &creator, &env).await;
+    let same_cell = cell.call(
+        &creator,
+        &s,
+        "veiled:check",
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    let custodian = &custodian;
+    let ask = |call, delay| async move {
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        let began = tokio::time::Instant::now();
+        let answer = custodian.use_secret(call).await;
+        (answer, began.elapsed().as_millis())
+    };
+    let (owner, a, b, c, d) = tokio::join!(
+        ask(first, 0),
+        ask(second, 1),
+        ask(third, 2),
+        ask(fourth, 3),
+        ask(same_cell, 4)
+    );
+    assert_eq!(symbol(&done(&owner.0)), 2);
+    for (answer, elapsed) in [c, d] {
+        assert!(elapsed < 1000, "overload waited {elapsed} ms");
+        assert_eq!(refusal(&answer), Outcome::Overloaded);
+        assert!(answer.before_call);
+    }
+    for (answer, elapsed) in [a, b] {
+        assert!((40_000..41_000).contains(&elapsed), "{elapsed}");
+        assert_eq!(refusal(&answer), Outcome::CapabilityAbsent);
+        assert!(answer.before_call);
+    }
+    tokio::time::pause();
+    for policy in [p, q, r, s] {
+        let panel = custodian.explain(policy.handle).await.unwrap();
+        assert_eq!(
+            (panel.performed, panel.spent, panel.spent_bits),
+            (0, 0, 0.0)
+        );
+        // The one-use rate window is still open at the same policy clock time.
+        let cell = Cell::register(custodian, env.now()).await;
+        let retry = cell.call(
+            &creator,
+            &policy,
+            "veiled:check",
+            &params(&[]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        );
+        assert_eq!(symbol(&done(&custodian.use_secret(retry).await)), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_revocation_rotation_or_cell_end_during_start_prevents_delivery() {
+    for change in ["revoke", "rotate", "end"] {
+        let env = Env::new();
+        let custodian = timed_custodian(&env, 3, 0).await;
+        let creator = Creator::new(1);
+        let (mut policy, cell, call) = timed_call(&custodian, &creator, &env).await;
+        let began = tokio::time::Instant::now();
+        let update = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match change {
+                "revoke" => custodian.revoke(policy.handle).await.unwrap(),
+                "rotate" => {
+                    policy.generation = rtk_types::Generation(2);
+                    import(&custodian, &creator, &policy, &token_value(), env.now()).await;
+                }
+                _ => custodian.destroy_cell(cell.id).await.unwrap(),
+            }
+        };
+        let (answer, ()) = tokio::join!(custodian.use_secret(call), update);
+        assert!(
+            (3_000..5_000).contains(&began.elapsed().as_millis()),
+            "{change}"
+        );
+        assert!(
+            matches!(answer.result, rtk_proto::UseResult::Refused(_)),
+            "{change}"
+        );
+        let panel = custodian.explain(policy.handle).await.unwrap();
+        assert_eq!(
+            (panel.performed, panel.spent, panel.spent_bits),
+            (0, 0, 0.0),
+            "{change}"
+        );
     }
 }
