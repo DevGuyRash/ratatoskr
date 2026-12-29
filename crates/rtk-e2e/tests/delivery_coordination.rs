@@ -1032,6 +1032,16 @@ async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finit
     assert!(view.advisory);
     assert_eq!(view.finite_overshoot_bound, None);
     assert_eq!(view.self_reported_unverified, 500);
+    let id = serde_json::to_value(Rce::new(&advisory).unwrap()).unwrap();
+    let (status, answer) = daemon
+        .cli(&["explain", "budget", id.as_str().unwrap()], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    let detail = &answer["reply"]["result"]["detail"];
+    assert_eq!(detail["assurance"], "advisory, no bound");
+    assert_eq!(detail["credentials"], "uncontrolled");
+    assert_eq!(detail["self_reported_unverified"], "500");
+    assert_eq!(detail["settled"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
