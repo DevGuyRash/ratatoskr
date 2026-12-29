@@ -585,3 +585,44 @@ async fn a_named_send_requires_a_new_peer_response_even_while_verified() {
     assert_eq!(t.texts(&t.alice).await, 1);
     t.close().await;
 }
+
+/// §7.6. A candidate's still-timely proof is no substitute for the
+/// committer's contact with the witnesses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn isolation_stops_admission_before_the_send_window_expires() {
+    let mut t = Team::new(10_241, true).await;
+    t.verified(&t.alice).await;
+    let carol = Member::enroll(&t.pki, 10_243, PrincipalKind::Human).await;
+    introduce(&t.alice, &carol).await;
+    introduce(&t.bob, &carol).await;
+    let invite = t
+        .alice
+        .endpoint
+        .invite(t.space, carol.principal)
+        .await
+        .unwrap();
+    let offer = match carol.endpoint.consider_invitation(invite).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&carol, t.space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("the invited member agrees"),
+    };
+    t.alice
+        .endpoint
+        .prepare_introductions(&t.a, None, t.space, carol.principal)
+        .await
+        .unwrap();
+    t.alice.endpoint.monitoring_unavailable().await.unwrap();
+    assert_eq!(
+        t.alice
+            .endpoint
+            .admit(offer.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    t.witness(true, true).await;
+    let admitted = t.alice.endpoint.admit(offer).await.unwrap();
+    t.a.wait_accepted(admitted.commit, WAIT).await.unwrap();
+    t.close().await;
+}
