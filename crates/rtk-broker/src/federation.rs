@@ -31,8 +31,9 @@
 //!   peer pinned to speak for the device's org, and a sequencer serves a relayed device only for
 //!   a peer pinned to speak for its org.
 //! - **Revocation first.** Revocations of a broker's homed principals go to every peer on a
-//!   priority lane that the link always drains before ordinary traffic, and again in full when a
-//!   link comes up after a partition. Each carries the principal's credential, so a peer checks
+//!   priority lane. After local confirmation only a frame already taken may finish first.
+//!   Each pass follows the applied index to a fixed tail so other nodes cannot keep extending it.
+//!   A reconnect replays from the peer's checkpoints. Each event carries the principal's credential, so a peer checks
 //!   under the org's pinned root that the principal belongs to an org the sender speaks for; it
 //!   then commits the revocation journal-first to its own authority journal, enforces it like
 //!   its own (§18.6), and sends it from that journal to its other peers, so a
@@ -1562,17 +1563,49 @@ async fn send_or_reset(
     }
 }
 
-/// Wait until as many revocations are `caught` as were `confirmed`.
-async fn level(caught: &mut watch::Receiver<u64>, confirmed: &watch::Sender<u64>) {
-    loop {
-        let queued = *caught.borrow_and_update();
-        if queued >= *confirmed.borrow() {
-            return;
-        }
-        if caught.changed().await.is_err() {
-            // The worker ended, and the link with it.
-            std::future::pending::<()>().await;
-        }
+/// A local marker in the same FIFO as the frames it covers. Only frames go on the wire.
+#[allow(clippy::large_enum_variant)] // Keep the bounded queue's frames inline.
+pub(crate) enum Priority {
+    Frame(PeerMessage),
+    Through(u64),
+}
+
+struct Outbound {
+    authority: mpsc::Receiver<Priority>,
+    ends: mpsc::Receiver<PeerMessage>,
+    normal: mpsc::Receiver<PeerMessage>,
+    mirror: mpsc::Receiver<PeerMessage>,
+    through: u64,
+}
+
+impl Outbound {
+    /// One poll chooses at most one frame. A marker gives waiting traffic a turn
+    /// before another node's next pass, unless a local confirmation still waits.
+    async fn next(&mut self, confirmed: &watch::Sender<u64>, ready: bool) -> Option<PeerMessage> {
+        use std::task::Poll::{Pending, Ready};
+        std::future::poll_fn(|cx| {
+            let marker = match self.authority.poll_recv(cx) {
+                Ready(Some(Priority::Frame(frame))) => return Ready(Some(frame)),
+                Ready(Some(Priority::Through(count))) => {
+                    self.through = count;
+                    true
+                }
+                _ => false,
+            };
+            // Linearize taking the frame with confirmation. Nothing is held
+            // across a wait, encoding, or the socket write.
+            let count = confirmed.borrow();
+            if ready && self.through >= *count {
+                for lane in [&mut self.ends, &mut self.normal, &mut self.mirror] {
+                    if let Ready(Some(frame)) = lane.poll_recv(cx) {
+                        return Ready(Some(frame));
+                    }
+                }
+            }
+            // After consuming a marker poll the FIFO again, even if no lane was ready.
+            if marker { Ready(None) } else { Pending }
+        })
+        .await
     }
 }
 
@@ -1970,7 +2003,9 @@ where
             ))
             .await
             .ok()?;
-            let Some((PeerMessage::Hello(hello), _)) = wire.recv().await else {
+            let Some((PeerMessage::Hello(hello), _)) =
+                tokio::time::timeout(HEARTBEAT, wire.recv()).await.ok()?
+            else {
                 return None;
             };
             (hello.statement.from == peer).then_some(())?;
@@ -2080,20 +2115,22 @@ where
         "ratatoskr.federation.replay-checkpoint-v2",
         &[shared.broker_id().as_bytes(), peer.as_bytes(), &orgs],
     );
+    use crate::authority::timely;
     let loaded = async {
         let mut positions = BTreeMap::new();
         // Each encoded scope/position/hash is smaller than 256 bytes. Bound the resume
         // message even on huge deployments; omitted scopes safely replay from the start.
-        for scope in shared.journals.authority.scopes().await? {
+        for scope in timely(shared.journals.authority.scopes()).await? {
             let key = crate::wire::state_key(
                 "replay-position",
                 &crate::wire::encode(&(checkpoint_prefix, scope))?,
             );
-            if let Some(bytes) = shared
-                .journals
-                .primary
-                .state(JournalKind::Authority, rtk_proto::Scope::Deployment, key)
-                .await?
+            if let Some(bytes) = timely(shared.journals.primary.state(
+                JournalKind::Authority,
+                rtk_proto::Scope::Deployment,
+                key,
+            ))
+            .await?
             {
                 positions.insert(
                     scope,
@@ -2114,11 +2151,18 @@ where
             return;
         }
     };
-    let (priority, mut priority_rx) = mpsc::channel(LANE);
-    // How many of the confirmed revocations went into that lane, or were there before this link.
-    let (caught_up, mut caught) = watch::channel(*federation.revocations.borrow());
-    let (ends, mut ends_rx) = mpsc::channel(LANE);
-    let (normal, mut normal_rx) = mpsc::channel(LANE);
+    let (priority, authority) = mpsc::channel(LANE);
+    let (ends, ends_rx) = mpsc::channel(LANE);
+    let (normal, normal_rx) = mpsc::channel(LANE);
+    let (out, mirror) = mpsc::channel(1);
+    let mut outbound = Outbound {
+        authority,
+        ends: ends_rx,
+        normal: normal_rx,
+        mirror,
+        // All earlier confirmations are part of the mandatory startup snapshot.
+        through: *federation.revocations.borrow(),
+    };
     // Retire the previous owner before exposing a new link. A third arrival
     // also cancels a replacement that is still waiting for the old cleanup.
     let Some(room) = federation.rooms.get(&peer) else {
@@ -2150,9 +2194,7 @@ where
         );
     tracing::info!(?peer, "peer link up");
     if priority
-        .send(PeerMessage::AuthorityResume {
-            positions: positions.clone(),
-        })
+        .send(Priority::Frame(PeerMessage::AuthorityResume { positions }))
         .await
         .is_err()
     {
@@ -2162,21 +2204,23 @@ where
     let mut resume_tx = Some(resume_tx);
     // Reconnect at the receiver's last applied batch, bound to journal content and pinned orgs.
     let replay = shared.clone();
-    let excluded = federation
-        .peers
-        .get(&peer)
-        .map(|pinned| pinned.orgs.clone())
-        .unwrap_or_default();
+    let excluded = pinned.orgs.clone();
     let replay_reset = reset.clone();
     let source = federation.clone();
     let worker_priority = priority.clone();
     shared.tracker.spawn(async move {
         let positions = tokio::select! {
-            result = resume_rx => match result { Ok(positions) => positions, Err(_) => return },
+            result = tokio::time::timeout(HEARTBEAT, resume_rx) => match result {
+                Ok(Ok(positions)) => positions,
+                _ => {
+                    replay_reset.cancel();
+                    return;
+                }
+            },
             () = replay_reset.cancelled() => return,
         };
         let replayed = tokio::select! {
-            result = crate::authority::replay_revocations(&replay, (&source.revocations, &caught_up), &excluded, &positions, &priority) => result,
+            result = crate::authority::replay_revocations(&replay, &source.revocations, &excluded, &positions, &priority) => result,
             () = replay_reset.cancelled() => return,
         };
         if let Err(error) = replayed {
@@ -2237,7 +2281,7 @@ where
                 Some(ForeignEvent::Synced) => {
                     worker_ready.incoming.store(true, Ordering::Release);
                     if worker_priority
-                        .send(PeerMessage::AuthorityReady)
+                        .send(Priority::Frame(PeerMessage::AuthorityReady))
                         .await
                         .is_err()
                     {
@@ -2268,7 +2312,6 @@ where
     let (mirror_tx, mirror_rx) = mpsc::channel(2);
     let mut parts = crate::mirror::Parts::default();
     let mut assembling = None;
-    let (out, mut mirrored) = mpsc::channel(1);
     let broker = shared.clone();
     let links = federation.clone();
     let stop = reset.clone();
@@ -2284,50 +2327,60 @@ where
         }
     });
     let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
-    let mut heartbeat = tokio::time::interval(HEARTBEAT);
-    // The next message of the lower lanes, or of the journal mirror (then true). A confirmed revocation
-    // may still be on its way to its lane. Neither its confirmation nor its reader waits for the mirror.
-    let mut held = None;
+    let mut heartbeat =
+        tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+    let mut synced = false;
+    let mut pending: Option<(u64, tokio::time::Instant)> = None;
     let mut last_heard = tokio::time::Instant::now();
     loop {
+        // New confirmations cannot move an earlier one's deadline. Bound
+        // even a long sequence of individually successful reads and writes.
+        if pending.is_some_and(|(count, _)| outbound.through >= count) {
+            pending = None;
+        }
+        let count = *federation.revocations.borrow();
+        if synced && count > outbound.through {
+            let (_, since) = pending.get_or_insert_with(|| (count, tokio::time::Instant::now()));
+            if since.elapsed() >= HEARTBEAT * 4 {
+                break;
+            }
+        }
+        // Give inbound frames a turn even while a large replay fills the writer.
         tokio::select! {
-            biased;
             () = reset.cancelled() => break,
-            Some(message) = priority_rx.recv() => {
-                if !send_or_reset(&mut wire, &message, &reset).await { break }
+            _ = heartbeat.tick() => {
+                if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
+                    || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
+                {
+                    break;
+                }
             }
-            () = level(&mut caught, &federation.revocations), if held.is_some() => {
-                // What the worker queued before it was level goes first.
-                let message = match priority_rx.try_recv() {
-                    Ok(ahead) => ahead,
-                    Err(_) => {
-                        let Some((message, copy)) = held.take() else { continue };
-                        if copy && federation.require_trust(peer).is_err() { break }
-                        // Cursor recovery uses solicited responses. No live content may leave a
-                        // fail-closed sequencer or forwarding broker, even if it was already queued.
-                        if matches!(message, PeerMessage::Deliver { .. })
-                            && shared.journals.require_not_fail_closed().is_err()
-                        {
-                            continue;
-                        }
-                        message
-                    }
-                };
+            next = outbound.next(&federation.revocations, ready.outgoing.load(Ordering::Acquire)) => {
+                let Some(message) = next else { continue };
+                if federation.require_trust(peer).is_err() { break }
+                // Cursor recovery uses solicited responses. No live content may leave a
+                // fail-closed sequencer or forwarding broker, even if it was already queued.
+                if matches!(message, PeerMessage::Deliver { .. })
+                    && shared.journals.require_not_fail_closed().is_err()
+                {
+                    continue;
+                }
                 if !send_or_reset(&mut wire, &message, &reset).await { break }
+                if matches!(message, PeerMessage::AuthoritySynced) {
+                    synced = true;
+                }
             }
-            // A full end queue can stall its own delivery pumps, but never
-            // consumes the last slot needed by an authority event (§18.6).
-            Some(message) = ends_rx.recv(), if held.is_none() => held = Some((message, false)),
-            Some(message) = normal_rx.recv(), if held.is_none() => held = Some((message, false)),
             message = wire.recv() => {
                 let Some((message, size)) = message else { break };
                 if federation.require_trust(peer).is_err() { break; }
                 last_heard = tokio::time::Instant::now();
+                if matches!(message, PeerMessage::AuthorityReady) && !synced { break; }
                 if let PeerMessage::AuthorityResume { positions } = message {
                     let Some(sender) = resume_tx.take() else { break; };
                     if sender.send(positions).is_err() { break; }
                     continue;
                 }
+                if resume_tx.is_some() && !matches!(message, PeerMessage::Ping) { break; }
                 if let PeerMessage::JournalPart { checkpoint, first, last, bytes } = message {
                     if first {
                         parts = crate::mirror::Parts::default();
@@ -2364,14 +2417,6 @@ where
                 };
                 if !handled {
                     tracing::warn!(?peer, "peer protocol refused; link reset");
-                    break;
-                }
-            }
-            Some(message) = mirrored.recv(), if held.is_none() => held = Some((message, true)),
-            _ = heartbeat.tick() => {
-                if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
-                    || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
-                {
                     break;
                 }
             }
