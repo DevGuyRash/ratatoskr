@@ -214,3 +214,52 @@ async fn a_member_manages_its_conversation_from_the_command_line() {
     .await
     .unwrap();
 }
+
+/// §6.13. An overwritten winner and a loser are distinguishable even after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn register_writer_follows_each_write_after_restart() {
+    let mut daemon = Daemon::start().await;
+    let (_, up) = daemon.cli(&["up"], None).await;
+    let space = up["reply"]["result"]["solo"]["space"].clone();
+    let write = async |value: &str, expected: Value| {
+        let args =
+            json!({"space":space, "write":{"register":"plan","value":value,"if_seq":expected}});
+        let (_, response) = daemon
+            .cli(&["state", "write", "--args", &args.to_string()], None)
+            .await;
+        let reply = &response["reply"];
+        assert_eq!(reply["outcome"], "durably-queued", "{response}");
+        assert_eq!(reply["result"]["space"], space);
+        assert!(reply["result"]["entry"].is_string());
+        reply["result"].clone()
+    };
+    let result = async |daemon: &Daemon, receipt: &Value| {
+        tokio::time::timeout(support::WAIT, async {
+            loop {
+                let (_, response) = daemon
+                    .cli(&["state", "result", "--args", &receipt.to_string()], None)
+                    .await;
+                if response["reply"]["outcome"] != "durably-queued" {
+                    break response["reply"].clone();
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let base = write("base", Value::Null).await;
+    let seq = result(&daemon, &base).await["result"]["seq"].clone();
+    assert!(seq.is_number());
+    let winner = write("first", seq.clone()).await;
+    let won = result(&daemon, &winner).await;
+    assert_eq!(won["status"], "completed");
+    let loser = write("second", seq).await;
+    assert_ne!(winner, loser);
+    let replacement = write("last", Value::Null).await;
+    assert_eq!(result(&daemon, &replacement).await["status"], "completed");
+    daemon.restart().await;
+    daemon.cli(&["up"], None).await;
+    assert_eq!(result(&daemon, &winner).await, won);
+    assert_eq!(result(&daemon, &loser).await["outcome"], "cas-conflict");
+}
