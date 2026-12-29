@@ -369,6 +369,11 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Consent, wakes and mentions
 
+- **Held wake decisions** (§11.3). A message held before its first decision can keep its `wake-role-charges` row as long as the inbox entry survives, including after loss of authority, hiding or space closure.
+- **Future delivery stamps** (§11.3). A broker working with a sender can use up to an hour of future wake intervals at once within the accepted clock skew.
+- **Joined wake summaries** (§11.2). The sender’s summary can show `none` for a joined wake that a device admitted because it takes the minimum with the delivery annotation even when the receipt reports admission.
+- **Full loop detector** (§11.5). At 4,096 live edges a new incoming edge can fail dispatch with `overloaded` until capacity returns.
+
 - **Visibility of wake use** (PRD §11.2–5). A recipient checks the interval against signed space controls and counts the wakes it admits. The broker counts all recipients. A device cannot verify charges on other devices or deliveries the broker withheld. A device signs its admission decision once with the original receipt time. The sender learns only decisions that reach it. Transport timing may still reveal when a device was active.
 
 - **Joined wakes across versions** (PRD §11.5). When both peers select `wake.join`, the broker signs the decision for each recipient. Older brokers and messages stored before this change provide no proof of a join. A current device leaves those messages for the next briefing when the broker granted no separate wake. Older devices continue to receive ordinary deliveries and may still infer a join from timing.

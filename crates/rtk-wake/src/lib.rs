@@ -513,13 +513,14 @@ impl WakeBudget {
         }
     }
 
+    fn active_start(&self, now: Timestamp) -> Option<Timestamp> {
+        // A clock correction must not pin a full bucket in the future.
+        self.window_started
+            .filter(|&start| start <= now && now.saturating_since(start) < self.window)
+    }
+
     fn reset_if_expired(&mut self, now: Timestamp) {
-        let Some(started) = self.window_started else {
-            return;
-        };
-        if self.window.as_millis() > 0
-            && now.saturating_since(started).as_millis() >= self.window.as_millis()
-        {
+        if self.active_start(now).is_none() {
             self.used = 0;
             self.window_started = None;
         }
@@ -571,10 +572,15 @@ pub struct DispatchWindow {
 }
 
 impl DispatchWindow {
+    /// A counting interval is closed on either side of its clock range.
+    pub fn contains(self, now: Timestamp) -> bool {
+        self.start <= now && now < self.end
+    }
+
     fn current(prior: Option<&Self>, now: Timestamp, duration: DurationMs) -> Self {
         if let Some(mut window) = prior.copied() {
             window.realign(now, duration);
-            if now < window.end {
+            if window.contains(now) {
                 return window;
             }
         }
@@ -618,7 +624,7 @@ impl DispatchWindow {
     /// A signed edit changes the end of a live window, keeping its origin
     /// and usage. An interval that already closed cannot be revived.
     pub fn realign(&mut self, now: Timestamp, duration: DurationMs) {
-        if now < self.end {
+        if self.contains(now) {
             self.end = self.start.saturating_add(duration);
         }
     }
@@ -1888,7 +1894,7 @@ impl WakeHistory {
     pub fn realign(&mut self, at: Timestamp, duration: impl Fn(PrincipalId) -> DurationMs) {
         self.role_charges.retain(|sender, window| {
             window.realign(at, duration(*sender));
-            at < window.end
+            window.contains(at)
         });
     }
 
@@ -1907,13 +1913,7 @@ impl WakeHistory {
                     BudgetKey::Recipient(p) => (*p, false),
                     _ => return None,
                 };
-                let start = budget.window_started?;
-                (now.saturating_since(start) < budget.window).then_some((
-                    principal,
-                    sender,
-                    start,
-                    budget.used,
-                ))
+                Some((principal, sender, budget.active_start(now)?, budget.used))
             })
             .collect();
         Self {
@@ -1921,13 +1921,13 @@ impl WakeHistory {
             role_charges: budgets
                 .role_charges
                 .iter()
-                .filter(|(_, w)| now < w.end)
+                .filter(|(_, w)| w.contains(now))
                 .map(|(p, w)| (*p, *w))
                 .collect(),
             loan_charges: budgets
                 .loan_charges
                 .iter()
-                .filter(|(_, w)| now < w.end)
+                .filter(|(_, w)| w.contains(now))
                 .map(|(id, w)| (*id, *w))
                 .collect(),
             covering: coalescer.entries.clone(),

@@ -1036,7 +1036,7 @@ pub(crate) fn register_window(
         // A due request has no reservation left. Spend in the active interval
         // without extending it, or start a new one at this attempt.
         previous
-            .filter(|w| w.start() <= at && at < w.end())
+            .filter(|w| w.contains(at))
             .or_else(|| rtk_wake::DispatchWindow::select(at, at, signed, None))
     } else {
         // Anchor the signed minimum once. Starting it afresh on every shorter
