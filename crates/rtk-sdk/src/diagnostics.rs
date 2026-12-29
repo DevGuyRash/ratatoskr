@@ -248,14 +248,27 @@ impl Endpoint {
                         {
                             return Err(Outcome::NotFound.into());
                         }
+                        let outcome = crate::effect::disclosure_outcome(ctx, &intent.statement)?;
                         let (ledger, _) = crate::label_state::ledger(ctx.tx, record.space)?;
-                        let Some(entry) = ledger.entry(id) else {
-                            continue;
-                        };
-                        let detail = crate::ledger_retention::detail(ctx, record.space, id)?;
-                        found = Some(Item::Disclosure(DisclosureReport::from_entry(
-                            entry, detail,
-                        )));
+                        if let Some(entry) = ledger.entry(id) {
+                            if entry.intent() != &intent.statement {
+                                return Err(crate::store::corrupt("disclosure intent binding"));
+                            }
+                            let detail = crate::ledger_retention::detail(ctx, record.space, id)?;
+                            found = Some(Item::Disclosure(DisclosureReport::from_entry(
+                                entry, detail,
+                            )));
+                        } else if found.is_none() {
+                            // A sealed intent can arrive before the journaled attempt.
+                            found = Some(Item::Disclosure(DisclosureReport {
+                                state: outcome
+                                    .and_then(|o| o.statement.disclosure_state)
+                                    .unwrap_or(rtk_proto::DisclosureState::Possible),
+                                intent: intent.statement,
+                                destination: rtk_labels::DetailView::Reduced,
+                                revoked_at: None,
+                            }));
+                        }
                     }
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }

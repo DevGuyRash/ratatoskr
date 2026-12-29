@@ -2022,10 +2022,17 @@ pub(crate) fn seed_fork(
             let expiry = if manifest.host_operated {
                 None
             } else {
+                // Recheck the same retention interval against the journaled start time.
+                let start = ctx
+                    .disclosures
+                    .acknowledged
+                    .as_ref()
+                    .and_then(|events| events.front())
+                    .map_or(ctx.now, |(event, _)| event.record().statement.time);
                 manifest
                     .retention
                     .ceiling()
-                    .map(|ceiling| ctx.now.saturating_add(ceiling))
+                    .map(|ceiling| start.saturating_add(ceiling))
             };
             Some(disclose_locally(
                 ctx,

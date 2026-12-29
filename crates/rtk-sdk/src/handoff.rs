@@ -190,7 +190,8 @@ impl Endpoint {
                     rtk_proto::DisclosurePath::HostEnlistment(rtk_proto::HostService::Ingest),
                     &route.registration,
                 )?;
-                ctx.tx.put(HOST_WEBHOOK, route.registration.as_bytes(), &())?;
+                ctx.tx
+                    .put(HOST_WEBHOOK, route.registration.as_bytes(), &())?;
             }
             ctx.tx.put(ROUTE, route.registration.as_bytes(), &route)
         })
