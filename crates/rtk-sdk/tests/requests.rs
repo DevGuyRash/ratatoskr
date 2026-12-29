@@ -100,6 +100,7 @@ fn forged_result(
         retention_class: RetentionClass::default(),
         effect_class: None,
         idempotency_key: IdempotencyKey([key; 16]),
+        file_commitment: None,
         content_commitment: rtk_crypto::ContentCommitment([0; 32]),
         policy_generation: Generation(1),
         capability_ref: None,

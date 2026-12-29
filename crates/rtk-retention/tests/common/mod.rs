@@ -64,6 +64,7 @@ pub fn header(triggers: impl IntoIterator<Item = BurnTrigger>) -> PublicHeader {
             .unwrap(),
         effect_class: None,
         idempotency_key: IdempotencyKey([2; 16]),
+        file_commitment: None,
         content_commitment: ContentCommitment([7; 32]),
         policy_generation: Generation(1),
         capability_ref: None,

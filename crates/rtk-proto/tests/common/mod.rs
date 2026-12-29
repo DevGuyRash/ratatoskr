@@ -123,6 +123,7 @@ pub fn header(kind: Kind, op_class: OpClass) -> PublicHeader {
         retention_class: RetentionClass::default(),
         effect_class,
         idempotency_key: IdempotencyKey([13; 16]),
+        file_commitment: None,
         content_commitment: ContentCommitment([0; 32]),
         policy_generation: Generation(3),
         capability_ref: Some(CapabilityRef(vec![0xca, 0xfe])),

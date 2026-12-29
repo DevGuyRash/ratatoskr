@@ -2287,6 +2287,7 @@ pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> Signed
         retention_class: RetentionClass::default(),
         effect_class: spec.effect_class,
         idempotency_key: IdempotencyKey(spec.idempotency),
+        file_commitment: None,
         content_commitment: ContentCommitment(rtk_crypto::sha256(body)),
         policy_generation: spec.policy_generation,
         capability_ref: None,

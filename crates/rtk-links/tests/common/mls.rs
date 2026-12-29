@@ -144,6 +144,7 @@ impl Device {
                 retention_class: RetentionClass::default(),
                 effect_class: None,
                 idempotency_key: IdempotencyKey([4; 16]),
+                file_commitment: None,
                 content_commitment: ContentCommitment([0; 32]),
                 policy_generation: Generation(0),
                 capability_ref: None,

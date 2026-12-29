@@ -21,7 +21,7 @@
 //! # Public API
 //!
 //! - **Signing:** [`Statement`], [`Signed`], [`tagged_digest`], [`sign::classes`].
-//! - **Messages:** [`PublicHeader`] (exactly the 24 §6.3 fields; no reply, mention, locator,
+//! - **Messages:** [`PublicHeader`] (the §6.3 fields; no reply, mention, locator,
 //!   register-name, or secret field) and [`SignedHeader`]; [`SealedBody`] (the ten sealed fields,
 //!   encoded only as zeroizing padded plaintext) with [`Payload`] and the sealed reference types;
 //!   [`DeliveryAnnotation`] (broker-signed, separate from the header).
@@ -122,6 +122,7 @@ mod custodian;
 mod effect;
 pub mod endpoint_feeds;
 mod error;
+pub mod files;
 mod frame;
 mod header;
 mod identity;

@@ -54,6 +54,7 @@
 mod aead;
 mod effect;
 mod error;
+mod file;
 mod franking;
 mod hash;
 mod hpke;
@@ -80,6 +81,7 @@ mod x25519;
 pub use aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadKey, AeadNonce};
 pub use effect::{EffectKey, args_commitment, effect_id, ext_key};
 pub use error::CryptoError;
+pub use file::FileOpening;
 pub use franking::{
     BrokerFrankingKey, ContentCommitment, FrankingContext, FrankingKey, FrankingTag, broker_tag,
     commit, verify_broker_tag, verify_opening,
