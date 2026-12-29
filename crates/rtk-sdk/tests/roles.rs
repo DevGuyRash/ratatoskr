@@ -1024,9 +1024,18 @@ async fn a_roles_restrictions_bind_its_holders_and_what_they_issue() {
     let before = token(&t).await;
     let (request, _) = charge(&t, before.clone()).await;
     tool(&t, request).await.unwrap();
+    // Dispatch and applying the edit serialize at the endpoint. Both requests were
+    // accepted under the same authority, but only the first crosses the gate before it.
+    let (queued, _) = charge(&t, before.clone()).await;
+    t.bob.endpoint.dispatch(request).await.unwrap();
     let mut trainee = write("trainee", 0, &["call:join"], &[t.alice.principal]);
     trainee.constraints = BTreeSet::from([rtk_policy::Constraint::NoExternalEffects]);
     t.role(RoleMutation::Create, trainee.clone()).await;
+    let denied = t.bob.endpoint.dispatch(queued).await.err().expect("role tightened");
+    assert_eq!(denied.outcome(), Outcome::PolicyDenied);
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.denial(queued).await.unwrap() == Some(Outcome::PolicyDenied)
+    }).await;
     let held = t
         .bob
         .endpoint
