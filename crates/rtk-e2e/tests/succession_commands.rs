@@ -2175,6 +2175,18 @@ async fn fresh_journey(env: Env, loss: Loss) {
         let rights = completed(a.call::<ops::AuthorityGet>(&query).await).rights;
         assert!(!rights.iter().any(|r| r.as_str() == "invite"));
         assert!(rights.iter().any(|r| r.as_str() == "space:admin"));
+        let (_, reply) = a
+            .cli(
+                &["space", "successors", dest, "--name", &"ab".repeat(32)],
+                None,
+            )
+            .await;
+        assert_eq!(reply["reply"]["outcome"], "policy-denied", "{reply}");
+        assert!(
+            reply["reply"]["reason"].as_str().unwrap().contains("fresh"),
+            "{reply}"
+        );
+        assert_eq!(done(&a, &["space", "successors", dest]).await["successors"], json!([]));
     }
     // Once every agreed Add is complete, check the serving broker itself.
     // Stop the original device so a duplicate session cannot explain a refusal.
