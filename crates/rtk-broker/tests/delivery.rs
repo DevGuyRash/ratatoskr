@@ -1321,7 +1321,7 @@ fn burn_of(by: &Identity, space: rtk_types::SpaceId, accepted: &SendAccepted) ->
                     header_digest: accepted.annotation.statement.header_digest,
                 },
                 requester: by.device,
-                requested_at: now(),
+                requested_at: accepted.annotation.statement.delivered_at,
             },
             &by.key,
         )

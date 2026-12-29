@@ -184,11 +184,19 @@ impl FileRead {
         message: rtk_types::MessageRef,
         get: crate::blob::BlobGet,
     ) -> BrokerResult<Self> {
+        if message.space != get.space || key.space != get.space {
+            return Err(BrokerError::not_found());
+        }
+        // Space is already authenticated in get. Encode the position in
+        // fixed width so the transfer operator cannot infer its magnitude.
+        let mut reference = [0; 40];
+        reference[..8].copy_from_slice(&message.seq.0.to_be_bytes());
+        reference[8..].copy_from_slice(message.header_digest.as_bytes());
         let proof = rtk_crypto::hpke_seal(
             &key.public,
             Self::INFO,
             &crate::wire::encode(&(key, device, get))?,
-            &crate::wire::encode(&message)?,
+            &reference,
         )?;
         Ok(Self { get, key, proof })
     }
@@ -204,7 +212,7 @@ impl FileRead {
         let period = slot(self.key.starts);
         if self.key.starts > now
             || now >= self.key.retirement()
-            || self.proof.ciphertext.len() > 128
+            || self.proof.ciphertext.len() != 40 + 16
         {
             return Err(BrokerError::not_found());
         }
@@ -218,10 +226,19 @@ impl FileRead {
             &crate::wire::encode(&(self.key, device, self.get))?,
             &self.proof,
         )?;
-        let message: rtk_types::MessageRef = crate::wire::decode(&bytes)?;
-        if message.space != self.get.space || message.seq.0 == 0 {
+        let (position, digest) = bytes
+            .split_at_checked(8)
+            .ok_or_else(BrokerError::not_found)?;
+        let seq = u64::from_be_bytes(position.try_into().map_err(|_| BrokerError::not_found())?);
+        if seq == 0 {
             return Err(BrokerError::not_found());
         }
-        Ok(message)
+        Ok(rtk_types::MessageRef {
+            space: self.get.space,
+            seq: rtk_types::Seq(seq),
+            header_digest: rtk_types::HeaderDigest::from_bytes(
+                digest.try_into().map_err(|_| BrokerError::not_found())?,
+            ),
+        })
     }
 }
