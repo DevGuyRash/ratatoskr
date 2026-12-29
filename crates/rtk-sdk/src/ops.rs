@@ -1090,12 +1090,25 @@ pub(crate) fn apply_sequenced(
                 && held.header.statement.kind == Kind::Text
                 && target.seq < message.seq
             {
-                held.superseded_by = Some(
-                    held.superseded_by
-                        .map_or(message.seq, |s| s.max(message.seq)),
-                );
+                // Concurrent edits can name any earlier version. Append to the
+                // sequenced tail, keeping the signed target in the body (§6.10).
+                let root = edit_root(ctx.tx, *target)?;
+                let key = seq_key(record.space, root);
+                if let Some(tail) = ctx.tx.get::<Seq>(EDIT_TAIL, &key)? {
+                    if tail >= message.seq {
+                        return Ok(None);
+                    }
+                    held =
+                        ctx.tx
+                            .require(kind::MESSAGE, &seq_key(record.space, tail), "edit tail")?;
+                }
+                let previous = held.reference().seq;
+                held.superseded_by = Some(message.seq);
                 ctx.tx
-                    .put(kind::MESSAGE, &seq_key(target.space, target.seq), &held)?;
+                    .put(kind::MESSAGE, &seq_key(record.space, previous), &held)?;
+                ctx.tx
+                    .put(EDIT_ROOT, &seq_key(record.space, message.seq), &root)?;
+                ctx.tx.put(EDIT_TAIL, &key, &message.seq)?;
             }
         }
         Payload::Interrupt(payload) if !history_only => {
@@ -1510,6 +1523,15 @@ fn chain_of(tx: &Tx<'_>, message: MessageRef) -> Result<rtk_wake::ReplyDepth> {
             verified: false,
         }),
     }
+}
+
+const EDIT_ROOT: &str = "edit-root";
+const EDIT_TAIL: &str = "edit-tail";
+
+fn edit_root(tx: &Tx<'_>, message: MessageRef) -> Result<Seq> {
+    Ok(tx
+        .get(EDIT_ROOT, &seq_key(message.space, message.seq))?
+        .unwrap_or(message.seq))
 }
 
 /// The message at `seq` and the edits that replaced it, oldest first.
@@ -3531,6 +3553,17 @@ const MAX_EDIT_CHAIN: usize = 10_000;
 /// chain). None when no later version is valid.
 fn latest_version(ctx: &Ctx<'_>, held: &receive::MessageRecord) -> Result<Option<MessageRef>> {
     let space = held.reference().space;
+    if held.superseded_by.is_none() {
+        return Ok(None);
+    }
+    let root = edit_root(ctx.tx, held.reference())?;
+    if let Some(seq) = ctx.tx.get::<Seq>(EDIT_TAIL, &seq_key(space, root))?
+        && let Some(tail) = receive::message(ctx.tx, space, seq)?
+        && tail.has_content()
+        && crate::dispatch::retention_gate(ctx, tail.reference())?.is_ok()
+    {
+        return Ok(Some(tail.reference()));
+    }
     let mut latest = None;
     let mut next = held.superseded_by;
     for _ in 0..MAX_EDIT_CHAIN {
