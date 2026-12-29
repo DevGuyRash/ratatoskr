@@ -441,6 +441,33 @@ fn canonical_artifacts_preserve_record_version_refusals() {
 }
 
 #[test]
+fn join_preserves_an_unlisted_ticket_origin_refusal() {
+    assert!(
+        rtk_api::OperationId::Join
+            .spec()
+            .allows(&rtk_types::Outcome::TargetMismatch)
+    );
+}
+
+#[test]
+fn resolving_a_handle_reports_a_name_whose_proof_fails() {
+    assert!(
+        rtk_api::OperationId::HandleResolve
+            .spec()
+            .allows(&rtk_types::Outcome::SignatureInvalid)
+    );
+}
+
+#[test]
+fn confirm_reports_an_unsupported_secret_recipient() {
+    assert!(
+        rtk_api::OperationId::Confirm
+            .spec()
+            .allows(&rtk_types::Outcome::UnsupportedForRecipient)
+    );
+}
+
+#[test]
 fn decoder_locates_bad_arguments_without_printing_values() {
     let spec = ops::MessageSearch::spec();
     assert_eq!(

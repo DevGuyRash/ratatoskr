@@ -217,9 +217,10 @@ fn rotation(s: &Sample) -> KeyRotation {
     let next = key(14, KeyClass::Device);
     KeyRotation {
         rotation: rtk_identity::DeviceKeyRotation::sign(
+            s.principal,
             s.device,
             &s.device_key,
-            next.verifying_key(),
+            &next,
             s.at,
         )
         .unwrap(),
@@ -322,6 +323,7 @@ fn records_and_frames_written_before_a_field_decode_byte_for_byte() {
     .unwrap();
     let validation = Signed::sign(
         rtk_broker::identity_admission::ValidatedAdmission {
+            home_nonce: None,
             certificate: s.certificate.clone(),
             permission,
         },

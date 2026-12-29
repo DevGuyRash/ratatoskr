@@ -528,8 +528,14 @@ fn admission() -> rtk_identity::AdmissionRequest {
     let candidate_cert = certificate(candidate, key.verifying_key());
     let signed_candidate = Signed::sign(candidate_cert.clone(), &first_key).unwrap();
     let mut candidate_set = set.clone();
+    let evidence = rtk_identity::DeviceProof::direct(&signed_candidate, &key).unwrap();
     candidate_set
-        .admit_certificate(signed_candidate.clone(), &first_key.verifying_key(), now())
+        .admit_certificate(
+            signed_candidate.clone(),
+            &first_key.verifying_key(),
+            &evidence,
+            now(),
+        )
         .unwrap();
     let package = KeyPackageRef([3; 32]);
     let consent = rtk_identity::sign_join_consent(

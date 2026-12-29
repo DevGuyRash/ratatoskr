@@ -15,6 +15,7 @@ rtk-env = { workspace = true }
 rtk-proto = { workspace = true }
 rtk-store = { workspace = true }
 serde = { workspace = true }
+tokio = { workspace = true }
 tokio-postgres = { workspace = true }
 deadpool-postgres = { workspace = true }
 
@@ -25,7 +26,6 @@ workspace = true
 rtk-store = { workspace = true, features = ["object-journal"] }
 reqwest = { workspace = true }
 http = { workspace = true }
-tokio = { workspace = true }
 rtk-testkit = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
