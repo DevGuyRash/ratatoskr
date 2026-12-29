@@ -286,6 +286,18 @@ async fn a_mention_its_target_refuses_is_reported_with_the_uniform_result() {
             == vec![(t.bob.principal, MentionResult::Unresolved)]
     })
     .await;
+    let mut attempt = wake(t.space, t.thread, t.bob.principal);
+    attempt.mentions.push(rtk_proto::Mention {
+        target: rtk_proto::MentionTarget::Principal(t.bob.principal),
+        start: 0,
+        end: 4,
+    });
+    let blocked = t.alice_sends(attempt).await;
+    assert_eq!(
+        t.bob.endpoint.dispatch(blocked).await.unwrap().level,
+        WakeLevel::None,
+        "ordinary wake consent cannot override a refused mention"
+    );
     let stranger = PrincipalId::from_bytes([0x42; 16]);
     let (_, results) = t
         .alice
