@@ -1497,3 +1497,30 @@ fn scan_image(path: &std::path::Path) -> std::path::PathBuf {
     std::fs::write(&text, scan).unwrap();
     text
 }
+
+/// §7.7. No age policy or queued content is needed to request an exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checkpoint_asks_the_other_daemon_for_a_comparison() {
+    let pair = pair().await;
+    pair.bob_joins().await;
+    let request = serde_json::to_string(&CheckpointRequest { space: pair.space }).unwrap();
+    let (status, output) = pair
+        .alice
+        .cli_human(&["checkpoint", "--args", &request])
+        .await;
+    assert!(status.success(), "{output}");
+    assert!(output.contains("Safety number "));
+    for (viewer, peer) in [
+        (&pair.alice, pair.people[1].1),
+        (&pair.bob, pair.people[0].1),
+    ] {
+        until("both devices received a signed peer view", || async {
+            pair.view(viewer)
+                .await
+                .member_classes
+                .iter()
+                .any(|row| row.device == peer && row.comparison == Some(VerificationView::Verified))
+        })
+        .await;
+    }
+}
