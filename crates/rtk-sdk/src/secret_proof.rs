@@ -502,11 +502,12 @@ fn heard(ctx: &Ctx<'_>, space: SpaceId, proof: &Signed<Proof>, at: Timestamp) ->
 }
 
 /// Pass on the maker's latest word. Only an end goes without the right to share.
-fn send(ctx: &mut Ctx<'_>, key: &[u8], mut route: Route) -> Result<Option<OutboxId>> {
-    let proof = ctx
-        .tx
-        .get::<Signed<Proof>>(LAST, &route.subject)?
-        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
+fn send(
+    ctx: &mut Ctx<'_>,
+    key: &[u8],
+    mut route: Route,
+    proof: Signed<Proof>,
+) -> Result<Option<OutboxId>> {
     let digest = rtk_proto::tagged_digest("ratatoskr.secret.proof-sent", &proof)?;
     if route.sent == Some(digest)
         && let Some(last) = route.last
@@ -564,17 +565,16 @@ pub(crate) fn carry(
     };
     ctx.tx.put(ROUTE, &key, &route)?;
     speak(ctx)?;
-    let recent = ctx
-        .tx
-        .get::<Signed<Proof>>(LAST, &subject)?
-        .is_some_and(|proof| {
-            let as_of = proof.statement.as_of;
-            as_of.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS)
-        });
-    if recent {
-        send(ctx, &key, route)?;
+    if let Some(proof) = ctx.tx.get::<Signed<Proof>>(LAST, &subject)?
+        && proof
+            .statement
+            .as_of
+            .is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS)
+    {
+        send(ctx, &key, route, proof)?;
+        return Ok(true);
     }
-    Ok(recent)
+    Ok(false)
 }
 
 /// Whether this device forwarded the gift that its own `message` gave into `space`.
@@ -659,14 +659,20 @@ fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
 /// Pass on to the recipients what their makers said last: only the ends, or only the rest.
 fn pass_on(ctx: &mut Ctx<'_>, ends: bool) -> Result<Vec<OutboxId>> {
     let mut sent = Vec::new();
-    for (key, route) in ctx.tx.scan::<Route>(ROUTE, &[])? {
-        let last = ctx.tx.get::<Signed<Proof>>(LAST, &route.subject)?;
-        let there = crate::space::find(ctx.tx, route.space)?.is_some_and(|s| s.is_operational());
-        if there && last.is_some_and(|proof| proof.statement.end.is_some() == ends) {
-            let word = apart(ctx, |ctx| send(ctx, &key, route))?;
-            sent.extend(word.flatten());
+    // Snapshot only keys. Decode the route, proof and destination in the same
+    // savepoint as the send so an unreadable record holds back only its own word.
+    ctx.recover_records(ROUTE, |ctx, key| {
+        let Some(route) = ctx.tx.get::<Route>(ROUTE, key)? else {
+            return Ok(());
+        };
+        if let Some(proof) = ctx.tx.get::<Signed<Proof>>(LAST, &route.subject)?
+            && proof.statement.end.is_some() == ends
+            && crate::space::find(ctx.tx, route.space)?.is_some_and(|s| s.is_operational())
+        {
+            sent.extend(send(ctx, key, route, proof)?);
         }
-    }
+        Ok(())
+    })?;
     Ok(sent)
 }
 
