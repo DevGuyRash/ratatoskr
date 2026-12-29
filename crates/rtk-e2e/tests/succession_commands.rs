@@ -4,6 +4,8 @@
 mod common;
 #[path = "support/dropbox.rs"]
 mod dropbox;
+#[path = "../../rtk-broker/tests/support/live_links.rs"]
+mod live_links;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 #[path = "support/replacement.rs"]
@@ -2367,4 +2369,136 @@ async fn fresh_journey(env: Env, loss: Loss) {
         .await
         .close()
         .await;
+    if different {
+        drop(b.process.take());
+        let broker = rtk_proto::BrokerId::from_bytes(
+            data_encoding::HEXLOWER
+                .decode(id.as_bytes())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        fresh_landing(&env, addr, broker, &member, dest.parse().unwrap(), last).await;
+    }
+}
+
+/// §13.5, §18.4. The original server's position limits have no meaning
+/// in the new group. Check the receiver’s landing acknowledgment directly
+/// against the broker after both daemons stop.
+async fn fresh_landing(
+    env: &Env,
+    addr: std::net::SocketAddr,
+    broker: rtk_proto::BrokerId,
+    member: &common::Identity,
+    space: rtk_types::SpaceId,
+    old_end: rtk_types::Seq,
+) {
+    use rtk_links::{LinkLevel, deposits::*, dropbox, endpoint};
+    use rtk_proto::Signed;
+    let mut client =
+        common::Client::connect_offering(addr, &env.ca, member, &["link.l1".parse().unwrap()])
+            .await;
+    let journal =
+        rtk_store::SqliteJournalStore::open(env.path(&common::Stores::main(env).evidence)).unwrap();
+    let (creation, declaration, fragment) =
+        live_links::make_box(&journal, space, member, broker, false).await;
+    let link: rtk_types::LinkId = live_links::call(
+        &mut client,
+        LinkLevel::L1,
+        endpoint::CREATE,
+        rtk_codec::to_vec(&creation).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(link, declaration.link);
+    let https = common::Https::new(addr, &env.ca);
+    let url = live_links::url(link);
+    let served = https.request("GET", &url, Vec::new(), &[]).await;
+    let cert = &member.certificate.statement;
+    let opened = dropbox::open_box(&served.body, &fragment, None, cert, link).unwrap();
+    let post = opened.seal_external(b"first deposit").unwrap().ciphertext;
+    let bearer = opened.credential.expose_for_redemption();
+    let authorization = ("authorization", format!("Bearer {}", bearer.as_str()));
+    let poster =
+        tokio::spawn(async move { https.request("POST", &url, post, &[authorization]).await });
+    async fn signed<
+        T: rtk_proto::Statement + serde::Serialize,
+        R: serde::de::DeserializeOwned + serde::Serialize,
+    >(
+        client: &mut common::Client,
+        member: &common::Identity,
+        op: &str,
+        request: T,
+    ) -> R {
+        let body = rtk_codec::to_vec(&Signed::sign(request, &member.key).unwrap()).unwrap();
+        live_links::call(client, LinkLevel::L1, op, body)
+            .await
+            .unwrap()
+    }
+    let head = tokio::time::timeout(support::WAIT, async {
+        loop {
+            let mut heads: Vec<DepositHead> =
+                signed(&mut client, member, POLL, DepositPoll { space }).await;
+            if let Some(head) = heads.pop() {
+                break head;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let task: DepositTask = signed(
+        &mut client,
+        member,
+        FETCH,
+        DepositFetch {
+            space,
+            link,
+            task: head.id,
+        },
+    )
+    .await;
+    let acceptance = Signed::sign(
+        dropbox::DepositAcceptance::of(&task.deposit, cert).unwrap(),
+        &member.key,
+    )
+    .unwrap();
+    let result: DepositResult = signed(
+        &mut client,
+        member,
+        ACCEPT,
+        DepositAccept {
+            space,
+            link,
+            task: head.id,
+            acceptance,
+        },
+    )
+    .await;
+    assert!(matches!(result, DepositResult::Redeemed { .. }));
+    let spec = common::Spec {
+        kind: rtk_types::Kind::External,
+        request: task.request(),
+        ..common::Spec::text()
+    };
+    // This group was opened at epoch zero and had just one Add.
+    let message = common::message(member, space, 1, &spec, b"first deposit");
+    let accepted: rtk_proto::SendAccepted =
+        common::open_or_refusal(&client.call(&message).await).unwrap();
+    assert!(accepted.annotation.statement.seq < old_end);
+    let (): () = signed(
+        &mut client,
+        member,
+        LANDED,
+        DepositLanded {
+            space,
+            link,
+            task: head.id,
+            header: message.header,
+            annotation: accepted.annotation,
+        },
+    )
+    .await;
+    assert_eq!(poster.await.unwrap().status, 200);
+    client.close().await;
 }
