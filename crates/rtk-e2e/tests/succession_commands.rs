@@ -350,6 +350,14 @@ async fn journey(env: Env) {
     assert_eq!(fetched["complete"], true);
     succession::send_once(&b, space, "back").await;
     receives(&a, "back").await;
+    // Stop cleanly with a live replacement session, then use it again
+    // before the server itself restarts.
+    let process = b.process.as_mut().unwrap();
+    process.signal(nix::sys::signal::Signal::SIGTERM);
+    assert!(process.wait().await.success());
+    b.restart().await;
+    succession::send_once(&a, space, "after daemon restart").await;
+    receives(&b, "after daemon restart").await;
     drop(new);
     let (new, _, mode) = Process::broker(&replacement, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");

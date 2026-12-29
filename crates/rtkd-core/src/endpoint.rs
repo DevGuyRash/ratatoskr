@@ -1517,7 +1517,12 @@ impl EndpointRuntime {
                 () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {},
             }
         }
-        drop(workers);
+        // A maintenance task can still hold the client across an await.
+        // Release those references before retiring the live sessions.
+        for worker in workers {
+            worker.abort();
+            let _ = worker.await;
+        }
         let clients = std::mem::take(&mut *self.successors.lock().await);
         for client in clients.into_values() {
             match Arc::try_unwrap(client) {
