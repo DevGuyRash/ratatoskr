@@ -10,7 +10,7 @@ use rtk_crypto::{ComputePool, VerifyingKey};
 use rtk_env::Clock;
 use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
 use rtk_proto::{BrokerId, Scope};
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{CapabilityId, DurationMs, Timestamp};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -398,8 +398,20 @@ where
             tracker.clone(),
         );
         let start = self.clock.now();
+        // A replay can commit both sides of a raised then lowered floor.
+        // Keep the original cut through interrupted replay and retries.
+        let recovery = crate::wire::state_key("file-restore-cut", b"");
+        let authority = rtk_store::JournalKind::Authority;
+        let pending = journals
+            .primary
+            .state(authority, Scope::Deployment, recovery)
+            .await?;
         let mut backups = std::collections::BTreeMap::new();
-        if self.restored {
+        let mut file_start = self.file_fence.unwrap_or(start);
+        if let Some(bytes) = pending {
+            (file_start, backups) = decode(&bytes)?;
+            self.restored = true;
+        } else if self.restored {
             for (_, scope) in journals.registry().await? {
                 if let rtk_proto::Scope::Space(space) = scope {
                     let changes: rtk_retention::policy::AttachmentFloors = journals
@@ -413,6 +425,17 @@ where
                     backups.insert(space, changes.checkpoint());
                 }
             }
+            let mut tx = journals
+                .primary
+                .begin_apply(authority, Scope::Deployment, None)
+                .await?;
+            if let Some(bytes) = tx.get(recovery).await? {
+                (file_start, backups) = decode(&bytes)?;
+            } else {
+                tx.put(recovery, crate::wire::encode(&(file_start, &backups))?)
+                    .await?;
+            }
+            tx.commit().await?;
         }
         let mut report = journals
             .restore(
@@ -448,13 +471,14 @@ where
         let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"), &self.keys);
         if self.restored && report.mode == ServingMode::Serving {
             report.files = blobs
-                .reconcile(
-                    &journals.primary,
-                    backups,
-                    self.file_fence.unwrap_or(start),
-                    self.clock.now(),
-                )
+                .reconcile(&journals.primary, backups, file_start, self.clock.now())
                 .await?;
+            let mut tx = journals
+                .primary
+                .begin_apply(authority, Scope::Deployment, None)
+                .await?;
+            tx.delete(recovery).await?;
+            tx.commit().await?;
             tracing::warn!(withheld=report.files.withheld, missing=report.files.missing, deferred_until=?report.files.deferred_until,"restore gap in file uses");
         }
         let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(

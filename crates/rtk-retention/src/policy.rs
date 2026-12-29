@@ -252,6 +252,21 @@ impl AttachmentFloors {
         self.limits(sent, class.floor(), class.ceiling(), deadline, true)
     }
 
+    /// A restore deferral has a fixed minimum independent of C. Later
+    /// holds only apply while preservation is still outstanding (§19).
+    pub fn recovery_end(&self, start: Timestamp, until: Timestamp) -> Timestamp {
+        let mut due = until;
+        for (&at, changes) in self.0.range(start..) {
+            if at >= due {
+                break;
+            }
+            for &(floor, _) in changes {
+                due = until.max(at).max(start.saturating_add(floor));
+            }
+        }
+        due
+    }
+
     /// Introductions follow their own timer and live holds, independently
     /// of the maximum age of messages.
     pub fn introduction_lifetime(

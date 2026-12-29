@@ -177,7 +177,7 @@ async fn read_optional(path: &Path) -> BrokerResult<Option<Vec<u8>>> {
 #[derive(Default, Serialize, Deserialize)]
 struct Binding {
     uses: Vec<Use>,
-    recovery: Option<Timestamp>,
+    recovery: Option<(Timestamp, Timestamp)>,
     retired: Option<Timestamp>,
 }
 
@@ -197,7 +197,11 @@ impl Use {
 
 impl Binding {
     fn lifetime(&self, changes: &AttachmentFloors) -> (Timestamp, Timestamp) {
-        let recovery = self.recovery.unwrap_or_default();
+        let recovery = self
+            .recovery
+            .map_or_else(Timestamp::default, |(start, until)| {
+                changes.recovery_end(start, until)
+            });
         self.uses
             .iter()
             .map(|u| u.lifetime(changes))
@@ -208,14 +212,24 @@ impl Binding {
 }
 
 impl BlobStore {
-    fn protect(&self, space: SpaceId, blob: &BlobName, binding: &Binding) -> BrokerResult<Vec<u8>> {
+    fn protect(
+        &self,
+        space: SpaceId,
+        blob: rtk_proto::DedupKey,
+        binding: &Binding,
+    ) -> BrokerResult<Vec<u8>> {
         let nonce = rtk_crypto::AeadNonce::random(&mut rtk_crypto::OsRng);
         let bytes = zeroize::Zeroizing::new(encode(binding)?);
         let sealed = self.key.seal(&nonce, &encode(&(space, blob))?, &bytes)?;
-        Ok(encode(&(nonce.0, sealed))?)
+        encode(&(nonce.0, sealed))
     }
 
-    fn binding(&self, space: SpaceId, blob: &BlobName, bytes: &[u8]) -> BrokerResult<Binding> {
+    fn binding(
+        &self,
+        space: SpaceId,
+        blob: rtk_proto::DedupKey,
+        bytes: &[u8],
+    ) -> BrokerResult<Binding> {
         let (nonce, sealed): ([u8; 12], Vec<u8>) = decode(bytes)?;
         let bytes = self.key.open(
             &rtk_crypto::AeadNonce(nonce),
@@ -229,6 +243,48 @@ impl BlobStore {
 fn binding_key(blob: &BlobName) -> rtk_proto::DedupKey {
     state_key("blob-uses", blob)
 }
+// Inventory tracks expected directories, never the messages using them.
+// A reader who knows a reference can recognize its hash. Combining both sets
+// catches an absent directory and an unknown surviving upload alike.
+type Inventory = std::collections::BTreeSet<[u8; 32]>;
+fn inventory_key() -> rtk_proto::DedupKey {
+    state_key("file-inventory", b"")
+}
+fn inventory(bytes: Option<Vec<u8>>) -> BrokerResult<Inventory> {
+    Ok(bytes
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+async fn listed(tx: &mut impl ApplyTxn, blob: &BlobName) -> BrokerResult<bool> {
+    Ok(inventory(
+        tx.get_sequenced(StateTable::Registers, inventory_key())
+            .await?,
+    )?
+    .contains(&binding_key(blob).0))
+}
+
+impl BlobStore {
+    async fn surviving(
+        &self,
+        space: SpaceId,
+        expected: Option<Vec<u8>>,
+    ) -> BrokerResult<std::collections::BTreeMap<[u8; 32], Option<BlobName>>> {
+        let mut files = std::collections::BTreeMap::new();
+        for id in inventory(expected)? {
+            files.insert(id, None);
+        }
+        for dir in entries(&self.dir.join(hex(space.as_bytes()))).await? {
+            if let Some(blob) = directory_id::<32>(&dir) {
+                files.insert(binding_key(&blob).0, Some(blob));
+            }
+        }
+        Ok(files)
+    }
+}
+
 pub(crate) fn floors_key() -> rtk_proto::DedupKey {
     state_key("timed-blob-floors", b"")
 }
@@ -421,6 +477,15 @@ impl BlobStore {
         tokio::fs::create_dir_all(&dir).await.map_err(io)?;
         match self.owner(put.space, &put.blob).await? {
             None => {
+                let mut expected = inventory(
+                    tx.get_sequenced(StateTable::Registers, inventory_key())
+                        .await?,
+                )?;
+                if !expected.insert(binding_key(&put.blob).0) {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
+                tx.put_sequenced(StateTable::Registers, inventory_key(), encode(&expected)?)
+                    .await?;
                 if let Some(cards) = &put.cards {
                     write_atomic(&dir.join(CARDS), &encode(cards)?).await?;
                 }
@@ -439,7 +504,10 @@ impl BlobStore {
                     .as_deref()
                     .map(decode::<CardPackage>)
                     .transpose()?;
-                if cards != put.cards || !upload_open(&dir, now).await? {
+                if !listed(&mut tx, &put.blob).await?
+                    || cards != put.cards
+                    || !upload_open(&dir, now).await?
+                {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }
             }
@@ -488,13 +556,6 @@ impl BlobStore {
         if seal.chunks == 0 || seal.chunks > max_chunks {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
-        if let Some(chunks) = self.sealed(seal.space, &seal.blob).await? {
-            return if chunks == seal.chunks {
-                Ok(())
-            } else {
-                Err(BrokerError::refused(Outcome::CasConflict))
-            };
-        }
         let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
         for index in 0..seal.chunks {
             let Some(chunk) = read_optional(&dir.join(index.to_string())).await? else {
@@ -514,6 +575,7 @@ impl BlobStore {
             .get_sequenced(StateTable::Registers, binding_key(&seal.blob))
             .await?
             .is_some()
+            || !listed(&mut tx, &seal.blob).await?
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -587,7 +649,7 @@ impl BlobStore {
             let key = binding_key(blob);
             let mut binding = match tx.get(StateTable::Registers, key).await? {
                 Some(bytes) => {
-                    let existing = self.binding(space, blob, &bytes)?;
+                    let existing = self.binding(space, key, &bytes)?;
                     let mut allowed = false;
                     for prior in &existing.uses {
                         let Some(source) = prior.message else {
@@ -619,7 +681,9 @@ impl BlobStore {
                     existing
                 }
                 None => {
-                    if self.owner(space, blob).await? != Some(header.sender_device)
+                    if !inventory(tx.get(StateTable::Registers, inventory_key()).await?)?
+                        .contains(&key.0)
+                        || self.owner(space, blob).await? != Some(header.sender_device)
                         || !upload_open(&dir, sent).await?
                         || upload_lifetime(&dir, &changes, original, false).await?.0 <= sent
                     {
@@ -637,7 +701,7 @@ impl BlobStore {
             tx.put(
                 StateTable::Registers,
                 key,
-                self.protect(space, blob, &binding)?,
+                self.protect(space, key, &binding)?,
             )
             .await?;
         }
@@ -666,6 +730,7 @@ impl BlobStore {
             .get_sequenced(StateTable::Registers, binding_key(&get.blob))
             .await?
             .is_some()
+            || !listed(tx, &get.blob).await?
             || !upload_open(&dir, now).await?
         {
             return Err(BrokerError::not_found());
@@ -708,7 +773,7 @@ impl BlobStore {
             .get(StateTable::Registers, binding_key(&get.blob))
             .await?
             .ok_or_else(BrokerError::not_found)?;
-        let binding = self.binding(get.space, &get.blob, &bytes)?;
+        let binding = self.binding(get.space, binding_key(&get.blob), &bytes)?;
         let usage = binding
             .uses
             .iter()
@@ -763,6 +828,7 @@ impl BlobStore {
             .get_sequenced(StateTable::Registers, binding_key(&expire.blob))
             .await?
             .is_some()
+            || !listed(tx, &expire.blob).await?
             || introduction != expire.introduction
             || (introduction && previous != Some(expire.until))
         {
@@ -894,7 +960,7 @@ impl BlobStore {
         let dir = self.path(space, blob);
         let (original, introduction) = deadline(&dir).await?;
         let (end, floor) = if let Some(bytes) = binding {
-            let mut bound = self.binding(space, blob, &bytes)?;
+            let mut bound = self.binding(space, key, &bytes)?;
             let changed = bound.settle(&mut tx, &changes, now).await?;
             let (end, floor) = bound.lifetime(&changes);
             if end > now {
@@ -909,7 +975,7 @@ impl BlobStore {
                     tx.put_sequenced(
                         StateTable::Registers,
                         key,
-                        self.protect(space, blob, &bound)?,
+                        self.protect(space, key, &bound)?,
                     )
                     .await?;
                     tx.commit().await?;
@@ -917,6 +983,16 @@ impl BlobStore {
                 return Ok(());
             }
             (bound.retired.unwrap_or(end), floor)
+        } else if !listed(&mut tx, blob).await? {
+            let (start, until): (Timestamp, Timestamp) = tx
+                .get_sequenced(StateTable::Registers, recovery_key())
+                .await?
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default();
+            let due = changes.recovery_end(start, until);
+            (due, due)
         } else {
             upload_lifetime(&dir, &changes, original, introduction).await?
         };
@@ -929,6 +1005,14 @@ impl BlobStore {
         journals.require_serving()?;
         // A durable empty binding permanently retires this reference. A
         // crash before unlink leaves its directory for the next sweep.
+        let mut expected = inventory(
+            tx.get_sequenced(StateTable::Registers, inventory_key())
+                .await?,
+        )?;
+        if expected.remove(&key.0) {
+            tx.put_sequenced(StateTable::Registers, inventory_key(), encode(&expected)?)
+                .await?;
+        }
         let retired = Binding {
             retired: Some(end.min(now)),
             ..Default::default()
@@ -936,7 +1020,7 @@ impl BlobStore {
         tx.put_sequenced(
             StateTable::Registers,
             key,
-            self.protect(space, blob, &retired)?,
+            self.protect(space, key, &retired)?,
         )
         .await?;
         tx.commit().await?;
@@ -971,6 +1055,13 @@ pub(crate) fn burned_at(seq: rtk_types::Seq) -> rtk_proto::DedupKey {
 }
 
 impl Binding {
+    fn withhold(&mut self, now: Timestamp) {
+        for usage in &mut self.uses {
+            usage.message = None;
+            usage.end = Some(usage.end.map_or(now, |at| at.min(now)));
+        }
+    }
+
     /// Forget the message as soon as only a preservation duty remains.
     /// A later policy change must apply to outstanding duties only.
     async fn settle(
@@ -1055,16 +1146,20 @@ impl BlobStore {
                 .transpose()?
                 .unwrap_or_default();
             let until = start.saturating_add(changes.peak_since(checkpoint));
-            let prior: Timestamp = tx
+            let prior: (Timestamp, Timestamp) = tx
                 .get_sequenced(StateTable::Registers, recovery_key())
                 .await?
                 .as_deref()
                 .map(decode)
                 .transpose()?
                 .unwrap_or_default();
-            let until = prior.max(until);
-            tx.put_sequenced(StateTable::Registers, recovery_key(), encode(&until)?)
-                .await?;
+            let until = changes.recovery_end(prior.0, prior.1).max(until);
+            tx.put_sequenced(
+                StateTable::Registers,
+                recovery_key(),
+                encode(&(start, until))?,
+            )
+            .await?;
             let key = crate::read_claim::restore_key();
             let epoch: u64 = tx
                 .get_sequenced(StateTable::Registers, key)
@@ -1078,35 +1173,40 @@ impl BlobStore {
                 .ok_or(BrokerError::Failed("restore epoch overflow"))?;
             tx.put_sequenced(StateTable::Registers, key, encode(&epoch)?)
                 .await?;
-            for dir in entries(&self.dir.join(hex(space.as_bytes()))).await? {
-                let Some(blob) = directory_id(&dir) else {
-                    continue;
-                };
-                let key = binding_key(&blob);
+            let expected = tx
+                .get_sequenced(StateTable::Registers, inventory_key())
+                .await?;
+            let surviving = self.surviving(space, expected).await?;
+            let updated: Inventory = surviving.keys().copied().collect();
+            tx.put_sequenced(StateTable::Registers, inventory_key(), encode(&updated)?)
+                .await?;
+            for (id, blob) in surviving {
+                let key = rtk_proto::DedupKey(id);
                 let mut binding =
                     if let Some(bytes) = tx.get_sequenced(StateTable::Registers, key).await? {
-                        self.binding(space, &blob, &bytes)?
+                        self.binding(space, key, &bytes)?
                     } else {
                         Binding::default()
                     };
                 binding.settle(&mut tx, &changes, now).await?;
-                let complete = self.complete(space, &blob).await?;
-                if !complete && !binding.uses.is_empty() {
+                let missing = match blob {
+                    None => true,
+                    Some(blob) => !binding.uses.is_empty() && !self.complete(space, &blob).await?,
+                };
+                if missing {
                     report.missing += 1;
-                    for usage in &mut binding.uses {
-                        usage.message = None;
-                    }
+                    binding.withhold(now);
                 }
                 if !binding.uses.iter().any(|usage| usage.message.is_some()) {
                     report.withheld += 1;
                 }
-                binding.recovery = Some(until);
+                binding.recovery = Some((start, until));
                 let due = binding.lifetime(&changes).1.max(until);
                 report.deferred_until = Some(report.deferred_until.map_or(due, |old| old.max(due)));
                 tx.put_sequenced(
                     StateTable::Registers,
                     key,
-                    self.protect(space, &blob, &binding)?,
+                    self.protect(space, key, &binding)?,
                 )
                 .await?;
             }

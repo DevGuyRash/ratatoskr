@@ -5985,7 +5985,7 @@ where
         BrokerKeys,
         blob::succession::{Appointment, FileServer},
     };
-    use rtk_store::SequencerLease;
+    use rtk_store::{SequencedTxn, SequencerLease};
     let owner = env.org.identity();
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut a).await;
@@ -6010,7 +6010,9 @@ where
     let decision = Appointment {
         former,
         successor,
-        through: tail.annotation.statement.message_ref(),
+        space,
+        through: tail.annotation.statement.seq,
+        anchor: rtk_crypto::sha256(&rtk_codec::to_vec(&tail.annotation).unwrap()),
     };
     let path = env.path("state");
     let source = FileServer {
@@ -6043,6 +6045,11 @@ where
     } else {
         None
     };
+    let mut tx = primary.sequenced(space, former).await.unwrap();
+    rtk_broker::blob::succession::freeze(&mut tx, decision)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     assert!(open_or_refusal::<BlobChunk>(&a.call(&before).await).is_err());
     a.close().await;
     broker.stop().await;

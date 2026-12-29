@@ -2,7 +2,7 @@
 //! The appointment driver validates the decision and prefix first. Both
 //! tenures use the same fenced primary and immutable chunk volume. The
 //! successor has separate broker keys. No old private key moves.
-use super::{Binding, BlobName, BlobStore, FileRecovery, binding_key, directory_id, entries, hex};
+use super::{Binding, BlobStore, FileRecovery, inventory_key};
 use crate::{
     BrokerError, BrokerKeys, BrokerResult, sequencer_key,
     wire::{LogRecord, decode, encode, state_key},
@@ -13,7 +13,7 @@ use rtk_retention::policy::AttachmentFloors;
 use rtk_store::{
     JournalApplier, JournalStore, PrimaryStore, SequencedTxn, SequencerLease, StateTable,
 };
-use rtk_types::{MessageRef, Outcome, Timestamp};
+use rtk_types::{Outcome, Seq, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -48,7 +48,31 @@ pub(super) fn check(value: Option<Vec<u8>>, broker: BrokerId) -> BrokerResult<()
 pub struct Appointment {
     pub former: SequencerLease,
     pub successor: SequencerLease,
-    pub through: MessageRef,
+    pub space: SpaceId,
+    pub through: Seq,
+    /// Digest of the verified history, including any burned positions.
+    pub anchor: [u8; 32],
+}
+
+/// Called under the predecessor lease in the same primary transaction
+/// that transfers the space. Required even if nobody can seal a transfer.
+/// The appointment driver has verified the prefix and the electorate.
+pub async fn freeze(tx: &mut impl SequencedTxn, appointment: Appointment) -> BrokerResult<()> {
+    if appointment.former.generation >= appointment.successor.generation {
+        return Err(fenced());
+    }
+    let frozen = Fence::Frozen(appointment);
+    if let Some(bytes) = tx.get(TABLE, fence_key()).await? {
+        match decode::<Fence>(&bytes)? {
+            prior if prior == frozen => return Ok(()),
+            Fence::Active(lease)
+                if lease.holder == appointment.former.holder
+                    && lease.generation <= appointment.former.generation => {}
+            _ => return Err(fenced()),
+        }
+    }
+    tx.put(TABLE, fence_key(), encode(&frozen)?).await?;
+    Ok(())
 }
 
 /// Single-use carrier. Discard on installation, outside the journals.
@@ -93,32 +117,27 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
         sequencer_key::publish(
             &self.store().dir,
             self.keys,
-            appointment.through.space,
+            appointment.space,
             appointment.successor.generation,
             now,
         )
     }
 
     async fn begin(&self, appointment: Appointment, lease: SequencerLease) -> BrokerResult<P::Txn> {
-        let anchor = appointment.through;
         if self.keys.broker_id() != lease.holder
             || appointment.successor.generation <= appointment.former.generation
         {
             return Err(fenced());
         }
-        let scope = rtk_proto::Scope::Space(anchor.space);
+        let scope = rtk_proto::Scope::Space(appointment.space);
         let applied = self
             .primary
             .applied_head(rtk_store::JournalKind::Authority, scope)
             .await?;
-        let mut tx = self.primary.sequenced(anchor.space, lease).await?;
+        let tx = self.primary.sequenced(appointment.space, lease).await?;
         let head = self.authority.head(scope).await?;
         if head.position != applied.position || head.hash != applied.hash {
             return Err(BrokerError::refused(Outcome::JournalUnavailable));
-        }
-        let bytes = tx.ciphertext(anchor.seq).await?.ok_or_else(fenced)?;
-        if LogRecord::decode(&bytes)?.digest()? != anchor.header_digest {
-            return Err(fenced());
         }
         Ok(tx)
     }
@@ -132,7 +151,7 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
         publication: &Signed<SequencerKey>,
         now: Timestamp,
     ) -> BrokerResult<Signed<Transfer>> {
-        let space = appointment.through.space;
+        let space = appointment.space;
         if BrokerId::from_key(successor) != appointment.successor.holder {
             return Err(fenced());
         }
@@ -145,26 +164,20 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
             now,
         )?;
         let mut tx = self.begin(appointment, appointment.former).await?;
-        let frozen = Fence::Frozen(appointment);
-        if let Some(bytes) = tx.get(TABLE, fence_key()).await?
-            && decode::<Fence>(&bytes)? != frozen
-        {
-            check(Some(bytes), appointment.former.holder)?;
-        }
+        freeze(&mut tx, appointment).await?;
         let store = self.store();
         let mut files = Vec::new();
-        for dir in entries(&store.dir.join(hex(space.as_bytes()))).await? {
-            let Some(blob) = directory_id::<32>(&dir) else {
-                continue;
-            };
-            let mut binding = if let Some(bytes) = tx.get(TABLE, binding_key(&blob)).await? {
-                store.binding(space, &blob, &bytes)?
+        let expected = tx.get(TABLE, inventory_key()).await?;
+        for (id, _) in store.surviving(space, expected).await? {
+            let key = rtk_proto::DedupKey(id);
+            let mut binding = if let Some(bytes) = tx.get(TABLE, key).await? {
+                store.binding(space, key, &bytes)?
             } else {
                 // Drafts and cards have no accepted use. Carry only duties.
                 Binding::default()
             };
-            restrict(&mut tx, &mut binding, appointment.through, now).await?;
-            files.push((blob, binding));
+            restrict(&mut tx, &mut binding, appointment, now).await?;
+            files.push((id, binding));
         }
         let plain = zeroize::Zeroizing::new(encode(&files)?);
         let envelope = rtk_crypto::hpke_seal(
@@ -181,7 +194,6 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
             },
             self.keys.signing(),
         )?;
-        tx.put(TABLE, fence_key(), encode(&frozen)?).await?;
         tx.commit().await?;
         Ok(transfer)
     }
@@ -195,7 +207,7 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
         transfer: Option<&Signed<Transfer>>,
         now: Timestamp,
     ) -> BrokerResult<FileRecovery> {
-        let space = appointment.through.space;
+        let space = appointment.space;
         if BrokerId::from_key(former) != appointment.former.holder {
             return Err(fenced());
         }
@@ -207,15 +219,14 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
             .as_deref()
             .map(decode::<Fence>)
             .transpose()?;
-        if previous == Some(Fence::Active(appointment.successor)) {
+        if previous != Some(Fence::Frozen(appointment)) {
             return Err(fenced());
         }
-        let mut files = std::collections::BTreeMap::<BlobName, Binding>::new();
+        let mut files = std::collections::BTreeMap::<[u8; 32], Binding>::new();
         if let Some(signed) = transfer {
             let transfer = signed.verify(former)?;
             let key = transfer.recipient;
-            if previous != Some(Fence::Frozen(appointment))
-                || transfer.appointment != appointment
+            if transfer.appointment != appointment
                 || key.space != space
                 || key.generation != appointment.successor.generation
                 || key.broker != appointment.successor.holder
@@ -235,7 +246,7 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
                 &encode(&(appointment, key))?,
                 &transfer.envelope,
             )?;
-            for (blob, binding) in decode::<Vec<(BlobName, Binding)>>(&plain)? {
+            for (blob, binding) in decode::<Vec<([u8; 32], Binding)>>(&plain)? {
                 if files.insert(blob, binding).is_some() {
                     return Err(fenced());
                 }
@@ -250,43 +261,40 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
             .unwrap_or_default();
         let until = now.saturating_add(changes.peak_since(0));
         let mut report = FileRecovery::default();
-        for dir in entries(&store.dir.join(hex(space.as_bytes()))).await? {
-            let Some(blob) = directory_id::<32>(&dir) else {
-                continue;
+        let expected = tx.get(TABLE, inventory_key()).await?;
+        let mut surviving = store.surviving(space, expected).await?;
+        for id in files.keys() {
+            surviving.entry(*id).or_default();
+        }
+        let updated: super::Inventory = surviving.keys().copied().collect();
+        tx.put(TABLE, inventory_key(), encode(&updated)?).await?;
+        tx.put(TABLE, super::recovery_key(), encode(&(now, until))?)
+            .await?;
+        for (id, blob) in surviving {
+            let mut binding = files.remove(&id).unwrap_or_default();
+            restrict(&mut tx, &mut binding, appointment, now).await?;
+            let missing = match blob {
+                Some(blob) => !binding.uses.is_empty() && !store.complete(space, &blob).await?,
+                None => true,
             };
-            let mut binding = files.remove(&blob).unwrap_or_default();
-            restrict(&mut tx, &mut binding, appointment.through, now).await?;
-            if !store.complete(space, &blob).await? && !binding.uses.is_empty() {
+            if missing {
                 report.missing += 1;
-                for usage in &mut binding.uses {
-                    usage.message = None;
-                }
+                binding.withhold(now);
             }
             if !binding.uses.iter().any(|u| u.message.is_some()) {
                 report.withheld += 1;
-                binding.recovery = Some(binding.recovery.unwrap_or_default().max(until));
+                let prior = binding
+                    .recovery
+                    .map_or_else(Timestamp::default, |(start, end)| {
+                        changes.recovery_end(start, end)
+                    });
+                binding.recovery = Some((now, prior.max(until)));
                 let due = binding.lifetime(&changes).1;
                 report.deferred_until = Some(report.deferred_until.map_or(due, |old| old.max(due)));
             }
-            tx.put(
-                TABLE,
-                binding_key(&blob),
-                store.protect(space, &blob, &binding)?,
-            )
-            .await?;
-        }
-        for (blob, _) in files {
-            report.missing += 1;
-            let lost = Binding {
-                recovery: Some(until),
-                ..Default::default()
-            };
-            tx.put(
-                TABLE,
-                binding_key(&blob),
-                store.protect(space, &blob, &lost)?,
-            )
-            .await?;
+            let key = rtk_proto::DedupKey(id);
+            tx.put(TABLE, key, store.protect(space, key, &binding)?)
+                .await?;
         }
         let key = crate::read_claim::restore_key();
         let epoch: u64 = tx
@@ -316,7 +324,7 @@ impl<P: PrimaryStore + JournalApplier, J: JournalStore> FileServer<'_, P, J> {
 async fn restrict(
     tx: &mut impl SequencedTxn,
     binding: &mut Binding,
-    anchor: MessageRef,
+    anchor: Appointment,
     now: Timestamp,
 ) -> BrokerResult<()> {
     for usage in &mut binding.uses {
@@ -324,7 +332,7 @@ async fn restrict(
             continue;
         };
         let anchored = message.space == anchor.space
-            && message.seq <= anchor.seq
+            && message.seq <= anchor.through
             && match tx.ciphertext(message.seq).await? {
                 Some(bytes) => LogRecord::decode(&bytes)?.digest()? == message.header_digest,
                 None => false,
