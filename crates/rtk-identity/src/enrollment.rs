@@ -1096,3 +1096,127 @@ pub fn validate_device_link(
         new_key: request.new_key,
     })
 }
+
+/// Direct authority admission (§4.3). The device countersigns the exact issued certificate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceAdmissionProof {
+    pub certificate_digest: [u8; 32],
+}
+
+impl Statement for DeviceAdmissionProof {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new(
+            "ratatoskr.authority.device-admission-proof",
+            KeyClass::Device,
+        )
+    }
+}
+
+impl DeviceAdmissionProof {
+    pub fn of(certificate: &Signed<DeviceCertificate>) -> Result<Self, IdentityError> {
+        let certificate_digest =
+            rtk_proto::tagged_digest("ratatoskr.authority.device-certificate", certificate)
+                .map_err(|_| IdentityError::Invalid("device certificate"))?;
+        Ok(Self { certificate_digest })
+    }
+}
+
+/// Evidence kept with an immutable admission, never with its rotated current view (§4.3–§4.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeviceProof {
+    /// Only the initial enrollment path can use the self-signature or authority attestation.
+    Enrollment,
+    /// Signature of DeviceAdmissionProof. Its digest is reconstructed from the signed certificate.
+    Direct(Signature),
+    /// The contract of the original link, omitting the fields implied by the certificate.
+    Link(Box<LinkEvidence>),
+    /// A recovery already includes the new device's signed announcement.
+    Recovery(Box<Signed<crate::RecoveryAnnouncement>>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkEvidence {
+    org: OrgId,
+    invitation_nonce: [u8; 32],
+    expires: Timestamp,
+    offer_nonce: [u8; 32],
+    signature: Signature,
+}
+
+impl DeviceProof {
+    /// The new device's signature for a direct admission.
+    pub fn direct(
+        certificate: &Signed<DeviceCertificate>,
+        key: &SigningKey,
+    ) -> Result<Self, IdentityError> {
+        let proof = DeviceAdmissionProof::of(certificate)?;
+        let signature = key
+            .sign(proof.statement_class(), &proof)
+            .map_err(|_| IdentityError::SignatureInvalid)?;
+        Ok(Self::Direct(signature))
+    }
+
+    /// Retain the answer verified during the link ceremony.
+    pub fn link(invitation: &LinkInvitation, offer: &Signed<LinkOffer>) -> Self {
+        Self::Link(Box::new(LinkEvidence {
+            org: invitation.org,
+            invitation_nonce: invitation.nonce,
+            expires: invitation.expires,
+            offer_nonce: offer.statement.nonce,
+            signature: offer.signature,
+        }))
+    }
+
+    pub(crate) fn verify(
+        &self,
+        signed: &Signed<DeviceCertificate>,
+        signer: &VerifyingKey,
+    ) -> Result<(), IdentityError> {
+        let cert = &signed.statement;
+        match self {
+            Self::Enrollment => Err(IdentityError::NotAdmitted),
+            Self::Direct(signature) => {
+                let proof = DeviceAdmissionProof::of(signed)?;
+                crate::known::signed(&cert.device_key, proof.statement_class(), &proof, signature)
+            }
+            Self::Link(evidence) => {
+                let Admitter::Device(approving_device) = cert.admitted_by else {
+                    return Err(IdentityError::NotAdmitted);
+                };
+                let invitation = LinkInvitation {
+                    principal: cert.principal,
+                    approving_device,
+                    approving_key: *signer,
+                    org: evidence.org,
+                    nonce: evidence.invitation_nonce,
+                    expires: evidence.expires,
+                };
+                let offer = LinkOffer {
+                    invitation: invitation.digest()?,
+                    device: cert.device,
+                    device_key: cert.device_key,
+                    nonce: evidence.offer_nonce,
+                };
+                // Expiry belongs to the ceremony. A later reader verifies the signed transcript.
+                crate::known::signed(
+                    &cert.device_key,
+                    DEVICE_LINK_OFFER,
+                    &offer,
+                    &evidence.signature,
+                )
+            }
+            Self::Recovery(announcement) => {
+                let expected = crate::RecoveryAnnouncement {
+                    controller_set: announcement.statement.controller_set.clone(),
+                    ..crate::RecoveryAnnouncement::recovered(cert)
+                };
+                if cert.admitted_by != Admitter::RecoverySigner(cert.principal)
+                    || announcement.statement != expected
+                {
+                    return Err(IdentityError::NotAdmitted);
+                }
+                crate::known::verify(announcement, &cert.device_key)
+            }
+        }
+    }
+}

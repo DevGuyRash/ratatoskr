@@ -53,6 +53,7 @@ impl RawDevice {
             .unwrap();
         let credential = Signed::sign(
             PrincipalCredential {
+                home_nonce: None,
                 principal_id: principal,
                 kind: PrincipalKind::Agent,
                 org: pki.org,
@@ -68,6 +69,7 @@ impl RawDevice {
             credential,
             authority: pki.authority_cert.clone(),
             chain: vec![ChainEntry {
+                proof: rtk_identity::DeviceProof::Enrollment,
                 certificate: certificate.clone(),
                 signer: signer.verifying_key().unwrap(),
             }],

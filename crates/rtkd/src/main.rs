@@ -231,6 +231,38 @@ impl SealedCode {
 #[cfg(any(unix, windows))]
 #[derive(Subcommand)]
 enum OrgRootStep {
+    /// Create the operator key whose public half goes in the org's operators list.
+    OperatorKey {
+        #[arg(long)]
+        key_dir: PathBuf,
+    },
+    /// Invite a person to enroll a first device. Give the private file only to that person.
+    Invite {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// List current members and devices as an organization operator.
+    Members {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+    },
+    /// End a membership, or revoke just one device, at the local authority service.
+    Revoke {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        key_dir: PathBuf,
+        #[arg(long)]
+        principal: rtk_types::PrincipalId,
+        #[arg(long)]
+        device: Option<rtk_types::DeviceId>,
+    },
     /// Make an org root, or with `--signer` one of the org's signer keys, in a directory of its
     /// own, and print its public key.
     Create {
@@ -241,8 +273,13 @@ enum OrgRootStep {
     },
     /// Certify a new org's identity authority, described as JSON, and print the org's trust.
     Certify {
-        #[arg(long)]
-        key_dir: PathBuf,
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
+        /// Pin the first signer set of a stopped founder.
+        #[arg(long, conflicts_with = "key_dir")]
+        state_dir: Option<PathBuf>,
+        #[command(flatten)]
+        signers: NextSigners,
     },
     /// Certify the identity authority for another year. The root stays, and nobody pins anything
     /// again. Give what it prints to `install`.
@@ -254,11 +291,14 @@ enum OrgRootStep {
     /// Make the next root and sign the change with the present one.
     Rotate {
         /// The present root's directory.
-        #[arg(long)]
-        key_dir: PathBuf,
+        #[arg(long, required_unless_present = "state_dir")]
+        key_dir: Option<PathBuf>,
         /// The next root's directory.
-        #[arg(long)]
-        new_key_dir: PathBuf,
+        #[arg(long, required_unless_present = "state_dir")]
+        new_key_dir: Option<PathBuf>,
+        /// A stopped founder keeps both keys locally.
+        #[arg(long, conflicts_with_all = ["key_dir", "new_key_dir"])]
+        state_dir: Option<PathBuf>,
         #[command(flatten)]
         signers: NextSigners,
     },
@@ -292,6 +332,17 @@ enum OrgRootStep {
         /// every space for good, and would need a new identity to come back.
         #[arg(long, requires = "state_dir")]
         without: Vec<rtk_types::PrincipalId>,
+        /// Retain this suspect transfer of identity or controllers. Repeat for each decision.
+        #[arg(
+            long,
+            requires = "state_dir",
+            conflicts_with = "resume",
+            value_name = "PRINCIPAL:POSITION"
+        )]
+        keep_decision: Vec<String>,
+        /// Recover the committed replacement pin without making another root.
+        #[arg(long, requires = "state_dir", conflicts_with = "without")]
+        resume: bool,
         #[command(flatten)]
         signers: NextSigners,
     },
@@ -1038,10 +1089,7 @@ fn execute(cli: Cli) -> Result<()> {
                 DeviceStep::Enroll {
                     state_dir,
                     invitation,
-                } => {
-                    let invitation = zeroize::Zeroizing::new(std::fs::read_to_string(invitation)?);
-                    rtkd_core::first_device::enroll(&state_dir, &invitation).await
-                }
+                } => rtkd_core::first_device::enroll_from_file(&state_dir, &invitation).await,
                 DeviceStep::CheckCode { key } => rtkd_core::recovery::check_code(&key).await,
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1135,17 +1183,54 @@ fn execute(cli: Cli) -> Result<()> {
             use rtkd_core::org_root;
             let which = |what| Error::refused(Outcome::Malformed, what);
             match step {
+                OrgRootStep::Invite {
+                    state_dir,
+                    key_dir,
+                    out,
+                } => rtkd_core::org_operator::invite(&state_dir, &key_dir, &out).await,
+                OrgRootStep::Members { state_dir, key_dir } => {
+                    rtkd_core::org_operator::members(&state_dir, &key_dir).await
+                }
+                OrgRootStep::OperatorKey { key_dir } => rtkd_core::org_operator::create(&key_dir),
+                OrgRootStep::Revoke {
+                    state_dir,
+                    key_dir,
+                    principal,
+                    device,
+                } => rtkd_core::org_operator::revoke(&state_dir, &key_dir, principal, device).await,
                 OrgRootStep::Create { key_dir, signer } => org_root::create(&key_dir, signer),
-                OrgRootStep::Certify { key_dir } => org_root::certify(&key_dir).await,
+                OrgRootStep::Certify {
+                    key_dir,
+                    state_dir,
+                    signers,
+                } => match (key_dir, state_dir) {
+                    (Some(keys), _)
+                        if signers.signers.is_empty() && signers.threshold.is_none() =>
+                    {
+                        org_root::certify(&keys).await
+                    }
+                    (_, Some(state)) => {
+                        rtkd_core::founded_root::certify(&state, signers.keys()?, signers.threshold)
+                            .await
+                    }
+                    _ => Err(which("--key-dir with JSON or --state-dir with signers")),
+                },
                 OrgRootStep::Renew { key_dir } => org_root::renew(&key_dir).await,
                 OrgRootStep::Rotate {
                     key_dir,
                     new_key_dir,
+                    state_dir,
                     signers,
-                } => {
-                    org_root::rotate(&key_dir, &new_key_dir, signers.keys()?, signers.threshold)
-                        .await
-                }
+                } => match (state_dir, key_dir, new_key_dir) {
+                    (Some(state), _, _) => {
+                        rtkd_core::founded_root::rotate(&state, signers.keys()?, signers.threshold)
+                            .await
+                    }
+                    (_, Some(keys), Some(next)) => {
+                        org_root::rotate(&keys, &next, signers.keys()?, signers.threshold).await
+                    }
+                    _ => Err(which("--state-dir or both key directories")),
+                },
                 OrgRootStep::Sign { key_dir } => org_root::cosign(&key_dir).await,
                 OrgRootStep::Compromise {
                     key_dir,
@@ -1165,12 +1250,17 @@ fn execute(cli: Cli) -> Result<()> {
                     new_key_dir,
                     state_dir,
                     without,
+                    keep_decision,
                     signers,
+                    resume,
                 } => match (new_key_dir, state_dir) {
+                    (_, Some(state)) if resume => rtkd_core::founded_root::resume(&state).await,
                     (Some(keys), _) => {
                         org_root::replace(&keys, signers.keys()?, signers.threshold).await
                     }
-                    (None, Some(state)) => rtkd_core::founded_root::replace(&state, &without).await,
+                    (None, Some(state)) => {
+                        rtkd_core::founded_root::replace(&state, &without, &keep_decision).await
+                    }
                     (None, None) => Err(which("--new-key-dir or --state-dir")),
                 },
                 OrgRootStep::Install { state_dir, anchor } => {

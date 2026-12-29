@@ -1954,6 +1954,7 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
     let device = device_key();
     custodian
         .provision_device(
+            principal(AGENT),
             DeviceId::from_bytes([AGENT; 16]),
             device.verifying_key(),
             &[],
@@ -2173,6 +2174,7 @@ async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
     let device = device_key();
     custodian
         .provision_device(
+            principal(AGENT),
             DeviceId::from_bytes([AGENT; 16]),
             device.verifying_key(),
             &[],
@@ -2204,6 +2206,7 @@ async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
     let unrelated = device_key();
     custodian
         .provision_device(
+            principal(AGENT),
             DeviceId::from_bytes([AGENT; 16]),
             unrelated.verifying_key(),
             &[],

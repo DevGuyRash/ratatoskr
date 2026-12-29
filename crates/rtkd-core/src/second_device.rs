@@ -58,7 +58,7 @@ const ANSWERED: &str = "second-device-answer.rce";
 /// command that asked for it gives up.
 const CODE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
 /// The longest text one step carries.
-const MAX_TEXT: usize = 512 * 1024;
+const MAX_TEXT: usize = crate::device_handover::PAGE;
 
 /// What the daemon's device signs of an [`Invitation`].
 const INVITATION: StatementClass = StatementClass::new(
@@ -205,7 +205,7 @@ pub struct Handover {
     /// The code in this answer is now the one used for backups.
     pub backs_up: bool,
     pub approval: LinkApproval,
-    pub journal: Vec<rtk_sdk::IdentityNotice>,
+    pub journal: Vec<rtk_broker::wire::IdentityLog>,
     /// What the sealed consent statements in it say (§12.9).
     pub openings: rtk_crypto::HpkeEnvelope,
     /// While the change of the set waits out its objection window: when that ends.
@@ -261,6 +261,13 @@ pub(crate) fn held(runtime: &EndpointRuntime) -> Result<Vec<SigningKey>> {
     Ok(held)
 }
 
+/// A key may still be in the store after its replacement took effect in the journal.
+pub(crate) fn held_in(runtime: &EndpointRuntime, set: &ControllerSet) -> Result<Vec<SigningKey>> {
+    let mut keys = held(runtime)?;
+    keys.retain(|key| set.keys().contains(&material(key)));
+    Ok(keys)
+}
+
 pub(crate) fn material(key: &SigningKey) -> KeyMaterial {
     KeyMaterial::Ed25519(key.verifying_key())
 }
@@ -288,9 +295,8 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
     }
     let controllers = match endpoint.controller_set().await {
         Ok(set) => {
-            let replaced = held(runtime)?
+            let replaced = held_in(runtime, &set)?
                 .iter()
-                .filter(|key| set.keys().contains(&material(key)))
                 .map(id)
                 .collect::<Result<Vec<_>>>()?;
             Some((set, replaced))
@@ -638,14 +644,14 @@ pub async fn object_as_root(
 /// person needs one to decide about the code.
 pub(crate) async fn code_before_device(runtime: &EndpointRuntime) -> Result<()> {
     let journaled = async {
-        crate::recovery::prepare_handoff(runtime).await?;
-        crate::identity::register_recovery(runtime).await;
+        let pending = crate::recovery::prepare_handoff(runtime).await?.is_some();
         let client = runtime.sequencer().await?;
         let journaled = runtime.endpoint().journal_first_code(&client).await;
-        journaled.map_err(domain)
+        journaled.map(|ready| ready && pending).map_err(domain)
     };
     let outcome = match tokio::time::timeout(CODE_PATIENCE, journaled).await {
-        Ok(Ok(_)) => return Ok(()),
+        Ok(Ok(true)) => return crate::roles::enrollment::require_registration(runtime).await,
+        Ok(Ok(false)) => return Ok(()),
         Ok(Err(error)) => {
             if let Some(clocks) = crate::identity::about_clocks(error.reason()) {
                 return Err(Error::refused(error.outcome(), clocks));
@@ -709,6 +715,15 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     answer.check(&endpoint.device_key())?;
     // The new device puts its own code in the place of this one below.
     code_before_device(runtime).await?;
+    let client = runtime.sequencer().await?;
+    endpoint.sync_identity(&client).await.map_err(domain)?;
+    crate::device_handover::check_room(
+        runtime,
+        runtime.principal(),
+        answer.offer.statement.device,
+        false,
+    )
+    .await?;
     let proposal = endpoint
         .propose_link(
             answer.invitation.statement.link.clone(),
@@ -716,7 +731,6 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         )
         .await
         .map_err(domain)?;
-    let client = runtime.sequencer().await?;
     // The keys held here are stated before they are replaced, so they never count as separated.
     crate::identity::state_custody(runtime, &client).await?;
     let approval = link(runtime, proposal).await?;
@@ -784,7 +798,7 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         answer: answer.digest()?,
         backs_up,
         approval,
-        journal: endpoint.identity_notices().await.map_err(domain)?,
+        journal: crate::device_handover::journal(runtime, runtime.principal()).await?,
         openings: rtk_crypto::hpke_seal(
             &answer.recipient,
             OPENINGS,
@@ -797,7 +811,9 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
         unconfirmed,
     };
     Ok(Admitted {
-        handover: text(&Signed::sign(handover, &device_key(runtime)?).map_err(domain)?)?,
+        handover: crate::device_handover::encode(
+            &Signed::sign(handover, &device_key(runtime)?).map_err(domain)?,
+        )?,
         note,
     })
 }
@@ -842,7 +858,6 @@ async fn change_controllers(
     changes: &[SignedControllerStatement],
 ) -> Result<(String, Option<rtk_types::Timestamp>)> {
     let endpoint = runtime.endpoint();
-    let holding = held(runtime)?;
     // This daemon's own org adopts its principal with a controller key, while one is still here.
     crate::identity_authority::adopt(runtime).await?;
     for change in changes {
@@ -857,14 +872,18 @@ async fn change_controllers(
         if set.keys().contains(new) {
             continue;
         }
-        let signers: Vec<_> = holding
-            .iter()
-            .filter(|key| set.keys().contains(&material(key)))
-            .collect();
-        let own = SignedControllerStatement::sign_ed25519(change.statement.clone(), &signers)
-            .map_err(domain)?;
+        // Each change may replace one of our signers. Drop the temporary keys before
+        // submission and select again from the set in force for the next change.
         let mut statement = change.clone();
-        statement.signatures.extend(own.signatures);
+        {
+            let keys = held_in(runtime, &set)?;
+            let own = SignedControllerStatement::sign_ed25519(
+                change.statement.clone(),
+                &keys.iter().collect::<Vec<_>>(),
+            )
+            .map_err(domain)?;
+            statement.signatures.extend(own.signatures);
+        }
         match endpoint
             .submit_controller_statement(client, statement)
             .await
@@ -901,8 +920,10 @@ async fn drop_replaced(runtime: &EndpointRuntime) -> Result<()> {
     let set = runtime.endpoint().controller_set().await.map_err(domain)?;
     let keys = runtime.identity_keys()?;
     for name in CONTROLLER_KEYS {
-        if let Some(key) = keys.signing_key(name).map_err(domain)?
-            && !set.keys().contains(&material(&key))
+        if keys
+            .signing_key(name)
+            .map_err(domain)?
+            .is_some_and(|key| !set.keys().contains(&material(&key)))
         {
             keys.remove(name).map_err(domain)?;
         }
@@ -924,7 +945,7 @@ fn strangers(set: &ControllerSet, known: &[KeyMaterial]) -> Result<Vec<String>> 
 /// of its keys are controllers in force, and which others are.
 pub async fn finish(state: &Path) -> Result<()> {
     let mut input = DeviceInput::stdin();
-    let text = carried(&mut input).await?;
+    let text = carried(&mut input, crate::device_handover::MAX_REPLY).await?;
     let runtime = second_device(state).await?;
     let unconfirmed = take_on(&runtime, &text).await?;
     let endpoint = runtime.endpoint();
@@ -984,7 +1005,8 @@ pub async fn take_on(
     let answered = answered(runtime.state_directory())?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "this device answered no invitation"))?;
     let invited = &answered.invitation.statement;
-    let handover: Signed<Handover> = parse(handover, "device approval")?;
+    let compact: String = handover.split_whitespace().collect();
+    let handover: Signed<Handover> = crate::device_handover::decode(&compact, "device approval")?;
     let handover = handover
         .verify(&invited.link.approving_key)
         .map_err(|_| {
@@ -1030,7 +1052,7 @@ pub async fn take_on(
         .await
         .map_err(domain)?;
     endpoint
-        .take_identity_notices(handover.journal)
+        .take_identity_handover(handover.journal)
         .await
         .map_err(domain)?;
     if answered.changes.is_empty() {
@@ -1108,22 +1130,31 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
             },
         )
         .await?;
-    let keys = held(&runtime)?;
+    // A recovery window can end while the person is reading the statement.
+    let set = endpoint.controller_set().await.map_err(domain)?;
+    let keys = held_in(&runtime, &set)?;
+    if keys.is_empty() {
+        return Err(Error::refused(
+            Outcome::SeparationRequired,
+            "this device holds no current controller key for this principal. If you recovered this device, repeat `rtk enroll --admit-recovery` with the same handover and give the latest answer to `rtkd recovery finish` to see whether anyone objected and which keys count.",
+        ));
+    }
     let signed =
         SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
             .map_err(domain)?;
+    drop(keys);
     print(&serde_json::json!({
         "statement": rtk_api::dto::Rce::new(&signed).map_err(domain)?,
     }))
 }
 
 pub(crate) async fn read() -> Result<String> {
-    carried(&mut DeviceInput::stdin()).await
+    carried(&mut DeviceInput::stdin(), MAX_TEXT).await
 }
 
-async fn carried(input: &mut DeviceInput) -> Result<String> {
+async fn carried(input: &mut DeviceInput, limit: usize) -> Result<String> {
     let bytes = input
-        .text(MAX_TEXT, "text carried from the other device")
+        .text(limit, "text carried from the other device")
         .await?;
     String::from_utf8(bytes.to_vec())
         .map_err(|_| Error::malformed("text carried from the other device"))

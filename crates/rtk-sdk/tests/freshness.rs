@@ -228,6 +228,7 @@ async fn recovery_authority_needs_an_active_devices_signed_binding() {
             principal: alice.principal,
             new_key: replacement.verifying_key(),
             rotated_at: pki.now(),
+            old_key: None,
         },
         &recovery,
     )
