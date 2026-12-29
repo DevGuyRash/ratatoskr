@@ -3,11 +3,12 @@
 use crate::endpoint::{Ctx, Endpoint};
 use crate::{Result, SdkError};
 use rtk_delivery::{
-    BudgetCommand as Command, BudgetId, BudgetLedger, BudgetSlot, BudgetView, ModelCostBinding,
-    PriceTable,
+    BudgetCommand as Command, BudgetId, BudgetLedger, BudgetSlot, BudgetView, CostInput,
+    ModelCostBinding, PriceTable, ProviderModel,
 };
 use rtk_types::{AttemptId, HasOutcome, Outcome, RequestId};
 const LEDGER: &str = "monetary-ledger";
+const PROVIDER: &str = "monetary-provider";
 const PRICES: &str = "monetary-prices";
 const BINDING: &str = "monetary-binding";
 const RESERVATION: &str = "monetary-reservation";
@@ -122,6 +123,16 @@ fn store(ctx: &Ctx<'_>, ledger: &mut BudgetLedger) -> Result<()> {
     ctx.tx.put(LEDGER, &ledger.id().0, &ledger.storage_header())
 }
 
+fn tariff_key(id: BudgetId, model: &ProviderModel) -> Result<Vec<u8>> {
+    if !matches!(model.adapter.as_str(), "openai" | "anthropic")
+        || model.model.is_empty()
+        || model.model.len() > 128
+    {
+        return Err(Outcome::BudgetUnboundable.into());
+    }
+    Ok(rtk_codec::to_vec(&(id, model))?)
+}
+
 fn binding_key(id: BudgetId, request: RequestId) -> Vec<u8> {
     [id.0.as_slice(), request.as_bytes()].concat()
 }
@@ -231,6 +242,35 @@ fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
 impl Endpoint {
     /// Persist one monetary ledger decision. The daemon restricts configuration/allocation to its administrative principal.
     pub async fn monetary_budget(&self, command: Command) -> Result<BudgetView> {
+        self.apply_budget(command, None).await
+    }
+
+    /// Reserve a generation at this model's tariff in the same transaction as the debit.
+    pub async fn reserve_provider(
+        &self,
+        ledger: BudgetId,
+        space: rtk_types::SpaceId,
+        request: RequestId,
+        input: CostInput,
+        model: ProviderModel,
+    ) -> Result<BudgetView> {
+        self.apply_budget(
+            Command::Reserve {
+                ledger,
+                space,
+                request,
+                input,
+            },
+            Some(model),
+        )
+        .await
+    }
+
+    async fn apply_budget(
+        &self,
+        command: Command,
+        model: Option<ProviderModel>,
+    ) -> Result<BudgetView> {
         self.run_changed(move |ctx| {
             let id = match command {
                 Command::Create {
@@ -285,6 +325,36 @@ impl Endpoint {
                     store(ctx, &mut child_ledger)?;
                     child
                 }
+                Command::BindProvider {
+                    ledger,
+                    model,
+                    limits,
+                    prices,
+                } => {
+                    let state = load(ctx, ledger)?;
+                    let key = tariff_key(ledger, &model)?;
+                    let facts = rtk_labels::ConfigFacts {
+                        strict_budget: !state.advisory(),
+                        operation_cost_unboundable: rtk_delivery::defensible_maximum(
+                            limits,
+                            prices,
+                            rtk_delivery::BudgetMode::Strict,
+                        )
+                        .is_err(),
+                        ..Default::default()
+                    };
+                    rtk_labels::combinations::reject(&facts)
+                        .map_err(|e| SdkError::Outcome(e.outcome))?;
+                    if let Some((_, Some(old))) = ctx
+                        .tx
+                        .get::<(CostInput, Option<PriceTable>)>(PROVIDER, &key)?
+                        && prices.is_none_or(|p| p.version <= old.version)
+                    {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    ctx.tx.put(PROVIDER, &key, &(limits, prices))?;
+                    ledger
+                }
                 Command::Prices { ledger, prices } => {
                     load(ctx, ledger)?;
                     if let Some(old) = ctx.tx.get::<PriceTable>(PRICES, &ledger.0)?
@@ -308,17 +378,34 @@ impl Endpoint {
                         .map_err(SdkError::Outcome)?;
                     let content = held.header.statement.content_commitment.0;
                     authorize_spend(ctx, &held, id)?;
-                    let prices = ctx.tx.get::<PriceTable>(PRICES, &id.0)?;
                     let key = binding_key(id, request);
                     if let Some(previous) = ctx.tx.get::<ModelCostBinding>(BINDING, &key)? {
                         if previous.space != space
                             || previous.content != content
+                            || previous.model != model
                             || previous.input != input
                         {
                             return Err(Outcome::CasConflict.into());
                         }
                         return view(&ledger);
                     }
+                    let prices = if let Some(provider) = &model {
+                        let key = tariff_key(id, provider)?;
+                        let (limits, prices) = ctx
+                            .tx
+                            .get::<(CostInput, Option<PriceTable>)>(PROVIDER, &key)?
+                            .ok_or(Outcome::BudgetUnboundable)?;
+                        if input.max_input > limits.max_input
+                            || input.max_output > limits.max_output
+                            || input.tool_cost != limits.tool_cost
+                            || !limits.provider_output_cap
+                        {
+                            return Err(Outcome::BudgetUnboundable.into());
+                        }
+                        prices
+                    } else {
+                        ctx.tx.get::<PriceTable>(PRICES, &id.0)?
+                    };
                     let mode = if ledger.advisory() {
                         rtk_delivery::BudgetMode::Advisory
                     } else {
@@ -386,6 +473,7 @@ impl Endpoint {
                             space,
                             request,
                             content,
+                            model,
                             input,
                             prices,
                             reservation,

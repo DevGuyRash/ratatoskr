@@ -4,6 +4,13 @@ use crate::{BudgetId, BudgetMode, CostInput, CredentialControl, PriceTable, Rese
 use rtk_types::{RequestId, SpaceId};
 use serde::{Deserialize, Serialize};
 
+/// A tariff applies only to this adapter's generate operation and this exact model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderModel {
+    pub adapter: String,
+    pub model: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum BudgetCommand {
     Create {
@@ -24,6 +31,14 @@ pub enum BudgetCommand {
         child: BudgetId,
         amount: u64,
     },
+    /// Bind a provider operation to its declared envelope and tariff (§14.3, §23.3 PC-20).
+    BindProvider {
+        ledger: BudgetId,
+        model: ProviderModel,
+        limits: CostInput,
+        prices: Option<PriceTable>,
+    },
+    /// Prices for standalone reservations, never a fallback for provider calls.
     Prices {
         ledger: BudgetId,
         prices: PriceTable,
@@ -100,6 +115,8 @@ pub struct ModelCostBinding {
     pub request: RequestId,
     /// The request header's hiding commitment, never a plaintext hash.
     pub content: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ProviderModel>,
     pub input: CostInput,
     pub prices: Option<PriceTable>,
     pub reservation: Option<Reservation>,

@@ -3186,13 +3186,23 @@ impl Provider {
                 ceiling: 10_000_000,
                 concurrency: 4,
             },
-            rtk_delivery::BudgetCommand::Prices {
+            rtk_delivery::BudgetCommand::BindProvider {
+                model: rtk_delivery::ProviderModel {
+                    adapter: "openai".into(),
+                    model: "gpt-test".into(),
+                },
+                limits: rtk_delivery::CostInput {
+                    max_input: Some(262_144),
+                    max_output: Some(4096),
+                    provider_output_cap: true,
+                    tool_cost: Some(0),
+                },
                 ledger,
-                prices: rtk_delivery::PriceTable {
+                prices: Some(rtk_delivery::PriceTable {
                     version: rtk_types::Generation(1),
                     input_price: 1,
                     output_price: 10,
-                },
+                }),
             },
         ] {
             completed(
@@ -3315,7 +3325,10 @@ impl Provider {
 async fn a_provider_call_needs_a_price_for_the_actual_model() {
     let mut provider = Provider::for_model(common::Backend::Sqlite, 10, "unpriced").await;
     let refused = provider.run(true).await;
-    assert_eq!(refused["reply"]["outcome"], "budget-unboundable", "{refused}");
+    assert_eq!(
+        refused["reply"]["outcome"], "budget-unboundable",
+        "{refused}"
+    );
     assert!(provider.fixture.api.completions().is_empty());
     assert_eq!(provider.amounts().await, Some((0, 0, 0)));
     provider.fixture.stop().await;

@@ -577,6 +577,8 @@ Three things concern whoever runs the installation:
 
 The member paying for a provider call needs `spend` or `spend:<ledger>` in the request space. Write a monetary ledger ID as 32 lowercase hexadecimal digits in this right. Note-to-self grants its sole member `spend` by default. In a shared space grant the right explicitly, even when the payer submitted the request. The current minimum class and restrictions apply both when reserving and when starting generation. Cancelling an unused reservation still works after a right is withdrawn.
 
+Use `budget.apply` with `BudgetCommand::BindProvider` for each adapter and model on a ledger. Set `model.adapter` to `openai` or `anthropic` and `model.model` to the exact identifier pinned by the secret policy. Set `limits.max_input` to the adapter conversation limit (262144 bytes), `limits.max_output` to the largest allowed token request, `provider_output_cap` to true and `tool_cost` to zero for generation. Supply a versioned `PriceTable` in integer units per token. Increase the version to change a tariff. The binding shown by `rtk budget binding` keeps the model and prices used for that reservation. The separate `Prices` command only prices standalone reservations. Strict bindings reject missing prices, missing limits, arithmetic overflow and open-ended charges with `budget-unboundable`.
+
 ## Cancel a paid generation
 
 Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.

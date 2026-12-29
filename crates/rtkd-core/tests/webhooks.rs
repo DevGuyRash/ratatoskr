@@ -4181,13 +4181,23 @@ async fn provider_call() {
             ceiling: 10_000_000,
             concurrency: 4,
         },
-        BudgetCommand::Prices {
+        BudgetCommand::BindProvider {
+            model: rtk_delivery::ProviderModel {
+                adapter: "openai".into(),
+                model: "gpt-test".into(),
+            },
+            limits: rtk_delivery::CostInput {
+                max_input: Some(262_144),
+                max_output: Some(4096),
+                provider_output_cap: true,
+                tool_cost: Some(0),
+            },
             ledger,
-            prices: rtk_delivery::PriceTable {
+            prices: Some(rtk_delivery::PriceTable {
                 version: rtk_types::Generation(1),
                 input_price: 1,
                 output_price: 10,
-            },
+            }),
         },
     ] {
         endpoint.monetary_budget(command).await.unwrap();

@@ -5,7 +5,7 @@ use crate::ops::domain;
 use crate::{Error, Result};
 use rtk_custodian::ModelReservation;
 use rtk_custodian::adapter::{OperationManifest, ParamMap};
-use rtk_delivery::{BudgetCommand, BudgetId, CostInput, Reservation};
+use rtk_delivery::{BudgetCommand, BudgetId, CostInput, ProviderModel, Reservation};
 use rtk_sdk::{EffectPermit, Endpoint};
 use rtk_secrets::policy::Parameter;
 use rtk_types::{HasOutcome, Outcome, RequestId, SpaceId};
@@ -28,19 +28,23 @@ impl ProviderBudget {
         ledger: BudgetId,
         space: SpaceId,
         request: RequestId,
+        adapter: &str,
         operation: &OperationManifest,
         parameters: Option<&ParamMap>,
     ) -> Result<Self> {
+        let Some(Parameter::Text(model)) = parameters.and_then(|p| p.get("model")) else {
+            return Err(Error::malformed("a provider call names its model"));
+        };
         let max_output = match parameters.and_then(|parameters| parameters.get("max_tokens")) {
             Some(Parameter::Integer(tokens)) if *tokens > 0 => *tokens as u64,
             _ => return Err(Error::malformed("a provider call names its output limit")),
         };
         endpoint
-            .monetary_budget(BudgetCommand::Reserve {
+            .reserve_provider(
                 ledger,
                 space,
                 request,
-                input: CostInput {
+                CostInput {
                     // A token is at least one byte of the conversation.
                     max_input: operation.content_max,
                     max_output: Some(max_output),
@@ -48,7 +52,11 @@ impl ProviderBudget {
                     // A provider call declares no tool or side effect beyond itself.
                     tool_cost: Some(0),
                 },
-            })
+                ProviderModel {
+                    adapter: adapter.to_owned(),
+                    model: model.clone(),
+                },
+            )
             .await
             .map_err(|error| Error::refused(error.outcome(), "provider budget reservation"))?;
         let reservation = endpoint
