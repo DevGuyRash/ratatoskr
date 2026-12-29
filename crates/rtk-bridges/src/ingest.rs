@@ -283,6 +283,64 @@ impl VerifiedEvent {
         };
         parse_message(self.platform, &json)
     }
+    pub(crate) fn post(&self) -> &str {
+        &self.post
+    }
+
+    /// Provider message IDs, in the same form as the custodian's post receipts.
+    /// A channel alone (including a Telegram chat) is never a reply ID.
+    pub(crate) fn reply_posts(&self) -> Result<Vec<String>> {
+        let json = if self.platform == Platform::Slack {
+            slack_json(&self.body)?
+        } else {
+            serde_json::from_slice(&self.body).map_err(malformed)?
+        };
+        let mut parents = Vec::new();
+        let mut add = |path: &str| -> Result<()> {
+            if json.pointer(path).is_some_and(|value| !value.is_null()) {
+                let id = id_at(&json, path)?;
+                parents.push(if self.platform == Platform::Telegram {
+                    format!("{}/{id}", id_at(&json, "/message/chat/here")?)
+                } else {
+                    id
+                });
+            }
+            Ok(())
+        };
+        match self.platform {
+            Platform::Slack => add("/event/thread_ts")?,
+            Platform::Discord => add("/message_reference/message_id")?,
+            Platform::Teams => {
+                add("/replyToId")?;
+                if let Some((_, root)) =
+                    text_at(&json, "/conversation/id")?.split_once(";messageid=")
+                {
+                    parents.push(root.to_owned());
+                }
+            }
+            Platform::Matrix => {
+                add("/content/m.relates_to/m.in_reply_to/event_id")?;
+                if json
+                    .pointer("/content/m.relates_to/rel_type")
+                    .and_then(|v| v.as_str())
+                    == Some("m.thread")
+                {
+                    add("/content/m.relates_to/event_id")?;
+                }
+            }
+            Platform::Telegram => {
+                if json.get("pressed").is_some() {
+                    add("/message/message_id")?;
+                } else {
+                    add("/message/reply_id")?;
+                    add("/message/thread_id")?;
+                }
+            }
+            _ => {}
+        }
+        Ok(parents)
+    }
+
     pub fn event_id(&self) -> &str {
         &self.id
     }
@@ -577,6 +635,11 @@ impl Ingest {
             || !message.addressed_to(registration.config())
         {
             return Err(Outcome::TargetMismatch.into());
+        }
+        if registration.is_pair().await?
+            && let Some((_, body)) = crate::routing::selector(&message.text)
+        {
+            message.text = body.to_owned();
         }
         let at = self
             .store

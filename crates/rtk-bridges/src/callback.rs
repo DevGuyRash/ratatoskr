@@ -86,13 +86,7 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
     async fn take(&self, headers: &http::HeaderMap, body: Zeroizing<Vec<u8>>) -> Result<Answer> {
         // Before an attachment is ready there is nowhere for an event to go, and nothing about
         // it is kept; the platform is asked to try again.
-        let mut serving = Vec::new();
-        for id in self.bridge.attachments().await? {
-            let registration = self.bridge.registration(id).await?;
-            if registration.is_live(self.bridge.clock.now()).await && self.bridge.ready(id).await? {
-                serving.push(registration);
-            }
-        }
+        let serving = self.bridge.serving_registrations().await?;
         if serving.is_empty() {
             return Err(Outcome::TargetUnavailable.into());
         }
@@ -158,6 +152,9 @@ impl<T, A: BoundUseAuthorizer, G: Gate, M: MacAdapter> Receiver<T, A, G, M> {
                 .any(|registration| message.addressed_to(registration.config()))
         {
             return Ok(Answer::Accepted);
+        }
+        if !start {
+            self.bridge.route(&event, &message, Some(serving)).await?;
         }
         // A Teams card's button waits for its answer; a command there is an ordinary message.
         let waits = event.is_card_action();

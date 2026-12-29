@@ -139,6 +139,12 @@ impl BridgeStore {
             for origin in &origins {
                 put(tx, origin, &at)?;
             }
+            // Synthetic statements (including a choice prompt) have no conversation parent.
+            if message.seq.0 != 0 {
+                for part in post.split(' ') {
+                    put(tx, &key("reply-post", &(registration, part))?, &true)?;
+                }
+            }
             put(tx, &counted, &(files as u64))?;
             put(tx, &source, &(post, at))
         })
