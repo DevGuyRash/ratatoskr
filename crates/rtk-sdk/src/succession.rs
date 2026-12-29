@@ -254,6 +254,12 @@ fn check_history(
 }
 
 impl Endpoint {
+    /// Check this before starting an administration ceremony. A fresh
+    /// destination is inseparable from the retired log it maintains.
+    pub async fn check_successor_naming(&self, space: SpaceId) -> Result<()> {
+        self.run(move |ctx| require_naming(ctx.tx, space)).await
+    }
+
     /// Verify the candidate signature, both local policy copies and the
     /// complete common tip without casting a vote.
     pub async fn inspect_succession(
@@ -734,6 +740,13 @@ pub(crate) fn following_intact(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
 
 pub(crate) fn is_fresh_group(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(fresh::ACTIVE, space.as_bytes())
+}
+
+pub(crate) fn require_naming(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    if is_fresh_group(tx, space)? {
+        return Err(HistoryGap::FreshSource.into());
+    }
+    Ok(())
 }
 
 pub(crate) fn require_agreed_add(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {

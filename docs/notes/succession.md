@@ -178,6 +178,8 @@ After activation, repeat the same command on the executor device to settle a pos
 
 ### Limits of the new group
 
+A fresh group refuses to name successors. A second transfer would have to preserve both its live history and the earlier archive. Keep both stores and both journals.
+
 Ordinary member recovery carries at most 64 selected messages and creates a template policy with a new administrator. It cannot stand for the existing governance. The serving group must preserve the verified name, lock, roles, settings and restrictions, with individual consent to this exact checkpoint and roster. Keep readable history under the original references and retention gates. Preserve link, block, counted view, burn, attachment and drop-box obligations on the old ID. Close outside ingress and disclose what remains unconfirmed. A fresh namespace avoids reusing an old position. It does not erase any obligation.
 
 The original primary stores claims, deduplication results and balances. Old claims have no force in the new space. Old positions remain references into the original archive. A conditional write in the new space can only refer to a write there. The replacement carries uncommitted monetary headroom. It cannot reconstruct a missing ledger, carry a sealed spend register to a new key, authorize a retry from an uncertain outcome or restore membership if a discarded governance change prevents agreement. Keep restrictions even when their withdrawal of permission fell in the excluded end.

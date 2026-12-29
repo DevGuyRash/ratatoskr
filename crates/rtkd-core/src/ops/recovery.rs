@@ -980,6 +980,12 @@ async fn succession(
         ));
     }
     if let Some(names) = input.name {
+        if !names.is_empty() {
+            endpoint
+                .check_successor_naming(space)
+                .await
+                .map_err(succession_error)?;
+        }
         if input.approve || !input.offers.is_empty() || !input.votes.is_empty() || names.len() > 8 {
             return Err(Error::malformed(
                 "Name up to eight replacement servers in a separate step.",

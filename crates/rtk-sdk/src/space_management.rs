@@ -591,6 +591,13 @@ impl Endpoint {
         options: PolicyChange,
     ) -> Result<(OutboxId, Generation)> {
         self.run_changed(move |ctx| {
+            if options
+                .successors
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty())
+            {
+                crate::succession::require_naming(ctx.tx, space)?;
+            }
             let mut record = space::load(ctx.tx, space)?;
             space::require_sendable(&record)?;
             crate::recovery_evidence::require_ready(ctx)?;

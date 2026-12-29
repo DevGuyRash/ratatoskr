@@ -43,6 +43,10 @@ fn fenced() -> BrokerError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HistoryGap {
     #[error(
+        "A fresh space cannot name another successor. This version cannot transfer its earlier archive and the active group together. Keep both stores and their journals."
+    )]
+    FreshSource,
+    #[error(
         "The declared auditor is missing. Include the auditor and obtain their agreement. The members cannot drop an audit requirement during recovery."
     )]
     Auditor,
@@ -103,7 +107,9 @@ pub enum HistoryGap {
 impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
-            Self::Guest | Self::RevokedMember | Self::Auditor => Outcome::PolicyDenied,
+            Self::Guest | Self::RevokedMember | Self::Auditor | Self::FreshSource => {
+                Outcome::PolicyDenied
+            }
             Self::Prepared => Outcome::CapabilityAbsent,
             Self::LeftOut => Outcome::NotAdmitted,
             Self::Different { .. } => Outcome::HeaderMismatch,
