@@ -285,6 +285,7 @@ pub(super) fn run(
     child.depth = 1;
     child.relay = None;
     child.recipients = vec![Recipient {
+        device: None,
         principal: p(3),
         agent: true,
         custodian: recipient,
@@ -333,6 +334,7 @@ pub(super) fn run(
     parent.budget.slices.clear();
     let other = CustodianId([9; 32]);
     parent.recipients.push(Recipient {
+        device: None,
         principal: p(4),
         agent: true,
         custodian: other,

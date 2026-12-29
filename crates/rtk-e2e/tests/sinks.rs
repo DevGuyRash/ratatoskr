@@ -743,14 +743,50 @@ async fn workload(reference: bool) {
         return;
     }
     idle.sort_unstable();
-    // Nonparametric 97.5% one-sided order statistics for each population's
-    // p99. Binomial tails at rank 2386 of 2400 and 1181 of 1200 respectively.
+    // Each binomial tail is at most 1.25% under independent sampling.
+    // For exceedances above p99, use [14,36] of 2400 and [5,20] of 1200.
+    let baseline = (idle[2363], idle[2386]);
+    let traffic = (loaded[1179], loaded[1195]);
     eprintln!(
-        "W6 pooled idle p99={:?}, upper={:?}, loaded p99={:?}, lower={:?}",
-        idle[2375], idle[2385], loaded[1187], loaded[1180]
+        "W6 pooled idle p99={:?} {baseline:?}, loaded p99={:?} {traffic:?}",
+        idle[2375], loaded[1187]
     );
-    assert!(
-        loaded[1180] <= idle[2385],
-        "loaded p99 lower bound exceeds the idle upper bound"
+    if let Err(reason) = compare_p99(baseline, traffic) {
+        panic!("W6: {reason}");
+    }
+}
+
+fn compare_p99(
+    (idle_low, idle_high): (Duration, Duration),
+    (low, high): (Duration, Duration),
+) -> Result<(), &'static str> {
+    let minimum = low.as_nanos() * 100;
+    let maximum = high.as_nanos() * 100;
+    if minimum > idle_high.as_nanos() * 105 || maximum < idle_low.as_nanos() * 95 {
+        Err("p99 changed")
+    } else if idle_low.is_zero()
+        || minimum < idle_high.as_nanos() * 95
+        || maximum > idle_low.as_nanos() * 105
+    {
+        Err("not precise enough")
+    } else {
+        Ok(())
+    }
+}
+
+#[test]
+fn w6_requires_precision_even_when_the_point_estimates_match() {
+    let ms = Duration::from_millis;
+    let idle = (ms(100), ms(100));
+    assert_eq!(compare_p99(idle, (ms(95), ms(105))), Ok(()));
+    assert_eq!(
+        compare_p99(idle, (ms(80), ms(120))),
+        Err("not precise enough")
     );
+    assert_eq!(
+        compare_p99((ms(80), ms(120)), idle),
+        Err("not precise enough")
+    );
+    assert_eq!(compare_p99(idle, (ms(106), ms(110))), Err("p99 changed"));
+    assert_eq!(compare_p99(idle, (ms(80), ms(94))), Err("p99 changed"));
 }

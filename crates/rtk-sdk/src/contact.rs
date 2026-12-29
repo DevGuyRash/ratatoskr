@@ -1139,12 +1139,11 @@ impl Endpoint {
                 .map(|(_, sent)| sent)
                 .filter(|sent| sent.open() && !matches!(sent.phase, Phase::Close(Next::Forget)));
             let Some(sent) = sent else {
-                // Another device may have invited them.
+                // A direct invitation has no sent introduction. Other devices may have invited them too.
                 if !is_member(ctx, space)? {
                     return Err(Outcome::NotFound.into());
                 }
-                permission::end_elsewhere(ctx, space, recipient)?;
-                return Ok(Withdrawn::OnItsWay);
+                return permission::end_elsewhere(ctx, space, recipient, false);
             };
             let phase = match sent.phase {
                 Phase::Seal(_) | Phase::Submit(_) | Phase::Answer | Phase::Close(_) => {
@@ -1159,11 +1158,7 @@ impl Endpoint {
             if !space::find(ctx.tx, space)?.is_some_and(|record| record.is_operational()) {
                 return Ok(Withdrawn::Here);
             }
-            match permission::end_elsewhere(ctx, space, recipient) {
-                Ok(()) => Ok(Withdrawn::OnItsWay),
-                Err(error) if error.outcome() == Outcome::NotFound => Ok(Withdrawn::Here),
-                Err(error) => Err(error),
-            }
+            permission::end_elsewhere(ctx, space, recipient, true)
         })
         .await
     }

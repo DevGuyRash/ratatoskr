@@ -81,13 +81,14 @@ impl Org {
     /// the operator who read what it says.
     fn signs(&self, partners: &[&Path]) -> PathBuf {
         let list = self.env.path("partners.rce");
-        let mut signing = Command::new(rtk_testkit::bin_path("rtkd", "rtkd"))
+        let mut signing = Command::new(self.daemon.executable())
             .args(["org-root", "partners", "--state-dir"])
             .arg(self.daemon.state.path())
             .arg("--out")
             .arg(&list)
             .args(partners)
             .env_clear()
+            .env("RTK_E2E_PARTNERS", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -342,6 +343,7 @@ async fn orgs() -> (Org, Org) {
             broker: None,
             env,
         };
+        org.daemon.enable_partner_test().await;
         org.start().await;
         orgs.push(org);
     }
@@ -397,7 +399,6 @@ async fn asks_to_join(org: &Org, space: SpaceId) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "switched off (rtkd_core::partners::offered): the journey across two servers has not passed"]
 async fn an_organization_that_is_not_listed_stays_a_stranger() {
     let (alice, bob) = orgs().await;
     let space = open_space(&alice).await;
@@ -429,7 +430,6 @@ async fn an_organization_that_is_not_listed_stays_a_stranger() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "switched off (rtkd_core::partners::offered): the journey across two servers has not passed"]
 async fn people_of_two_servers_share_a_direct_space_and_a_group() {
     let (mut alice, mut bob) = partners().await;
     // What an administrator sees, and a list that says nothing here.
@@ -510,7 +510,6 @@ async fn people_of_two_servers_share_a_direct_space_and_a_group() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "switched off (rtkd_core::partners::offered): the journey across two servers has not passed"]
 async fn somebody_of_another_server_asks_to_join() {
     let (alice, bob) = partners().await;
     let space = open_space(&alice).await;
@@ -548,4 +547,22 @@ async fn somebody_of_another_server_asks_to_join() {
     bob.hears("you found us").await;
     bob.says(&space, "from the other side").await;
     alice.hears("from the other side").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_partner_list_leaves_local_custody_running() {
+    let (mut home, other) = partners().await;
+    drop(home.daemon.process.take());
+    // A well-formed list whose signer is not the current home root.
+    std::fs::copy(
+        other.env.path("partners.rce"),
+        home.daemon.state.path().join(rtkd_core::partners::FILE),
+    )
+    .unwrap();
+    home.start_daemon().await;
+    let status = home.done(&["daemon", "status"]).await;
+    assert!(status["partners_refused"].is_object(), "{status}");
+    assert!(status["partners"].is_null() || status["partners"] == json!([]));
+    let refused = asks_to_join(&home, open_space(&other).await).await;
+    assert_eq!(refused["outcome"], "not-admitted", "{refused}");
 }

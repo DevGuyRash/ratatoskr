@@ -525,10 +525,27 @@ async fn declare<P: JournalApplier, J: JournalStore>(
         .clone();
     // The journal says what the principal's other devices are and which controllers are in force.
     let entries = journals.read(principal).ok_or_else(denied)?;
-    let (mut records, active, in_force) = match service.follow_journal(principal, entries).await? {
-        Some(journaled) => (journaled.custody, journaled.active, journaled.controllers),
-        None => (Default::default(), [device].into(), None),
-    };
+    let (mut records, active, in_force, verified) =
+        match service.follow_journal(principal, entries).await? {
+            Some(journaled) => {
+                if !journaled.active.contains(&device)
+                    || !journaled
+                        .entry
+                        .devices
+                        .iter()
+                        .any(|listed| listed.device == device && listed.device_key == key)
+                {
+                    return Err(denied());
+                }
+                (
+                    journaled.custody,
+                    journaled.active,
+                    journaled.controllers,
+                    true,
+                )
+            }
+            None => (Default::default(), [device].into(), None, false),
+        };
     if records.latest(device) != Some(&standing) {
         records.state(standing);
     }
@@ -553,19 +570,35 @@ async fn declare<P: JournalApplier, J: JournalStore>(
             .ok_or_else(|| AuthorityFailure::of(Outcome::SeparationRequired))?,
         Err(error) => return Err(error.into()),
     };
-    let posture = rtk_sdk::MemberPosture::issue(
+    // Only the verified history can establish a deciding device. A signed
+    // declaration of the current role cannot erase earlier service to agents.
+    let keys = verified.then(|| {
+        rtk_sdk::DeviceKeys::from_journal(
+            record.enrollment.credential.statement.kind,
+            key,
+            device,
+            &set,
+            &active,
+            &records,
+        )
+    });
+    let mut posture = rtk_sdk::MemberPosture::issue(
         principal,
         device,
         &service.configuration().authority,
         &set,
         &active,
         &records,
-        // It names no device for a custodian on another machine.
-        None,
+        keys.as_ref(),
         None,
         rtk_env::Clock::now(&rtk_env::SystemClock),
     )
     .ok_or_else(denied)?;
+    if let Some(keys) = keys {
+        let name = posture.device_name(keys).map_err(|_| denied())?;
+        let signed = service.sign_declaration(principal, name).await?;
+        posture.issued.as_mut().ok_or_else(denied)?.named = Some(signed);
+    }
     let posture = service.sign_declaration(principal, posture).await?;
     let rtk_kt::LookupResult::Found(lookup) = service
         .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))

@@ -56,6 +56,9 @@ pub struct DelegateRegistration {
     /// What its capability was made with, for the operator to read. The capability decides.
     #[serde(default)]
     pub rights: BTreeSet<Right>,
+    /// Exact accepted generations. A replacement never inherits an earlier grant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gifts: Vec<rtk_sdk::SecretGift>,
     pub assistant: Option<Assistant>,
     pub services: Vec<DelegateService>,
     /// The credential expiry when the trusted provisioner knows it. File-configured
@@ -63,6 +66,18 @@ pub struct DelegateRegistration {
     #[serde(default)]
     pub expires: Option<Timestamp>,
 }
+impl DelegateRegistration {
+    pub(crate) fn secret_scope(&self) -> Result<rtk_sdk::DelegateScope> {
+        Ok(rtk_sdk::DelegateScope {
+            space: self.space,
+            threads: self.threads.clone(),
+            rights: self.rights.clone(),
+            expires: self.expires.ok_or(Outcome::PolicyDenied)?,
+            secrets: self.gifts.iter().map(|gift| gift.handle).collect(),
+        })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
     registration: DelegateRegistration,
@@ -420,6 +435,24 @@ impl AuthStore {
             }
             Ed25519VerifyingKey::from_bytes(&key).map_err(|e| Error::from(e.outcome()))?;
         }
+        if !registration.gifts.is_empty() {
+            let scope = registration.secret_scope()?;
+            if scope.secrets.len() != registration.gifts.len() {
+                return Err(Outcome::Malformed.into());
+            }
+            self.endpoint.check_delegate_scope(scope).await?;
+            for gift in &registration.gifts {
+                if self
+                    .endpoint
+                    .gateway_secret(registration.space, gift.handle)
+                    .await?
+                    .gift
+                    != *gift
+                {
+                    return Err(Outcome::NotFound.into());
+                }
+            }
+        }
         let context = DelegateContext::new(
             registration.principal,
             CapabilityToken::from_bytes(token.to_bytes()).map_err(|e| Error::from(e.outcome()))?,
@@ -765,6 +798,54 @@ impl AuthStore {
             .try_acquire_owned()
             .map_err(|_| Outcome::Overloaded.into())
     }
+    /// Recheck the exact credential after waits, including before dispatch and release.
+    pub(crate) async fn require_grant(
+        &self,
+        auth: &Authenticated,
+        gift: rtk_sdk::SecretGift,
+    ) -> Result<[u8; 32]> {
+        let token = Zeroizing::new(auth.token.to_bytes());
+        let digest = rtk_sdk::services::crypto::sha256(&token);
+        let key = credential_key(&token);
+        let private = self.private.clone();
+        let clock = self.endpoint.clock();
+        let principal = auth.registration.principal;
+        self.compute
+            .submit(move || {
+                private.with_txn(|tx| {
+                    let current = active_record(tx, &key, clock.now())?.registration;
+                    if current.principal != principal
+                        || current.space != gift.space
+                        || !current.gifts.contains(&gift)
+                    {
+                        return Err(StoreError::Refused(Outcome::NotFound));
+                    }
+                    Ok(())
+                })
+            })?
+            .await??;
+        // A file-provisioned credential may have an earlier caveat than its registration.
+        let delegated = self
+            .endpoint
+            .delegate(auth.context(RequestId::from_bytes([0; 16]))?);
+        for thread in &auth.registration.threads {
+            for op in [rtk_sdk::GATEWAY_READ, "send", "claim", "secret.use"] {
+                if delegated
+                    .authorize(OperationRequest {
+                        space: Some(gift.space),
+                        thread: Some(*thread),
+                        ..OperationRequest::new(op, Vec::new())
+                    })
+                    .await
+                    .is_ok()
+                {
+                    return Ok(digest);
+                }
+            }
+        }
+        Err(Outcome::PolicyDenied.into())
+    }
+
     pub async fn authenticate(
         &self,
         method: http::Method,
