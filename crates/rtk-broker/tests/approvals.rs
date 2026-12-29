@@ -12,6 +12,8 @@ on_both! {
     a_secret_end_follows_the_repaired_settlement => repaired_end;
     a_burn_can_follow_a_settlement_in_the_other_journal => settlement_before_burn;
     a_settlement_at_an_occupied_position_closes_only_one_space => conflicting_settlement;
+    a_settlement_cannot_take_a_burned_position_in_a_backup => settled_over_burn_in_backup;
+    a_settlement_cannot_take_a_burned_position_in_the_original => settled_over_burn_in_original;
     a_missing_reservation_before_a_settlement_closes_the_space => missing_reservation;
     concurrent_attempts_cannot_consume_one_approval_twice => consume_once;
     approval_consumption_survives_a_crash_before_apply => crash_consumption;
@@ -490,6 +492,89 @@ async fn conflicting_settlement(env: Env) {
         )
         .await,
         1
+    );
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut client, other, 0, b"unaffected").await;
+    client.close().await;
+    broker.stop().await;
+}
+
+async fn settled_over_burn_in_backup(env: Env) {
+    settled_over_burn(env, true).await;
+}
+async fn settled_over_burn_in_original(env: Env) {
+    settled_over_burn(env, false).await;
+}
+
+/// PRD §19: the server deleted a message, and a copy that did not know of it settled at the same
+/// position. No content is left there to compare, neither in the server's own store nor in a
+/// `backup` from before the message.
+async fn settled_over_burn(env: Env, backup: bool) {
+    use rtk_broker::wire::BudgetSettled;
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = funded(&mut client, &id).await;
+    let request = reserve(&mut client, &id, space).await;
+    let other = create_space(&mut client).await;
+    client.close().await;
+    broker.stop().await;
+    let main = Stores::main(&env);
+    let restored = older_primary(&env).await;
+    // The copy has an authority journal of its own, and shares the evidence.
+    let copy = Stores {
+        primary: snapshot_store(&env, &main.primary, "copy_primary").await,
+        authority: snapshot_store(&env, &main.authority, "copy_authority").await,
+        state: "copy".into(),
+        ..main.clone()
+    };
+    let broker = env.start(Start::default()).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let spec = Spec {
+        policy_generation: Generation(2),
+        ..Spec::text()
+    };
+    let sent = message(&id, space, 0, &spec, b"deleted");
+    let sent = open_or_refusal::<SendAccepted>(&client.call(&sent).await).unwrap();
+    let burned = sent.annotation.statement.seq;
+    delete_message(&mut client, &sent).await;
+    client.close().await;
+    broker.stop().await;
+
+    let seed = [random16(), random16()].concat().try_into().unwrap();
+    let broker = env.start_with(&copy, seed, Start::default(), None).await;
+    let mut client = Client::connect(broker.addr, &env.ca, &id).await;
+    let operation = e1_settle(space, request, ApprovalDigest([9; 32]));
+    // Each refused attempt takes a later generation, until it passes the server's.
+    let mut settled = Err(Outcome::Fenced);
+    for _ in 0..8 {
+        settled = open_or_refusal::<BudgetSettled>(&client.call(&operation).await);
+        if settled.is_ok() {
+            break;
+        }
+    }
+    assert_eq!(settled.unwrap().seq, burned);
+    client.close().await;
+    broker.stop().await;
+
+    let stores = if backup { restored } else { main };
+    let broker = env
+        .start_with(&stores, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    assert_eq!(broker.report.closed_spaces, [(space, burned)]);
+    assert_eq!(
+        env.query_count_in(
+            &stores,
+            Db::Primary,
+            "SELECT count(*) FROM space_log WHERE space_id=$1 AND seq=$2 AND NOT burned",
+            &[
+                SqlParam::Bytes(space.as_bytes().to_vec()),
+                SqlParam::Int(burned.0.try_into().unwrap()),
+            ],
+        )
+        .await,
+        0
     );
     let mut client = Client::connect(broker.addr, &env.ca, &id).await;
     send_text(&mut client, other, 0, b"unaffected").await;

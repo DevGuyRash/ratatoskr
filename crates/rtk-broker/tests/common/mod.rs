@@ -3378,21 +3378,28 @@ pub async fn older_primary(env: &Env) -> Stores {
 }
 
 pub async fn snapshot_primary(env: &Env, name: &str) -> Stores {
-    let mut stores = Stores::main(env);
+    let main = Stores::main(env);
+    Stores {
+        primary: snapshot_store(env, &main.primary, name).await,
+        ..main
+    }
+}
+
+/// Copy one store of a stopped broker; what the copy is called in [`Stores`].
+pub async fn snapshot_store(env: &Env, store: &str, name: &str) -> String {
     if let Some(pg) = &env.pg {
         pg.execute(
             "postgres",
-            &format!("CREATE DATABASE {name} TEMPLATE \"{}\"", stores.primary),
+            &format!("CREATE DATABASE {name} TEMPLATE \"{store}\""),
         )
         .await;
-        stores.primary = name.into();
+        name.into()
     } else {
         let backup = format!("{name}.db");
-        rusqlite::Connection::open(env.path(&stores.primary))
+        rusqlite::Connection::open(env.path(store))
             .unwrap()
             .execute("VACUUM INTO ?1", [env.path(&backup).to_str().unwrap()])
             .unwrap();
-        stores.primary = backup;
+        backup
     }
-    stores
 }
