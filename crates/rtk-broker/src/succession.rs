@@ -348,6 +348,7 @@ pub const MAX_VOTES: usize = 128;
 /// A candidate checkpoint. Both principals independently reconstruct the statement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proposal {
+    pub selection: rtk_delivery::VoterSelection,
     pub space: SpaceId,
     pub previous: BrokerId,
     pub successor: VerifyingKey,
@@ -437,7 +438,11 @@ impl Proposal {
         {
             return Err(denied());
         }
-        let (electorate, _) = plan.quorum(&policy.lock)?.required()?;
+        let (electorate, required) = plan.quorum(&policy.lock)?.required()?;
+        if self.selection.voters.len() != required || !self.selection.voters.is_subset(&electorate)
+        {
+            return Err(denied());
+        }
         let members: BTreeSet<_> = devices.values().map(|(p, _)| *p).collect();
         let keys: std::collections::HashSet<_> = devices.values().map(|(_, key)| *key).collect();
         // All devices are bound to the checkpoint. Only a voter could
@@ -480,6 +485,7 @@ impl Proposal {
             return Err(denied());
         }
         Ok(SuccessionStatement {
+            selection: Some(self.selection.clone()),
             space: self.space,
             new_broker: successor,
             generation: generation.next().ok_or_else(fenced)?,
@@ -926,7 +932,21 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
             }
         }
     }
+    let selection = match phase {
+        Phase::Install(decision) | Phase::Resume(decision) => {
+            decision.statement.selection.clone().ok_or_else(denied)?
+        }
+        _ => {
+            let rule = source.policy.succession.as_ref().ok_or_else(denied)?;
+            let (eligible, threshold) = rule.quorum(&source.policy.lock)?.required()?;
+            rtk_delivery::VoterSelection {
+                voters: eligible.into_iter().take(threshold).collect(),
+                attempt: 0,
+            }
+        }
+    };
     let proposal = Proposal {
+        selection,
         space,
         previous,
         successor,
@@ -1002,7 +1022,11 @@ pub(crate) async fn inspect<
         Phase::Inspect,
     )
     .await?;
+    let mut proposal = proposal;
     if let Some(certificate) = certificate {
+        proposal
+            .selection
+            .clone_from(&certificate.offer.statement.proposal.selection);
         for ballot in &certificate.ballots {
             let report = &ballot.report.statement;
             let first = report.records.first().ok_or_else(fenced)?.statement.seq;
@@ -1312,6 +1336,10 @@ where
         },
     )
     .await?;
+    let mut proposal = proposal;
+    if let Some(cut) = cut {
+        proposal.selection.clone_from(&cut.selection);
+    }
     check_devices(journals, &source).await?;
     let mut history = files(journals, space).await?;
     if !resuming {

@@ -451,7 +451,8 @@ impl Endpoint {
                 .map_err(refused)?
                 .required()
                 .map_err(|e| SdkError::from(e.outcome()))?;
-            if !voters.contains(&ctx.principal()?) {
+            let principal = ctx.principal()?;
+            if !voters.contains(&principal) || !proposal.selection.voters.contains(&principal) {
                 return Err(Outcome::PolicyDenied.into());
             }
             let space = statement.space;
@@ -510,6 +511,7 @@ impl Endpoint {
                 .ok_or(SdkError::Outcome(Outcome::CeremonyRequired))?;
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;
             let vote = SuccessionVote {
+                retirement: None,
                 device: ctx.inner.device,
                 statement: Signed::sign(statement, ctx.inner.keys().signing())?,
             };

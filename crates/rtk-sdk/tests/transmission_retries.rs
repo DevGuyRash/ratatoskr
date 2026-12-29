@@ -486,6 +486,7 @@ fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
     }
     let successor = new.broker.verifying_key();
     let statement = rtk_delivery::SuccessionStatement {
+        selection: None,
         space,
         new_broker: rtk_proto::BrokerId::from_key(&successor),
         generation: rtk_types::Generation(1),

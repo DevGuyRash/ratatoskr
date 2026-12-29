@@ -6,6 +6,7 @@ use rtk_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 fn setup() -> (SuccessionStatement, Vec<SuccessionVote>, SuccessionPolicy) {
     let statement = SuccessionStatement {
+        selection: None,
         space: s(1),
         new_broker: BrokerId([2; 32]),
         generation: Generation(2),
@@ -27,6 +28,7 @@ fn setup() -> (SuccessionStatement, Vec<SuccessionVote>, SuccessionPolicy) {
             },
         );
         votes.push(SuccessionVote {
+            retirement: None,
             device: d(i),
             statement: Signed::sign(statement.clone(), &key).unwrap(),
         });
@@ -49,6 +51,7 @@ fn succession_verifies_signatures_quorum_broker_generation_and_common_anchor() {
     verify_succession(&statement, &votes, &policy).unwrap();
     let mut noisy = votes.clone();
     noisy.push(SuccessionVote {
+        retirement: None,
         device: d(99),
         statement: votes[0].statement.clone(),
     });

@@ -384,7 +384,11 @@ enum Job {
         enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
         metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
     },
-    Inspect(rtk_types::SpaceId, Option<Box<fresh::Assembly>>),
+    Inspect(
+        rtk_types::SpaceId,
+        Option<Box<fresh::Assembly>>,
+        rtk_delivery::VoterSelection,
+    ),
     Install(Box<crate::succession::Appointment>),
     Open(Box<rtk_proto::Signed<fresh::Opening>>),
 }
@@ -431,7 +435,20 @@ pub async fn succession_status(
     rtk_proto::Signed<crate::succession::Offer>,
     Option<rtk_types::SpaceId>,
 )> {
-    match offline(config, Job::Inspect(space, None)).await? {
+    selected_succession(config, space, Default::default()).await
+}
+
+/// Choose the intended quorum for an intact appointment. An empty
+/// selection uses the first threshold of eligible principals in ID order.
+pub async fn selected_succession(
+    config: &BrokerConfig,
+    space: rtk_types::SpaceId,
+    selection: rtk_delivery::VoterSelection,
+) -> BrokerResult<(
+    rtk_proto::Signed<crate::succession::Offer>,
+    Option<rtk_types::SpaceId>,
+)> {
+    match offline(config, Job::Inspect(space, None, selection)).await? {
         Opened::Offer(proposal, agreed) => Ok((*proposal, agreed)),
         _ => Err(BrokerError::Failed("expected succession offer")),
     }
@@ -470,7 +487,12 @@ async fn inspect_assembly(
     assembly: fresh::Assembly,
 ) -> BrokerResult<fresh::Inspection> {
     let space = assembly.certificate.offer.statement.proposal.space;
-    match offline(config, Job::Inspect(space, Some(Box::new(assembly)))).await? {
+    match offline(
+        config,
+        Job::Inspect(space, Some(Box::new(assembly)), Default::default()),
+    )
+    .await?
+    {
         Opened::Certified(plan) => Ok(*plan),
         _ => Err(BrokerError::Failed("expected verified appointment")),
     }
@@ -764,13 +786,13 @@ where
         return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
     }
     match job {
-        Job::Inspect(space, submitted) => {
+        Job::Inspect(space, submitted, selection) => {
             let path = config
                 .signing_directory()
                 .join(format!("members-{space}.rce"));
             let prior = fresh::accepted(&path, &keys.verifying_key(), space)?;
             let destination = prior.as_ref().map(|a| a.plan.destination);
-            let (offer, policy, devices, signers) = crate::succession::inspect(
+            let (mut offer, policy, devices, signers) = crate::succession::inspect(
                 &journals,
                 space,
                 &keys,
@@ -832,6 +854,11 @@ where
                     .await??;
                 return Ok(Opened::Certified(Box::new((plan, signed))));
             }
+            offer.proposal.selection.attempt = selection.attempt;
+            if !selection.voters.is_empty() {
+                offer.proposal.selection.voters = selection.voters;
+            }
+            offer.proposal.statement(&policy, &devices)?;
             let signed = journals
                 .compute()
                 .submit(move || rtk_proto::Signed::sign(offer, keys.signing()))?

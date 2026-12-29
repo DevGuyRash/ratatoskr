@@ -412,7 +412,8 @@ impl Endpoint {
             let id = ceremony::proposal(ctx.principal()?, &typed, ctx.now, ctx.now)?.id;
             let pending = ceremony::pending(ctx.tx, id)?.ok_or(Outcome::CeremonyRequired)?;
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;
-            let vote = SuccessionVote { device: ctx.inner.device, statement: Signed::sign(statement.clone(), ctx.inner.keys().signing())? };
+            let vote = SuccessionVote {
+                retirement: None, device: ctx.inner.device, statement: Signed::sign(statement.clone(), ctx.inner.keys().signing())? };
             ctx.tx.put(READY, &statement.anchor.hash, proof)?;
             ctx.tx.put(crate::succession::VOTE, space.as_bytes(), &vote)?;
             ctx.tx.delete(REVIEW, id.as_bytes())?;

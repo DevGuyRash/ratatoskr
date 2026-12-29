@@ -26,6 +26,7 @@ pub(super) fn run(
         hash: [8; 32],
     };
     let statement = rtk_delivery::SuccessionStatement {
+        selection: None,
         space: space(),
         new_broker: BrokerId([9; 32]),
         generation: Generation(2),
@@ -59,6 +60,7 @@ pub(super) fn run(
         .enumerate()
         .map(|(n, k)| {
             Ok(rtk_delivery::SuccessionVote {
+                retirement: None,
                 device: d(n as u8),
                 statement: Signed::sign(statement.clone(), k)?,
             })
@@ -680,10 +682,12 @@ fn recovered_pair_quorums(
         },
     );
     let recovered_vote = SuccessionVote {
+        retirement: None,
         device: d(3),
         statement: Signed::sign(statement.clone(), &replacement)?,
     };
     let reissued_vote = SuccessionVote {
+        retirement: None,
         device: d(4),
         statement: Signed::sign(statement.clone(), &new_key)?,
     };
@@ -711,6 +715,7 @@ fn recovered_pair_quorums(
     ] {
         let mut policy = policy.clone();
         let impersonation = SuccessionVote {
+            retirement: None,
             device: d(0),
             statement: reissued_vote.statement.clone(),
         };

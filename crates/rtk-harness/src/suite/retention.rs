@@ -903,6 +903,7 @@ fn succession_after_burn(
     )?)?;
     let successor = SigningKey::generate(rng, KeyClass::Broker);
     let statement = SuccessionStatement {
+        selection: None,
         space: space(),
         new_broker: BrokerId::from_key(&successor.verifying_key()),
         generation: Generation(2),
@@ -938,6 +939,7 @@ fn succession_after_burn(
     };
     let vote = |device, key: &SigningKey| -> Result<_, Error> {
         Ok(SuccessionVote {
+            retirement: None,
             device,
             statement: Signed::sign(statement.clone(), key)?,
         })

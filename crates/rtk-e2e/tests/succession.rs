@@ -1832,6 +1832,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         evidence.head(scope).await.unwrap(),
     );
     let obsolete = rtk_delivery::SuccessionStatement {
+        selection: None,
         space,
         new_broker: successors[0],
         generation: first_acquisition.generation,
@@ -1841,6 +1842,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         },
     };
     let old_vote = rtk_delivery::SuccessionVote {
+        retirement: None,
         device: a.member.device,
         statement: rtk_proto::Signed::sign(obsolete.clone(), &voter.key).unwrap(),
     };

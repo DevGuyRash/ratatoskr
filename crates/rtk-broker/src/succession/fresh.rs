@@ -66,6 +66,7 @@ pub struct Comparison {
 /// The MLS checkpoint is calculated independently by each voter at through.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
+    pub eligible: BTreeSet<PrincipalId>,
     pub organizer: PrincipalId,
     pub previous: BrokerId,
     pub destination: SpaceId,
@@ -327,6 +328,13 @@ impl Comparison {
             return Err(denied());
         }
         let mut statement = proposal.statement(policy, devices)?;
+        let rule = policy.succession.as_ref().ok_or_else(denied)?;
+        let (eligible, _) = rule.quorum(&policy.lock)?.required()?;
+        statement.selection.as_mut().ok_or_else(denied)?.voters = self
+            .reports
+            .keys()
+            .map(|device| devices.get(device).map(|(p, _)| *p).ok_or_else(denied))
+            .collect::<BrokerResult<_>>()?;
         let binding = tagged_digest(
             "ratatoskr.succession.fresh/1",
             &(&statement, self, checkpoint, &members, terms),
@@ -343,6 +351,7 @@ impl Comparison {
             &(binding, destination),
         )?;
         Ok(Plan {
+            eligible,
             organizer,
             previous: proposal.previous,
             destination,

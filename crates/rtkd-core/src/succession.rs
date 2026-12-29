@@ -57,6 +57,8 @@ pub async fn operator(
     config: &Path,
     space: Option<SpaceId>,
     votes: &[String],
+    voters: &[rtk_types::PrincipalId],
+    attempt: u64,
 ) -> Result<serde_json::Value> {
     let config = BrokerConfig::load(config).map_err(refusal)?;
     if config.state.successor.is_none() {
@@ -73,14 +75,22 @@ pub async fn operator(
             serde_json::json!({"broker":broker,"guidance":"Give this ID to the creator or a group administrator to name in advance. Keep this configuration and key directory for the replacement."}),
         ),
         (Some(space), []) => {
-            let (offer, agreed_destination) = rtk_broker::succession_status(&config, space)
-                .await
-                .map_err(refusal)?;
+            let selection = rtk_delivery::VoterSelection {
+                voters: voters.iter().copied().collect(),
+                attempt,
+            };
+            if selection.voters.len() != voters.len() {
+                return Err(Error::malformed("Name each voting principal once."));
+            }
+            let (offer, agreed_destination) =
+                rtk_broker::selected_succession(&config, space, selection)
+                    .await
+                    .map_err(refusal)?;
             let through = offer.statement.proposal.history.len();
             let bytes = rtk_codec::to_vec(&offer)
                 .map_err(|_| Error::malformed("The signed offer could not be encoded."))?;
             Ok(
-                serde_json::json!({"broker":broker,"space":space,"agreed_destination":agreed_destination,"through":through,"checked_at":offer.statement.checked_at,"offer":BASE64.encode(&bytes),"guidance":"Give this private file to members. Keep the original process stopped and collect exactly the required votes shown by rtk space successors."}),
+                serde_json::json!({"broker":broker,"space":space,"voters":offer.statement.proposal.selection.voters,"attempt":attempt,"agreed_destination":agreed_destination,"through":through,"checked_at":offer.statement.checked_at,"offer":BASE64.encode(&bytes),"guidance":"Give this private file to members. Keep the original process stopped and collect exactly the named votes for an intact move. For a fresh move the history reports name the voters."}),
             )
         }
         (None, files) if !files.is_empty() && files.len() <= MAX_VOTES => {

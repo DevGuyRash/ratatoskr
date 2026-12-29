@@ -8,6 +8,7 @@ fn hex(bytes: Vec<u8>) -> String {
 #[test]
 fn succession_rce_golden() {
     let s = SuccessionStatement {
+        selection: None,
         space: s(1),
         new_broker: rtk_proto::BrokerId([2; 32]),
         generation: Generation(3),

@@ -15,6 +15,7 @@ pub(crate) fn origin_key() -> DedupKey {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Cut {
+    pub(super) selection: rtk_delivery::VoterSelection,
     opening: Signed<fresh::Opening>,
     inspection: [u8; 32],
     evidence: JournalHead,
@@ -181,6 +182,7 @@ where
         first.consent = None;
         first.journal_admission = None;
         let cut = Cut {
+            selection: offer.proposal.selection.clone(),
             opening,
             inspection,
             evidence: offer.proposal.evidence,

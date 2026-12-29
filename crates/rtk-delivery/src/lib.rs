@@ -66,9 +66,9 @@ pub use effect::{
 pub use error::{DeliveryError, Result};
 pub use federation::{
     Anchor, AnchorReconciliation, EquivocationDetector, EquivocationEvidence, EquivocationResult,
-    SequenceStamp, SequencerView, SuccessionPolicy, SuccessionQuorum, SuccessionSigner,
-    SuccessionStatement, SuccessionVote, decode_succession, reconcile_after_anchor, valid_stamp,
-    verify_succession,
+    Retirement, SequenceStamp, SequencerView, SuccessionPolicy, SuccessionQuorum, SuccessionSigner,
+    SuccessionStatement, SuccessionVote, VoterSelection, decode_succession, reconcile_after_anchor,
+    valid_stamp, verify_succession,
 };
 pub use handling::{
     DeadLetterEntry, DeliveryChecks, DeliveryEntry, DeliveryItem, DeliveryQueue, DeliveryState,

@@ -1408,6 +1408,12 @@ pub enum OperatorCommand {
         config: PathBuf,
         #[arg(long, conflicts_with = "vote")]
         space: Option<rtk_types::SpaceId>,
+        /// Name each intended voter for an intact move. Omit for the first eligible majority in ID order.
+        #[arg(long, requires = "space")]
+        voter: Vec<rtk_types::PrincipalId>,
+        /// Use a different number to repeat an otherwise identical retired decision.
+        #[arg(long, requires = "space")]
+        attempt: Option<u64>,
         #[arg(long)]
         vote: Vec<PathBuf>,
         /// Check a certified fresh appointment against the surviving stores.
@@ -4943,13 +4949,15 @@ where
                     config,
                     space,
                     vote,
+                    voter,
+                    attempt,
                     appointment: None,
                     agreements: None,
                     open: None,
                 },
         } => {
             let result = match carried_files(vote, "vote") {
-                Ok(votes) => rtkd_core::succession::operator(config, *space, &votes)
+                Ok(votes) => rtkd_core::succession::operator(config, *space, &votes, voter, attempt.unwrap_or_default())
                     .await
                     .map_err(LocalRefusal::from),
                 Err(_) => Err(LocalRefusal(

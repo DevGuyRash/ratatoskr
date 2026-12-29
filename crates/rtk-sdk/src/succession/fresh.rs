@@ -394,6 +394,7 @@ impl Endpoint {
             }
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;
             let vote = SuccessionVote {
+                retirement: None,
                 device: ctx.inner.device,
                 statement: Signed::sign(plan.statement, ctx.inner.keys().signing())?,
             };
