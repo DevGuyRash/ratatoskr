@@ -2739,6 +2739,13 @@ where
             .transpose()?
             .unwrap_or(Some(Timestamp::UNIX_EPOCH));
         let mut retention_next = self.retention_deadline(&header, now)?;
+        if self
+            .policy
+            .only_thread
+            .is_some_and(|thread| thread != header.thread)
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         if header.kind == Kind::Reaction
             && !self.shared.limiter.allow_identity(
                 "reaction.send",

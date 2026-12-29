@@ -221,6 +221,8 @@ rtk send --space space:… --text 'Hello'
 
 `rtk up` prints the principal ID of the machine it runs on.
 
+To keep all messages in one thread, use `rtk space create --name Quiet --single-thread` or set `single_thread` to true in the creation policy. The choice is fixed at creation. Only the main thread is available and retention applies across the space. Creating another thread returns `policy-denied`.
+
 Use `rtk send --reply-to` for a message you received in that space. A header alone returns `not-visible`, even for a reply without a quote. The endpoint remembers verified chain lengths for long conversations. A missing parent leaves the depth unverified.
 
 If a quote says `quote-hidden: sync-required`, the endpoint schedules a burn feed refresh. Read the reply again after synchronization. An excerpt whose target burned stays hidden.

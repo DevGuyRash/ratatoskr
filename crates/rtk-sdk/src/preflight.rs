@@ -278,7 +278,13 @@ fn send_in(
     let to = compose.thread;
     let record = crate::space::load(ctx.tx, space)?;
     crate::space::require_sendable(&record)?;
-    crate::outbox::check_mechanisms(ctx, &record, &compose.payload, &compose.refs)?;
+    crate::outbox::check_mechanisms(
+        ctx,
+        &record,
+        compose.thread,
+        &compose.payload,
+        &compose.refs,
+    )?;
     let kind = rtk_types::Kind::Text;
     if !record.policy.posts(ctx.principal()?, &kind, to, ctx.now) {
         return Err(Outcome::PolicyDenied.into());

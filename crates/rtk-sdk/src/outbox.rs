@@ -919,9 +919,11 @@ pub(crate) fn carries_content(payload: &Payload) -> Result<bool> {
 pub(crate) fn check_mechanisms(
     ctx: &mut Ctx<'_>,
     record: &space::SpaceRecord,
+    thread: ThreadId,
     payload: &Payload,
     refs: &[Locator],
 ) -> Result<()> {
+    record.check_thread(thread, payload)?;
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload
         && name == crate::reputation::SHARED_CONTROL
     {
@@ -1121,7 +1123,13 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
-    check_mechanisms(ctx, &record, &compose.payload, &compose.refs)?;
+    check_mechanisms(
+        ctx,
+        &record,
+        compose.thread,
+        &compose.payload,
+        &compose.refs,
+    )?;
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
     if !record.policy.posts(
@@ -2452,7 +2460,14 @@ pub(crate) fn for_release(
                 return Ok(None);
             }
         }
-        refusal = verdict(check_mechanisms(ctx, &record, &body.payload, &body.refs))?.err();
+        refusal = verdict(check_mechanisms(
+            ctx,
+            &record,
+            entry.meta.thread,
+            &body.payload,
+            &body.refs,
+        ))?
+        .err();
     }
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {

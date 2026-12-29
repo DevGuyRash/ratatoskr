@@ -34300,6 +34300,10 @@
             "default": false,
             "type": "boolean"
           },
+          "single_thread": {
+            "default": false,
+            "type": "boolean"
+          },
           "swarm_budget": {
             "default": null,
             "format": "uint32",
