@@ -228,6 +228,41 @@ pub(super) async fn register(
             "the space's policy allows no webhooks",
         ));
     }
+    // Serialize admission through the durable registration write. Pending
+    // approvals also consume a slot, so an offline approver cannot fill the disk.
+    static ADMISSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _admission = if (input.kind == WebhookKind::Egress && input.approval.is_none())
+        || input.kind == WebhookKind::Ingest
+    {
+        let guard = ADMISSION.lock().await;
+        let now = runtime.endpoint().now();
+        let mut live = 0;
+        for id in webhooks::registrations(&context.state_dir)? {
+            let counts = match webhooks::load(&context.state_dir, id)? {
+                Some(Hook::Egress(h)) => {
+                    !h.removed
+                        && h.registration.config().expires > now
+                        && h.registration.config().registrant == runtime.principal()
+                }
+                Some(Hook::Ingest(h)) => {
+                    !h.removed && h.expires > now && h.registrant == runtime.principal()
+                }
+                None => false,
+            };
+            if counts {
+                live += 1;
+            }
+            if live >= 16 {
+                return Err(Error::refused(
+                    Outcome::Overloaded,
+                    "webhook registration quota",
+                ));
+            }
+        }
+        Some(guard)
+    } else {
+        None
+    };
     match input.kind {
         WebhookKind::Ping => register_ping(operation, context, runtime, input).await,
         WebhookKind::Egress => register_egress(operation, context, runtime, input).await,

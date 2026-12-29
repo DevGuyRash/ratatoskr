@@ -29,6 +29,7 @@ struct Sink {
 struct State {
     active: usize,
     sinks: BTreeMap<RegistrationId, Sink>,
+    origins: BTreeMap<RegistrationId, RegistrationId>,
     registrants: BTreeMap<PrincipalId, usize>,
 }
 #[derive(Clone)]
@@ -42,7 +43,7 @@ impl Workers {
         self.inner.lock().is_ok_and(|state| {
             state
                 .sinks
-                .get(&id)
+                .get(state.origins.get(&id).unwrap_or(&id))
                 .and_then(|sink| sink.open_until)
                 .is_some_and(|until| now < until)
         })
@@ -64,6 +65,32 @@ impl Workers {
             limits,
         })
     }
+    /// Registrations on the same origin share a rate window and breaker.
+    pub fn acquire_sink(
+        &self,
+        config: &crate::registration::Config,
+        now: Timestamp,
+    ) -> Result<Permit> {
+        let target = crate::registration::https(&config.sink_url)?;
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&rtk_crypto::sha256(target.origin().as_str().as_bytes())[..16]);
+        let key = RegistrationId::from_bytes(bytes);
+        let permit = self.acquire(key, config.registrant, now)?;
+        let mut state = self
+            .inner
+            .lock()
+            .map_err(|_| Error::overloaded("webhook pool unavailable"))?;
+        if state.origins.len() >= self.limits.max_sinks && !state.origins.contains_key(&config.id) {
+            let State { origins, sinks, .. } = &mut *state;
+            origins.retain(|_, key| sinks.contains_key(key));
+            if origins.len() >= self.limits.max_sinks {
+                origins.pop_first();
+            }
+        }
+        state.origins.insert(config.id, key);
+        Ok(permit)
+    }
+
     pub fn acquire(
         &self,
         sink: RegistrationId,

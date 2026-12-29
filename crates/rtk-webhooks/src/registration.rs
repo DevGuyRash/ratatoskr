@@ -555,7 +555,7 @@ impl Registration {
             return Err(Error::signature("challenge expired"));
         }
         let destination = https_with_defaults(&challenge.url(), &self.operational)?;
-        let permit = workers.acquire(self.config.id, self.config.registrant, now)?;
+        let permit = workers.acquire_sink(&self.config, now)?;
         let response = network
             .send(
                 HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),

@@ -168,7 +168,7 @@ impl MemberDelivery {
             "content-type",
             http::HeaderValue::from_static("application/vnd.ratatoskr.rce"),
         );
-        let permit = workers.acquire(registration.config().id, self.binding.principal, now)?;
+        let permit = workers.acquire_sink(registration.config(), now)?;
         let limits = Limits {
             request_bytes: rtk_proto::MAX_FRAME_LEN,
             ..Limits::webhook()

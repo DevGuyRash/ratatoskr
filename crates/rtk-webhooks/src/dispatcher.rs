@@ -491,11 +491,7 @@ impl Dispatcher {
             registration.operational_defaults(),
         )?;
         let reserved = if matches!(decision, AuthorizationDecision::Authorized) {
-            Some(self.workers.acquire(
-                registration.config().id,
-                registration.config().registrant,
-                now,
-            )?)
+            Some(self.workers.acquire_sink(registration.config(), now)?)
         } else {
             None
         };
@@ -1033,11 +1029,9 @@ impl Dispatcher {
         let Stance::E2 { lookup_url, .. } = &registration.config().stance else {
             return Err(Error::policy("not an E2 registration"));
         };
-        let permit = self.workers.acquire(
-            registration.config().id,
-            registration.config().registrant,
-            self.clock.now(),
-        )?;
+        let permit = self
+            .workers
+            .acquire_sink(registration.config(), self.clock.now())?;
         let (result, response) =
             crate::send::lookup(&self.network, registration, lookup_url, job.event.id()).await?;
         if let Some(healthy) = crate::workers::sink_health(&response) {

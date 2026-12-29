@@ -215,6 +215,34 @@ impl Network {
         }
     }
 
+    /// Apply operator policy to an HTTPS emitter (§17.3). This narrows the
+    /// existing network. A listed origin never grants a private address.
+    pub fn with_sink_policy(
+        mut self,
+        allowed: &[String],
+        denied: &[String],
+        source: Option<IpAddr>,
+    ) -> Result<Self> {
+        if allowed.len() > 1024 || denied.len() > 1024 || !self.policy.allowed_origins.is_empty() {
+            return Err(Error::new(ErrorKind::InvalidRequest));
+        }
+        for (names, set) in [
+            (allowed, &mut self.policy.allowed_origins),
+            (denied, &mut self.policy.denied_origins),
+        ] {
+            for name in names {
+                if Destination::parse(name)?.protocol() != Protocol::Https {
+                    return Err(Error::new(ErrorKind::OriginDenied));
+                }
+                set.insert(Origin::parse(name)?);
+            }
+        }
+        match source {
+            Some(address) => self.with_source_address(address),
+            None => Ok(self),
+        }
+    }
+
     /// Select the operator's identified local egress address (NP-7) for every
     /// outbound protocol. The OS chooses the ephemeral port. A bind failure or
     /// address-family mismatch fails closed; there is no default-route fallback.

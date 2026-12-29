@@ -2045,3 +2045,30 @@ async fn configured_egress_size_allows_a_larger_complete_event_and_preserves_its
             .unwrap();
     assert_eq!(restored.event().bytes(), job.event().bytes());
 }
+
+#[test]
+fn changing_paths_or_registration_ids_cannot_bypass_the_sink_breaker() {
+    let pool = workers::Workers::new(worker_limits()).unwrap();
+    let one = config(
+        "https://sink.example.org/one",
+        registration::Kind::Egress,
+        1,
+    );
+    let two = config(
+        "https://sink.example.org/two",
+        registration::Kind::Egress,
+        2,
+    );
+    let other = config(
+        "https://elsewhere.example.org/two",
+        registration::Kind::Egress,
+        3,
+    );
+    for _ in 0..2 {
+        pool.acquire_sink(&one, common::now())
+            .unwrap()
+            .complete(false, common::now());
+    }
+    assert!(pool.acquire_sink(&two, common::now()).is_err());
+    assert!(pool.acquire_sink(&other, common::now()).is_ok());
+}

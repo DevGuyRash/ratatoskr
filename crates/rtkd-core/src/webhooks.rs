@@ -401,6 +401,13 @@ pub(crate) fn network(context: &DispatchContext) -> Result<rtk_net::Network> {
         .map(|sink| (sink.origin, sink.addresses))
         .collect();
     rtk_net::Network::https(&origins, &ca, &internal, Arc::new(rtk_env::SystemClock))
+        .and_then(|network| {
+            network.with_sink_policy(
+                &config.allowed_origins,
+                &config.denied_origins,
+                config.source_address,
+            )
+        })
         .map_err(domain)
 }
 
@@ -2084,7 +2091,7 @@ impl ExternalSystem for Sink<'_> {
             };
             let slot = round
                 .workers
-                .acquire(config.id, config.registrant, round.endpoint().now())
+                .acquire_sink(config, round.endpoint().now())
                 .map_err(domain)?;
             Ok::<_, Error>((event, signers, slot))
         }
