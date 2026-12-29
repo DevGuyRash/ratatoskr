@@ -68,13 +68,18 @@ async fn expired_before_retirement(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_people_replace_a_dead_server_and_a_closed_daemon_catches_up() {
-    journey(Env::new(Backend::Sqlite).await.unwrap()).await;
+    journey(Env::new(Backend::Sqlite).await.unwrap(), false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retiring_and_installing_the_same_appointment_are_exclusive() {
+    journey(Env::new(Backend::Sqlite).await.unwrap(), true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_closed_daemon_catches_up_after_server_loss() {
     if let Some(env) = Env::new(Backend::Postgres).await {
-        journey(env).await;
+        journey(env, false).await;
     }
 }
 
@@ -193,7 +198,7 @@ async fn direct(
     .expect("direct introduction after publication and acceptance")
 }
 
-async fn journey(env: Env) {
+async fn journey(env: Env, race: bool) {
     let (mut people, mut old, remote) = provisioned::direct_pair(&env).await;
     let mut b = people.pop().unwrap();
     let mut a = people.pop().unwrap();
@@ -333,6 +338,40 @@ async fn journey(env: Env) {
         a.cli(&install(first), None).await.1["reply"]["outcome"],
         "policy-denied"
     );
+    if race {
+        let request = recovery_step(&a, json!({"step":"retire-vote","space":space})).await;
+        assert_eq!(request["status"], "completed", "{request}");
+        let path = env.path("retirement.json");
+        fs::write(&path, json!({"reply":request}).to_string()).unwrap();
+        let retire = [
+            "operator",
+            "succession",
+            "--config",
+            config,
+            "--retire",
+            path.to_str().unwrap(),
+        ];
+        let apply = install(second);
+        let ((_, retired), (_, installed)) =
+            tokio::join!(a.cli(&retire, None), a.cli(&apply, None));
+        let began = installed["installed"] == true;
+        assert_ne!(
+            began,
+            retired["retirement"].is_string(),
+            "{retired} {installed}"
+        );
+        // Each command reopens the original stores in a separate process.
+        let (_, again) = a.cli(&retire, None).await;
+        let (_, retried) = a.cli(&apply, None).await;
+        assert_eq!(retried["installed"] == true, began, "{retried}");
+        if began {
+            assert_eq!(again["reply"]["outcome"], "fenced", "{again}");
+        } else {
+            assert_eq!(retired["retirement"], again["retirement"], "{again}");
+            assert_eq!(retried["reply"]["outcome"], "fenced", "{retried}");
+        }
+        return;
+    }
     let (_, installed) = a.cli(&install(second), None).await;
     assert_eq!(installed["installed"], true, "{installed}");
     let (new, addr, mode) = Process::broker(&replacement, &env.path("captures"), None, false).await;
