@@ -29,7 +29,8 @@ const HELD: usize = 64;
 pub(crate) const PAGE: usize = 8;
 
 struct Waiting {
-    request: Option<Vec<u8>>,
+    request: Vec<u8>,
+    offered: Option<tokio::time::Instant>,
     answer: oneshot::Sender<Vec<u8>>,
 }
 
@@ -88,7 +89,8 @@ impl Relay {
         queue.waiting.insert(
             id,
             Waiting {
-                request: Some(request),
+                request,
+                offered: None,
                 answer,
             },
         );
@@ -128,15 +130,29 @@ impl Relay {
             }
         }
         let mut page = Vec::new();
-        while page.len() < limit
-            && let Some(id) = queue.order.pop_front()
-        {
-            if let Some(body) = queue
-                .waiting
-                .get_mut(&id)
-                .and_then(|waiting| waiting.request.take())
-            {
-                page.push(EnrollmentRequest { broker, id, body });
+        // Rotate once through the queue. A lost poll or reply must not consume
+        // the claim, but give the authority time to answer before offering it again.
+        for _ in 0..queue.order.len() {
+            if page.len() == limit {
+                break;
+            }
+            let Some(id) = queue.order.pop_front() else {
+                break;
+            };
+            if let Some(waiting) = queue.waiting.get_mut(&id) {
+                queue.order.push_back(id);
+                if waiting
+                    .offered
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(4))
+                {
+                    continue;
+                }
+                waiting.offered = Some(tokio::time::Instant::now());
+                page.push(EnrollmentRequest {
+                    broker,
+                    id,
+                    body: waiting.request.clone(),
+                });
             }
         }
         Ok(page)

@@ -107,7 +107,7 @@ rtk --start-daemon enroll --ticket @invitation
 rtk daemon run
 ```
 
-The machine makes its own keys, and the claim travels through the broker to your daemon. In a cluster the operator daemon can be connected to any node. The brokers relay the request and its answer over their authenticated cluster connections. A request waits only while the connection is open, at most 25 seconds by default. If a connection breaks, repeat the same command on the same machine with the same invitation. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
+The machine makes its own keys, and the claim travels through the broker to your daemon. Use the same broker node for the device and the operator daemon. In a Raft cluster another node can relay the claim and answer but cannot log the new device in. Brokers sharing a PostgreSQL database do not relay claims. A request waits only while the connection is open, at most 25 seconds by default. If a connection breaks, repeat the same command on the same machine with the same invitation. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
@@ -263,9 +263,9 @@ From then on the server takes nothing from this member any more and gives them n
 rtk --state-dir /srv/ratatoskr/server/operator org-root members
 ```
 
-Only the operator daemon that issued the invitations can show the list. It includes its own principal. Check the principal ID and first device with the member before expelling anyone. A local agent name or a handle may be missing. A warning means the credential changed or the operator lacks the original enrollment record. Unused invitations and expelled or replaced principals are absent. During removal or while a restored operator waits for missing credentials, `policy-input-stale` means the list is incomplete. Leave the daemon running, let the members reconnect and try again.
+For a separate identity authority use `rtkd org-root members` instead. On a server initialized with `rtkd server init`, only the operator daemon that issued the invitations can show the list. It includes its own principal. Check the principal ID and first device with the member before expelling anyone. A local agent name or a handle may be missing. A warning means the credential changed or the operator lacks the original enrollment record. Unused invitations and expelled or replaced principals are absent. During removal or while a restored operator reads the journals and waits for missing credentials, `policy-input-stale` means the list is incomplete. Leave the daemon running, let the members reconnect and try again.
 
-The command shows 50 entries by default. With `--json`, read `reply.result.items`. If `next_cursor` is present and non-null, repeat with `--args '{"limit":50,"cursor":"50"}'`, substituting the returned cursor. An agent with the operator's local API access calls `org-root.members` with the same arguments. An ordinary member gets `not-admitted` and a managed agent without operator rights gets `policy-denied`.
+The command shows 50 entries by default. With `--json`, read `reply.result.items`. If `next_cursor` is present and non-null, repeat with `--args '{"limit":50,"cursor":"CURSOR"}'`, substituting the entire returned cursor. If membership changed, discard the earlier pages and start again without a cursor. An agent with the operator's local API access calls `org-root.members` with the same arguments. An ordinary member gets `not-admitted` and a managed agent without operator rights gets `policy-denied`.
 
 ## Keep the server
 

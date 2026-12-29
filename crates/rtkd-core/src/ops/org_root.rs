@@ -23,7 +23,8 @@ pub(super) async fn dispatch(
                     .org
             }
         },
-        Request::OrgRootMembers(input) => {
+        Request::OrgRootMembers(mut input) => {
+            use sha2::{Digest, Sha256};
             crate::identity::require_founder(&runtime).await?;
             if input.space.is_some() {
                 return Err(Error::malformed("organization membership takes no space"));
@@ -32,11 +33,12 @@ pub(super) async fn dispatch(
             let records = endpoint.org_members(authority).await.map_err(|error| {
                 if error.outcome() == Outcome::PolicyInputStale {
                     Error::refused(Outcome::PolicyInputStale,
-                        "the list is incomplete while a removal finishes or members reconnect after a restore. Keep the operator daemon running and try again")
+                        "the list is incomplete while a removal finishes or the operator reads journals and waits for members after a restore. Keep the daemon running and try again")
                 } else {
                     domain(error)
                 }
             })?;
+            let handles = endpoint.org_handles().await.map_err(domain)?;
             let names = crate::api::agent_names(&context.state_dir);
             let mut members = Vec::new();
             for (held, elsewhere) in [(records.issued, false), (records.strangers, true)] {
@@ -45,7 +47,7 @@ pub(super) async fn dispatch(
                     members.push(rtk_api::dto::OrgMember {
                         principal,
                         kind: crate::founded_root::kind(member.credential.kind).into(),
-                        name: names.get(&principal).cloned().or(member.credential.handle),
+                        name: names.get(&principal).or_else(|| handles.get(&principal)).cloned().or(member.credential.handle),
                         first_device: member.device,
                         warning: if elsewhere {
                             Some("This organization's key signed the credential but this daemon has no record of issuing it. Check the principal ID with the member.".into())
@@ -58,7 +60,28 @@ pub(super) async fn dispatch(
                 }
             }
             members.sort_by_key(|member| member.principal);
-            return crate::api::completed(operation, thread::page(members, &input)?);
+            let mut hash = Sha256::new();
+            for member in &members {
+                hash.update(member.principal.as_bytes());
+            }
+            let digest = format!("{:x}", hash.finalize());
+            if let Some(cursor) = input.cursor.take() {
+                let (position, previous) = cursor
+                    .split_once('.')
+                    .ok_or_else(|| Error::malformed("member cursor"))?;
+                if previous != digest {
+                    return Err(Error::refused(
+                        Outcome::PolicyInputStale,
+                        "the member list changed. Read it again from the start without a cursor",
+                    ));
+                }
+                input.cursor = Some(position.to_owned());
+            }
+            let mut page = thread::page(members, &input)?;
+            page.next_cursor = page
+                .next_cursor
+                .map(|position| format!("{position}.{digest}"));
+            return crate::api::completed(operation, page);
         }
         Request::OrgRootApply(input) => {
             let statement = input

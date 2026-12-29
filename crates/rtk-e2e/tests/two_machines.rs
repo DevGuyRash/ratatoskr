@@ -575,6 +575,15 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let give = name(carol, "Carol@example.org");
     let given = server.machine.done(&["handle", "issue", "--args", &give]);
     assert_eq!(given["canonical_handle"], "carol@example.org");
+    let roster = server.machine.done(&["org-root", "members"]);
+    assert!(
+        roster["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["principal"] == carol && row["name"] == "carol@example.org"),
+        "{roster}"
+    );
     let resolve = |machine: &Machine, handle: &str| {
         let asked = json!({ "handle": handle }).to_string();
         machine.rtk(&["handle", "resolve", "--args", &asked])["reply"].take()
@@ -1013,10 +1022,30 @@ fn only_the_operator_can_page_through_org_members() {
     assert_eq!(last["items"], json!([rows[1]]));
     assert!(last["next_cursor"].is_null());
 
+    let (_machine, second, _) = server.enroll_undecided_agent();
+    let added = operator.rtk(&["org-root", "members", "--args", &args]);
+    let fresh = operator.done(&["org-root", "members", "--args", r#"{"limit":1}"#]);
+    let next = json!({"limit":1, "cursor":fresh["next_cursor"]}).to_string();
     operator.expel(&id);
+    let removed = operator.rtk(&["org-root", "members", "--args", &next]);
+    for response in [&added, &removed] {
+        assert_eq!(
+            response["reply"]["outcome"], "policy-input-stale",
+            "{added} {removed}"
+        );
+        assert!(
+            response["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("start")
+        );
+    }
+    second.stop();
     let after = operator.done(&list);
-    assert_eq!(after["items"].as_array().unwrap().len(), 1, "{after}");
-    assert_eq!(after["items"][0]["principal"], own);
+    let remaining = after["items"].as_array().unwrap();
+    assert_eq!(remaining.len(), 2, "{after}");
+    assert!(remaining.iter().any(|row| row["principal"] == own));
+    assert!(remaining.iter().all(|row| row["principal"] != id));
     daemon.stop();
     running.stop();
 }

@@ -202,7 +202,8 @@ impl Endpoint {
         self.run(move |ctx| {
             let own = ctx.identity()?;
             if current
-                && (ctx.tx.any_with_prefix(crate::resumption::UNMET, &[])?
+                && (ctx.tx.any_with_prefix(crate::resumption::UNREAD, &[])?
+                    || ctx.tx.any_with_prefix(crate::resumption::UNMET, &[])?
                     || ctx
                         .tx
                         .any_with_prefix(crate::identity_confirm::EXPULSION_OPEN, &[])?)
@@ -213,7 +214,16 @@ impl Endpoint {
             let mut credentials = OrgCredentials {
                 issued: vec![IssuedCredential {
                     enrolled_at: own.credential.statement.issued_at,
-                    device: Some(own.certificate.statement.device),
+                    device: if current {
+                        crate::facts::load(ctx.tx, principal)?.and_then(|facts| {
+                            facts
+                                .chain
+                                .first()
+                                .map(|entry| entry.certificate.statement.device)
+                        })
+                    } else {
+                        Some(own.certificate.statement.device)
+                    },
                     credential: own.credential.statement,
                     altered: false,
                 }],
@@ -263,6 +273,23 @@ impl Endpoint {
                         altered: false,
                     });
                 }
+            }
+            if current {
+                for held in [&mut credentials.issued, &mut credentials.strangers] {
+                    for record in std::mem::take(held) {
+                        if record.credential.org == own.authority.org
+                            && !crate::identity_journal::ended(
+                                ctx.tx,
+                                &ctx.inner.trust,
+                                ctx.now,
+                                record.credential.principal_id,
+                            )?
+                        {
+                            held.push(record);
+                        }
+                    }
+                }
+                return Ok(credentials);
             }
             let root = crate::trust::root(ctx, own.authority.org)?.for_history();
             let mut expulsions = crate::departure::signed_with(ctx.tx, &authority)?;
@@ -316,24 +343,7 @@ impl Endpoint {
                         .partition::<Vec<_>, _>(|held| {
                             expulsions.contains_key(&(held.credential.principal_id, None))
                         });
-                if current {
-                    // A replacement identity has its own enrollment. Its predecessor
-                    // is no longer a member even without an expulsion (§4.6).
-                    for record in kept {
-                        if record.credential.org == own.authority.org
-                            && !crate::identity_journal::ended(
-                                ctx.tx,
-                                &ctx.inner.trust,
-                                ctx.now,
-                                record.credential.principal_id,
-                            )?
-                        {
-                            held.push(record);
-                        }
-                    }
-                } else {
-                    *held = kept;
-                }
+                *held = kept;
                 credentials.expelled.extend(expelled);
             }
             credentials.expulsions = expulsions.into_values().collect();

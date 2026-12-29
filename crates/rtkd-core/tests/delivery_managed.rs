@@ -22,6 +22,13 @@ async fn agent_tokens_cannot_administer_budgets_or_force_close_even_their_own_re
     agent.set_token(credential.authorization);
     outcome(
         agent
+            .call::<ops::OrgRootMembers>(&PageRequest::default(), Duration::from_secs(30))
+            .await
+            .unwrap(),
+        Outcome::PolicyDenied,
+    );
+    outcome(
+        agent
             .call::<ops::BudgetApply>(
                 &BudgetRequest {
                     command: Rce::new(&BudgetCommand::Create {
