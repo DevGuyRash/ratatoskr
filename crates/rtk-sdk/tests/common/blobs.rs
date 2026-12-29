@@ -190,6 +190,14 @@ impl BlobTransport for Blobs {
         self.call("put", space, hash, index, ciphertext).await?;
         Ok(())
     }
+    async fn get_for(
+        &self,
+        message: MessageRef,
+        hash: [u8; 32],
+        index: u32,
+    ) -> rtk_sdk::Result<Vec<u8>> {
+        self.get(message.space, hash, index).await
+    }
     async fn get(&self, space: SpaceId, hash: [u8; 32], index: u32) -> Result<Vec<u8>> {
         self.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.call("get", space, hash, index, Vec::new()).await

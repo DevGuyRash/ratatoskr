@@ -563,6 +563,9 @@ impl BlobStore {
             .transpose()?
             .unwrap_or_default();
         if let Some(bytes) = primary.read_register(space, binding_key(blob)).await? {
+            if reader.is_some() {
+                return Err(BrokerError::not_found());
+            }
             let binding = self.binding(space, blob, &bytes)?;
             return Ok(binding.lifetime(&changes));
         }
@@ -601,6 +604,40 @@ impl BlobStore {
         {
             return Err(BrokerError::not_found());
         }
+        self.chunk(get).await
+    }
+
+    pub(crate) async fn read_use(
+        &self,
+        tx: &mut impl SequencedTxn,
+        get: &BlobGet,
+        message: rtk_types::MessageRef,
+        now: Timestamp,
+    ) -> BrokerResult<BlobChunk> {
+        let bytes = tx
+            .get(StateTable::Registers, binding_key(&get.blob))
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        let binding = self.binding(get.space, &get.blob, &bytes)?;
+        let usage = binding
+            .uses
+            .iter()
+            .find(|u| u.message == message)
+            .ok_or_else(BrokerError::not_found)?;
+        let changes: AttachmentFloors = tx
+            .get(StateTable::Registers, floors_key())
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        if usage.end.is_some_and(|end| end <= now) || usage.lifetime(&changes).0 <= now {
+            return Err(BrokerError::not_found());
+        }
+        self.chunk(get).await
+    }
+
+    async fn chunk(&self, get: &BlobGet) -> BrokerResult<BlobChunk> {
         let Some(chunks) = self.sealed(get.space, &get.blob).await? else {
             return Err(BrokerError::not_found());
         };

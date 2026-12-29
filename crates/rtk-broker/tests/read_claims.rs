@@ -9,6 +9,7 @@ use rtk_proto::{Frame, Issuer, Receipt, ReceiptKind, ReceiptSubject, SendAccepte
 use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, PrincipalId};
 
 on_both! {
+    file_access_follows_the_current_view_and_only_its_acknowledgment => files_in_one_view;
     one_bounded_journal_entry_per_attempt => individual;
     devices_of_one_principal_share_the_views => shared;
     a_claim_another_view_overtook_is_asked_again => overtaken;
@@ -338,5 +339,119 @@ async fn individual(env: Env) {
     );
     owner.close().await;
     member.close().await;
+    broker.stop().await;
+}
+
+async fn files_in_one_view(env: Env) {
+    use rtk_broker::{
+        blob::{BlobChunk, BlobGet, BlobPut, BlobSeal},
+        sequencer_key::FileRead,
+        wire::Accepted,
+    };
+    let broker = env.start(Start::default()).await;
+    let owner_id = env.org.identity();
+    let left = env.org.identity();
+    let right = env.org.device_of(left.principal);
+    let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &left).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &right).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut a, &mut b]).await;
+
+    for limit in [1, 2] {
+        let bytes = vec![4; rtk_crypto::CHUNK_SIZE + 1];
+        let (chunks, attached) =
+            rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, &bytes).unwrap();
+        let blob = attached.ciphertext_hash;
+        for (i, chunk) in chunks.iter().enumerate() {
+            open_or_refusal::<Accepted>(
+                &owner
+                    .call(&BlobPut {
+                        space,
+                        blob,
+                        index: i as u32,
+                        chunk: chunk.clone(),
+                    })
+                    .await,
+            )
+            .unwrap();
+        }
+        open_or_refusal::<Accepted>(
+            &owner
+                .call(&BlobSeal {
+                    space,
+                    blob,
+                    chunks: 2,
+                })
+                .await,
+        )
+        .unwrap();
+        let header = altered_header(&owner_id, space, &Spec::text(), b"with text", |h| {
+            h.burn_class.triggers = BurnClass::new([if limit == 1 {
+                BurnTrigger::ViewOnce
+            } else {
+                BurnTrigger::AfterNReads { n: 2 }
+            }]);
+        });
+        let mut send = message_with(header, space, 1, b"with text");
+        let key = attach(&mut owner, &mut send, &[(blob, None)], now()).await;
+        let accepted: SendAccepted = open_or_refusal(&owner.call(&send).await).unwrap();
+        let message = accepted.annotation.statement.message_ref();
+        for reader in [&mut a, &mut b] {
+            items_through(reader, message.seq.0, WAIT).await;
+        }
+        let read = |id: &Identity, index| {
+            FileRead::seal(key, id.device, message, BlobGet { space, blob, index }).unwrap()
+        };
+        let ack = |id: &Identity, n| rtk_proto::Receipts {
+            receipts: vec![
+                Signed::sign(
+                    Receipt::new(
+                        ReceiptKind::AcknowledgedByAgent,
+                        ReceiptSubject::Message(message),
+                        Issuer::Device(id.device),
+                        now(),
+                    )
+                    .unwrap()
+                    .acknowledging_view(n)
+                    .unwrap(),
+                    &id.key,
+                )
+                .unwrap(),
+            ],
+        };
+        assert_eq!(refused(&a.call(&read(&left, 0)).await), Outcome::NotFound);
+        claim(&mut a, left.principal, receipt(&left, message))
+            .await
+            .unwrap();
+        let first: BlobChunk = open_or_refusal(&a.call(&read(&left, 0)).await).unwrap();
+        assert_eq!(first.chunk, chunks[0]);
+        assert_eq!(refused(&b.call(&read(&right, 0)).await), Outcome::NotFound);
+        if limit == 2 {
+            claim(&mut b, right.principal, receipt(&right, message))
+                .await
+                .unwrap();
+            assert_eq!(refused(&a.call(&read(&left, 1)).await), Outcome::NotFound);
+            open_or_refusal::<Accepted>(&a.call(&ack(&left, 1)).await).unwrap();
+        }
+        let (viewer, id) = if limit == 1 {
+            (&mut a, &left)
+        } else {
+            (&mut b, &right)
+        };
+        let next = read(id, 1);
+        let second: BlobChunk = open_or_refusal(&viewer.call(&next).await).unwrap();
+        assert_eq!(second.chunk, chunks[1]);
+        open_or_refusal::<Accepted>(&viewer.call(&ack(id, limit)).await).unwrap();
+        assert_eq!(refused(&viewer.call(&next).await), Outcome::NotFound);
+        assert_eq!(
+            claim(&mut a, left.principal, receipt(&left, message))
+                .await
+                .unwrap_err(),
+            Outcome::TargetBurned
+        );
+    }
+    for client in [a, b, owner] {
+        client.close().await;
+    }
     broker.stop().await;
 }

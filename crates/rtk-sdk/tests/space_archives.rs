@@ -931,6 +931,7 @@ where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
     J: rtk_store::JournalStore + Clone + 'static,
 {
+    use rtk_sdk::BlobTransport;
     use rtk_types::{HasOutcome, Outcome};
     let [mut alice, bob, carol] = world.members(7411).await;
     let a = world.deployment.client(&alice).await;
@@ -1177,22 +1178,6 @@ where
     a.burn(alice.endpoint.request_burn(other).await.unwrap())
         .await
         .unwrap();
-    assert_eq!(
-        alice
-            .endpoint
-            .flush_blob_deletions(a.as_ref(), 1)
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        alice
-            .endpoint
-            .flush_blob_deletions(a.as_ref(), 1)
-            .await
-            .unwrap(),
-        1
-    );
     let gone = rtk_broker::blob::BlobGet {
         space,
         blob: unrelated,
@@ -1210,18 +1195,11 @@ where
         blob,
         index: 0,
     };
-    a.request::<_, rtk_broker::blob::BlobChunk>(&get, WAIT)
-        .await
-        .unwrap();
-    world.clock.advance(DurationMs::from_millis(6001));
     assert_eq!(
-        alice
-            .endpoint
-            .flush_blob_deletions(a.as_ref(), 10)
-            .await
-            .unwrap(),
-        1
+        a.get_for(ordinary, blob, 0).await.unwrap_err().outcome(),
+        Outcome::NotFound
     );
+    world.clock.advance(DurationMs::from_millis(6001));
     assert_eq!(
         a.request::<_, rtk_broker::blob::BlobChunk>(&get, WAIT)
             .await

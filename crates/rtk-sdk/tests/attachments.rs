@@ -5,7 +5,7 @@ use rtk_proto::{Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{BrokerClient, Compose};
 
 async fn attachments<P, J>(
-    clock: &rtk_env::ManualClock,
+    _clock: &rtk_env::ManualClock,
     pki: &Pki,
     broker: &common::TestBroker<P, J>,
 ) where
@@ -209,28 +209,14 @@ async fn attachments<P, J>(
             .await
             .is_err()
     );
-    use std::sync::atomic::Ordering;
-    blobs.held_deletes.store(2, Ordering::SeqCst);
-    for (seconds, remaining) in [(0, 1), (2, 1), (2, 0), (4, 0)] {
-        clock.advance(rtk_types::DurationMs::from_secs(seconds));
-        assert_eq!(
-            bob.endpoint.flush_blob_deletions(&blobs, 10).await.unwrap(),
-            0
-        );
-        assert_eq!(blobs.held_deletes.load(Ordering::SeqCst), remaining);
-    }
-    clock.advance(rtk_types::DurationMs::from_secs(4));
-    assert_eq!(
-        bob.endpoint.flush_blob_deletions(&blobs, 10).await.unwrap(),
-        1
-    );
     assert!(
         bob.endpoint
             .read_attachment_range(message, 0, 0, 1, &blobs)
             .await
             .is_err()
     );
-    assert!(!blobs.contains(space, info.ciphertext_hash));
+    // Applying the burn never exports an association to a transfer adapter.
+    assert!(blobs.contains(space, info.ciphertext_hash));
     let other = alice
         .endpoint
         .create_space(
@@ -288,6 +274,11 @@ async fn attachments<P, J>(
             bob.endpoint.inbox_entry(message).await.unwrap().is_some()
         })
         .await;
+        let request = bob.endpoint.request_read_claim(message).await.unwrap();
+        bob.endpoint
+            .apply_read_claim(broker.read_claim(request).await.unwrap())
+            .await
+            .unwrap();
         if attachment_first {
             assert_eq!(
                 bob.endpoint
@@ -386,6 +377,14 @@ async fn a_failed_overlapping_download_clears_the_verified_cache_marker() {
         }
         async fn seal(&self, space: SpaceId, hash: [u8; 32], chunks: u32) -> rtk_sdk::Result<()> {
             self.inner.seal(space, hash, chunks).await
+        }
+        async fn get_for(
+            &self,
+            message: MessageRef,
+            hash: [u8; 32],
+            index: u32,
+        ) -> rtk_sdk::Result<Vec<u8>> {
+            self.get(message.space, hash, index).await
         }
         async fn get(
             &self,
@@ -518,6 +517,14 @@ async fn attachment_sizes_are_padded_and_read_back_exactly() {
         }
         async fn seal(&self, space: SpaceId, hash: [u8; 32], chunks: u32) -> rtk_sdk::Result<()> {
             self.inner.seal(space, hash, chunks).await
+        }
+        async fn get_for(
+            &self,
+            message: MessageRef,
+            hash: [u8; 32],
+            index: u32,
+        ) -> rtk_sdk::Result<Vec<u8>> {
+            self.get(message.space, hash, index).await
         }
         async fn get(
             &self,

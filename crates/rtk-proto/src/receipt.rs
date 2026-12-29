@@ -170,6 +170,8 @@ pub struct Receipt {
     /// name one: a signed or sealed receipt of that time is read and verified as it was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<WakeTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view: Option<u32>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     expiry: Vec<(PrincipalId, Outcome)>,
 }
@@ -202,8 +204,23 @@ impl Receipt {
             issuer,
             observed_at,
             tier: None,
+            view: None,
             expiry: Vec::new(),
         })
+    }
+
+    /// Close exactly this principal-wide view ordinal, even if another
+    /// attempt on the same device has overtaken the acknowledgment (§8.4).
+    pub fn acknowledging_view(mut self, ordinal: u32) -> Result<Self, ProtoError> {
+        if self.kind != ReceiptKind::AcknowledgedByAgent || ordinal == 0 {
+            return Err(ProtoError::Invalid("view acknowledgment"));
+        }
+        self.view = Some(ordinal);
+        Ok(self)
+    }
+
+    pub fn view(&self) -> Option<u32> {
+        self.view
     }
 
     /// Bind the sender's per-recipient ceiling outcomes (§8.3) to a broker deletion claim.
@@ -295,6 +312,8 @@ impl<'de> Deserialize<'de> for Receipt {
             #[serde(default)]
             tier: crate::compat::Newer<Option<WakeTier>>,
             #[serde(default)]
+            view: crate::compat::Newer<Option<u32>>,
+            #[serde(default)]
             expiry: crate::compat::Newer<Vec<(PrincipalId, Outcome)>>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
@@ -304,6 +323,10 @@ impl<'de> Deserialize<'de> for Receipt {
             fields.issuer,
             fields.observed_at,
         )
+        .and_then(|receipt| match fields.view.0 {
+            Some(view) => receipt.acknowledging_view(view),
+            None => Ok(receipt),
+        })
         .and_then(|receipt| match fields.tier.0 {
             Some(tier) => receipt.delivered_by(tier),
             None => Ok(receipt),

@@ -160,3 +160,68 @@ pub(crate) fn open(
     }
     Err(BrokerError::refused(Outcome::PolicyInputStale))
 }
+
+/// A transfer operator can see the ciphertext reference, but only the
+/// sequencer needs to know which accepted use authorizes this chunk.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FileRead {
+    pub get: crate::blob::BlobGet,
+    key: SequencerKey,
+    proof: rtk_crypto::HpkeEnvelope,
+}
+
+impl rtk_proto::FrameBody for FileRead {
+    const CAP: &'static str = rtk_types::capabilities::FILE_USE;
+    const OP: &'static str = "file.read";
+}
+
+impl FileRead {
+    const INFO: &'static [u8] = b"ratatoskr.file-read/1";
+
+    pub fn seal(
+        key: SequencerKey,
+        device: rtk_types::DeviceId,
+        message: rtk_types::MessageRef,
+        get: crate::blob::BlobGet,
+    ) -> BrokerResult<Self> {
+        let proof = rtk_crypto::hpke_seal(
+            &key.public,
+            Self::INFO,
+            &crate::wire::encode(&(key, device, get))?,
+            &crate::wire::encode(&message)?,
+        )?;
+        Ok(Self { get, key, proof })
+    }
+
+    pub(crate) fn message(
+        &self,
+        dir: &Path,
+        broker: BrokerId,
+        generation: Generation,
+        device: rtk_types::DeviceId,
+        now: Timestamp,
+    ) -> BrokerResult<rtk_types::MessageRef> {
+        let period = slot(self.key.starts);
+        if self.key.starts > now
+            || now >= self.key.retirement()
+            || self.proof.ciphertext.len() > 128
+        {
+            return Err(BrokerError::not_found());
+        }
+        let secret = secret(&root(dir, broker), period, false)?;
+        if self.key != record(broker, self.get.space, generation, period, &secret) {
+            return Err(BrokerError::not_found());
+        }
+        let bytes = rtk_crypto::hpke_open(
+            &secret,
+            Self::INFO,
+            &crate::wire::encode(&(self.key, device, self.get))?,
+            &self.proof,
+        )?;
+        let message: rtk_types::MessageRef = crate::wire::decode(&bytes)?;
+        if message.space != self.get.space || message.seq.0 == 0 {
+            return Err(BrokerError::not_found());
+        }
+        Ok(message)
+    }
+}

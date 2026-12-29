@@ -268,11 +268,6 @@ impl BrokerSession {
                 {
                     tracing::debug!(outcome = %error.outcome(), "copies of burned messages stay for now");
                 }
-                if client.connected(std::time::Duration::ZERO).await.is_ok()
-                    && let Err(error) = follow.flush_blob_deletions(client.as_ref(), 32).await
-                {
-                    tracing::debug!(outcome = %error.outcome(), "attachments of burned messages stay for now");
-                }
                 if requests.is_none_or(|settled| settled.elapsed() >= REQUEST_INTERVAL) {
                     requests = Some(tokio::time::Instant::now());
                     if let Err(error) = follow.settle_due_burns().await {

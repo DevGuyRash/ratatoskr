@@ -350,7 +350,9 @@ pub(crate) fn enqueue(
     } else {
         InboxState::Pending
     };
-    if header.burn_class.is_per_principal() && other_own_devices(ctx, record.space, me)? {
+    if header.burn_class.is_per_principal()
+        && (header.file_commitment.is_some() || other_own_devices(ctx, record.space, me)?)
+    {
         ctx.tx.put(
             kind::CO_DEVICES,
             &seq_key(message.space, message.seq),
@@ -1982,9 +1984,14 @@ impl Endpoint {
     /// recorded attempt; once the read limit is reached the local copy burns (§8.4).
     pub async fn acknowledge(&self, message: MessageRef) -> Result<()> {
         self.run_changed(move |ctx| {
-            let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
+            let mut receipt =
+                receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
             let key = seq_key(message.space, message.seq);
             if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
+                receipt = rtk_proto::Signed::sign(
+                    receipt.statement.acknowledging_view(claims.attempts())?,
+                    ctx.inner.keys().signing(),
+                )?;
                 let roster = roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 let exhausted = claims.acknowledge(&receipt, &roster)?;
                 ctx.tx.delete(VIEW_PARTS, &key)?;

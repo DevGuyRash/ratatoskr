@@ -940,7 +940,9 @@ impl Endpoint {
             key: rtk_crypto::AttachmentKey::from_bytes(*place.key),
             ciphertext_hash: place.hash,
         };
-        let cards = self.fetch_sealed(space, &sealed, place.size, blobs).await?;
+        let cards = self
+            .fetch_sealed(space, None, &sealed, place.size, blobs)
+            .await?;
         Ok(rtk_codec::from_slice_with_limits(
             &cards,
             rtk_codec::Limits {

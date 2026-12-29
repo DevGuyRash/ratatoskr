@@ -194,6 +194,11 @@ pub(crate) enum Command {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<BTreeSet<rtk_policy::Right>>>,
     },
+    FileRead {
+        caller: Caller,
+        request: Box<crate::sequencer_key::FileRead>,
+        reply: oneshot::Sender<BrokerResult<crate::blob::BlobChunk>>,
+    },
     FileKey {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<Signed<rtk_proto::files::SequencerKey>>>,
@@ -693,6 +698,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::GrantFence { reply, .. } => drop(reply.send(Err(error))),
         Command::CurrentPolicy { reply, .. } => drop(reply.send(Err(error))),
+        Command::FileRead { reply, .. } => drop(reply.send(Err(error))),
         Command::FileKey { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
         Command::Receipts { reply, .. } | Command::Denied { reply, .. } => {
@@ -1515,6 +1521,7 @@ where
             | Command::Member { caller, .. }
             | Command::GrantFence { caller, .. }
             | Command::CurrentPolicy { caller, .. }
+            | Command::FileRead { caller, .. }
             | Command::FileKey { caller, .. }
             | Command::Rights { caller, .. }
             | Command::Receipts { caller, .. }
@@ -1801,6 +1808,14 @@ where
                             .map(|(_, class)| class),
                     });
                 let _ = reply.send(current);
+            }
+            Command::FileRead {
+                caller,
+                request,
+                reply,
+            } => {
+                let result = self.read_file(&caller, *request).await;
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::FileKey { caller, reply } => {
                 let result = self.file_key(&caller).await;
@@ -5047,6 +5062,7 @@ where
                 && let Some(ciphertext) = txn.ciphertext(reference.seq).await?
             {
                 let record = LogRecord::decode(&ciphertext)?;
+                crate::read_claim::close(&mut txn, &caller, *reference, signed).await?;
                 let recipients =
                     crate::acknowledgment::recipients(&record, reference.seq, &self.roster);
                 if recipients.contains(&device) && record.digest()? == reference.header_digest {
@@ -5742,6 +5758,78 @@ where
             tx.commit().await?;
         }
         Ok(results)
+    }
+
+    async fn read_file(
+        &mut self,
+        caller: &Caller,
+        request: crate::sequencer_key::FileRead,
+    ) -> BrokerResult<crate::blob::BlobChunk> {
+        self.shared.journals.require_serving()?;
+        let lease = self.writable().await?;
+        let dir = self.shared.blobs.dir.clone();
+        let broker = self.shared.broker_id();
+        let device = caller.device;
+        let get = request.get;
+        let now = self.shared.now();
+        let message = run_compute(&self.shared, move || {
+            request
+                .message(&dir, broker, lease.generation, device, now)
+                .map_err(|_| BrokerError::not_found())
+        })
+        .await?;
+        let reader = self
+            .reader(caller, Seq(message.seq.0.saturating_sub(1)))
+            .await?;
+        if self
+            .expire_content(Some([message.seq].into()))
+            .await?
+            .contains(&message.seq)
+        {
+            return Err(BrokerError::not_found());
+        }
+        let version = self.state.retention_version();
+        let scope = Scope::Space(self.space);
+        let applied = self
+            .shared
+            .journals
+            .primary
+            .applied_head(JournalKind::Authority, scope)
+            .await?;
+        let mut tx = self.begin(lease).await?;
+        self.sync(&mut tx).await?;
+        self.require_scan_version(version)?;
+        let head = self.shared.journals.authority.head(scope).await?;
+        if head.position != applied.position || head.hash != applied.hash {
+            return Err(BrokerError::refused(Outcome::JournalUnavailable));
+        }
+        let bytes = tx
+            .ciphertext(message.seq)
+            .await?
+            .ok_or_else(BrokerError::not_found)?;
+        let record = LogRecord::decode(&bytes)?;
+        if !matches!(
+            crate::wire::classify(&record, message.seq, reader),
+            crate::wire::ViewClass::Message(_) | crate::wire::ViewClass::Joined(_)
+        ) || record.digest()? != message.header_digest
+        {
+            return Err(BrokerError::not_found());
+        }
+        let LogRecord::Message(sent) = record else {
+            return Err(BrokerError::not_found());
+        };
+        if sent.header.statement.burn_class.is_per_principal()
+            && !crate::read_claim::open_for(&mut tx, caller, message).await?
+        {
+            return Err(BrokerError::not_found());
+        }
+        let chunk = self
+            .shared
+            .blobs
+            .read_use(&mut tx, &get, message, self.now())
+            .await?;
+        tx.commit().await?;
+        Ok(chunk)
     }
 
     async fn read_claim(

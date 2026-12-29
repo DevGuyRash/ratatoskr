@@ -129,7 +129,12 @@ impl Endpoint {
     pub async fn view_shared(&self, message: MessageRef) -> Result<bool> {
         self.run(move |ctx| {
             let key = seq_key(message.space, message.seq);
-            Ok(ctx.tx.exists(kind::CO_DEVICES, &key)? && !ctx.tx.exists(GRANT, &key)?)
+            Ok(ctx.tx.exists(kind::CO_DEVICES, &key)?
+                && !ctx.tx.exists(GRANT, &key)?
+                && !ctx
+                    .tx
+                    .get::<ReadClaims>(kind::CLAIM, &key)?
+                    .is_some_and(|claims| claims.open_for(ctx.inner.device)))
         })
         .await
     }

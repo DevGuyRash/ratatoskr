@@ -49,7 +49,7 @@ use crate::wire::{self, AUTHORITY_CAP, LogRecord, Recipient, ViewClass, classify
 /// Whether `(cap, op)` is one of the broker's own operations.
 pub(crate) fn is_core(cap: &str, op: &str) -> bool {
     match cap {
-        rtk_types::capabilities::FILE_USE => op == "sequencer.key",
+        rtk_types::capabilities::FILE_USE => matches!(op, "sequencer.key" | "file.read"),
         caps::SIGNATURE_BINDING => matches!(
             op,
             core_ops::SESSION_HELLO
@@ -2731,6 +2731,21 @@ where
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
     match (cap.as_str(), op.as_str()) {
+        (rtk_types::capabilities::FILE_USE, "file.read") => {
+            if !session.selection.contains(&frame.cap) {
+                return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+            }
+            let request: crate::sequencer_key::FileRead = frame.open()?;
+            let result = ask_session(session, retry, handle(shared, request.get.space), |reply| {
+                Command::FileRead {
+                    caller,
+                    request: Box::new(request),
+                    reply,
+                }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &result)?])
+        }
         (rtk_types::capabilities::FILE_USE, "sequencer.key") => {
             if !session.selection.contains(&frame.cap) {
                 return Err(BrokerError::refused(Outcome::CapabilityAbsent));
@@ -4366,6 +4381,13 @@ where
 /// The spaces a request is about.
 pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
+        (rtk_types::capabilities::FILE_USE, "file.read") => {
+            frame
+                .open::<crate::sequencer_key::FileRead>()
+                .ok()?
+                .get
+                .space
+        }
         (rtk_types::capabilities::FILE_USE, "sequencer.key") => {
             frame.open::<crate::sequencer_key::KeyRequest>().ok()?.space
         }

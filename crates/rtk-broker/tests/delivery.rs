@@ -2303,8 +2303,11 @@ async fn attachments(env: Env) {
 
     assert_eq!(refused(&bob.call(&get).await), Outcome::NotFound);
     let mut send = message(&alice_id, space, 1, &Spec::text(), b"files");
-    attach(&mut alice, &mut send, &[(blob, None)], now()).await;
-    open_or_refusal::<SendAccepted>(&alice.call(&send).await).unwrap();
+    let key = attach(&mut alice, &mut send, &[(blob, None)], now()).await;
+    let accepted = open_or_refusal::<SendAccepted>(&alice.call(&send).await).unwrap();
+    let target = accepted.annotation.statement.message_ref();
+    assert_eq!(refused(&alice.call(&get).await), Outcome::NotFound);
+    assert_eq!(refused(&bob.call(&get).await), Outcome::NotFound);
     // Bob downloads over HTTPS request/response.
     bob.close().await;
     let mut https = Https::new(broker.addr, &env.ca);
@@ -2313,7 +2316,17 @@ async fn attachments(env: Env) {
     for index in 0..chunks.len() as u32 {
         let replies = https
             .frames(vec![
-                rtk_proto::Frame::wrap(index.into(), &BlobGet { space, blob, index }).unwrap(),
+                rtk_proto::Frame::wrap(
+                    index.into(),
+                    &rtk_broker::sequencer_key::FileRead::seal(
+                        key,
+                        bob_id.device,
+                        target,
+                        BlobGet { space, blob, index },
+                    )
+                    .unwrap(),
+                )
+                .unwrap(),
             ])
             .await;
         let chunk: BlobChunk = open_or_refusal(&replies[0]).unwrap();
@@ -4541,49 +4554,6 @@ async fn timed_blob_holds(env: Env) {
     }
     a.close().await;
     broker.stop().await;
-}
-
-async fn attach(
-    client: &mut Client,
-    send: &mut rtk_proto::SendMessage,
-    files: &[([u8; 32], Option<rtk_types::Timestamp>)],
-    at: rtk_types::Timestamp,
-) {
-    use rtk_proto::files::{FileEnd, FileInstruction, FileUse, SequencerKey};
-    let space = send.header.statement.space;
-    let published = open_or_refusal::<Accepted>(
-        &client
-            .call(&rtk_broker::sequencer_key::KeyRequest { space })
-            .await,
-    )
-    .unwrap();
-    let key: Signed<SequencerKey> = rtk_codec::from_slice(&published.data.unwrap()).unwrap();
-    let opening = rtk_crypto::FileOpening::generate(&mut rtk_crypto::OsRng);
-    let uses = files
-        .iter()
-        .map(|&(ciphertext_hash, end)| FileUse {
-            ciphertext_hash,
-            end: end.map_or(FileEnd::Message, FileEnd::At),
-        })
-        .collect::<Vec<_>>();
-    let mut h = send.header.statement.clone();
-    h.file_commitment = Some(rtk_proto::files::commitment(&opening, &uses).unwrap());
-    h.retention_class = h.retention_class.with_attachment_deadline(None);
-    let header = Signed::sign(h, &client.id.key).unwrap();
-    let epoch = u64::from_be_bytes(send.mls[21..29].try_into().unwrap());
-    *send = message_with(header, space, epoch, &mls_payload(&send.mls));
-    send.file_instruction = Some(
-        FileInstruction::seal(
-            &key.statement,
-            &send.header,
-            &send.mls,
-            &opening,
-            &uses,
-            at,
-            &client.id.key,
-        )
-        .unwrap(),
-    );
 }
 
 async fn upload_timed(

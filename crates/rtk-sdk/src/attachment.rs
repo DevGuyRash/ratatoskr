@@ -34,6 +34,16 @@ pub trait BlobTransport: Send + Sync {
         hash: [u8; 32],
         chunks: u32,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// Fetch through this message's own live use. Adapters without a
+    /// protected submission channel cannot serve accepted files.
+    fn get_for(
+        &self,
+        _message: MessageRef,
+        _hash: [u8; 32],
+        _index: u32,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send {
+        async { Err(Outcome::CapabilityAbsent.into()) }
+    }
     fn get(
         &self,
         space: SpaceId,
@@ -390,7 +400,7 @@ impl Endpoint {
                 let index =
                     u32::try_from(chunk).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
                 let bytes = blobs
-                    .get(message.space, selected.sealed.ciphertext_hash, index)
+                    .get_for(message, selected.sealed.ciphertext_hash, index)
                     .await?;
                 let fits = if chunk + 1 == count {
                     last_chunk_fits(selected.size, bytes.len())
@@ -677,7 +687,7 @@ impl Endpoint {
             .await??;
         let mut sealed = None;
         for chunk in 0..chunks {
-            let ciphertext = blobs.get(source.space, hash, chunk).await?;
+            let ciphertext = blobs.get_for(source, hash, chunk).await?;
             let last = chunk + 1 == chunks;
             let fits = if last {
                 last_chunk_fits(size, ciphertext.len())
@@ -768,7 +778,13 @@ impl Endpoint {
                 .await?;
         }
         let plaintext = self
-            .fetch_sealed(message.space, &attachment.sealed, attachment.size, blobs)
+            .fetch_sealed(
+                message.space,
+                Some(message),
+                &attachment.sealed,
+                attachment.size,
+                blobs,
+            )
             .await?;
         let visible = self
             .run_changed(move |ctx| read_gate(ctx, message, attachment.expires_at))
@@ -781,6 +797,7 @@ impl Endpoint {
     pub(crate) async fn fetch_sealed<B: BlobTransport>(
         &self,
         space: SpaceId,
+        message: Option<MessageRef>,
         sealed: &rtk_crypto::SealedAttachment,
         size: u64,
         blobs: &B,
@@ -789,13 +806,15 @@ impl Endpoint {
         let mut opener = AttachmentOpener::new(&sealed.key, sealed.ciphertext_hash);
         let mut plaintext = Zeroizing::new(Vec::new());
         for index in 0..count {
-            let bytes = blobs
-                .get(
-                    space,
-                    sealed.ciphertext_hash,
-                    u32::try_from(index).map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                )
-                .await?;
+            let chunk = u32::try_from(index).map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
+            let bytes = match message {
+                Some(message) => {
+                    blobs
+                        .get_for(message, sealed.ciphertext_hash, chunk)
+                        .await?
+                }
+                None => blobs.get(space, sealed.ciphertext_hash, chunk).await?,
+            };
             if bytes.len() > SEALED_CHUNK_SIZE {
                 return Err(Outcome::Malformed.into());
             }
@@ -822,76 +841,6 @@ impl Endpoint {
         }
         Ok(plaintext)
     }
-
-    /// Delete at the broker what global burns left there: the attachments of burned messages
-    /// (§8.1, §8.5). A driver calls this for as long as it has a session. Local-copy burns never
-    /// delete another recipient's ciphertext, and an attachment that another message here still
-    /// has stays until that one burns too. The broker lets the device that uploaded an attachment
-    /// delete it, and members with `burn`; for anybody else there is nothing to do. What fails for
-    /// another reason stays queued. A protected file waits its turn again after the rest of the queue.
-    pub async fn flush_blob_deletions<B: BlobTransport>(
-        &self,
-        blobs: &B,
-        limit: usize,
-    ) -> Result<usize> {
-        let pending = self
-            .run(move |ctx| {
-                let after = ctx.tx.get::<Vec<u8>>(DELETE_CURSOR, &[])?;
-                let page = |start| {
-                    ctx.tx
-                        .scan_after::<(MessageRef, [u8; 32])>(DELETE, &[], start, limit.min(128))
-                };
-                let pending = page(after.as_deref())?;
-                if pending.is_empty() && after.is_some() {
-                    ctx.tx.delete(DELETE_CURSOR, &[])?;
-                    return page(None);
-                }
-                Ok(pending)
-            })
-            .await?;
-        let mut count = 0;
-        for (key, (message, hash)) in pending {
-            let retry_key = key.clone();
-            let shared = self
-                .run(move |ctx| {
-                    if !deletion_due(ctx, &retry_key)? {
-                        ctx.tx.put(DELETE_CURSOR, &[], &retry_key)?;
-                        return Ok(None);
-                    }
-                    Ok(Some(
-                        ctx.tx
-                            .scan::<(MessageRef, Vec<[u8; 32]>)>(REFS, message.space.as_bytes())?
-                            .iter()
-                            .any(|(_, (_, hashes))| hashes.contains(&hash)),
-                    ))
-                })
-                .await?;
-            let Some(shared) = shared else { continue };
-            if !shared {
-                match blobs.delete(message.space, hash, message).await {
-                    Ok(()) => count += 1,
-                    Err(error) if error.outcome() == Outcome::BurnConflictsRetentionFloor => {
-                        self.run(move |ctx| {
-                            defer_deletion(ctx, &key)?;
-                            ctx.tx.put(DELETE_CURSOR, &[], &key)
-                        })
-                        .await?;
-                        continue;
-                    }
-                    Err(error)
-                        if matches!(error.outcome(), Outcome::NotFound | Outcome::PolicyDenied) => {
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            self.run(move |ctx| {
-                clear_deletion_retry(ctx, &key)?;
-                ctx.tx.delete(DELETE, &key)
-            })
-            .await?;
-        }
-        Ok(count)
-    }
 }
 
 pub(crate) fn deletion_due(ctx: &Ctx<'_>, key: &[u8]) -> Result<bool> {
@@ -916,10 +865,7 @@ pub(crate) fn clear_deletion_retry(ctx: &Ctx<'_>, key: &[u8]) -> Result<()> {
     ctx.tx.delete(DELETE_RETRY, key)
 }
 
-const REFS: &str = "attachment-refs";
 const DELETE_RETRY: &str = "attachment-delete-retry";
-const DELETE_CURSOR: &str = "attachment-delete-cursor";
-const DELETE: &str = "attachment-delete";
 pub(crate) fn record(
     ctx: &Ctx<'_>,
     message: MessageRef,
@@ -942,37 +888,6 @@ pub(crate) fn record(
         }
     }
     expire(tx, ctx.clock)?;
-    // A message shared again carries its original's attachments, which burn with the original.
-    let shared = matches!(&body.payload, rtk_proto::Payload::External(value)
-        if value.source == rtk_delivery::RESHARE_SOURCE);
-    if !body.attachments.is_empty() && !shared {
-        let hashes: Vec<_> = body
-            .attachments
-            .iter()
-            .map(|a| a.sealed.ciphertext_hash)
-            .collect();
-        tx.put(
-            REFS,
-            &crate::store::seq_key(message.space, message.seq),
-            &(message, hashes),
-        )?;
-    }
-    Ok(())
-}
-pub(crate) fn global_burn(
-    tx: &crate::store::Tx<'_>,
-    space: SpaceId,
-    seq: rtk_types::Seq,
-) -> Result<()> {
-    let key = crate::store::seq_key(space, seq);
-    if let Some((message, hashes)) = tx.get::<(MessageRef, Vec<[u8; 32]>)>(REFS, &key)? {
-        for hash in hashes {
-            let mut deletion = space.as_bytes().to_vec();
-            deletion.extend_from_slice(&hash);
-            tx.put(DELETE, &deletion, &(message, hash))?;
-        }
-        tx.delete(REFS, &key)?;
-    }
     Ok(())
 }
 
@@ -1042,6 +957,42 @@ impl BlobTransport for crate::BrokerClient {
         )
         .await
         .map(|_: rtk_broker::wire::Accepted| ())
+    }
+
+    async fn get_for(&self, message: MessageRef, hash: [u8; 32], index: u32) -> Result<Vec<u8>> {
+        let space = message.space;
+        if self
+            .endpoint
+            .run(move |ctx| sealing_key(ctx, space))
+            .await?
+            .is_none()
+        {
+            self.endpoint.refresh_file_key(space, self).await?;
+        }
+        let request = self
+            .endpoint
+            .run(move |ctx| {
+                let key = sealing_key(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;
+                rtk_broker::sequencer_key::FileRead::seal(
+                    key,
+                    ctx.inner.device,
+                    message,
+                    rtk_broker::blob::BlobGet {
+                        space,
+                        blob: hash,
+                        index,
+                    },
+                )
+                .map_err(|e| SdkError::Outcome(e.outcome()))
+            })
+            .await?;
+        let chunk: rtk_broker::blob::BlobChunk = self
+            .request(&request, std::time::Duration::from_secs(10))
+            .await?;
+        if chunk.blob != hash || chunk.index != index {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        Ok(chunk.chunk)
     }
 
     async fn get(

@@ -54,6 +54,7 @@ impl Statement for ReadClaimGrant {
 struct Row {
     claims: ReadClaims,
     granted: ReadClaimGrant,
+    restore: u64,
 }
 
 /// One authority-journal entry. The historical signer verifies this receipt
@@ -103,7 +104,11 @@ impl Attempt {
         claims
             .record_attempt(&self.receipt, &devices)
             .map_err(refused)?;
-        Ok(Row { claims, granted })
+        Ok(Row {
+            claims,
+            granted,
+            restore: 0,
+        })
     }
 }
 
@@ -179,6 +184,9 @@ where
     if let Some(row) = &previous
         && row.granted.receipt == request.receipt
     {
+        if !row.claims.open_for(caller.device) || row.restore != restore_epoch(&mut tx).await? {
+            return Err(BrokerError::refused(Outcome::CasConflict));
+        }
         return Ok(row.granted.clone());
     }
     let attempt = Attempt {
@@ -258,7 +266,7 @@ pub(crate) async fn apply(
     counter: &[u8],
 ) -> rtk_store::StoreResult<()> {
     use crate::journal::{store_encode, store_invalid};
-    let row = if let Ok(attempt) = rtk_codec::from_slice::<Attempt>(counter) {
+    let mut row = if let Ok(attempt) = rtk_codec::from_slice::<Attempt>(counter) {
         let ReceiptSubject::Message(message) = attempt.receipt.statement.subject() else {
             return Err(StoreError::Refused(Outcome::Malformed));
         };
@@ -274,6 +282,14 @@ pub(crate) async fn apply(
         // Older journals stored a complete projection. Never rewrite their chain.
         rtk_codec::from_slice::<Row>(counter).map_err(store_invalid)?
     };
+    row.restore = tx
+        .get_sequenced(StateTable::Registers, restore_key())
+        .await?
+        .as_deref()
+        .map(rtk_codec::from_slice::<u64>)
+        .transpose()
+        .map_err(store_invalid)?
+        .unwrap_or_default();
     if row.claims.target().space != space {
         return Err(StoreError::Refused(Outcome::Malformed));
     }
@@ -283,4 +299,71 @@ pub(crate) async fn apply(
         store_encode(&row)?,
     )
     .await
+}
+
+pub(crate) fn restore_key() -> rtk_proto::DedupKey {
+    crate::wire::state_key("restore-epoch", b"")
+}
+
+async fn restore_epoch(tx: &mut impl SequencedTxn) -> BrokerResult<u64> {
+    Ok(tx
+        .get(StateTable::Registers, restore_key())
+        .await?
+        .as_deref()
+        .map(crate::wire::decode)
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub(crate) async fn open_for(
+    tx: &mut impl SequencedTxn,
+    caller: &Caller,
+    message: MessageRef,
+) -> BrokerResult<bool> {
+    let Some(bytes) = tx
+        .get(StateTable::Registers, key(message, caller.principal))
+        .await?
+    else {
+        return Ok(false);
+    };
+    let row: Row = crate::wire::decode(&bytes)?;
+    Ok(row.claims.target() == message
+        && row.claims.open_for(caller.device)
+        && row.restore == restore_epoch(tx).await?)
+}
+
+/// Receipt signatures and issuer were verified by the session's space actor.
+pub(crate) async fn close(
+    tx: &mut impl SequencedTxn,
+    caller: &Caller,
+    message: MessageRef,
+    receipt: &Signed<Receipt>,
+) -> BrokerResult<()> {
+    let Some(ordinal) = receipt.statement.view() else {
+        return Ok(());
+    };
+    let key = key(message, caller.principal);
+    let Some(bytes) = tx.get(StateTable::Registers, key).await? else {
+        return Ok(());
+    };
+    let mut row: Row = crate::wire::decode(&bytes)?;
+    if row.claims.target() == message
+        && row.claims.attempts() == ordinal
+        && row.claims.open_for(caller.device)
+    {
+        let roster = [(
+            caller.device,
+            DeviceAuthority {
+                principal: caller.principal,
+                key: caller.key,
+            },
+        )]
+        .into();
+        row.claims
+            .acknowledge(receipt, &roster)
+            .map_err(|e| BrokerError::from_outcome(&e))?;
+        tx.put(StateTable::Registers, key, crate::wire::encode(&row)?)
+            .await?;
+    }
+    Ok(())
 }

@@ -3309,3 +3309,47 @@ pub async fn older_primary(env: &Env) -> Stores {
     }
     stores
 }
+
+pub async fn attach(
+    client: &mut Client,
+    send: &mut rtk_proto::SendMessage,
+    files: &[([u8; 32], Option<rtk_types::Timestamp>)],
+    at: rtk_types::Timestamp,
+) -> rtk_proto::files::SequencerKey {
+    use rtk_proto::files::{FileEnd, FileInstruction, FileUse, SequencerKey};
+    let space = send.header.statement.space;
+    let published = open_or_refusal::<rtk_broker::wire::Accepted>(
+        &client
+            .call(&rtk_broker::sequencer_key::KeyRequest { space })
+            .await,
+    )
+    .unwrap();
+    let key: Signed<SequencerKey> = rtk_codec::from_slice(&published.data.unwrap()).unwrap();
+    let opening = rtk_crypto::FileOpening::generate(&mut rtk_crypto::OsRng);
+    let uses = files
+        .iter()
+        .map(|&(ciphertext_hash, end)| FileUse {
+            ciphertext_hash,
+            end: end.map_or(FileEnd::Message, FileEnd::At),
+        })
+        .collect::<Vec<_>>();
+    let mut h = send.header.statement.clone();
+    h.file_commitment = Some(rtk_proto::files::commitment(&opening, &uses).unwrap());
+    h.retention_class = h.retention_class.with_attachment_deadline(None);
+    let header = Signed::sign(h, &client.id.key).unwrap();
+    let epoch = u64::from_be_bytes(send.mls[21..29].try_into().unwrap());
+    *send = message_with(header, space, epoch, &mls_payload(&send.mls));
+    send.file_instruction = Some(
+        FileInstruction::seal(
+            &key.statement,
+            &send.header,
+            &send.mls,
+            &opening,
+            &uses,
+            at,
+            &client.id.key,
+        )
+        .unwrap(),
+    );
+    key.statement
+}
