@@ -19,6 +19,7 @@ on_both! {
     a_policy_cannot_take_another_messages_position => conflicting_policy;
     a_backup_between_commit_and_publication_accounts_for_both_notices => pending_notice;
     a_deferred_secret_end_keeps_its_signed_time => deferred_end;
+    two_decisions_for_one_position_close_only_one_space => claimed_twice;
     replay_counts_each_missing_message_once_across_restart => several_burns;
     a_gap_closes_its_space_and_applies_every_later_decision => lost_before_burn;
     a_space_closed_by_a_gap_takes_nothing_from_timers_or_claims => closed_to_timers;
@@ -1553,6 +1554,53 @@ async fn pending_notice(env: Env) {
         owner.close().await;
         process.stop().await;
     }
+}
+
+/// PRD §19: a restored copy ran beside the server it was taken from. Both wrote into the same
+/// journals, which then name one position for two items: the copy's notice and a message that the
+/// server deleted. Nobody can tell which one members hold, so that space closes there.
+async fn claimed_twice(env: Env) {
+    let id = env.org.identity();
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let other = create_space(&mut owner).await;
+    send_text(&mut owner, space, 0, b"before").await;
+    owner.close().await;
+    broker.stop().await;
+    let copy = older_primary(&env).await;
+    let broker = env.start(Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let sent = send_text(&mut owner, space, 0, b"deleted later").await;
+    owner.close().await;
+    broker.stop().await;
+
+    // The server runs, and nobody has used the space yet.
+    let broker = env.start(Start::default()).await;
+    let config = write_config_for(&env, &env.path("copy"), &copy, &[&env.org.anchor], "");
+    let mut beside =
+        Process::spawn(&config, Some("broker.after_authority_commit=crash"), false).await;
+    let mut client = Client::connect(beside.addr, &env.ca, &id).await;
+    assert!(client.try_call(&end_secret(space)).await.is_none());
+    assert!(!beside.exit().await.success());
+    drop(client);
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    delete_message(&mut owner, &sent).await;
+    owner.close().await;
+    broker.stop().await;
+
+    let broker = env
+        .start_with(&copy, env.seed, Start::default(), None)
+        .await;
+    assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+    assert_eq!(broker.report.failures, []);
+    let contested = sequenced(&sent).0.seq;
+    assert_eq!(broker.report.closed_spaces, [(space, contested)]);
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    send_text(&mut owner, other, 0, b"unaffected").await;
+    owner.close().await;
+    broker.stop().await;
+    assert_eq!(positions_from(&env, &copy, space, contested.0).await, 0);
 }
 
 async fn deferred_end(env: Env) {
