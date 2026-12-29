@@ -458,6 +458,51 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .ok_or_else(missing)?;
         self.sign(review).await
     }
+    /// Issue only what the current security owner review authorizes. The requesting
+    /// device supplies no rules and cannot select an operator or an approval key (§25 F3).
+    pub async fn renew_consent(
+        &self,
+        signed: Signed<rtk_proto::ConsentRenewal>,
+    ) -> Result<Signed<rtk_proto::ConsentReissue>> {
+        let request = &signed.statement;
+        let principal = request.principal;
+        let record = self.principal(principal).await?;
+        if !record
+            .devices
+            .iter()
+            .any(|d| d.statement.device == request.device)
+            || record.enrollment.credential.statement.kind != rtk_proto::PrincipalKind::Agent
+        {
+            return Err(denied());
+        }
+        signed.verify(&self.active_device(request.device).await?)?;
+        let review = self.manifest_review(principal).await?.statement.version;
+        if self.clock.now().saturating_since(review.reviewed_at) > DurationMs::from_days(90) {
+            return Err(Error::Refused(Outcome::PolicyInputStale));
+        }
+        let statement = rtk_policy::org_reissue(&review.manifest, request, review.reviewed_at)
+            .map_err(|_| denied())?;
+        let operator = self
+            .db
+            .read(key("approval-operator", &principal)?)
+            .await?
+            .ok_or_else(missing)?;
+        let issued = self
+            .cosign(CosignRequest {
+                statement: SignedControllerStatement::sign_ed25519(statement, &[])?,
+                operator,
+                confirmation: None,
+                exception: None,
+            })
+            .await?;
+        self.sign(rtk_proto::ConsentReissue {
+            request: signed.statement,
+            reviewed_at: review.reviewed_at,
+            signatures: issued.signatures,
+        })
+        .await
+    }
+
     /// Co-signs only the exact reviewed bounds, or a statement approved in the service by a
     /// named approver other than the requesting operator. A service signature is never itself
     /// evidence of a human-required approval.

@@ -413,3 +413,60 @@ fn allow(subject: ConsentSubject, action: ConsentAction, end: Timestamp) -> Cons
     )
     .unwrap()
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn org_reissue_needs_both_signatures_and_keeps_the_original_review_date() {
+    let agent = Agent::new().await;
+    let endpoint = &agent.member.endpoint;
+    let reviewed_at = endpoint.now();
+    agent.days(21);
+    let request = endpoint.org_renewal_due().await.unwrap().unwrap().statement;
+    let mut renewed = agent.manifest().await;
+    renewed.base_version = Some(renewed.version);
+    renewed.version += 1;
+    renewed.issued_at = endpoint.now();
+    for rule in &mut renewed.rules {
+        if rule.decision() == ConsentDecision::Allow {
+            *rule = rtk_policy::renew_allow_rule(rule, endpoint.now(), reviewed_at).unwrap();
+        }
+    }
+    let mut receipt = rtk_proto::ConsentReissue {
+        request,
+        reviewed_at,
+        signatures: vec![],
+    };
+    let sign = |value| rtk_proto::Signed::sign(value, &agent.pki.authority).unwrap();
+    assert!(
+        endpoint
+            .accept_org_reissue(sign(receipt.clone()))
+            .await
+            .is_err()
+    );
+    receipt.signatures = agent.signed(renewed.clone(), &agent.controller).signatures;
+    let mut forged = sign(receipt.clone());
+    forged.statement.reviewed_at = endpoint.now();
+    assert!(endpoint.accept_org_reissue(forged).await.is_err());
+    assert_eq!(agent.contact_days_left().await, Some(9));
+    endpoint
+        .accept_org_reissue(sign(receipt.clone()))
+        .await
+        .unwrap();
+    assert_eq!(agent.manifest().await, renewed);
+    assert_eq!(
+        endpoint
+            .consent_review()
+            .await
+            .unwrap()
+            .unwrap()
+            .reviewed_at,
+        reviewed_at
+    );
+    assert_eq!(
+        endpoint
+            .accept_org_reissue(sign(receipt))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+}

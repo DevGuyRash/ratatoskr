@@ -60,13 +60,20 @@ pub async fn apply(
     }
     // What changed since the last round may decide what waits.
     endpoint.reconsider_airlock().await;
+    if !crate::identity::founded_org(founder, credential.org).await? {
+        endpoint.install_reference_consent().await.map_err(domain)?;
+        if runtime.enrollment().is_ok() {
+            // A missing review or an unavailable authority never falls back to a local key.
+            if let Err(error) = crate::roles::enrollment::renew_consent(runtime).await {
+                tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "the organization did not renew this agent's consent");
+            }
+        }
+        return Ok(());
+    }
     let Some(manifest) = endpoint.consent_to_issue().await.map_err(domain)? else {
         return Ok(());
     };
     let first = manifest.base_version.is_none();
-    if first && !crate::identity::founded_org(founder, credential.org).await? {
-        return endpoint.install_reference_consent().await.map_err(domain);
-    }
     match sign(runtime, manifest).await? {
         Some(statement) => endpoint.issue_consent(statement).await,
         None if first => endpoint.install_reference_consent().await,
