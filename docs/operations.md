@@ -432,6 +432,8 @@ Keep the address that is in the connection file, because members look for the se
 
 ## Compare a space with another member
 
+In `rtk space get SPACE_ID` and `rtk space list`, look under `member_classes` for the `comparison` next to each device. Your own row has no comparison. A peer you have never compared with is `unchecked`, even if another peer agrees. A new epoch or an expired comparison makes an earlier agreement `stale`. The separate space-wide state also covers the confirmation of a newcomer’s starting state.
+
 Each of you runs `rtk checkpoint --args '{"space":"SPACE_ID"}'` with the same space ID. Call each other on a separate trusted channel. Check the space and epoch first. If the epochs differ, let both devices catch up and try again. Read all eight groups of digits to each other. If they differ at the same epoch, stop using the space and keep both signed checkpoints for investigation. A match checks the shared MLS epoch. It does not attest to log freshness or message delivery. The number also works offline. With `--json`, use `Checkpoint::safety_number` on the decoded signed statement.
 
 ## Add independent witnesses

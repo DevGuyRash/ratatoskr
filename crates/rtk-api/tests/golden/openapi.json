@@ -12050,6 +12050,17 @@
       "MemberClassView": {
         "description": "One device of a member. Null declarations are unknown. Signatures authenticate\nthe declaration and do not establish the remote platform or its current availability.",
         "properties": {
+          "comparison": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VerificationView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Status of the comparison with this device. Null for the local device."
+          },
           "declared_enforcement": {
             "anyOf": [
               {

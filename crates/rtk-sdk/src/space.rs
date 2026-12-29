@@ -1547,6 +1547,8 @@ pub struct SpacePosition {
 /// Membership establishes reach at the endpoint, never at a gateway delegate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberClasses {
+    /// This device's comparison with the listed peer. Absent on our own row.
+    pub comparison: Option<rtk_kt::VerificationState>,
     pub principal: PrincipalId,
     pub device: DeviceId,
     pub endpoint_reach: rtk_types::ReachClass,
@@ -1554,7 +1556,12 @@ pub struct MemberClasses {
     pub declared_wake_tier: Option<rtk_types::WakeTier>,
 }
 
-fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberClasses> {
+fn member_classes(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    epoch: u64,
+    member: &DeviceCertificate,
+) -> Result<MemberClasses> {
     let declaration = crate::posture::declared(ctx.tx, &ctx.inner.trust, member.device, ctx.clock)?
         .filter(|posture| posture.principal == member.principal)
         .and_then(|posture| match posture.issued {
@@ -1567,6 +1574,7 @@ fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberCla
             )),
         });
     Ok(MemberClasses {
+        comparison: crate::verification::member_view(ctx, space, epoch, member.device)?,
         principal: member.principal,
         device: member.device,
         endpoint_reach: rtk_types::ReachClass::R3,
@@ -3035,7 +3043,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     Ok(SpaceInfo {
         member_classes: roster
             .iter()
-            .map(|member| member_classes(ctx, member))
+            .map(|member| member_classes(ctx, space, epoch, member))
             .collect::<Result<_>>()?,
         name: record.shown_name(),
         space,

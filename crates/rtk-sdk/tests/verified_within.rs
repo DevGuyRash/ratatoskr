@@ -425,6 +425,20 @@ async fn an_unconfirmed_newcomer_sends_once_it_compared_with_its_committer() {
         StateConfirmation::Unchecked { .. }
     ));
     assert_eq!(info.verification, VerificationState::Unchecked);
+    let compared = |device| {
+        info.member_classes
+            .iter()
+            .find(|row| row.device == device)
+            .unwrap()
+            .comparison
+            .as_ref()
+    };
+    assert!(matches!(
+        compared(t.alice.device),
+        Some(VerificationState::Verified { .. })
+    ));
+    assert_eq!(compared(t.bob.device), Some(&VerificationState::Unchecked));
+    assert_eq!(compared(carol.device), None);
     assert_eq!(
         (info.verified_within, info.content_held),
         (Some(HOUR), false)

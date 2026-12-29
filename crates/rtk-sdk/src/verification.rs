@@ -192,7 +192,8 @@ pub(crate) fn epoch_started(
 pub(crate) fn joined(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
     tx.delete(EXCHANGE, space.as_bytes())?;
     tx.delete_prefix(CONFLICTS, space.as_bytes())?;
-    tx.delete(VIEW, space.as_bytes())
+    tx.delete_prefix(UNJUDGED, space.as_bytes())?;
+    tx.delete_prefix(VIEW, space.as_bytes())
 }
 
 /// The time within which this device must have verified `record`'s space to send content there.
@@ -449,7 +450,30 @@ fn compared_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState
     })
 }
 fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
-    match ctx.tx.get::<Compared>(VIEW, space.as_bytes())? {
+    read_view(ctx, space, space.as_bytes(), None)
+}
+
+/// Each other device has its own last judged comparison. A response from
+/// another member cannot refresh or displace it.
+pub(crate) fn member_view(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    epoch: u64,
+    device: DeviceId,
+) -> Result<Option<VerificationState>> {
+    if device == ctx.inner.device {
+        return Ok(None);
+    }
+    read_view(ctx, space, &key(space, device), Some(epoch)).map(Some)
+}
+
+fn read_view(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    at: &[u8],
+    epoch: Option<u64>,
+) -> Result<VerificationState> {
+    match ctx.tx.get::<Compared>(VIEW, at)? {
         Some(pair) => {
             // A withdrawn or contradictory log cannot renew a saved comparison.
             // The space keeps its separate stop and the signed evidence.
@@ -463,9 +487,12 @@ fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> 
                 other => other?,
             };
             if matches!(state, VerificationState::Verified { .. }) {
-                let epoch = crate::endpoint::with_mls_read(ctx, |p, v| {
-                    Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
-                })?;
+                let epoch = match epoch {
+                    Some(epoch) => epoch,
+                    None => crate::endpoint::with_mls_read(ctx, |p, v| {
+                        Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)
+                    })?,
+                };
                 if epoch != pair.left.checkpoint.statement.epoch {
                     return Ok(VerificationState::Stale {
                         last_verified: Some(pair.at),
@@ -753,6 +780,7 @@ pub(crate) fn observe(
         if party.is_none() {
             crate::contradiction::concerns(ctx, space, certificate.principal)?;
         }
+        ctx.tx.put(VIEW, &own_claims, &pair)?;
         ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
         crate::contradiction::mark(ctx, space, party.is_some())?;
         crate::space::contradict_with(ctx, space, "authenticated-peer-comparison")?;
@@ -766,10 +794,10 @@ pub(crate) fn observe(
             return state(ctx, space);
         }
         // Perhaps once this device learns more of the KT log.
-        ctx.tx.put(UNJUDGED, space.as_bytes(), &(remote, at))?;
+        ctx.tx.put(UNJUDGED, &own_claims, &(remote, at))?;
         return state(ctx, space);
     };
-    ctx.tx.delete(UNJUDGED, space.as_bytes())?;
+    ctx.tx.delete(UNJUDGED, &own_claims)?;
     let pair = Compared {
         at: ctx.now,
         left,
@@ -782,6 +810,7 @@ pub(crate) fn observe(
     if guest && !proves_itself(&result) || at.is_none() && !contradicts {
         return state(ctx, space);
     }
+    ctx.tx.put(VIEW, &own_claims, &pair)?;
     ctx.tx.put(VIEW, space.as_bytes(), &pair)?;
     match result {
         VerificationState::Contradicted { .. } => {
