@@ -176,6 +176,7 @@ impl Endpoint {
                 ctx.tx.delete("native-burn-notice", &key)?;
                 // The retained feed/journal proof and compact range supply history. The
                 // compact record retains no body, signed header or full burn authorization.
+                crate::request_close::compact(ctx.tx, &key)?;
                 ctx.tx.delete(kind::MESSAGE, &key)?;
             }
             Ok(compacted.len())
