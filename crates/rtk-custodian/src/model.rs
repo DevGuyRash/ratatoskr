@@ -15,6 +15,8 @@ pub struct ModelReservation {
     content_hash: [u8; 32],
     output_limit: u64,
     maximum_cost: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) unpriced: bool,
     price_version: rtk_types::Generation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) usage_reference: Option<[u8; 32]>,
@@ -38,6 +40,7 @@ impl ModelReservation {
             content_hash,
             output_limit: reservation.maximum.provider_output_limit(),
             maximum_cost: reservation.maximum.amount(),
+            unpriced: reservation.maximum.unpriced(),
             price_version: reservation.maximum.price_version(),
         })
     }

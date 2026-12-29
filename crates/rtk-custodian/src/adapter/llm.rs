@@ -174,11 +174,14 @@ impl BoundAdapter for Adapter {
             return Err(Error::unknown("provider exceeded token reservation"));
         }
         let projection = serde_json::json!({ "text": text, "input_tokens": input_tokens, "output_tokens": output_tokens });
-        let projection = if self.0.id == "openai" {
+        let mut projection = if self.0.id == "openai" {
             openai::project("generate", &projection)?
         } else {
             anthropic::project("generate", &projection)?
         };
+        if input.model_reservation.is_some_and(|r| r.unpriced) {
+            projection.unpriced();
+        }
         Ok(Finish::Output(projection))
     }
 }

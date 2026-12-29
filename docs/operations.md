@@ -587,6 +587,8 @@ The member paying for a provider call needs `spend` or `spend:<ledger>` in the r
 
 Use `budget.apply` with `BudgetCommand::BindProvider` for each adapter and model on a ledger. Set `model.adapter` to `openai` or `anthropic` and `model.model` to the exact identifier pinned by the secret policy. Set `limits.max_input` to the adapter conversation limit (262144 bytes), `limits.max_output` to the largest allowed token request, `provider_output_cap` to true and `tool_cost` to zero for generation. Supply a versioned `PriceTable` in integer units per token. Increase the version to change a tariff. The binding shown by `rtk budget binding` keeps the model and prices used for that reservation. The separate `Prices` command only prices standalone reservations. Strict bindings reject missing prices, missing limits, arithmetic overflow and open-ended charges with `budget-unboundable`.
 
+To permit a particular unpriced model, create a controlled ledger with `BudgetMode::Advisory` and bind that model with `prices: None`. The result says `advisory, no bound`. The provider limit, concurrent slot, cancellation and dispute handling still apply. A zero monetary debit here means there is no conversion to currency. It does not mean generation was free. A missing model binding is always refused.
+
 ## Cancel a paid generation
 
 Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.

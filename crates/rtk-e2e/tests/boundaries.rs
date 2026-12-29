@@ -3339,6 +3339,73 @@ async fn a_provider_call_needs_a_price_for_the_actual_model() {
     provider.fixture.stop().await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_call_with_explicit_advisory_permission_runs_without_a_price() {
+    use rtk_delivery::{BudgetCommand, BudgetMode, CredentialControl};
+    let mut provider = Provider::start(common::Backend::Sqlite).await;
+    let ledger = rtk_delivery::BudgetId([8; 16]);
+    provider.ledger = ledger;
+    for command in [
+        BudgetCommand::Create {
+            ledger,
+            mode: BudgetMode::Advisory,
+            control: CredentialControl::Controlled,
+            ceiling: 0,
+            concurrency: 1,
+        },
+        BudgetCommand::BindProvider {
+            ledger,
+            model: rtk_delivery::ProviderModel {
+                adapter: "openai".into(),
+                model: "gpt-test".into(),
+            },
+            limits: rtk_delivery::CostInput {
+                max_input: Some(262144),
+                max_output: Some(64),
+                provider_output_cap: true,
+                tool_cost: Some(0),
+            },
+            prices: None,
+            report_key: None,
+        },
+    ] {
+        completed(
+            provider
+                .fixture
+                .daemon
+                .call::<ops::BudgetApply>(&BudgetRequest {
+                    command: Rce::new(&command).unwrap(),
+                })
+                .await,
+        );
+    }
+    // Each response releases the only slot even though there is no currency conversion.
+    for _ in 0..2 {
+        let answer = provider.run(true).await;
+        let run: RunResult = serde_json::from_value(answer["reply"]["result"].clone())
+            .unwrap_or_else(|_| panic!("{answer}"));
+        let output: serde_json::Value = serde_json::from_str(run.output.trim()).unwrap();
+        assert_eq!(output["budget"], "advisory, no bound");
+        assert_eq!(output["text"], "hello");
+    }
+    assert_eq!(provider.fixture.api.completions(), [64, 64]);
+    let view = completed(
+        provider
+            .fixture
+            .daemon
+            .call::<ops::BudgetGet>(&BudgetGetRequest {
+                ledger: Rce::new(&ledger).unwrap(),
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    assert!(view.advisory && view.reservations.is_empty());
+    assert_eq!(view.finite_overshoot_bound, None);
+    provider.fixture.stop().await;
+}
+
 /// SEC-14.3-CREDENTIAL-PROXY (§14.3): `rtk run` admits a provider call only after reserving its
 /// defensible maximum against the run's ledger, binds that reservation into the custodian's
 /// use, caps the provider's output at it, and settles the ledger on the usage the provider

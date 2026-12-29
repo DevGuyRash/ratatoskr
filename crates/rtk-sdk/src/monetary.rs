@@ -98,13 +98,11 @@ fn release_slot(ctx: &Ctx<'_>, id: BudgetId) -> Result<()> {
 }
 
 fn load(ctx: &Ctx<'_>, id: BudgetId) -> Result<BudgetLedger> {
-    let mut ledger: BudgetLedger = ctx.tx.get(LEDGER, &id.0)?.ok_or(Outcome::NotFound)?;
+    let ledger: BudgetLedger = ctx.tx.get(LEDGER, &id.0)?.ok_or(Outcome::NotFound)?;
     if ledger.id() != id {
         return Err(crate::store::corrupt("monetary ledger id"));
     }
     if ledger.reservations().next().is_some() {
-        // Normalize the earlier monolithic row once, retaining every charge and binding.
-        store(ctx, &mut ledger)?;
         return Ok(ledger);
     }
     let rows = ctx
@@ -281,18 +279,101 @@ fn reservation_prices(
             .tx
             .get::<Tariff>(PROVIDER, &key)?
             .ok_or(Outcome::BudgetUnboundable)?;
-        if input.max_input > limits.max_input
-            || input.max_output > limits.max_output
-            || input.tool_cost != limits.tool_cost
-            || !limits.provider_output_cap
+        if limits
+            .max_input
+            .is_some_and(|limit| input.max_input.is_none_or(|n| n > limit))
+            || limits
+                .max_output
+                .is_some_and(|limit| input.max_output.is_none_or(|n| n > limit))
+            || limits
+                .tool_cost
+                .is_some_and(|cost| input.tool_cost != Some(cost))
         {
             return Err(Outcome::BudgetUnboundable.into());
         }
-        (prices, report_key)
+        let priced =
+            rtk_delivery::defensible_maximum(limits, prices, rtk_delivery::BudgetMode::Strict)
+                .is_ok();
+        (prices.filter(|_| priced), report_key)
     } else {
         (ctx.tx.get::<PriceTable>(PRICES, &id.0)?, None)
     };
     Ok((prices, report_key))
+}
+
+struct Decision {
+    prices: Option<PriceTable>,
+    report_key: Option<rtk_crypto::VerifyingKey>,
+    path: Vec<BudgetSlot>,
+    reservation: Option<rtk_delivery::Reservation>,
+}
+
+/// Apply only to the supplied in-memory ledger. Preview and execution read the
+/// same tariff, parent slots and maximum. The caller alone persists a debit.
+fn decide_reservation(
+    ctx: &Ctx<'_>,
+    ledger: &mut BudgetLedger,
+    space: rtk_types::SpaceId,
+    request: RequestId,
+    input: CostInput,
+    model: Option<&ProviderModel>,
+) -> Result<Decision> {
+    let (prices, report_key) = reservation_prices(ctx, ledger.id(), input, model)?;
+    let mode = if ledger.advisory() {
+        rtk_delivery::BudgetMode::Advisory
+    } else {
+        rtk_delivery::BudgetMode::Strict
+    };
+    let maximum = rtk_delivery::defensible_maximum(input, prices, mode);
+    if let Some(sink) = ctx.inner.trace.get() {
+        sink.record(rtk_env::TraceRecord::new(
+            "runtime.maximum",
+            rtk_codec::to_vec(&(input, prices, mode)).unwrap_or_default(),
+            rtk_delivery::trace::encode(&maximum).unwrap_or_default(),
+            ctx.now,
+        ));
+    }
+    let maximum = match maximum? {
+        None if model.is_some() => Some(ledger.advisory_slot(input.max_output)?),
+        other => other,
+    };
+    let path = slots(ctx, ledger.id())?;
+    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+    let reservation = maximum
+        .map(|maximum| {
+            let attempt = AttemptId::from_bytes(*request.as_bytes());
+
+            let trace = ctx.inner.trace.get().map(|sink| {
+                (
+                    sink,
+                    rtk_delivery::trace::Input::ReserveTree {
+                        path: path.clone(),
+                        ledger: ledger.clone(),
+                        attempt,
+                        effect,
+                        maximum,
+                    },
+                )
+            });
+            let result =
+                ledger.reserve(attempt, effect, maximum, BudgetSlot::admit(&path), ctx.now);
+            if let Some((sink, input)) = trace {
+                sink.record(rtk_env::TraceRecord::new(
+                    input.machine(),
+                    rtk_codec::to_vec(&input).unwrap_or_default(),
+                    rtk_delivery::trace::encode(&result).unwrap_or_default(),
+                    ctx.now,
+                ));
+            }
+            result.map_err(SdkError::from)
+        })
+        .transpose()?;
+    Ok(Decision {
+        prices,
+        report_key,
+        path,
+        reservation,
+    })
 }
 
 fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
@@ -455,62 +536,23 @@ impl Endpoint {
                         check_binding(&previous, space, content, input, model.as_ref())?;
                         return view(&ledger);
                     }
-                    let (prices, report_key) = reservation_prices(ctx, id, input, model.as_ref())?;
-                    let mode = if ledger.advisory() {
-                        rtk_delivery::BudgetMode::Advisory
-                    } else {
-                        rtk_delivery::BudgetMode::Strict
-                    };
-                    let maximum = rtk_delivery::defensible_maximum(input, prices, mode);
-                    if let Some(sink) = ctx.inner.trace.get() {
-                        sink.record(rtk_env::TraceRecord::new(
-                            "runtime.maximum",
-                            rtk_codec::to_vec(&(input, prices, mode)).unwrap_or_default(),
-                            rtk_delivery::trace::encode(&maximum).unwrap_or_default(),
-                            ctx.now,
-                        ));
-                    }
-                    let maximum = maximum?;
-                    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
-                    let reservation = maximum
-                        .map(|maximum| {
-                            let attempt = AttemptId::from_bytes(*request.as_bytes());
-                            let path = slots(ctx, id)?;
-                            let trace = ctx.inner.trace.get().map(|sink| {
-                                (
-                                    sink,
-                                    rtk_delivery::trace::Input::ReserveTree {
-                                        path: path.clone(),
-                                        ledger: ledger.clone(),
-                                        attempt,
-                                        effect,
-                                        maximum,
-                                    },
-                                )
-                            });
-                            let result = ledger.reserve(
-                                attempt,
-                                effect,
-                                maximum,
-                                BudgetSlot::admit(&path),
-                                ctx.now,
-                            );
-                            if let Some((sink, input)) = trace {
-                                sink.record(rtk_env::TraceRecord::new(
-                                    input.machine(),
-                                    rtk_codec::to_vec(&input).unwrap_or_default(),
-                                    rtk_delivery::trace::encode(&result).unwrap_or_default(),
-                                    ctx.now,
-                                ));
-                            }
-                            let row = result?;
-                            for slot in path {
-                                ctx.tx.put(IN_FLIGHT, &slot.ledger.0, &(slot.used + 1))?;
-                            }
-                            Ok::<_, SdkError>(row)
-                        })
-                        .transpose()?;
+                    let Decision {
+                        prices,
+                        report_key,
+                        path,
+                        reservation,
+                    } = decide_reservation(
+                        ctx,
+                        &mut ledger,
+                        space,
+                        request,
+                        input,
+                        model.as_ref(),
+                    )?;
                     if reservation.is_some() {
+                        for slot in path {
+                            ctx.tx.put(IN_FLIGHT, &slot.ledger.0, &(slot.used + 1))?;
+                        }
                         let mut index = crate::request::key(space, request);
                         index.extend_from_slice(&id.0);
                         ctx.tx.put(BY_REQUEST, &index, &id)?;
@@ -825,9 +867,6 @@ fn settle_usage(
 ) -> Result<BudgetView> {
     let ledger = binding.ledger;
     let request = binding.request;
-    let prices = binding
-        .prices
-        .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?;
     if binding.input.max_input.is_none_or(|max| input_tokens > max)
         || binding
             .input
@@ -837,18 +876,37 @@ fn settle_usage(
         return Err(Outcome::BudgetDenied.into());
     }
     // Price finite authenticated usage with the same cost model used for reservation.
-    let actual = rtk_delivery::defensible_maximum(
-        rtk_delivery::CostInput {
-            max_input: Some(input_tokens),
-            max_output: Some(output_tokens),
-            provider_output_cap: true,
-            tool_cost: binding.input.tool_cost,
-        },
-        Some(prices),
-        rtk_delivery::BudgetMode::Strict,
-    )?
-    .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?
-    .amount();
+    let actual = if binding
+        .reservation
+        .as_ref()
+        .is_some_and(|r| r.maximum.unpriced())
+    {
+        // Retain the provider's counts. Only a concurrency slot was reserved.
+        let key = binding_key(ledger, request);
+        let counts = (input_tokens, output_tokens);
+        if ctx
+            .tx
+            .get::<(u64, u64)>("monetary-unpriced-usage", &key)?
+            .is_some_and(|old| old != counts)
+        {
+            return Err(Outcome::CasConflict.into());
+        }
+        ctx.tx.put("monetary-unpriced-usage", &key, &counts)?;
+        0
+    } else {
+        rtk_delivery::defensible_maximum(
+            rtk_delivery::CostInput {
+                max_input: Some(input_tokens),
+                max_output: Some(output_tokens),
+                provider_output_cap: true,
+                tool_cost: binding.input.tool_cost,
+            },
+            binding.prices,
+            rtk_delivery::BudgetMode::Strict,
+        )?
+        .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?
+        .amount()
+    };
     let mut ledger_state = load(ctx, ledger)?;
     let attempt = AttemptId::from_bytes(*request.as_bytes());
     if let Some(previous) = ctx
