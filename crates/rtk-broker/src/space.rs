@@ -71,7 +71,7 @@ pub(crate) enum Command {
     RetentionTick,
     Observe {
         at: Timestamp,
-        reply: oneshot::Sender<BrokerResult<(Seq, Timestamp)>>,
+        reply: oneshot::Sender<BrokerResult<Observed>>,
     },
     SecretRevocation {
         credential: Box<rtk_proto::Signed<rtk_proto::PrincipalCredential>>,
@@ -347,12 +347,20 @@ where
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?
 }
 
+/// What this broker can say of a space's log.
+pub(crate) struct Observed {
+    /// The last sequenced position, unknown when a restore closed the space.
+    pub(crate) through: Option<Seq>,
+    /// The time of the observation, never before an earlier one.
+    pub(crate) at: Timestamp,
+}
+
 /// A signed freshness observation is an ordered clock read even on an idle space.
 pub(crate) async fn observe<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     at: Timestamp,
-) -> BrokerResult<(Seq, Timestamp)>
+) -> BrokerResult<Observed>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -723,35 +731,106 @@ struct RequestRecord {
     sibling: Option<RequestId>,
 }
 
-/// Evidence replay cannot roll back membership/policy progress already restored from authority.
-pub(crate) fn merge_e1_state(current: Option<Vec<u8>>, restored: Vec<u8>) -> BrokerResult<Vec<u8>> {
-    let mut restored: SpaceState = decode(&restored)?;
-    // E1 replay restores no wake checkpoint. Keep the version belonging
-    // to the actual primary, even when the evidence journal is ahead.
-    restored.wake_seq = None;
-    if let Some(current) = current {
-        let current: SpaceState = decode(&current)?;
-        restored.next_seq = restored.next_seq.max(current.next_seq);
-        restored.epoch = restored.epoch.max(current.epoch);
-        restored.roster_version = restored.roster_version.max(current.roster_version);
-        restored.retention_revision = restored.retention_revision.max(current.retention_revision);
-        restored.pending_floor = match restored.policy_generation.cmp(&current.policy_generation) {
-            std::cmp::Ordering::Less => current.pending_floor,
-            std::cmp::Ordering::Equal => restored.pending_floor.max(current.pending_floor),
-            std::cmp::Ordering::Greater => restored.pending_floor,
-        };
-        restored.policy_generation = restored.policy_generation.max(current.policy_generation);
-        restored.noticed_through = restored.noticed_through.max(current.noticed_through);
-
-        restored.last_at = restored.last_at.max(current.last_at);
-        restored.wake_seq = current.wake_seq;
-        let latest = |changes: &AuthorityChanges| changes.last.0;
-        restored.changes = [restored.changes, current.changes]
-            .into_iter()
-            .flatten()
-            .max_by_key(latest);
+/// A replayed close or settlement must match its assigned slot. Preserve
+/// progress from the other journal and the primary's own wake checkpoint.
+pub(crate) fn merge_replay_state(
+    current: SpaceState,
+    mut restored: SpaceState,
+    seq: Seq,
+) -> rtk_store::StoreResult<Vec<u8>> {
+    if seq.0.checked_add(1) != Some(restored.next_seq.0) {
+        return Err(rtk_store::StoreError::EvidenceGap);
     }
-    encode(&restored)
+    restored.gap = current.gap;
+    restored.next_seq = match current.gap {
+        Some(_) => current.next_seq,
+        None => restored.next_seq.max(current.next_seq),
+    };
+    restored.epoch = restored.epoch.max(current.epoch);
+    restored.roster_version = restored.roster_version.max(current.roster_version);
+    restored.retention_revision = restored.retention_revision.max(current.retention_revision);
+    restored.pending_floor = match restored.policy_generation.cmp(&current.policy_generation) {
+        std::cmp::Ordering::Less => current.pending_floor,
+        std::cmp::Ordering::Equal => restored.pending_floor.max(current.pending_floor),
+        std::cmp::Ordering::Greater => restored.pending_floor,
+    };
+    restored.policy_generation = restored.policy_generation.max(current.policy_generation);
+    restored.noticed_through = restored.noticed_through.max(current.noticed_through);
+
+    restored.last_at = restored.last_at.max(current.last_at);
+    restored.wake_seq = current.wake_seq;
+    let latest = |changes: &AuthorityChanges| changes.last.0;
+    restored.changes = [restored.changes, current.changes]
+        .into_iter()
+        .flatten()
+        .max_by_key(latest);
+    crate::journal::store_encode(&restored)
+}
+
+/// Put a burn's notice back where it was sequenced, as [`SpaceActor::sequence_notices`] did.
+pub(crate) async fn replay_notice(
+    tx: &mut impl rtk_store::ApplyTxn,
+    entry: &rtk_proto::JournalEntry,
+    seq: Seq,
+    notice: NoticeRecord,
+) -> rtk_store::StoreResult<()> {
+    use crate::journal::{store_encode, store_invalid};
+    let Scope::Space(space) = tx.head().scope else {
+        return Err(rtk_store::StoreError::EvidenceGap);
+    };
+    let roster: Roster = tx
+        .get_sequenced(StateTable::Registers, roster_key())
+        .await?
+        .map(|bytes| rtk_codec::from_slice(&bytes))
+        .transpose()
+        .map_err(store_invalid)?
+        .unwrap_or_default();
+    let record = LogRecord::Notice(notice);
+    let recipients = waiting(&record, seq, roster_recipients(&roster, None));
+    tx.apply_sequenced(
+        rtk_store::SequencedItem {
+            space,
+            seq,
+            generation: entry.generation(),
+            dedup_key: notice_dedup_key(entry.position()).map_err(store_invalid)?,
+            ciphertext: record.encode().map_err(store_invalid)?,
+        },
+        recipients,
+        Vec::new(),
+    )
+    .await?;
+    tx.put_sequenced(StateTable::Registers, grant_head_key(), store_encode(&seq)?)
+        .await
+}
+
+fn roster_recipients(roster: &Roster, except: Option<DeviceId>) -> impl Iterator<Item = Recipient> {
+    roster
+        .members
+        .iter()
+        .filter(move |(device, _)| Some(**device) != except)
+        .map(|(device, entry)| Recipient {
+            device: *device,
+            principal: entry.principal,
+            joined_at: entry.joined_at,
+            until: None,
+        })
+}
+
+/// Which of `recipients` get a queue pointer for `record`.
+fn waiting(
+    record: &LogRecord,
+    seq: Seq,
+    recipients: impl Iterator<Item = Recipient>,
+) -> Vec<DeviceId> {
+    recipients
+        .filter(|recipient| {
+            !matches!(
+                crate::wire::classify(record, seq, *recipient),
+                crate::wire::ViewClass::Skip | crate::wire::ViewClass::Header
+            )
+        })
+        .map(|recipient| recipient.device)
+        .collect()
 }
 
 enum Accepting<'a> {
@@ -1075,6 +1154,11 @@ struct Actor<P, J> {
     burns: Arc<crate::hub::Burns>,
     /// Retry an unsequenced authority notice even without a deletion deadline.
     notices_pending: bool,
+    /// The lease is new here: the broker before may have journaled a decision and stopped
+    /// before its notice was sequenced.
+    taken_over: bool,
+    /// Decisions with a notice, committed since the last publication. The notices take the next positions.
+    unpublished: u64,
     retention_next: Option<Timestamp>,
     retention_policy: Option<(Generation, rtk_types::RetentionClass)>,
     /// Set once a signed close statement is sequenced (§8.4).
@@ -1200,6 +1284,8 @@ where
             deposed: false,
             burns: Arc::default(),
             notices_pending: false,
+            taken_over: false,
+            unpublished: 0,
             retention_next,
             retention_policy,
             closure: crate::closure::load(&shared.journals.primary, space).await?,
@@ -1209,7 +1295,10 @@ where
         {
             // Repair: sequence any notice a crash left unsequenced, and count queues.
             match actor.writable().await {
-                Err(error) => tracing::warn!(%space, %error, "space loaded read-only"),
+                Err(error) => {
+                    actor.notices_pending = actor.state.gap.is_none();
+                    tracing::warn!(%space, %error, "space loaded read-only");
+                }
                 Ok(lease) => {
                     // Legacy reconstruction read pages without a writer. A concurrent
                     // publication or send owns any register it installed meanwhile.
@@ -1378,8 +1467,9 @@ where
         self.state.time(self.shared.now())
     }
 
-    async fn observe(&mut self, at: Timestamp) -> BrokerResult<(Seq, Timestamp)> {
-        let lease = self.writable().await?;
+    async fn observe(&mut self, at: Timestamp) -> BrokerResult<Observed> {
+        let lease = self.fence().await?;
+        self.settle_takeover().await?;
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
         let at = state.stamp(at);
@@ -1389,15 +1479,40 @@ where
             tx.commit().await?;
             self.state = state;
         }
-        Ok((Seq(state.next_seq.0.saturating_sub(1)), at))
+        Ok(Observed {
+            through: state
+                .gap
+                .is_none()
+                .then(|| Seq(state.next_seq.0.saturating_sub(1))),
+            at,
+        })
     }
 
     fn retry_after(&self) -> DurationMs {
         DurationMs::from_millis(self.shared.limits.retry_after_ms)
     }
 
-    /// The lease, acquiring it (and advancing every store's fence) on first write.
+    /// The lease for anything new in the space, refused while a restore left it closed.
     async fn writable(&mut self) -> BrokerResult<SequencerLease> {
+        self.require_whole()?;
+        let lease = self.fence().await?;
+        self.settle_takeover().await?;
+        self.require_whole()?;
+        Ok(lease)
+    }
+
+    /// The primary lacks messages that some member may hold (§19): the space can be read,
+    /// and nothing may take a position in it.
+    fn require_whole(&self) -> BrokerResult<()> {
+        match self.state.gap {
+            None => Ok(()),
+            Some(_) => Err(BrokerError::refused(Outcome::BrokerRecordRegressed)),
+        }
+    }
+
+    /// The lease, acquiring it (and advancing every store's fence) on first use. By itself it
+    /// serves only what reading needs.
+    async fn fence(&mut self) -> BrokerResult<SequencerLease> {
         if let Some(lease) = self.lease.as_ref().map(|owned| owned.lease) {
             self.shared
                 .journals
@@ -1417,8 +1532,24 @@ where
         if self.shared.leases.held(Scope::Space(self.space)) != Some(lease) {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
+        // Another broker may have restored the space since this one read it.
+        self.read_gap().await?;
         self.lease = Some(owned);
+        self.taken_over = true;
         Ok(lease)
+    }
+
+    async fn read_gap(&mut self) -> BrokerResult<()> {
+        if let Some(bytes) = self
+            .shared
+            .journals
+            .primary
+            .read_register(self.space, space_state_key())
+            .await?
+        {
+            self.state.gap = decode::<SpaceState>(&bytes)?.gap;
+        }
+        Ok(())
     }
 
     /// The cancellation boundary is acquisition of the fence used to write.
@@ -1553,6 +1684,15 @@ where
                 return;
             }
         }
+        // Nothing else is sequenced before a notice that a failure left behind: its journal entry
+        // already names its position.
+        if !reads
+            && !matches!(command, Command::RetentionTick)
+            && let Err(error) = self.settle_notices().await
+        {
+            refuse(command, error);
+            return;
+        }
         match command {
             Command::Observe { at, reply } => {
                 let result = self.observe(at).await;
@@ -1564,13 +1704,17 @@ where
                 event,
                 reply,
             } => {
-                let result = match self.writable().await {
+                let result = match self.notice_fence().await {
                     Ok(lease) => {
+                        // The log of a closed space takes no notice. If it comes back, this one goes behind it.
+                        let open = self.state.gap.is_none();
+                        let slot = open.then(|| self.notice_slot(self.now()));
                         let committed = crate::authority::commit_secret(
                             &self.shared,
                             lease,
                             &credential,
                             event,
+                            slot,
                         )
                         .await;
                         if matches!(
@@ -1655,8 +1799,14 @@ where
                     if self.shared.journals.needs_repair(Scope::Space(self.space)) {
                         self.refresh().await?;
                     }
-                    let lease = self.writable().await?;
                     let declaration = operation.declaration(&self.shared, self.space).await?;
+                    // Refuse before staging a binding or storing a new event. A
+                    // reader may still advance, seal or remove what it held.
+                    let lease = if declaration.is_some() || operation.stores_event() {
+                        self.writable().await?
+                    } else {
+                        self.fence().await?
+                    };
                     let tx = self.begin(lease).await?;
                     let seq = operation
                         .apply(tx, device, self.now(), self.shared.limits.max_connections)
@@ -2019,7 +2169,16 @@ where
         ) {
             self.require_open()?;
         }
-        let lease = self.writable().await?;
+        // What ends an access is taken in a space that a restore closed too.
+        let ends = matches!(
+            event,
+            rtk_proto::AuthorityEvent::LinkEnded { .. }
+                | rtk_proto::AuthorityEvent::RegistrationRemoved { .. }
+        );
+        let lease = match ends {
+            true => self.fence().await?,
+            false => self.writable().await?,
+        };
         let validate = self.session_validation();
         let declaration = match &event {
             rtk_proto::AuthorityEvent::RegistrationDeclared {
@@ -2349,6 +2508,7 @@ where
             wake_seq: None,
             retention_revision: None,
             pending_floor: None,
+            gap: None,
         });
         let mut roster = match txn.get(StateTable::Registers, roster_key()).await? {
             Some(bytes) => decode::<Roster>(&bytes)?,
@@ -4304,17 +4464,7 @@ where
             )
             .await?;
         }
-        let members = self
-            .roster
-            .members
-            .iter()
-            .filter(|(device, _)| **device != sender)
-            .map(|(device, entry)| Recipient {
-                device: *device,
-                principal: entry.principal,
-                joined_at: entry.joined_at,
-                until: None,
-            });
+        let members = roster_recipients(&self.roster, Some(sender));
         let adds = match record {
             LogRecord::Commit(commit) => commit.adds.as_slice(),
             _ => &[],
@@ -4325,16 +4475,7 @@ where
             joined_at: seq,
             until: None,
         });
-        let recipients: Vec<_> = members
-            .chain(newcomers)
-            .filter(|recipient| {
-                !matches!(
-                    crate::wire::classify(record, seq, *recipient),
-                    crate::wire::ViewClass::Skip | crate::wire::ViewClass::Header
-                )
-            })
-            .map(|recipient| recipient.device)
-            .collect();
+        let recipients = waiting(record, seq, members.chain(newcomers));
         if matches!(record, LogRecord::Message(_)) {
             // Capture principals before anyone can leave or switch devices (§8.3).
             let audience = crate::acknowledgment::principals(&self.roster, &recipients, sender);
@@ -5045,7 +5186,7 @@ where
         // Stored recovery pages are available without a writer. Only the
         // current sequencer can promise notifications for later commits.
         if self.shared.journals.mode() != crate::journal::ServingMode::FailClosed {
-            let lease = self.writable().await?;
+            let lease = self.fence().await?;
             drop(self.begin(lease).await?);
         }
         let id = subscriber
@@ -5093,7 +5234,7 @@ where
             .await?
             .then_some(())
             .ok_or(BrokerError::refused(Outcome::SignatureInvalid))?;
-        let lease = self.writable().await?;
+        let lease = self.fence().await?;
         let mut txn = self.begin(lease).await?;
         let mut state = self.sync(&mut txn).await?;
         if receipts.iter().any(|signed| matches!(signed.statement.subject(), ReceiptSubject::Message(reference) if reference.seq >= state.next_seq)) {
@@ -5233,7 +5374,7 @@ where
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         self.reader(&caller, denial.message.seq).await?;
-        let lease = self.writable().await?;
+        let lease = self.fence().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
         let sender = crate::reports::sender(&mut txn, &denial.message, false)
@@ -5257,7 +5398,7 @@ where
     ) -> BrokerResult<crate::wire::KeptReports> {
         self.shared.journals.require_not_fail_closed()?;
         self.member(&caller)?;
-        let lease = self.writable().await?;
+        let lease = self.fence().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
         let (reports, through) = crate::reports::read(&mut txn, caller.device, taken).await?;
@@ -5474,6 +5615,7 @@ where
             report: encode(&report)?,
         };
         let validate = self.session_validation();
+        let slot = self.notice_slot(report.at);
         let outcome = self
             .shared
             .journals
@@ -5481,7 +5623,10 @@ where
                 lease,
                 &event,
                 key,
-                crate::journal::AuthorityData::default(),
+                crate::journal::AuthorityData {
+                    notice: Some(slot),
+                    ..Default::default()
+                },
                 move |tx| {
                     Box::pin(async move {
                         validate()?;
@@ -5523,7 +5668,10 @@ where
             )
             .await?;
         let record = match &outcome {
-            rtk_store::AppendOutcome::Committed(_) => report,
+            rtk_store::AppendOutcome::Committed(_) => {
+                self.unpublished += 1;
+                report
+            }
             rtk_store::AppendOutcome::Deduplicated(entry) => {
                 let (rtk_proto::AuthorityEvent::RequestForceClose { report, .. }, _) =
                     crate::journal::authority_record(entry.body())?
@@ -5640,8 +5788,10 @@ where
         retention: Option<(rtk_types::RetentionClass, Option<Seq>)>,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
+        let lease = self.notice_fence().await?;
+        self.require_whole()?;
+        self.member(&caller)?;
         self.require_open()?;
-        let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
         let current = self.policy.clone();
@@ -5694,6 +5844,7 @@ where
         let expected = current.generation;
         let budget_slices = policy.budgets.clone();
         let validate = self.session_validation();
+        let slot = self.notice_slot(now);
         let outcome = shared
             .journals
             .commit_authority_data(
@@ -5702,6 +5853,7 @@ where
                 event.dedup_key()?,
                 crate::journal::AuthorityData {
                     retention,
+                    notice: Some(slot),
                     ..Default::default()
                 },
                 move |tx| {
@@ -5716,28 +5868,18 @@ where
                         if generation != Some(expected) {
                             return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
                         }
-                        if retention.is_some() {
-                            let state = rtk_store::ApplyTxn::get_sequenced(
-                                tx,
-                                StateTable::Registers,
-                                space_state_key(),
-                            )
-                            .await?
-                            .as_deref()
-                            .map(rtk_codec::from_slice::<SpaceState>)
-                            .transpose()
-                            .map_err(crate::journal::store_invalid)?;
-                            if state.and_then(|state| state.pending_floor) != pending {
-                                return Err(rtk_store::StoreError::Refused(
-                                    Outcome::PolicyInputStale,
-                                ));
-                            }
+                        let state = crate::journal::notice_state(tx, Some(slot.seq)).await?;
+                        if retention.is_some() && state.pending_floor != pending {
+                            return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
                         }
                         crate::budget::validate_slices(tx, &budget_slices).await
                     })
                 },
             )
             .await?;
+        // Its notice precedes those of the burns that the scan below may commit.
+        self.notices_pending = true;
+        self.unpublished += u64::from(matches!(&outcome, rtk_store::AppendOutcome::Committed(_)));
         self.policy = policy;
         // Committed whatever becomes of the steps below. A burn is refused while this differs from
         // what is stored.
@@ -5775,7 +5917,7 @@ where
         let targets = requests.iter().map(|(_, seq)| *seq).collect();
         let hidden = self.expire_content(Some(targets)).await?;
         let version = self.state.retention_version();
-        let lease = self.writable().await?;
+        let lease = self.fence().await?;
         let mut tx = self.begin(lease).await?;
         // Never record a handoff based on visibility before a competing change.
         self.sync(&mut tx).await?;
@@ -6099,6 +6241,7 @@ where
         }
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
+        let slot = self.notice_slot(now);
         rtk_env::failpoint!("broker.before_explicit_burn")
             .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
         let outcome = shared
@@ -6110,6 +6253,7 @@ where
                 crate::journal::AuthorityData {
                     delivery: Some(history),
                     burn_proof,
+                    notice: Some(slot),
                     ..Default::default()
                 },
                 move |tx| inputs.validate(tx),
@@ -6117,6 +6261,7 @@ where
             .await?;
         if matches!(&outcome, rtk_store::AppendOutcome::Committed(_)) {
             self.state.stamp(now);
+            self.unpublished += 1;
         }
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
@@ -6992,6 +7137,7 @@ where
                         notice,
                         burn_proof: None,
                     },
+                    None,
                 )],
                 None,
             )
@@ -7023,7 +7169,11 @@ where
     /// append is durable in the independent journal.
     async fn evidence(&mut self, caller: Caller, event: EvidenceEvent) -> BrokerResult<AttemptAck> {
         self.member_write(&caller).await?;
-        let lease = self.writable().await?;
+        // How an attempt ended is worth knowing also in a space that a restore closed.
+        let lease = match &event {
+            EvidenceEvent::Attempt(_) => self.writable().await?,
+            _ => self.fence().await?,
+        };
         let shared = self.shared.clone();
         let now = self.now();
         // A new attempt needs the live claim under the fence: held by this executor, at this
@@ -7187,9 +7337,77 @@ where
         }
     }
 
+    /// Publish what [`Self::publish_notices`] still owes, if anything.
+    async fn settle_notices(&mut self) -> BrokerResult<()> {
+        if (self.notices_pending || self.unpublished != 0)
+            && self.exists()
+            && !self.deposed
+            && self.shared.journals.mode() != crate::journal::ServingMode::FailClosed
+        {
+            // This is committed work, whatever becomes of the caller.
+            let session = self.command_session.take();
+            let published = self.publish_notices().await;
+            self.command_session = session;
+            return self.fenced(published).await;
+        }
+        Ok(())
+    }
+
+    /// Under a new lease, publish what the broker before still owed: its journal entries already
+    /// name the positions that would be given out next.
+    async fn settle_takeover(&mut self) -> BrokerResult<()> {
+        // Taken first, because publishing asks for the lease as well.
+        if !std::mem::take(&mut self.taken_over) || !self.exists() {
+            return Ok(());
+        }
+        let settled = self.publish_owed().await;
+        // After a failure the next use of the lease does all of it again.
+        self.taken_over = settled.is_err();
+        settled
+    }
+
+    async fn publish_owed(&mut self) -> BrokerResult<()> {
+        self.notices_pending = true;
+        // The broker before may have stopped even before it applied its decision.
+        self.shared
+            .journals
+            .repair(Scope::Space(self.space))
+            .await?;
+        // What was applied now can have closed the space.
+        self.read_gap().await?;
+        Box::pin(self.settle_notices()).await
+    }
+
+    /// Taking the lease or repairing a settlement can advance the log.
+    /// Read under that fence, keeping the session check for the actual append.
+    async fn notice_fence(&mut self) -> BrokerResult<SequencerLease> {
+        let lease = self.fence().await?;
+        self.settle_takeover().await?;
+        let mut tx = self
+            .shared
+            .journals
+            .primary
+            .sequenced(self.space, lease)
+            .await?;
+        self.sync(&mut tx).await?;
+        Ok(lease)
+    }
+
+    /// Where the notice of a decision goes that is committed now, at `now`.
+    fn notice_slot(&self, now: Timestamp) -> crate::journal::NoticeSlot {
+        crate::journal::NoticeSlot {
+            seq: Seq(self.state.next_seq.0.saturating_add(self.unpublished)),
+            at: self.state.time(now),
+        }
+    }
+
     /// Publish outstanding authority notices in journal order, including
     /// any left by a crash. A failed append stays pending for the next tick.
     async fn publish_notices(&mut self) -> BrokerResult<()> {
+        if self.state.gap.is_some() {
+            self.notices_pending = false;
+            return Ok(());
+        }
         self.notices_pending = true;
         let shared = self.shared.clone();
         let scope = Scope::Space(self.space);
@@ -7214,44 +7432,22 @@ where
             for entry in entries.iter().take_while(|e| e.position() <= applied) {
                 last = entry.position();
                 let (event, data) = crate::journal::authority_record(entry.body())?;
-                let notice = match event {
-                    rtk_proto::AuthorityEvent::RequestForceClose {
-                        operator, report, ..
-                    } => Some(Notice::RequestForceClosed {
-                        operator,
-                        report: decode(&report)?,
-                    }),
-                    rtk_proto::AuthorityEvent::PolicyGeneration { policy, .. } => {
-                        let (policy, floor) = crate::floor::decode_policy(&policy)?;
-                        Some(match floor {
-                            Some(floor) => Notice::Floor {
-                                policy: Box::new(policy),
-                                floor,
-                            },
-                            None => Notice::Policy(Box::new(policy)),
-                        })
-                    }
-                    rtk_proto::AuthorityEvent::Revocation { target, .. } => {
-                        crate::authority::secret_end(scope, target, &data)
-                            .map(Notice::SecretRevoked)
-                    }
-                    rtk_proto::AuthorityEvent::Burn(notice) => {
-                        // A burn applied by a replay is decided too.
-                        self.burns.burn(notice.seq);
-                        Some(Notice::Burn(notice))
-                    }
-                    _ => None,
-                };
+                if let rtk_proto::AuthorityEvent::Burn(notice) = &event {
+                    // A burn applied by a replay is decided too.
+                    self.burns.burn(notice.seq);
+                }
+                let notice = crate::journal::notice_of(scope, event, &data)?;
                 if let Some(notice) = notice {
                     notices.push((
                         notice_dedup_key(entry.position())?,
                         NoticeRecord {
                             legacy_encoding: false,
-                            accepted_at: self.now(),
+                            accepted_at: data.sequenced_at.unwrap_or_else(|| self.now()),
                             epoch: self.state.epoch,
                             notice,
                             burn_proof: data.burn_proof,
                         },
+                        data.notice,
                     ));
                 }
             }
@@ -7262,6 +7458,7 @@ where
             from = last;
         }
         self.notices_pending = from < applied;
+        self.unpublished = 0;
         Ok(())
     }
 
@@ -7269,16 +7466,27 @@ where
     /// `noticed_through` with them), then fan them out.
     async fn sequence_notices(
         &mut self,
-        notices: Vec<(rtk_proto::DedupKey, NoticeRecord)>,
+        notices: Vec<(
+            rtk_proto::DedupKey,
+            NoticeRecord,
+            Option<crate::journal::NoticeSlot>,
+        )>,
         noticed_through: Option<u64>,
     ) -> BrokerResult<Vec<Seq>> {
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         let mut state = self.sync(&mut txn).await?;
         let mut sequenced = Vec::new();
-        for (key, mut notice) in notices {
+        for (key, mut notice, slot) in notices {
             // An acknowledgment and its resulting tombstone share one decision time.
-            notice.accepted_at = state.stamp(notice.accepted_at);
+            notice.accepted_at = match slot {
+                // As its journal entry says, so that a restore can sign the same again.
+                Some(slot) if slot.seq == state.next_seq => {
+                    state.stamp(slot.at);
+                    slot.at
+                }
+                _ => state.stamp(notice.accepted_at),
+            };
             notice.epoch = state.epoch;
             let record = LogRecord::Notice(notice);
             let item = txn.append_ciphertext(key, record.encode()?).await?;

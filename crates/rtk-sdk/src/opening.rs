@@ -135,7 +135,7 @@ fn capture(ctx: &mut Ctx<'_>, item: &Deliver) -> Result<Option<(Rows, rtk_crypto
         || annotation.space != item.header.statement.space
         || annotation.header_digest != item.header.digest()?
         || crate::transparent::travels(&record, &item.header.statement.kind)?
-        || crate::contradiction::lost(ctx.tx, annotation.space)?
+        || crate::contradiction::short(ctx.tx, annotation.space)?
     {
         return Ok(None);
     }

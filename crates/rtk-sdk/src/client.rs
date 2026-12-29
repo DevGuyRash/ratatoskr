@@ -342,6 +342,8 @@ pub struct BrokerClient {
     /// a place in the bounded command queue from a request that needs an answer.
     flush: Arc<tokio::sync::Notify>,
     status: watch::Receiver<ClientStatus>,
+    // Burn replay also reports losses. Only the driver keeps the channel open.
+    pub(crate) status_tx: std::sync::Weak<watch::Sender<ClientStatus>>,
     pub(crate) endpoint: Endpoint,
     native: bool,
     tasks: JoinSet<()>,
@@ -470,6 +472,8 @@ impl BrokerClient {
         let stop = Arc::new(tokio::sync::Notify::new());
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
+        let status_tx = Arc::new(status_tx);
+        let reports = Arc::downgrade(&status_tx);
         let mut tasks = JoinSet::new();
         let driver = drive(
             endpoint.clone(),
@@ -493,6 +497,7 @@ impl BrokerClient {
             stop,
             flush,
             status,
+            status_tx: reports,
             endpoint,
             native,
             tasks,
@@ -1227,7 +1232,7 @@ async fn drive<C: Connector>(
     mut connector: C,
     mut commands: Commands,
     flush: Arc<tokio::sync::Notify>,
-    status: watch::Sender<ClientStatus>,
+    status: Arc<watch::Sender<ClientStatus>>,
     mut sending: bool,
     native: bool,
 ) {
@@ -2304,17 +2309,25 @@ async fn resume<T: FrameTransport>(
                 }
                 let lost = crate::contradiction::lost_from(ctx.tx, record.space)?;
                 let after = read_from(record.cursor, record.joined_at, lost);
+                let partner = crate::sequencer::partner(ctx.tx, record.space)?.is_some();
+                // A signed list of deletions can say how long the log is before the messages come.
+                // Every end this read finds has to reach as far, before anything is sent.
+                let held = match partner {
+                    true => record.cursor,
+                    false => record
+                        .cursor
+                        .max(crate::burn_sync::signed_length(ctx.tx, record.space)?),
+                };
                 // All that is asked together gets one answer, which would hide that a partner's broker
                 // refused its space (§18.1).
-                let alone = again.contains(&record.space)
-                    || crate::sequencer::partner(ctx.tx, record.space)?.is_some();
+                let alone = again.contains(&record.space) || partner;
                 cursors.push((
                     Cursor {
                         space: record.space,
                         after,
                     },
                     (
-                        record.cursor,
+                        held,
                         record.joined_at,
                         crate::transmission::generation(ctx.tx, record.space)?,
                     ),
@@ -2804,7 +2817,17 @@ async fn handle_frame(
             } else {
                 DurationMs::ZERO
             };
-            match refuse(endpoint, admission, outcome, wait).await {
+            let closed = outcome == Outcome::BrokerRecordRegressed;
+            let refused = refuse(endpoint, admission, outcome, wait).await;
+            if closed
+                && refused.is_ok()
+                && let Some(loss) = endpoint
+                    .run_changed(move |ctx| crate::contradiction::told(ctx, admission.space()))
+                    .await?
+            {
+                publish_regression(status, admission.space(), loss);
+            }
+            match refused {
                 Ok(true) => {
                     inflight.ids.remove(&id);
                     sends.settled(id);
@@ -2966,13 +2989,9 @@ async fn handle_frame(
         if end.through < held {
             report_regression(endpoint, status, space, held, end.through).await?;
         } else if let Some(broker) = lost {
-            let (recovered, holds) = endpoint
-                .run_changed(move |ctx| {
-                    let recovered = crate::contradiction::recovered(ctx, space, &again)?;
-                    Ok((recovered, crate::contradiction::held(ctx.tx)?))
-                })
+            let recovered = endpoint
+                .run_changed(move |ctx| crate::contradiction::recovered(ctx, space, &again))
                 .await?;
-            endpoint.set_regressed(holds);
             if recovered {
                 // A new session reads what came after, and sends what was held.
                 return Ok(Some(SessionEnd::Lost(None)));
@@ -2985,6 +3004,12 @@ async fn handle_frame(
                 space,
                 inflight.subscribed.get(&space).copied(),
             );
+        }
+        if endpoint
+            .run(move |ctx| crate::burn_sync::read_to_end(ctx, space))
+            .await?
+        {
+            endpoint.notify();
         }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
@@ -3081,19 +3106,32 @@ async fn report_regression(
         held: held.0,
         broker: broker.0,
     };
-    if endpoint
+    if let Some(loss) = endpoint
         .run_changed(move |ctx| crate::contradiction::regressed(ctx, of))
         .await?
     {
         tracing::warn!(target: "rtk_sdk", "broker-record-regressed");
-        endpoint.set_regressed(true);
-        status.send_replace(ClientStatus::BrokerRegressed {
-            space,
-            held,
-            broker,
-        });
+        publish_regression(status, space, loss);
     }
     Ok(())
+}
+
+pub(crate) fn publish_regression(
+    status: &watch::Sender<ClientStatus>,
+    space: SpaceId,
+    loss: crate::Regression,
+) {
+    status.send_if_modified(|current| {
+        if !current.in_session() {
+            return false;
+        }
+        *current = ClientStatus::BrokerRegressed {
+            space,
+            held: Seq(loss.held),
+            broker: Seq(loss.broker),
+        };
+        true
+    });
 }
 
 /// Act on the broker's refusal of a message. Whether the refusal was recorded: the message is

@@ -428,6 +428,9 @@ where
         for (space, gap) in &report.evidence_gaps {
             tracing::warn!(%space, request = %gap.request_id, outcome = %gap.outcome, "evidence gap");
         }
+        for (space, missing) in &report.closed_spaces {
+            tracing::warn!(%space, missing = missing.0, "{}", crate::journal::SPACE_CLOSED);
+        }
         for (kind, scope) in &report.unwitnessed {
             tracing::warn!(
                 ?kind,

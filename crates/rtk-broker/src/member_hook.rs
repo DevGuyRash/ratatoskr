@@ -183,6 +183,16 @@ pub(crate) enum Operation {
 type Index = std::collections::BTreeMap<DeviceId, rtk_types::Timestamp>;
 
 impl Operation {
+    pub(crate) fn stores_event(&self) -> bool {
+        matches!(
+            self,
+            Self::Ingest {
+                event: Some((_, Some(_))),
+                ..
+            }
+        )
+    }
+
     pub(crate) async fn submit<P, J>(
         self,
         shared: &Arc<Shared<P, J>>,

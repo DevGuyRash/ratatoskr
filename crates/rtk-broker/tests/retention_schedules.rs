@@ -118,7 +118,9 @@ async fn startup_overlap(live: bool) {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         socket.local_addr().unwrap()
     };
-    let (seen, release) = primary.hold_next_register_read(space);
+    // Before it listens, a start asks each space whether a restore closed it. The read after that
+    // is the seed's.
+    let (asked, answer) = primary.hold_next_register_read(space);
     let starting = restart(
         &env,
         &primary,
@@ -129,6 +131,9 @@ async fn startup_overlap(live: bool) {
         },
     );
     let reconnect = async {
+        asked.await.unwrap();
+        let (seen, release) = primary.hold_next_register_read(space);
+        answer.send(()).unwrap();
         seen.await.unwrap();
         let connect_and_send = async {
             let mut owner = Client::connect(addr, &env.ca, &id).await;
@@ -1242,8 +1247,9 @@ where
         ));
         let before = env.journal_head(Db::Authority, Scope::Space(space)).await;
         // Pause after the publisher inspected the message, before it writes
-        // the next deadline. The receipt changes no log position.
-        let (seen, release) = primary.hold_page(space, Seq(last.0 + 1));
+        // the next deadline. The notice of the policy is in the log by then, and the scan reads on
+        // behind it. The receipt changes no log position.
+        let (seen, release) = primary.hold_page(space, Seq(last.0 + 2));
         let acknowledge = async {
             tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
             let receipt = Receipt::new(

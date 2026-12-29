@@ -62,6 +62,7 @@ on_both! {
     a_private_space_answers_an_outsider_as_none_and_readmissions_have_their_own_rate => hidden_space;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
     a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
+    a_closed_space_refuses_new_ingest_and_new_bindings => closed_ingest;
     host_terminated_events_wait_for_their_member_across_a_restart => host_ingest;
 }
 
@@ -2890,7 +2891,15 @@ async fn key_rotation(env: Env) {
 /// PRD §17.3 I-2: an authentic event is stored before it is acknowledged, waits for the device that
 /// registered through a restart, and is gone once that device has sealed it. The secret outlives
 /// the restart too, though it is stored nowhere, and a removed registration takes nothing.
+async fn closed_ingest(env: Env) {
+    ingest_in(env, true).await;
+}
+
 async fn host_ingest(env: Env) {
+    ingest_in(env, false).await;
+}
+
+async fn ingest_in(env: Env, closed: bool) {
     use rtk_broker::wire::{
         IngestHook, IngestHookAction as Action, IngestHookStatus, WebhookRemove, WebhookRemoved,
     };
@@ -2908,16 +2917,19 @@ async fn host_ingest(env: Env) {
     let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut member]).await;
     let id = rtk_types::RegistrationId::from_bytes(random16());
     let ask = |action| IngestHook { space, action };
-    let declare = ask(Action::Declare {
-        registration: id,
-        sender: rtk_webhooks::ingest::Sender::from_capability(
-            "rtk.cap.webhook.ingest.standard-webhooks-v1/1",
-        )
-        .unwrap(),
-        origin: "https://localhost".into(),
-        key: None,
-        expires: now().saturating_add(DurationMs::from_hours(1)),
-    });
+    let declaration = |registration| {
+        ask(Action::Declare {
+            registration,
+            sender: rtk_webhooks::ingest::Sender::from_capability(
+                "rtk.cap.webhook.ingest.standard-webhooks-v1/1",
+            )
+            .unwrap(),
+            origin: "https://localhost".into(),
+            key: None,
+            expires: now().saturating_add(DurationMs::from_hours(1)),
+        })
+    };
+    let declare = declaration(id);
     assert_eq!(refused(&member.call(&declare).await), Outcome::PolicyDenied);
     let declared = open_or_refusal::<IngestHookStatus>(&owner.call(&declare).await).unwrap();
     let secret = declared.secret.expect("shown when it is made");
@@ -2959,6 +2971,63 @@ async fn host_ingest(env: Env) {
     broker.stop().await;
     owner.abort();
     member.abort();
+
+    if closed {
+        let backup = older_primary(&env).await;
+        let broker = env.start(Start::default()).await;
+        let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+        let lost = send_text(&mut owner, space, 1, b"lost")
+            .await
+            .annotation
+            .statement
+            .seq;
+        let sent = send_text(&mut owner, space, 1, b"deleted").await;
+        delete_message(&mut owner, &sent).await;
+        owner.close().await;
+        broker.stop().await;
+        let other = rtk_types::RegistrationId::from_bytes(random16());
+        let next = event(&secret, "evt-2", "running again");
+        for restart in [false, true] {
+            let broker = env
+                .start_with(&backup, env.seed, Start::default(), None)
+                .await;
+            assert_eq!(broker.report.closed_spaces, [(space, lost)]);
+            let https = Https::new(broker.addr, &env.ca);
+            let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+            if !restart {
+                assert_eq!(post(&https, &first, "the pump stopped").await, 200);
+                assert_eq!(
+                    refused(&owner.call(&declaration(other)).await),
+                    Outcome::BrokerRecordRegressed
+                );
+                let taken =
+                    open_or_refusal::<IngestHookStatus>(&owner.call(&ask(Action::Take(id))).await)
+                        .unwrap()
+                        .event
+                        .unwrap();
+                assert_eq!(taken.body, b"the pump stopped");
+                open_or_refusal::<IngestHookStatus>(
+                    &owner
+                        .call(&ask(Action::Sealed {
+                            registration: id,
+                            event: taken.key,
+                        }))
+                        .await,
+                )
+                .unwrap();
+            }
+            let binding = owner.call(&ask(Action::Inspect(other))).await;
+            let status = post(&https, &next, "running again").await;
+            let empty =
+                open_or_refusal::<IngestHookStatus>(&owner.call(&ask(Action::Take(id))).await)
+                    .unwrap();
+            assert_eq!((status, empty.event.is_none()), (503, true));
+            assert_eq!(refused(&binding), Outcome::NotFound);
+            owner.close().await;
+            broker.stop().await;
+        }
+        return;
+    }
 
     let broker = env.start(Start::default()).await;
     let https = Https::new(broker.addr, &env.ca);

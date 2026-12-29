@@ -32,21 +32,34 @@ pub(crate) fn approvals_key(dedup: DedupKey) -> DedupKey {
     state_key("e1-approvals", &dedup.0)
 }
 
-pub(crate) async fn apply<T: ApplyTxn>(tx: &mut T, record: Record) -> StoreResult<()> {
+pub(crate) async fn apply<T: ApplyTxn>(
+    tx: &mut T,
+    record: Record,
+    slots: Option<&crate::journal::ReplaySlots>,
+) -> StoreResult<()> {
     let encode = |value: &BTreeSet<ApprovalDigest>| {
         rtk_codec::to_vec(value).map_err(|e| StoreError::Invalid(e.to_string()))
     };
-    tx.apply_sequenced(
-        record.item.clone(),
-        record.recipients,
-        record.acknowledgement,
-    )
-    .await?;
-    let current = tx
-        .get_sequenced(StateTable::Registers, record.state_key)
+    if record.state_key != crate::journal::space_state_key() {
+        return Err(StoreError::EvidenceGap);
+    }
+    let mut current = crate::journal::replay_state(tx, record.item.seq, slots).await?;
+    let said = crate::wire::LogRecord::decode(&record.item.ciphertext)
+        .and_then(|said| said.digest())
+        .map_err(crate::journal::store_invalid)?;
+    crate::journal::close_at_conflict(tx, &mut current, record.item.seq, said).await?;
+    let gap = current.gap;
+    let restored = rtk_codec::from_slice(&record.state).map_err(crate::journal::store_invalid)?;
+    let state = crate::space::merge_replay_state(current, restored, record.item.seq)?;
+    // Behind a gap the settlement still counts, but the log ends where the gap begins.
+    if gap.is_none_or(|gap| record.item.seq < gap) {
+        tx.apply_sequenced(
+            record.item.clone(),
+            record.recipients,
+            record.acknowledgement,
+        )
         .await?;
-    let state = crate::space::merge_e1_state(current, record.state)
-        .map_err(|e| StoreError::Invalid(e.to_string()))?;
+    }
     tx.put_sequenced(StateTable::Registers, record.state_key, state)
         .await?;
     tx.put_sequenced(

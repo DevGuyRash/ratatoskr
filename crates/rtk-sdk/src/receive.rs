@@ -1265,7 +1265,7 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         }
         // While the broker's record is short, what it sequences next follows a history this device
         // may not share. It is read once the two are found to be one.
-        _ if crate::contradiction::lost(ctx.tx, statement.space)? => return Ok(Taken::Held),
+        _ if crate::contradiction::short(ctx.tx, statement.space)? => return Ok(Taken::Held),
         _ if statement.seq.0 - record.cursor.0 > MAX_AHEAD => {
             ctx.tx.put(DROPPED, statement.space.as_bytes(), &())?;
             return Ok(Taken::Held);
@@ -1584,7 +1584,7 @@ fn drain_space(
 ) -> Result<(bool, bool)> {
     let (mut applied, mut learned) = (false, false);
     // Nothing is applied on a record of the broker's that may be of another history.
-    if crate::contradiction::lost(ctx.tx, space)? {
+    if crate::contradiction::short(ctx.tx, space)? {
         return Ok((applied, learned));
     }
     loop {
@@ -1978,7 +1978,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
 /// Whether `header` is signed by its sender `device` of `principal`: with the device's current
 /// key, or, for a device that rotated its key (§4.5), with the key its leaf held when it sent
 /// the header (`before`, for a commit, or the leaf's key at this endpoint's epoch).
-fn sender_signed(
+pub(crate) fn sender_signed(
     ctx: &mut Ctx<'_>,
     header: &SignedHeader,
     principal: PrincipalId,

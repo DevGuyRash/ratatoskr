@@ -307,20 +307,7 @@ impl SequencedTxn for SqliteSequencedTxn {
         Ok(item)
     }
     async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
-        let space = self.space;
-        self.session
-            .call(move |db| {
-                let sql = "SELECT ciphertext FROM space_log
-                       WHERE space_id=?1 AND seq=?2 AND burned=0";
-                db.query_row(
-                    sql,
-                    params![space.as_bytes(), u64_i64(seq.0, "sequence")?],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(sqlite_error)
-            })
-            .await
+        read_ciphertext(&mut self.session, self.space, seq).await
     }
     async fn queue_recipients(
         &mut self,
@@ -802,6 +789,26 @@ impl JournalApplier for SqlitePrimaryStore {
             .await
     }
 }
+async fn read_ciphertext(
+    session: &mut Session,
+    space: SpaceId,
+    seq: Seq,
+) -> StoreResult<Option<Vec<u8>>> {
+    session
+        .call(move |db| {
+            let sql = "SELECT ciphertext FROM space_log
+                       WHERE space_id=?1 AND seq=?2 AND burned=0";
+            db.query_row(
+                sql,
+                params![space.as_bytes(), u64_i64(seq.0, "sequence")?],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sqlite_error)
+        })
+        .await
+}
+
 impl ApplyTxn for SqliteApplyTxn {
     fn staging_directory(&self) -> Option<PathBuf> {
         match &self.reservations {
@@ -975,6 +982,9 @@ impl ApplyTxn for SqliteApplyTxn {
         self.session
             .call(move |db| write_claim(db, space_scope(scope)?, &claim))
             .await
+    }
+    async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
+        read_ciphertext(&mut self.session, space_scope(self.head.scope)?, seq).await
     }
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let scope = self.head.scope;

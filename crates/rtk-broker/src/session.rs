@@ -62,6 +62,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.startup"
                 | "endpoint.feeds"
                 | "burn.sync"
+                | crate::burn_feed::CLOSED
                 | crate::read_claim::READ_CLAIM
                 | crate::retention_policy::READ
                 | "retention.policy"
@@ -175,6 +176,7 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
                 | "endpoint.feeds"
                 | "endpoint.evidence"
                 | "burn.sync"
+                | crate::burn_feed::CLOSED
         ),
         caps::EVIDENCE_JOURNAL => op == wire::ops::APPROVAL_CONSUMPTION,
         AUTHORITY_CAP => matches!(
@@ -2379,6 +2381,7 @@ where
             frame.op.as_str(),
             "endpoint.feeds"
                 | "burn.sync"
+                | crate::burn_feed::CLOSED
                 | wire::ops::READMITTERS_READ
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | wire::ops::BRIDGE_GET
@@ -2964,7 +2967,7 @@ where
         (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
             crate::endpoint_feeds::handle(shared, &caller, &frame, held.visibility).await?,
         ]),
-        (caps::SIGNATURE_BINDING, "burn.sync") => Ok(vec![
+        (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame, held.visibility).await?,
         ]),
         (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => Ok(vec![
@@ -4777,7 +4780,7 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
                 wire::decode(&frame.body).ok()?;
             query.statement.space
         }
-        (caps::SIGNATURE_BINDING, "burn.sync") => {
+        (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => {
             let query: Signed<crate::burn_feed::Query> = wire::decode(&frame.body).ok()?;
             query.statement.space
         }

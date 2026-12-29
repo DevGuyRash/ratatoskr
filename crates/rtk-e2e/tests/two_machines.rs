@@ -187,11 +187,15 @@ impl Machine {
         }
     }
     fn daemon(&self) -> Service {
+        self.daemon_with_stderr(Stdio::inherit())
+    }
+    fn daemon_with_stderr(&self, stderr: Stdio) -> Service {
         let child = self
             .command(rtk())
             .arg("--state-dir")
             .arg(&self.state)
             .args(["daemon", "run"])
+            .stderr(stderr)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();

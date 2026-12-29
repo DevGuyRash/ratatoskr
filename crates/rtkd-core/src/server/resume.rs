@@ -19,6 +19,8 @@ pub struct Resumed {
     pub unwitnessed: usize,
     /// Verified authority and evidence entries returned by a partner, if requested.
     pub recovered: Option<[u64; 2]>,
+    /// Spaces that stay closed, each with the first position the backup lacks.
+    pub closed_spaces: Vec<(rtk_types::SpaceId, rtk_types::Seq)>,
 }
 
 /// Make the copy that `layout` describes the server itself. The caller has a person's word that the
@@ -109,6 +111,7 @@ pub async fn resume_with(
         recovered,
         unknown_members,
         unwitnessed: report.unwitnessed.len(),
+        closed_spaces: report.closed_spaces,
     })
 }
 

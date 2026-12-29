@@ -723,6 +723,7 @@ pub(crate) async fn commit_secret<P, J>(
     lease: SequencerLease,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: AuthorityEvent,
+    notice: Option<crate::journal::NoticeSlot>,
 ) -> BrokerResult<crate::wire::SecretRevocationAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -776,9 +777,18 @@ where
             )?),
             crate::journal::AuthorityData {
                 credential: Some(credential.clone()),
+                // While closed there is no slot, but the decision already
+                // has a time. A later restore must not date it anew.
+                sequenced_at: notice.is_none().then(|| shared.now()),
+                notice,
                 ..Default::default()
             },
-            |_| Box::pin(async { Ok(()) }),
+            move |tx| {
+                Box::pin(async move {
+                    crate::journal::notice_state(tx, notice.map(|slot| slot.seq)).await?;
+                    Ok(())
+                })
+            },
         )
         .await?;
     Ok(crate::wire::SecretRevocationAck::Committed {

@@ -22,6 +22,21 @@ impl Statement for BurnFeedHead {
     }
 }
 
+/// What a broker attests of the authority projection of a space whose message log it lost a part of
+/// (§19). Every deletion the journal holds is there, and the messages are not: so this says up to
+/// where the journal was read, names no message sequence, and opens no gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedFeedHead {
+    pub space: SpaceId,
+    pub journal: FeedHead,
+    pub at: Timestamp,
+}
+impl Statement for ClosedFeedHead {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.burn-feed-closed-head", KeyClass::Broker)
+    }
+}
+
 /// Broker-signed member projection of an authority entry (PRD §8.5–§8.6).
 /// Anchors blind the private journal hashes under the broker's MAC key, so small delivery
 /// sets cannot be guessed from a body digest. The independent journal is never rewritten.
@@ -117,6 +132,16 @@ impl BurnFeed {
         }
         feed.needs_sync = true;
         Ok(feed)
+    }
+    /// Restore the saved coverage floor when a replay under new private
+    /// journal anchors reaches its end. The new head still needs verification.
+    pub fn restore_coverage(&mut self, old: BurnFeedHead) -> Result<(), Error> {
+        if old.space != self.space || self.confirmed.is_some() {
+            return Err(Error::Invalid("unexpected burn coverage floor"));
+        }
+        self.confirmed = Some(old);
+        self.needs_sync = true;
+        Ok(())
     }
     pub fn notice(&self, target: &MessageRef) -> Option<&rtk_proto::BurnNotice> {
         self.burned.get(target)
@@ -257,27 +282,61 @@ impl BurnFeed {
         now: Timestamp,
     ) -> Result<(), Error> {
         let head = signed.verify(key)?;
-        if head.space != self.space {
-            return Err(Error::Invalid("burn head space mismatch"));
-        }
-        if head.journal.position != self.head.position || head.at.is_ahead_of(now) {
-            return Err(Error::Unverifiable("incomplete burn sync or clock skew"));
-        }
-        require(head.journal.hash == self.head.hash.0, "burn head fork")?;
-        if let Some(old) = &self.confirmed {
-            require(
-                head.through >= old.through && head.at >= old.at,
-                "burn head regression",
-            )?;
-        }
+        self.check_head(head.space, &head.journal, head.at, now)?;
         require(
-            self.burned.keys().all(|target| target.seq <= head.through)
-                && self.latest_burn.is_none_or(|at| at <= head.at),
+            self.burned.keys().all(|target| target.seq <= head.through),
             "head behind known burn",
         )?;
+        if let Some(old) = &self.confirmed {
+            // A restore can shorten the message log even with the authority journal
+            // intact (§19). Keep the signed high-water mark and close the gate.
+            if head.through < old.through {
+                self.needs_sync = true;
+                return Err(Error::Refused(Outcome::BrokerRecordRegressed));
+            }
+        }
         self.confirmed = Some(head.clone());
         self.needs_sync = false;
         Ok(())
+    }
+
+    /// Whether every authority entry of a space that its broker closed is applied. The last signed
+    /// length stays the floor, and the gate stays shut: nothing says how long the log was.
+    pub fn finish_closed(
+        &mut self,
+        signed: &Signed<ClosedFeedHead>,
+        key: &VerifyingKey,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        let head = signed.verify(key)?;
+        self.check_head(head.space, &head.journal, head.at, now)?;
+        self.needs_sync = true;
+        Ok(())
+    }
+
+    /// What holds of every signed head, whatever it says of the message log.
+    fn check_head(
+        &self,
+        space: SpaceId,
+        journal: &FeedHead,
+        at: Timestamp,
+        now: Timestamp,
+    ) -> Result<(), Error> {
+        if space != self.space {
+            return Err(Error::Invalid("burn head space mismatch"));
+        }
+        if journal.position != self.head.position || at.is_ahead_of(now) {
+            return Err(Error::Unverifiable("incomplete burn sync or clock skew"));
+        }
+        require(journal.hash == self.head.hash.0, "burn head fork")?;
+        require(
+            self.latest_burn.is_none_or(|burned| burned <= at),
+            "head behind known burn",
+        )?;
+        require(
+            self.confirmed.as_ref().is_none_or(|old| at >= old.at),
+            "burn head regression",
+        )
     }
 
     /// All catch-up burns must be applied and their effects committed before the caller

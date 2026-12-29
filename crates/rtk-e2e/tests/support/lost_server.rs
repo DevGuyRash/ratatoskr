@@ -197,6 +197,20 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let (bob, bob_daemon, bob_id) = old.enroll_agent();
     let (dave, dave_daemon, dave_id) = old.enroll_agent();
     let (erin, erin_daemon, erin_id, _) = old.enroll_person();
+    // Keep a person online in an existing conversation across the snapshot.
+    // Its sender stays away after the loss, so no new send can reuse a position.
+    let (sender, sender_daemon, sender_id) = old.enroll_agent();
+    let shortened = open_direct(&erin, &sender_id);
+    // The sender did not open it, and may not have it yet.
+    sender.wait_for(&["space", "list"], |spaces| {
+        let mut items = spaces["items"].as_array()?.iter();
+        items.any(|item| item["space"] == shortened).then_some(())
+    });
+    say(&sender, &shortened, "kept prefix");
+    hears_once(&erin, "kept prefix");
+    let kept = found(&erin, "kept prefix")[0]["message"]["seq"]
+        .as_u64()
+        .unwrap();
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "before the backup");
     hears(&bob, "before the backup");
@@ -231,6 +245,14 @@ fn a_server_comes_back_after_its_machine_is_lost() {
 
     // Everything from here on is missing in the backup. Dave's removal is newer than the copy of
     // what the witnesses signed, too.
+    let extra = acknowledged(&sender, &shortened, "missing suffix");
+    hears_once(&erin, &extra);
+    let seen = found(&erin, &extra)[0]["message"]["seq"].as_u64().unwrap();
+    sender_daemon.stop();
+    // Startup reads the signed burn head while the old server still has the suffix.
+    erin_daemon.stop();
+    let warnings = erin.disk.path().join("daemon-warnings");
+    let erin_daemon = erin.daemon_with_stderr(std::fs::File::create(&warnings).unwrap().into());
     let done = old.machine.done(&["enroll", "--cancel-ticket", &cancelled]);
     assert!(done["note"].is_string(), "{done}");
     let (_absent, absent_daemon, absent_id, _) = old.enroll_person();
@@ -365,10 +387,65 @@ fn a_server_comes_back_after_its_machine_is_lost() {
         }
         hears_once(machine, &gone);
     }
+    // The restored conversation still exists. The missing interval must
+    // cover the actual message Erin read and exclude the one in the backup.
+    // Ask for a live authority refresh instead of waiting for the periodic one.
+    // The declaration itself may be held. Check the daemon's signed-head
+    // warning too, since the cursor alone could produce the recovery report.
+    let args = json!({"space": shortened}).to_string();
+    erin.rtk(&["egress", "refresh", "--args", &args]);
+    let recovery = ["space", "recovery", &shortened];
+    let loss = erin.wait_for(&recovery, |status| {
+        assert!(status["contradiction"].is_null(), "{status}");
+        status["broker_regressions"]
+            .as_array()?
+            .iter()
+            .find(|loss| loss["scope"] == "space")
+            .cloned()
+    });
+    assert!(
+        std::fs::read_to_string(warnings)
+            .unwrap()
+            .lines()
+            .any(
+                |line| line.contains("broker-record-regressed: shorter signed burn coverage")
+                    && line.contains(&shortened)
+            ),
+        "no shorter signed head for {shortened}"
+    );
+    let end = loss["broker"].as_u64().unwrap();
+    assert!(
+        kept <= end && end < seen && seen <= loss["held"].as_u64().unwrap(),
+        "{loss}"
+    );
+    assert!(loss["acknowledged_at"].is_null());
+    assert!(
+        loss["guidance"]
+            .as_str()
+            .unwrap()
+            .contains("acknowledge-regression")
+    );
+    let sent = erin.rtk(&["send", "--space", &shortened, "--text", "stay here"]);
+    assert_eq!(sent["reply"]["outcome"], "durably-queued", "{sent}");
+    assert!(
+        sent["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("lost part"),
+        "{sent}"
+    );
+    takes_loss(
+        &erin,
+        json!({"step":"acknowledge-regression", "space":shortened}),
+    );
+    assert!(open_loss(&erin, &shortened).is_none());
+    hears_once(&erin, &extra);
     let again = open_between(&carol, &erin, &erin_id);
     assert_ne!(again, lost, "the server cannot go on with what it lost");
     say(&carol, &again, "where were we");
     hears_once(&erin, "where were we");
+    say(&erin, &again, "back in touch");
+    hears_once(&carol, "back in touch");
 
     // Once Carol's daemon was back, the operator knows her and can remove her.
     let expel = ["enroll", "--expel", &carol_id];
