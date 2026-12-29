@@ -1394,9 +1394,34 @@ where
     ) -> rtk_store::StoreResult<()> {
         let scope = Scope::Space(space);
         let mut slots = ReplaySlots::new();
+        let state = self
+            .primary
+            .read_register(space, space_state_key())
+            .await?
+            .map(|bytes| decode::<SpaceState>(&bytes).map_err(store_invalid))
+            .transpose()?
+            .unwrap_or_default();
         for kind in [JournalKind::Authority, JournalKind::Evidence] {
             let journal = self.journal(kind);
-            let mut cursor = self.primary.applied_head(kind, scope).await?;
+            let applied = self.primary.applied_head(kind, scope).await?;
+            // A backup may contain an applied decision whose notice was
+            // still waiting for publication. Check the chain through the
+            // applied head and index just the notice in that interval.
+            let mut cursor =
+                if kind == JournalKind::Authority && state.noticed_through < applied.position {
+                    match state.noticed_through {
+                        0 => rtk_proto::JournalHead::genesis(scope),
+                        position => journal
+                            .read_from(scope, position, 1)
+                            .await?
+                            .first()
+                            .filter(|entry| entry.position() == position && entry.scope() == scope)
+                            .ok_or(StoreError::EvidenceGap)?
+                            .head(),
+                    }
+                } else {
+                    applied
+                };
             let end = journal.head(scope).await?;
             while cursor.position < end.position {
                 let entries = journal.read_from(scope, cursor.position + 1, 128).await?;
@@ -1407,6 +1432,21 @@ where
                 {
                     cursor = rtk_proto::verify_chain(&cursor, std::slice::from_ref(entry))
                         .map_err(store_invalid)?;
+                    if cursor.position <= applied.position {
+                        if cursor.position == applied.position && cursor.hash != applied.hash {
+                            return Err(StoreError::EvidenceGap);
+                        }
+                        let (_, data) = authority_record(entry.body()).map_err(store_invalid)?;
+                        if let Some(slot) = data.notice
+                            && slot.seq >= state.next_seq
+                            && slots
+                                .insert(slot.seq, ReplaySlot::Notice(Box::new(entry.clone())))
+                                .is_some()
+                        {
+                            return Err(StoreError::EvidenceGap);
+                        }
+                        continue;
+                    }
                     let (seq, slot) = match kind {
                         JournalKind::Authority => {
                             let (AuthorityEvent::Burn(notice), data) =
@@ -1892,6 +1932,7 @@ pub(crate) async fn notice_state(
 /// What the unapplied journal entries say of positions the primary lacks.
 pub(crate) enum ReplaySlot {
     Burn(u64, Box<rtk_proto::SignedHeader>),
+    Notice(Box<JournalEntry>),
     Settlement,
 }
 
@@ -1944,6 +1985,13 @@ pub(crate) async fn replay_state(
                 if state.gap.is_some() {
                     break;
                 }
+            }
+            Some(Some(ReplaySlot::Notice(entry))) => {
+                let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+                let said = notice_of(entry.scope(), event, &data)
+                    .map_err(store_invalid)?
+                    .ok_or(StoreError::EvidenceGap)?;
+                publish_replayed(tx, entry, &mut state, said, data).await?;
             }
             Some(Some(ReplaySlot::Settlement)) => {}
             _ => {
@@ -2037,6 +2085,26 @@ async fn conflicts(
     Ok(item.digest().map_err(store_invalid)? != expected)
 }
 
+async fn publish_replayed(
+    tx: &mut impl ApplyTxn,
+    entry: &JournalEntry,
+    state: &mut SpaceState,
+    notice: crate::wire::Notice,
+    data: AuthorityData,
+) -> rtk_store::StoreResult<()> {
+    let slot = data.notice.ok_or(StoreError::EvidenceGap)?;
+    let record = crate::wire::NoticeRecord {
+        legacy_encoding: false,
+        accepted_at: slot.at,
+        epoch: state.epoch,
+        notice,
+        burn_proof: data.burn_proof,
+    };
+    crate::space::replay_notice(tx, entry, state.next_seq, record).await?;
+    state.stamp(slot.at);
+    Ok(())
+}
+
 /// [`apply_authority`] at a restore. A decision's notice takes the position and time it had, before
 /// the entries that follow it: they were decided after it was sequenced.
 fn apply_replayed<'a, T: ApplyTxn>(
@@ -2073,15 +2141,7 @@ fn apply_replayed<'a, T: ApplyTxn>(
             state.gap = Some(state.gap.unwrap_or(notice.seq).min(notice.seq));
         }
         if state.gap.is_none() && state.next_seq == notice.seq {
-            let record = crate::wire::NoticeRecord {
-                legacy_encoding: false,
-                accepted_at: notice.at,
-                epoch: state.epoch,
-                notice: said,
-                burn_proof: data.burn_proof,
-            };
-            crate::space::replay_notice(tx, entry, notice.seq, record).await?;
-            state.stamp(notice.at);
+            publish_replayed(tx, entry, &mut state, said, data).await?;
             state.next_seq.0 = notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
         }
         tx.put_sequenced(
