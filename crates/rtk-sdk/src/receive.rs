@@ -2620,7 +2620,7 @@ fn at_sequenced_time<T>(
     at_time(ctx, annotation.statement.delivered_at, apply)
 }
 
-/// Decrypt inside a savepoint; on any MLS failure undo its state writes.
+/// Apply something inside a savepoint; on any failure undo its writes, as with MLS state.
 fn with_savepoint<T>(tx: &Tx<'_>, apply: impl FnOnce() -> Result<T>) -> Result<T> {
     tx.raw().execute_batch("SAVEPOINT rtk_mls")?;
     match apply() {
@@ -3045,7 +3045,7 @@ fn take_opened(
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }
-            return Ok(Processed::Done(deny(
+            let denied = deny(
                 ctx,
                 &annotation,
                 &header,
@@ -3055,7 +3055,26 @@ fn take_opened(
                 step,
                 outcome,
                 receipts,
-            )?));
+            )?;
+            // Step 5 asks this member alone.
+            if step == 5
+                && let Some(deadline) = deadline
+            {
+                let recorded = with_savepoint(ctx.tx, || {
+                    crate::request::record_refused(
+                        ctx,
+                        &annotation,
+                        &header,
+                        sender.principal,
+                        deadline,
+                        history_only,
+                    )
+                });
+                if let Err(outcome) = verdict(recorded)? {
+                    tracing::info!(target: "rtk_sdk", %outcome, "a refused request counts for nobody");
+                }
+            }
+            return Ok(Processed::Done(denied));
         }
     };
     // §7.3, §8.6: a member who joined mid-request may never have seen even

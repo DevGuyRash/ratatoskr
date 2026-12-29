@@ -2755,6 +2755,9 @@ impl Endpoint {
             if held.history_only {
                 return Err(SdkError::Outcome(Outcome::BundleStale));
             }
+            if change.is_claim() && crate::request::refused(ctx.tx, &held)? {
+                return Err(Outcome::NotVisible.into());
+            }
             if change.is_claim() && crate::dispatch::is_agent(ctx)? {
                 crate::dispatch::require_asked_since(ctx, &held)?;
             }
@@ -3687,6 +3690,9 @@ pub(crate) fn queue_request(
         Some(parent) => {
             let held = crate::request::load(ctx.tx, spec.space, parent)?
                 .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+            if crate::request::refused(ctx.tx, &held)? {
+                return Err(Outcome::DependencyMissing.into());
+            }
             // An agent that has a part done goes on with the whole.
             if crate::dispatch::is_agent(ctx)? && crate::safety::asked_before(ctx, held.message())?
             {

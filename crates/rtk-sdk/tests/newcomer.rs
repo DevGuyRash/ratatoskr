@@ -5372,6 +5372,13 @@ async fn a_member_that_refuses_who_asked_follows_who_took_a_step_over() {
     takes_a_step_over(10_901, Held::Refuses).await;
 }
 
+/// The same where they let him ask it for nothing before he asked. The agent keeps nothing of what he
+/// asked, does nothing for it, and follows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_refused_the_request_when_it_came_follows_who_took_a_step_over() {
+    takes_a_step_over(10_921, Held::RefusedAtOnce).await;
+}
+
 /// Alice, who has the claim, waits for something herself and burned it. She does not even begin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whoever_waits_for_something_burned_does_not_begin_a_step() {
@@ -5385,6 +5392,20 @@ enum Held {
     LacksARestriction,
     Waits,
     Refuses,
+    RefusedAtOnce,
+}
+/// `agent` lets Bob ask it for nothing any more.
+async fn refuses_bob(t: &Team, agent: &Member) {
+    let who = rtk_proto::ConsentSubject::Principal(t.bob.principal);
+    let (dispatch, deny) = (
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Deny,
+    );
+    let mut next = common::consent::manifest(agent).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.push(common::consent::rule(who, dispatch, deny));
+    agent.endpoint.narrow_consent(next).await.unwrap();
 }
 
 async fn takes_a_step_over(seed: u64, by: Held) {
@@ -5399,6 +5420,9 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         b.wait_accepted(sent, WAIT).await.unwrap();
         t.bob.endpoint.sent_ref(sent).await.unwrap()
     };
+    if by == Held::RefusedAtOnce {
+        refuses_bob(&t, &agent).await;
+    }
     let (work, step) = request_of(&t, &t.bob, b).await;
     let workflow = rtk_types::RequestId::from_bytes([61; 16]);
     let coordinates = async |member: &Member, client: &BrokerClient, command| {
@@ -5440,7 +5464,7 @@ async fn takes_a_step_over(seed: u64, by: Held) {
     t.caught_up(&[&t.alice, &t.bob, &agent]).await;
     match by {
         Held::WaitsToBegin => unreachable!("Alice did not begin"),
-        Held::LacksARestriction => {}
+        Held::LacksARestriction | Held::RefusedAtOnce => {}
         Held::Waits => {
             let deadline = agent.endpoint.now();
             let deadline = deadline.saturating_add(DurationMs::from_hours(2));
@@ -5448,18 +5472,7 @@ async fn takes_a_step_over(seed: u64, by: Held) {
             assert!(ready.unwrap());
             agent.endpoint.burn_local(note).await.unwrap();
         }
-        Held::Refuses => {
-            let who = rtk_proto::ConsentSubject::Principal(t.bob.principal);
-            let (dispatch, deny) = (
-                rtk_proto::ConsentAction::Dispatch,
-                rtk_proto::ConsentDecision::Deny,
-            );
-            let mut next = common::consent::manifest(&agent).await;
-            next.base_version = Some(next.version);
-            next.version += 1;
-            next.rules.push(common::consent::rule(who, dispatch, deny));
-            agent.endpoint.narrow_consent(next).await.unwrap();
-        }
+        Held::Refuses => refuses_bob(&t, &agent).await,
     }
     c.close().await;
 
@@ -5498,8 +5511,14 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         let ended = Some(rtk_delivery::WorkflowStepState::Done);
         assert_eq!(steps.state(step), ended);
         held.push(rtk_codec::to_vec(&view).unwrap());
-        let known = member.endpoint.body(work).await;
-        known.unwrap();
+        let known = member.endpoint.body(work).await.map(drop);
+        let keeps_it = by != Held::RefusedAtOnce || member.device != agent.device;
+        let expected = if keeps_it {
+            Ok(())
+        } else {
+            Err(Outcome::NotVisible)
+        };
+        assert_eq!(known.map_err(|error| error.outcome()), expected);
     }
     assert!(
         held.iter().all(|view| *view == held[0]),
@@ -5510,11 +5529,62 @@ async fn takes_a_step_over(seed: u64, by: Held) {
         let own = agent.endpoint.coordinate(t.space, begins(2, true)).await;
         let expected = match by {
             Held::Waits => Outcome::DependencyBurned,
+            Held::RefusedAtOnce => Outcome::NotVisible,
             _ => Outcome::DeclinedByExecutor,
         };
         assert_eq!(own.unwrap_err().outcome(), expected);
     }
     t.close(vec![]).await;
+}
+
+/// What Bob asked for the agent refuses when it comes. It keeps none of that, cannot claim it or have a
+/// part of it done, and hears that he restricted and cancelled it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn whoever_refused_a_request_follows_it_and_does_nothing_for_it() {
+    let (t, agent, c, _) = asked(13_991).await;
+    let b = t.b.as_ref().unwrap();
+    refuses_bob(&t, &agent).await;
+    let (work, request) = request_of(&t, &t.bob, b).await;
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    assert_eq!(
+        starts(&t, &agent, work).await,
+        Err(Outcome::NotFound),
+        "it is not in the inbox"
+    );
+    let runner = rtk_sdk::EffectRunner::new(agent.endpoint.clone());
+    let claimed = runner.claim(&c, t.space, request, Generation(1)).await;
+    assert_eq!(
+        claimed.map(drop).unwrap_err().outcome(),
+        Outcome::NotVisible
+    );
+    let args = runner.outbound_arguments(t.space, request).await;
+    assert_eq!(args.map(drop).unwrap_err().outcome(), Outcome::NotVisible);
+    let part = submits(&t, &agent, Some(request)).await;
+    assert_eq!(
+        part.map(drop).unwrap_err().outcome(),
+        Outcome::DependencyMissing
+    );
+
+    let limit = rtk_policy::Constraint::Named("not any more".into());
+    forbid(&t, (&t.bob, b), request, &limit).await;
+    let cancel = rtk_delivery::SafetyCommand::Cancel {
+        request,
+        cleanup: Vec::new(),
+        reason: "not any more".into(),
+    };
+    let cancel = t.bob.endpoint.safety_control(t.space, cancel).await;
+    b.wait_accepted(cancel.unwrap(), WAIT).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob, &agent]).await;
+    let mut seen = Vec::new();
+    for member in [&t.alice, &agent] {
+        let limits = member.endpoint.inherited_constraints(t.space, request);
+        assert!(limits.await.unwrap().as_set().contains(&limit));
+        let ended = member.endpoint.cancellation(t.space, request).await;
+        let ended = ended.unwrap().expect("it was cancelled");
+        seen.push(rtk_codec::to_vec(&ended).unwrap());
+    }
+    assert_eq!(seen[0], seen[1]);
+    t.close(vec![c]).await;
 }
 
 /// `by` puts `limit` on `request`; where that was sequenced.
