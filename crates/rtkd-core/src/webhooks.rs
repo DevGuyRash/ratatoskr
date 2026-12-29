@@ -261,7 +261,7 @@ pub fn operation_descriptors() -> Result<Vec<rtk_policy::OperationDescriptor>> {
 }
 fn operation(stance: &Stance) -> &'static str {
     match stance {
-        Stance::AtMostOnce => crate::reconciler::WEBHOOK_ONCE,
+        Stance::AtMostOnce | Stance::ShortWindow { .. } => crate::reconciler::WEBHOOK_ONCE,
         Stance::DuplicateTolerant => "rtk.webhooks.egress.tolerant",
         Stance::E2 { .. } => "rtk.webhooks.egress.keyed",
     }

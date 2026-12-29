@@ -2003,6 +2003,20 @@ async fn short_window() {
         },
         ..r.request(WebhookKind::Egress)
     };
+    let preview = rtk_api::dto::PreflightRequest {
+        action: rtk_api::dto::PreflightAction::Webhook(request.clone()),
+        cached_only: true,
+    };
+    let prediction = completed(r.alice.call::<ops::Preflight>(&preview).await.reply)
+        .registration
+        .unwrap();
+    assert_eq!(
+        prediction.mode,
+        Some(rtk_api::dto::RegistrationMode::Webhook(
+            WebhookStance::E3AtMostOnce
+        ))
+    );
+    assert!(prediction.disclosure.contains("retry and redrive"));
     let view = approved(&r, &request).await;
     assert_eq!(view.stance, WebhookStance::E3AtMostOnce);
     for text in [
