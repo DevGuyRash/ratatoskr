@@ -8,6 +8,8 @@ use rtk_types::{DeviceId, MessageRef, Outcome, RegistrationId, SpaceId, ThreadId
 use serde::{Deserialize, Serialize};
 
 const ROUTE: &str = "ingest-route";
+// Bridge adapters share ROUTE, but only I-2 has the host terminate the webhook.
+const HOST_WEBHOOK: &str = "host-ingest-webhook";
 const EVENT: &str = "ingest-event";
 const ACCEPTED: &str = "ingest-accepted";
 /// The operator-configured verifier for one ingest registration. The verifier signs only after
@@ -188,6 +190,7 @@ impl Endpoint {
                     rtk_proto::DisclosurePath::HostEnlistment(rtk_proto::HostService::Ingest),
                     &route.registration,
                 )?;
+                ctx.tx.put(HOST_WEBHOOK, route.registration.as_bytes(), &())?;
             }
             ctx.tx.put(ROUTE, route.registration.as_bytes(), &route)
         })
@@ -299,7 +302,7 @@ fn queue_ingest(
             resolved.push(mention);
         }
     }
-    if route.host_operated {
+    if route.host_operated && ctx.tx.exists(HOST_WEBHOOK, route.registration.as_bytes())? {
         crate::space::host_export_gate(ctx, &crate::space::load(ctx.tx, route.space)?)?;
         disclose_ingest(ctx, &route, rtk_proto::DisclosurePath::HostIngest, &digest)?;
     }
