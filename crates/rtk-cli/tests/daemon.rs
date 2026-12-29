@@ -958,3 +958,57 @@ fn local_commands_have_no_api_argument_schema() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("no API argument schema"));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_thread_creation_keeps_retention_space_wide() {
+    use rtk_api::dto::ThreadCreateRequest;
+    use support::{Daemon, completed, outcome, page};
+    let mut daemon = Daemon::start().await;
+    daemon.up().await;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+        .env_clear()
+        .envs(rtkd_core::process::child_environment())
+        .env("RTK_API_TOKEN", daemon.authorization.as_str())
+        .args(["--json", "--state-dir"])
+        .arg(daemon.state.path())
+        .args([
+            "space",
+            "create",
+            "--name",
+            "quiet",
+            "--without-separation",
+            "--single-thread",
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let created = &value["reply"]["result"];
+    assert_eq!(created["template_policy"]["single_thread"], true);
+    let space = serde_json::from_value(created["space"].clone()).unwrap();
+    for retention in [
+        None,
+        rtk_types::RetentionClass::new(
+            rtk_types::DurationMs::ZERO,
+            Some(rtk_types::DurationMs::from_hours(1)),
+        ),
+    ] {
+        outcome(
+            daemon
+                .call::<ops::ThreadCreate>(&ThreadCreateRequest {
+                    space,
+                    title: "extra".into(),
+                    retention,
+                    default_burn: None,
+                })
+                .await,
+            rtk_types::Outcome::PolicyDenied,
+        );
+    }
+    let threads = completed(daemon.call::<ops::ThreadList>(&page(Some(space), 10)).await);
+    assert_eq!(threads.items.len(), 1);
+    assert_eq!(threads.items[0].title, "main");
+    daemon.stop();
+}
