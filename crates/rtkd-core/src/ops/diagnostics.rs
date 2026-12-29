@@ -479,15 +479,51 @@ async fn explain(
             result.detail = Some(
                 serde_json::to_value(&panel).map_err(|_| Error::malformed("secret metadata"))?,
             );
-            result.secret = Some(rtk_api::dto::SecretTrace { handle: rtk_api::dto::Rce::new(&panel.handle).map_err(|_| Error::malformed("secret handle"))?,
-                mode: match panel.mode { rtk_secrets::custody::CarryMode::S1 => rtk_api::dto::SecretMode::Carry, rtk_secrets::custody::CarryMode::S2Bound => rtk_api::dto::SecretMode::Bound,
-                    rtk_secrets::custody::CarryMode::S2Contained => rtk_api::dto::SecretMode::Contained, rtk_secrets::custody::CarryMode::S3 => rtk_api::dto::SecretMode::Readable },
-                budget_mode: match panel.policy.budget.mode { rtk_secrets::budget::BudgetMode::None => rtk_api::dto::SecretBudgetMode::None, rtk_secrets::budget::BudgetMode::Partitioned => rtk_api::dto::SecretBudgetMode::Partitioned,
-                    rtk_secrets::budget::BudgetMode::Sequenced => rtk_api::dto::SecretBudgetMode::Sequenced },
+            let classes: Vec<_> = panel.handle.uses().iter().map(|u| u.class).collect();
+            let limits = rtk_labels::catalog::secret_disclosures(Some(&classes));
+            result.secret = Some(rtk_api::dto::SecretTrace {
+                handle: rtk_api::dto::Rce::new(&panel.handle)
+                    .map_err(|_| Error::malformed("secret handle"))?,
+                mode: match panel.mode {
+                    rtk_secrets::custody::CarryMode::S1 => rtk_api::dto::SecretMode::Carry,
+                    rtk_secrets::custody::CarryMode::S2Bound => rtk_api::dto::SecretMode::Bound,
+                    rtk_secrets::custody::CarryMode::S2Contained => {
+                        rtk_api::dto::SecretMode::Contained
+                    }
+                    rtk_secrets::custody::CarryMode::S3 => rtk_api::dto::SecretMode::Readable,
+                },
+                budget_mode: match panel.policy.budget.mode {
+                    rtk_secrets::budget::BudgetMode::None => rtk_api::dto::SecretBudgetMode::None,
+                    rtk_secrets::budget::BudgetMode::Partitioned => {
+                        rtk_api::dto::SecretBudgetMode::Partitioned
+                    }
+                    rtk_secrets::budget::BudgetMode::Sequenced => {
+                        rtk_api::dto::SecretBudgetMode::Sequenced
+                    }
+                },
                 spending: panel.performed,
-                policy: "owner-signed use policy; structured metadata and signed use ledger are in detail".into(), uses: panel.ledger.iter().filter_map(|entry| entry.statement.use_class.map(|use_class| rtk_api::dto::SecretUseTrace {
-                    attempt: entry.statement.attempt, use_class, at: entry.statement.at, outcome: entry.statement.outcome.clone(),
-                })).collect(), relays: vec![], creation_path: panel.creation, echo_records: vec![] });
+                policy: format!(
+                    "Owner-signed use policy. See detail for metadata and the signed use ledger.\n{limits}"
+                ),
+                uses: panel
+                    .ledger
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .statement
+                            .use_class
+                            .map(|use_class| rtk_api::dto::SecretUseTrace {
+                                attempt: entry.statement.attempt,
+                                use_class,
+                                at: entry.statement.at,
+                                outcome: entry.statement.outcome.clone(),
+                            })
+                    })
+                    .collect(),
+                relays: vec![],
+                creation_path: panel.creation,
+                echo_records: vec![],
+            });
             let item = secret_item(&panel, endpoint.now())?;
             let composed = assemble_metadata(endpoint, &item)?;
             result.detail =

@@ -101,6 +101,9 @@ pub const ACTORS: &[ActorTrust] = &[
     },
 ];
 
+/// §18.5. This applies equally to an embedded sequencer.
+pub const SEQUENCER_ASSURANCE: &str = "Sequencer equivocation (verified). A sequencer can give members conflicting orders. Members detect the conflict only when they compare their records. Until then it can go undetected.";
+
 pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "The space ID.",
     "The sending principal and device (every submission is authenticated; no sender privacy from the host, §12.8).",
@@ -110,6 +113,7 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "Request IDs and their ancestry, claimed state transitions and their generations, and hop counts.",
     "The requested wake level and the level the broker granted.",
     "Membership changes, the policy generation, budget claims, the burn and retention class, and franking commitments. That a space has exactly two principals (the look of a direct space, §6.11), and the shape of a bridged pair space (§6.11).",
+    "The broker policy includes membership locks, visibility, confidentiality, join mode, any published directory card and admission key, pending listing status, the hop limit and whether webhooks are allowed. It names broker roles, their rights, assignments, defaults and per-right expiry times. Monetary budget slices have identifiers, ceilings and concurrency limits. The broker also knows the retention policy it enforces.",
     "Attempt-journal metadata: attempt IDs, claim generations, effect classes, executor devices, timestamps, coarse attempt status. Not arguments and not outcome details (§10.3). Includes attempts of secret uses that are E2 or E3 effects, never the value, the secret's name, its use policy, or its destination (§7.11).",
     "Authority-journal metadata: that an authority event of a given class (revocation, role change, controller-set change, bridge detachment) was committed for a scope, and when (§19).",
     "Burn notices: sequence number, header digest, trigger class of every burned message (§8.5).",
@@ -122,7 +126,7 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
 
 pub const HOST_INVISIBLE: &[&str] = &[
     "Message bodies, operation arguments, attachments, thread titles, reply references, and mentions.",
-    "Locator targets, register names and values, secret values, use policies, and budgets.",
+    "Sealed locator targets, register names and values, secret values, secret use policies and secret use budgets.",
     "Call media, consent manifests except for the broker-enforced subset, and member egress declarations.",
     "Egress webhook and notify payloads, sealed outcome details, and every field inside an encrypted envelope.",
 ];
@@ -727,3 +731,30 @@ pub const SECRET_RESIDUALS: &[ResidualTrust] = &[
         narrowed_by: "—",
     },
 ];
+
+/// §7.11. A space describes all use classes. A particular handle describes
+/// only the limits that apply to the uses its policy allows.
+pub fn secret_disclosures(classes: Option<&[rtk_types::UseClass]>) -> String {
+    let mut lines = Vec::new();
+    for limit in SECRET_LIMITS {
+        if classes.is_none_or(|c| limit.applicability.applies_to(c)) {
+            lines.push(format!(
+                "{} ({:?}) {}",
+                limit.id, limit.applicability, limit.text
+            ));
+        }
+    }
+    for trust in SECRET_RESIDUALS {
+        if classes.is_none_or(|c| trust.applicability().applies_to(c)) {
+            lines.push(format!(
+                "{} ({:?}) {} {} {}",
+                trust.id,
+                trust.applicability(),
+                trust.assumption,
+                trust.breach,
+                trust.narrowed_by
+            ));
+        }
+    }
+    lines.join("\n")
+}

@@ -238,7 +238,7 @@ async fn visibility(
                         .to_owned(),
                 );
             }
-            SecurityAnswer::visibility(ux::Visibility::Unlisted { handles }).without(unknown)
+            SecurityAnswer::unlisted(handles).without(unknown)
         }
     }
     .without(wider))
@@ -312,7 +312,10 @@ async fn own_visibility(runtime: &EndpointRuntime) -> Result<SecurityAnswer> {
 async fn live_handles(
     runtime: &EndpointRuntime,
     space: rtk_types::SpaceId,
-) -> (Vec<rtk_types::LinkId>, Vec<String>) {
+) -> (
+    Vec<(rtk_types::LinkId, rtk_types::PrincipalId)>,
+    Vec<String>,
+) {
     let mut handles = Vec::new();
     let read = async {
         let live = runtime
@@ -321,10 +324,9 @@ async fn live_handles(
             .link_inventory(space)
             .await
             .map_err(domain)?;
-        handles.extend(
-            live.into_iter()
-                .filter_map(|(id, link)| (link.level == rtk_types::LinkLevel::L0).then_some(id)),
-        );
+        handles.extend(live.into_iter().filter_map(|(id, link)| {
+            (link.level == rtk_types::LinkLevel::L0).then_some((id, link.creator))
+        }));
         Ok::<_, Error>(())
     }
     .await;

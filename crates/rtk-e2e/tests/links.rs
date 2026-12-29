@@ -130,6 +130,16 @@ async fn read_handle(daemon: &Daemon, request: &LinkCreateRequest) {
     let (status, created) = daemon.cli(&["link", "create", "--args", &args], None).await;
     assert!(status.success(), "{created}");
     let result = &created["reply"]["result"];
+    let visibility = completed(
+        daemon
+            .call::<ops::SecurityAnswer>(&SecurityQuestion::Visibility {
+                space: Some(input.space),
+            })
+            .await,
+    );
+    assert!(visibility.text().contains(result["link"].as_str().unwrap()));
+    assert!(visibility.text().contains(" issued "));
+    assert!(visibility.text().contains("onward copies are unknown"));
     let url = result["public_url"].as_str().unwrap();
     let mut agent = reader(daemon, Reach::R0);
     agent.truncate_next(32);

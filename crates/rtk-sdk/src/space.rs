@@ -2991,6 +2991,8 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
+    label_text.push('\n');
+    label_text.push_str(rtk_labels::catalog::SEQUENCER_ASSURANCE);
     for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
         label_text.push('\n');
         label_text.push_str(&line);
