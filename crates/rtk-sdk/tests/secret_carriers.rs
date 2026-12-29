@@ -768,6 +768,44 @@ async fn an_unreadable_last_proof_does_not_hold_back_another_end() {
     p.confirmed(0, first).await;
 }
 
+/// What the giver cannot read about one carrier keeps nothing from the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_carrier_does_not_hold_back_the_word_to_another() {
+    let p = Parties::meet(2, 2, false).await;
+    let (_, lost) = forward(p.carrier(0), p.give(86).await, p.delivery, &p.user).await;
+    p.confirmed(0, lost).await;
+    let mut kept = Vec::new();
+    for nonce in [87, 88] {
+        let (_, gift) = forward(p.carrier(1), p.give(nonce).await, p.delivery, &p.user).await;
+        p.confirmed(1, gift).await;
+        kept.push(gift);
+    }
+    let row = [
+        p.source.as_bytes(),
+        p.carrier(0).0.device.as_bytes().as_slice(),
+    ]
+    .concat();
+    let damaged =
+        damage::DamagedBody::record_changed(&p.creator, "secret-proof-carrier", row, |bytes| {
+            *bytes = vec![0xff, 0xff]
+        });
+    let before = p.as_of(kept[1]).await;
+    p.creator
+        .endpoint
+        .withdraw_secret(p.source, kept[0].handle, None)
+        .await
+        .unwrap();
+    p.clock.advance(DurationMs::from_mins(3));
+    eventually(&p.user.endpoint, || async {
+        p.round(1).await;
+        gifts::standing(&p.user, kept[0]).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+            && p.as_of(kept[1]).await > before
+    })
+    .await;
+    damaged.lift();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_an_end_passes_a_pending_membership_confirmation() {
     let (p, [(_, first), (_, second)]) = two_due(92).await;
