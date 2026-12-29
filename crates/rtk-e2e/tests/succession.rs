@@ -364,6 +364,24 @@ fn interrupted_deposits_survive_the_move() {
 }
 
 #[test]
+fn intact_refusals_show_the_fresh_recovery_entry_point() {
+    use rtk_broker::succession::HistoryGap;
+    for gap in [
+        HistoryGap::Conflict { last_before: 4 },
+        HistoryGap::Discard { first: 5, last: 8 },
+        HistoryGap::Behind { first: 5, last: 8 },
+        HistoryGap::Different { position: 5 },
+    ] {
+        let text = gap.to_string();
+        assert!(
+            text.contains("rtk space recover") && text.contains("fresh"),
+            "{text}"
+        );
+        assert!(!text.contains("This version cannot"), "{text}");
+    }
+}
+
+#[test]
 fn conflicts_before_and_after_voting() {
     run_journey(|| async {
         conflict_at_vote(false).await;
