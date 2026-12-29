@@ -70,13 +70,23 @@ case "$driver" in
   machine) ;;
   *) exit 1 ;;
 esac
-if [[ -e backup ]]; then
-  install -m600 seed /root/seed
-  bin/rtkd remote-custodian restore --state-dir "$state" --backup backup --key-file /root/seed
-fi
-bin/rtkd remote-custodian init --state-dir "$state" "${options[@]}" < "$pin" --url "$(cat url)" --address 127.0.0.1 \
-  --listen 0.0.0.0:8443 --release-trust records/release-trust.rce \
-  --conformance records/conformance.rce > status.part
+install -m600 seed /root/seed
+bin/rtkd remote-custodian restore --state-dir "$state" --backup backup --key-file /root/seed
+initialize() {
+  bin/rtkd remote-custodian init --state-dir "$state" "${options[@]}" < "$pin" --url "$(cat url)" --address 127.0.0.1 \
+    --listen 0.0.0.0:8443 --release-trust records/release-trust.rce \
+    --conformance records/conformance.rce > status.part
+}
+# Force an I/O failure when setting the database aside, after moving the key file.
+db="$state/custodian/custodian.db"
+touch "$db"
+mkdir "$db.before-restore"
+if initialize; then exit 1; fi
+test -f "$state/custodian/restore.rce"
+if [[ $driver != machine ]]; then test ! -e "$state/custodian/machine.key"; fi
+rmdir "$db.before-restore"
+rm "$db"
+initialize
 mv status.part status
 until [ -e request ]; do sleep 0.1; done
 bin/rtkd remote-custodian trust --state-dir "$state" --connection recipients.toml --fingerprint "$(cat fingerprint)" > trusted

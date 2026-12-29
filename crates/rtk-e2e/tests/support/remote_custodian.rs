@@ -234,8 +234,7 @@ impl Machine {
         std::fs::set_permissions(bin.join("program"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         records(share.path(), rtkd);
-        let restored = (driver != "machine")
-            .then(|| tokio::runtime::Handle::current().block_on(snapshot(share.path())));
+        let restored = tokio::runtime::Handle::current().block_on(snapshot(share.path()));
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -262,9 +261,7 @@ impl Machine {
             status: Value::Null,
         };
         machine.status = serde_json::from_slice(&machine.wait("status")).unwrap();
-        if let Some(key) = restored {
-            assert_eq!(machine.status["custodian_key"], key);
-        }
+        assert_eq!(machine.status["custodian_key"], restored);
         machine
     }
     pub fn restart_after_rotation(&self, key: &Value) {
