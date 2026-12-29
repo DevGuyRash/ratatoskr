@@ -195,6 +195,13 @@ pub async fn inspect_journal<J: JournalStore>(
         };
         let before = current.position;
         for entry in entries.iter().take_while(|e| e.position() <= head.position) {
+            // A checkpoint also fences the very next entry, even when the
+            // current head has since advanced to a still higher generation.
+            if witnessed_head.is_some_and(|w| {
+                w.position == current.position && entry.generation() < w.generation
+            }) {
+                witnessed = false;
+            }
             match verify_chain(&current, std::slice::from_ref(entry)) {
                 Ok(next) => current = next,
                 Err(_) => {

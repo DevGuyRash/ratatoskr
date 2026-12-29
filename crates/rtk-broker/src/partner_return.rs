@@ -112,16 +112,18 @@ impl Start {
 
     /// Complete only after every mark has been journaled and applied. An ordinary
     /// start must also exclude a return that began while it inspected the stores.
-    pub(crate) async fn finish(
+    pub(crate) async fn check_start(
         &self,
         primary: &impl JournalApplier,
         evidence: &impl JournalStore,
+        serving: bool,
     ) -> BrokerResult<()> {
         let mut tx = primary
             .begin_apply(JournalKind::Evidence, Scope::Deployment, None)
             .await?;
         self.check(evidence, tx.get(completion()).await?).await?;
-        if let Some(record) = &self.record
+        if serving
+            && let Some(record) = &self.record
             && self.pending()
         {
             tx.put(completion(), encode(&record.id)?).await?;

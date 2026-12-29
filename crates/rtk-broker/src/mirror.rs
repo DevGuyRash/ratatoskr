@@ -785,13 +785,20 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     let mut anchors = std::collections::BTreeMap::new();
     let mut include = |snapshot: &WitnessedHeads, partner: Option<&str>| -> BrokerResult<()> {
         for (kind, head) in streams(snapshot) {
-            if let Some((hash, _)) = anchors.insert(
-                (kind, head.scope, head.position),
-                (head.hash, partner.map(str::to_owned)),
-            ) && hash != head.hash
-            {
+            // There may have been several grants at one position. Even the
+            // earliest must cover its entry, and the next entry must cover all.
+            let (hash, first, last, _) =
+                anchors.entry((kind, head.scope, head.position)).or_insert((
+                    head.hash,
+                    head.generation,
+                    head.generation,
+                    partner.map(str::to_owned),
+                ));
+            if *hash != head.hash {
                 return Err(invalid());
             }
+            *first = (*first).min(head.generation);
+            *last = (*last).max(head.generation);
         }
         Ok(())
     };
@@ -951,14 +958,20 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     let (compared, downloaded) = tokio::join!(compare, download);
     let unchecked = compared?;
     let counts = downloaded?;
-    for ((kind, scope, position), (hash, partner)) in anchors {
-        let actual = if position == 0 {
-            EntryHash::GENESIS
-        } else {
+    for ((kind, scope, position), (hash, first, last, partner)) in anchors {
+        let at = |position| -> BrokerResult<JournalHead> {
+            if position == 0 {
+                return Ok(JournalHead::genesis(scope));
+            }
             let item: Signed<Sealed> = decode(&lookup(&staging, kind, scope, position)?)?;
-            item.verify(&keys.verifying_key())?.head.hash
+            Ok(item.verify(&keys.verifying_key())?.head)
         };
-        if actual != hash {
+        let actual = at(position)?;
+        let end = positions.get(&(kind, scope)).ok_or_else(invalid)?;
+        if actual.hash != hash
+            || actual.generation > first
+            || position < end.position && at(position + 1)?.generation < last
+        {
             if let Some(name) = partner {
                 return Err(BrokerError::Config(format!(
                     "{name} contradicts the returned chain at {scope:?} position {position}. Preserve both copies and stay offline"

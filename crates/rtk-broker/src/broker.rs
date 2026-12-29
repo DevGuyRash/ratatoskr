@@ -656,10 +656,14 @@ where
                 // No publisher or client runs until every mark is replayable.
                 crate::mirror::boundary("marked")?;
             }
-            if report.mode == ServingMode::Serving {
-                recovery
-                    .finish(&shared.journals.primary, &shared.journals.evidence)
-                    .await?;
+            recovery
+                .check_start(
+                    &shared.journals.primary,
+                    &shared.journals.evidence,
+                    report.mode == ServingMode::Serving,
+                )
+                .await?;
+            if recovery.pending() && report.mode == ServingMode::Serving {
                 crate::mirror::boundary("completed")?;
             }
             if noted && report.mode == ServingMode::Serving {
