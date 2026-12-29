@@ -1768,7 +1768,16 @@ async fn fresh_journey(env: Env, loss: Loss) {
             pending["result"]["space"], next,
             "returning founder: {pending}"
         );
-        separated(owner, &key, device, &pending["result"]["proposal"]).await;
+        let words = separated(owner, &key, device, &pending["result"]["proposal"]).await;
+        let mut voters = [alice.principal, bob.principal];
+        voters.sort();
+        assert!(
+            words.contains(&format!(
+                "Voted for this appointment: {}, {}.",
+                voters[0], voters[1]
+            )),
+            "{words}"
+        );
         let signed = recovery_step(owner, agree.clone()).await;
         agreements.push(signed["result"]["handovers"][0]["text"].clone());
     }
