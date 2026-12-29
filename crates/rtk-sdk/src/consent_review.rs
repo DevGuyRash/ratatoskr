@@ -166,6 +166,7 @@ fn restates(old: &ConsentManifest, new: &ConsentManifest) -> bool {
 
 /// Put `next` in force, which says what `held` said with other ends, or is the first version.
 fn issue(ctx: &Ctx<'_>, held: Option<&ConsentManifest>, next: &ConsentManifest) -> Result<()> {
+    crate::consent::changing(ctx)?;
     let decision = match held {
         Some(held) => Decision {
             version: next.version,
@@ -549,6 +550,7 @@ impl Endpoint {
     /// from the operator's configuration, never from a request an agent can make.
     pub async fn set_agent_policy(&self, policy: AgentConsentPolicy) -> Result<()> {
         self.run_changed(move |ctx| {
+            crate::consent::changing(ctx)?;
             ctx.tx
                 .put(kind::SINGLETON, crate::ops::AGENT_POLICY, &policy)
         })

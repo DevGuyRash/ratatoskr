@@ -814,6 +814,9 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::consent::BOUNDARY => {
+                crate::consent::sequenced(ctx, record.space, message.seq, &header.statement)?;
+            }
             crate::governance::LIFT_CONTROL if !history_only => {
                 if !crate::state_control::is_for_all(
                     &header.statement.audience,
@@ -1693,6 +1696,9 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let principal = ctx.principal()?;
             let (old, _) = consent_config(ctx.tx)?;
+            if policy.is_some() || old.is_none() {
+                crate::consent::changing(ctx)?;
+            }
             if let Some(new) = &manifest {
                 if new.principal != principal {
                     return Err(SdkError::Outcome(Outcome::PolicyDenied));

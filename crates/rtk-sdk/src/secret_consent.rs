@@ -155,7 +155,7 @@ fn consents(
     ctx: &Ctx<'_>,
     record: &SpaceRecord,
     sender: PrincipalId,
-    thread: Option<ThreadId>,
+    event: Option<(MessageRef, Option<ThreadId>)>,
     sealed_to_me: bool,
     shared: bool,
     uses: &Uses,
@@ -165,7 +165,8 @@ fn consents(
         require_recipient(ctx, ctx.principal()?)?;
     }
     let own = sender == ctx.principal()?;
-    let mut world = crate::consent::world(ctx, record, sender, thread)?;
+    let mut world =
+        crate::consent::world(ctx, record, sender, event.and_then(|(_, thread)| thread))?;
     world.shared_space = shared;
     world.secret_class = Some(if sealed_to_me { "S2" } else { "S1" }.to_owned());
     world.secret_contained = sealed_to_me && uses.iter().any(|(_, class)| contained(*class));
@@ -178,6 +179,12 @@ fn consents(
         policy.contained_secret_principals.insert(sender);
     }
     let result = rules.evaluate(ctx, ConsentAction::Secrets, &world, own)?;
+    let result = match event {
+        Some((message, _)) if !own => {
+            crate::consent::at_event(ctx, message, ConsentAction::Secrets, &world, result)?
+        }
+        _ => result,
+    };
     if result.is_allow() || own && matches!(result, rtk_policy::ConsentResult::Ask) {
         Ok(())
     } else {
@@ -192,6 +199,7 @@ pub(crate) fn receive(
     record: &SpaceRecord,
     sender: PrincipalId,
     thread: ThreadId,
+    message: MessageRef,
     payload: &SecretPayload,
 ) -> Result<()> {
     let uses = uses(payload);
@@ -202,7 +210,15 @@ pub(crate) fn receive(
         sealed_to_me |= envelope.device == ctx.inner.device
             || crate::facts::principal_of(ctx.tx, envelope.device)? == Some(me);
     }
-    consents(ctx, record, sender, Some(thread), sealed_to_me, true, &uses)
+    consents(
+        ctx,
+        record,
+        sender,
+        Some((message, Some(thread))),
+        sealed_to_me,
+        true,
+        &uses,
+    )
 }
 
 const TAKEN: &str = "secret-generation-taken";
@@ -319,8 +335,28 @@ pub(crate) fn answer(
         let uses = &offer.secret.uses;
         crate::receive::verdict(
             crate::handoff::check_secret_constraints(ctx, record, uses)
-                .and_then(|()| consents(ctx, record, sender, None, true, true, uses))
-                .and_then(|()| consents(ctx, record, creator, None, true, true, uses)),
+                .and_then(|()| {
+                    consents(
+                        ctx,
+                        record,
+                        sender,
+                        Some((annotation.statement.message_ref(), None)),
+                        true,
+                        true,
+                        uses,
+                    )
+                })
+                .and_then(|()| {
+                    consents(
+                        ctx,
+                        record,
+                        creator,
+                        Some((annotation.statement.message_ref(), None)),
+                        true,
+                        true,
+                        uses,
+                    )
+                }),
         )?
         .err()
     };

@@ -1530,7 +1530,10 @@ fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Re
         return Ok(false);
     };
     Ok(
-        if name == crate::space_management::LEAVE_CONTROL || takes_back(ctx, space, payload)? {
+        if (name == crate::consent::BOUNDARY && body.is_empty())
+            || name == crate::space_management::LEAVE_CONTROL
+            || takes_back(ctx, space, payload)?
+        {
             true
         } else if name == space::ADMISSION_CONTROL {
             verdict(space::check_admission_data(

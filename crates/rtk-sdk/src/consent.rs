@@ -317,6 +317,7 @@ pub(crate) fn usable(ctx: &Ctx<'_>) -> Result<bool> {
 
 /// Only decisions use this filtered copy. Storage, review and replication need the original
 /// version, including all its rules, for signatures and for comparison with the next version.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct DecisionRules {
     pub manifest: Option<ConsentManifest>,
     pub policy: Option<rtk_policy::AgentConsentPolicy>,
@@ -340,6 +341,145 @@ pub(crate) fn for_decision(ctx: &Ctx<'_>) -> Result<DecisionRules> {
         policy,
         withdrawn,
     })
+}
+
+// A marker discloses no rule or version, even to the other members. Only
+// this device can associate its outbox ID with the private previous rules.
+pub(crate) const BOUNDARY: &str = "rtk-sdk.consent-boundary";
+const BEFORE: &str = "consent-before-sequence";
+const WAITING: &str = "consent-before-publication";
+
+pub(crate) fn changing(ctx: &Ctx<'_>) -> Result<()> {
+    if ctx.consent_before.borrow().is_none() {
+        ctx.consent_before.replace(Some(for_decision(ctx)?));
+    }
+    Ok(())
+}
+
+pub(crate) fn sequence_change(ctx: &mut Ctx<'_>) -> Result<()> {
+    let Some(before) = ctx.consent_before.take() else {
+        return Ok(());
+    };
+    let after = for_decision(ctx)?;
+    let relevant = |rules: &DecisionRules| {
+        rules
+            .manifest
+            .iter()
+            .flat_map(|m| &m.rules)
+            .filter(|r| {
+                matches!(
+                    r.action(),
+                    ConsentAction::Dispatch
+                        | ConsentAction::Secrets
+                        | ConsentAction::Wake
+                        | ConsentAction::Mention
+                        | ConsentAction::ReplyNotification
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    if relevant(&before) == relevant(&after) && before.policy == after.policy {
+        return Ok(());
+    }
+    for record in crate::space::all(ctx.tx)?
+        .into_iter()
+        .filter(SpaceRecord::is_operational)
+    {
+        let id = crate::outbox::queue(
+            ctx,
+            crate::Compose::new(
+                record.space,
+                record.main_thread,
+                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                    name: BOUNDARY.into(),
+                    body: Vec::new(),
+                }),
+            ),
+        )?;
+        let key = [record.space.as_bytes().as_slice(), &id.0].concat();
+        ctx.tx.put(WAITING, &key, &before)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn sequenced(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    seq: rtk_types::Seq,
+    header: &rtk_proto::PublicHeader,
+) -> Result<()> {
+    if header.sender_device == ctx.inner.device {
+        let key = [space.as_bytes().as_slice(), &header.idempotency_key.0].concat();
+        if let Some(before) = ctx.tx.get::<DecisionRules>(WAITING, &key)? {
+            ctx.tx
+                .put(BEFORE, &crate::store::seq_key(space, seq), &before)?;
+            ctx.tx.delete(WAITING, &key)?;
+        }
+    }
+    Ok(())
+}
+
+/// An outstanding change has no authority yet. For a delayed request, a
+/// later loosening must not undo a refusal between its position and now.
+pub(crate) fn at_event(
+    ctx: &Ctx<'_>,
+    message: rtk_types::MessageRef,
+    action: ConsentAction,
+    world: &rtk_policy::ConsentWorld,
+    current: ConsentResult,
+) -> Result<ConsentResult> {
+    if !current.is_allow() {
+        return Ok(current);
+    }
+    let mut allowed = current;
+    let mut check = |before: &DecisionRules| -> Result<bool> {
+        match before.evaluate(ctx, action, world, false)? {
+            ConsentResult::Allow { ceiling } => {
+                if let ConsentResult::Allow { ceiling: now } = &mut allowed {
+                    *now = now.iter().copied().chain(ceiling).min();
+                }
+                Ok(true)
+            }
+            refused => {
+                allowed = refused;
+                Ok(false)
+            }
+        }
+    };
+    if let Some(before) = ctx.consent_before.borrow().as_ref()
+        && !check(before)?
+    {
+        return Ok(allowed);
+    }
+    for (kind, start) in [
+        (WAITING, None),
+        (
+            BEFORE,
+            Some(crate::store::seq_key(message.space, message.seq)),
+        ),
+    ] {
+        let mut after = start;
+        loop {
+            let page = ctx.tx.scan_after::<DecisionRules>(
+                kind,
+                message.space.as_bytes(),
+                after.as_deref(),
+                16,
+            )?;
+            let done = page.len() < 16;
+            for (key, before) in page {
+                if !check(&before)? {
+                    return Ok(allowed);
+                }
+                after = Some(key);
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    Ok(allowed)
 }
 
 impl DecisionRules {

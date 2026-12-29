@@ -82,6 +82,7 @@ impl RequestRecord {
             self.requester,
             &self.header.statement,
             &self.op,
+            self.message(),
         )?
         .is_allow())
     }
@@ -320,11 +321,7 @@ pub(crate) fn apply_claim(
 
 /// The last eligible holder declined (§6.6). This header can arrive after the broker
 /// erased the progress body, so release the fence here even on header-only catch-up.
-pub(crate) fn exhausted(
-    ctx: &Ctx<'_>,
-    header: &PublicHeader,
-    at: Timestamp,
-) -> Result<()> {
+pub(crate) fn exhausted(ctx: &Ctx<'_>, header: &PublicHeader, at: Timestamp) -> Result<()> {
     let (space, request) = (header.space, header.subject_request());
     let Some(mut held) = load(ctx.tx, space, request)? else {
         return Ok(());

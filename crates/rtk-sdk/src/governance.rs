@@ -2410,6 +2410,7 @@ fn put_in_force(
     next: ConsentManifest,
 ) -> Result<()> {
     let next = crate::consent_review::keep_denials(ctx, statement, next)?;
+    crate::consent::changing(ctx)?;
     crate::identity_bindings::retain_manifest(ctx, &in_force(ctx)?)?;
     ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)?;
     crate::consent_review::reviewed(ctx, &next, statement.statement.signed_at)

@@ -248,11 +248,15 @@ fn notification_consent(
     action: rtk_proto::ConsentAction,
 ) -> Result<rtk_policy::ConsentResult> {
     let thread = Some(message.header().statement.thread);
-    let direct = crate::consent::decide(ctx, action, record, sender, thread)?;
+    let at = &message.annotation().statement;
+    let decide = |world: &rtk_policy::ConsentWorld| {
+        let current = crate::consent::evaluate(ctx, action, world)?;
+        crate::consent::at_event(ctx, at.message_ref(), action, world, current)
+    };
+    let direct = decide(&crate::consent::world(ctx, record, sender, thread)?)?;
     let Payload::External(payload) = &message.body().payload else {
         return Ok(direct);
     };
-    let at = &message.annotation().statement;
     use crate::external::Voucher;
     let linked =
         match crate::external::read(ctx, at.message_ref(), sender, at.delivered_at, payload)?
@@ -266,7 +270,7 @@ fn notification_consent(
     let mut world = crate::consent::world(ctx, record, linked, thread)?;
     world.via_bridge = true;
     use rtk_policy::ConsentResult::Allow;
-    let via = crate::consent::evaluate(ctx, action, &world)?;
+    let via = decide(&world)?;
     Ok(match (direct, via) {
         (Allow { ceiling: a }, Allow { ceiling: b }) => Allow {
             ceiling: a.into_iter().chain(b).min(),

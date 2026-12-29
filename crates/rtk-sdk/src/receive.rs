@@ -550,15 +550,29 @@ fn apply_consent(
     // recipient's consent to receive them; mentions and wakes are decided by the dispatch gates.
     match &opened.body().payload {
         Payload::Request(payload) => {
-            let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
-                .map_err(at_step(5))?;
+            let result = dispatch_consent(
+                ctx,
+                record,
+                sender.principal,
+                &header,
+                &payload.op,
+                opened.annotation().statement.message_ref(),
+            )
+            .map_err(at_step(5))?;
             if let Some(outcome) = result.sender_outcome(rtk_proto::ConsentAction::Dispatch) {
                 return Err(Rejection::Step(5, outcome));
             }
         }
         Payload::Secret(secret) => {
-            crate::secret_consent::receive(ctx, record, sender.principal, header.thread, secret)
-                .map_err(at_step(5))?;
+            crate::secret_consent::receive(
+                ctx,
+                record,
+                sender.principal,
+                header.thread,
+                opened.annotation().statement.message_ref(),
+                secret,
+            )
+            .map_err(at_step(5))?;
         }
         _ => {}
     }
@@ -663,6 +677,7 @@ pub(crate) fn dispatch_consent(
     sender: PrincipalId,
     header: &rtk_proto::PublicHeader,
     op: &str,
+    message: MessageRef,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
     let mut world = dispatch_world(ctx, record, sender, header.thread, op)?;
@@ -701,7 +716,12 @@ pub(crate) fn dispatch_consent(
         policy.own_org = Some(own);
         world.sender_org = Some(own);
     }
-    rules.evaluate(ctx, rtk_proto::ConsentAction::Dispatch, &world, own)
+    let action = rtk_proto::ConsentAction::Dispatch;
+    let current = rules.evaluate(ctx, action, &world, own)?;
+    if own {
+        return Ok(current);
+    }
+    crate::consent::at_event(ctx, message, action, &world, current)
 }
 
 /// Step 4 (§6.4): the capability token against effective authority for this operation and
@@ -2607,6 +2627,7 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::egress::REATTEST_CONTROL,
             crate::external::INGEST_DECLARED_CONTROL,
             crate::gateway_inventory::CONTROL,
+            crate::consent::BOUNDARY,
             crate::governance::LIFT_CONTROL,
             crate::governance::NARROWING_CONTROL,
             crate::links::REVOKED_CONTROL,
