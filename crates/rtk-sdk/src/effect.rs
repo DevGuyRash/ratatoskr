@@ -1653,6 +1653,23 @@ impl EffectRunner {
         Ok(known)
     }
 
+    /// Attempts a definite refusal has to account for, including earlier attempts
+    /// without an answer. The full diagnostic list still includes unsent attempts.
+    #[cfg(feature = "secret-driver")]
+    pub(crate) async fn possibly_sent_attempts(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+    ) -> Result<BTreeSet<AttemptId>> {
+        self.endpoint
+            .run(move |ctx| {
+                let held = crate::request::require(ctx.tx, space, request)?;
+                let log = read_log(ctx, &log_key(space, request))?;
+                may_have_acted(ctx, &held, log.as_ref())
+            })
+            .await
+    }
+
     /// The signed attempt record this device journaled for the request's effect, once the
     /// journal has acknowledged it (§10.3). A reader that must name the attempt of an effect it
     /// just ran uses this: the recovered-record table only fills from a journal replay.
@@ -4274,6 +4291,8 @@ fn may_have_acted(
     let (space, request) = (held.space, held.request_id());
     let mut attempts = attempts_of(ctx, space, request, log)?;
     if let Some(log) = log {
+        // An older local attempt may have no surviving copy or journal answer.
+        attempts.extend(log.attempts.iter().copied());
         attempts.retain(|attempt| {
             let own = log.record.as_ref();
             let own = own.is_some_and(|own| own.statement.attempt_id == *attempt);
