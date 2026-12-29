@@ -570,7 +570,8 @@ async fn interrupted_removal(before_loss: bool) {
         votes: vec![vote],
     };
     let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
-    e.adopt_succession(proposal, decision, second.installed(space).await.unwrap())
+    let installed = second.installed(space).await.unwrap();
+    e.adopt_succession(proposal.clone(), decision.clone(), installed.clone())
         .await
         .unwrap();
     let home = a.client;
@@ -613,6 +614,32 @@ async fn interrupted_removal(before_loss: bool) {
     assert_eq!(e.space_info(space).await.unwrap().epoch, after.epoch);
     client.close().await;
     second.shutdown().await;
+    if !before_loss {
+        // The signature on a second installation is evidence even when
+        // the stale quorum package accompanying it cannot be adopted.
+        let mut other = installed.statement;
+        other.0.anchor.hash[0] ^= 1;
+        let unrelated = rtk_proto::Signed::sign(other.clone(), &signer(&THIRD)).unwrap();
+        assert!(
+            e.adopt_succession(proposal.clone(), decision.clone(), unrelated)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            e.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Active
+        );
+        let conflicting = rtk_proto::Signed::sign(other, &signer(&SECOND)).unwrap();
+        assert!(
+            e.adopt_succession(proposal, decision, conflicting)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            e.space_info(space).await.unwrap().state,
+            rtk_sdk::SpaceState::Contradicted
+        );
+    }
 }
 
 /// §7.7, §18.4. A second signature at the same position changes no cursor
