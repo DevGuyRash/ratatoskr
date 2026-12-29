@@ -311,6 +311,12 @@ where
         .confirm_mention_pull(confirmation.clone())
         .await
         .unwrap();
+    let pulls = bob.endpoint.mention_pull_allowances().await.unwrap();
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0].device, bob.device);
+    assert_eq!(pulls[0].sender, alice.principal);
+    assert_eq!(pulls[0].space, space);
+    assert!(pulls[0].expiry > bob.endpoint.now());
     assert!(
         bob.endpoint
             .confirm_mention_pull(confirmation)

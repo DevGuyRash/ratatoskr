@@ -113,7 +113,15 @@ impl Endpoint {
         conformance: [u8; 32],
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            if own(ctx)?.is_some_and(|held| {
+            let last = own(ctx)?;
+            if last.as_ref().is_some_and(|held| {
+                held.statement_key == statement_key && held.earlier.contains(&custodian_key)
+            }) {
+                return Err(crate::SdkError::outcome_error(
+                    rtk_types::Outcome::PolicyInputStale,
+                ));
+            }
+            if last.is_some_and(|held| {
                 held.conformance == conformance
                     && held.statement_key == statement_key
                     && held.earlier == earlier
@@ -173,6 +181,19 @@ impl Endpoint {
             Ok([certify(present)?, certify(next)?])
         })
         .await
+    }
+
+    /// Read back the current entry of this device's principal after certification (§25 F2).
+    pub async fn custodian_in_log(&self, client: &crate::BrokerClient) -> Result<bool> {
+        use rtk_broker::wire::{KtCurrent, KtRead};
+        let principal = self.identity().await?.certificate.statement.principal;
+        let current: KtCurrent = client
+            .request(&KtRead { principal }, std::time::Duration::from_secs(20))
+            .await?;
+        match current.entry {
+            Some(entry) => self.custodian_published(entry).await,
+            None => Ok(false),
+        }
     }
 
     /// Whether `entry`, the principal's current KT entry, publishes the custodian this device
