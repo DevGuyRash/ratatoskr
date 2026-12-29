@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 
 #[derive(Serialize, Deserialize)]
 enum Request {
-    Compare(VerifyingKey, Signed<BackupKeyBinding>),
+    Compare(Box<(VerifyingKey, Signed<BackupKeyBinding>)>),
     Restore(Box<CustodyBackup>),
 }
 
@@ -145,7 +145,8 @@ pub(super) async fn serve(mut stream: AuthenticatedStream, calls: &Calls) -> Res
     .await
     .map_err(|_| Error::refused(Outcome::TimedOut, "custody administration"))??;
     let reply = match (request, seed) {
-        (Request::Compare(signer, binding), None) => {
+        (Request::Compare(pair), None) => {
+            let (signer, binding) = *pair;
             let installed = calls
                 .installed
                 .as_ref()
@@ -210,7 +211,7 @@ pub(crate) async fn pin_recovery(
     signer: VerifyingKey,
     binding: Signed<BackupKeyBinding>,
 ) -> Result<()> {
-    match ask(service, Request::Compare(signer, binding), None).await? {
+    match ask(service, Request::Compare(Box::new((signer, binding))), None).await? {
         Reply::Compared => Ok(()),
         Reply::Refused(outcome) => Err(Error::refused(
             outcome,
