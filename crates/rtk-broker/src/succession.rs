@@ -67,19 +67,19 @@ pub enum HistoryGap {
     )]
     LeftOut,
     #[error(
-        "This checkpoint would leave out positions {first} through {last}. This version cannot discard them and rebuild claims, balances and delivery records safely. Keep both journals and the full history. Ask the operator for a new inspection and the voters to check the full history."
+        "This checkpoint would leave out positions {first} through {last}. An intact move cannot discard them. Keep both journals and ask for a new inspection of the full history. If the end is lost, use rtk space recover to compare histories for a fresh group."
     )]
     Discard { first: u64, last: u64 },
     #[error(
-        "This copy is missing positions {first} through {last}. Keep the full history. If this is a device, ask a caught-up member to run rtk bundle export --space SPACE --after N --output-dir DIR with N just before the first missing position. Transfer the files privately and run rtk bundle import --file FILES in order. Then try again. If the server is behind, its operator must restore the complete stores. This version cannot discard the missing end."
+        "This copy is missing positions {first} through {last}. Keep the full history. If this is a device, ask a caught-up member to run rtk bundle export --space SPACE --after N --output-dir DIR with N just before the first missing position. Transfer the files privately and run rtk bundle import --file FILES in order. Then try again. If the server is behind, its operator must restore the complete stores. If the end is lost, use rtk space recover to compare histories for a fresh group."
     )]
     Behind { first: u64, last: u64 },
     #[error(
-        "The signed record here and the proposed history first differ at position {position} in the stretch this device can check. Keep both versions. Compare signed records with the other members before trusting either history. This version cannot discard the disputed end."
+        "The signed record here and the proposed history first differ at position {position} in the stretch this device can check. Keep both versions. Compare signed records with the other members before trusting either history. Use rtk space recover to agree on the last common checkpoint for a fresh group."
     )]
     Different { position: u64 },
     #[error(
-        "The server signed conflicting records. Keep both records and alert the other members and the operator. Do not install saved votes. Compare the histories through a point no later than position {last_before}. This limit does not prove agreement. This version cannot recover this space. Its voting quorum must first appoint a different eligible server at the last checkpoint all voters verified before the conflict. A fresh encrypted group then needs each remaining member to agree separately to that checkpoint and the exact membership."
+        "The server signed conflicting records. Keep both records and alert the other members and the operator. Do not install saved votes. Compare the histories through a point no later than position {last_before}. This limit does not prove agreement. For a fresh group use rtk space recover. Each remaining member must agree separately to the last verified common checkpoint and the exact membership before the quorum appoints a different eligible server."
     )]
     Conflict { last_before: u64 },
     #[error(
@@ -87,7 +87,7 @@ pub enum HistoryGap {
     )]
     Unverified { position: u64 },
     #[error(
-        "This device has received later messages that it cannot yet put in order. Ask the operator for the missing signed history before voting. This version cannot discard messages waiting beyond a gap."
+        "This device has received later messages that it cannot yet put in order. Ask the operator for the missing signed history before voting. A fresh group also needs the gap resolved before rtk space recover can compare histories."
     )]
     Buffered,
     #[error(
