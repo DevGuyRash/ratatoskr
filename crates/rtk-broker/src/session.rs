@@ -2731,6 +2731,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    use crate::space::{Prepared, SendReply};
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let header = &message.header.statement;
     let space = handle(shared, header.space);
@@ -2748,23 +2749,39 @@ where
             reply,
         })
         .await?;
-        if let Some(accepted) = prior {
-            return Ok(accepted);
+        if let SendReply::Accepted(accepted) = prior {
+            return Ok(*accepted);
         }
         _evaluation = reservation.map_err(|_| BrokerError::Overloaded { retry_after: retry })?;
         policy.decide(header.clone()).await?
     } else {
         crate::metadata::Decision::default()
     };
-    sequence(session, retry, space.clone(), |reply| Command::Send {
-        caller,
-        message,
-        parent,
-        decision: Some(decision),
-        reply,
-    })
-    .await?
-    .ok_or_else(unanswered)
+    let mut message = message;
+    for _ in 0..3 {
+        let roster = space.roster.borrow().clone();
+        let targets = message.header.statement.audience.clone();
+        let sender = caller.device;
+        rtk_env::failpoints::rendezvous("broker.prepare_recipients").await;
+        let prepared = run_compute(shared, move || {
+            Prepared::new(roster.clone(), sender, &targets)
+        })
+        .await?;
+        match sequence(session, retry, space.clone(), |reply| Command::Send {
+            caller: caller.clone(),
+            message,
+            parent,
+            decision: Some((decision, prepared)),
+            reply,
+        })
+        .await?
+        {
+            SendReply::Accepted(accepted) => return Ok(*accepted),
+            SendReply::Changed(original) => message = *original,
+            SendReply::Preview => return Err(unanswered()),
+        }
+    }
+    Err(BrokerError::Overloaded { retry_after: retry })
 }
 
 /// The answer to a request that may have taken effect without anybody hearing of it (§10.1, §19). It is
