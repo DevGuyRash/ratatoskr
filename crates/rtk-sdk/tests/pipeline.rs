@@ -1197,3 +1197,45 @@ async fn withdrawn_manifest_cannot_authorize_dispatch() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_operators_operation_list_caps_a_blanket_dispatch_allow() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let sender = Member::enroll(&pki, 2931, PrincipalKind::Human).await;
+    let agent = Member::enroll(&pki, 2932, PrincipalKind::Agent).await;
+    introduce(&sender, &agent).await;
+    let mut policy = agent.endpoint.agent_policy().await.unwrap().unwrap();
+    policy.operation_allow_list = ["send".into()].into();
+    agent.endpoint.set_agent_policy(policy).await.unwrap();
+    let a = common::consent::online(&broker, &sender).await;
+    let b = common::consent::online(&broker, &agent).await;
+    let space = sender
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &sender, &a, &agent, space).await;
+    common::confirm_growth(&sender, space).await;
+    let op = common::CHARGE_E2;
+    let rejected = typed_request(&sender, &agent, &a, space, op, op).await;
+    assert!(
+        agent
+            .endpoint
+            .inbox_entry(rejected)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let permitted = typed_request(&sender, &agent, &a, space, "send", "send").await;
+    assert!(
+        agent
+            .endpoint
+            .inbox_entry(permitted)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    a.close().await;
+    b.close().await;
+}
