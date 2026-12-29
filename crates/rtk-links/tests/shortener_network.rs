@@ -296,7 +296,6 @@ async fn shlink_journal_boundary_retries_and_native_fragment_hygiene() {
         handle(1),
         creator(),
         Custodian,
-        Hosting::OwnInstance,
         true,
         DurationMs::from_days(30),
     )
@@ -457,7 +456,6 @@ async fn shlink_journal_boundary_retries_and_native_fragment_hygiene() {
         handle(1),
         creator(),
         Custodian,
-        Hosting::OwnInstance,
         false,
         DurationMs::ZERO,
     )

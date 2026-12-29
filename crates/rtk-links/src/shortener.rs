@@ -17,11 +17,6 @@ use zeroize::Zeroizing;
 /// Releases qualified by tests/shlink_image.sh (Appendix E5).
 pub const SHARED_VERSIONS: &[&str] = &["4.5.0"];
 
-pub enum Hosting {
-    OwnInstance,
-    SharedOperator,
-}
-
 /// Query only public health through the caller's pinned network, without a key.
 pub async fn listed(network: &Network, origin: &Origin) -> bool {
     let Ok(target) = rtk_net::Destination::parse(&format!("{}/rest/health", origin.as_str()))
@@ -68,7 +63,6 @@ pub struct EndpointShlink<C> {
     custodian: C,
     lookup: bool,
     retention: DurationMs,
-    hosting: Hosting,
 }
 impl<C: ShlinkCustodian> EndpointShlink<C> {
     pub fn attach(
@@ -76,7 +70,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
         key: SecretHandle,
         owner: PrincipalId,
         custodian: C,
-        hosting: Hosting,
         lookup: bool,
         retention: DurationMs,
     ) -> Result<Self> {
@@ -88,7 +81,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             custodian,
             lookup,
             retention,
-            hosting,
         })
     }
     pub fn classification(&self) -> Result<EffectClassification> {
@@ -154,7 +146,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
         }
         let until = expiry_text(command.expiry)?;
         let body=serde_json::to_vec(&serde_json::json!({"longUrl":command.long_url,"customSlug":command.slug,"validUntil":until,"maxVisits":command.max_visits,"tags":["ratatoskr"],"findIfExists":false,"crawlable":false,"forwardQuery":false})).map_err(|_|Error::malformed())?;
-        self.check_version(network).await?;
         let permit = effect.start(
             "shortener.create",
             command,
@@ -203,7 +194,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
                 "shortener lookup unavailable",
             ));
         }
-        self.check_version(network).await?;
         let response = self
             .call(
                 network,
@@ -235,7 +225,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
         if url.origin != self.origin || url.owner != self.owner {
             return Err(Error::denied());
         }
-        self.check_version(network).await?;
         let permit = effect.start(
             "shortener.delete",
             &url.url,
@@ -260,13 +249,6 @@ impl<C: ShlinkCustodian> EndpointShlink<C> {
             Err(Error::new(Outcome::Failed, "shlink refused cleanup"))
         }
     }
-    async fn check_version(&self, network: &Network) -> Result<()> {
-        if matches!(self.hosting, Hosting::SharedOperator) && !listed(network, &self.origin).await {
-            return Err(Error::new(Outcome::PolicyDenied, "unlisted Shlink version"));
-        }
-        Ok(())
-    }
-
     fn check_command(&self, command: &ShortenCommand) -> Result<()> {
         if command.owner != self.owner
             || command.origin != self.origin.as_str()

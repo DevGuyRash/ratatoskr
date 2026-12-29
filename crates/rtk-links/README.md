@@ -20,7 +20,7 @@ The HTTP assembler parses canonical `PublicLinkUrl`s before dispatch, rejects qu
 
 ## In the daemon
 
-`link.create` makes an L3 link when the request names the gateway member, its origin and its declaration; the caller receives the public URL, the reader's `Authorization` value and the signed creation, which the gateway takes as a `links` entry of its configuration. A secret drop box is a `post` request with `secret_intake`, the metadata every deposit is imported under; the daemon's custodian derives the box's receiver key, imports each deposit and holds it for the creator's activation. A request with a `shortener` has the daemon shorten the link and remove the short URL once the link ends. An installation's embedded broker is reopened on every start, on the port it had, so links serve until their own expiry.
+`link.create` makes an L3 link when the request names the gateway member, its origin and its declaration; the caller receives the public URL, the reader's `Authorization` value and the signed creation, which the gateway takes as a `links` entry of its configuration. A secret drop box is a `post` request with `secret_intake`, the metadata every deposit is imported under; the daemon's custodian derives the box's receiver key, imports each deposit and holds it for the creator's activation. A request with a `shortener` asks the daemon to shorten the link once and attempt removal when serving ends. A failed shared health check leaves the link without a short URL. Make a new link to try again. The creator can check `short_url_cleanup` in `link.get` and `link.list` for outstanding removal. An installation's embedded broker is reopened on every start, on the port it had, so links serve until their own expiry.
 
 ## Tickets, requests, deposits and pastes
 
@@ -72,7 +72,7 @@ Serving expiry, ciphertext acquisition, key exposure and opening are separate ev
 
 ## Shortener integration
 
-Only endpoints construct `EndpointShlink`. The API key is a `SecretHandle`; `ShlinkCustodian::send` is the narrow adapter seam where the custodian checks bound-use policy, injects `X-Api-Key` and sends through `rtk_net::Network` with C1 limits. Shared use checks the pinned server against the same release list as the custodian.
+The personal-instance network test constructs `EndpointShlink`. The API key is a `SecretHandle`; `ShlinkCustodian::send` is the narrow adapter seam where the custodian checks bound-use policy, injects `X-Api-Key` and sends through `rtk_net::Network` with C1 limits. The daemon uses the custodian’s bound adapter for both hosting modes. For shared use the custodian checks the pinned server against the release list below.
 
 `prepare` accepts only a canonical `PublicLinkUrl` matching the creator and declaration, and refuses tickets. Locators cannot fit that type. The custom slug is lowercase base32 of `SHA256(b"ratatoskr.shlink.slug/1" || effect_id)`, so retries use the same slug. Register the effect's argument commitment over `ShortenCommand` with operation `shortener.create` and scope `origin.as_str()`. Deletion uses operation `shortener.delete` and the short URL string as its argument. `EffectCall` requires the existing delivery machine's durable journal acknowledgment before issuing the external call. The SDK records outcomes and owns retries/reconciliation.
 
