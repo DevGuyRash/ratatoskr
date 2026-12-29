@@ -542,7 +542,7 @@ fn end_membership(ctx: &mut Ctx<'_>, space: SpaceId, preserve: bool) -> Result<(
         ) {
             if let Some(bytes) = body(ctx.tx, &entry)? {
                 let body = crate::store::stored_body(&bytes)?;
-                crate::derivation::given_up(ctx, space, &body.payload)?;
+                crate::derivation::given_up(ctx, space, entry.id, &body.payload)?;
             }
             entry.state = EntryState::Failed(Outcome::NotAdmitted);
             store(ctx.tx, &entry)?;
@@ -1479,7 +1479,7 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// Whether `payload` only stops content from leaving the space, or a secret from being used: the end of
 /// a bridge's attachment, an author's withdrawal of a consent, a creator's word on which of its
 /// secrets stand, a batch of carried ends, or a person's to their own devices on what they accept, which name no content. Nothing holds it up.
-fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
+fn takes_back(ctx: &Ctx<'_>, entry: &OutboxEntry, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
             if name == crate::bridge_approval::DETACHED_CONTROL
@@ -1497,7 +1497,7 @@ fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> 
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == crate::derivation::CONSENT_CONTROL =>
         {
-            crate::derivation::withdraws(ctx, space, body)
+            crate::derivation::withdraws(ctx, entry.space, entry.id, body)
         }
         _ => Ok(false),
     }
@@ -1506,12 +1506,13 @@ fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> 
 /// Whether `payload` is an authenticated admission protocol fact. A carrier that fails its check
 /// is an ordinary message; a check that could not be made (this endpoint's own storage failing)
 /// is no such verdict and comes back as the error.
-fn admission_carrier(ctx: &mut Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
+fn admission_carrier(ctx: &mut Ctx<'_>, entry: &OutboxEntry, payload: &Payload) -> Result<bool> {
+    let space = entry.space;
     let Payload::Control(rtk_proto::ControlPayload::Domain { name, body }) = payload else {
         return Ok(false);
     };
     Ok(
-        if name == crate::space_management::LEAVE_CONTROL || takes_back(ctx, space, payload)? {
+        if name == crate::space_management::LEAVE_CONTROL || takes_back(ctx, entry, payload)? {
             true
         } else if name == space::ADMISSION_CONTROL {
             verdict(space::check_admission_data(
@@ -1552,7 +1553,7 @@ fn held_by_pre_send(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     };
     Ok(!admission_carrier(
         ctx,
-        entry.space,
+        entry,
         &crate::store::stored_body(&bytes)?.payload,
     )?)
 }
@@ -1582,7 +1583,7 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
             Err(SdkError::CeremonyRequired(id)) => return Ok(SendGate::Paused(id)),
             Err(error) => return Err(error),
         }
-        if verdict(crate::derivation::send_check(ctx, &body.payload))?.is_err() {
+        if verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err() {
             return Ok(SendGate::Refused);
         }
     }
@@ -1849,7 +1850,7 @@ fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
             && match body(ctx.tx, &entry)? {
                 Some(text) => {
                     let payload = crate::store::stored_body(&text)?.payload;
-                    takes_back(ctx, space, &payload)?
+                    takes_back(ctx, &entry, &payload)?
                 }
                 None => false,
             };

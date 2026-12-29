@@ -10357,3 +10357,70 @@ async fn a_compacted_request_still_counts_after_a_missed_control() {
     );
     t.close(vec![]).await;
 }
+
+/// The laptop repeats WithinSpace at 3. The phone missed that retry and independently says Deny at 3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_different_no_at_the_retry_number_is_heard() {
+    use rtk_proto::DerivativeValue::{Deny, WithinSpace};
+    let (mut t, phone) = phone_is_offline(15_401).await;
+    let renewed = renews(&t, 2).await;
+    let spare = t.alice_away(15_408).await;
+    phone_says(&t, &phone, WithinSpace, &[renewed]).await;
+    t.alice_back(spare).await;
+    eventually(&t.bob.endpoint, || async {
+        decision_of(&t, &t.bob, &t.alice).await == Some((3, WithinSpace))
+    })
+    .await;
+    t.caught_up(&[&t.alice]).await;
+    let retry = t.info_cursor(&t.alice).await;
+    phone_says(&t, &phone, Deny, &[retry]).await;
+    assert_eq!(decision_of(&t, &phone, &phone).await, Some((3, Deny)));
+    t.caught_up(&[&t.alice]).await;
+    let thread = t
+        .alice
+        .endpoint
+        .space_info(t.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let after = t
+        .alice
+        .endpoint
+        .send_text(t.space, thread, "after".into())
+        .await
+        .unwrap();
+    t.a.wait_accepted(after, WAIT).await.unwrap();
+    t.caught_up(&[&t.bob]).await;
+    assert_eq!(decision_of(&t, &t.bob, &t.alice).await, Some((4, Deny)));
+    t.close(vec![]).await;
+}
+
+/// A gap in Bob's decisions forces the phone to return before Alice's first decision leaves it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_unsent_no_survives_readmission() {
+    use rtk_proto::DerivativeValue::Deny;
+    let mut t = team(15_411).await;
+    let (mut phone, p) = phone_of_alice(&mut t, 15_416).await;
+    let inviters = write("inviters", 0, &["invite"], &[t.bob.principal]);
+    t.role(RoleMutation::Create, inviters, &[&t.alice, &t.bob, &phone])
+        .await;
+    t.caught_up(&[&phone]).await;
+    p.close().await;
+    phone
+        .endpoint
+        .publish_derivative_consent(t.space, Deny)
+        .await
+        .unwrap();
+    let no = t
+        .bob
+        .endpoint
+        .publish_derivative_consent(t.space, Deny)
+        .await
+        .unwrap();
+    let missing = t.b.as_ref().unwrap().wait_accepted(no, WAIT).await.unwrap();
+    deliver_altered(&t, &phone, &[missing], withhold).await;
+    let (_, c) = phone_returns(&t, &mut phone, 15_417, &[]).await;
+    assert_eq!(decision_of(&t, &t.bob, &t.alice).await, None);
+    phone_ends_with(&t, &phone, (1, Deny)).await;
+    t.close(vec![c]).await;
+}

@@ -354,7 +354,11 @@ pub(crate) fn burned(ctx: &Ctx<'_>, given: &GivenSecret, gift: &SecretGift) -> R
 }
 
 /// Every gift of `handle` its creator made in `space`, oldest generation first.
-fn gifts(ctx: &Ctx<'_>, space: SpaceId, handle: SecretHandleId) -> Result<Vec<GivenSecret>> {
+pub(crate) fn gifts(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    handle: SecretHandleId,
+) -> Result<Vec<GivenSecret>> {
     let prefix = [handle.as_bytes().as_slice(), space.as_bytes()].concat();
     Ok(ctx
         .tx

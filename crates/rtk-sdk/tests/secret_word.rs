@@ -1,6 +1,8 @@
 //! How a holder learns that a shared secret is over from a broker that keeps silent about it (PRD
 //! §7.11 "Revoke and burn", §3.9, §18.5). The broker here signs, for as long as it is asked, that its
 //! authority journal is complete and holds no end. Each test takes away more of what else it carries.
+#[path = "common/damage.rs"]
+mod damage;
 #[path = "common/gifts.rs"]
 mod gifts;
 #[path = "common/mod.rs"]
@@ -11,7 +13,9 @@ use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::{BrokerClient, SecretEnd, SecretGift, SecretStanding, SpaceState};
 use rtk_types::{DurationMs, RequestId, Seq, SpaceId, Timestamp};
-use sdk::{Member, Pki, SqliteBroker, WAIT, confirm_growth, eventually, introduce, join};
+use sdk::{
+    self as common, Member, Pki, SqliteBroker, WAIT, confirm_growth, eventually, introduce, join,
+};
 use std::sync::Arc;
 
 const REVOKED: SecretStanding = SecretStanding::Ended(SecretEnd::Revoked { burned: false });
@@ -478,4 +482,51 @@ async fn the_makers_other_device_also_waits_after_three_days_of_silence() {
     for client in [makers, phones] {
         client.close().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_word_waits_alone_and_retries_after_repair() {
+    let world = World::start();
+    let maker = Member::enroll(&world.pki, 7461, PrincipalKind::Human).await;
+    let holder = Member::enroll(&world.pki, 7462, PrincipalKind::Agent).await;
+    introduce(&maker, &holder).await;
+    let (makers, holders) = (world.client(&maker).await, world.client(&holder).await);
+    let (from, to) = ((&maker, &makers), (&holder, &holders));
+    let space = world.team(from, &[to]).await;
+    let mut gifts = [
+        world.given(from, space, 1, to).await,
+        world.given(from, space, 2, to).await,
+    ];
+    gifts.sort_by_key(|gift| gift.handle);
+    let [first, second] = gifts;
+    makers.close().await;
+    holders.close().await;
+    world.clock.advance(DurationMs::from_hours(73));
+    let makers = world.client(&maker).await;
+    let holders = world.client(&holder).await;
+    holders.refresh_use_authority().await.unwrap();
+    assert!(!stands(&holder, second).await);
+    let key = [
+        space.as_bytes().as_slice(),
+        first.handle.as_bytes(),
+        maker.device.as_bytes(),
+    ]
+    .concat();
+    let damaged = damage::DamagedBody::record_changed(&holder, "secret-word-heard", key, |bytes| {
+        *bytes = vec![0xff]
+    });
+    assert_eq!(vouched((&maker, &makers)).await, 1);
+    read(
+        (&holder, &holders),
+        world.last_word(&maker, space).await,
+        space,
+    )
+    .await;
+    assert!(stands(&holder, second).await, "second renewal in the word");
+    damaged.lift();
+    assert!(!stands(&holder, first).await);
+    vouched((&holder, &holders)).await;
+    assert!(stands(&holder, first).await, "delayed renewal");
+    makers.close().await;
+    holders.close().await;
 }

@@ -961,3 +961,70 @@ async fn renewals_grow_with_what_is_carried_and_not_with_who_could() {
         assert!(stands(&p.user, *gift).await);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_notice_does_not_silence_another_makers_notice() {
+    let p = Parties::meet(2, 1, false).await;
+    let carrier = p.carrier(0);
+    let other = p.carrier(1);
+    right(p.maker(), p.source, other.0, "secret:create", true).await;
+    let (_, first) = forward(carrier, p.give(140).await, p.delivery, &p.user).await;
+    p.confirmed(0, first).await;
+    let root = onward(other, p.source, &p.user, 141).await;
+    gifts::read(carrier, other.0, p.source).await;
+    forward(carrier, root, p.delivery, &p.user).await;
+    gifts::read(other, carrier.0, p.source).await;
+    let key = [p.source.as_bytes(), p.creator.device.as_bytes().as_slice()].concat();
+    let damaged =
+        damage::DamagedBody::record_changed(carrier.0, "secret-proof-told", key, |bytes| {
+            *bytes = vec![0xff]
+        });
+    p.clock.advance(DurationMs::from_mins(3));
+    gifts::read(carrier, other.0, p.source).await;
+    let sent = carrier.0.endpoint.vouch_for_secrets().await.unwrap();
+    assert_eq!(sent.len(), 1, "notice to the second maker");
+    carrier.1.wait_accepted(sent[0], WAIT).await.unwrap();
+    let notice = carrier.0.endpoint.sent_ref(sent[0]).await.unwrap();
+    gifts::read(other, carrier.0, p.source).await;
+    other.0.endpoint.body(notice).await.unwrap();
+    damaged.lift();
+    assert_eq!(gifts::vouched(carrier).await, 1, "the delayed notice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_proof_waits_alone_and_retries_without_the_maker() {
+    let (p, [(_, a), (_, b)]) = two_due(142).await;
+    let mut gifts = Vec::new();
+    for gift in [a, b] {
+        let proof = p.user.endpoint.carried_proof(gift).await.unwrap();
+        gifts.push((proof.statement.subject, gift, proof.statement.as_of));
+    }
+    gifts.sort_by_key(|entry| entry.0);
+    let (subject, first, old_first) = gifts[0];
+    let (_, second, old_second) = gifts[1];
+    let carrier = p.carrier(0);
+    let damaged = damage::DamagedBody::record_changed(
+        carrier.0,
+        "secret-proof-last",
+        subject.to_vec(),
+        |bytes| *bytes = vec![0xff],
+    );
+    p.creators.refresh_use_authority().await.unwrap();
+    let words = p.creator.endpoint.vouch_for_secrets().await.unwrap();
+    assert_eq!(
+        proofs(p.maker(), words[0]).await,
+        [(first.handle, false), (second.handle, false)]
+    );
+    gifts::read(carrier, &p.creator, p.source).await;
+    gifts::vouched(carrier).await;
+    gifts::read(p.user(), carrier.0, p.delivery).await;
+    assert!(
+        p.as_of(second).await > old_second,
+        "second proof in the batch"
+    );
+    assert_eq!(p.as_of(first).await, old_first);
+    damaged.lift();
+    gifts::vouched(carrier).await;
+    gifts::read(p.user(), carrier.0, p.delivery).await;
+    assert!(p.as_of(first).await > old_first, "retry of the first proof");
+}
