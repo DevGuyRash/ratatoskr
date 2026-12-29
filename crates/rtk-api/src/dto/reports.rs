@@ -21,6 +21,8 @@ pub struct ReportOfferRequest {
     /// report is then a disclosure the host can read, and marks the space for good.
     #[serde(default)]
     pub host_operated: bool,
+    /// Who may receive reports onward from this moderator, if anyone.
+    pub onward_policy: String,
 }
 
 /// Declare who receives a space's reports, or turn reporting off.
@@ -61,6 +63,8 @@ pub struct ReportRecipientView {
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     pub host_operated: bool,
+    /// Who may receive reports onward from this moderator, if anyone.
+    pub onward_policy: String,
     #[schemars(with = "Via<DurationMs>")]
     pub retention: DurationMs,
     #[schemars(with = "Via<Timestamp>")]

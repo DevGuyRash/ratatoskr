@@ -10,7 +10,8 @@ use rtk_types::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-fn valid_text(value: &str, max_bytes: usize) -> bool {
+/// Whether an inventory field is safe to display and within its byte limit.
+pub fn valid_text(value: &str, max_bytes: usize) -> bool {
     !value.is_empty()
         && value.len() <= max_bytes
         && value.chars().all(|ch| !forbidden_text_char(ch))

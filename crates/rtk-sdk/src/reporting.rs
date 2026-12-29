@@ -47,8 +47,56 @@ pub struct ReportRecipient {
     pub device: DeviceId,
     pub key: X25519Public,
     pub host_operated: bool,
+    pub onward_policy: String,
     pub retention: DurationMs,
     pub expires: Timestamp,
+}
+impl ReportRecipient {
+    fn check_terms(&self) -> Result<()> {
+        if self.onward_policy.trim().is_empty()
+            || !rtk_labels::inventory::valid_text(&self.onward_policy, 128)
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn destination(&self) -> Result<rtk_labels::inventory::Destination> {
+        use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+        let mut route = Destination {
+            id: DestinationId([0; 16]),
+            name: format!(
+                "Moderator {} on {} ({})",
+                self.principal, self.device, self.onward_policy
+            ),
+            kind: DestinationKind::Moderator,
+            placement: Placement::Service {
+                // Unnamed service parties are classified as host-operated.
+                operator: if self.host_operated {
+                    None
+                } else {
+                    Some(
+                        self.principal
+                            .to_string()
+                            .parse()
+                            .map_err(|_| Outcome::Malformed)?,
+                    )
+                },
+                infrastructure: if self.host_operated {
+                    None
+                } else {
+                    Some(
+                        self.device
+                            .to_string()
+                            .parse()
+                            .map_err(|_| Outcome::Malformed)?,
+                    )
+                },
+            },
+        };
+        route.id = route.expected_id().map_err(|_| Outcome::Malformed)?;
+        Ok(route)
+    }
 }
 impl Statement for ReportRecipient {
     fn statement_class(&self) -> StatementClass {
@@ -87,6 +135,15 @@ impl crate::SpacePolicy {
             (None, None) => Reporting::Off,
         }
     }
+    pub(crate) fn moderator_route(
+        &self,
+        now: Timestamp,
+    ) -> Result<Option<rtk_labels::inventory::Destination>> {
+        match self.reporting() {
+            Reporting::To(to) if to.statement.expires > now => to.statement.destination().map(Some),
+            _ => Ok(None),
+        }
+    }
     /// Whether anybody said where reports go, or that they go nowhere. Until then a member that was
     /// given `report` by name keeps it.
     pub(crate) fn reporting_declared(&self) -> bool {
@@ -123,7 +180,7 @@ fn label_line(policy: &crate::SpacePolicy) -> String {
         Reporting::To(recipient) => &recipient.statement,
     };
     format!(
-        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext, keeps a report for {} hours (longer only where the space has to) and stops receiving at {} (milliseconds since the epoch).{}",
+        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext, keeps a report for {} hours (longer only where the space has to) and stops receiving at {} (milliseconds since the epoch). Declared onward disclosure policy: {:?}.{}",
         reporting_label(ReportingMode::Enabled),
         r.principal,
         r.device,
@@ -131,6 +188,7 @@ fn label_line(policy: &crate::SpacePolicy) -> String {
             .as_millis()
             .div_ceil(DurationMs::from_hours(1).as_millis()),
         r.expires.as_millis(),
+        r.onward_policy,
         if r.host_operated {
             " The host operates this moderator: each report is a disclosure the host can read."
         } else {
@@ -229,6 +287,7 @@ pub struct VerifiedMessage {
 
 fn check_recipient(ctx: &Ctx<'_>, value: &Signed<ReportRecipient>) -> Result<()> {
     let c = &value.statement;
+    c.check_terms()?;
     value.verify(&crate::facts::device_key(
         ctx.tx,
         ctx.now,
@@ -247,6 +306,7 @@ fn check_member(policy: &ReportingPolicy, roster: &[DeviceCertificate]) -> Resul
         return Ok(());
     };
     let named = &recipient.statement;
+    named.check_terms()?;
     let member = roster
         .iter()
         .find(|m| m.device == named.device && m.principal == named.principal)
@@ -344,6 +404,7 @@ fn recipient(
     host_operated: bool,
     retention: DurationMs,
     expires: Timestamp,
+    onward_policy: String,
 ) -> Result<Signed<ReportRecipient>> {
     if retention == DurationMs::ZERO || expires <= ctx.now {
         return Err(Outcome::Malformed.into());
@@ -356,17 +417,17 @@ fn recipient(
             key
         }
     };
-    Ok(Signed::sign(
-        ReportRecipient {
-            principal: ctx.principal()?,
-            device: ctx.inner.device,
-            key: key.public_key(),
-            host_operated,
-            retention,
-            expires,
-        },
-        ctx.inner.keys().signing(),
-    )?)
+    let terms = ReportRecipient {
+        principal: ctx.principal()?,
+        device: ctx.inner.device,
+        key: key.public_key(),
+        host_operated,
+        onward_policy,
+        retention,
+        expires,
+    };
+    terms.check_terms()?;
+    Ok(Signed::sign(terms, ctx.inner.keys().signing())?)
 }
 fn queue(ctx: &mut Ctx<'_>, space: SpaceId, name: &str, body: Vec<u8>) -> Result<crate::OutboxId> {
     let thread = crate::space::load(ctx.tx, space)?.main_thread;
@@ -456,13 +517,57 @@ fn preserved(ctx: &Ctx<'_>, source: MessageRef) -> Result<Option<EncryptedReport
     };
     Ok(ctx
         .tx
-        .get::<EncryptedReport>(PRESERVED, &crate::store::seq_key(source.space, source.seq))?
+        .get::<(ReportRecipient, EncryptedReport)>(
+            PRESERVED,
+            &crate::store::seq_key(source.space, source.seq),
+        )?
+        .filter(|(terms, _)| terms == &recipient.statement)
+        .map(|(_, packet)| packet)
         .filter(|packet| {
             packet.source == source
                 && packet.recipient == recipient.statement.device
                 && packet.expires > ctx.now
         }))
 }
+/// A raw Compose must spend exactly the same journal authorizations as a ReportDraft.
+pub(crate) fn check_packets(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    bytes: &[u8],
+    queueing: bool,
+) -> Result<()> {
+    let bundle: ReportBundle = rtk_codec::from_slice(bytes)?;
+    if bundle.packets().next().is_none() {
+        return Ok(());
+    }
+    let recipient = current(ctx, space)?.statement;
+    crate::egress::authorize(ctx, space, recipient.destination()?.id)?;
+    for packet in bundle.packets() {
+        if packet.source.space != space
+            || packet.recipient != recipient.device
+            || packet.expires <= ctx.now
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !queueing {
+            continue;
+        }
+        if preserved(ctx, packet.source)?.as_ref() != Some(packet) {
+            crate::dispatch::report_gate(ctx, packet.source)?.map_err(SdkError::Outcome)?;
+        }
+        let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(packet, &recipient))?);
+        let key = ctx
+            .tx
+            .keys_after(READY, &digest, &[], 1)?
+            .into_iter()
+            .next()
+            .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
+        ctx.tx.delete(READY, &key)?;
+    }
+
+    Ok(())
+}
+
 /// Open a packet sealed to this device's moderator key.
 fn open(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<FrankedReport> {
     if packet.recipient != ctx.inner.device || packet.expires <= ctx.now {
@@ -531,8 +636,16 @@ impl Endpoint {
         retention: DurationMs,
         expires: Timestamp,
     ) -> Result<Signed<ReportRecipient>> {
-        self.run(move |ctx| recipient(ctx, host_operated, retention, expires))
-            .await
+        self.run(move |ctx| {
+            recipient(
+                ctx,
+                host_operated,
+                retention,
+                expires,
+                "no onward disclosure".into(),
+            )
+        })
+        .await
     }
     /// Offer this device to the members of `space` as the recipient of their reports.
     pub async fn offer_reports(
@@ -541,9 +654,10 @@ impl Endpoint {
         host_operated: bool,
         retention: DurationMs,
         expires: Timestamp,
+        onward_policy: String,
     ) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
-            let offer = recipient(ctx, host_operated, retention, expires)?;
+            let offer = recipient(ctx, host_operated, retention, expires, onward_policy)?;
             ctx.tx
                 .put(OFFER, &offer_key(space, ctx.inner.device), &offer)?;
             queue(ctx, space, OFFER_CONTROL, rtk_codec::to_vec(&offer)?)
@@ -678,16 +792,6 @@ impl Endpoint {
             let keep = recipient.retention.max(floor);
             let bundle = ReportBundle::seal(report, space, &recipient)?;
             crate::outbox::submit_idempotent(ctx, space, key, intent, |ctx| {
-                for packet in bundle.packets() {
-                    let digest = rtk_crypto::sha256(&rtk_codec::to_vec(&(packet, &recipient))?);
-                    let key = ctx
-                        .tx
-                        .keys_after(READY, &digest, &[], 1)?
-                        .into_iter()
-                        .next()
-                        .ok_or(SdkError::Outcome(Outcome::JournalUnavailable))?;
-                    ctx.tx.delete(READY, &key)?;
-                }
                 let mut compose = crate::Compose::new(
                     space,
                     record.main_thread,
@@ -898,7 +1002,7 @@ impl ExternalSystem for ReportSystem {
                     ctx.tx.put(
                         PRESERVED,
                         &crate::store::seq_key(plan.source.space, plan.source.seq),
-                        &packet,
+                        &(recipient, &packet),
                     )?;
                 } else {
                     let mut key =

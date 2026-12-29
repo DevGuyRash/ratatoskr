@@ -1159,7 +1159,7 @@
   },
   "report.offer": {
     "outcomes": "261c9583f22845ccc432d4ef9e3c407104c84a74cff93f6f18b234a55f305fcf",
-    "request": "aa1ccfaabb298babcd34f36af8e7006e8ecdb8cfb5e93ca71e4546959dcc7c71",
+    "request": "d887fa6bee7a7da1bf5739ae1cfacfe26121d6760664cbcf530c717a730542c9",
     "response": "4b96a4e53978686138f3ef22bb9d2b3bb1d2637446379c52955f9f897a2b4fe0",
     "schema": "cli.json.report.offer/1"
   },
@@ -1178,7 +1178,7 @@
   "report.recipients": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "df9c76e60708fbf188fee0d0a3c818231703bf9ac640241ed747a1dc9d5152d5",
-    "response": "629674644de9ac872c2650e9d39452703200f22ac5a50f5c469604e0e573623a",
+    "response": "b3a92666b45b3c531e4cd8166b37b7181b20291531c5d39dc7071b2eef0c669b",
     "schema": "cli.json.report.recipients/1"
   },
   "reputation.inspect": {

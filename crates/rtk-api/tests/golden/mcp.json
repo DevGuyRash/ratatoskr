@@ -32937,6 +32937,10 @@
               "description": "Whether the communication host operates this moderator or the machine it runs on: each\nreport is then a disclosure the host can read, and marks the space for good.",
               "type": "boolean"
             },
+            "onward_policy": {
+              "description": "Who may receive reports onward from this moderator, if anyone.",
+              "type": "string"
+            },
             "retention": {
               "$ref": "#/$defs/DurationMs",
               "description": "How long this device keeps a report readable."
@@ -32948,7 +32952,8 @@
           "required": [
             "space",
             "retention",
-            "expires"
+            "expires",
+            "onward_policy"
           ],
           "type": "object"
         },
@@ -32977,6 +32982,10 @@
           "description": "Whether the communication host operates this moderator or the machine it runs on: each\nreport is then a disclosure the host can read, and marks the space for good.",
           "type": "boolean"
         },
+        "onward_policy": {
+          "description": "Who may receive reports onward from this moderator, if anyone.",
+          "type": "string"
+        },
         "retention": {
           "$ref": "#/$defs/DurationMs",
           "description": "How long this device keeps a report readable."
@@ -32988,7 +32997,8 @@
       "required": [
         "space",
         "retention",
-        "expires"
+        "expires",
+        "onward_policy"
       ],
       "type": "object"
     },

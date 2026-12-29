@@ -459,8 +459,18 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
                 .contains(&format!("Members can report messages to {}", bob.principal)),
             "{label}"
         );
-        assert!(label.as_str().unwrap().contains("only to the appeals panel"));
-        assert_eq!(member.done(&["report", "recipients"], json!({ "space": space })).await["moderator"]["onward_policy"], "only to the appeals panel");
+        assert!(
+            label
+                .as_str()
+                .unwrap()
+                .contains("only to the appeals panel")
+        );
+        assert_eq!(
+            member
+                .done(&["report", "recipients"], json!({ "space": space }))
+                .await["moderator"]["onward_policy"],
+            "only to the appeals panel"
+        );
         for warning in [
             "non-deniable to the moderator",
             "cannot reverse",

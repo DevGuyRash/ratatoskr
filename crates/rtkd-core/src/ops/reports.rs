@@ -33,6 +33,7 @@ pub(super) async fn dispatch(
                     input.host_operated,
                     input.retention,
                     input.expires,
+                    input.onward_policy,
                 )
                 .await
                 .map_err(domain)?;
@@ -135,6 +136,7 @@ fn recipient_view(recipient: &rtk_sdk::ReportRecipient) -> ReportRecipientView {
         principal: recipient.principal,
         device: recipient.device,
         host_operated: recipient.host_operated,
+        onward_policy: recipient.onward_policy.clone(),
         retention: recipient.retention,
         expires: recipient.expires,
     }

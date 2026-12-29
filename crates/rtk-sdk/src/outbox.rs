@@ -1123,6 +1123,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     space::require_sendable(&record)?;
     check_mechanisms(ctx, &record, &compose.payload, &compose.refs)?;
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;
+    if let Payload::Report(bytes) = &compose.payload {
+        crate::reporting::check_packets(ctx, compose.space, bytes, true)?;
+    }
     // The space's policy decides who posts what (`announce`: publishers send, members react).
     if !record.policy.posts(
         ctx.principal()?,
@@ -1581,6 +1584,17 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
             Ok(()) => {}
             Err(SdkError::CeremonyRequired(id)) => return Ok(SendGate::Paused(id)),
             Err(error) => return Err(error),
+        }
+        if let Payload::Report(bytes) = &body.payload
+            && verdict(crate::reporting::check_packets(
+                ctx,
+                entry.space,
+                bytes,
+                false,
+            ))?
+            .is_err()
+        {
+            return Ok(SendGate::Refused);
         }
         if verdict(crate::derivation::send_check(ctx, &body.payload))?.is_err() {
             return Ok(SendGate::Refused);
