@@ -51,15 +51,17 @@ pub(super) async fn answer(custodian: &Custodian, call: GateCall) -> GateAnswer 
             }
             GateAnswer::Activated(Box::new(
                 custodian
-                    .activate_delivery(
+                    .activate_inner(
                         &creator,
                         handle,
                         &confirmation,
                         &device_key,
                         &grants,
                         &evidence,
+                        true,
                     )
-                    .await,
+                    .await
+                    .unwrap_or_else(|error| IngestAnswer::Refused(error.outcome)),
             ))
         }
         other => crate::serve::answer_gate(custodian, other).await,
@@ -70,6 +72,7 @@ async fn reserve(custodian: &Custodian, plan: Plan) -> Result<RequestId> {
     if custodian.custody().class != CustodianClass::Sc1 {
         return Err(Outcome::UnsupportedForRecipient.into());
     }
+    custodian.can_check_named_keys()?;
     let request = &plan.request;
     if !(1..=crate::serve::MAX_VALUE_BYTES).contains(&request.value_len) {
         return Err(Error::malformed("entry length"));

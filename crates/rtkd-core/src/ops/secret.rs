@@ -495,7 +495,9 @@ pub(super) fn check_entry(
     if let Some(reason) = peer.withheld() {
         return Err(Error::refused(Outcome::UnsupportedForRecipient, reason));
     }
-    Ok(())
+    peer.checks_named_keys().map_err(|_| Error::absent(
+        "run rtkd remote-custodian trust on the custodian's machine and restart it before preparing an entry",
+    ))
 }
 
 async fn prepare_put(
