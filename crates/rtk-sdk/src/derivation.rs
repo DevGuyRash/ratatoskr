@@ -2193,7 +2193,7 @@ fn attribute(
             // A shared host sees both deliveries and the original references
             // in a query. Spread the first check independently per reader.
             let delay = DurationMs::from_millis(5_000 + u64::from_be_bytes(ctx.random()) % 55_000);
-            schedule(ctx.tx, &key, ctx.now.saturating_add(delay))?;
+            check_at(ctx.tx, &key, ctx.now.saturating_add(delay))?;
         }
     }
     ctx.tx.put(MANIFEST, &key, manifest)
@@ -3209,7 +3209,7 @@ pub(crate) fn readmitted(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
         .tx
         .keys_after(WATCH, space.as_bytes(), &[], usize::MAX)?
     {
-        schedule(ctx.tx, &key, ctx.now)?;
+        check_at(ctx.tx, &key, ctx.now)?;
     }
     for key in ctx
         .tx
@@ -3386,7 +3386,7 @@ fn next_check(at: Timestamp) -> Timestamp {
     at.saturating_add(DurationMs::from_millis(third + 1))
 }
 
-fn schedule(tx: &crate::store::Tx<'_>, key: &[u8], due: Timestamp) -> Result<()> {
+fn check_at(tx: &crate::store::Tx<'_>, key: &[u8], due: Timestamp) -> Result<()> {
     unschedule(tx, key)?;
     let stamp = due.as_millis();
     tx.put(LAST, key, &stamp)?;
@@ -3410,7 +3410,7 @@ fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
             Ok(copy) => copies.push(copy),
             Err(error) => {
                 tracing::warn!(outcome=%error.outcome(),"projection watch deferred");
-                schedule(tx, key, next_check(now))?;
+                check_at(tx, key, next_check(now))?;
             }
         }
     }
@@ -3477,7 +3477,7 @@ impl BrokerClient {
                     unwatch(ctx.tx, &key)?;
                     return Ok(None);
                 };
-                schedule(ctx.tx, &key, next_check(ctx.now))?;
+                check_at(ctx.tx, &key, next_check(ctx.now))?;
                 Ok(Some(held.header))
             })
             .await?
@@ -3530,7 +3530,7 @@ impl BrokerClient {
                             return Ok(None);
                         }
                         ctx.tx.put(CHECKED, &key, &at)?;
-                        schedule(ctx.tx, &key, next_check(at))?;
+                        check_at(ctx.tx, &key, next_check(at))?;
                     }
                     Err(error) => {
                         ctx.tx.put(UNCONFIRMED, &key, &())?;
@@ -3971,7 +3971,7 @@ fn a_backlog_cannot_extend_a_source_check() {
         let now = Timestamp::from_millis(1_000_000);
         for index in 1_u64..=3608 {
             tx.put(WATCH, &index.to_be_bytes(), &index)?;
-            schedule(tx, &index.to_be_bytes(), Timestamp::UNIX_EPOCH)?;
+            check_at(tx, &index.to_be_bytes(), Timestamp::UNIX_EPOCH)?;
         }
         let last = 3608_u64.to_be_bytes();
         tx.put(CHECKED, &last, &Timestamp::from_millis(99_999))?;
@@ -3980,7 +3980,7 @@ fn a_backlog_cannot_extend_a_source_check() {
             let batch = due_copies::<u64>(tx, now)?;
             assert_eq!(batch.len(), 32);
             for id in batch {
-                schedule(tx, &id.to_be_bytes(), next_check(now))?;
+                check_at(tx, &id.to_be_bytes(), next_check(now))?;
             }
         }
         assert!(!fresh_check(tx, &last, now)?);
@@ -4028,7 +4028,7 @@ fn only_overdue_copies_are_polled_oldest_first() {
             tx.put(WATCH, &key, &copy)?;
             let checked = Timestamp::from_millis(1_000_000 - age);
             tx.put(CHECKED, &key, &checked)?;
-            schedule(tx, &key, next_check(checked))?;
+            check_at(tx, &key, next_check(checked))?;
         }
         assert_eq!(due_copies::<u64>(tx, now)?, [3, 2]);
         Ok(())

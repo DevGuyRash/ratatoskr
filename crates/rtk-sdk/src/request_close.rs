@@ -129,7 +129,7 @@ pub(crate) enum Step {
 
 fn keep(tx: &Tx<'_>, space: SpaceId, seq: Seq, step: Step) -> Result<()> {
     if crate::missed::goes_back(tx, space)? {
-        tx.put(SINCE, &crate::receive::seq_key(space, seq), &step)?;
+        tx.put(SINCE, &crate::store::seq_key(space, seq), &step)?;
     }
     Ok(())
 }
