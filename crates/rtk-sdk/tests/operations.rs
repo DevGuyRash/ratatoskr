@@ -199,6 +199,21 @@ where
                 rtk_sdk::HistoryStatus::Withheld
             }
         );
+        assert_eq!(
+            bob.endpoint
+                .reply(target, thread, "answer".into(), None)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotVisible
+        );
+        assert_eq!(
+            auto_reply(&bob.endpoint, target, thread, "automatic")
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::NotVisible
+        );
         for locator in [
             locator.clone(),
             rtk_sdk::web_locator(&locator, "https://broker.example").unwrap(),
