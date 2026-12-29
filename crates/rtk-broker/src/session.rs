@@ -3629,11 +3629,12 @@ where
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let ack = authority
-                .declare_registration(
+                .declare_from(
                     input.space,
                     input.registration,
                     rtk_proto::RegistrationKind::Webhook,
                     caller.principal,
+                    Some(caller.device),
                 )
                 .await?;
             Ok(vec![Frame::wrap(0, &ack)?])
@@ -3673,6 +3674,9 @@ where
             }
             let entries = crate::context::authority(shared)
                 .committed(rtk_proto::Scope::Space(input.space), input.after, 128)
+                .await?;
+            crate::context::authority(shared)
+                .retire_revoked(&entries)
                 .await?;
             Ok(vec![Frame::wrap(0, &authority_diagnostics(entries))?])
         }

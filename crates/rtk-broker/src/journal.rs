@@ -2090,12 +2090,13 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             AuthorityEvent::RegistrationDeclared {
                 registration,
                 registrant,
+                device,
                 kind,
                 ..
             } => {
                 tx.put(
                     registration_owner_key(*registration),
-                    store_encode(&(*registrant, *kind))?,
+                    store_encode(&(*registrant, *kind, *device))?,
                 )
                 .await
             }
