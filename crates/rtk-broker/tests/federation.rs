@@ -1431,28 +1431,42 @@ async fn room_beside_journals(env: Env) {
     let seen = tokio::sync::watch::Sender::new(0);
     let story = async {
         let mut crowd = Vec::new();
+        let mut sent = 0;
+        let filling = std::time::Instant::now();
         for id in &readers {
             let mut client = Client::connect(a.addr, &env.ca, id).await;
-            let mut frames = Vec::new();
-            for about in &read_about {
-                let read = rtk_broker::wire::IdentityLogRead {
-                    principal: about.principal,
-                    after: 0,
-                    authority: None,
-                    space: Some(space),
-                    org: Some(f_org.id),
-                };
-                frames.push(client.corr_frame(Frame::wrap(0, &read).unwrap()));
+            // Fill the link with unanswered reads, without requiring hundreds of
+            // roster and admission checks to finish in one privacy window.
+            for batch in read_about.chunks(8) {
+                let mut frames = Vec::new();
+                for about in batch {
+                    let read = IdentityLogRead {
+                        principal: about.principal,
+                        after: 0,
+                        authority: None,
+                        space: Some(space),
+                        org: Some(f_org.id),
+                    };
+                    frames.push(client.corr_frame(Frame::wrap(0, &read).unwrap()));
+                }
+                client.send_frames(frames).await;
+                sent += batch.len();
+                if sent <= 192 {
+                    reaches(&seen, sent).await;
+                }
             }
-            client.send_frames(frames).await;
             crowd.push(client);
         }
-        reaches(&seen, 192).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         let mut dave = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
         let began = std::time::Instant::now();
         assert_eq!(refused(&dave.call(&read(missing)).await), Outcome::NotFound);
         assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
+        assert!(
+            filling.elapsed() < WAIT,
+            "the first journal could have timed out"
+        );
+        assert_eq!(*seen.borrow(), 192, "only discovery should have room");
         crowd.push(dave);
         for client in crowd {
             client.close().await;
