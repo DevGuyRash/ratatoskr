@@ -15491,6 +15491,19 @@
             "relay-sealed"
           ]
         },
+        "BudgetRequest": {
+          "additionalProperties": false,
+          "description": "Administrative local monetary-ledger decision (PRD §14.3).",
+          "properties": {
+            "command": {
+              "$ref": "#/$defs/Rce"
+            }
+          },
+          "required": [
+            "command"
+          ],
+          "type": "object"
+        },
         "BurnTrigger": {
           "oneOf": [
             {
@@ -16554,6 +16567,23 @@
         "PreflightAction": {
           "description": "Reuses the exact execution DTO. No second preflight argument grammar exists.",
           "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "arguments": {
+                  "$ref": "#/$defs/BudgetRequest"
+                },
+                "operation": {
+                  "const": "budget.apply",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "operation",
+                "arguments"
+              ],
+              "type": "object"
+            },
             {
               "additionalProperties": false,
               "properties": {
@@ -18311,7 +18341,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/19:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/20:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",

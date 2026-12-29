@@ -14980,6 +14980,23 @@
             "additionalProperties": false,
             "properties": {
               "arguments": {
+                "$ref": "#/components/schemas/BudgetRequest"
+              },
+              "operation": {
+                "const": "budget.apply",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operation",
+              "arguments"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "arguments": {
                 "$ref": "#/components/schemas/MessageSendRequest"
               },
               "operation": {
@@ -15254,6 +15271,16 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "reservation_maximum": {
+            "description": "The maximum covered by a proposed monetary reservation, in ledger units (§14.3).",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
             ]
           },
           "secrets": {
@@ -63501,7 +63528,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/19"
+                          "const": "cli.json.preflight/20"
                         }
                       }
                     }
@@ -63526,7 +63553,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/19",
+        "x-rtk-json-capability": "cli.json.preflight/20",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",

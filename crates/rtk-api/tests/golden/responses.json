@@ -9163,7 +9163,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/19"
+    "schema": "cli.json.preflight/20"
   },
   "progress.send": {
     "operation": "progress.send",

@@ -404,7 +404,7 @@ pub enum ExplainTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "operation", content = "arguments", deny_unknown_fields)]
 pub enum PreflightAction {
-    /// Only the Reserve command is a spend.
+    // Only the Reserve command is a spend.
     #[serde(rename = "budget.apply")]
     Budget(BudgetRequest),
     #[serde(rename = "message.send")]

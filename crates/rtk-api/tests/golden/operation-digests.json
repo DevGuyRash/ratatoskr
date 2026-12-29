@@ -1075,9 +1075,9 @@
   },
   "preflight": {
     "outcomes": "90175845e908f95aa67a7e38f5c75479329a225532c6106ae2e1c582af5e6dc3",
-    "request": "91713622d493d4fcfc19fc754ba4289ea5fd072a332a37a685d859cc4552287c",
-    "response": "079623f4fd1ba4c9623c6b84845ac6d74559e144fec496849aaec322d48fdf5d",
-    "schema": "cli.json.preflight/19"
+    "request": "0195a53c42aa7c0d9c9f78ac2744daf31406b7d4066adf6289ae8d62646719fb",
+    "response": "f8d36f59b5e4de1b8e94606bbb9443d60fb0d61eefe79ca7904a3ac199cdd16f",
+    "schema": "cli.json.preflight/20"
   },
   "progress.send": {
     "outcomes": "261c9583f22845ccc432d4ef9e3c407104c84a74cff93f6f18b234a55f305fcf",
