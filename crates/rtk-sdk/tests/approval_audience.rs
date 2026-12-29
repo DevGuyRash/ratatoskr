@@ -78,7 +78,7 @@ async fn with_clock<C: rtk_env::Clock + Clone + 'static>(seed: u64, clock: C) ->
     let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Agent).await;
     let carol = Member::enroll(&pki, seed + 2, PrincipalKind::Human).await;
     let dave = Member::enroll(&pki, seed + 3, PrincipalKind::Human).await;
-    let robot = Member::enroll(&pki, seed + 4, PrincipalKind::Agent).await;
+    let robot = Member::enroll_org_managed(&pki, seed + 4).await;
     let all = [&alice, &bob, &carol, &dave, &robot];
     for (n, member) in all.iter().enumerate() {
         for other in &all[n + 1..] {
@@ -148,7 +148,7 @@ async fn with_clock<C: rtk_env::Clock + Clone + 'static>(seed: u64, clock: C) ->
         let held = w.alice.endpoint.authority_view(space, member.principal);
         let mut held: BTreeSet<Right> = held.await.unwrap().rights.into_iter().collect();
         assert!(held.remove(&Right::new("approval:sign").unwrap()));
-        held.extend(rights(&[PAYOUT_E2, DEPLOY_E2]));
+        held.extend(rights(&[PAYOUT_E2, DEPLOY_E2, common::NOTIFY_E3]));
         w.rule(member, held, Vec::new()).await;
     }
     w.settle_growth().await;
@@ -1225,5 +1225,16 @@ async fn a_question_whose_request_closed_does_not_come_back_when_the_answer_expi
     // `propose` lets an answer stand for twenty minutes, and the requests for an hour.
     w.clock.advance(DurationMs::from_mins(21));
     assert_eq!(shown(&w.carol, w.space).await, [second]);
+    w.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_e3_approval_waits_for_controllers() {
+    let w = world(8680).await;
+    w.asks(id(8), common::NOTIFY_E3, rtk_codec::to_vec(&1u32).unwrap(), &[&w.bob, &w.robot]).await;
+    let question = w.robot.endpoint.approval_request(w.space, id(8)).await.unwrap();
+    let proposal = propose(&w.robot, question).await.unwrap();
+    assert!(w.robot.endpoint.proposal(proposal).await.unwrap().text.contains(common::NOTIFY_E3));
+    assert!(w.said(&w.robot).await.is_empty());
     w.close().await;
 }

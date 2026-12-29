@@ -879,6 +879,7 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
     // A policy that permits a reveal still refuses anyone it does not name a recipient...
     let mut metadata = import_metadata(&up);
     metadata.policy.reveal = rtk_api::dto::SecretRevealPolicy::Controller;
+    metadata.policy.expiry = SystemClock.now().saturating_add(DurationMs::from_days(5));
     let controller = upload(&daemon, metadata).await;
     let response = daemon
         .client
@@ -905,6 +906,8 @@ async fn secret_reveal_follows_the_signed_reveal_policy() {
         panic!("reveal proposal: {:?}", response.reply);
     };
     assert!(result.sealed.is_none());
+    let proposed = result.proposal.decode().unwrap();
+    assert!(proposed.expiry > proposed.created_at.saturating_add(DurationMs::from_hours(72)));
     assert_eq!(
         result.proposal.decode().unwrap().class,
         rtk_proto::CeremonyClass::SecretReveal

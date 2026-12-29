@@ -544,3 +544,23 @@ async fn an_answer_counts_at_once_though_the_askers_clock_is_behind() {
     creators.close().await;
     agents.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_secret_ask_waits_for_the_controller() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7441, PrincipalKind::Human).await;
+    let rule = rtk_proto::ConsentRule::new(rtk_proto::ConsentSubject::Anyone,
+        rtk_proto::ConsentAction::Secrets,rtk_proto::ConsentDecision::Ask,None,
+        rtk_proto::ConsentScope::Global,Some(pki.now().saturating_add(DurationMs::from_days(2))),false,None,None).unwrap();
+    let recipient = Member::enroll_with_rule(&pki, 7442, PrincipalKind::Human, rule).await;
+    introduce(&creator, &recipient).await;
+    let a = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(recipient.endpoint.clone(), broker.connector());
+    for client in [&a,&b] { client.connected(WAIT).await.unwrap(); }
+    let space = space_with(&pki, &creator, &a, &[&recipient]).await;
+    let offer = secret(&creator, 8, 1, MraClass::Mra1);
+    assert_eq!(ask(&a,space,&recipient,offer.clone(),SILENCE).await,Err(Outcome::PolicyInputStale));
+    a.close().await;
+    b.close().await;
+}

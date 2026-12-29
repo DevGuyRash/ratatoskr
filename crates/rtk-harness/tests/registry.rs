@@ -263,6 +263,9 @@ fn merged_retention_and_approval_machines_execute_their_standing_regressions() {
                 result.checks
             );
             assert!(!result.checks.is_empty());
+            if id == "H-RACE-9" {
+                assert!(result.checks.iter().any(|(name, _)| name.contains("delayed propagation")));
+            }
         }
     }
 }

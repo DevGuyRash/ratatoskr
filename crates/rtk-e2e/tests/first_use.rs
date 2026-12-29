@@ -289,7 +289,11 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
     // Whoever runs this reviewed what both accept, and `up` says what that is worth here.
     for up in [&first, &second] {
         assert_eq!(up["consent"]["state"], "self-reviewed");
-        assert!(text(&up["consent"], "explanation").contains("not against your own agents"));
+        let limits = text(&up["consent"], "explanation");
+        assert!(limits.contains("not against your own agents"));
+        assert!(limits.contains("does not control a controller key"));
+        assert!(limits.contains("malicious or compromised controller"));
+        assert!(limits.contains("already holds the plaintext"));
     }
     assert_eq!(machine.done(Some("bob"), &["up"])["principal"], bob);
     for up in [&first, &second] {
