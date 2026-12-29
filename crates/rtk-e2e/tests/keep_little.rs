@@ -24,17 +24,35 @@ async fn preview_create_and_refuse_conflicting_options() {
     up(&daemon, &remote).await;
     let (status, answer) = daemon.cli(&[CREATE, &["--preview"]].concat(), None).await;
     assert!(status.success(), "{answer}");
+    let warning = "Anyone away for more than a day misses the message forever. Anyone away for more than a week must be let in again.";
+    assert_eq!(answer["reply"]["result"]["absence_warning"], warning);
+    let (status, help) = daemon.cli_human(&["space", "create", "--help"]).await;
+    assert!(
+        status.success()
+            && help
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(warning),
+        "{help}"
+    );
     let plan = &answer["reply"]["result"]["space_creation"];
     assert_eq!(plan["history_policy"], "none");
     assert_eq!(plan["policy"]["history_none"], true);
-    assert_eq!(plan["default_burn"], "after-ack");
+    assert_eq!(
+        plan["default_burn"]["triggers"],
+        serde_json::json!([{"after-duration":{"after":86400000}}, "after-ack"])
+    );
     assert_eq!(plan["retention"]["floor"], 0);
-    assert_eq!(plan["retention"]["ceiling"], 60000);
+    assert_eq!(plan["retention"]["ceiling"], 604800000);
     assert!(plan["archive_custodians"].as_array().unwrap().is_empty());
     let mut edited = plan.clone();
     for (field, value) in [
         ("history_policy", serde_json::json!("archive")),
-        ("default_burn", serde_json::json!("view-once")),
+        (
+            "default_burn",
+            serde_json::json!({"triggers":["view-once"]}),
+        ),
         ("retention", serde_json::json!({"floor":0,"ceiling":0})),
     ] {
         let mut bad = plan.clone();
