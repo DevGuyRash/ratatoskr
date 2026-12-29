@@ -2693,6 +2693,49 @@ async fn an_opted_in_consent_rule_is_enforced_at_the_broker_and_disclosed_to_hos
     let b = api::Api::start(f.dirs[1].path(), f.members[1].clone()).await;
     let alice = f.members[0].principal();
     let bob = f.members[1].principal();
+    let thread = f.members[0]
+        .endpoint()
+        .space_info(f.space)
+        .await
+        .unwrap()
+        .main_thread;
+    let request = |key: u8| RequestSubmitRequest {
+        independently_reproducible_evidence: false,
+        space: f.space,
+        thread,
+        request: rtk_types::RequestId::from_bytes([key; 16]),
+        operation: "send".into(),
+        args: serde_json::json!({"text": "for bob"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: f.members[0]
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(5)),
+        wake: rtk_types::WakeLevel::None,
+        targets: vec![bob],
+        idempotency_key: rtk_types::RequestId::from_bytes([key; 16]),
+    };
+    let proposed = request(172);
+    api::completed(
+        b.call::<ops::ConsentPublish>(&SpaceRequest { space: f.space })
+            .await,
+    );
+    let before = api::completed(
+        a.call::<ops::Preflight>(&PreflightRequest {
+            action: PreflightAction::Request(proposed.clone()),
+            cached_only: false,
+        })
+        .await,
+    );
+    assert!(before.advisory);
+    assert!(
+        before
+            .recipients
+            .iter()
+            .any(|r| r.principal == bob && r.reached == Prediction::Yes),
+        "{before:?}"
+    );
     let version = f.members[1]
         .endpoint()
         .consent_manifest(bob)
@@ -2722,36 +2765,8 @@ async fn an_opted_in_consent_rule_is_enforced_at_the_broker_and_disclosed_to_hos
         .rules
         .len()
         - 1;
-    let thread = f.members[0]
-        .endpoint()
-        .space_info(f.space)
-        .await
-        .unwrap()
-        .main_thread;
-    let mut key = 170u8;
-    let mut request = async || {
-        key += 1;
-        a.call::<ops::RequestSubmit>(&RequestSubmitRequest {
-            independently_reproducible_evidence: false,
-            space: f.space,
-            thread,
-            request: rtk_types::RequestId::from_bytes([key; 16]),
-            operation: "send".into(),
-            args: serde_json::json!({"text": "for bob"}),
-            capability_ref: None,
-            parent_request: None,
-            deadline: f.members[0]
-                .endpoint()
-                .now()
-                .saturating_add(DurationMs::from_mins(5)),
-            wake: rtk_types::WakeLevel::None,
-            targets: vec![bob],
-            idempotency_key: rtk_types::RequestId::from_bytes([key; 16]),
-        })
-        .await
-    };
     // Endpoint-only placement: the broker knows no rule and sequences the request.
-    api::completed(request().await);
+    api::completed(a.call::<ops::RequestSubmit>(&request(171)).await);
 
     let filter = |rules: Vec<u32>| BrokerConsentRequest {
         rules,
@@ -2769,12 +2784,15 @@ async fn an_opted_in_consent_rule_is_enforced_at_the_broker_and_disclosed_to_hos
         .collect();
     assert_eq!(disclosed.len(), 1);
     assert_eq!(disclosed[0].action, rtk_proto::ConsentAction::Dispatch);
-    reported(request().await, Outcome::DeclinedByRecipientPolicy);
+    reported(
+        a.call::<ops::RequestSubmit>(&proposed).await,
+        Outcome::DeclinedByRecipientPolicy,
+    );
 
     let removed = api::completed(b.call::<ops::ConsentBrokerFilter>(&filter(vec![])).await);
     assert_eq!(removed.version, 2);
     assert!(removed.disclosed_to_host.is_empty());
-    api::completed(request().await);
+    api::completed(a.call::<ops::RequestSubmit>(&request(173)).await);
     reported(
         b.call::<ops::ConsentBrokerFilter>(&filter(vec![99])).await,
         Outcome::Malformed,
