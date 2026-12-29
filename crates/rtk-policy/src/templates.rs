@@ -242,6 +242,12 @@ impl SpaceTemplate {
 pub struct TemplatePolicy {
     /// Whether recipients may register fixed-schema activity notices (§17.6).
     pub notify_allowed: bool,
+    /// Time allowed for members to commit a self-removal (§12.9).
+    #[serde(
+        default = "default_leave_minutes",
+        skip_serializing_if = "default_leave_window"
+    )]
+    pub leave_window_minutes: u16,
     /// Whether members may register ping, egress and ingest webhooks (§17.3). A member's own
     /// delivery webhook is its transport, and not the space's to refuse.
     #[serde(default = "allowed", skip_serializing_if = "is_allowed")]
@@ -283,7 +289,24 @@ pub struct TemplatePolicy {
     pub moderation: bool,
 }
 
+fn default_leave_minutes() -> u16 {
+    60
+}
+fn default_leave_window(value: &u16) -> bool {
+    *value == default_leave_minutes()
+}
+
 impl TemplatePolicy {
+    /// A space commits departures within one minute to one day.
+    pub fn leave_window(&self) -> Result<rtk_types::DurationMs, PolicyError> {
+        if !(1..=1440).contains(&self.leave_window_minutes) {
+            return Err(PolicyError::InvalidTemplate);
+        }
+        Ok(rtk_types::DurationMs::from_mins(u64::from(
+            self.leave_window_minutes,
+        )))
+    }
+
     /// Set where the space stands on the two axes of §6.2, with everything that follows from it, so
     /// that a policy shown before creation says what the space will do: the broker searches and
     /// moderates what it can read, and it feeds and ranks a transparent space that is Listed
@@ -329,6 +352,7 @@ impl Default for TemplatePolicy {
     fn default() -> Self {
         Self {
             notify_allowed: true,
+            leave_window_minutes: default_leave_minutes(),
             webhooks_allowed: true,
             discoverability: Discoverability::Private,
             confidentiality: Confidentiality::Sealed,
@@ -497,6 +521,7 @@ impl TemplateDocument {
         if self.policy.floor.without_separation() {
             return Err(PolicyError::InvalidTemplate);
         }
+        self.policy.leave_window()?;
         self.policy.floor.check()
     }
 

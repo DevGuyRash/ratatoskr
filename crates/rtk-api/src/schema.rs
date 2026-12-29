@@ -523,6 +523,10 @@ impl WireSchema for rtk_proto::JoinMode {
     }
 }
 
+fn default_leave_minutes() -> u16 {
+    rtk_policy::TemplatePolicy::default().leave_window_minutes
+}
+
 fn default_webhooks_allowed() -> bool {
     rtk_policy::TemplatePolicy::default().webhooks_allowed
 }
@@ -532,6 +536,8 @@ fn default_webhooks_allowed() -> bool {
 #[schemars(rename = "TemplatePolicy")]
 struct TemplatePolicySchema {
     pub notify_allowed: bool,
+    #[schemars(default = "default_leave_minutes", range(min = 1, max = 1440))]
+    pub leave_window_minutes: u16,
     #[schemars(default = "default_webhooks_allowed")]
     pub webhooks_allowed: bool,
     pub discoverability: Via<Discoverability>,

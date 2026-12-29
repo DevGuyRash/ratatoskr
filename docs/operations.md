@@ -154,6 +154,10 @@ A request refused before dispatch reads `declined-by-recipient-policy` at the se
 
 With `rtk consent broker-filter`, the broker learns the rules you select. Contact rules and their rate limit apply to new introductions before delivery. Retrying an accepted introduction costs no extra slot. After one hour, your endpoint decides on its own again.
 
+### Leaving a space
+
+`rtk space leave SPACE` stops local work immediately. While a member must still commit the removal, `rtk space get SPACE` shows `pending_leaves` with a deadline and an `overdue` flag. The default window is one hour from submission. Set `leave_window_minutes` in the space template policy to a value from 1 to 1440. The first deadline stands across retries. An online peer can commit the removal without administrative rights. If overdue, ask a member to reconnect. A deadline cannot remove a member while every peer is offline.
+
 ### Stop sending when a space changes
 
 Use `rtk consent ls` to check your rules. To refuse spaces that allow notices, use the current version in place of 1 in `rtk consent narrow --args '{"base_version":1,"changes":[{"kind":"add-deny","action":"space-posture","scope":"global","subject":"notify-allowed"}]}'`. Use `"peer-notify"` instead to refuse only when another member has a notice registration.

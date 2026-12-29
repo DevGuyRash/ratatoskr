@@ -3208,6 +3208,34 @@ async fn a_refused_removal_of_somebody_who_leaves_is_not_repeated_at_once() {
     t.close(vec![c]).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_leave_does_not_extend_the_commit_deadline() {
+    let clock = clock_at(0);
+    let t = team_on(Pki::new(clock.clone()), 10_331).await;
+    let (carol, c) = carol_of(&t, 10_333).await;
+    t.admit(&carol).await;
+    t.confirmed(&carol).await;
+    t.broker.keep(&[carol.device]);
+    carol.endpoint.request_space_leave(t.space).await.unwrap();
+    c.flush();
+    eventually(&t.alice.endpoint, || async {
+        t.broker.refused_removals() >= 2
+    })
+    .await;
+    let due = clock.now().saturating_add(DurationMs::from_hours(1));
+    for member in [&carol, &t.alice] {
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert_eq!(info.pending_leaves[&carol.principal], (due, false));
+    }
+    clock.advance(DurationMs::from_hours(1));
+    carol.endpoint.request_space_leave(t.space).await.unwrap();
+    for member in [&carol, &t.alice] {
+        let info = member.endpoint.space_info(t.space).await.unwrap();
+        assert_eq!(info.pending_leaves[&carol.principal], (due, true));
+    }
+    t.close(vec![c]).await;
+}
+
 /// Carol leaves right after she wrote, before she heard that her text was sequenced. Her leave comes
 /// after it in her chain, so the others see nothing twice in one place (§6.3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

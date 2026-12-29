@@ -1578,6 +1578,8 @@ fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberCla
 /// A space as this endpoint sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceInfo {
+    /// Self-removals waiting for a commit, with each deadline and whether it passed.
+    pub pending_leaves: BTreeMap<PrincipalId, (Timestamp, bool)>,
     /// One row per MLS device, including members with no current declarations.
     pub member_classes: Vec<MemberClasses>,
     /// Persisted member-visible name.
@@ -2995,6 +2997,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let removal = crate::removal::of(ctx.tx, &record)?;
     let only_inviter = only_inviter(ctx, &record.policy, &roster);
     Ok(SpaceInfo {
+        pending_leaves: crate::space_management::leaving(ctx.tx, space)?
+            .into_iter()
+            .map(|(principal, request)| (principal, (request.due_at, ctx.now >= request.due_at)))
+            .collect(),
         member_classes: roster
             .iter()
             .map(|member| member_classes(ctx, member))

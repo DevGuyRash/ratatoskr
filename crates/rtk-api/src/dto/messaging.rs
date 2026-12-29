@@ -14,6 +14,7 @@ pub(super) fn visible_policy<S: serde::Serializer>(
         && let Some(policy) = policy
     {
         let mut value = serde_json::to_value(policy).map_err(serde::ser::Error::custom)?;
+        value["leave_window_minutes"] = policy.leave_window_minutes.into();
         value["webhooks_allowed"] = policy.webhooks_allowed.into();
         return value.serialize(serializer);
     }
@@ -87,9 +88,21 @@ pub struct MemberClassView {
     pub declared_wake_tier: Option<WakeTier>,
 }
 
+/// A self-removal still awaiting a peer commit (§12.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PendingLeave {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub due_at: Timestamp,
+    pub overdue: bool,
+}
+
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_leaves: Vec<PendingLeave>,
     #[serde(default)]
     pub member_classes: Vec<MemberClassView>,
     /// Full applied template policy (§6.15). Older daemons omit it.
