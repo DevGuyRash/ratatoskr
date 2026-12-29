@@ -1,10 +1,10 @@
 //! Native device startup comparison, shared with gateway endpoints.
-use crate::wire::LogRecord;
+use crate::wire::{CommitRecord, LogRecord};
 use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
-use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore, StateTable};
-use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
+use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
+use rtk_types::{Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -59,13 +59,13 @@ where
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     let state_key = crate::wire::state_key("sdk-device-state", caller.device.as_bytes());
     let scope = Scope::Principal(caller.principal);
     let lock = shared.scope_lock(scope);
-    let _guard = lock.lock().await;
+    let guard = lock.lock().await;
     let body = if matches!(frame.op.as_str(), "endpoint.register" | "gateway.register") {
         let signed: Signed<DeviceState> = crate::wire::decode(&frame.body)?;
         let state = signed.verify(&caller.key)?;
@@ -134,9 +134,10 @@ where
             None => return Err(BrokerError::refused(Outcome::PolicyInputStale)),
         };
         drop(tx);
+        drop(guard);
         let mut epochs = Vec::new();
         for (space, epoch) in &local.epochs {
-            epochs.push(observe_epoch(shared, *space, caller.device, *epoch).await?);
+            epochs.push(observe_epoch(shared, *space, caller, *epoch).await?);
         }
         let evidence = StartupEvidence {
             device: local.device,
@@ -208,8 +209,9 @@ where
 
 /// The space's epoch, and how many commits past `local`, the epoch `device` is in, still wait for it
 /// (PRD §4.6 step 1). Those before its cursor it had read, so they do not explain an older copy of
-/// its state. A device that was removed while it was away is told of its own stay: it learns of the
-/// removal from the log, which it reads only after this comparison.
+/// its state. A device that was removed while it was away, or readmitted (§4.6 step 4), is told of the
+/// stay it is in: it learns of its end from the log, which it reads only after this comparison, and
+/// takes up the next stay after that.
 ///
 /// Only receipts for messages move the cursor. A copy that is older by nothing but commits it had
 /// received therefore passes for a device that was off, and reads them again. It sent nothing under
@@ -218,7 +220,7 @@ where
 async fn observe_epoch<P, J>(
     shared: &Shared<P, J>,
     space: SpaceId,
-    device: DeviceId,
+    caller: &crate::Caller,
     local: u64,
 ) -> BrokerResult<EpochObservation>
 where
@@ -237,9 +239,15 @@ where
         Err(BrokerError::Refused(Outcome::NotFound)) => return Ok(unknown),
         roster => roster?,
     };
+    // Startup precedes reading the commit that confirms a rotation. Match the
+    // space reader's keys for both the current stay and a stay that ended.
+    let device = caller.device;
+    let matches = |entry: &crate::wire::RosterEntry| {
+        entry.matches_caller(caller, crate::wire::MemberKey::CurrentOrPrevious)
+    };
     let read = primary.read_cursor(space, device).await?.unwrap_or(Seq(0));
     // A stay it has not read to its end comes first, also when it was added again since.
-    let member = roster.members.get(&device);
+    let member = roster.members.get(&device).filter(|entry| matches(entry));
     let left = match roster.departed.get(&device) {
         Some(left) => Some(left.clone()),
         None if member.is_none_or(|entry| read < entry.joined_at) => primary
@@ -249,11 +257,21 @@ where
             .transpose()?,
         None => None,
     };
-    let (joined_at, until) = match (&left, member) {
-        (Some(left), _) if read < left.until => (left.entry.joined_at, Some(left.until)),
-        (_, Some(entry)) => (entry.joined_at, None),
-        (Some(left), None) => (left.entry.joined_at, Some(left.until)),
-        (None, None) => return Ok(unknown),
+    let left = left.filter(|left| matches(&left.entry));
+    let mut unread = None;
+    for stay in left.iter().flat_map(crate::wire::Departure::stays) {
+        // The epoch says more than the cursor, which no commit moves: a device that is past the commit
+        // that ended the stay took it up again since.
+        if read < stay.until && !past(primary, space, stay.until, local).await? {
+            unread = Some(stay);
+            break;
+        }
+    }
+    let (joined_at, until) = match (unread, member, &left) {
+        (Some(stay), ..) => (stay.joined_at, Some(stay.until)),
+        (None, Some(entry), _) => (entry.joined_at, None),
+        (None, None, Some(left)) => (left.entry.joined_at, Some(left.until)),
+        (None, None, None) => return Ok(unknown),
     };
     let mut observed = EpochObservation {
         space,
@@ -278,13 +296,40 @@ where
                 && commit.epoch >= local
             {
                 observed.queued_handshakes += 1;
-                if until == Some(item.seq) {
+                if commit.removes.contains(&device) {
                     observed.epoch = commit.epoch.saturating_add(1);
+                    break 'log;
                 }
             }
         }
     }
     Ok(observed)
+}
+
+/// Whether `local` is an epoch after the one that the commit at `seq` ended.
+async fn past<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+    seq: Seq,
+    local: u64,
+) -> BrokerResult<bool> {
+    let commit = commit_at(primary, space, seq).await?;
+    Ok(commit.is_some_and(|commit| commit.epoch < local))
+}
+
+/// The commit at `seq`, if one is there.
+pub(crate) async fn commit_at<P: PrimaryStore>(
+    primary: &P,
+    space: SpaceId,
+    seq: Seq,
+) -> BrokerResult<Option<CommitRecord>> {
+    let item = primary.read_space_from(space, seq, 1).await?;
+    let item = item.first().filter(|item| item.seq == seq);
+    let record = item.map(|item| LogRecord::decode(&item.ciphertext));
+    Ok(match record.transpose()? {
+        Some(LogRecord::Commit(commit)) => Some(commit),
+        _ => None,
+    })
 }
 
 /// How much of a space's log one step of the comparison reads.
@@ -295,13 +340,12 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut tx = shared
+    // Startup compares committed snapshots. It does not mutate the roster
+    // or need the sequencer row held across a concurrent journal append.
+    let bytes = shared
         .journals
         .primary
-        .begin_apply(JournalKind::Authority, Scope::Space(space), None)
-        .await?;
-    let bytes = tx
-        .get_sequenced(StateTable::Registers, crate::space::roster_key())
+        .read_register(space, crate::space::roster_key())
         .await?
         .ok_or_else(BrokerError::not_found)?;
     crate::wire::decode(&bytes)

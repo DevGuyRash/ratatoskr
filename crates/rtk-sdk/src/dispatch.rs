@@ -310,13 +310,18 @@ pub(crate) fn enqueue(
     let mentioned = !history_only && mention_flag(ctx, record, sender, validated)?;
     let replied_to = match body.reply_to {
         Some(target) if target.space == record.space && !history_only => {
+            // A tombstone still identifies the author for this reply's notification
+            // (§6.7), but neither local flag may outlive the original (§11.9).
             let mine = receive::message(ctx.tx, target.space, target.seq)?
-                .is_some_and(|held| held.reference() == target && held.sender == me);
-            if mine && sender != me {
+                .filter(|held| held.reference() == target && held.sender == me);
+            let live = mine
+                .as_ref()
+                .is_some_and(receive::MessageRecord::has_content);
+            if live && sender != me {
                 let key = seq_key(target.space, target.seq);
                 ctx.tx.put(kind::ANSWERED, &key, &message)?;
             }
-            let consented = mine
+            let consented = mine.is_some()
                 && notification_consent(
                     ctx,
                     record,
@@ -326,10 +331,10 @@ pub(crate) fn enqueue(
                 )?
                 .is_allow()
                 && reply_flag(ctx, sender, target)?;
-            if consented {
+            if live && consented {
                 ctx.tx.put(
                     kind::REPLIED_TO,
-                    &seq_key(target.space, target.seq),
+                    &crate::burn::reply_key(target, message),
                     &message,
                 )?;
             }
@@ -507,12 +512,41 @@ fn mention_flag(
     Ok(notified)
 }
 
+pub(crate) fn replied_to(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+    Ok(!tx
+        .scan_after::<MessageRef>(
+            kind::REPLIED_TO,
+            &seq_key(message.space, message.seq),
+            None,
+            1,
+        )?
+        .is_empty())
+}
+
 /// A burn removed this message: its entry and flags go with it.
 pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
     let key = seq_key(space, seq);
     ctx.tx.delete(PENDING_LOCAL, &key)?;
     ctx.tx.delete(VIEW_PARTS, &key)?;
-    ctx.tx.delete(kind::REPLIED_TO, &key)?;
+    // More than one outstanding notification can point to this target.
+    // Keep each independent reply and clear only its notification flag.
+    loop {
+        let rows = ctx
+            .tx
+            .scan_after::<MessageRef>(kind::REPLIED_TO, &key, None, 64)?;
+        if rows.is_empty() {
+            break;
+        }
+        for (index, reply) in rows {
+            if let Some(mut entry) = inbox_entry(ctx.tx, reply)?
+                && entry.replied_to
+            {
+                entry.replied_to = false;
+                store_entry(ctx.tx, &entry)?;
+            }
+            ctx.tx.delete(kind::REPLIED_TO, &index)?;
+        }
+    }
     ctx.tx.delete(kind::ANSWERED, &key)?;
     crate::activation::clear_unread(ctx.tx, space, seq)?;
     crate::handling::activation_settled_at(ctx.tx, space, seq)?;
@@ -597,6 +631,12 @@ pub(crate) fn revalidate_execution(
     record: &SpaceRecord,
     message: MessageRef,
 ) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
+    if crate::safety::asked_before(ctx, message)? {
+        return Ok(Err(Outcome::EpochStale));
+    }
+    if crate::safety::may_be_constrained(ctx, message)? {
+        return Ok(Err(Outcome::PolicyInputStale));
+    }
     if let Err(outcome) = receive::verdict(crate::withdrawal::require_mandatory(ctx.tx))? {
         return Ok(Err(outcome));
     }
@@ -605,6 +645,118 @@ pub(crate) fn revalidate_execution(
         return Ok(Err(Outcome::DependencyMissing));
     }
     revalidate_at(ctx, record, message, true)
+}
+/// Refuse to begin `held` where it has to be asked again and nothing of it was begun outside. What was
+/// begun is settled first (§10.3), and somebody may have to take the request over for that.
+pub(crate) fn require_asked_since(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<()> {
+    if crate::safety::asked_before(ctx, held.message())?
+        && matches!(
+            crate::effect::begun(ctx, held)?,
+            crate::effect::Begun::Never
+        )
+    {
+        return Err(Outcome::EpochStale.into());
+    }
+    Ok(())
+}
+/// Whether this endpoint is an agent's, which works on requests by itself.
+pub(crate) fn is_agent(ctx: &Ctx<'_>) -> Result<bool> {
+    Ok(ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human)
+}
+/// What becomes of `entry` where it is a request that has to be asked again, or nothing where it is
+/// none, or over. Whoever asked is told once, by the end of this agent's claim if it holds one. A
+/// request of which something may have been begun outside waits until that is settled.
+fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>> {
+    let message = entry.message;
+    let Some(held) = to_ask_again(ctx, entry)? else {
+        return Ok(None);
+    };
+    let request = held.request_id();
+    match crate::effect::begun(ctx, &held)? {
+        crate::effect::Begun::Never => {}
+        crate::effect::Begun::Perhaps => return Ok(Some(InboxState::Pending)),
+        crate::effect::Begun::Unread => {
+            crate::missed::owe_evidence(ctx.tx, message.space)?;
+            return Ok(Some(InboxState::Pending));
+        }
+    }
+    // What that means for an effect outside, the device of whoever asked knows ([`crate::request::became`]).
+    let own = held
+        .claim
+        .filter(|claim| claim.device == ctx.inner.device && claim.expires() > ctx.now);
+    let ended = match own {
+        Some(claim) => {
+            let result = rtk_proto::ResultPayload {
+                request,
+                status: rtk_proto::ResultStatus::Failed(Outcome::EpochStale),
+                output: Vec::new(),
+                possible_duplicates: 0,
+            };
+            let thread = held.header.statement.thread;
+            let space = message.space;
+            receive::verdict(crate::ops::queue_result(
+                ctx,
+                space,
+                thread,
+                result,
+                Some(claim.generation),
+                None,
+            ))?
+            .is_ok()
+        }
+        None => false,
+    };
+    if !ended {
+        receive::queue_denial(ctx.tx, message, Outcome::EpochStale)?;
+    }
+    Ok(Some(InboxState::Held(Outcome::EpochStale)))
+}
+/// The request in `entry` where it has to be asked again and something could still come of it.
+fn to_ask_again(
+    ctx: &Ctx<'_>,
+    entry: &InboxEntry,
+) -> Result<Option<crate::request::RequestRecord>> {
+    let message = entry.message;
+    if entry.kind != Kind::Request || !crate::safety::asked_before(ctx, message)? {
+        return Ok(None);
+    }
+    let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(None);
+    };
+    let request = held.header.statement.request_id;
+    let Some(held) = crate::request::load(ctx.tx, message.space, request)? else {
+        return Ok(None);
+    };
+    let open = held.result.is_none()
+        && !held.history_only
+        && ctx.now < held.deadline
+        && crate::request_lifecycle::load(ctx, &held)?.state()
+            == rtk_delivery::RequestState::Submitted;
+    Ok(open.then_some(held))
+}
+/// This device was let into `space` again. The gate answers for each open request there that has to be
+/// asked again, also one its agent had already: nobody waits for what does not go on.
+pub(crate) fn returned(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    if !is_agent(ctx)? {
+        return Ok(());
+    }
+    for (_, mut entry) in ctx.tx.scan::<InboxEntry>(kind::INBOX, space.as_bytes())? {
+        // What came in a file is judged once somebody reads it: nothing of it runs by itself.
+        if !entry.bundled
+            && matches!(
+                entry.state,
+                InboxState::InboxOnly | InboxState::Dispatched(_)
+            )
+            && to_ask_again(ctx, &entry)?.is_some()
+        {
+            entry.state = InboxState::Pending;
+            store_entry(ctx.tx, &entry)?;
+        }
+    }
+    Ok(())
 }
 fn revalidate_at(
     ctx: &mut Ctx<'_>,
@@ -781,36 +933,51 @@ pub(crate) fn retire_one(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn) -
     let held = receive::message(ctx.tx, message.space, message.seq)?
         .filter(|held| held.reference() == message)
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    if !held.has_content() {
+    let key = seq_key(message.space, message.seq);
+    // A refused message can still have its opening here, kept for a report.
+    if !held.has_content() && !ctx.tx.exists(crate::reporting::EVIDENCE, &key)? {
         return Ok(false);
     }
-    let key = seq_key(message.space, message.seq);
     let me = ctx.principal()?;
     let header = &held.header.statement;
     let record = space::load(ctx.tx, message.space)?;
-    let envelope = crate::space_management::message_envelope(ctx.tx, &record, header)?;
     let mut copy: RecipientCopy = ctx
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
-    let facts = match cause {
-        LocalBurn::Own => TriggerFacts::own_copy(message, me, ctx.now, envelope.generation),
-        LocalBurn::Source => TriggerFacts::source_burn(message, me),
-        LocalBurn::Consumed => TriggerFacts::consumed(message, me, &header.burn_class)?,
+    let decision =
+        crate::space_management::message_envelope(ctx.tx, &record, header).and_then(|envelope| {
+            let facts = match cause {
+                LocalBurn::Own => TriggerFacts::own_copy(message, me, ctx.now, envelope.generation),
+                LocalBurn::Source => TriggerFacts::source_burn(message, me),
+                LocalBurn::Consumed => TriggerFacts::consumed(message, me, &header.burn_class)?,
+            };
+            Ok(copy
+                .evaluate(&envelope, &header.burn_class, ctx.now, facts)?
+                .burn)
+        });
+    // A destination policy conflict must not roll back the original burn
+    // and every other destination in the same authenticated feed.
+    let burn = match decision {
+        Ok(burn) => Some(burn),
+        Err(error) if matches!(cause, LocalBurn::Source) && receive::item_error(&error) => {
+            copy.defer_source_burn();
+            None
+        }
+        Err(error) => return Err(error),
     };
-    let decision = copy.evaluate(&envelope, &header.burn_class, ctx.now, facts)?;
     ctx.tx.put(kind::COPY, &key, &copy)?;
-    match decision.burn {
-        BurnDecision::Delete(_) => {
+    match burn {
+        Some(BurnDecision::Delete(_)) => {
             receive::burn_copy_only(ctx, message.space, message.seq)?;
             Ok(true)
         }
-        BurnDecision::Hide { .. } => {
+        Some(BurnDecision::Hide { .. }) | None => {
             let first = !ctx.tx.exists(PENDING_LOCAL, &key)?;
             ctx.tx.put(PENDING_LOCAL, &key, &message)?;
             Ok(first)
         }
-        BurnDecision::Keep => Ok(false),
+        Some(BurnDecision::Keep) => Ok(false),
     }
 }
 
@@ -833,7 +1000,12 @@ pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
             return Ok(());
         }
         for (key, message) in page {
-            let _ = retention_gate(ctx, message)?;
+            if let Err(error) = retention_gate(ctx, message) {
+                if !receive::item_error(&error) {
+                    return Err(error);
+                }
+                tracing::debug!(outcome=%error.outcome(),"local deletion deferred");
+            }
             after = Some(key);
         }
     }
@@ -1014,6 +1186,12 @@ fn gate(
     if entry.bundled && !explicit {
         return Ok(Gate::Settled(InboxState::InboxOnly));
     }
+    // People may still read what they were asked, and decide.
+    if is_agent(ctx)?
+        && let Some(state) = ask_again(ctx, entry)?
+    {
+        return Ok(Gate::Settled(state));
+    }
     if !explicit {
         if !crate::handling::dispatch_ready(ctx, entry.message)? {
             return Ok(Gate::Settled(InboxState::Pending));
@@ -1041,6 +1219,10 @@ fn gate(
             entry.message.space,
             held.header.statement.request_id,
         )? {
+            return Ok(Gate::Settled(InboxState::Pending));
+        }
+        // Whoever asked may have narrowed it. The copy may still come, and the request has a deadline.
+        if crate::safety::may_be_constrained(ctx, entry.message)? {
             return Ok(Gate::Settled(InboxState::Pending));
         }
     }
@@ -1456,7 +1638,14 @@ fn gate(
     }
     let sender_device = header.sender_device;
     let thread = header.thread;
-    let value = DispatchableMessage::new(validated, gates, handle, recorded)?;
+    let told = match &validated.body().payload {
+        Payload::Result(result) => Some(crate::request::told(ctx, message.space, result)?),
+        _ => None,
+    };
+    let mut value = DispatchableMessage::new(validated, gates, handle, recorded)?;
+    if let Some(status) = told {
+        value.tell(status);
+    }
     crate::handling::dispatch_succeeded(ctx, message)?;
     Ok(Gate::Dispatch(Box::new(Dispatched {
         message,
@@ -1552,8 +1741,12 @@ pub(crate) fn next(
                 continue;
             }
             if let Some(record) = space::find(ctx.tx, entry.message.space)?
-                && record.state != SpaceState::Contradicted
-                && crate::activation::held_off(ctx, &record)?
+                && if record.state == SpaceState::Contradicted {
+                    // It may still return, and then goes on with what waits there.
+                    crate::contradiction::only_behind(ctx.tx, &record)?
+                } else {
+                    crate::activation::held_off(ctx, &record)?
+                }
             {
                 // Past every key of this space.
                 let mut skip = entry.message.space.as_bytes().to_vec();
@@ -1615,11 +1808,16 @@ pub(crate) fn component(
     let mut entry = inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     // An agent reading a message is automation: a warning in the space pauses it
     // (§20), and nothing is consumed meanwhile.
-    let agent = ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human;
-    if agent
+    if is_agent(ctx)?
         && let Some(record) = space::find(ctx.tx, message.space)?
         && (automation_paused(ctx.tx, ctx.now, &record)?
             || crate::andon::on_own_work(ctx, record.space)?.engaged())
+    {
+        return Ok(Err(Outcome::PolicyDenied));
+    }
+    // Nor is anything decided, for a person either, while this device may still return to the space.
+    if let Some(record) = space::find(ctx.tx, message.space)?
+        && crate::contradiction::only_behind(ctx.tx, &record)?
     {
         return Ok(Err(Outcome::PolicyDenied));
     }
@@ -1951,6 +2149,9 @@ pub(crate) fn sealed_view(
         }
         None => SealedBodyView::of(body, reply, reply_meta),
     };
+    if let Payload::Result(result) = &mut view.payload {
+        result.status = crate::request::told(ctx, message.space, result)?;
+    }
     if let Some(held) = receive::message(ctx.tx, message.space, message.seq)?
         && held.header.statement.burn_class.hide_until_floor
     {

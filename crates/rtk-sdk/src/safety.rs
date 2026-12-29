@@ -14,6 +14,7 @@ pub(crate) const CONTROL: &str = "rtk-sdk.safety";
 const TREE: &str = "cancellation-tree";
 const CONSTRAINTS: &str = "request-constraints";
 const INTERRUPT: &str = "cooperative-interrupt";
+const UNKNOWN_CLEANUP: &str = "cancellation-unknown-cleanup";
 const NODE: &str = "cancellation-request";
 const RETIRED: &str = "cancellation-request-retired";
 const CHILD: &str = "cancellation-child";
@@ -111,11 +112,13 @@ fn tree(
     let mut rows = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     while let Some(id) = pending.pop() {
-        if rows.len() >= 65_536 || !seen.insert(id) {
+        if rows.len() >= CancellationTree::MAX_REQUESTS || !seen.insert(id) {
             return Err(Outcome::Malformed.into());
         }
         let (parent, cancellation) = node(ctx.tx, space, id)?;
         rows.push((id, if id == request { None } else { parent }, cancellation));
+        // A cut in shared closure evidence never releases a local executor
+        // from the cancellation of an ancestor it knows (§14.4).
         if descendants {
             pending.extend(
                 ctx.tx
@@ -127,6 +130,72 @@ fn tree(
     }
     Ok(CancellationTree::from_rows(rows)?)
 }
+/// The requester signed a cancellation whose body is unavailable (§14.4).
+/// Keep the execution gate closed without reconstructing cleanup or reasons.
+pub(crate) fn stop_known(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
+    if crate::request::load(ctx.tx, space, request)?.is_none()
+        && !ctx
+            .tx
+            .exists(HEADER_INDEX, &crate::request::key(space, request))?
+    {
+        return Ok(());
+    }
+    let mut known = tree(ctx, space, request, true)?;
+    if known.cancellation(request).is_none() {
+        known.cancel(request, Ok(()))?;
+        ctx.tx
+            .put(UNKNOWN_CLEANUP, &crate::request::key(space, request), &())?;
+        store_tree(ctx, space, &known)?;
+    }
+    Ok(())
+}
+
+/// A sequenced cancellation with no executor, or the later release of
+/// that executor, establishes a stop. Never invent completion of cleanup
+/// whose plan is unavailable or has steps still outstanding (§14.4).
+fn stop_unclaimed(
+    cancellation: &mut rtk_delivery::Cancellation,
+    at: Timestamp,
+    known: bool,
+) -> Result<()> {
+    use rtk_delivery::CancellationState;
+    if cancellation.state() == CancellationState::Requested {
+        cancellation.acknowledge()?;
+    }
+    if cancellation.state() == CancellationState::Acknowledged {
+        cancellation.stop()?;
+        if known
+            && let Err(error) = cancellation.cleanup(at)
+            && !matches!(error.outcome(), Outcome::PolicyDenied | Outcome::TimedOut)
+        {
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
+/// The holder declined after the cancellation or its lease ended before
+/// another cancellation was sequenced. Preserve any declared cleanup.
+pub(crate) fn released(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    at: Timestamp,
+) -> Result<()> {
+    let key = crate::request::key(space, request);
+    if !ctx.tx.exists(NODE, &key)? && !ctx.tx.exists(RETIRED, &key)? {
+        return Ok(());
+    }
+    let mut known = tree(ctx, space, request, false)?;
+    if let Some(cancel) = known.cancellation_mut(request)
+        && crate::effect::unresolved_attempts(ctx, space, request)?.is_empty()
+    {
+        stop_unclaimed(cancel, at, !ctx.tx.exists(UNKNOWN_CLEANUP, &key)?)?;
+        store_tree(ctx, space, &known)?;
+    }
+    Ok(())
+}
+
 fn store_tree(ctx: &Ctx<'_>, space: SpaceId, tree: &CancellationTree) -> Result<()> {
     for (id, _, cancellation) in tree.rows() {
         let old = node(ctx.tx, space, id)?;
@@ -272,21 +341,63 @@ pub(crate) fn header_record(
     Ok(crate::receive::message(ctx.tx, space, reference.seq)?
         .filter(|m| m.reference() == reference))
 }
+/// A request as whoever asked for it signed it, wherever this device keeps it.
+struct Asked {
+    message: MessageRef,
+    header: rtk_proto::SignedHeader,
+    requester: PrincipalId,
+}
+/// `request`, first by its own record: one from a stale bundle has no entry in the index, and the
+/// message of one that burned may be compacted.
+fn asked(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Asked>> {
+    if let Some(held) = crate::request::load(ctx.tx, space, request)? {
+        return Ok(Some(Asked {
+            message: held.message(),
+            requester: held.requester,
+            header: held.header,
+        }));
+    }
+    Ok(header_record(ctx, space, request)?.map(|held| Asked {
+        message: held.reference(),
+        requester: held.sender,
+        header: held.header,
+    }))
+}
+/// The request in `message` and those it comes from, as far as they are known here, and whether that is
+/// all of them.
+fn lineage(ctx: &Ctx<'_>, message: MessageRef) -> Result<(Vec<Asked>, bool)> {
+    let mut known = Vec::new();
+    let mut current =
+        crate::receive::message(ctx.tx, message.space, message.seq)?.map(|held| Asked {
+            message: held.reference(),
+            requester: held.sender,
+            header: held.header,
+        });
+    for _ in 0..=crate::receive::MAX_HOPS {
+        let Some(held) = current else {
+            return Ok((known, false));
+        };
+        let parent = held.header.statement.parent_request;
+        known.push(held);
+        let Some(parent) = parent else {
+            return Ok((known, true));
+        };
+        current = asked(ctx, message.space, parent)?;
+    }
+    Ok((known, false))
+}
 pub(crate) fn parent_ancestry(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
 ) -> Result<Option<rtk_delivery::ParentAncestry>> {
-    let header = if let Some(held) = crate::request::load(ctx.tx, space, request)? {
-        Some(held.header)
-    } else {
-        header_record(ctx, space, request)?.map(|m| m.header)
-    };
-    Ok(header.map(|h| rtk_delivery::ParentAncestry {
-        request,
-        digest: h.statement.ancestry_digest,
-        hop_count: h.statement.hop_count,
-    }))
+    Ok(
+        asked(ctx, space, request)?.map(|held| rtk_delivery::ParentAncestry {
+            request,
+            digest: held.header.statement.ancestry_digest,
+            hop_count: held.header.statement.hop_count,
+        }),
+    )
 }
 /// Walk authenticated request parents at every boundary so a later restriction also applies to existing descendants (§14.9).
 pub(crate) fn constraints(
@@ -300,21 +411,46 @@ pub(crate) fn constraints(
         let Some(id) = current else {
             return Ok(result);
         };
-        let parent = if let Some(held) = crate::request::load(ctx.tx, space, id)? {
-            held.header.statement.parent_request
-        } else if let Some(held) = header_record(ctx, space, id)? {
-            held.header.statement.parent_request
-        } else {
-            return Err(Outcome::DependencyMissing.into());
-        };
+        let held = asked(ctx, space, id)?.ok_or(Outcome::DependencyMissing)?;
         let own: InheritedConstraints = ctx
             .tx
             .get(CONSTRAINTS, &crate::request::key(space, id))?
             .unwrap_or_default();
         result = result.attenuate(own.as_set().iter().cloned());
-        current = parent;
+        current = held.header.statement.parent_request;
     }
     Err(Outcome::PolicyDenied.into())
+}
+/// Whether somebody who asked for the request in `message`, or for one it comes from, may have narrowed
+/// it without this device having read that. Who asked for one that is not known here, nobody can say.
+pub(crate) fn may_be_constrained(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let (known, whole) = lineage(ctx, message)?;
+    for held in known {
+        let (requester, given) = (held.requester, held.message.seq);
+        if crate::missed::may_have_taken_back(ctx.tx, message.space, requester, given)? {
+            return Ok(true);
+        }
+    }
+    Ok(!whole && crate::missed::lacks_a_withdrawal(ctx.tx, message.space)?)
+}
+/// Whether the request in `message`, or one it comes from, was asked before something this device may
+/// have missed for good when it was let in again. Then it may have been restricted or withdrawn, no copy
+/// will say so, and it has to be asked again ([`crate::missed`]). One that comes from a request not known
+/// here may be as old as any.
+pub(crate) fn asked_before(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    if !crate::missed::asks_anew(ctx.tx, message.space)? {
+        return Ok(false);
+    }
+    let (known, whole) = lineage(ctx, message)?;
+    if !whole || crate::missed::asked_before(ctx.tx, message.space, message.seq)? {
+        return Ok(true);
+    }
+    for held in known {
+        if crate::missed::asked_before(ctx.tx, message.space, held.message.seq)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
     if crate::request::load(ctx.tx, space, request)?.is_some()
@@ -326,6 +462,13 @@ pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Res
     }
     Ok(())
 }
+pub(crate) fn cancelled(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<bool> {
+    Ok(node(tx, space, request)?.1.is_some())
+}
 pub(crate) fn boundary_for_result(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
@@ -336,14 +479,15 @@ pub(crate) fn boundary_for_result(
     tree.check_boundary(request)?;
     Ok(())
 }
-fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: PrincipalId) -> Result<()> {
-    let requester = if let Some(held) = crate::request::load(ctx.tx, space, request)? {
-        held.requester
-    } else {
-        header_record(ctx, space, request)?
-            .ok_or(SdkError::Outcome(Outcome::NotFound))?
-            .sender
-    };
+fn requester(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    sender: PrincipalId,
+) -> Result<bool> {
+    let requester = asked(ctx, space, request)?
+        .ok_or(Outcome::NotFound)?
+        .requester;
     if requester != sender
         && !crate::space::load(ctx.tx, space)?
             .policy
@@ -351,7 +495,7 @@ fn requester(ctx: &Ctx<'_>, space: SpaceId, request: RequestId, sender: Principa
     {
         return Err(Outcome::PolicyDenied.into());
     }
-    Ok(())
+    Ok(requester == sender)
 }
 fn holder(
     ctx: &Ctx<'_>,
@@ -363,8 +507,8 @@ fn holder(
     at: Timestamp,
 ) -> Result<()> {
     let held = crate::request::require(ctx.tx, space, request)?;
-    if held.claim.is_none() && generation == Generation(0) {
-        return requester(ctx, space, request, sender);
+    if held.claim.is_none_or(|claim| claim.expires() <= at) && generation == Generation(0) {
+        return requester(ctx, space, request, sender).map(drop);
     }
     if held.claim.is_none_or(|claim| {
         claim.device != device || claim.generation != generation || claim.expires() <= at
@@ -404,7 +548,7 @@ pub(crate) fn apply(
             cleanup,
             reason,
         } => {
-            requester(ctx, space, request, sender)?;
+            let by_requester = requester(ctx, space, request, sender)?;
             if reason.trim().is_empty()
                 || reason.len() > 4096
                 || cleanup.len() > 1024
@@ -425,26 +569,18 @@ pub(crate) fn apply(
                 let Some(held) = crate::request::load(ctx.tx, space, id)? else {
                     continue;
                 };
-                if held.claim.is_some()
+                if held.claim.is_some_and(|claim| claim.expires() > at)
                     || !crate::effect::unresolved_attempts(ctx, space, id)?.is_empty()
                 {
                     continue;
                 }
                 let cancellation = tree.cancellation_mut(id).ok_or(Outcome::NotFound)?;
-                if cancellation.state() == rtk_delivery::CancellationState::Requested {
-                    cancellation.acknowledge()?;
-                    cancellation.stop()?;
-                    // With no executor and no cleanup, the four states can complete in
-                    // this same sequenced transaction. Real cleanup remains reportable.
-                    match cancellation.cleanup(at) {
-                        Ok(()) => {}
-                        Err(error)
-                            if matches!(
-                                error.outcome(),
-                                Outcome::PolicyDenied | Outcome::TimedOut
-                            ) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                stop_unclaimed(cancellation, at, true)?;
+                // For a requester's cancellation, request_close follows only
+                // the child edges shared by all members. An administrator's
+                // cancellation is local to holders of this sealed control.
+                if id != request && by_requester {
+                    continue;
                 }
                 let mut lifecycle = crate::request_lifecycle::load(ctx, &held)?;
                 if lifecycle.state() == rtk_delivery::RequestState::Submitted {
@@ -657,30 +793,37 @@ impl Endpoint {
             );
             // The header states the change, so that the sequencer burns what the request's
             // closure burns (§8.4). A claimed request is cancelled once its holder stopped.
+            let me = ctx.principal()?;
             let cancelled = match command {
                 Command::Stopped {
                     request,
                     generation,
-                } => Some((request, generation)),
+                } => Some((request, rtk_proto::StateChange::Cancel, generation)),
                 Command::Cancel { request, .. } => crate::request::load(ctx.tx, space, request)?
-                    .filter(|held| {
-                        held.claim.is_none()
-                            && held.result.is_none()
-                            && held.header.statement.sender_device == ctx.inner.device
-                    })
-                    .map(|_| (request, rtk_types::Generation(0))),
+                    .filter(|held| held.requester == me)
+                    .map(|held| {
+                        (
+                            request,
+                            if held.claim.is_none() && held.result.is_none() {
+                                rtk_proto::StateChange::Cancel
+                            } else {
+                                rtk_proto::StateChange::CancelDescendants
+                            },
+                            rtk_types::Generation(0),
+                        )
+                    }),
                 _ => None,
             };
-            if let Some((request, generation)) = cancelled {
+            if let Some((request, change, generation)) = cancelled {
                 compose.request = Some(crate::outbox::RequestHeader {
                     request_id: request,
                     parent: None,
-                    op_class: rtk_types::OpClass::Inform,
+                    op_class: rtk_types::OpClass::Control,
                     effect_class: None,
                     capability: None,
                     effect_key: None,
                 });
-                compose.state_change = Some((rtk_proto::StateChange::Cancel, generation));
+                compose.state_change = Some((change, generation));
             }
             crate::outbox::queue(ctx, compose)
         })
@@ -692,10 +835,12 @@ impl Endpoint {
         request: RequestId,
     ) -> Result<Option<SafetyView>> {
         self.run(move |ctx| {
-            Ok(tree(ctx, space, request, false)?
-                .cancellation(request)
-                .cloned()
-                .map(SafetyView::Cancellation))
+            let tree = tree(ctx, space, request, false)?;
+            let Some(mut cancellation) = tree.cancellation(request).cloned() else {
+                return Ok(None);
+            };
+            cancellation.local_generation = crate::monetary::generation_stop(ctx, space, request)?;
+            Ok(Some(SafetyView::Cancellation(cancellation)))
         })
         .await
     }

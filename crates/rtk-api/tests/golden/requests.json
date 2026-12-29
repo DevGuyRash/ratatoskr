@@ -846,6 +846,7 @@
   },
   "quorum.arrange": {
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "private": true,
     "quorum": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "target": {
       "kind": "message",
@@ -1290,6 +1291,11 @@
     "limit": 1,
     "register": "",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "state.list": {
+    "space": null,
+    "cursor": null,
+    "limit": 1
   },
   "state.read": {
     "after": null,

@@ -45,7 +45,8 @@ pub(crate) async fn relay(
 }
 
 fn check_budget() -> std::time::Duration {
-    crate::supervisor::RestartPolicy::default().call_timeout
+    // Standing and journal lookups do not wait for a custodian exchange.
+    std::time::Duration::from_secs(10)
 }
 
 async fn bounded_call(call: impl Future<Output = DaemonResult<Secret>>) -> DaemonResult<Secret> {
@@ -249,7 +250,7 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
         &self,
         principal: PrincipalId,
         device: rtk_types::DeviceId,
-    ) -> Pending<'_, BrokerResult<bool>> {
+    ) -> Pending<'_, BrokerResult<Option<bool>>> {
         Box::pin(async move {
             let mut request = Zeroizing::new(vec![STANDING]);
             request.extend(rtk_codec::to_vec(&(principal, device))?);
@@ -259,10 +260,9 @@ impl rtk_broker::DeviceCodeService for DeviceCodeService {
                 .await
                 .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
             match protocol::decode_reply(&body) {
-                Ok((AuthorityResponse::Done, None)) => Ok(true),
-                Err(e) if matches!(e.outcome, Outcome::NotAdmitted | Outcome::NotFound) => {
-                    Ok(false)
-                }
+                Ok((AuthorityResponse::Done, None)) => Ok(Some(true)),
+                Err(e) if e.outcome == Outcome::NotAdmitted => Ok(Some(false)),
+                Err(e) if e.outcome == Outcome::NotFound => Ok(None),
                 Err(e) => Err(BrokerError::from_outcome(&e)),
                 _ => Err(BrokerError::refused(Outcome::Malformed)),
             }
@@ -592,6 +592,6 @@ mod tests {
                 .send(protocol::reply_frame(&done, None).unwrap())
                 .is_ok()
         );
-        assert!(again.await.unwrap());
+        assert_eq!(again.await.unwrap(), Some(true));
     }
 }

@@ -1632,6 +1632,7 @@ fn a_disputed_return_needs_the_sequencers_evidence_for_this_device_space_and_tim
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
         readmitted: None,
+        claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),
         generation: Generation(3),
@@ -1697,6 +1698,7 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
         readmitted: None,
+        claim_exhausted: false,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),
         generation: Generation(3),
@@ -1740,6 +1742,24 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
         ContradictionEvidence::broker_sequences(&left, &redated, &broker.verifying_key()).is_ok(),
         "another time for the same header is another history"
     );
+    for (says, change) in [
+        (
+            "that this Add lets a device back in",
+            (|item: &mut DeliveryAnnotation| item.readmitted = Some(device(11).device))
+                as fn(&mut DeliveryAnnotation),
+        ),
+        ("that nobody is left to claim the request", |item| {
+            item.claim_exhausted = true
+        }),
+    ] {
+        let mut other = left.statement.clone();
+        change(&mut other);
+        let other = Signed::sign(other, &broker).unwrap();
+        assert!(
+            ContradictionEvidence::broker_sequences(&left, &other, &broker.verifying_key()).is_ok(),
+            "only one of the two says {says}"
+        );
+    }
     let mut forged = right.clone();
     forged.statement.seq = Seq(4);
     assert!(

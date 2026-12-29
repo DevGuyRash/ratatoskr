@@ -86,6 +86,7 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::DeviceRevoke, Request::DeviceRevoke(input)) => {
+            context.require_secret_owner().await?;
             let made = endpoint
                 .secrets_made_on(input.device)
                 .await

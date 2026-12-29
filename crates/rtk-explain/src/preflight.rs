@@ -149,7 +149,7 @@ pub struct PolicySnapshot {
     pub labels: LabelSnapshot,
     pub combinations: ConfigFacts,
     pub bounds: Bounds,
-    pub unmet_conditions: BTreeMap<String, BTreeSet<rtk_labels::ConditionId>>,
+    pub observations: rtk_labels::guarantees::Observations,
     pub approvals: ApprovalBook,
     pub projections: rtk_policy::ProjectionStore,
     pub claims: BTreeMap<rtk_types::RequestId, rtk_delivery::ClaimCoordinator>,
@@ -340,6 +340,7 @@ pub struct EffectReport {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct PreflightReport {
+    pub conditions: rtk_labels::guarantees::GuaranteeStates,
     pub snapshot_id: SnapshotId,
     pub at: Timestamp,
     pub source: SnapshotSource,
@@ -536,7 +537,23 @@ pub fn evaluate_operation(
     bounds
         .violated
         .extend(labels.decision.unavailable_bounds.iter().copied());
-    let unavailable_guarantees = evaluate_bounds(&bounds, &snapshot.unmet_conditions);
+    let mut observed = snapshot.observations.clone();
+    for parameter in bounds.violated {
+        observed.parameters.insert(parameter, false);
+    }
+    let mut conditions = BTreeMap::new();
+    let mut unavailable_guarantees = Vec::new();
+    for entry in rtk_labels::guarantees::catalog() {
+        match observed.view(entry.id, None) {
+            Ok(view) => {
+                conditions.insert(entry.id.to_owned(), view.states());
+                if view.failed_bound().is_some() {
+                    unavailable_guarantees.push(Ok(view));
+                }
+            }
+            Err(error) => unavailable_guarantees.push(Err(error.outcome())),
+        }
+    }
     let mut decision = authority.clone();
     for recipient in &recipients {
         decision.include(&recipient.decision);
@@ -592,6 +609,7 @@ pub fn evaluate_operation(
         secret,
         template,
         combinations,
+        conditions,
         unavailable_guarantees,
     }
 }

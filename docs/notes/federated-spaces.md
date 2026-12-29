@@ -4,7 +4,7 @@
 
 ## How it works
 
-Each device talks to its own broker and to no other. A space is sequenced by the broker of the org it was made in. The other org's broker hands its members' requests over the peer link and hands the answers back. It cannot sign in the sequencer's place, and an endpoint checks every item of the space under the sequencer's key.
+Each device keeps its authenticated session at its own broker. It can fetch a public ticket box or log proof from a partner. A space is sequenced by the broker of the org it was made in. The other org's broker hands its members' requests over the peer link and hands the answers back. It cannot sign in the sequencer's place, and an endpoint checks every item of the space under the sequencer's key.
 
 1. **An invitation crosses.** The inviter's broker hands each step to the broker that homes the recipient's org (`introduction.across`). That broker keeps the introduction like any other, with its own limits and refusals. The recipient answers at the own broker.
 2. **The recipient joins.** The invitation names the sequencer and is signed by the inviting device. The endpoint takes the key of that broker from its own list of partners. A broker the list does not name is refused as `not-admitted` before anybody is asked.
@@ -41,13 +41,14 @@ Not chosen: each person comparing a partner's fingerprint, which would make ever
 
 Both servers peer, and both organizations install each other's connection file in their list. A broker trusts a peer only with a witnessed head of each of its orgs' logs that is less than an hour old. It reads those heads itself from the address in the `kt` file (`LogSource`), every ten minutes. Without an address somebody has to bring them, and the broker does not start with an old one.
 
+The partner list confirmation, invitation from a foreign sequencer and space label explain the route (§18.7). The sequencer sees membership and timing for the whole space. Both servers see headers for traffic they handle and the space, device, cursor positions, revocation identifiers and timing of feed queries. These queries carry no secret values. The label links to each operator's statement.
+
 ## What is left
 
 - **Introductions reach only a direct peer.** A space works through a forwarding broker, an invitation does not: the forwarding broker knows no such recipient.
-- **A link made at another org's server is refused** with `target-mismatch` (`rtkd-core/src/ops/link.rs`).
+- A guest ticket must come from the local server or exactly one installed partner. A different origin is refused with `target-mismatch`. [How guest tickets cross the peer link](join-links.md#guest-tickets-between-partners).
 - **The directory lists what the own broker serves.** Somebody who knows a space at a partner can ask to join it.
 - **A partner that changes its broker's key** ends the spaces joined under the old one. They stay readable.
 - **The list counts from the start of a session.** A partner taken off it while a session runs is followed until the next one.
 - **A space has people of two orgs at most.** A member can check the people of a third org only if its own administrator lists that org too, and whoever invites them cannot know. The invitation is refused with `capability-absent`.
-- **Nobody is told at the consent** that another organization's server runs the space and sees its metadata (§18.7).
 - **Offline bundles between members of two orgs** carry the head of the sender's own log, which the receiver compares with that of its own. Nobody has tried what comes of it.

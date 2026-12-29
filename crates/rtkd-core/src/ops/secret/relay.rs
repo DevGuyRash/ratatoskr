@@ -2,9 +2,6 @@
 //! secret" and the S2 sequence). The endpoint establishes who the recipient is and what it
 //! accepts, builds the narrowed policy, and carries the reservation of a sequenced budget; the
 //! relaying custodian decides, moves the uses and seals. No value passes through here.
-//!
-//! Closed in this version ([`crate::secret_sharing::onward`]): a recipient judges by the creator's
-//! own message whether a secret still stands, and takes in no relayed one.
 use super::*;
 use crate::secret_state::Usable;
 use rtk_custodian::protocol::{
@@ -19,6 +16,15 @@ const ACCEPTANCE: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn denied(reason: &'static str) -> Error {
     Error::refused(Outcome::PolicyDenied, reason)
+}
+
+fn check_target_evidence(apart: bool, target: &RelayTarget) -> Result<()> {
+    if apart && matches!(target, RelayTarget::Role { .. }) {
+        return Err(Error::absent(
+            "This custodian cannot verify a role membership. Ask the giver to name the recipient explicitly in the relay policy, then relay to that principal.",
+        ));
+    }
+    Ok(())
 }
 
 /// The recipient, and the policy's target that permits it: a named principal by name or by a role
@@ -47,6 +53,9 @@ async fn target(
             return Err(denied("secret relay target"));
         }
         RelayTarget::Principal(principal) => {
+            if policy.relayable_to(to) {
+                return Ok((*principal, to.clone()));
+            }
             for permitted in policy.relay.iter().flat_map(|relay| &relay.targets) {
                 if policy.relayable_to(permitted) && holders(permitted).await?.contains(principal) {
                     return Ok((*principal, permitted.clone()));
@@ -69,47 +78,40 @@ async fn target(
 /// Keep of `child` what `narrowing` also allows (§7.11: "the original policy intersected with any
 /// narrowing the relayer adds").
 fn narrow(child: &mut UsePolicy, narrowing: &rtk_api::dto::SecretPolicyInput) -> Result<()> {
-    use rtk_api::dto::SecretDestination;
-    let bound = narrowing
-        .bound_uses
-        .iter()
-        .map(bound_clause)
-        .collect::<Result<Vec<_>>>()?;
-    let veiled = narrowing
-        .veiled_uses
-        .iter()
-        .enumerate()
-        .map(|(index, input)| veiled_clause(index, input))
-        .collect::<Result<Vec<_>>>()?;
-    child.uses.retain(|clause| match &clause.form {
-        UseForm::Bound { .. } => bound.iter().any(|named| named.name == clause.name),
-        UseForm::Contained { .. } => narrowing.contained_uses.iter().any(|input| {
-            matches!((&clause.destination, &input.destination),
-                (Destination::Origin { origin, .. }, SecretDestination::Origin { origin: named, .. })
-                    if origin == named)
-        }),
-        UseForm::Veiled { .. } | UseForm::VeiledAt { .. } => veiled
-            .iter()
-            .any(|named| named.form == clause.form && named.destination == clause.destination),
+    let requested = use_clauses(narrowing, None)?;
+    // Only identical routes intersect. In particular, an HTTP origin
+    // alone is not a match for a different method, path or placement.
+    child.uses.retain(|clause| {
+        requested.iter().any(|r| {
+            r.form == clause.form && r.destination == clause.destination && r.twin == clause.twin
+        })
     });
-    if child.uses.is_empty() {
-        return Err(denied("the narrowing leaves no use"));
+    if child.uses.is_empty() || (narrowing.high_value && !child.high_value) {
+        return Err(denied("the narrowing cannot be represented"));
     }
-    for named in bound {
-        let clause = child
-            .uses
-            .iter_mut()
-            .find(|clause| clause.name == named.name)
-            .ok_or_else(|| denied("the narrowing names a use the policy does not allow"))?;
-        for (name, rule) in &mut clause.parameters {
-            if let Some(also) = named.parameters.get(name) {
+    for clause in &mut child.uses {
+        for named in requested.iter().filter(|r| {
+            r.form == clause.form && r.destination == clause.destination && r.twin == clause.twin
+        }) {
+            for (name, also) in &named.parameters {
+                let rule = clause
+                    .parameters
+                    .get_mut(name)
+                    .ok_or_else(|| denied("unknown narrowed parameter"))?;
                 *rule = rule
                     .intersection(also)
                     .ok_or_else(|| denied("the narrowing leaves a parameter no value"))?;
             }
+            clause.charged |= named.charged;
+            clause.rate = match (clause.rate, named.rate) {
+                (Some(a), Some(b)) if a.per == b.per => Some(Rate {
+                    count: a.count.min(b.count),
+                    per: a.per,
+                }),
+                (Some(_), Some(_)) => return Err(denied("incompatible rate windows")),
+                (a, b) => a.or(b),
+            };
         }
-        clause.charged |= named.charged;
-        clause.rate = named.rate.or(clause.rate);
     }
     child.expires = child.expires.min(narrowing.expiry);
     child.require_charged |= narrowing.require_charged;
@@ -118,7 +120,16 @@ fn narrow(child: &mut UsePolicy, narrowing: &rtk_api::dto::SecretPolicyInput) ->
         (Some(parent), Some(also)) => Some(parent.min(also)),
         (parent, also) => parent.or(also),
     };
-    if matches!(narrowing.reveal, rtk_api::dto::SecretRevealPolicy::Never) {
+    if !matches!(
+        (child.reveal, narrowing.reveal),
+        (
+            Reveal::Controller,
+            rtk_api::dto::SecretRevealPolicy::Controller
+        ) | (
+            Reveal::HumanRecipient,
+            rtk_api::dto::SecretRevealPolicy::HumanRecipient
+        )
+    ) {
         child.reveal = Reveal::Never;
     }
     child.relay = child.relay.take().and_then(|relay| {
@@ -147,12 +158,28 @@ fn child(
     let mut child = parent.clone();
     child.depth = parent.depth.saturating_add(1);
     child.recipients = vec![Recipient {
+        device: Some(recipient.device),
         principal: recipient.principal,
         agent: recipient.agent,
         custodian: recipient.custodian_key.into(),
     }];
     if let Some(narrowing) = &input.narrowing {
         narrow(&mut child, narrowing)?;
+        use rtk_api::dto::SecretBudgetInput;
+        let ceiling = match &narrowing.budget {
+            SecretBudgetInput::None {} => None,
+            SecretBudgetInput::Sequenced { uses } => Some(*uses),
+            SecretBudgetInput::Partitioned { uses, slices } => {
+                let slice = slices
+                    .iter()
+                    .find(|s| s.recipient == recipient.principal)
+                    .ok_or_else(|| denied("no slice for the relay recipient"))?;
+                Some((*uses).min(slice.size))
+            }
+        };
+        if ceiling.is_some_and(|cap| input.uses.is_none_or(|n| u64::from(n) > cap)) {
+            return Err(denied("transfer exceeds the narrowing"));
+        }
     }
     // A policy at its last hop names nobody further.
     child.relay = child
@@ -306,14 +333,48 @@ pub(super) async fn relay(
     input: rtk_api::dto::RelayInput,
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
-    crate::secret_sharing::onward()?;
     let endpoint = context.endpoint()?;
+    let peer = peer(&context)?;
+    check_target_evidence(peer.stands_apart(), &input.to)?;
     let (me, sdk) = (endpoint.principal(), endpoint.endpoint());
     // One relay of a secret at a time, across the calls that build and send it.
     let _write = crate::secret_state::lock(input.handle).await;
     let held = Usable::load(&context.state_dir, input.handle, me, sdk).await?;
     let client = endpoint.sequencer().await?;
-    client.refresh_authority().await.map_err(domain)?;
+    let intent =
+        rtk_proto::tagged_digest("ratatoskr.secret.relay-input", &input).map_err(domain)?;
+    match peer
+        .gate(GateCall::RelayCopy {
+            principal: me,
+            lookup: rtk_custodian::protocol::RelayLookup::Request(input.request_id),
+        })
+        .await?
+    {
+        GateAnswer::RelayCopy(Some(copy)) => {
+            if copy.intent != intent {
+                return Err(denied("relay request changed"));
+            }
+            let id = rtk_sdk::secret_driver::queue_copy(sdk, held.space, &copy)
+                .await
+                .map_err(domain)?
+                .ok_or_else(|| denied("relay ended"))?;
+            client.wait_accepted(id, ACCEPTANCE).await.map_err(domain)?;
+            let message = sdk.sent_ref(id).await.map_err(domain)?;
+            if sdk.relay_refused(message).await.map_err(domain)? {
+                return Err(denied(
+                    "the recipient refused this relay. Transferred uses remain spent because the recipient may still have a usable copy",
+                ));
+            }
+            return crate::api::completed(OperationId::SecretRelay, view(None, &copy.handle)?);
+        }
+        GateAnswer::RelayCopy(None) => {}
+        GateAnswer::Refused(outcome) => return Err(Error::refused(outcome, "relay retry")),
+        _ => return Err(Error::malformed("relay retry")),
+    }
+    client
+        .refresh_secret_authority(held.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
     let state = sdk
         .secret_gate_state(held.space, "secret:share".into())
         .await
@@ -338,17 +399,37 @@ pub(super) async fn relay(
             Some("secret import activation"),
         );
     };
-    let nonce = payload
+    let authority = payload
         .authority
-        .as_ref()
-        .map(|authority| authority.statement.nonce)
+        .clone()
         .ok_or_else(|| Error::malformed("secret policy authority"))?;
     let (principal, permitted) = target(&endpoint, &held.policy, &input.to).await?;
-    let peer = peer(&context)?;
-    peer.releases_to_named_keys()?;
+    check_target_evidence(peer.stands_apart(), &permitted)?;
+    if held.space != held.gift.space {
+        return Err(Error::absent(
+            "A carried copy cannot certify a relay in the original space. Ask the giver to seal directly to the next recipient.",
+        ));
+    }
+    if principal == me
+        || principal == held.policy.creator
+        || held
+            .policy
+            .recipients
+            .iter()
+            .any(|r| r.principal == principal)
+        || authority.statement.onward.is_none()
+    {
+        return Err(denied("secret relay target"));
+    }
+    peer.checks_named_keys()?;
     // The recipient's custodian, class and consent, all before anything is sealed or moved.
-    let [recipient] = &recipients::custodians(&endpoint, held.space, &[principal]).await?[..]
-    else {
+    let [recipient] = &recipients::custodians(
+        &endpoint,
+        held.space,
+        &[principal],
+        &Default::default(),
+    )
+    .await?[..] else {
         return Err(Error::malformed("secret relay recipient"));
     };
     let child = child(&held, recipient, &input)?;
@@ -368,6 +449,7 @@ pub(super) async fn relay(
         }
         _ => return Err(Error::malformed("relaying custodian reply")),
     }
+    crate::secret_reception::carry_feed(&endpoint, peer, input.handle, None).await?;
     // Asked last: a yes holds the recipient to this one relay for as long as it stands, so one
     // that its own custodian would refuse for want of uses does not ask.
     if held.policy.budget.mode == BudgetMode::Partitioned {
@@ -390,16 +472,38 @@ pub(super) async fn relay(
             ));
         }
     }
-    recipients::admit(
+    let burn = sdk
+        .secret_burn(held.space, child.expires)
+        .await
+        .map_err(domain)?;
+    let evidence = recipients::relay_evidence(
+        &endpoint,
+        peer,
         &client,
-        held.space,
         &child,
-        nonce,
-        std::slice::from_ref(recipient),
+        recipient,
+        input.request_id,
+        authority,
     )
     .await?;
+    client
+        .refresh_secret_authority(held.space)
+        .await
+        .map_err(crate::secret_reception::feed_error)?;
+    let state = sdk
+        .secret_gate_state(held.space, "secret:share".into())
+        .await
+        .map_err(domain)?;
+    state.require().map_err(domain)?;
+    sdk.require_secret_standing(held.gift)
+        .await
+        .map_err(domain)?;
+    let info = sdk.space_info(held.space).await.map_err(domain)?;
     let holder = sdk.device_key().to_bytes();
     let call = RelayCall {
+        intent,
+        after: info.cursor,
+        evidence,
         request: RelayRequest {
             handle: input.handle,
             to: permitted.clone(),
@@ -464,14 +568,15 @@ pub(super) async fn relay(
         _ => return Err(Error::malformed("relaying custodian reply")),
     };
     // The uses are gone from this custodian: the message that carries them is durable first.
-    let info = sdk.space_info(held.space).await.map_err(domain)?;
     let handle = relayed.handle.clone();
+    let mut compose = rtk_sdk::Compose::new(
+        held.space,
+        info.main_thread,
+        rtk_proto::Payload::Secret(*relayed),
+    );
+    compose.burn = Some(burn);
     let outbox = sdk
-        .send(rtk_sdk::Compose::new(
-            held.space,
-            info.main_thread,
-            rtk_proto::Payload::Secret(relayed),
-        ))
+        .send_idempotent(compose, input.request_id, intent)
         .await
         .map_err(domain)?;
     post_ledger(sdk, &client, held.space, &ledger).await?;
@@ -479,5 +584,26 @@ pub(super) async fn relay(
         .wait_accepted(outbox, ACCEPTANCE)
         .await
         .map_err(domain)?;
-    crate::api::completed(OperationId::SecretRelay, view(&context.state_dir, &handle)?)
+    crate::api::completed(OperationId::SecretRelay, view(None, &handle)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_installed_service_requires_a_named_permission_before_offering() {
+        let role = RelayTarget::Role {
+            space: rtk_types::SpaceId::from_bytes([1; 16]),
+            role: "operator".into(),
+        };
+        let error = check_target_evidence(true, &role).unwrap_err();
+        assert_eq!(error.outcome(), Outcome::CapabilityAbsent);
+        assert!(error.reason().unwrap().contains("name"));
+        check_target_evidence(false, &role).unwrap();
+        check_target_evidence(
+            true,
+            &RelayTarget::Principal(PrincipalId::from_bytes([2; 16])),
+        )
+        .unwrap();
+    }
 }

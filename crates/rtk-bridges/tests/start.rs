@@ -68,13 +68,7 @@ impl Journey {
         s.adopted().await;
         s.bridge_reads_the_log().await;
         let events = Arc::new(Events::default());
-        let service = Service {
-            bridge: s.bridge.clone(),
-            source: Connection(events.clone()),
-            files: NoFiles,
-            spaces: vec![s.space],
-            pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
-        };
+        let service = Self::service(&s, &events);
         let dir = tempfile::tempdir().unwrap();
         let store = BridgeStore::new(
             rtk_store::EndpointStore::open(dir.path().join("member.db")).unwrap(),
@@ -88,6 +82,25 @@ impl Journey {
             _dir: dir,
         }
     }
+
+    fn service(
+        s: &Scenario,
+        events: &Arc<Events>,
+    ) -> Service<platform::FakeTransport, Connection, NoFiles> {
+        Service {
+            bridge: s.bridge.clone(),
+            source: Connection(events.clone()),
+            files: NoFiles,
+            spaces: vec![s.space],
+            pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+        }
+    }
+    fn restart(mut self) -> Self {
+        self.s.base.restart_bridge();
+        self.service = Self::service(&self.s, &self.events);
+        self
+    }
+
     /// The platform user `user` sends the bridge's account `talk <text>`; one round of the
     /// bridge process follows.
     async fn talks(&self, user: &str, text: &str) -> Round {
@@ -132,7 +145,7 @@ impl Journey {
         let spaces = if cut_off { vec![self.s.space] } else { vec![] };
         self.s.world.held.send_replace(deployment::Held {
             spaces,
-            from_commit: false,
+            ..Default::default()
         });
     }
     /// What the bridge reads of the dialogue in the shared space, once it holds all that Bob sent.
@@ -232,6 +245,45 @@ fn contact(subject: ConsentSubject, decision: ConsentDecision, pki: &sdk::Pki) -
 }
 
 #[test]
+fn asking_again_before_the_daemon_joins_still_says_to_wait() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        j.talks("U-dan", BOB_HANDLE).await;
+        let offered = until(&j.s.bob.endpoint, || async {
+            j.counterpart(&j.s.bob).await.offered.pop()
+        })
+        .await;
+        // Run the bridge alone. Bob has consented but has not consumed the Welcome.
+        until(&j.s.member.endpoint, || async {
+            j.service.round().await;
+            j.read_by_the_bridge()
+                .await
+                .into_iter()
+                .find_map(|word| match word {
+                    Dialogue::PairWelcome {
+                        registration,
+                        space,
+                        ..
+                    } if registration == offered => Some(space),
+                    _ => None,
+                })
+        })
+        .await;
+        assert_eq!(j.told("U-dan").len(), 1);
+        j.talks("U-dan", &format!("{BOB_HANDLE} ")).await;
+        let told = j.told("U-dan");
+        assert_eq!(told.len(), 2);
+        assert!(told[1].ends_with(NOT_IN_YET), "{told:?}");
+        j.joined(&j.s.bob).await;
+        assert_eq!(
+            j.told_in_all("U-dan", 3).await[2],
+            HAS_JOINED.replace("{handle}", BOB_HANDLE)
+        );
+    });
+}
+
+#[test]
 fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart() {
     world::on_large_stack(
         a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_counterpart_world,
@@ -282,6 +334,7 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     // The user hears that once, by the name they gave, also from a bridge that started again.
     j.told_in_all("U-dan", 2).await;
     let joined = HAS_JOINED.replace("{handle}", BOB_HANDLE);
+    let j = j.restart();
     let again = Dialogue::PairJoined {
         registration: report.offered[0],
         space: pair,
@@ -289,6 +342,7 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     rtk_bridges::dialogue::send(&j.s.bob.endpoint, &j.s.b, j.s.space, &again)
         .await
         .unwrap();
+    j.read_by_the_bridge().await;
     for _ in 0..3 {
         j.service.round().await;
     }
@@ -307,7 +361,8 @@ async fn a_platform_user_who_messages_the_bridge_gets_a_bridged_pair_with_the_co
     assert_eq!(j.told("U-dan").len(), 2, "told once, nothing else created");
     assert_eq!(j.counterpart(&j.s.bob).await, Default::default());
     // Asked for once more, Bob is in already: he is not asked again, although his invitation is over.
-    member
+    j.s.member
+        .endpoint
         .end_invitations(pair, j.s.bob.principal)
         .await
         .unwrap();
@@ -331,25 +386,20 @@ fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_noth
 }
 async fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_creates_nothing_world() {
     let _serial = SERIAL.lock().await;
-    let j = Journey::new().await;
-    // Pairing needs a key exchange this build does not have: its exact refusal.
-    let round = j.talks("U-dan", "orbit-piano-lantern").await;
-    let starts = round.attachments[0].starts.as_ref().unwrap();
-    assert_eq!(starts.refused, [Outcome::CapabilityAbsent]);
-    assert_eq!(j.told("U-dan"), [PAIRING_UNAVAILABLE]);
+    let s = Scenario::new().await;
     // Someone the bridge knows by handle who is not a member of this space can be reached
     // through it no more than a handle nobody holds: all three read the same to the user.
-    let dave =
-        j.s.world
-            .member(
-                9205,
-                rtk_proto::PrincipalKind::Human,
-                rtk_types::KeyCustody::PrincipalHeld,
-            )
-            .await;
+    let dave = s
+        .world
+        .member(
+            9205,
+            rtk_proto::PrincipalKind::Human,
+            rtk_types::KeyCustody::PrincipalHeld,
+        )
+        .await;
     let mut facts = dave.facts.clone();
     facts.kt.push(
-        j.s.world.pki.kt_handle(
+        s.world.pki.kt_handle(
             dave.endpoint
                 .identity()
                 .await
@@ -359,7 +409,13 @@ async fn a_pairing_code_or_a_handle_that_cannot_be_reached_is_told_so_and_create
             "dave@test.example",
         ),
     );
-    j.s.member.endpoint.record_principal(facts).await.unwrap();
+    s.member.endpoint.record_principal(facts).await.unwrap();
+    let j = Journey::on(s).await;
+    // Pairing needs a key exchange this build does not have: its exact refusal.
+    let round = j.talks("U-dan", "orbit-piano-lantern").await;
+    let starts = round.attachments[0].starts.as_ref().unwrap();
+    assert_eq!(starts.refused, [Outcome::CapabilityAbsent]);
+    assert_eq!(j.told("U-dan"), [PAIRING_UNAVAILABLE]);
     for (index, handle) in [
         "nobody@test.example",
         "bob@elsewhere.example",
@@ -650,13 +706,253 @@ async fn whose_name_world() {
 
     // The bridge was away. What it says of somebody who exists and of nobody is the same.
     s.pass_time(&clock, DurationMs::from_hours(2)).await;
-    for handle in [CAROL_HANDLE, "nobody@test.example"] {
+    for handle in [CAROL_HANDLE, "nobody@test.example", "bob@elsewhere.example"] {
         assert_eq!(told(handle).await, NOT_KNOWN_YET);
     }
+    s.bridge_reads_the_log().await;
     // A name of another organization is nobody's here, whatever the log says.
     assert_eq!(told("bob@elsewhere.example").await, UNREACHABLE);
-    s.bridge_reads_the_log().await;
     assert_eq!(told("nobody@test.example").await, UNREACHABLE);
+}
+
+/// Somebody is found by the name they were just given, although the bridge had read the log's word of
+/// them only a moment before that.
+#[test]
+fn a_name_given_after_the_bridge_read_the_log_leads_to_whoever_has_it() {
+    world::on_large_stack(|| found_by_a_new_name(true));
+}
+#[test]
+fn a_name_given_before_the_bridge_read_the_log_leads_to_whoever_has_it() {
+    world::on_large_stack(|| found_by_a_new_name(false));
+}
+async fn found_by_a_new_name(read_before: bool) {
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+    let j = Journey::on(s).await;
+    let s = &j.s;
+    let carol = s.carol.endpoint.identity().await.unwrap();
+    let carol = carol.certificate.statement;
+    let named = || {
+        let active = rtk_kt::HandleStatus::Active;
+        s.world.pki.kt_named(carol, "new@test.example", active)
+    };
+    s.pass_time(&clock, DurationMs::from_mins(31)).await;
+    if read_before {
+        s.bridge_reads_the_log().await;
+        named();
+    } else {
+        named();
+        s.bridge_reads_the_log().await;
+    }
+    s.pass_time(&clock, DurationMs::from_mins(2)).await;
+    s.bridge_watches_the_log().await;
+    s.bridge_reads_the_log().await;
+    j.talks("U-dan", "new@test.example").await;
+    let told = j.told("U-dan");
+    assert!(told[0].contains(NOT_IN_YET), "{told:?}");
+}
+
+/// What the others pass on of a newcomer was read when they read it, however late it arrives.
+#[test]
+fn an_entry_passed_on_from_before_the_name_does_not_count_as_the_newest() {
+    world::on_large_stack(passed_on_world);
+}
+async fn passed_on_world() {
+    let _serial = SERIAL.lock().await;
+    let j = Journey::new().await;
+    let s = &j.s;
+    let late = s.enrolls_late(9206).await;
+    let own = late.endpoint.identity().await.unwrap();
+    let active = rtk_kt::HandleStatus::Active;
+    let own = own.certificate.statement;
+    s.world.pki.kt_named(own, "late@test.example", active);
+    s.bridge_watches_the_log().await;
+    // Only now does the bridge meet them, by an entry from before the name.
+    s.admits(&s.alice, s.space, &late, &[]).await;
+    world::acknowledge_pending(&s.alice, s.space).await;
+    sdk::eventually(&s.member.endpoint, || async {
+        let info = s.member.endpoint.space_info(s.space).await.unwrap();
+        info.members.len() == 5
+    })
+    .await;
+    j.talks("U-dan", "late@test.example").await;
+    assert_eq!(j.told("U-dan"), [NOT_KNOWN_YET]);
+    s.bridge_reads_the_log().await;
+    j.talks("U-dan", "late@test.example ").await;
+    let told = j.told("U-dan");
+    assert!(told[1].contains(NOT_IN_YET), "{told:?}");
+}
+
+/// When the log has grown, the bridge does not know whose a name is until it has read it again. It
+/// says so in the same words to whoever asks for somebody it knows to be out of reach.
+#[test]
+fn a_grown_log_tells_nobody_which_names_exist() {
+    world::on_large_stack(grown_log_world);
+}
+async fn grown_log_world() {
+    use rtk_kt::HandleStatus::{Active, Retired};
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+    let j = Journey::on(s).await;
+    let (s, pki) = (&j.s, &j.s.world.pki);
+    let certificate = async |who: &sdk::Member| {
+        let own = who.endpoint.identity().await.unwrap();
+        own.certificate.statement
+    };
+    let (alice, bob, carol) = (
+        certificate(&s.alice).await,
+        certificate(&s.bob).await,
+        certificate(&s.carol).await,
+    );
+    let deny = contact(ConsentSubject::ViaBridge, ConsentDecision::Deny, pki);
+    also(&s.bob, deny).await;
+    j.talks("U-eve", BOB_HANDLE).await;
+    until(&s.member.endpoint, || async {
+        j.counterpart(&s.bob).await;
+        j.service.round().await;
+        let told = j.told("U-eve");
+        (told.last().unwrap() == UNREACHABLE).then_some(())
+    })
+    .await;
+    // The same words of the same user would be the same event, which counts once.
+    let blanks = std::cell::Cell::new(0);
+    let told = async |handle: &str| {
+        blanks.set(blanks.get() + 1);
+        let asked = format!("{handle}{}", " ".repeat(blanks.get()));
+        j.talks("U-eve", &asked).await;
+        j.told("U-eve").last().unwrap().clone()
+    };
+    // Alice and Carol have one name between them.
+    for one in [alice, carol.clone()] {
+        pki.kt_named(one, "twice@test.example", Active);
+    }
+    let out_of_reach = [BOB_HANDLE, "twice@test.example", "nobody@test.example"];
+    let reads = async || {
+        s.pass_time(&clock, DurationMs::from_mins(2)).await;
+        s.bridge_watches_the_log().await;
+        s.bridge_reads_the_log().await;
+    };
+    reads().await;
+    for handle in out_of_reach {
+        assert_eq!(told(handle).await, UNREACHABLE, "{handle}");
+    }
+    pki.kt_named(carol.clone(), "carol@test.example", Active);
+    s.bridge_watches_the_log().await;
+    for handle in out_of_reach {
+        assert_eq!(told(handle).await, NOT_KNOWN_YET, "{handle}");
+    }
+    reads().await;
+    assert!(told("carol@test.example").await.contains(NOT_IN_YET));
+    // A name taken away stops counting as soon as one that is given begins to.
+    pki.kt_named(carol, "carol@test.example", Retired);
+    pki.kt_named(bob, BOB_HANDLE, Retired);
+    reads().await;
+    assert_eq!(told("carol@test.example").await, UNREACHABLE);
+}
+
+/// Whoever had a name does not go on being asked for because the log does not answer for them.
+#[test]
+fn a_former_holder_whose_lookup_fails_is_not_invited() {
+    world::on_large_stack(|| former_holder_world(false));
+}
+#[test]
+fn a_name_given_on_leads_to_the_new_holder_although_the_old_ones_lookup_fails() {
+    world::on_large_stack(|| former_holder_world(true));
+}
+async fn former_holder_world(given_on: bool) {
+    use rtk_kt::HandleStatus::{Active, Retired};
+    let _serial = SERIAL.lock().await;
+    let clock = OffsetClock::default();
+    let s = Scenario::with_terms(Arc::new(clock.clone()), Platform::Slack, Terms::default()).await;
+    let j = Journey::on(s).await;
+    let (s, pki) = (&j.s, &j.s.world.pki);
+    let bob = s.bob.endpoint.identity().await.unwrap();
+    let carol = s.carol.endpoint.identity().await.unwrap();
+    pki.kt_named(bob.certificate.statement, BOB_HANDLE, Retired);
+    if given_on {
+        pki.kt_named(carol.certificate.statement, BOB_HANDLE, Active);
+    }
+    s.pass_time(&clock, DurationMs::from_mins(6)).await;
+    s.bridge_watches_the_log().await;
+    let (answers, lost) = (pki.kt_answers(), s.bob.principal);
+    let asked_for = rtk_sdk::kt_lookup_request(lost).unwrap();
+    let answer = move |seen: &platform::Seen, _| match seen.body == asked_for {
+        true => (503, Vec::new()),
+        false => answers(&seen.path, &seen.body),
+    };
+    let log = platform::HttpsFake::with(&s.log_ca, Arc::new(answer)).await;
+    let source = rtk_sdk::KtSource {
+        network: sdk::loopback_network(&s.log_ca, pki.clock.clone(), &[log.port]),
+        broker: log.origin(),
+    };
+    let bridge = &s.member.endpoint;
+    bridge
+        .keep_member_lookups(&source, &[s.space])
+        .await
+        .unwrap();
+    j.talks("U-dan", BOB_HANDLE).await;
+    let told = j.told("U-dan");
+    let asked = j.read_by_the_bridge().await;
+    let invitees: Vec<_> = asked
+        .iter()
+        .filter_map(|said| match said {
+            Dialogue::PairInvitation { invitation, .. } => Some(invitation.statement.invitee),
+            _ => None,
+        })
+        .collect();
+    if given_on {
+        assert!(told[0].contains(NOT_IN_YET), "{told:?}");
+        assert_eq!(invitees, [s.carol.principal]);
+    } else {
+        assert_eq!(told, [NOT_KNOWN_YET]);
+        assert_eq!(invitees, []);
+    }
+}
+
+/// While the log grows all the time, people stay reachable by what it said of them a moment ago.
+#[test]
+fn a_name_read_a_moment_ago_counts_although_the_log_has_grown() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        let alice = j.s.alice.endpoint.identity().await.unwrap();
+        let active = rtk_kt::HandleStatus::Active;
+        let pki = &j.s.world.pki;
+        pki.kt_named(alice.certificate.statement, "alice@test.example", active);
+        j.s.bridge_watches_the_log().await;
+        j.talks("U-dan", BOB_HANDLE).await;
+        let told = j.told("U-dan");
+        assert!(told[0].contains(NOT_IN_YET), "{told:?}");
+    });
+}
+
+/// Somebody who could open a direct space on a device of their own hears no more of a no than others.
+#[test]
+fn a_linked_user_cannot_tell_a_no_from_a_name_nobody_has() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        world::link_bob(&j.s).await;
+        let pki = &j.s.world.pki;
+        let deny = contact(ConsentSubject::ViaBridge, ConsentDecision::Deny, pki);
+        also(&j.s.carol, deny).await;
+        j.talks("U-bob", &format!("{CAROL_HANDLE} here")).await;
+        until(&j.s.member.endpoint, || async {
+            j.counterpart(&j.s.carol).await;
+            j.service.round().await;
+            (j.told("U-bob").last().unwrap() == UNREACHABLE).then_some(())
+        })
+        .await;
+        let said = j.told("U-bob").len();
+        let nobody = "nobody@test.example";
+        for ask in [CAROL_HANDLE, nobody] {
+            j.talks("U-bob", ask).await;
+            j.talks("U-bob", &format!("{ask} here ")).await;
+        }
+        assert_eq!(j.told("U-bob")[said..], [UNREACHABLE; 4]);
+    });
 }
 
 /// A large space is not asked about in one go.
@@ -686,7 +982,10 @@ async fn a_few_at_a_time_world() {
     let bridge = &s.member.endpoint;
     let asked = async |log: &platform::HttpsFake, source: &rtk_sdk::KtSource| {
         let before = log.seen.lock().unwrap().len();
-        bridge.keep_member_lookups(source, s.space).await.unwrap();
+        bridge
+            .keep_member_lookups(source, &[s.space])
+            .await
+            .unwrap();
         let seen = log.seen.lock().unwrap();
         let lookups = seen[before..]
             .iter()
@@ -707,6 +1006,44 @@ async fn a_few_at_a_time_world() {
     for questions in [8, 3, 0] {
         assert_eq!(asked(&s.log, &source).await, questions);
     }
+    // Later they are read again only if the log has grown.
+    let grows = async || {
+        s.pass_time(&clock, DurationMs::from_mins(1)).await;
+        let bob = s.bob.endpoint.identity().await.unwrap();
+        let active = rtk_kt::HandleStatus::Active;
+        let bob = bob.certificate.statement;
+        s.world.pki.kt_named(bob, BOB_HANDLE, active);
+        s.bridge_watches_the_log().await;
+    };
+    s.pass_time(&clock, DurationMs::from_mins(1)).await;
+    s.bridge_watches_the_log().await;
+    assert_eq!(asked(&s.log, &source).await, 0);
+    grows().await;
+    for questions in [8, 3, 0] {
+        assert_eq!(asked(&s.log, &source).await, questions);
+    }
+    // A broker that has answered this address too often is left to those who cannot wait.
+    let refuses: platform::HttpsFake = platform::HttpsFake::with(
+        &s.log_ca,
+        Arc::new(|_, _| (429, rtk_net::fetch::KT_ADDRESS_LIMIT.to_vec())),
+    )
+    .await;
+    let limited = rtk_sdk::KtSource {
+        network: sdk::loopback_network(&s.log_ca, s.world.pki.clock.clone(), &[refuses.port]),
+        broker: refuses.origin(),
+    };
+    grows().await;
+    assert_eq!(asked(&refuses, &limited).await, 8);
+    grows().await;
+    assert_eq!(asked(&s.log, &source).await, 0);
+    s.pass_time(&clock, DurationMs::from_mins(5)).await;
+    for questions in [8, 3, 0] {
+        assert_eq!(asked(&s.log, &source).await, questions);
+    }
+    // What grows too old is asked for all the same.
+    s.pass_time(&clock, DurationMs::from_mins(31)).await;
+    assert_eq!(asked(&refuses, &limited).await, 8);
+    assert_eq!(asked(&s.log, &source).await, 3);
 }
 
 /// An invitation nobody took ends after two weeks. Whoever asks again is not left with an empty
@@ -1037,4 +1374,35 @@ async fn so_often_world() {
     j.s.pass_time(&clock, DurationMs::from_hours(25)).await;
     j.talks("U-dan", &format!("{CAROL_HANDLE} ")).await;
     assert_eq!(j.told("U-dan").last().unwrap(), NOT_KNOWN_YET);
+}
+
+#[test]
+fn retry_after_welcome_acceptance_does_not_send_it_twice() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let j = Journey::new().await;
+        j.talks("U-dan", BOB_HANDLE).await;
+        let pair = until(&j.s.bob.endpoint, || async {
+            j.counterpart(&j.s.bob).await.offered.pop()
+        })
+        .await;
+        j.read_by_the_bridge().await;
+        let point = "bridge.pair.welcomed";
+        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
+        let round = j.service.round().await;
+        rtk_env::failpoints::remove(point);
+        let report = round.attachments[0].dialogue.as_ref().unwrap();
+        assert_eq!(report.waiting, [Outcome::JournalUnavailable]);
+        let j = j.restart();
+        let round = j.service.round().await;
+        let report = round.attachments[0].dialogue.as_ref().unwrap();
+        assert!(
+            report.waiting.is_empty() && report.refused.is_empty(),
+            "{report:?}"
+        );
+        j.s.m.read_through(j.s.space, sdk::WAIT).await.unwrap();
+        let messages = j.read_by_the_bridge().await;
+        assert_eq!(messages.iter().filter(|msg| matches!(msg, Dialogue::PairWelcome { registration, .. } if *registration == pair)).count(), 1);
+        j.joined(&j.s.bob).await;
+    });
 }

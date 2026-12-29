@@ -90,6 +90,17 @@ pub enum Step {
         #[arg(long)]
         to: PathBuf,
     },
+    /// Check the complete sealed journals held for a partner and optionally export them.
+    Mirror {
+        #[arg(long)]
+        dir: PathBuf,
+        /// The owner's federation name from broker.toml, for example peer.example.org.
+        #[arg(long)]
+        owner: String,
+        /// New file to return privately to the owner.
+        #[arg(long)]
+        to: Option<PathBuf>,
+    },
     /// Go on from a restored backup, after the server's disk was lost. That takes journals in an
     /// object store, which the broker first shows to be complete.
     Resume {
@@ -99,6 +110,12 @@ pub enum Step {
         /// organization, and nothing can tell from here whether the other one still runs.
         #[arg(long)]
         original_is_gone: bool,
+        /// Fetch the sealed journals from this pinned federation name before restore.
+        #[arg(long, conflicts_with = "from_mirror")]
+        from_peer: Option<String>,
+        /// Use the sealed file returned by the partner's server mirror command.
+        #[arg(long)]
+        from_mirror: Option<PathBuf>,
     },
     /// Write the connection file of the broker inside one person's own installation (`rtk up`),
     /// for another program on the same machine, such as a gateway. It works nowhere else.
@@ -141,7 +158,8 @@ pub enum PeerStep {
         #[arg(long)]
         fingerprint: String,
     },
-    /// Peer with an organization's server no longer.
+    /// Stop peering after installing a list without this organization on every machine.
+    /// Restart each member daemon with that list before restarting this server.
     Remove {
         #[arg(long)]
         dir: PathBuf,
@@ -297,10 +315,41 @@ pub async fn run(step: Step) -> Result<()> {
             );
             Ok(())
         }
+        Step::Mirror { dir, owner, to } => {
+            use rtk_types::HasOutcome;
+            let layout = Layout::new(&dir)?;
+            layout.require()?;
+            let status=rtk_broker::BrokerConfig::load(&layout.broker_configuration())
+                .and_then(|config| {
+                    match to {
+                        Some(path) => rtk_broker::mirror::export(&config,&owner,&path),
+                        None=>rtk_broker::mirror::status(&config,&owner),
+                    }
+                })
+                    .map_err(|e| Error::Explained {
+                        outcome: e.outcome(),
+                        reason: format!(
+                            "No complete partner copy verified for {owner}. Check the name, free space and mirror log. Do not send a partial file. {e}"
+                        ),
+                    })?;
+            println!(
+                "{owner} {status} Only the owner can compare with the latest independent heads."
+            );
+            Ok(())
+        }
         Step::Resume {
             dir,
             original_is_gone,
-        } => resume(&dir, original_is_gone).await,
+            from_peer,
+            from_mirror,
+        } => {
+            use rtk_broker::mirror::Source;
+            let source = from_peer
+                .as_deref()
+                .map(Source::Partner)
+                .or_else(|| from_mirror.as_deref().map(Source::File));
+            resume(&dir, original_is_gone, source).await
+        }
         Step::LocalConnection { state_dir, out } => local_connection(&state_dir, &out),
     }
 }
@@ -380,6 +429,13 @@ async fn check(dir: &Path) -> Result<()> {
         };
         println!("{mark} {}", finding.text);
     }
+    if let Ok(lines) = rtk_broker::BrokerConfig::load(&Layout::new(dir)?.broker_configuration())
+        .and_then(|config| rtk_broker::mirror::progress(&config))
+    {
+        for line in lines {
+            println!("{line}");
+        }
+    }
     println!("\nNothing was changed.");
     if findings
         .iter()
@@ -451,7 +507,8 @@ async fn peer(step: PeerStep) -> Result<()> {
             let layout = Layout::new(&dir)?;
             let partner = peering::add(&layout, &connection, &file, &fingerprint).await?;
             println!(
-                "This server peers with the one of {name} ({org}) from its next start.\n\nNot done: your people do not trust that organization yet.\n\nNext:\n1. Restart: rtkd server run --dir {dir}\n2. Sign the list of all your partners while the server is stopped: rtkd org-root partners --state-dir {operator} --out partners.rce CONNECTION...\n3. On every machine of your organization, also this one: rtk install --partner-orgs partners.rce, and restart its daemon.",
+                "This server has pinned the server of {name} ({org}). Both operators must add each other. {exposure} See the operator guide before restarting.\n\n1. Once both operators have added the other server, stop yours. Sign the full list of partners with rtkd org-root partners --state-dir {operator} --out partners.rce CONNECTION...\n2. On this machine run rtk --state-dir {operator} install --partner-orgs partners.rce.\n3. Start the server with rtkd server run --dir {dir}.\n4. Give every member the signed list. On each machine run rtk install --partner-orgs partners.rce and restart its daemon.",
+                exposure = rtkd_core::partners::PARTNER_EXPOSURE,
                 name = partner
                     .domain()
                     .unwrap_or("an organization without a domain"),
@@ -463,7 +520,7 @@ async fn peer(step: PeerStep) -> Result<()> {
         PeerStep::Remove { dir, organization } => {
             peering::remove(&Layout::new(&dir)?, organization)?;
             println!(
-                "This server stops peering with the one of {organization} at its next start.\n\nNext: restart `rtkd server run --dir {}`, and install a list of partners without that organization on every machine of yours.",
+                "This server stops peering with {organization} at its next start. Existing sealed copies remain on disk at both sites. Arrange their retirement with the other operator.\n\nBefore restarting, make sure every machine has the signed list without this partner (rtk install --partner-orgs partners.rce). Restart member daemons with the new list first. An old list can make a missing partner look like lost server data. Then start this server with rtkd server run --dir {}.",
                 dir.display()
             );
         }
@@ -516,7 +573,11 @@ fn restore(from: &Path, dir: &Path, witnessed: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-async fn resume(dir: &Path, original_is_gone: bool) -> Result<()> {
+async fn resume(
+    dir: &Path,
+    original_is_gone: bool,
+    source: Option<rtk_broker::mirror::Source<'_>>,
+) -> Result<()> {
     if !original_is_gone {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -524,13 +585,26 @@ async fn resume(dir: &Path, original_is_gone: bool) -> Result<()> {
         ));
     }
     let layout = Layout::new(dir)?;
-    let resumed = server::resume(&layout).await?;
+    let resumed = server::resume_with(&layout, source).await?;
+    let summary = layout.broker().join(rtk_broker::mirror::RETURN_REPORT);
+    if summary.try_exists()? {
+        println!("{}", std::fs::read_to_string(summary)?);
+    }
+    let gaps = layout.broker().join(rtk_broker::mirror::GAP_REPORT);
+    if gaps.try_exists()? {
+        print!("{}", std::fs::read_to_string(&gaps)?);
+    }
+    if let Some([authority, evidence]) = resumed.recovered {
+        println!(
+            "Verified both journals through your independently witnessed positions, authority={authority} evidence={evidence}. A partner cannot account for later work. Reconcile outstanding attempts before taking new work."
+        );
+    }
     println!(
-        "This is the server now. Its journals show that nothing is missing, so everybody who was removed stays removed.\n\
+        "This is the server now. It applied the journals through the verified heads.\n\
          \nNot brought back: messages, attachments and new spaces from after the backup.{unwitnessed}{unknown}\n\
          \nNext:\n\
          1. Start it: rtkd server run --dir {dir}. The address in the connection file has to lead here.\n\
-         2. Compare the members and devices you removed in the last minutes before the loss with your own list, and repeat what is missing.\n\
+         2. Compare the members and devices you removed, and what you revoked or deleted, burns included, in the last minutes before the loss with your own list, and repeat what is missing.\n\
          3. Every open invitation has ended. Replace ordinary invitations. For an unfinished re-issue, repeat the re-issue request for the original principal. Keep the original objection deadline. If the replacement already enrolled, use its principal for any further re-issue.\n\
          4. A member whose daemon starts again may have to confirm once that the server lost part of its record: `rtk space recover` with acknowledge-regression. A space in which somebody wrote after the backup stops, and its members start a new one.\n\
          5. Make a new backup now, and copy the heads again: rtkd server heads --dir {dir} --to PLACE",

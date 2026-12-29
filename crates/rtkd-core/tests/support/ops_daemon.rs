@@ -191,9 +191,13 @@ impl Daemon {
     }
 
     pub async fn restart(&mut self) {
+        self.restart_with_trace(false).await;
+    }
+
+    pub async fn restart_with_trace(&mut self, trace: bool) {
         self.stop();
         let (child, client, authorization, authorization_seed) =
-            Self::launch(&self.binary, self.state.path(), None, false);
+            Self::launch(&self.binary, self.state.path(), None, trace);
         self.child = Some(child);
         self.client = client;
         self.authorization = authorization;

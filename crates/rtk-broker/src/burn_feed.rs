@@ -42,12 +42,12 @@ where
     shared.journals.require_not_fail_closed()?;
     let signed: Signed<Query> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?.clone();
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::not_found());
     }
     let scope = Scope::Space(query.space);
     shared.journals.settle(scope).await?;
-    let journal = crate::endpoint_feeds::member_head(shared, query.space, caller.device).await?;
+    let journal = crate::endpoint_feeds::member_head(shared, query.space, caller).await?;
     let (through, at) = crate::space::observe(shared, query.space, shared.now()).await?;
     if query.after > journal.position {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));

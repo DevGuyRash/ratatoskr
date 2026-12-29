@@ -50,6 +50,70 @@ pub struct KeyEvidence {
     pub checkpoint: rtk_kt::CheckpointNote,
     /// The principal's entry at that head.
     pub lookup: rtk_kt::LookupResponse,
+    /// A foreign recipient device's affirmative answer to this share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
+}
+
+impl KeyEvidence {
+    /// Preflight a lookup the SDK already verified. This provides a useful
+    /// diagnostic only. The custodian checks the proof under its own pins.
+    pub fn check_publication(
+        &self,
+        root: &OrgRoot,
+        principal: PrincipalId,
+        device: rtk_types::DeviceId,
+        now: rtk_types::Timestamp,
+    ) -> Result<()> {
+        let named =
+            NamedDevice::verify(&self.named, &self.authority, root, now).map_err(|error| {
+                if error.outcome() == Outcome::PolicyInputStale {
+                    Error::new(
+                        Outcome::PolicyInputStale,
+                        "the authority's device name is out of date",
+                    )
+                } else {
+                    Error::policy("the authority did not certify this name")
+                }
+            })?;
+        if named.principal != principal
+            || named.device != device
+            || self.lookup.entry.principal != principal
+        {
+            return Err(Error::policy(
+                "the name or log entry belongs to another device or principal",
+            ));
+        }
+        require_listed(named, &self.lookup.entry)
+    }
+}
+
+fn require_listed(named: &NamedDevice, entry: &rtk_kt::KtEntry) -> Result<()> {
+    let listed = entry
+        .devices
+        .iter()
+        .any(|listed| listed.device == named.device && listed.device_key == named.key);
+    // The authority may have named a key or a custodian that the log does not list yet.
+    let unlisted = |reason| Err(Error::new(Outcome::PolicyInputStale, reason));
+    if !listed {
+        return unlisted("the log does not list the named device's key");
+    }
+    if let Some(custodian) = &named.custodian
+        && !entry.custodian_keys.contains(&custodian.statement)
+    {
+        return unlisted("the log does not list the named custodian key");
+    }
+    // The name outlives a change of the controllers; the log's entry does not.
+    let in_force = |key: &rtk_proto::KeyMaterial| {
+        entry
+            .controller_set
+            .as_ref()
+            .is_some_and(|set| set.keys().contains(key))
+    };
+    if !named.controllers.iter().all(in_force) {
+        return unlisted("the named device holds controllers that are not in force");
+    }
+    Ok(())
 }
 
 fn kt(error: rtk_kt::KtError) -> Error {
@@ -83,7 +147,7 @@ impl Custodian {
     }
 
     /// The device `evidence` names for `principal`, checked against what root pinned.
-    async fn named_device(
+    pub(crate) async fn named_device(
         &self,
         principal: PrincipalId,
         evidence: &KeyEvidence,
@@ -93,6 +157,16 @@ impl Custodian {
             self.releases_to_named_keys()?;
             return Err(Error::failed("a named key without pins"));
         };
+        self.checked_device(principal, evidence, &pins, None).await
+    }
+
+    async fn checked_device(
+        &self,
+        principal: PrincipalId,
+        evidence: &KeyEvidence,
+        pins: &KeyPins,
+        partner: Option<rtk_types::OrgId>,
+    ) -> Result<NamedDevice> {
         let now = self.now();
         let named = NamedDevice::verify(&evidence.named, &evidence.authority, &pins.root, now)
             .map_err(|error| {
@@ -120,37 +194,23 @@ impl Custodian {
             now,
         )
         .map_err(kt)?;
-        let listed = entry
-            .devices
-            .iter()
-            .any(|listed| listed.device == named.device && listed.device_key == named.key);
-        // The authority may have named a key or a custodian that the log does not list yet.
-        let unlisted = |reason| Err(Error::new(Outcome::PolicyInputStale, reason));
-        if !listed {
-            return unlisted("the log does not list the named device's key");
-        }
-        if let Some(custodian) = &named.custodian
-            && !entry.custodian_keys.contains(&custodian.statement)
-        {
-            return Err(Error::policy("the log does not list the named custodian"));
-        }
-        // The name outlives a change of the controllers; the log's entry does not.
-        let in_force = |key: &rtk_proto::KeyMaterial| {
-            entry
-                .controller_set
-                .as_ref()
-                .is_some_and(|set| set.keys().contains(key))
-        };
-        if !named.controllers.iter().all(in_force) {
-            return unlisted("the named device holds controllers that are not in force");
-        }
-        self.accept_head(evidence.checkpoint.head()).await?;
+        require_listed(named, entry)?;
+        self.accept_head(evidence.checkpoint.head(), partner)
+            .await?;
         Ok(named.clone())
     }
 
     /// Keep `head` as the newest one accepted, or refuse it as older than that one or another of
     /// its size.
-    async fn accept_head(&self, head: &rtk_kt::LogHead) -> Result<()> {
+    async fn accept_head(
+        &self,
+        head: &rtk_kt::LogHead,
+        partner: Option<rtk_types::OrgId>,
+    ) -> Result<()> {
+        let current = |meta: &crate::state::Meta| match partner {
+            Some(org) => meta.partner_heads.get(&org).copied(),
+            None => meta.log_head,
+        };
         let accepted = (head.size, head.root);
         let behind = |held: &Option<(u64, [u8; 32])>| {
             held.is_some_and(|held| head.size < held.0 || head.size == held.0 && accepted != held)
@@ -161,7 +221,7 @@ impl Custodian {
                 "an older or another log head than the newest one accepted",
             )
         };
-        let held = self.read(|state, _| Ok(state.meta.log_head)).await?;
+        let held = self.read(|state, _| Ok(current(&state.meta))).await?;
         if behind(&held) {
             return Err(refused());
         }
@@ -170,10 +230,14 @@ impl Custodian {
         }
         self.transact(|txn, _| {
             let meta = txn.meta_mut();
-            if behind(&meta.log_head) {
+            if behind(&current(meta)) {
                 return Err(refused());
             }
-            meta.log_head = Some(accepted);
+            if let Some(org) = partner {
+                meta.partner_heads.insert(org, accepted);
+            } else {
+                meta.log_head = Some(accepted);
+            }
             Ok(())
         })
         .await
@@ -201,7 +265,23 @@ impl Custodian {
             return Err(Error::policy("the evidence is for another key"));
         }
         let own = self.inner.keys.custodian_key();
-        if named.controllers.is_empty()
+        if named.controller_set.is_none()
+            || named.controller_set != evidence.lookup.entry.controller_set
+        {
+            return Err(Error::new(
+                Outcome::PolicyInputStale,
+                "controller set differs from the authority declaration",
+            ));
+        }
+        if !matches!(
+            named.kind,
+            Some(rtk_proto::PrincipalKind::Human | rtk_proto::PrincipalKind::Agent)
+        ) || named.controllers.is_empty()
+            || !evidence
+                .lookup
+                .entry
+                .attributes
+                .contains(&rtk_kt::KtAttribute::DecidingDevice(device))
             || evidence
                 .lookup
                 .entry
@@ -219,21 +299,74 @@ impl Custodian {
         Ok(named)
     }
 
+    pub(crate) async fn certified_recipient(
+        &self,
+        recipient: &CustodianRecipient,
+        evidence: &KeyEvidence,
+        allow_partner: bool,
+    ) -> Result<(NamedDevice, rtk_crypto::X25519Public)> {
+        // Only another recipient can be vouched for by a partner. The
+        // certifier, confirming devices and own copies always use home pins.
+        let org = evidence.authority.org;
+        let named = if allow_partner
+            && let Some(partners) = self.inner.partners.get()
+            && org != partners.home
+        {
+            let (_, pins) = partners
+                .listed
+                .iter()
+                .find(|(_, pins)| pins.root.org() == org)
+                .ok_or(Outcome::NotAdmitted)?;
+            self.checked_device(recipient.principal, evidence, pins, Some(org))
+                .await?
+        } else {
+            self.named_device(recipient.principal, evidence).await?
+        };
+        let current = named
+            .custodian
+            .as_ref()
+            .ok_or_else(|| Error::from(Outcome::PolicyInputStale))?
+            .statement
+            .custodian_key;
+        if current != recipient.custodian_key && !evidence.lookup.entry.attributes.iter().any(|attribute| {
+            matches!(attribute, rtk_kt::KtAttribute::CustodianConformance {custodian_key, earlier,..} if *custodian_key == current && earlier.contains(&recipient.custodian_key))
+        }) {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        match named.kind {
+            None => {
+                return Err(Error::new(
+                    Outcome::PolicyInputStale,
+                    "a recipient needs its role certified",
+                ));
+            }
+            Some(rtk_proto::PrincipalKind::Service) => {
+                return Err(Outcome::UnsupportedForRecipient.into());
+            }
+            _ => {}
+        }
+        if named.device != recipient.device {
+            return Err(Error::policy("different recipient device"));
+        }
+        Ok((named, current))
+    }
+
     /// Check that `recipient` is what its principal's device certifies as its custodian now.
     pub(crate) async fn named_recipient(
         &self,
         recipient: &CustodianRecipient,
+        policy: &rtk_secrets::policy::UsePolicy,
+        space: rtk_types::SpaceId,
+        sender: rtk_types::PrincipalId,
         evidence: &[KeyEvidence],
-    ) -> Result<()> {
+    ) -> Result<rtk_crypto::X25519Public> {
         let evidence = evidence
             .iter()
             .find(|evidence| {
                 let named = &evidence.named.statement;
                 named.principal == recipient.principal
                     && named.device == recipient.device
-                    && named.custodian.as_ref().is_some_and(|custodian| {
-                        custodian.statement.custodian_key == recipient.custodian_key
-                    })
+                    && named.custodian.is_some()
             })
             .ok_or_else(|| {
                 Error::new(
@@ -241,7 +374,52 @@ impl Custodian {
                     "no evidence for a recipient custodian's key",
                 )
             })?;
-        self.named_device(recipient.principal, evidence).await?;
-        Ok(())
+        let (named, current) = self
+            .certified_recipient(
+                recipient,
+                evidence,
+                recipient.principal != sender && recipient.principal != policy.creator,
+            )
+            .await?;
+        if recipient.principal != policy.creator {
+            let missing = || {
+                Error::new(
+                    Outcome::PolicyInputStale,
+                    "the recipient's current consent is missing",
+                )
+            };
+            let acceptance = evidence.acceptance.as_ref().ok_or_else(missing)?;
+            let proof = acceptance
+                .verify(&named.key)
+                .map_err(|_| Error::from(Outcome::DeclinedByRecipientPolicy))?;
+            if !proof.at.is_fresh(self.now(), defaults::CONSENT_FRESHNESS) {
+                return Err(missing());
+            }
+            let expected = if policy.carry_key.is_some() {
+                rtk_proto::secret_scope(policy.handle, policy.generation)?
+            } else {
+                space
+            };
+            if proof.sender != sender
+                || proof.custodian_key != Some(recipient.custodian_key)
+                || proof.recipient != recipient.principal
+                || proof.device != recipient.device
+                || proof.creator != policy.creator
+                || proof.handle != policy.handle
+                || proof.generation != policy.generation
+                || proof.space != expected
+                || !proof
+                    .uses
+                    .iter()
+                    .map(|(name, class)| (name, *class))
+                    .eq(policy
+                        .uses
+                        .iter()
+                        .map(|clause| (&clause.name, clause.class)))
+            {
+                return Err(Outcome::DeclinedByRecipientPolicy.into());
+            }
+        }
+        Ok(current)
     }
 }

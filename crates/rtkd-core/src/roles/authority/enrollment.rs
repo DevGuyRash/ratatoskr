@@ -31,6 +31,8 @@ pub(super) const LISTING: u8 = 4;
 
 pub(super) const JOURNAL: u8 = 5;
 
+/// The record of an active device. `not-found` for a principal this authority never enrolled, who may
+/// be a partner's.
 pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     query: &[u8],
@@ -40,7 +42,12 @@ pub(super) async fn standing<P: JournalApplier, J: JournalStore>(
     }
     let (principal, device): (PrincipalId, rtk_types::DeviceId) =
         rtk_codec::from_slice(query).map_err(|_| AuthorityFailure::of(Outcome::Malformed))?;
-    let record = service.principal(principal).await?;
+    let record = match service.principal(principal).await {
+        Err(error) if error.outcome() == Outcome::NotAdmitted => {
+            return Err(AuthorityFailure::of(Outcome::NotFound));
+        }
+        record => record?,
+    };
     if record.revoked
         || record.revoked_devices.contains(&device)
         || !record
@@ -524,8 +531,9 @@ async fn register(
         .map_err(super::domain)
 }
 
-/// Confirm the initial signer independently of the journal (§4.6). A
-/// founder's broker without the enrollment service answers HTTP 404.
+/// Confirm the initial signer independently of the journal (§4.6). A founder's broker has no
+/// enrollment service and answers HTTP 404. Of an organization with an authority apart from its
+/// broker that answer confirms nothing: a restored or dishonest broker gives it too.
 pub(crate) async fn require_registration(runtime: &EndpointRuntime) -> DaemonResult<()> {
     let endpoint = runtime.endpoint();
     match endpoint
@@ -540,6 +548,10 @@ pub(crate) async fn require_registration(runtime: &EndpointRuntime) -> DaemonRes
     let Ok(provision) = runtime.enrollment() else {
         return Ok(());
     };
+    // Whose log this device pins tells which it is: a founder's broker keeps the log itself, and
+    // an authority apart from the broker keeps its own.
+    let broker_keeps_log = endpoint.kt_trust().log_key.name() == rtk_broker::KT_KEY_NAME;
+    let nobody_to_ask = |outcome: &Outcome| broker_keeps_log && *outcome == Outcome::NotFound;
     let principal = endpoint
         .identity()
         .await
@@ -561,7 +573,7 @@ pub(crate) async fn require_registration(runtime: &EndpointRuntime) -> DaemonRes
     if let Some(own) = owed.filter(|own| own.statement.key == key) {
         match register(runtime, own).await {
             Ok(()) => return Ok(()),
-            Err(error) if error.outcome() == Outcome::NotFound => return Ok(()),
+            Err(error) if nobody_to_ask(&error.outcome()) => return Ok(()),
             // If the authority refused, distinguish a different registered code.
             Err(error) if error.outcome() == Outcome::PolicyDenied => {}
             Err(error) => {
@@ -580,7 +592,7 @@ pub(crate) async fn require_registration(runtime: &EndpointRuntime) -> DaemonRes
             .recovery_binding_recorded(key)
             .await
             .map_err(super::domain),
-        Err(failure) if failure.outcome == Outcome::NotFound => Ok(()),
+        Err(failure) if nobody_to_ask(&failure.outcome) => Ok(()),
         Err(failure) if failure.outcome == Outcome::PolicyDenied => {
             Err(Error::denied(crate::recovery::DIFFERENT_CODE))
         }
@@ -693,11 +705,17 @@ async fn declare<P: JournalApplier, J: JournalStore>(
         .clone();
     // The journal says what the principal's other devices are and which controllers are in force.
     let entries = journals.read(principal).ok_or_else(denied)?;
-    let (mut records, active, in_force) =
+    let (mut records, active, in_force, verified) =
         match journal::standing(service, principal, entries).await? {
-            Some(journaled) => (journaled.custody, journaled.active, journaled.controllers),
-            None => (Default::default(), [device].into(), None),
+            Some(journaled) => (
+                journaled.custody,
+                journaled.active,
+                journaled.controllers,
+                true,
+            ),
+            None => (Default::default(), [device].into(), None, false),
         };
+    // Following the journal may have removed the device or changed its key.
     if !active.contains(&device) || service.active_device(device).await? != key {
         return Err(denied());
     }
@@ -725,7 +743,18 @@ async fn declare<P: JournalApplier, J: JournalStore>(
             .ok_or_else(|| AuthorityFailure::of(Outcome::SeparationRequired))?,
         Err(error) => return Err(error.into()),
     };
-    let keys = rtk_sdk::DeviceKeys::from_standing(key, device, &set, &active, &records);
+    // Only the verified history can establish a deciding device. A signed
+    // declaration of the current role cannot erase earlier service to agents.
+    let keys = verified.then(|| {
+        rtk_sdk::DeviceKeys::from_journal(
+            record.enrollment.credential.statement.kind,
+            key,
+            device,
+            &set,
+            &active,
+            &records,
+        )
+    });
     let posture = rtk_sdk::MemberPosture::issue(
         principal,
         device,
@@ -733,12 +762,15 @@ async fn declare<P: JournalApplier, J: JournalStore>(
         &set,
         &active,
         &records,
-        Some(&keys),
+        keys.as_ref(),
         None,
         rtk_env::Clock::now(&rtk_env::SystemClock),
     )
     .ok_or_else(denied)?;
-    let posture = sign_posture(service, posture, keys).await?;
+    let posture = match keys {
+        Some(keys) => sign_posture(service, posture, keys).await?,
+        None => service.sign_declaration(principal, posture).await?,
+    };
     let rtk_kt::LookupResult::Found(lookup) = service
         .kt_lookup(rtk_kt::LookupIdentifier::Principal(principal))
         .await?

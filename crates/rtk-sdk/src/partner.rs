@@ -15,7 +15,7 @@
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_identity::OrgRoot;
 use rtk_proto::{Signed, Statement};
-use rtk_types::{OrgId, Outcome, PrincipalId, SpaceId};
+use rtk_types::{DurationMs, OrgId, Outcome, PrincipalId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -34,6 +34,8 @@ pub const MAX_PARTNERS: usize = 32;
 pub struct PartnerList {
     /// The org whose people trust these partners.
     pub org: OrgId,
+    /// Time the operator prepared this complete replacement, covered by the signature.
+    pub issued_at: rtk_types::Timestamp,
     pub partners: Vec<Connection>,
 }
 
@@ -44,6 +46,42 @@ impl Statement for PartnerList {
 }
 
 impl PartnerList {
+    const SKEW: DurationMs = DurationMs::from_mins(5);
+
+    /// Check the date again after the operator confirms the prepared list.
+    pub fn sign(self, root: &rtk_crypto::SigningKey, now: Timestamp) -> Result<Signed<Self>> {
+        self.validate()?;
+        self.check_update(None, now)?;
+        Ok(Signed::sign(self, root)?)
+    }
+
+    /// Whether the list is dated clearly after `now`: whoever signed it had a clock that was ahead,
+    /// or this one is behind.
+    pub fn dated_ahead(&self, now: Timestamp) -> bool {
+        self.issued_at > now.saturating_add(Self::SKEW)
+    }
+
+    /// Different lists require increasing dates. A fresh removal of all trust
+    /// can clear a future date left by a fast clock, never grant trust.
+    pub fn check_update(&self, previous: Option<&Self>, now: Timestamp) -> Result<()> {
+        if self.dated_ahead(now) {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        if let Some(old) = previous
+            && self.org == old.org
+            && self != old
+            && self.issued_at <= old.issued_at
+        {
+            let reset = old.dated_ahead(now)
+                && self.partners.is_empty()
+                && self.issued_at.saturating_add(Self::SKEW) >= now;
+            if !reset {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Check that every entry holds together, and that no org is named twice or is the own one. Nor
     /// is a domain: a name would lead to whichever of the two answers.
     /// Who signed the list is for its reader to check.
@@ -70,6 +108,26 @@ impl PartnerList {
 /// The partner `org`, if the installed list names it.
 pub(crate) fn find(tx: &Tx<'_>, org: OrgId) -> Result<Option<Connection>> {
     tx.get(kind::PARTNER_ORG, org.as_bytes())
+}
+
+/// Match a public URL to just one installed partner. Different roots may
+/// share a log origin, so only the pinned broker address counts here.
+pub(crate) fn broker_at(
+    tx: &Tx<'_>,
+    origin: &str,
+) -> Result<Option<crate::provision::RemoteBrokerProvision>> {
+    let mut found = None;
+    for (_, partner) in tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
+        let destination = rtk_net::Destination::parse(&partner.broker.origin())?;
+        if destination.origin().as_str() != origin {
+            continue;
+        }
+        if found.is_some() {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        found = Some(partner.broker);
+    }
+    Ok(found)
 }
 
 /// Whether `principal` is of an org this endpoint trusts no longer. Somebody it holds nothing of is
@@ -318,7 +376,8 @@ pub struct PartnerOrg {
     pub contradicted: bool,
 }
 
-/// What came of the list an endpoint was given at its start, when it did not count.
+/// Keep the signed decision even when the file is temporarily absent.
+const LATEST: &[u8] = b"latest-partner-list";
 const REFUSED: &[u8] = b"partner-list-refused";
 
 impl Endpoint {
@@ -328,7 +387,12 @@ impl Endpoint {
     pub async fn trust_partners(&self, list: Option<Signed<PartnerList>>) -> Result<()> {
         self.run_changed(move |ctx| {
             let judged = match &list {
-                Some(list) => crate::receive::verdict(accept(ctx, list))?,
+                Some(list) => crate::receive::verdict(accept(ctx, list).and_then(|()| {
+                    let previous = ctx.tx.get::<PartnerList>(kind::SINGLETON, LATEST)?;
+                    list.statement.check_update(previous.as_ref(), ctx.now)?;
+                    ctx.tx.put(kind::SINGLETON, LATEST, &list.statement)?;
+                    Ok(())
+                }))?,
                 None => Ok(()),
             };
             for (key, _) in ctx.tx.scan::<Connection>(kind::PARTNER_ORG, &[])? {
@@ -378,6 +442,14 @@ impl Endpoint {
             Ok(Ok(partners))
         })
         .await
+    }
+
+    /// The pinned broker serving a partner's guest tickets (§18.7).
+    pub async fn partner_broker_at(
+        &self,
+        origin: String,
+    ) -> Result<Option<crate::provision::RemoteBrokerProvision>> {
+        self.run(move |ctx| broker_at(ctx.tx, &origin)).await
     }
 
     /// Where `principal`'s entry is read: at the log of the partner it belongs to, over that

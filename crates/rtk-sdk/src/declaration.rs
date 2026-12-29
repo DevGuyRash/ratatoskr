@@ -97,6 +97,7 @@ impl<'de> Deserialize<'de> for IssuedPosture {
 /// principal's journal has them: what a [`NamedDevice`] says of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceKeys {
+    pub kind: rtk_proto::PrincipalKind,
     pub key: rtk_crypto::VerifyingKey,
     pub controllers: Vec<rtk_proto::KeyMaterial>,
 }
@@ -118,11 +119,20 @@ impl DeviceKeys {
             device,
         ))?;
         let Ok(key) = key else { return Ok(None) };
-        Ok(Some(Self::from_standing(key, device, set, active, records)))
+        let kind = crate::facts::load(ctx.tx, principal)?
+            .ok_or(crate::SdkError::Outcome(Outcome::NotAdmitted))?
+            .credential
+            .statement
+            .kind;
+        Ok(Some(Self::from_journal(
+            kind, key, device, set, active, records,
+        )))
     }
 
-    /// What both authorities can attest about the current signing key of an active device.
-    pub fn from_standing(
+    /// The active device key and those controller keys the principal's
+    /// verified journal says it holds apart from agents (§20.1).
+    pub fn from_journal(
+        kind: rtk_proto::PrincipalKind,
         key: rtk_crypto::VerifyingKey,
         device: DeviceId,
         set: &ControllerSet,
@@ -138,12 +148,33 @@ impl DeviceKeys {
         } else {
             Vec::new()
         };
-        Self { key, controllers }
+        Self {
+            kind,
+            key,
+            controllers,
+        }
     }
     fn said_in(&self, named: &NamedDevice) -> bool {
-        named.key == self.key && named.controllers == self.controllers
+        named.kind == Some(self.kind)
+            && named.key == self.key
+            && named.controllers == self.controllers
     }
 }
+impl IssuedPosture {
+    /// A missing device statement leaves the member display unknown, even where policy uses a conservative default.
+    pub(crate) fn device_classes(
+        &self,
+        device: DeviceId,
+        key: &rtk_crypto::VerifyingKey,
+    ) -> Option<&DeviceClasses> {
+        self.stated
+            .as_ref()?
+            .verify(key)
+            .ok()
+            .filter(|classes| classes.device == device)
+    }
+}
+
 /// `declaration` with the classes its device published, where they verify with `key`, the
 /// device's key now. Without them it keeps the weakest.
 pub(crate) fn with_stated(
@@ -152,10 +183,7 @@ pub(crate) fn with_stated(
     device: DeviceId,
     key: &rtk_crypto::VerifyingKey,
 ) -> MemberDeclaration {
-    if let Some(stated) = &issued.stated
-        && let Ok(classes) = stated.verify(key)
-        && classes.device == device
-    {
+    if let Some(classes) = issued.device_classes(device, key) {
         declaration.enforcement = classes.enforcement;
         declaration.unmediated_paths = classes.unmediated_paths.clone();
         declaration.wake_tier = classes.wake_tier;
@@ -231,7 +259,9 @@ impl MemberPosture {
                         && match (&held.named, keys) {
                             // It counts only while the certificate that came with it does.
                             (Some(named), Some(keys)) => {
-                                keys.said_in(&named.statement) && held.authority == issued.authority
+                                keys.said_in(&named.statement)
+                                    && named.statement.controller_set.as_ref() == Some(set)
+                                    && held.authority == issued.authority
                             }
                             (None, None) => true,
                             _ => false,
@@ -258,22 +288,23 @@ impl MemberPosture {
 
     /// Say in it, signed apart by the identity authority `authority`, whose key `keys` are (§7.11).
     pub fn name(&mut self, keys: DeviceKeys, authority: &rtk_crypto::SigningKey) -> Result<()> {
-        let name = self.device_name(keys)?;
-        let issued = self
-            .issued
+        let signed = Signed::sign(self.device_name(keys)?, authority)?;
+        self.issued
             .as_mut()
-            .ok_or(crate::SdkError::Outcome(Outcome::PolicyDenied))?;
-        issued.named = Some(Signed::sign(name, authority)?);
+            .ok_or(crate::SdkError::Outcome(Outcome::PolicyDenied))?
+            .named = Some(signed);
         Ok(())
     }
 
-    /// The exact statement for a service whose signing key stays inside the authority.
+    /// The exact statement for an authority whose signing key lives in a separate service.
     pub fn device_name(&self, keys: DeviceKeys) -> Result<NamedDevice> {
         let issued = self
             .issued
             .as_ref()
             .ok_or(crate::SdkError::Outcome(Outcome::PolicyDenied))?;
         Ok(NamedDevice {
+            kind: Some(keys.kind),
+            controller_set: Some(issued.controller_set.clone()),
             principal: self.principal,
             device: self.device,
             key: keys.key,

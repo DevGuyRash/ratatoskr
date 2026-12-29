@@ -76,6 +76,7 @@ pub mod services {
     pub use rtk_policy as policy;
     pub use rtk_proto as proto;
     pub use rtk_retention as retention;
+    pub use rtk_secrets as secrets;
     pub use rtk_secrets::custody;
     pub use rtk_store as store;
     pub use rtk_types as types;
@@ -87,7 +88,8 @@ mod acceptance;
 mod acknowledgment;
 mod activation;
 pub use activation::{
-    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, Unread, UnreadPage, WokenMessage,
+    ActivationEnd, ActivationRun, FollowedRegister, OpenRequest, OpenRequestPage, Unread,
+    UnreadPage, WokenMessage,
 };
 mod admission_key;
 pub use acceptance::{AcceptanceView, EvidenceCitation};
@@ -202,18 +204,21 @@ mod ledger_retention;
 mod lineage;
 mod link_enroll;
 mod link_join;
+mod link_refusal;
 pub mod links;
 mod org_handles;
 pub use label_state::{LabelStateSnapshot, SpaceInventories};
 pub mod local_broker;
 mod local_delegate;
 mod mention;
+mod missed;
 mod monetary;
 mod native_broker;
 mod newcomer;
 mod partner;
 pub mod provision;
 mod sequencer;
+pub use native_broker::UnpublishedSpace;
 pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
 mod state_control;
 #[cfg(feature = "test-support")]
@@ -221,6 +226,7 @@ pub use newcomer::FalseState;
 pub use newcomer::StateConfirmation;
 mod operational;
 mod operator_labels;
+pub use operator_labels::{GUEST_ROUTE, PARTNER_EXPOSURE};
 mod ops;
 mod org_reissue;
 mod quiet_hours;
@@ -228,6 +234,7 @@ mod quorum;
 mod reminder;
 pub use reminder::{Reminder, ReminderId};
 pub use security_answers::{CheckedConditions, HeldVisibility};
+mod openings;
 mod outbound;
 mod outbox;
 mod permission;
@@ -270,7 +277,11 @@ mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
 mod secret_carry;
 mod secret_consent;
+mod secret_delivery;
+#[cfg(feature = "secret-driver")]
+pub mod secret_driver;
 pub mod secret_gate;
+mod secret_proof;
 mod secret_standing;
 mod secret_word;
 mod space;
@@ -337,7 +348,9 @@ pub use effect::{
     ExternalSystem, HttpSystem, LookupAnswer, Shown,
 };
 pub use endpoint::{Endpoint, EndpointConfig, Identity, TrustAnchors};
-pub use error::{CLOCKS_APART, DATED_AHEAD, NotifyRefused, Result, SdkError, Withheld};
+pub use error::{
+    CLOCKS_APART, ConsentRefused, DATED_AHEAD, NotifyRefused, Result, SdkError, Withheld,
+};
 pub use evidence::EvidenceHead;
 pub use extension::VerifiedRequest;
 pub use facts::{
@@ -362,7 +375,7 @@ pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};
 pub use keys::{DEVICE_KEY, SealedLocal, WRAP_KEY};
 pub use local_delegate::{DelegateEnd, DelegateScope, LocalDelegate, delegate_principal};
-pub use mention::ALL_MEMBERS_ROLE;
+pub use mention::{ALL_MEMBERS_ROLE, MentionPullAllowance, PULL_LIFETIME};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, ObservedError, Quoted,
     RegisterValue, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, WATCH_OPERATION,
@@ -401,11 +414,13 @@ pub use rtk_identity::{BindingEvidence, BindingRevocationProof};
 pub use rtk_kt::ForkResponse;
 pub use rtk_retention::report::REPORTING_LIMITS;
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
+pub use secret_delivery::SecretDeliveryRequest;
 pub use secret_gate::SecretGateState;
+pub use secret_proof::is_carried_gift;
 pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use secret_word::SECRET_WORD_LASTS;
 pub use space::{
-    AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer,
+    AirlockItem, DirectSpace, IncomingDirect, Invitation, JoinDecision, JoinOffer, MemberClasses,
     MembershipChanges, PendingAdmission, PolicyStatement, RegisterWriters, SpaceInfo, SpaceKind,
     SpacePolicy, SpacePosition, SpaceState, Welcome,
 };

@@ -90,10 +90,7 @@ where
             .and_then(Weak::upgrade)
             .ok_or(BrokerError::refused(Outcome::TargetUnavailable))?;
         shared.journals.require_not_fail_closed()?;
-        if shared
-            .is_revoked(request.caller.principal, request.caller.device)
-            .await?
-        {
+        if shared.caller_revoked(&request.caller).await? {
             return Err(BrokerError::not_found());
         }
         if matches!(
@@ -318,7 +315,8 @@ where
 {
     fn handle(&self, request: ServiceRequest) -> crate::Pending<'_, Vec<Frame>> {
         Box::pin(async move {
-            let operation = self.process(&request);
+            // On the heap, as the link handler does: this future alone fills a worker's stack.
+            let operation = Box::pin(self.process(&request));
             let result = match request.frame.op.as_str() {
                 READ | INSPECT | POST | STANDING => crate::links::lookup_frame(operation).await,
                 _ => operation.await,

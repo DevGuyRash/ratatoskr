@@ -95,6 +95,9 @@ impl Member {
     /// Stop the daemon and wait until it let go of its keys, which it does after it answered.
     fn stop(&self) {
         self.done(&["daemon", "stop", "--role", "endpoint"]);
+        self.wait_for_keys();
+    }
+    fn wait_for_keys(&self) {
         let directory = self.state.path().join("endpoint");
         let machine = rtk_crypto::MachineId::detect().unwrap();
         let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
@@ -122,6 +125,12 @@ impl Member {
     }
     fn up(&self, provision: &RemoteBrokerProvision) -> Value {
         self.run(&["up", "--broker", &provision.endpoint])
+    }
+    fn enrollment_note(&self) -> String {
+        // Bare enroll begins a device-code exchange. Here the owner is already enrolled.
+        let request = serde_json::json!({"new_device": false, "display_name": "Owner"});
+        let result = self.done(&["enroll", "--args", &request.to_string()]);
+        result["note"].as_str().unwrap().to_owned()
     }
     /// Enroll here as human `n`, through the org's authority.
     async fn enroll(&self, org: &mut Org, host: &Daemon, n: u8) -> support::Human {
@@ -709,6 +718,7 @@ async fn check_device_history(
     client.stop().await.unwrap();
     drop(client);
     drop(runtime);
+    member.wait_for_keys();
 
     // The earlier receipt arrives after a restart. Then the endpoint reads the
     // complete journal in sequence, including the entries it heard separately.
@@ -1525,7 +1535,8 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitation() {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryBinding, RecoveryCode};
-    use rtk_proto::{CeremonyChannel, CeremonyConfirmation, CeremonyDecision, Signed};
+    use rtk_proto::Signed;
+    use serde_json::json;
     let mut org = Org::new();
     let (offline, provision, kt, _) = certified(&mut org).await;
     let running = host(&org).await;
@@ -1583,32 +1594,9 @@ async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitatio
             )
             .await
             .unwrap();
-        let alert = endpoint.foreign_first_code().await.unwrap().unwrap();
-        let proposal = endpoint
-            .prepare_identity_decision(rtk_sdk::identity_ops::IdentityDecision::AcceptAlerts {
-                alerts: vec![alert],
-            })
-            .await
-            .unwrap();
-        let rendered = endpoint.proposal(proposal).await.unwrap();
-        let confirmation = Signed::sign(
-            CeremonyConfirmation {
-                proposal,
-                class: rendered.proposal.class,
-                decision: CeremonyDecision::Confirm,
-                rendered: rendered.digest,
-                channel: CeremonyChannel::SeparateDevice,
-                device: human.device,
-                confirmed_at: endpoint.now(),
-            },
-            &human.device_key,
-        )
-        .unwrap();
-        endpoint
-            .confirm_identity(&client, proposal, confirmation)
-            .await
-            .unwrap();
-        assert!(endpoint.foreign_first_code().await.unwrap().is_none());
+        // A submission receipt alone does not establish which code was first.
+        endpoint.sync_identity(&client).await.unwrap();
+        assert!(endpoint.foreign_first_code().await.unwrap().is_some());
         assert!(
             running
                 .call(AuthorityRequest::BindRecoverySigner(binding))
@@ -1617,6 +1605,34 @@ async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitatio
         );
         client.stop().await.unwrap();
     }
+    // Follow the alert's instructions on a real second device. The first
+    // device alone cannot confirm this decision.
+    assert_eq!(home.up(&provision)["status"], "completed");
+    let rtkd = support::binary();
+    let pocket = tempfile::tempdir().unwrap();
+    let phone = second_device::SecondDevice::new(&pocket.path().join("phone"), None);
+    let admit = phone.join(&rtkd, &home.done(&["enroll", "--add-device"]));
+    let admitted = home.done(&admit.each_ref().map(String::as_str));
+    let finished = phone.step(&rtkd, "finish", admitted["handover"].as_str().unwrap());
+    assert!(finished["unconfirmed_code"].is_string());
+    let status = home.done(&["daemon", "status"]);
+    let alert = status["foreign_codes"][0]["alert"].as_str().unwrap();
+    let args = json!({"alerts": [alert]}).to_string();
+    // The authority publishes the new device's declaration asynchronously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let asked = loop {
+        let reply = home.run(&["device", "accept-alerts", "--args", &args]);
+        if reply["outcome"] != "separation-required" || std::time::Instant::now() >= deadline {
+            break reply;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let get = json!({"proposal": asked["proposal_id"]}).to_string();
+    let shown = home.done(&["proposal", "get", "--args", &get]);
+    let (_, confirmation) = phone.confirm(&rtkd, "confirm", &shown.to_string());
+    let confirmed = home.run(&["confirm", "--args", &confirmation]);
+    assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
     let up = home.up(&provision);
     let note = up["result"]["recovery_note"].as_str().unwrap();
     assert!(
@@ -1630,18 +1646,59 @@ async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitatio
             .unwrap()
             .contains("different first code")
     );
-    let enrolled = home.done(&["enroll"]);
-    assert!(!enrolled["note"].as_str().unwrap().contains("check-code"));
+    let enrolled = home.enrollment_note();
+    assert!(enrolled.contains("different first code") && !enrolled.contains("check-code"));
+    home.stop();
     let replacement = Member::new(&provision, &kt);
     let (id, code) = offline.invite(&org, &replacement);
     assert_ne!(id, human.principal.to_string());
     assert_eq!(replacement.up(&provision)["result"]["principal"], id);
+    replacement.stop();
     let returning = Member::new(&provision, &kt);
     let request = returning.done(&["enroll", "--recover", id.as_str().unwrap()]);
     let (proof, _) = recovered_with(&code, &request);
     returning.done(&["enroll", "--recovery-proof", &proof]);
     assert_eq!(returning.up(&provision)["result"]["principal"], id);
+    returning.stop();
     running.stop().await;
+}
+
+/// A person's first device whose first code the journal has, while its organization's separate
+/// authority, reached through `running`, did not confirm the registration to it.
+async fn unconfirmed(
+    org: &mut Org,
+    provision: &RemoteBrokerProvision,
+    kt: &Watched,
+    running: &Daemon,
+) -> Member {
+    let home = Member::new(provision, kt);
+    let human = home.enroll(org, running, 2).await;
+    support::keep_controllers(home.state.path(), &human);
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(home.state.path())
+        .await
+        .unwrap();
+    let endpoint = runtime.endpoint();
+    let connection =
+        rtkd_core::connection::read(&home.state.path().join("connection.toml")).unwrap();
+    let client = rtk_sdk::BrokerClient::start(
+        endpoint.clone(),
+        connection
+            .connector(std::sync::Arc::new(SystemClock))
+            .unwrap(),
+    );
+    client
+        .connected(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(endpoint.journal_first_code(&client).await.unwrap());
+    assert_eq!(
+        endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
+        rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+            .unwrap()
+            .verifying_key()
+    );
+    client.stop().await.unwrap();
+    home
 }
 
 /// §4.6. The journal receipt alone is insufficient after the device lost
@@ -1651,37 +1708,10 @@ async fn separate_registration_is_confirmed_before_recommending_the_code() {
     let mut org = Org::new();
     let (_, provision, kt, _) = certified(&mut org).await;
     let running = host(&org).await;
-    let home = Member::new(&provision, &kt);
-    let human = home.enroll(&mut org, &running, 2).await;
-    {
-        let runtime = rtkd_core::endpoint::EndpointRuntime::open(home.state.path())
-            .await
-            .unwrap();
-        let endpoint = runtime.endpoint();
-        let connection =
-            rtkd_core::connection::read(&home.state.path().join("connection.toml")).unwrap();
-        let client = rtk_sdk::BrokerClient::start(
-            endpoint.clone(),
-            connection
-                .connector(std::sync::Arc::new(SystemClock))
-                .unwrap(),
-        );
-        client
-            .connected(std::time::Duration::from_secs(30))
-            .await
-            .unwrap();
-        assert!(endpoint.journal_first_code(&client).await.unwrap());
-        assert_eq!(
-            endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
-            rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
-                .unwrap()
-                .verifying_key()
-        );
-        client.stop().await.unwrap();
-    }
+    let home = unconfirmed(&mut org, &provision, &kt, &running).await;
     home.done(&["daemon", "status"]);
     running.stop().await;
-    let note = home.done(&["enroll"])["note"].as_str().unwrap().to_owned();
+    let note = home.enrollment_note();
     assert!(
         note.contains("authority") && !note.contains("check-code"),
         "{note}"
@@ -1695,5 +1725,29 @@ async fn separate_registration_is_confirmed_before_recommending_the_code() {
             .contains("check-code"),
         "{ready}"
     );
+    home.stop();
     running.stop().await;
+}
+
+/// §4.6. A server put back from a copy answers no enrollment step, and says so as a server without
+/// a separate authority does. The person still hears that nobody confirmed the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_reaches_no_authority_does_not_confirm_the_code() {
+    let mut org = Org::new();
+    let (_, provision, kt, broker) = certified(&mut org).await;
+    let running = host(&org).await;
+    let home = unconfirmed(&mut org, &provision, &kt, &running).await;
+    running.stop().await;
+    rtk_broker::place::declare_copy(&broker).unwrap();
+    let running = host(&org).await;
+    // `up` itself ends here: the restored server has yet to be told what it lost.
+    let up = home.up(&provision);
+    assert_eq!(up["outcome"], "outcome-unknown: evidence-gap", "{up}");
+    let note = home.enrollment_note();
+    home.stop();
+    running.stop().await;
+    assert!(
+        note.contains("cannot confirm") && !note.contains("check-code"),
+        "{note}"
+    );
 }

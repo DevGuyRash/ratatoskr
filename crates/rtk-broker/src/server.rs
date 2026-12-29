@@ -49,6 +49,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
@@ -81,6 +82,7 @@ pub(crate) struct Server<P, J> {
     pub(crate) tls: rtk_net::tls::ServerTls,
     #[cfg(feature = "ohttp")]
     pub(crate) oblivious_gateways: Vec<Arc<rtk_net::oblivious::Gateway>>,
+    pub(crate) relay_lookups: std::collections::BTreeMap<IpAddr, crate::config::Rate>,
     pub(crate) allowed_origins: Vec<String>,
     pub(crate) behind_proxy: bool,
     /// Whether this broker dates its KT checkpoints with its own co-signer (§5.1, §7.6).
@@ -174,7 +176,7 @@ where
         .export_keying_material(&mut exporter, EXPORTER_LABEL, None)
         .map_err(|_| BrokerError::Failed("TLS exporter"))?;
     let conn = Conn {
-        ip: peer.ip(),
+        ip: peer.ip().to_canonical(),
         exporter,
         permit: Arc::new(std::sync::Mutex::new(Some(permit))),
     };
@@ -827,7 +829,7 @@ where
         tokio::select! {
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
             _ = delivery_changed.changed() => {}
-            live = session.next_live() => match live {
+            live = session.next_live(), if !pending => match live {
                 Some(live) => session.absorb(live).await,
                 None => return frames_response(&[]),
             },
@@ -901,7 +903,7 @@ where
             tokio::select! {
                 () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}
                 _ = delivery_changed.changed() => {}
-                live = session.next_live() => match live {
+                live = session.next_live(), if !pending => match live {
                     Some(live) => session.absorb(live).await,
                     None => return,
                 },
@@ -957,15 +959,16 @@ where
         return not_found();
     };
     let shared = &server.shared;
+    let aggregate = relayed && server.relay_lookups.contains_key(&ip);
     let rate = shared.rates.feeds;
     let rate = crate::config::Rate {
         count: rate
             .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            .saturating_mul(if aggregate { RELAY_RATE_MULTIPLIER } else { 1 }),
         ..rate
     };
     if !shared.limiter.allow(
-        if relayed { "ohttp-feed" } else { "feed" },
+        if aggregate { "ohttp-feed" } else { "feed" },
         &[(Subject::Address(ip), rate)],
         shared.now(),
     ) {
@@ -1012,15 +1015,16 @@ where
     J: JournalStore + Clone + 'static,
 {
     let shared = &server.shared;
+    let aggregate = relayed && server.relay_lookups.contains_key(&ip);
     let rate = shared.rates.directory_searches;
     let rate = crate::config::Rate {
         count: rate
             .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            .saturating_mul(if aggregate { RELAY_RATE_MULTIPLIER } else { 1 }),
         ..rate
     };
     if !shared.limiter.allow(
-        if relayed {
+        if aggregate {
             "ohttp-directory-search"
         } else {
             "directory-search"
@@ -1082,26 +1086,27 @@ where
             | (&Method::GET, "/v1/kt/checkpoint" | "/v1/kt/consistency")
     ) {
         let shared = &server.shared;
-        let rate = shared.rates.lookups;
-        let rate = crate::config::Rate {
-            count: rate
-                .count
-                .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
-            ..rate
+        // Only an operator-declared transport peer gets an aggregate KT allowance.
+        // OHTTP by itself says nothing about how many people share this address.
+        let declared = server.relay_lookups.get(&ip).filter(|_| relayed);
+        let (bucket, rate, refusal) = match declared {
+            Some(&rate) if shared.rates.lookups.count != 0 => {
+                ("ohttp-kt-lookup", rate, rtk_net::fetch::KT_RELAY_LIMIT)
+            }
+            _ => (
+                "kt-lookup",
+                shared.rates.lookups,
+                rtk_net::fetch::KT_ADDRESS_LIMIT,
+            ),
         };
-        if !shared.limiter.allow(
-            if relayed {
-                "ohttp-kt-lookup"
-            } else {
-                "kt-lookup"
-            },
-            &[(Subject::Address(ip), rate)],
-            shared.now(),
-        ) {
+        if !shared
+            .limiter
+            .allow(bucket, &[(Subject::Address(ip), rate)], shared.now())
+        {
             return respond(
                 StatusCode::TOO_MANY_REQUESTS,
                 "text/plain",
-                Bytes::from_static(b"overloaded"),
+                Bytes::from_static(refusal),
             );
         }
     }
@@ -1164,7 +1169,11 @@ where
         &[(
             Subject::Address(conn.ip),
             crate::config::Rate {
-                count: rate.count.saturating_mul(RELAY_RATE_MULTIPLIER),
+                count: if server.relay_lookups.contains_key(&conn.ip) {
+                    rate.count.saturating_mul(RELAY_RATE_MULTIPLIER)
+                } else {
+                    rate.count
+                },
                 per_ms: rate.per_ms,
             },
         )],
@@ -1611,6 +1620,11 @@ where
     let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
         return not_found();
     };
+    // A prefix or malformed handle isn't an exact lookup. Only a failure
+    // to answer a valid query should report an unavailable log.
+    if identifier.alpha().is_err() {
+        return not_found();
+    }
     // A handle of a domain a peer hosts resolves through that peer's KT, by exact match
     // (§18.1); its answer passes through unchanged and the client verifies it.
     let content = "application/vnd.ratatoskr.kt-lookup";
@@ -1751,15 +1765,16 @@ where
     {
         return not_found();
     }
+    let aggregate = relayed && server.relay_lookups.contains_key(&ip);
     let rate = shared.rates.link_fetches;
     let rate = crate::config::Rate {
         count: rate
             .count
-            .saturating_mul(if relayed { RELAY_RATE_MULTIPLIER } else { 1 }),
+            .saturating_mul(if aggregate { RELAY_RATE_MULTIPLIER } else { 1 }),
         ..rate
     };
     if !shared.limiter.allow(
-        if relayed { "ohttp-links" } else { "links" },
+        if aggregate { "ohttp-links" } else { "links" },
         &[(Subject::Address(ip), rate)],
         shared.now(),
     ) {
@@ -2039,10 +2054,37 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let bytes = frame.encode()?;
+    if frame.op == core_ops::SESSION_READY {
+        rtk_env::failpoint!("broker.write_session_ready")
+            .map_err(|_| BrokerError::Failed("websocket write"))?;
+    }
     tokio::time::timeout(timeout, ws.send(Message::Binary(bytes.into())))
         .await
         .map_err(|_| BrokerError::Failed("slow client"))?
         .map_err(|_| BrokerError::Failed("websocket write"))
+}
+
+/// Publication precedes the ready write. Its deadline, cancellation or a write
+/// failure must release the same registration as a connection that reached service.
+struct WssRegistration<'a, P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    server: &'a Server<P, J>,
+    session: Arc<Session>,
+}
+
+impl<P, J> Drop for WssRegistration<'_, P, J>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    fn drop(&mut self) {
+        // An actor may still own the session after its request lane has gone away.
+        self.server.sessions.end(&self.server.shared, &self.session);
+        tracing::trace!(name: "broker.wss_ended", "WSS session deregistered");
+    }
 }
 
 /// One WSS session: establishment frames, then signed batches in and deliveries out.
@@ -2100,10 +2142,14 @@ where
                     };
                     match proved {
                         Ok(session) => {
-                            let mut ready = ready_frame(&session)?;
+                            let registered = WssRegistration {
+                                server: &server,
+                                session,
+                            };
+                            let mut ready = ready_frame(&registered.session)?;
                             ready.corr = frame.corr;
                             ws_send(&mut ws, &ready, write_timeout).await?;
-                            return Ok(session);
+                            return Ok(registered);
                         }
                         Err(error) => {
                             let mut refused = refusal(&error);
@@ -2117,15 +2163,16 @@ where
             }
         }
     });
-    let session = tokio::select! {
+    let registered = tokio::select! {
         session = establish => session
             .map_err(|_| BrokerError::Failed("session establishment deadline"))??,
         () = shared.cancel.cancelled() => return Ok(()),
     };
     drop(probes);
-    let result = ws_serve(&server, &mut ws, &session, &mut probe_rx).await;
-    server.sessions.end(&shared, &session);
-    if let Some(reason) = session.closer.reason()
+    let result = ws_serve(&server, &mut ws, &registered.session, &mut probe_rx).await;
+    let reason = registered.session.closer.reason();
+    drop(registered);
+    if let Some(reason) = reason
         && let Some(frame) = close_frame(reason)
     {
         let _ = ws_send(&mut ws, &frame, write_timeout).await;
@@ -2157,10 +2204,13 @@ where
     let mut lanes = Lanes::default();
     // Keep a partially consumed page across socket and request wins, even
     // when delivery is waiting for a space actor.
-    let delivery = next_page(&shared, session);
-    tokio::pin!(delivery);
+    let mut delivery = next_page(&shared, session);
     loop {
-        if session.ended(shared.now()).is_some() {
+        if let Some(reason) = session.ended(shared.now()) {
+            if reason == Outcome::Fenced {
+                let last = last_answers(server, ws, session, &mut lanes);
+                let _ = tokio::time::timeout(LAST_ANSWERS, last).await;
+            }
             return Ok(());
         }
         let expires_in =
@@ -2177,16 +2227,18 @@ where
                 }
             }
             page = &mut delivery => {
+                let page = page.map_err(|_| BrokerError::Failed("a delivery's task"))?;
                 let Some(frames) = page? else { return Ok(()) };
                 for frame in frames {
                     ws_send(ws, &frame, write_timeout).await?;
                 }
-                delivery.set(next_page(&shared, session));
+                delivery = next_page(&shared, session);
             }
             Some(probe) = probe_rx.recv() => {
                 ping(ws, &mut probes, probe, write_timeout).await?;
             }
-            () = session.closer.closed() => return Ok(()),
+            // Judged at the top of the loop.
+            () = session.closer.closed() => {}
             () = tokio::time::sleep_until(last_heard + idle) => {
                 return Err(BrokerError::Failed("idle timeout"));
             }
@@ -2199,11 +2251,46 @@ where
     }
 }
 
-/// Only the connection ending cancels a delivery in progress.
-async fn next_page<P, J>(
-    shared: &Arc<Shared<P, J>>,
-    session: &Session,
-) -> BrokerResult<Option<Vec<Frame>>>
+/// How long a connection whose space went to another sequencer waits for answers it still owes.
+const LAST_ANSWERS: Duration = Duration::from_secs(1);
+
+/// A session closed as `fenced` lost no right: its space goes on elsewhere. What was asked before
+/// is answered, so that a refusal does not look like an unknown outcome.
+async fn last_answers<P, J, S>(
+    server: &Arc<Server<P, J>>,
+    ws: &mut WebSocketStream<S>,
+    session: &Arc<Session>,
+    lanes: &mut Lanes,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    while let Some(answers) = lanes.answers(server, session).await {
+        for answer in answers? {
+            ws_send(ws, &answer, LAST_ANSWERS).await?;
+        }
+    }
+    Ok(())
+}
+
+type Page = BrokerResult<Option<Vec<Frame>>>;
+
+/// Only the connection ending cancels a delivery in progress. It goes on in a task of its own while
+/// the connection reads, writes or answers a request: it can hold the store's only writer, which the
+/// request may be waiting for.
+fn next_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Arc<Session>) -> AbortOnDropHandle<Page>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let (owner, session) = (shared.clone(), session.clone());
+    let page = async move { wait_for_page(&owner, &session).await };
+    AbortOnDropHandle::new(shared.tracker.spawn(page))
+}
+
+async fn wait_for_page<P, J>(shared: &Arc<Shared<P, J>>, session: &Session) -> Page
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -2211,13 +2298,17 @@ where
     let mut delivery_changed = session.delivery_changed.subscribe();
     loop {
         delivery_changed.borrow_and_update();
-        let frames = session
-            .ready_frames(shared, shared.limits.catch_up_page)
-            .await?;
-        if !frames.is_empty() {
-            return Ok(Some(frames));
+        // Ask whether the device still has standing only when there is something to send.
+        let mut pending = session.delivery_pending().await;
+        if pending {
+            let frames = session
+                .ready_frames(shared, shared.limits.catch_up_page)
+                .await?;
+            if !frames.is_empty() {
+                return Ok(Some(frames));
+            }
+            pending = session.delivery_pending().await;
         }
-        let pending = session.delivery_pending().await;
         tokio::select! {
             _ = delivery_changed.changed() => {}
             () = tokio::time::sleep(crate::session::DELIVERY_RETRY), if pending => {}

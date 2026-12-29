@@ -244,6 +244,7 @@ fn spend_rules(
         generation: Generation(1),
         evidence,
         recipients: vec![Recipient {
+            device: None,
             principal: p(2),
             agent: true,
             custodian,
@@ -281,6 +282,7 @@ fn spend_rules(
         high_value: false,
         require_charged: false,
         require_attested: false,
+        carry_key: None,
         revocation_freshness: bound,
     };
     let checks = results.entry("H-SEC-9").or_default();
@@ -305,6 +307,7 @@ fn spend_rules(
     );
     let before_sharing = policy.clone();
     policy.recipients.push(Recipient {
+        device: None,
         principal: p(3),
         agent: true,
         custodian: other,

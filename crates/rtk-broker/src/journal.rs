@@ -259,6 +259,18 @@ impl WitnessedHeads {
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
+        self.check_positions(old, now)
+    }
+
+    /// The caller verified the owner's signed succession. Each set of inclusion proofs
+    /// must still verify under its own origin, with the same signing key and witnesses.
+    pub(crate) fn check_after_succession(&self, old: &Self, now: Timestamp) -> BrokerResult<()> {
+        if old.log_key != self.log_key || old.policy != self.policy {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        self.check_positions(Some(old), now)
+    }
+    fn check_positions(&self, old: Option<&Self>, now: Timestamp) -> BrokerResult<()> {
         for (current, previous) in [
             (&self.authority, old.map(|old| &old.authority)),
             (&self.evidence, old.map(|old| &old.evidence)),
@@ -285,7 +297,7 @@ impl WitnessedHeads {
                     prior,
                     &next.journal_head,
                     &self.policy,
-                    &self.origin,
+                    old.map_or(&self.origin, |prior| &prior.origin),
                     &self.log_key,
                     now,
                 )?;
@@ -389,6 +401,7 @@ pub(crate) struct Journals<P, J> {
     pub(crate) authority: J,
     pub(crate) evidence: J,
     compute: Arc<ComputePool>,
+    tracker: tokio_util::task::TaskTracker,
     registered: std::sync::Mutex<BTreeSet<(u8, Scope)>>,
     mode: RwLock<ServingMode>,
     refusal: RwLock<Option<Outcome>>,
@@ -424,12 +437,19 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    pub(crate) fn new(primary: P, authority: J, evidence: J, compute: Arc<ComputePool>) -> Self {
+    pub(crate) fn new(
+        primary: P,
+        authority: J,
+        evidence: J,
+        compute: Arc<ComputePool>,
+        tracker: tokio_util::task::TaskTracker,
+    ) -> Self {
         Self {
             primary,
             authority,
             evidence,
             compute,
+            tracker,
             registered: std::sync::Mutex::new(BTreeSet::new()),
             mode: RwLock::new(ServingMode::FailClosed),
             refusal: RwLock::new(Some(Outcome::JournalUnavailable)),
@@ -548,7 +568,7 @@ where
         validate: V,
     ) -> BrokerResult<AppendOutcome>
     where
-        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         self.commit_authority_keyed(lease, event, event.dedup_key()?, validate)
             .await
@@ -566,7 +586,7 @@ where
         validate: V,
     ) -> BrokerResult<AppendOutcome>
     where
-        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         self.commit_authority_data(lease, event, key, AuthorityData::default(), validate)
             .await
@@ -581,7 +601,7 @@ where
         validate: V,
     ) -> BrokerResult<AppendOutcome>
     where
-        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         let body = encode(&AuthorityRecord {
             event: event.clone(),
@@ -600,7 +620,7 @@ where
         validate: V,
     ) -> BrokerResult<AppendOutcome>
     where
-        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send,
+        V: for<'a> FnOnce(&'a mut P::ApplyTxn) -> ApplyFuture<'a> + Send + 'static,
     {
         self.require_serving()?;
         self.settle(scope).await?;
@@ -615,17 +635,40 @@ where
         // application is known complete. Dropping this future at any await must not leave a
         // committed suffix invisible to the next operation.
         let writer = self.block_for_commit(scope).await?;
-        let outcome = match rtk_store::commit_journal_first(
-            &self.primary,
-            &self.authority,
-            JournalKind::Authority,
-            lease,
-            (scope, key, body),
-            validate,
-            &apply_authority::<P::ApplyTxn>,
-        )
-        .await
-        {
+        // Dropping a submitted append future does not recall a SQLite writer
+        // or a COMMIT already sent to a server. Keep the scope gate with the
+        // operation until application finishes. If the receiver disappears,
+        // dropping the returned guard leaves the marker for the next reader.
+        let primary = self.primary.clone();
+        let authority = self.authority.clone();
+        let caller = tokio_util::sync::CancellationToken::new();
+        let _cancel = caller.clone().drop_guard();
+        let (writer, result) = self
+            .tracker
+            .spawn(async move {
+                let result = rtk_store::commit_journal_first(
+                    &primary,
+                    &authority,
+                    JournalKind::Authority,
+                    lease,
+                    (scope, key, body),
+                    move |tx| {
+                        Box::pin(async move {
+                            validate(tx).await?;
+                            if caller.is_cancelled() {
+                                return Err(StoreError::Refused(Outcome::TimedOut));
+                            }
+                            Ok(())
+                        })
+                    },
+                    &apply_authority::<P::ApplyTxn>,
+                )
+                .await;
+                (writer, result)
+            })
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
+        let outcome = match result {
             Ok(outcome) => {
                 self.repairs().complete(scope);
                 drop(writer);
@@ -765,28 +808,34 @@ where
         Ok(self.appended(scope, 0, key).await?.is_some())
     }
 
-    /// The entry of `scope` after position `after` carrying `key`, if the journal holds one.
+    /// A durable append alone is not yet permission to act (§19 steps 3–5).
+    pub(crate) async fn applied(
+        &self,
+        scope: Scope,
+        key: rtk_proto::DedupKey,
+    ) -> BrokerResult<bool> {
+        let Some(entry) = self.appended(scope, 0, key).await? else {
+            return Ok(false);
+        };
+        let head = self
+            .primary
+            .applied_head(JournalKind::Authority, scope)
+            .await?;
+        Ok(entry.position() <= head.position)
+    }
+
     async fn appended(
         &self,
         scope: Scope,
         after: u64,
         key: rtk_proto::DedupKey,
     ) -> BrokerResult<Option<JournalEntry>> {
-        let mut from = after.saturating_add(1);
-        loop {
-            let entries = self
-                .authority
-                .read_from(scope, from, 128)
-                .await
-                .map_err(journal_error)?;
-            let Some(last) = entries.last().map(JournalEntry::position) else {
-                return Ok(None);
-            };
-            if let Some(entry) = entries.into_iter().find(|entry| entry.dedup_key() == key) {
-                return Ok(Some(entry));
-            }
-            from = last.saturating_add(1);
-        }
+        Ok(self
+            .authority
+            .find_dedup(scope, key)
+            .await
+            .map_err(journal_error)?
+            .filter(|entry| entry.position() > after))
     }
 
     /// Settle any durable E1 append before another writer can use its sequence or ledger state.
@@ -1114,6 +1163,7 @@ where
         &self,
         restored: bool,
         embedded: bool,
+        partner_return: bool,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
     ) -> BrokerResult<RestoreReport> {
@@ -1263,11 +1313,12 @@ where
                 .any(|(kind, _)| *kind == JournalKind::Evidence),
         };
         let mut evidence_gaps = Vec::new();
-        if evidence_incomplete {
+        if evidence_incomplete || partner_return {
             // A space keeps its requests only where an independent journal shows its evidence
             // whole, and nothing is wrong with the journal as such.
             let mut found = failures.iter().filter(|f| f.0 == JournalKind::Evidence);
-            let some_scopes_only = found.clone().next().is_some()
+            let some_scopes_only = !partner_return
+                && found.clone().next().is_some()
                 && found.all(|(_, scope, _)| *scope != Scope::Deployment)
                 && self.evidence.qualification() != Qualification::LocalOnly;
             evidence_gaps = self
@@ -1363,6 +1414,137 @@ where
         }
         Ok(gaps)
     }
+}
+
+/// PRD §19 steps 3–4. A running node can inherit committed work without a
+/// new request. The hint is never a decision: compare actual primary progress,
+/// then replay under the primary lock. Only space actors need succession.
+pub(crate) async fn recover_pending<P, J>(
+    shared: Arc<crate::context::Shared<P, J>>,
+    kind: JournalKind,
+) where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let follow = async {
+        let mut after = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            if shared.journals.mode() != ServingMode::Serving {
+                continue;
+            }
+            match recover_page(&shared, kind, after).await {
+                Ok(next) => after = next,
+                Err(error) => {
+                    tracing::warn!(%error, ?kind, "pending journal applications could not be checked")
+                }
+            }
+        }
+    };
+    tokio::select! {
+        () = shared.cancel.cancelled() => {}
+        () = follow => {}
+    }
+}
+
+async fn recover_page<P, J>(
+    shared: &Arc<crate::context::Shared<P, J>>,
+    kind: JournalKind,
+    after: Option<Scope>,
+) -> BrokerResult<Option<Scope>>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    const PAGE: usize = 128;
+    let journals = &shared.journals;
+    let journal = journals.journal(kind);
+    let page = journal.pending_applications(after, PAGE).await?;
+    if page.is_empty() {
+        return Ok(None);
+    }
+    use futures::StreamExt;
+    use std::time::Duration;
+    // Keep a slow scope from occupying the only worker. Bound concurrency too:
+    // replay must leave primary connections available for ordinary traffic.
+    let next = if page.len() == PAGE {
+        page.last().map(|row| row.0)
+    } else {
+        None
+    };
+    let mut checks = futures::stream::iter(page)
+        .map(|(scope, position)| async move {
+            let check = async {
+                let applied = journals.primary.applied_head(kind, scope).await?.position;
+                if position.is_some_and(|wanted| applied >= wanted) {
+                    return Ok(Some(applied));
+                }
+                // An object-store intent can precede the head CAS. Never trigger
+                // space succession on an orphan, or retire the future position.
+                if journal.head(scope).await?.position <= applied {
+                    return Ok(Some(applied));
+                }
+                if !matches!(scope, Scope::Space(_)) && kind == JournalKind::Authority {
+                    // Exactly as at startup, replay cannot append and takes no generation.
+                    // In particular another broker's KT scope determines its tenure.
+                    let lock = shared.scope_lock(scope);
+                    if let Ok(_guard) = lock.try_lock() {
+                        journals.repair(scope).await?;
+                    }
+                }
+                Ok::<_, BrokerError>(None)
+            };
+            (
+                scope,
+                tokio::time::timeout(Duration::from_secs(4), check).await,
+            )
+        })
+        .buffer_unordered(4);
+    let mut done = Vec::new();
+    let mut spaces = BTreeSet::new();
+    while let Some((scope, result)) = checks.next().await {
+        match result {
+            Ok(Ok(Some(position))) => done.push((scope, position)),
+            Ok(Ok(None)) => {
+                if matches!(scope, Scope::Space(_)) {
+                    spaces.insert(scope);
+                }
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, ?kind, ?scope, "journal application will be retried")
+            }
+            Err(_) => tracing::warn!(
+                ?kind,
+                ?scope,
+                "journal application timed out and will be retried"
+            ),
+        }
+    }
+    if !done.is_empty()
+        && let Err(error) = journal.acknowledge_applications(&done).await
+    {
+        tracing::warn!(%error, ?kind, "applied positions will be checked again");
+    }
+    // Only a space actor can move the sequencer fences and reload its view.
+    // A busy actor leaves the hint for another pass.
+    if !spaces.is_empty() {
+        let available = match shared.leases.available(spaces).await {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                tracing::warn!(%error, ?kind, "space recovery will be retried");
+                return Ok(next);
+            }
+        };
+        for scope in available {
+            if let Scope::Space(space) = scope {
+                let _ = crate::space::handle(shared, space).submit(
+                    crate::space::Command::Repair,
+                    rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
+                );
+            }
+        }
+    }
+    Ok(next)
 }
 
 fn journal_error(error: StoreError) -> BrokerError {
@@ -1740,6 +1922,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 && let Ok(rtk_identity::IdentityRecord::Expulsion { expulsion, .. }) =
                     rtk_identity::IdentityRecord::decode(record)
             {
+                tx.index_revocation(entry.position()).await?;
                 let (_, key) = revocation_state(&expulsion.statement.target());
                 tx.put(key, store_encode(&expulsion.statement.at)?).await?;
             }
@@ -1795,6 +1978,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             AuthorityEvent::RequestForceClose {
                 space,
                 request,
+                operator,
                 report,
                 ..
             } => {
@@ -1803,8 +1987,15 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 if record.request != *request {
                     return Err(StoreError::Refused(Outcome::HeaderMismatch));
                 }
+                let notice = crate::wire::Notice::RequestForceClosed {
+                    operator: *operator,
+                    report: record.clone(),
+                }
+                .digest()
+                .map_err(store_invalid)?;
                 crate::space::apply_force_close(
                     tx,
+                    notice,
                     &crate::request_control::ForceClosed {
                         space: *space,
                         record,
@@ -1817,6 +2008,9 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 .await
             }
             AuthorityEvent::Revocation { target, at, .. } => {
+                if matches!(event.scope(), Scope::Principal(_)) {
+                    tx.index_revocation(entry.position()).await?;
+                }
                 let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await
             }
@@ -1930,6 +2124,8 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             // submitter may remove the device was decided before it was journaled.
             AuthorityEvent::IdentityRecord { .. } => match removal_in(&event) {
                 Some(removal) => {
+                    // Even without a relay credential this closes local sessions.
+                    tx.index_revocation(entry.position()).await?;
                     let removal = &removal.statement;
                     tx.put(removed_device_key(removal.device), Vec::new())
                         .await?;

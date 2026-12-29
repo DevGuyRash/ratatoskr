@@ -4,7 +4,7 @@
 //! The authority journal alone cannot show that. The broker signs what it says of it, and one that
 //! leaves an entry out signs that nothing is missing. So the device that made a secret says in the
 //! space itself which of its secrets stand and which are over: at once when that changes, and
-//! again every [`RENEWED`] while one stands. A holder uses somebody else's secret only on a word
+//! again every [`RENEWED`] while one stands. A holder uses another device's secret only on a word
 //! that names it and is no older than [`SECRET_WORD_LASTS`].
 //!
 //! * **An entry left out of the journal** changes nothing: the word says the same end, sealed.
@@ -24,8 +24,8 @@
 //! nothing happened, and hides from the holders everything the ending device sends, keeps the secret
 //! in use until it expires. So does one that hides a burn by somebody else from everybody.
 //!
-//! A person's own other devices apply the word and need none to go on using a secret, or a lost device
-//! would take the person's own secrets with it.
+//! Only the device that made the secret can proceed without that word. Losing
+//! that device leaves its copies waiting once its last word runs out.
 use crate::endpoint::Ctx;
 use crate::outbox::{self, EntryState};
 use crate::secret_standing::{self, GivenSecret, SecretEnd, SecretGift};
@@ -191,12 +191,20 @@ fn state(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         let made_here = newest.device == ctx.inner.device;
         let held_elsewhere = given.iter().any(|given| {
             ctx.now < given.gift.expires
-                && given.recipients.iter().any(|to| *to != given.gift.device)
+                && (given.onward || given.recipients.iter().any(|to| *to != given.gift.device))
         });
         if !held_elsewhere || !made_here && !ctx.tx.exists(ENDED_HERE, &ended_key(space, handle))? {
             continue;
         }
-        match secret_standing::end(ctx, &newest, &given)? {
+        let end = match secret_standing::end(ctx, &newest, &given) {
+            Ok(end) => end,
+            // Nothing is said of it. The ends of the others go out all the same.
+            Err(error) => {
+                tracing::warn!(target: "rtk_sdk", %handle, %error, "whether a given secret stands cannot be told");
+                continue;
+            }
+        };
+        match end {
             Some(SecretEnd::Outside) => {}
             Some(SecretEnd::Revoked { .. }) => {
                 state.ended.insert(handle, None);
@@ -243,7 +251,8 @@ fn due(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<Due> {
             return Ok(Due::Nothing);
         }
     }
-    if state.stands.is_empty() || secret_standing::read_lately(ctx, record)? {
+    let recent = secret_standing::read_lately(ctx, record)?;
+    if state.stands.is_empty() || recent {
         return Ok(Due::Now(state));
     }
     // An end waits for nothing.
@@ -311,7 +320,10 @@ impl Endpoint {
     pub async fn vouch_for_secrets(&self) -> Result<Vec<OutboxId>> {
         let given = self
             .run(|ctx| {
-                let mut given = Vec::new();
+                let mut given = crate::secret_proof::keep(ctx)?
+                    .into_iter()
+                    .map(|id| (id, true))
+                    .collect::<Vec<_>>();
                 for space in secret_standing::spaces_given_in(ctx, ctx.principal()?)? {
                     given.extend(give(ctx, space)?);
                 }
@@ -329,6 +341,9 @@ impl Endpoint {
     /// the end of.
     pub async fn vouching_waits(&self) -> Result<bool> {
         self.run(|ctx| {
+            if crate::secret_proof::waits_for_read(ctx)? {
+                return Ok(true);
+            }
             for space in secret_standing::spaces_given_in(ctx, ctx.principal()?)? {
                 if let Some(record) = crate::space::find(ctx.tx, space)?
                     && record.is_operational()

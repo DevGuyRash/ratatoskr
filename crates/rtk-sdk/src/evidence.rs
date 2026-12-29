@@ -198,6 +198,11 @@ pub(crate) fn complete(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
     let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
     Ok(proof.is_some_and(|head| !head.at.is_ahead_of(ctx.now)))
 }
+/// The same, and later than `since`: what came at that very moment may be missing.
+pub(crate) fn complete_after(ctx: &Ctx<'_>, space: SpaceId, since: Timestamp) -> Result<bool> {
+    let proof: Option<EvidenceHead> = ctx.tx.get(COMPLETE, space.as_bytes())?;
+    Ok(proof.is_some_and(|head| !head.at.is_ahead_of(ctx.now) && head.at > since))
+}
 pub(crate) fn covers(
     ctx: &Ctx<'_>,
     space: SpaceId,
@@ -384,6 +389,7 @@ impl Endpoint {
                     if page.is_empty() {
                         ctx.tx.put(COMPLETE, value.space.as_bytes(), &value)?;
                         ctx.tx.put(LAST_COMPLETE, value.space.as_bytes(), &value)?;
+                        crate::missed::evidence_read(ctx.tx, value.space)?;
                         ctx.tx.delete(NONCE, value.space.as_bytes())?;
                         ctx.tx.delete_prefix(PENDING, value.space.as_bytes())?;
                         return Ok(None);

@@ -575,13 +575,14 @@ async fn only_an_unsent_expired_notice_is_planned_again() {
 }
 
 async fn delayed_notice(boundary: &'static str) {
-    let time = Arc::new(rtk_env::ManualClock::new(clock().now()));
+    // Time passes, so that what is sent again later goes out.
+    let time = Arc::new(deployment::OffsetClock::default());
     let s = Scenario::with_clock(Platform::Slack, immediate(), true, time.clone()).await;
     s.peer_says("first batch").await;
     if boundary == "outbound.queued" {
         s.world.held.send_replace(deployment::Held {
             spaces: vec![s.carrier],
-            from_commit: false,
+            ..Default::default()
         });
     }
     rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);

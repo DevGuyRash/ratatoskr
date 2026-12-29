@@ -180,7 +180,7 @@ impl Daemon {
         Self::start_with(state, &binary()).await
     }
     pub async fn start_with(state: &Path, binary: &Path) -> Self {
-        Self::ready(Self::spawn(state, binary).await).await
+        Self::ready(Self::spawn(state, binary).await, state).await
     }
     /// Also let the shipped commands use this test daemon's local API.
     #[allow(dead_code)]
@@ -188,11 +188,13 @@ impl Daemon {
         Self::start_shared_with(state, &binary()).await
     }
     pub async fn start_shared_with(state: &Path, binary: &Path) -> Self {
-        Self::ready(Self::launch(state, binary, true).await).await
+        Self::ready(Self::launch(state, binary, true).await, state).await
     }
-    async fn ready(mut daemon: Self) -> Self {
+    async fn ready(mut daemon: Self, state: &Path) -> Self {
         let mut client = rtk_api::LocalClient::new(&daemon.socket, nix::unistd::geteuid().as_raw());
         client.set_token(clone_token(&daemon.token));
+        // The daemon serves before its authority runs, and refuses authority calls until then.
+        let authority = matches!(rtkd_core::roles::authority_provisioning(state), Ok(Some(_)));
         tokio::time::timeout(Duration::from_secs(120), async {
             loop {
                 if let Some(status) = daemon.child.try_wait().unwrap() {
@@ -201,13 +203,23 @@ impl Daemon {
                         daemon.errors()
                     );
                 }
-                if client
+                let status = client
                     .call::<rtk_api::ops::DaemonStatus>(
                         &rtk_api::dto::Empty {},
                         Duration::from_secs(5),
                     )
-                    .await
-                    .is_ok()
+                    .await;
+                if let Ok(rtk_api::dto::Response {
+                    reply: rtk_api::dto::Reply::Completed { result },
+                    ..
+                }) = status
+                    && (!authority
+                        || result
+                            .running
+                            .contains(&rtk_api::dto::DaemonRole::Authority)
+                        || daemon
+                            .errors()
+                            .contains("a process of the daemon did not start"))
                 {
                     break;
                 }

@@ -264,6 +264,7 @@ pub struct TwinGate {
     operation: String,
     principal: PrincipalId,
     schema: ProjectionSchema,
+    /// Only a completed match resets the reissue limit (§7.11), even across recovery.
     reissued: bool,
     quarantined: bool,
     dropped: BTreeSet<String>,
@@ -320,6 +321,11 @@ impl TwinGate {
     pub fn worst_bound(&self) -> Option<CollisionBound> {
         self.schema.worst_bound()
     }
+    /// A prepared call must settle on these exact lineages before a rotation.
+    pub fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn fallback(&self) -> bool {
         self.quarantined
     }
@@ -404,7 +410,6 @@ impl TwinGate {
         }
         *ledgers = next;
         self.pending = None;
-        self.reissued = false;
         self.completed.insert(release);
         Ok(())
     }
@@ -430,7 +435,6 @@ impl TwinGate {
         }
         *ledgers = next;
         self.pending = None;
-        self.reissued = false;
         self.completed.insert(release);
         Ok(true)
     }

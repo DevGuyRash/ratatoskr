@@ -41,20 +41,22 @@ where
             return Err(BrokerError::not_found());
         }
         let facts = facts(shared, declaration).await?;
-        let answer = store
+        let reservation = store
             .reserve_ticket(submission, ip, async { Ok(facts) }, &signer.compute)
             .await
             .map_err(refused)?;
         if declaration.verb == LinkVerb::JoinGuest {
             // A prior reservation may have answered without a new store commit.
             rtk_links::serving::begin_effect();
+            rtk_env::failpoint!("broker.before_open_exchange")
+                .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
             let (reply, response) = tokio::sync::oneshot::channel();
             crate::space::handle(shared, declaration.space).submit(
                 crate::space::Command::OpenJoinExchange {
                     request: redemption.exchange().map_err(refused)?,
                     requester: (redemption.principal, redemption.device),
                     approver: (declaration.creator, declaration.device),
-                    expires: declaration.expiry,
+                    expires: reservation.until,
                     reply,
                 },
                 rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
@@ -63,7 +65,7 @@ where
                 .await
                 .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))??;
         }
-        Ok(rtk_codec::to_vec(&answer)?)
+        Ok(rtk_codec::to_vec(&reservation.answer)?)
     }
 
     /// The redemption of a device that holds a session: its own, and nobody else's. The redeemer
@@ -98,6 +100,9 @@ where
             .inspect(redemption.link)
             .await
             .map_err(|error| BrokerError::from_outcome(&error))?;
+        if submission.partner.is_some() && row.declaration().verb != LinkVerb::JoinGuest {
+            return Err(BrokerError::not_found());
+        }
         self.redeem_ticket(shared, &store, signer, &row, submission, IpClass::Unknown)
             .await
     }
@@ -169,11 +174,11 @@ where
             REFUSE => {
                 let refuse = verified::<TicketRefuse>(request)?;
                 let store = open(refuse.space).await?;
-                store
+                let kept_out = store
                     .refuse_ticket(&refuse, caller.device)
                     .await
                     .map_err(refused)?;
-                Ok(rtk_codec::to_vec(&())?)
+                Ok(rtk_codec::to_vec(&kept_out)?)
             }
             _ => Err(BrokerError::refused(Outcome::CapabilityAbsent)),
         }

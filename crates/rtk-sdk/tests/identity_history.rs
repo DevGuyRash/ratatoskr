@@ -12,8 +12,8 @@ use common::{Member, Pki, WAIT, eventually, introduce, join};
 use rtk_crypto::{SeededRng, SigningKey, VerifyingKey};
 use rtk_env::{Clock, ManualClock, SystemClock};
 use rtk_identity::{
-    DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceKeyRotation, DeviceSetChange, IdentityRecord,
-    RecoveryCode, RecoveryKeyRotation,
+    DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceKeyRotation, DeviceSetChange, IdentityEvent,
+    IdentityRecord, RecoveryCode, RecoveryKeyRotation,
 };
 use rtk_policy::SpaceTemplate;
 use rtk_proto::{Admitter, ControlPayload, Payload, PrincipalKind, Signed};
@@ -256,11 +256,6 @@ async fn a_device_that_was_objected_to_stays_out_of_the_note_to_self() {
         .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
         .await
         .unwrap();
-    let key_of = |member: &Member| {
-        rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY)
-            .unwrap()
-            .unwrap()
-    };
     let take = async |notice| {
         for member in [&alice, &phone] {
             let notices = vec![Clone::clone(&notice)];
@@ -1812,6 +1807,422 @@ async fn a_member_who_was_away_takes_every_change_in_the_order_of_the_journal() 
             assert!(devices(&met.read_by(other).await).contains(&new.id));
         }
     }
+}
+
+/// Somebody recovers with a stolen code of Alice's and removes her device. She is in spaces of Bob's,
+/// and a third member, whose turn in a round comes before hers, is in the first of them.
+struct Stolen {
+    pki: Pki,
+    broker: common::SqliteBroker,
+    alice: Member,
+    bob: Member,
+    a: BrokerClient,
+    b: BrokerClient,
+    carol: (Member, BrokerClient),
+    spaces: Vec<rtk_types::SpaceId>,
+    recovery: rtk_sdk::IdentityNotice,
+    /// It stands ahead of the removal, which then counts for nothing.
+    objection: rtk_sdk::IdentityNotice,
+    removal: rtk_sdk::IdentityNotice,
+}
+impl Stolen {
+    async fn from_spaces(spaces: usize) -> Self {
+        let pki = common::system_pki();
+        let broker = pki.sqlite_broker();
+        broker.keep_journal(Vec::new());
+        let bob = Member::enroll(&pki, 9_542, PrincipalKind::Agent).await;
+        let mut alice = Member::enroll(&pki, 9_541, PrincipalKind::Agent).await;
+        let mut carol = Member::enroll(&pki, 9_543, PrincipalKind::Agent).await;
+        if alice.principal < carol.principal {
+            std::mem::swap(&mut alice, &mut carol);
+        }
+        let code = with_code(&mut alice).await;
+        let client = async |member: &Member| {
+            let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+            client.connected(WAIT).await.unwrap();
+            client
+        };
+        let (a, b, c) = (
+            client(&alice).await,
+            client(&bob).await,
+            client(&carol).await,
+        );
+        for (one, other) in [(&alice, &bob), (&carol, &bob), (&alice, &carol)] {
+            introduce(one, other).await;
+        }
+        let mut shared = Vec::new();
+        for _ in 0..spaces {
+            let template = pki.template(SpaceTemplate::Swarm);
+            let space = bob.endpoint.create_space(template, SpaceKind::Group).await;
+            let space = space.unwrap();
+            join(&pki, &bob, &b, &alice, space).await;
+            shared.push(space);
+        }
+        join(&pki, &bob, &b, &carol, shared[0]).await;
+        for member in [&alice, &bob] {
+            let acknowledged = member.endpoint.acknowledge_membership(shared[0], None);
+            acknowledged.await.unwrap();
+        }
+
+        let thief = Device::new(41);
+        let recovered_at = pki.now();
+        let certificate = thief.recovered(alice.principal, &code, recovered_at);
+        let recovery = thief.announcement(&certificate, &code);
+        let recovery = journaled(&pki, 1, recovered_at, recovery);
+        let objection = objection(&certificate, recovered_at, &key_of(&alice));
+        let objection = journaled(&pki, 2, pki.now(), objection);
+        let removal = removed_by(&pki, 3, &alice, &thief).await;
+        Self {
+            pki,
+            broker,
+            alice,
+            bob,
+            a,
+            b,
+            carol: (carol, c),
+            spaces: shared,
+            recovery,
+            objection,
+            removal,
+        }
+    }
+    /// Bob hears of `notices` in their space, wherever they stand in the journal.
+    async fn hear(&self, notices: &[&rtk_sdk::IdentityNotice]) {
+        let (bob, space) = (&self.bob.endpoint, self.spaces[0]);
+        let thread = bob.space_info(space).await.unwrap().main_thread;
+        for notice in notices {
+            let control = ControlPayload::Domain {
+                name: "rtk-sdk.identity".into(),
+                body: rtk_codec::to_vec(notice).unwrap(),
+            };
+            let notice = Compose::new(space, thread, Payload::Control(control));
+            let id = self.alice.endpoint.send(notice).await.unwrap();
+            let seq = self.a.wait_accepted(id, WAIT).await.unwrap();
+            let heard = async || bob.space_info(space).await.unwrap().cursor >= seq;
+            eventually(bob, heard).await;
+        }
+    }
+    /// Whether Bob holds a removal of Alice's device.
+    async fn is_removed(&self) -> bool {
+        let facts = self.bob.endpoint.identity_facts(self.alice.principal).await;
+        let removals = facts.unwrap().removals;
+        let mut removals = removals.iter().map(|held| &held.removal.statement);
+        removals.any(|removal| removal.device == self.alice.device)
+    }
+    /// In how many of the spaces Alice's device is.
+    async fn is_in(&self) -> usize {
+        let mut inside = 0;
+        for space in &self.spaces {
+            let info = self.bob.endpoint.space_info(*space).await.unwrap();
+            inside += usize::from(info.devices.contains(&self.alice.device));
+        }
+        inside
+    }
+    async fn look(&self) {
+        self.bob.endpoint.remove_departed(&self.b).await.unwrap();
+    }
+    async fn round(&self) -> Vec<PrincipalId> {
+        self.broker.take_identity_reads();
+        self.bob.endpoint.maintain_members(&self.b).await.unwrap();
+        self.broker
+            .take_identity_reads()
+            .into_iter()
+            .map(|(principal, ..)| principal)
+            .collect()
+    }
+    async fn close(self) {
+        self.a.close().await;
+        self.b.close().await;
+        self.carol.1.close().await;
+    }
+}
+fn key_of(member: &Member) -> rtk_crypto::SigningKey {
+    let key = rtk_crypto::KeyStore::signing_key(&*member.keystore, rtk_sdk::DEVICE_KEY);
+    key.unwrap().unwrap()
+}
+/// The removal of `gone` by its other device `by`, journaled at `position`.
+async fn removed_by(
+    pki: &Pki,
+    position: u64,
+    gone: &Member,
+    by: &Device,
+) -> rtk_sdk::IdentityNotice {
+    // A change is dated after what it builds on.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let removal = rtk_identity::DeviceSetRemoval {
+        principal: gone.principal,
+        device: gone.device,
+        removed_at: pki.now(),
+    };
+    let removal = DeviceSetChange::Removed {
+        removal: Signed::sign(removal, &by.key).unwrap(),
+        signer: by.key.verifying_key(),
+    };
+    journaled(pki, position, pki.now(), IdentityRecord::DeviceSet(removal))
+}
+
+/// §4.6, §4.7: Bob hears of the recovery and of the removal, and not of the objection between them. He
+/// reads Alice's journal before he takes anybody out, and only without an objection there she has to
+/// go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_is_taken_out_of_a_space_for_a_removal_that_may_not_count() {
+    for objected in [true, false] {
+        let stolen = Stolen::from_spaces(1).await;
+        let (recovery, removal) = (&stolen.recovery, &stolen.removal);
+        // The current identity layer defers the recovery until its
+        // journal position is covered. Only the removal arrives ahead.
+        stolen.broker.keep_journal(vec![recovery.clone()]);
+        stolen.round().await;
+        stolen.hear(&[removal]).await;
+        assert!(stolen.is_removed().await);
+        stolen.round().await;
+        assert_eq!(stolen.is_in().await, 1, "for what her journal does not say");
+
+        let mut journal = vec![recovery.clone(), removal.clone()];
+        if objected {
+            journal.insert(1, stolen.objection.clone());
+        }
+        stolen.broker.keep_journal(journal);
+        stolen.round().await;
+        assert_eq!(stolen.is_in().await == 1, objected);
+        assert_eq!(stolen.is_removed().await, !objected);
+        stolen.close().await;
+    }
+}
+
+/// §4.7: the org takes away one device of Alice's by its own word. Her journal holds no removal by her
+/// then, so nothing else is waited for. The device it names goes, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_word_of_the_org_about_one_device_takes_out_that_device_alone() {
+    for named in [true, false] {
+        let stolen = Stolen::from_spaces(1).await;
+        let (pki, alice) = (&stolen.pki, &stolen.alice);
+        let device = match named {
+            true => alice.device,
+            false => Device::new(43).id,
+        };
+        let expulsion = rtk_identity::Expulsion {
+            device: Some(device),
+            principal: alice.principal,
+            org: pki.org,
+            at: pki.now(),
+        };
+        let word = IdentityRecord::Expulsion {
+            expulsion: Signed::sign(expulsion, &pki.authority).unwrap(),
+            authority: pki.authority_cert.clone(),
+        };
+        let word = journaled(pki, 1, pki.now(), word);
+        stolen.broker.keep_journal(vec![word]);
+        stolen.round().await;
+        assert_eq!(stolen.is_in().await == 0, named);
+        stolen.close().await;
+    }
+}
+
+/// §4.7: Alice's journal says twice that her device is removed. What it said first counts for nothing,
+/// and Bob read that. He has only heard of the second, and what stands ahead of that he does not know.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_that_was_read_does_not_vouch_for_a_later_one() {
+    let stolen = Stolen::from_spaces(1).await;
+    let mut journal = vec![
+        stolen.recovery.clone(),
+        stolen.objection.clone(),
+        stolen.removal.clone(),
+    ];
+    stolen.broker.keep_journal(journal.clone());
+    stolen.round().await;
+    assert!(!stolen.is_removed().await);
+
+    let (pki, alice, other) = (&stolen.pki, &stolen.alice, Device::new(42));
+    let key = key_of(alice);
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let by = Admitter::Device(alice.device);
+    let linked = other.certificate(alice.principal, by, pki.now());
+    let certificate = Signed::sign(linked, &key).unwrap();
+    let linked = DeviceSetChange::Admitted {
+        proof: rtk_identity::DeviceProof::direct(&certificate, &other.key).unwrap(),
+        certificate,
+        signer: key.verifying_key(),
+    };
+    let linked = journaled(pki, 4, pki.now(), IdentityRecord::DeviceSet(linked));
+    let removal = removed_by(pki, 5, alice, &other).await;
+    stolen.hear(&[&linked, &removal]).await;
+    assert!(stolen.is_removed().await);
+    stolen.look().await;
+    assert_eq!(stolen.is_in().await, 1, "for what was not read yet");
+
+    journal.extend([linked, removal]);
+    stolen.broker.keep_journal(journal);
+    stolen.round().await;
+    assert_eq!(stolen.is_in().await, 0);
+    stolen.close().await;
+}
+
+/// §4.7: Bob holds a removal of Alice's device from elsewhere, and no entry of her journal names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_that_no_journal_holds_takes_nobody_out() {
+    let stolen = Stolen::from_spaces(1).await;
+    let (bob, alice) = (&stolen.bob.endpoint, &stolen.alice);
+    stolen.broker.keep_journal(vec![stolen.recovery.clone()]);
+    stolen.round().await;
+    let removal = IdentityEvent::from_authority(&stolen.removal.event);
+    let Some(IdentityEvent::Record(IdentityRecord::DeviceSet(DeviceSetChange::Removed {
+        removal,
+        signer,
+    }))) = removal.unwrap()
+    else {
+        panic!("it is a removal");
+    };
+    let mut facts = bob.identity_facts(alice.principal).await.unwrap();
+    facts.removals.push(rtk_sdk::DeviceRemoval {
+        removal,
+        signer,
+        after_certificates: facts.chain.len(),
+        signed_after: None,
+    });
+    bob.record_principal(facts).await.unwrap();
+    assert!(stolen.is_removed().await);
+    stolen.round().await;
+    assert_eq!(stolen.is_in().await, 1);
+
+    let journal = vec![stolen.recovery.clone(), stolen.removal.clone()];
+    stolen.broker.keep_journal(journal);
+    stolen.round().await;
+    assert_eq!(stolen.is_in().await, 0);
+    stolen.close().await;
+}
+
+/// §4.7: Alice has to leave four spaces of Bob's, and her journal cannot be read. His device asks for
+/// it once in a round, however many spaces wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_journal_that_many_spaces_wait_for_is_asked_for_once_a_round() {
+    let stolen = Stolen::from_spaces(4).await;
+    let (recovery, removal) = (&stolen.recovery, &stolen.removal);
+    stolen.hear(&[recovery, removal]).await;
+    let unreadable = JournalPage::EmptyUnsigned { through: 0 };
+    stolen.broker.serve_journal_pages(unreadable);
+    let (alice, carol) = (stolen.alice.principal, stolen.carol.0.principal);
+    for _ in 0..2 {
+        let mut reads = stolen.round().await;
+        reads.sort();
+        assert_eq!(reads, [carol, alice]);
+        assert_eq!(stolen.is_in().await, 4);
+    }
+    let journal = vec![recovery.clone(), removal.clone()];
+    stolen.broker.keep_journal(journal);
+    stolen.round().await;
+    assert_eq!(stolen.is_in().await, 0);
+    stolen.close().await;
+}
+
+/// The very next journal reply never arrives during the observation. Nor
+/// does the first space's acceptance. Neither can delay the second space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_page_wakes_every_space_before_the_tail_or_first_acceptance() {
+    let stolen = Stolen::from_spaces(2).await;
+    let endpoint = &stolen.bob.endpoint;
+    let mut spaces = stolen.spaces.clone();
+    let order = endpoint.spaces().await.unwrap();
+    spaces.sort_by_key(|space| order.iter().position(|s| s == space));
+    let first = spaces[0];
+    let second = spaces[1];
+    let gone = stolen.alice.device;
+    stolen
+        .broker
+        .keep_journal(vec![stolen.recovery.clone(), stolen.removal.clone()]);
+    stolen
+        .broker
+        .hold_answers(stolen.alice.principal, 3, Some(first));
+    let during = async {
+        eventually(endpoint, || async {
+            stolen.broker.held_answers() == 2
+                && !endpoint
+                    .space_info(second)
+                    .await
+                    .unwrap()
+                    .devices
+                    .contains(&gone)
+        })
+        .await;
+        assert!(
+            endpoint
+                .space_info(first)
+                .await
+                .unwrap()
+                .devices
+                .contains(&gone)
+        );
+        // The shared endpoint cannot launch a competing ordered reader.
+        let error = endpoint
+            .clone()
+            .sync_member_identities(&stolen.b)
+            .await
+            .unwrap_err();
+        assert_eq!(error.outcome(), Outcome::Overloaded);
+        stolen.broker.release_answers().await;
+    };
+    let (_, reads) = tokio::join!(during, stolen.round());
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|p| **p == stolen.alice.principal)
+            .count(),
+        2
+    );
+    assert_eq!(stolen.is_in().await, 0);
+    stolen.close().await;
+}
+
+/// An authority read races an older stationary member response. Reopen
+/// must resume at the position actually committed by the authority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_member_page_cannot_move_the_authority_cursor_back() {
+    use rtk_broker::wire::{AuthorityAccess, IdentityAuthorityAccess};
+    let mut stolen = Stolen::from_spaces(1).await;
+    let principal = stolen.alice.principal;
+    stolen.broker.hold_answers(principal, 0, None);
+    let authority = async {
+        let endpoint = &stolen.bob.endpoint;
+        eventually(endpoint, || async { stolen.broker.held_answers() == 1 }).await;
+        stolen.broker.keep_journal(vec![stolen.recovery.clone()]);
+        let access = IdentityAuthorityAccess {
+            org: stolen.pki.org,
+            principal,
+            issued_at: stolen.pki.now(),
+        };
+        let access = AuthorityAccess {
+            access: Signed::sign(access, &stolen.pki.authority).unwrap(),
+            authority: stolen.pki.authority_cert.clone(),
+        };
+        assert_eq!(endpoint.authority_sync(&stolen.b, access).await.unwrap(), 1);
+        stolen.broker.release_answers().await;
+    };
+    let ((), read) = tokio::join!(
+        authority,
+        stolen.bob.endpoint.sync_member_identities(&stolen.b)
+    );
+    read.unwrap();
+    stolen.b.close().await;
+    stolen.bob.reopen(&stolen.pki).await;
+    stolen.b = BrokerClient::start(stolen.bob.endpoint.clone(), stolen.broker.connector());
+    stolen.b.connected(WAIT).await.unwrap();
+    stolen.broker.take_log_requests();
+    stolen
+        .bob
+        .endpoint
+        .sync_member_identities(&stolen.b)
+        .await
+        .unwrap();
+    let requests = stolen.broker.take_log_requests();
+    assert_eq!(
+        requests
+            .iter()
+            .find(|r| r.principal == principal)
+            .unwrap()
+            .after,
+        1
+    );
+    stolen.close().await;
 }
 
 /// §4.1, §4.6: whoever hears in their space of an entry of Alice's journal before an earlier one knows

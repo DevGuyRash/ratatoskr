@@ -96,8 +96,8 @@ pub struct SystemInstaller {
     pub networks: BTreeMap<Service, PathBuf>,
     /// A service's remote broker and its pinned trust (`RemoteBrokerProvision`).
     pub brokers: BTreeMap<Service, PathBuf>,
-    /// The key-transparency log of the organization a service enrolls in (`KtTrust`), when that
-    /// is another than the one it makes for itself.
+    /// The key-transparency log a service's remote broker hosts (`KtTrust`). Without it a service
+    /// believes only the log it makes for itself, and can be introduced to nobody there.
     pub kt_trust: BTreeMap<Service, PathBuf>,
     /// The signed list of partner organizations a service trusts (`Signed<PartnerList>`, §18.1).
     pub partner_orgs: BTreeMap<Service, PathBuf>,
@@ -413,9 +413,13 @@ impl SystemInstaller {
             crate::custody::decode_network_provision(&bytes)?;
             put(service.configured("network", "rce"), bytes, 0o644);
         }
+        let mut anchors = BTreeMap::new();
         for (service, path) in &self.brokers {
             let bytes = source(path, MAX_FILE)?;
             crate::endpoint::decode_remote_provision(&bytes)?;
+            if self.partner_orgs.contains_key(service) {
+                anchors.insert(*service, bytes.clone());
+            }
             put(service.configured("broker", "rce"), bytes, 0o644);
         }
         for (service, path) in &self.kt_trust {
@@ -426,7 +430,12 @@ impl SystemInstaller {
         }
         for (service, path) in &self.partner_orgs {
             let bytes = source(path, MAX_FILE)?;
-            crate::partners::decode(&bytes)?;
+            let broker = match anchors.remove(service) {
+                Some(bytes) => Some(bytes),
+                None => held(&service.configured("broker", "rce"))?,
+            };
+            let previous = held(&service.configured("partner-orgs", "rce"))?;
+            crate::partners::check_service(broker.as_deref(), &bytes, previous.as_deref())?;
             put(service.configured("partner-orgs", "rce"), bytes, 0o644);
         }
         for (service, path) in &self.backup_keys {

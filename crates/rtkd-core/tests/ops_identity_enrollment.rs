@@ -1543,6 +1543,7 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
         space: Some(f.space),
         link: None,
         note: "my laptop".into(),
+        accept_disclosure: false,
         introduction: None,
     };
     let request = api::completed(d.call::<ops::Join>(&join).await).request;
@@ -2338,6 +2339,15 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
         d.call::<ops::SpaceCreate>(&team("undeclared")).await,
         Outcome::SeparationRequired,
     );
+    // Nor is there a name for a key: the authority has not followed this journal yet, so nothing can be
+    // brought to a custodian that takes no key on this daemon's word.
+    for device in [second.device(), runtime.device()] {
+        let evidence = runtime.endpoint().named_key(principal, device, None).await;
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&evidence.unwrap_err()),
+            Outcome::PolicyInputStale
+        );
+    }
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
     rtkd_core::identity::maintain(&runtime).await.unwrap();
     let declared = runtime
@@ -2695,6 +2705,13 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         swaps.push((part, answer));
     };
     swap("invitation", &|a| a.invitation = later.clone());
+    let mut redirected: Answer = parse(&answered, "test").unwrap();
+    redirected.recipient = theirs.recipient;
+    assert_ne!(redirected.code().unwrap(), code);
+    reported(
+        admit(text(&redirected).unwrap(), code.clone()).await,
+        Outcome::PolicyDenied,
+    );
     swap("offer", &|a| a.offer = theirs.offer.clone());
     swap("standing", &|a| a.standing = theirs.standing.clone());
     swap("a device that serves agents", &|a| {
@@ -2750,6 +2767,7 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
     assert_ne!(after, before);
     let swaps: Vec<Swap<Handover>> = vec![
         ("answer", Box::new(|h| h.answer = [7; 32])),
+        ("private rules", Box::new(|h| h.openings.ciphertext[0] ^= 1)),
         (
             "approval",
             Box::new(|h| {

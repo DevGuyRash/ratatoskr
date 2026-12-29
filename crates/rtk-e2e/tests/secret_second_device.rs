@@ -356,3 +356,113 @@ async fn a_laptop_whose_clock_is_behind_answers_and_uses_a_credential() {
     drop(laptop);
     desk.stop().await;
 }
+
+/// A removal from the desk's solo while the laptop was off does not revoke
+/// the laptop. It still needs cursor replay to learn which solo it can use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_laptop_removed_from_a_shared_solo_attaches_and_uses_its_own() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let mut laptop =
+        Daemon::resume_binary_with_failpoints(laptop_state(&desk), desk.binary.clone(), None).await;
+    joins(&desk, &mut laptop).await;
+    let up = ["up", "--broker", &desk.remote];
+    let before = own_devices::done(&laptop, &up).await;
+    let shared = desk.up.solo.space;
+    assert_eq!(before["solo"]["space"], json!(shared));
+    let device = serde_json::from_value(before["device"].clone()).unwrap();
+    drop(laptop.process.take());
+    let (runtime, client) = desk.offline().await;
+    let remove = runtime
+        .endpoint()
+        .remove_device(shared, device)
+        .await
+        .unwrap();
+    client.wait_accepted(remove, WAIT).await.unwrap();
+    desk.online(runtime, client).await;
+
+    let after = restarted(&desk, &mut laptop).await;
+    let ask = json!({"space":shared}).to_string();
+    eventually("the shared solo removal", async || {
+        let view = rtk(&laptop, &["space", "get", "--args", &ask]).await;
+        if view["result"]["removed"] == true {
+            Ok(())
+        } else {
+            Err(view)
+        }
+    })
+    .await;
+    let solo = after["solo"]["space"].as_str().unwrap();
+    assert_ne!(json!(solo), json!(shared));
+    let note = "a note after removal";
+    let sent = rtk(&laptop, &["send", "--space", solo, "--text", note]).await;
+    assert!(
+        sent["status"] == "completed" || sent["outcome"] == "durably-queued",
+        "{sent}"
+    );
+    received(&laptop, solo.parse().unwrap(), note).await;
+    drop(laptop);
+    desk.stop().await;
+}
+
+/// A tool is at work when the laptop's clock goes wrong (§3.9), after it used the credential. If it
+/// asks for another use, the person learns that this one was refused, also when the tool prints
+/// nothing. If it only prints, its output is withheld, and nobody reads that the use was refused: a
+/// second run would be a second use (§10.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_whose_clock_goes_wrong_after_a_use_ends_as_what_it_did_last() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
+    let origin = desk.api.origin();
+    let state = laptop_state(&desk);
+    let clock = moved_clock::MovedClock::new();
+    let binary = under(&clock, state.path(), &desk.binary);
+    let mut laptop = Daemon::resume_binary_with_failpoints(state, binary, None).await;
+    joins(&desk, &mut laptop).await;
+    let slices = json!([{ "recipient": desk.up.principal, "size": 3 }]);
+    let budget = json!({ "mode": "partitioned", "uses": 3, "slices": slices });
+    let (handle, _) = puts_on_the_laptop(&desk, &laptop, canary.value(), |metadata| {
+        metadata["policy"]["budget"] = budget.clone();
+    })
+    .await;
+
+    let silent = format!("exec >/dev/null 2>&1; {USE}; sleep 12; {USE}");
+    let prints = format!("{USE}; sleep 12; echo printed");
+    // The last jump passes the end of the run's session, whose own timer goes on.
+    let ends = [
+        (
+            silent.clone(),
+            -120_000,
+            "policy-input-stale",
+            "earlier use",
+        ),
+        (prints, -120_000, "outcome-unknown", "was used"),
+        (silent, 1_200_000, "policy-input-stale", "earlier use"),
+    ];
+    for (used, (script, off, outcome, said)) in ends.into_iter().enumerate() {
+        clock.set_off(0);
+        let goes_wrong = async {
+            while desk.api.authorized() <= used {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // The use that is under way is recorded first.
+            tokio::time::sleep(Duration::from_secs(6)).await;
+            clock.set_off(off);
+        };
+        let ran = tokio::time::timeout(WAIT, async {
+            tokio::join!(runs(&laptop, handle, &origin, &script), goes_wrong).0
+        });
+        let ran = ran
+            .await
+            .unwrap_or_else(|_| panic!("run {used}: {} uses", desk.api.authorized()));
+        assert_eq!(desk.api.authorized(), used + 1, "{ran}");
+        assert_eq!(ran["outcome"], outcome, "{ran}");
+        let why = ran["reason"].as_str().unwrap();
+        for part in [said, "again", "clocks"] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        assert!(!ran.to_string().contains("printed"), "{ran}");
+    }
+    drop(laptop);
+    desk.stop().await;
+}

@@ -31,6 +31,7 @@ pub fn policy() -> UsePolicy {
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal: principal(2),
             agent: true,
             custodian: CustodianId([1; 32]),
@@ -79,6 +80,7 @@ pub fn policy() -> UsePolicy {
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     }
 }

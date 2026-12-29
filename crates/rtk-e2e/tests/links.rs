@@ -277,10 +277,12 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
     assert!(status.success());
     let url = repeat["reply"]["result"]["share_url"].as_str().unwrap();
     assert_eq!(repeat["reply"]["result"]["level"], "L1");
+    // A 32-byte prefix cannot fill the age reader’s initial 36-byte probe.
+    // Reader failures share the invalid-box outcome.
     agent.truncate_next(32);
     assert_eq!(
         open(&mut agent, &certificate, url, false, None).await,
-        Err(Outcome::Malformed)
+        Err(Outcome::NotVisible)
     );
     for _ in 0..2 {
         assert_eq!(
@@ -738,11 +740,8 @@ async fn secrets_wait_for_a_custodian_that_cannot_take_them() {
     build_binaries().await;
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
-    // Strangers may use up a part of what this custodian imports at all, and no more.
-    let greedy = SecretBox::request(&fixture, 6).await;
-    let refused = greedy["reply"]["outcome"].as_str().unwrap();
-    assert!(refused.starts_with("bound-violated"), "{greedy}");
-    let boxed = SecretBox::create(&fixture, 2).await;
+    // The link's requested capacity is separate from this epoch's import allowance.
+    let boxed = SecretBox::create(&fixture, 6).await;
     let ended = SecretBox::create(&fixture, 3).await;
     fixture
         .restart(Some("custodian.commit.after_v_authorization=error"))
@@ -797,12 +796,30 @@ async fn a_secret_drop_box_deposit_is_held_by_the_custodian_until_its_creator_ac
     let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
     let space = fixture.up.solo.space;
     let boxed = SecretBox::create(&fixture, 2).await;
-    assert_eq!(
-        boxed.post(&fixture, canary.value()).await,
-        Ok(200),
-        "{}",
-        diagnostics_of(&fixture.daemon)
+    // Lose the receiver after the custodian has durably staged the value but
+    // before the broker hears from it. Nobody resubmits the deposit.
+    fixture.restart(Some("secret.deposit.imported=crash")).await;
+    boxed.post_and_leave(&fixture, canary.value()).await;
+    tokio::time::timeout(support::WAIT, async {
+        while fixture
+            .daemon
+            .process
+            .as_mut()
+            .unwrap()
+            .child
+            .try_wait()
+            .unwrap()
+            .is_none()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        diagnostics_of(&fixture.daemon).contains("rtk failpoint secret.deposit.imported: crash")
     );
+    fixture.restart(None).await;
 
     // The room learns that a value is held and which proposal activates it, never the value.
     let notice = notices(&fixture, 1).await.remove(0);

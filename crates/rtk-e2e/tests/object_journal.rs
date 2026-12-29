@@ -320,7 +320,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
                 .request("GET", "/v1/kt/checkpoint", Vec::new(), &[])
                 .await
                 .status,
-            404,
+            503,
             "an older head is not served as the current one"
         );
         let said = unproven.lines.clone();
@@ -489,6 +489,8 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     assert_eq!(old.mode, "Serving");
     let said = |id: &Identity, text: &[u8]| message(id, space, 1, &Spec::text(), text);
     let mut laptop = Client::connect(old.addr, &env.ca, &laptop_id).await;
+    // The new server has not seen what the old one still accepts, so this follows the message before.
+    let to_new = said(&laptop_id, b"to the new one");
     let before = laptop.call(&said(&laptop_id, b"to the old one")).await;
     let seq = open_or_refusal::<rtk_proto::SendAccepted>(&before)
         .unwrap()
@@ -520,9 +522,14 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let (status, refused) = Process::refused(&config).await;
     assert!(!status.success());
     assert!(refused.contains("went on without it"), "{refused}");
+    // A state predating the marker (or one that lost it) cannot claim the journal either.
+    std::fs::remove_file(state.join("generation")).unwrap();
+    let (status, refused) = Process::refused(&config).await;
+    assert!(!status.success());
+    assert!(refused.contains("went on without it"), "{refused}");
     // The refused start took nothing from the server that goes on.
     let mut laptop = Client::connect(new.addr, &env.ca, &laptop_id).await;
-    send_text(&mut laptop, space, 1, b"to the new one").await;
+    open_or_refusal::<rtk_proto::SendAccepted>(&laptop.call(&to_new).await).unwrap();
     open_or_refusal::<AuthorityAck>(
         &laptop
             .call(&revoke(&env.org.device_of(laptop_id.principal)))
@@ -801,17 +808,29 @@ async fn an_object_the_broker_did_not_write_closes_it_at_the_next_start() {
     // Nor did the burn. While the space's journal could not be read, nothing showed that, and
     // the message was withheld.
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
-    let read = bob
-        .call(&rtk_proto::CursorRead {
-            space,
-            after: rtk_types::Seq(seq.0 - 1),
-            max: 1,
-        })
-        .await;
-    assert_eq!(
-        Item::from_frame(&read).and_then(|item| item.body()),
-        Some(b"not burned".to_vec())
-    );
+    let request = rtk_proto::CursorRead {
+        space,
+        after: rtk_types::Seq(seq.0 - 1),
+        max: 1,
+    };
+    // A cold membership lookup can exceed the broker's short read
+    // deadline. Retry only that refusal, never a missing or burned row.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let item = loop {
+        let read = bob.call(&request).await;
+        if let Some(item) = Item::from_frame(&read) {
+            break item;
+        }
+        assert_eq!(refused(&read), Outcome::TargetUnavailable);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "membership lookup stayed unavailable"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(item.space(), space);
+    assert_eq!(item.seq(), seq.0);
+    assert_eq!(item.body(), Some(b"not burned".to_vec()));
     bob.close().await;
     process.stop().await;
 }

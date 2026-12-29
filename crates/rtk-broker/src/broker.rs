@@ -28,7 +28,6 @@ use crate::push::{PushDispatcher, Registrations};
 use crate::router::{FrameService, Router};
 use crate::server::{Server, serve};
 use crate::session::Sessions;
-use crate::space::Command;
 use crate::wire::{TrustAnchor, decode};
 
 /// Everything a broker is built from.
@@ -41,6 +40,7 @@ pub struct BrokerBuilder<P, J> {
     clock: Arc<dyn Clock>,
     limits: Limits,
     rates: RateLimits,
+    relay_lookups: std::collections::BTreeMap<std::net::IpAddr, crate::config::Rate>,
     trust: Vec<TrustAnchor>,
     operator: OperatorStatement,
     tls: rtk_net::tls::ServerTls,
@@ -119,6 +119,7 @@ where
             clock,
             limits: Limits::default(),
             rates: RateLimits::default(),
+            relay_lookups: Default::default(),
             trust: Vec::new(),
             operator,
             tls: tls.into(),
@@ -160,6 +161,23 @@ where
     pub(crate) fn enrollment(mut self, service: Option<Arc<dyn crate::DeviceCodeService>>) -> Self {
         self.enrollment = service;
         self
+    }
+
+    #[cfg(feature = "ohttp")]
+    pub(crate) fn relay_lookups(
+        mut self,
+        gateway: &crate::config::ObliviousGatewayConfig,
+    ) -> crate::BrokerResult<Self> {
+        for (address, &rate) in &gateway.relay_lookups {
+            if self
+                .relay_lookups
+                .insert(address.to_canonical(), rate)
+                .is_some()
+            {
+                return Err(crate::BrokerError::Config("duplicate relay address".into()));
+            }
+        }
+        Ok(self)
     }
 
     /// Serve anonymous fetches through the same handlers as direct reads (§5, A4).
@@ -361,15 +379,49 @@ where
             .unwrap_or(NonZeroUsize::MIN);
         let queue = NonZeroUsize::new(self.limits.compute_queue).unwrap_or(NonZeroUsize::MIN);
         let compute = Arc::new(ComputePool::new(threads, queue)?);
-        let journals = Journals::new(self.primary, self.authority, self.evidence, compute);
+        let tracker = TaskTracker::new();
+        let journals = Journals::new(
+            self.primary,
+            self.authority,
+            self.evidence,
+            compute,
+            tracker.clone(),
+        );
+        let pending = self.state_dir.join(crate::mirror::PENDING);
+        let partner_return = pending
+            .try_exists()
+            .map_err(|e| BrokerError::Config(e.to_string()))?;
+        if partner_return {
+            let recovered = crate::mirror::read_heads(&pending)?;
+            let old = self
+                .witnessed
+                .as_ref()
+                .ok_or_else(|| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+            recovered.check_extension(Some(old), self.clock.now())?;
+            self.witnessed = Some(recovered);
+        }
         let mut report = journals
             .restore(
                 self.restored,
                 self.embedded,
+                partner_return,
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
             .await?;
+        if partner_return {
+            let mut list = String::new();
+            for (space, gap) in &report.evidence_gaps {
+                list.push_str(&format!(
+                    "evidence-gap space={space} request={} outcome={}\n",
+                    gap.request_id, gap.outcome
+                ));
+            }
+            crate::witnessing::persist(
+                &self.state_dir.join(crate::mirror::GAP_REPORT),
+                list.as_bytes(),
+            )?;
+        }
         for (kind, scope, failure) in &report.failures {
             tracing::warn!(?kind, ?scope, ?failure, "journal check failed");
         }
@@ -452,6 +504,14 @@ where
         };
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
+        // Before any session can start its admission check, establish the
+        // boundary between standing at admission and subsequent applications.
+        let watch_from = journals
+            .primary
+            .revocations(None, 1)
+            .await?
+            .first()
+            .map_or(0, |row| row.0);
         let sessions = Arc::new(Sessions::new(self.limits.max_connections));
         let routes = self.router;
         #[cfg(feature = "gateway-links")]
@@ -518,7 +578,7 @@ where
             limiter: RateLimiter::new(100_000),
             trust: self.trust,
             renewed: Default::default(),
-            tracker: TaskTracker::new(),
+            tracker,
             cancel: CancellationToken::new(),
             revoked: Default::default(),
             consent: Default::default(),
@@ -606,10 +666,7 @@ where
                                 .get(&space)
                                 .cloned();
                             if let Some(handle) = active {
-                                tokio::select! {
-                                    _ = handle.submit_wait(Command::LeaseLost) => {}
-                                    () = renewer.cancel.cancelled() => return,
-                                }
+                                handle.signal_lease_loss();
                             }
                         }
                     }
@@ -633,6 +690,7 @@ where
             sessions: sessions.clone(),
             router,
             tls: self.tls,
+            relay_lookups: self.relay_lookups,
             #[cfg(feature = "ohttp")]
             oblivious_gateways: self.oblivious_gateways,
             allowed_origins: self.allowed_origins,
@@ -650,6 +708,19 @@ where
             statement,
             inclusion,
         });
+        for kind in [
+            rtk_store::JournalKind::Authority,
+            rtk_store::JournalKind::Evidence,
+        ] {
+            shared
+                .tracker
+                .spawn(crate::journal::recover_pending(shared.clone(), kind));
+        }
+        shared.tracker.spawn(
+            sessions
+                .clone()
+                .watch_revocations(shared.clone(), watch_from),
+        );
         if shared.enrollment.is_some() {
             shared
                 .tracker
@@ -680,6 +751,10 @@ where
                 }
             });
         }
+        shared.tracker.spawn(crate::unproven::run_proven(
+            shared.clone(),
+            sessions.clone(),
+        ));
         shared.tracker.spawn(serve(server, listener));
         let federation_addr = match peer_listener {
             Some((peer_listener, addr)) => {
@@ -731,7 +806,7 @@ async fn push_worker<P, J>(
             () = shared.cancel.cancelled() => return,
         };
         if let Err(outcome) = sent {
-            tracing::debug!(device = %ping.device, %outcome, "push ping not sent");
+            tracing::debug!(device = ?ping.device, %outcome, "push ping not sent");
         }
     }
 }

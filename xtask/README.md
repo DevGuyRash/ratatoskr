@@ -14,6 +14,8 @@
 
 ## Stored formats
 
+`cargo xtask contracts [commit]` compares the OpenAPI golden file with local `main` (on GitHub, `origin/main`) or the given commit, without fetching. Removing an operation, lowering its revision or changing its request, response (including shared schemas) or declared outcomes without raising the revision fails the gate.
+
 `cargo xtask layouts` compares every type that derives serde's traits with its declaration in the last release, the revision in `xtask/release-baseline`, so that an update opens the data the release wrote ([ARCHITECTURE](../docs/ARCHITECTURE.md) §4.2). A field that joins a type needs `#[serde(default, skip_serializing_if = "…")]` with a condition that holds for its default. The gate recognizes absent options, empty vectors, ordered maps and sets, empty strings and false booleans with their standard predicates. It compares the declared defaults and predicates, but cannot inspect function bodies. A field, variant or type that is removed, renamed or changed is a finding too: keep it and add a type or variant beside it. The gate cannot tell what is stored from what is only sent. `xtask/layout-changes.toml` lists the changes that no record of the release can meet, each keyed by release file, location and exact change, with its reason. SQL tables, type aliases and encodings written by hand are not checked. `cargo test -p xtask --test layouts` runs the same gate. After each release, put its revision into `xtask/release-baseline` and empty the list.
 
 ## Offline supply tools

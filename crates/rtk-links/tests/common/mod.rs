@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 pub mod mls;
+pub mod redeemers;
 use rtk_crypto::{EffectKey, KeyClass, SeededRng, SigningKey};
 use rtk_labels::{
     DisclosureLedger, Epoch,

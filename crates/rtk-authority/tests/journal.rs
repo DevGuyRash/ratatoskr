@@ -581,6 +581,25 @@ async fn a_rotation_waits_for_the_key_that_signed_it() {
     assert_eq!(held.entry.devices[0].device_key, third.verifying_key());
     assert_eq!(a.active_device(first).await.unwrap(), third.verifying_key());
     assert_eq!(person.read_by(&a).await.entry, held.entry);
+
+    // The key in force certifies the device's custodian from then on, and no earlier one does.
+    let mut certified = |key: &SigningKey| {
+        let certificate = CustodianKeyCertificate {
+            device: first,
+            custodian_key: X25519Secret::generate(&mut f.rng).public_key(),
+            custodian_class: CustodianClass::Sc1,
+            issued_at: f.clock.now(),
+        };
+        Signed::sign(certificate, key).unwrap()
+    };
+    for earlier in [&person.key, &second] {
+        let refused = a.publish_custodian(certified(earlier)).await.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::SignatureInvalid);
+    }
+    let current = certified(&third);
+    a.publish_custodian(current.clone()).await.unwrap();
+    let entry = person.read_by(&a).await.entry;
+    assert_eq!(entry.custodian_keys, [current.statement]);
 }
 
 #[tokio::test]
@@ -1021,5 +1040,50 @@ async fn the_first_journaled_code_does_not_supersede_a_private_one() {
         assert!(record.recovery_binding.is_none());
         let history = a.device_history(person.principal).await.unwrap();
         assert_eq!(history.journal_binding.as_ref(), Some(&binding));
+    }
+}
+
+/// §20.1. The log must stop endorsing a decision immediately on replay,
+/// even while the old device declaration and controller keys still stand.
+#[tokio::test]
+async fn a_device_that_starts_serving_agents_stops_deciding_in_the_log() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let device = person.device();
+    let principal = person.principal;
+    let controller = &f.controllers[&principal][0];
+    let holding = Signed::sign(
+        rtk_identity::ControllerHolding {
+            principal,
+            device,
+            key: controller.verifying_key(),
+        },
+        controller,
+    )
+    .unwrap();
+    for serves_agents in [false, true, false] {
+        let standing = rtk_identity::DeviceStanding {
+            principal,
+            device,
+            host: rtk_identity::HostMark::new(principal, Some(b"phone"), None),
+            serves_agents,
+            controllers: vec![holding.clone()],
+            classes: None,
+            at: f.clock.now(),
+        };
+        let signed = Signed::sign(standing, &person.key).unwrap();
+        person.write(
+            &f,
+            IdentityEvent::Record(IdentityRecord::DeviceStanding(signed)),
+        );
+        let current = person.read_by(&a).await;
+        assert_eq!(
+            current
+                .entry
+                .attributes
+                .contains(&rtk_kt::KtAttribute::DecidingDevice(device)),
+            person.journal.len() == 1
+        );
     }
 }

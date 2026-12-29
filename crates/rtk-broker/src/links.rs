@@ -36,8 +36,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// The capabilities ordinary links travel under (§4.1): one per level, so a session that did
-/// not negotiate a level cannot create or manage links of it.
+/// not negotiate a level can only end serving of links of it.
 const CAPABILITIES: [&str; 3] = ["link.l0", "link.l1", "link.l2"];
+
+/// A ticket names its serving broker, not a space to locate or relay.
+pub(crate) fn is_redemption(frame: &Frame) -> bool {
+    frame.op == rtk_links::tickets::REDEEM && CAPABILITIES.contains(&frame.cap.as_str())
+}
+
 const OPS: [&str; 11] = [
     endpoint::CREATE,
     endpoint::GET,
@@ -249,7 +255,7 @@ where
         let shared = self.shared()?;
         shared.journals.require_not_fail_closed()?;
         let caller = &request.caller;
-        if shared.is_revoked(caller.principal, caller.device).await? {
+        if shared.caller_revoked(caller).await? {
             return Err(BrokerError::not_found());
         }
         let level = level_of(request.frame.cap.as_str())?;
@@ -862,6 +868,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    rtk_env::failpoint!("broker.link_facts")
+        .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
     shared.journals.settle(Scope::Space(d.space)).await?;
     let mut tx = shared
         .journals

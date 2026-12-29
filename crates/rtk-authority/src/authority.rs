@@ -1859,7 +1859,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.charge_device_write(c.device).await?;
         let mut tx = self.begin_kt().await?;
         let c = &certificate.statement;
-        self.active_device(c.device).await?;
+        // The key may have been replaced since the check above, which only guards the quota.
+        certificate.verify(&self.active_device(c.device).await?)?;
         if c.issued_at > self.clock.now() {
             return Err(denied());
         }
@@ -1874,12 +1875,6 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             .await?
             .ok_or_else(missing)?;
         let mut entry = self.kt_entry(&record).await?;
-        let device = record
-            .devices
-            .iter()
-            .find(|d| d.statement.device == c.device)
-            .ok_or_else(missing)?;
-        rtk_identity::verify_custodian_key_certificate(&certificate, &device.statement)?;
         if let Some(old) = entry
             .custodian_keys
             .iter()

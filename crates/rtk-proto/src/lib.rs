@@ -107,6 +107,7 @@ pub mod compat {
     }
 }
 
+pub mod admission;
 mod annotation;
 mod approval;
 mod authority;
@@ -119,6 +120,7 @@ mod clear;
 mod consent;
 mod custodian;
 mod effect;
+pub mod endpoint_feeds;
 mod error;
 mod frame;
 mod header;
@@ -154,7 +156,7 @@ pub use bundle::{
 };
 pub use burn::{
     BurnAuthorization, BurnNotice, BurnRequest, BurnTriggerClass, ChainHead, Checkpoint,
-    CompactTombstone, Tombstone,
+    CompactTombstone, ProjectionBinding, ProjectionEnd, ProjectionProof, Tombstone,
 };
 pub use card::{
     BridgeMode, Card, CardAvailability, CardBridge, CardSubject, EgressSummary, JoinMode,
@@ -166,14 +168,17 @@ pub use ceremony::{
 pub use clear::{ClearFrame, ClearMessage, travels_clear};
 pub use consent::{
     AskAnswer, BindingRole, BridgeTarget, BrokerConsentFilter, ConsentAction, ConsentDecision,
-    ConsentManifest, ConsentRule, ConsentScope, ConsentSubject, ControllerSetChange,
-    ControllerSignature, ControllerStatement, ControllerStatementBody, DerivativePolicy,
-    DerivativeValue, DeviceNarrowing, RoleBinding, SignedControllerStatement,
+    ConsentManifest, ConsentOpening, ConsentRule, ConsentScope, ConsentSubject,
+    ControllerSetChange, ControllerSignature, ControllerStatement, ControllerStatementBody,
+    DerivativePolicy, DerivativeValue, DeviceNarrowing, RoleBinding, SealedConsent,
+    SignedControllerStatement,
 };
 pub use custodian::{
     CustodianRecipient, CustodyBackup, ExternalClass, IngestOrigin, IngestRequest, IngestResult,
-    RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, SecretAuthority,
-    UseEffect, UseRequest, UseResult, secret_handle_id,
+    RelayRequest, RelayResult, RelayTarget, ReserveRequest, ReserveResult, SecretAcceptance,
+    SecretAuthority, SecretDeliveryReply, SecretDeliveryRequest, SecretEnd, SecretGift,
+    SecretProof, SecretReceipt, SecretRepair, UseEffect, UseRequest, UseResult, secret_handle_id,
+    secret_scope,
 };
 pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,

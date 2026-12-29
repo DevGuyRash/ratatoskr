@@ -39,7 +39,11 @@ where
 }
 
 /// The custodian in `directory`, whose statement earned SC-1 for the build `build`.
-async fn opened(directory: &std::path::Path, build: [u8; 32]) -> Custodian {
+async fn opened(
+    directory: &std::path::Path,
+    build: [u8; 32],
+    network: Option<rtk_custodian::NetworkConfig>,
+) -> Custodian {
     let machine = rtk_crypto::MachineId::detect().unwrap();
     let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
     let (file, unlock) = (
@@ -52,14 +56,17 @@ async fn opened(directory: &std::path::Path, build: [u8; 32]) -> Custodian {
         rtk_crypto::FileKeyStore::create(&file, unlock, Default::default(), &machine)
     }
     .unwrap();
-    let clock = Arc::new(rtk_env::SystemClock);
+    let clock = network.as_ref().map_or_else(
+        || Arc::new(rtk_env::SystemClock) as Arc<dyn rtk_env::Clock>,
+        |net| net.clock.clone(),
+    );
     let custodian = Custodian::open(CustodianConfig {
         deployment_keys: None,
         verifier: None,
         store: StoreConfig::Sqlite(directory.join("custodian.db")),
         key_store: Arc::new(keys),
         clock: clock.clone(),
-        network: None,
+        network,
         compute: Arc::new(
             rtk_crypto::ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(16).unwrap())
                 .unwrap(),
@@ -105,6 +112,11 @@ pub struct Serving {
     )>,
 }
 impl Serving {
+    pub async fn stop(&mut self) {
+        let (stop, task) = self.running.take().unwrap();
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
     /// Serve `custodian` until the test's runtime ends, or the next build is installed.
     async fn serve(&mut self, custodian: Custodian) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", self.port))
@@ -143,14 +155,36 @@ impl Serving {
     /// The same custodian started again with the next build of its program, which states another
     /// statement. `before` is the test's own hold on it: one process at a time has its keys.
     pub async fn update(&mut self, before: Custodian) -> Custodian {
-        let (stop, task) = self.running.take().unwrap();
-        stop.send(()).unwrap();
-        task.await.unwrap().unwrap();
+        self.stop().await;
         drop(before);
-        let custodian = opened(&self.directory, [8; 32]).await;
+        let custodian = opened(&self.directory, [8; 32], None).await;
         self.serve(custodian.clone()).await;
         custodian
     }
+}
+
+/// Have the custodian with its state in `home` verify the feed of this deployment's broker.
+pub fn follow_broker(world: &deployment::Deployment, home: &std::path::Path) {
+    let broker = rtkd_core::endpoint::RemoteBrokerProvision {
+        endpoint: format!("wss://127.0.0.1:{}/v1/ws", world.port),
+        ca: world.ca.cert_der().to_vec(),
+        broker: world.pki.broker.verifying_key(),
+        addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
+        anchor: rtk_sdk::local_broker::TrustAnchor {
+            org: world.pki.org,
+            root: world.pki.root.verifying_key(),
+            authorities: vec![world.pki.authority_cert.clone()],
+            namespace: None,
+            probationary: false,
+            generation: 0,
+            signers: None,
+        },
+    };
+    std::fs::write(
+        home.join("remote-broker.rce"),
+        rtk_codec::to_vec(&broker).unwrap(),
+    )
+    .unwrap();
 }
 
 /// A custodian behind mutually authenticated TLS whose statement earned SC-1, and how a daemon
@@ -167,7 +201,15 @@ pub async fn served_custodian(
     directory: &std::path::Path,
     elsewhere: bool,
 ) -> (Custodian, RemoteCustodian, Serving) {
-    let custodian = opened(directory, [7; 32]).await;
+    networked_custodian(directory, elsewhere, None).await
+}
+
+pub async fn networked_custodian(
+    directory: &std::path::Path,
+    elsewhere: bool,
+    network: Option<rtk_custodian::NetworkConfig>,
+) -> (Custodian, RemoteCustodian, Serving) {
+    let custodian = opened(directory, [7; 32], network).await;
     let ca = TestCa::new();
     let mut serving = Serving {
         directory: directory.to_owned(),
@@ -203,6 +245,24 @@ pub async fn served_custodian(
         ],
         custodian_key: hex(&identity.custodian_key.to_bytes()),
         statement_key: hex(&identity.statement_key.to_bytes()),
+        ownership: Some(
+            rtk_custodian::Ownership::sign(
+                rtk_custodian::Placement::at(
+                    SpkiPin::from_certificate(&client.chain()[0]).unwrap().0,
+                    identity.statement_key,
+                    |id| rtk_identity::HostMark::new(id, Some(b"another"), None),
+                )
+                .unwrap(),
+                ["fixture-a".into(), "fixture-b".into()],
+                &rtk_crypto::SigningKey::generate(
+                    &mut rtk_crypto::OsRng,
+                    rtk_crypto::KeyClass::OrgRoot,
+                ),
+            )
+            .unwrap()
+            .encode()
+            .unwrap(),
+        ),
         client_certificate: file("client.der", client.chain()[0].as_ref()),
         client_key: file("client.key", client.key_der().secret_der()),
     };
@@ -253,9 +313,18 @@ impl Party {
         peer: Option<CustodianPeer>,
     ) -> Self {
         let client = world.client(&member).await;
+        Self::connected(&world.pki, member, client, state, peer).await
+    }
+    pub async fn connected(
+        pki: &sdk::Pki,
+        member: sdk::Member,
+        client: Arc<BrokerClient>,
+        state: tempfile::TempDir,
+        peer: Option<CustodianPeer>,
+    ) -> Self {
         client.flush();
         let daemon = Daemon::start_under(
-            &world.pki,
+            pki,
             &member,
             client.clone(),
             state.path().to_owned(),
@@ -626,7 +695,18 @@ pub async fn confirm(
         })
         .collect();
     let (shown, digest) = rtkd_core::ops::secret::render_activation(&proposal, &grants).unwrap();
+    if let Some(relay) = &policy.relay {
+        assert!(!shown.contains("1 hops"));
+        assert!(!shown.contains("Principal("));
+        for target in &relay.targets {
+            if let RelayTarget::Principal(id) = target {
+                assert!(shown.contains(&id.to_string()));
+            }
+        }
+    }
     for recipient in &policy.recipients {
+        let device = recipient.device.expect("the signed device ID");
+        assert!(shown.contains(&format!("device {device}")));
         // The person can compare each custodian key with what its machine shows (§7.11).
         assert!(shown.contains(&data_encoding::HEXLOWER.encode(&recipient.custodian.0)));
     }
@@ -717,4 +797,87 @@ pub async fn revoke(party: &Party, handle: SecretHandleId) -> Reply<Committed> {
         .call::<ops::SecretRevoke>(&SecretRequest { handle })
         .await
         .reply
+}
+
+struct Local;
+impl rtk_net::Dns for Local {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Vec<std::net::IpAddr>, rtk_net::Error>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(vec![std::net::Ipv4Addr::LOCALHOST.into()]) })
+    }
+}
+
+/// The one endpoint that may receive the credential `value`, for one request to cancel a run. No
+/// public network.
+pub async fn destination(
+    value: &rtk_testkit::canary::Canary,
+) -> (
+    rtk_custodian::NetworkConfig,
+    rtkd_core::custody::NetworkProvision,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ca = rtk_testkit::TestCa::new();
+    let cert = ca.issue_localhost();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("https://{addr}");
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy
+        .allowed_ports
+        .insert((rtk_net::Protocol::Https, addr.port()));
+    policy
+        .internal_destinations
+        .push(rtk_net::InternalDestination {
+            origin: rtk_net::Origin::parse(&origin).unwrap(),
+            addresses: [addr.ip()].into(),
+        });
+    let provision = rtkd_core::custody::NetworkProvision {
+        ca: ca.cert_der().to_vec(),
+        postgres: None,
+        destinations: vec![rtkd_core::custody::PinnedDestination {
+            origin,
+            addresses: vec![addr.ip()],
+            spki: rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
+                .unwrap()
+                .0,
+        }],
+    };
+    let network = rtk_custodian::NetworkConfig {
+        policy,
+        dns: Arc::new(Local),
+        roots: rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
+        clock: Arc::new(rtk_env::SystemClock),
+    };
+    let expected = zeroize::Zeroizing::new(value.value().to_vec());
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()));
+    let task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = tls.accept(tcp).await.unwrap();
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        while !bytes.ends_with(b"\r\n\r\n") {
+            assert!(bytes.len() < 16384);
+            bytes.push(conn.read_u8().await.unwrap());
+        }
+        let request = std::str::from_utf8(&bytes).unwrap();
+        assert!(request.starts_with("POST /repos/acme/widgets/actions/runs/42/cancel "));
+        let auth = request
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .unwrap()
+            .1
+            .trim();
+        assert!(
+            auth.strip_prefix("Bearer ")
+                .is_some_and(|v| v.as_bytes() == expected.as_slice())
+        );
+        conn.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+        conn.shutdown().await.unwrap();
+    });
+    (network, provision, task)
 }

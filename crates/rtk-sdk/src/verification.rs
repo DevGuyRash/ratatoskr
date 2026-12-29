@@ -179,7 +179,12 @@ pub(crate) fn epoch_started(
     }
     let me = ctx.principal()?;
     let mut exchange = exchange(ctx.tx, space)?;
-    exchange.others = members.iter().any(|member| member.principal != me);
+    // A guest cannot verify a member's view. Its independently provable
+    // contradictions are still processed by observe.
+    let policy = crate::space::load(ctx.tx, space)?.policy;
+    exchange.others = members
+        .iter()
+        .any(|member| member.principal != me && !policy.is_guest(member.principal));
     put_exchange(ctx.tx, space, &exchange)
 }
 
@@ -422,7 +427,17 @@ fn compared_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState
 fn judged_state(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<VerificationState> {
     match ctx.tx.get::<Compared>(VIEW, space.as_bytes())? {
         Some(pair) => {
-            let state = compare(ctx, &pair, pair.at)?;
+            // A withdrawn or contradictory log cannot renew a saved comparison.
+            // The space keeps its separate stop and the signed evidence.
+            let state = match compare(ctx, &pair, pair.at) {
+                Err(
+                    SdkError::Outcome(Outcome::NotAdmitted)
+                    | SdkError::Kt(rtk_kt::KtError::Contradicted),
+                ) => VerificationState::Stale {
+                    last_verified: None,
+                },
+                other => other?,
+            };
             if matches!(state, VerificationState::Verified { .. }) {
                 let epoch = crate::endpoint::with_mls_read(ctx, |p, v| {
                     Ok(rtk_mls::Group::from_space(space).info(p, v)?.epoch)

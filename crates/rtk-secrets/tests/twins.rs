@@ -537,3 +537,37 @@ fn biased_deterministic_projection_uses_worst_field_probability_not_uniform_head
     assert_eq!(f64::from(released) / 256.0, biased.probability());
     assert_eq!(biased.probability(), 0.625);
 }
+
+#[test]
+fn recovery_keeps_a_mismatch_until_the_next_comparison() {
+    let (mut gate, mut ledgers, mut charge) = setup();
+    let mut review = ReflectionBook::default();
+    let compare = |gate: &mut TwinGate,
+                   charge: &TwinCharge,
+                   ledgers: &mut BTreeMap<_, _>,
+                   review: &mut ReflectionBook| {
+        gate.prepare(charge, ledgers).unwrap();
+        gate.compare(
+            &projection(b"yes"),
+            &projection(b"no"),
+            &BTreeMap::new(),
+            charge,
+            ledgers,
+            review,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        compare(&mut gate, &charge, &mut ledgers, &mut review),
+        TwinDecision::Reissue
+    );
+    let mut recovered: TwinGate =
+        rtk_codec::from_slice(&rtk_codec::to_vec(&gate).unwrap()).unwrap();
+    assert!(recovered.recover_pending(&mut ledgers).unwrap());
+    charge.release = ReleaseId([2; 16]);
+    assert!(matches!(
+        compare(&mut recovered, &charge, &mut ledgers, &mut review),
+        TwinDecision::Quarantined { .. }
+    ));
+    assert!(ledgers.values().all(|l| l.spent_bits() == 2.0));
+}

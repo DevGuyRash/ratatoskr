@@ -404,6 +404,39 @@ pub(crate) fn resume_reissues(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// After the root was replaced: keep the replacement of every re-issuance among `decisions`, those
+/// signed again, under its new signature (§18.6). Its invitation from before is retired. A
+/// re-issuance left out then delivers nobody.
+pub(crate) fn carry_reissues(
+    ctx: &Ctx<'_>,
+    decisions: &[rtk_identity::CarriedDecision],
+) -> Result<()> {
+    use rtk_identity::IdentityRecord;
+    for (previous, pending) in ctx.tx.scan::<PendingReissue>(kind::PENDING_REISSUE, &[])? {
+        let ticket = pending.ticket.id;
+        let held = reissue_for(ctx, ticket)?;
+        let signed_again = held.and_then(|(principal, held)| {
+            decisions
+                .iter()
+                .find_map(|decision| match &decision.record {
+                    IdentityRecord::Recovery { announcement, .. }
+                        if announcement.statement == held.statement =>
+                    {
+                        Some((principal, announcement))
+                    }
+                    _ => None,
+                })
+        });
+        if let Some(signed_again) = signed_again {
+            ctx.tx.put(kind::REISSUE_TICKET, &ticket.0, &signed_again)?;
+            pending.cancel_delivery(ctx, &previous)?;
+        } else {
+            ctx.tx.delete(kind::PENDING_REISSUE, &previous)?;
+        }
+    }
+    Ok(())
+}
+
 impl PendingReissue {
     fn cancel_delivery(mut self, ctx: &Ctx<'_>, previous: &[u8]) -> Result<()> {
         self.recipient = None;

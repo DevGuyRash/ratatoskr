@@ -752,7 +752,7 @@ async fn check_approval_service(
     assert_eq!(saved.verify(authority).unwrap(), &receipt.statement);
     let statement = ControllerStatement {
         principal: agent,
-        body,
+        body: body.sealed(&mut rtk_crypto::OsRng).unwrap(),
         signed_at: SystemClock.now(),
     };
     let working = &operator.controllers[0];
@@ -3772,6 +3772,25 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
         live.broker_status().await,
         Some(rtk_sdk::ClientStatus::Connected { .. })
     ));
+    // The device-code authority names the active device too. Its agent
+    // does not become a controller merely by getting a declaration.
+    let posture = live
+        .endpoint()
+        .posture(live.device())
+        .await
+        .unwrap()
+        .unwrap();
+    let issued = posture.statement.issued.unwrap();
+    let signed = issued
+        .named
+        .expect("device-code authority names its member");
+    let named = signed.verify(&issued.authority.key).unwrap();
+    assert_eq!(
+        (named.principal, named.device, named.key),
+        (principal, live.device(), live.endpoint().device_key())
+    );
+    assert_eq!(named.controller_set.as_ref(), Some(&issued.controller_set));
+    assert!(named.controllers.is_empty());
     let revoke = org.command(rtk_authority::Revoke {
         id: rtk_proto::RevocationId::from_bytes([31; 16]),
         target: rtk_proto::RevocationTarget::Principal(principal),

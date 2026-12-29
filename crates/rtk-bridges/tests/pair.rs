@@ -240,6 +240,7 @@ fn hold(s: &Scenario, spaces: &[rtk_types::SpaceId], from_commit: bool) {
     s.world.held.send_replace(deployment::Held {
         spaces: spaces.to_vec(),
         from_commit,
+        ..Default::default()
     });
 }
 fn let_go(s: &Scenario) {

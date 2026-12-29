@@ -149,7 +149,9 @@ pub fn responses() -> BTreeMap<String, Value> {
         ),
         (
             "secret.backup",
-            json!({"backup": Rce::new(&example_backup()).unwrap(), "secrets": []}),
+            json!({"backup": Rce::new(&example_backup()).unwrap(), "secrets": [],
+                "included_principals": [], "omitted_principals": [],
+                "omitted_secrets": [rtk_types::SecretHandleId::from_bytes([1; 16])]}),
         ),
         (
             "secret.restore",

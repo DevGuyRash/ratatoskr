@@ -310,9 +310,9 @@ impl Endpoint {
     /// Take on `credentials` and `expulsions`, signed again with the key `authority` certifies under
     /// the root now pinned here: this endpoint's own credential, those of the principals it knows,
     /// and who stays expelled (§4.7). A ticket nobody redeemed yet was made under the old key and
-    /// ends. A credential that has run out since is taken on all the same and waits for its renewal,
-    /// and one of somebody else that does not check is passed over: neither keeps this endpoint from
-    /// going on. An endpoint that this key certifies already took them on, or was enrolled since:
+    /// ends; a re-issuance whose decision is signed again gets another one when asked. A credential
+    /// that has run out since is taken on all the same and waits for its renewal, and one of somebody
+    /// else that does not check is passed over: neither keeps this endpoint from going on. An endpoint that this key certifies already took them on, or was enrolled since:
     /// nothing changes, and a credential renewed since stays.
     pub async fn take_on_reissued(
         &self,
@@ -369,22 +369,22 @@ impl Endpoint {
             }
             let mut touched = std::collections::BTreeSet::new();
             let root = crate::trust::root(ctx, authority.org)?;
-            for decision in decisions {
+            for decision in &decisions {
                 let certificate = decision.verify(&authority.key)?;
                 if certificate.org != authority.org {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 root.vouched(certificate, decision.at.sequenced_at)?;
-                ctx.tx.put(DECISIONS, &decision_key(&decision.at), &decision)?;
+                ctx.tx.put(DECISIONS, &decision_key(&decision.at), decision)?;
                 touched.insert(decision.at.principal);
             }
+            crate::identity_ticket::carry_reissues(ctx, &decisions)?;
             identity.credential = own;
             identity.authority = authority;
             ctx.tx.put(kind::SINGLETON, IDENTITY, &identity)?;
             for principal in touched {
                 crate::identity_journal::keep_in_force(ctx, principal, true)?;
             }
-            ctx.tx.delete_prefix(kind::PENDING_REISSUE, &[])?;
             ctx.tx.delete_prefix(kind::ENROLLMENT_TICKET, &[])
         })
         .await

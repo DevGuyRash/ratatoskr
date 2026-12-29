@@ -28,8 +28,9 @@ pub const PAIRING_UNAVAILABLE: &str =
 /// What a user is told when the person cannot be reached this way, whatever the reason.
 pub const UNREACHABLE: &str = "That person cannot be reached from here.";
 
-/// What a user is told while the bridge does not know yet what the log says of everybody it could
-/// reach, as after it was away. It is the same whoever was asked for, and whether they exist.
+/// What a user is told instead while the bridge does not know yet what the log says of everybody in
+/// the space, as after it was away or when the log has just grown. Both are the same whoever was asked
+/// for, whether they exist, and whether they said no.
 pub const NOT_KNOWN_YET: &str =
     "The bridge does not know yet who can be reached from here. Try again in a few minutes.";
 
@@ -177,22 +178,25 @@ impl<T: PlatformTransport> Bridge<T> {
             tell(ASKED_TOO_OFTEN).await?;
             return Err(Outcome::PolicyDenied.into());
         }
-        let counterpart = match self.counterpart(target, config.space).await? {
-            Ok(counterpart) => counterpart,
-            Err((outcome, said)) => {
-                tell(said).await?;
-                return Err(outcome.into());
-            }
+        if !target.contains('@') {
+            tell(PAIRING_UNAVAILABLE).await?;
+            return Err(Outcome::CapabilityAbsent.into());
+        }
+        let (counterpart, unreachable) = self.counterpart(target, config.space).await?;
+        let found = match counterpart {
+            Some(member) => Some((member, self.progress(&start.account, member).await?)),
+            None => None,
+        };
+        // Nobody is asked again who said no, and whoever asks for them hears what they would hear of a
+        // name nobody has, whatever they could be offered.
+        let found = found.filter(|(_, progress)| *progress != Progress::Declined);
+        let Some((counterpart, progress)) = found else {
+            tell(unreachable).await?;
+            return Err(Outcome::NotFound.into());
         };
         // Said first, once: what the bridge would create, before it creates anything.
         let (_, offer, said) = self.start_plan(&start.account, keep).await?;
         let asks = keep || !matches!(offer, StartOffer::NativeOrBridged { .. });
-        // Nobody is asked again who said no, and the user was told these words then.
-        let progress = self.progress(&start.account, counterpart).await?;
-        if asks && progress == Progress::Declined {
-            tell(UNREACHABLE).await?;
-            return Err(Outcome::NotFound.into());
-        }
         let waits = progress == Progress::Waits;
         let said = if asks && waits {
             format!("{said} {NOT_IN_YET}")
@@ -252,34 +256,34 @@ impl<T: PlatformTransport> Bridge<T> {
             .await
     }
 
-    /// The member of `space` a start request names, by what the log says of the members' handles, or
-    /// what to tell the user instead. Nothing is asked of the log here: it would learn who is asked for,
-    /// and a stranger could make the bridge work. A pairing code is not a handle and this build has no
-    /// key exchange to check one with.
+    /// The member of `space` a start request names, by what the log says of the members' handles, and
+    /// what to tell the user if nobody is reached. Nothing is asked of the log here: it would learn who
+    /// is asked for, and a stranger could make the bridge work. A pairing code is not a handle and this
+    /// build has no key exchange to check one with.
     async fn counterpart(
         &self,
         target: &str,
         space: SpaceId,
-    ) -> Result<std::result::Result<PrincipalId, (Outcome, &'static str)>> {
-        if !target.contains('@') {
-            return Ok(Err((Outcome::CapabilityAbsent, PAIRING_UNAVAILABLE)));
-        }
-        // Whether a handle exists is not told (§13.9), nor why nobody is reached by it.
-        let unreachable = Ok(Err((Outcome::NotFound, UNREACHABLE)));
+    ) -> Result<(Option<PrincipalId>, &'static str)> {
         let named = self.endpoint.members_named(space, target.to_owned()).await;
         let named = match named.map_err(mapped) {
             Ok(named) => named,
             Err(error) if transient(&error.0) => return Err(error),
-            Err(_) => return unreachable,
+            Err(_) => return Ok((None, UNREACHABLE)),
         };
-        match named.holders.as_slice() {
-            [] if !named.complete => Ok(Err((Outcome::NotFound, NOT_KNOWN_YET))),
-            [] => unreachable,
-            [one] => Ok(Ok(*one)),
+        // Whether a handle exists is not told (§13.9), nor why nobody is reached by it.
+        let unreachable = match named.complete {
+            true => UNREACHABLE,
+            false => NOT_KNOWN_YET,
+        };
+        let counterpart = match named.holders.as_slice() {
+            [] => None,
+            [one] => Some(*one),
             several => {
                 tracing::warn!(target: "rtk_service", %space, members = ?several, "somebody on the platform asked for a name that the log gives to more than one member of the space, so nobody was asked. The organization's identity authority has to give the name to one of them");
-                unreachable
+                None
             }
-        }
+        };
+        Ok((counterpart, unreachable))
     }
 }

@@ -92,7 +92,7 @@ pub(crate) fn unconfirmed(code: &rtk_kt::MonitorAlert) -> String {
 }
 pub(crate) const DIFFERENT_CODE: &str = "Your organization's authority registered a different first code from the one in the identity journal. Neither code can recover this identity. Accepting an alert cannot change that registration. Keep this device and your backups. Ask your organization for a new invitation, enroll on a new device with `rtkd device enroll --invitation FILE`, and verify the new identity with your contacts before retiring this one.";
 
-pub(crate) const UNREGISTERED: &str = "This device cannot confirm that your organization's authority has registered the first recovery code. Do not rely on the code yet. Keep your first device, reconnect it to the server and run `rtk up`, then check again with `rtk enroll`.";
+pub(crate) const UNREGISTERED: &str = "This device cannot confirm that your organization's authority has registered the first recovery code. Do not rely on the code yet. Keep your first device, reconnect it to the server and run `rtk up` again. Check the recovery note before relying on your code.";
 
 /// What to tell the owner about a proposed or completed code handoff.
 pub(crate) async fn handoff_note(
@@ -159,7 +159,8 @@ pub fn written(code: &[u8; CODE_BYTES]) -> Zeroizing<String> {
     grouped
 }
 
-/// The code a person typed. A slip in one symbol is found here, before anything is signed.
+/// The code a person typed. A slip in it is found here in 255 of 256 cases, before anything is signed.
+/// Any other makes another code, and nothing that one signs is accepted.
 pub fn typed(text: &str) -> Result<Zeroizing<[u8; CODE_BYTES]>> {
     let wrong = || Error::malformed("recovery code: compare it with what you wrote down");
     // Base32 has no 0, 1 or 8: what looks like them is O, I or B.
@@ -243,6 +244,10 @@ fn read_field<T>(
 fn text<T: Serialize>(value: &T) -> Result<String> {
     Ok(data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?))
 }
+
+/// What a person is told wherever they recover: only their own devices and backups say whom they had
+/// blocked (§12.9), and the server cannot give that back.
+pub(crate) const BLOCKS_GONE: &str = "Whom you had blocked is known only to devices you still have and to your backups. If you have neither, your blocks are gone: people you had blocked can reach you again as anybody can whom you never decided about. Restore a backup, or block them again with `rtk consent block`.";
 
 /// What the person keeps. Whoever holds it can take over the identity, and it says so (§4.6).
 fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
@@ -430,7 +435,12 @@ pub(crate) fn backup_key_name(key: &X25519Public) -> String {
 }
 
 /// What [`backup_key`] printed, in a file.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    feature = "remote-custodian",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+))]
 pub(crate) fn printed_backup_key(text: &[u8]) -> Result<Signed<BackupKeyBinding>> {
     printed(text, "recovery_key", "backup key")
 }
@@ -486,6 +496,14 @@ fn carried_backup(path: &Path) -> Result<Carried> {
         Err(_) => {
             printed(&bytes, "backup", what).map(|custody| Carried::Custody(Box::new(custody)))
         }
+    }
+}
+
+#[cfg(feature = "remote-custodian")]
+pub(crate) fn custody_file(path: &Path) -> Result<rtk_proto::CustodyBackup> {
+    match carried_backup(path)? {
+        Carried::Custody(backup) => Ok(*backup),
+        Carried::Endpoint(_) => Err(Error::malformed("expected custody backup")),
     }
 }
 
@@ -735,7 +753,7 @@ async fn authorize(
         ""
     };
     let rendered = format!(
-        "Recover principal {} onto the new device {} (key {}).{decides}",
+        "Recover principal {} onto the new device {} (key {}).{decides} {BLOCKS_GONE}",
         request.principal,
         request.device,
         fingerprint(&request.device_key),
@@ -955,7 +973,7 @@ pub async fn finish(state: &Path) -> Result<()> {
         "device": runtime.device(),
         "controllers": controllers,
         "objection_until": until.map(|until| until.rfc3339()),
-        "note": note,
+        "note": format!("{note} {BLOCKS_GONE}"),
     }))
 }
 

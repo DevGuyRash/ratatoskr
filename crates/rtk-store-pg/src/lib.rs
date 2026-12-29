@@ -5,7 +5,10 @@
 //! plus generation CAS and a unique `(scope, position)` and `(scope, dedup_key)` constraint.
 #![forbid(unsafe_code)]
 
+mod pooled;
+
 use deadpool_postgres::Pool;
+use pooled::Pooled;
 use rtk_proto::{BrokerId, DedupKey, EntryHash, JournalEntry, JournalHead, Scope};
 pub use rtk_store::Durability;
 use rtk_store::{
@@ -18,13 +21,16 @@ use tokio_postgres::Row;
 
 // Guard owns the client before BEGIN is polled. Cancellation or any error discards the
 // session rather than returning an open/aborted transaction to the pool.
-struct TransactionClient(Option<deadpool_postgres::Client>);
+struct TransactionClient(Option<Pooled>);
 
 impl TransactionClient {
-    async fn begin(client: deadpool_postgres::Client) -> StoreResult<Self> {
+    async fn begin(client: Pooled) -> StoreResult<Self> {
         let guard = Self(Some(client));
+        // A frozen broker cannot cancel its own transaction. Release row and
+        // revocation-index locks at the server even if its socket stays open.
+        // This limits idle time between statements, not total replay time.
         guard
-            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .batch_execute("BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL idle_in_transaction_session_timeout = '10s'")
             .await
             .map_err(pg_error)?;
         Ok(guard)
@@ -94,7 +100,7 @@ impl TransactionClient {
 }
 
 impl std::ops::Deref for TransactionClient {
-    type Target = deadpool_postgres::Client;
+    type Target = Pooled;
     fn deref(&self) -> &Self::Target {
         self.0
             .as_ref()
@@ -105,7 +111,7 @@ impl std::ops::Deref for TransactionClient {
 impl Drop for TransactionClient {
     fn drop(&mut self) {
         if let Some(client) = self.0.take() {
-            drop(deadpool_postgres::Client::take(client));
+            client.discard();
         }
     }
 }
@@ -260,7 +266,7 @@ impl PostgresPrimaryStore {
         Ok(())
     }
 
-    async fn has_layout(client: &deadpool_postgres::Client) -> StoreResult<bool> {
+    async fn has_layout(client: &Pooled) -> StoreResult<bool> {
         let tables = client.query_one(
             "SELECT to_regclass('rtk_primary_layout') IS NOT NULL, to_regclass('space_log') IS NOT NULL", &[]
         ).await.map_err(pg_error)?;
@@ -284,7 +290,7 @@ impl PostgresPrimaryStore {
         Ok(true)
     }
 
-    async fn migrate(client: deadpool_postgres::Client) -> StoreResult<Durability> {
+    async fn migrate(client: Pooled) -> StoreResult<Durability> {
         let client = TransactionClient::begin(client).await?;
         client
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
@@ -321,7 +327,9 @@ impl PostgresPrimaryStore {
             CREATE TABLE IF NOT EXISTS sequenced_dedup(space_id BYTEA NOT NULL, dedup_key BYTEA NOT NULL, value BYTEA NOT NULL, expires_at BIGINT, PRIMARY KEY(space_id,dedup_key));
             ALTER TABLE space_log ADD COLUMN IF NOT EXISTS burned BOOLEAN NOT NULL DEFAULT false;
             ALTER TABLE sequenced_dedup ADD COLUMN IF NOT EXISTS expires_at BIGINT;
+            CREATE TABLE IF NOT EXISTS object_pending(kind TEXT NOT NULL,scope BYTEA NOT NULL,position BIGINT NOT NULL,PRIMARY KEY(kind,scope));
             CREATE TABLE IF NOT EXISTS journal_progress(kind TEXT NOT NULL,scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(kind,scope));
+            CREATE TABLE IF NOT EXISTS applied_revocations(id BIGSERIAL PRIMARY KEY, scope BYTEA NOT NULL, position BIGINT NOT NULL);
             CREATE TABLE IF NOT EXISTS journal_state(kind TEXT NOT NULL,scope BYTEA NOT NULL,key BYTEA NOT NULL,value BYTEA NOT NULL,PRIMARY KEY(kind,scope,key));
 ").await.map_err(pg_error)?;
         client.batch_execute("CREATE OR REPLACE FUNCTION reject_label_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'append-only label record'; END $$").await.map_err(pg_error)?;
@@ -337,7 +345,7 @@ impl PostgresPrimaryStore {
         Ok(durability)
     }
 
-    async fn client(&self) -> StoreResult<deadpool_postgres::Client> {
+    async fn client(&self) -> StoreResult<Pooled> {
         checked_client(&self.pool).await
     }
 }
@@ -345,7 +353,7 @@ impl PostgresPrimaryStore {
 // A disconnected standby without a physical slot disappears from pg_stat_replication.
 // Remember positive observations across pool changes and broker restarts. A fresh
 // PostgreSQL installation enables WAL senders even when it has never replicated.
-async fn read_primary(client: &deadpool_postgres::Client) -> StoreResult<(Durability, bool)> {
+async fn read_primary(client: &Pooled) -> StoreResult<(Durability, bool)> {
     let row = client
         .query_one(
             "SELECT current_setting('server_version_num'), current_setting('synchronous_commit'),
@@ -368,7 +376,7 @@ async fn read_primary(client: &deadpool_postgres::Client) -> StoreResult<(Durabi
     Ok((durability, replicated && !seen))
 }
 
-async fn remember_replication(client: &deadpool_postgres::Client) -> StoreResult<()> {
+async fn remember_replication(client: &Pooled) -> StoreResult<()> {
     client
         .execute(
             "UPDATE restore_gate SET replication_seen=true WHERE id=1 AND NOT replication_seen",
@@ -379,7 +387,7 @@ async fn remember_replication(client: &deadpool_postgres::Client) -> StoreResult
     Ok(())
 }
 
-async fn observe_primary(client: &deadpool_postgres::Client) -> StoreResult<Durability> {
+async fn observe_primary(client: &Pooled) -> StoreResult<Durability> {
     let (durability, newly_replicated) = read_primary(client).await?;
     if newly_replicated {
         remember_replication(client).await?;
@@ -863,10 +871,10 @@ impl PostgresJournalStore {
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
             .map_err(journal_error)?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_pending(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }
-    async fn client(&self) -> StoreResult<deadpool_postgres::Client> {
+    async fn client(&self) -> StoreResult<Pooled> {
         let client = checked_client(&self.pool).await.map_err(journal_failure)?;
         if matches!(self.qualification, Qualification::Independent { .. })
             && topology(&client)
@@ -948,6 +956,31 @@ impl JournalStore for PostgresJournalStore {
             .collect()
     }
 
+    async fn pending_applications(
+        &self,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
+        let start = after.map(scope_bytes).transpose()?.unwrap_or_default();
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.client().await?.query("SELECT scope,position FROM journal_pending WHERE scope > $1 ORDER BY scope LIMIT $2", &[&start, &limit]).await.map_err(journal_error)?
+            .into_iter().map(|r| {
+                let scope = rtk_codec::from_slice(&r.get::<_, Vec<u8>>(0)).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                Ok((scope, Some(i64_u64(r.get(1), "journal position")?)))
+            }).collect()
+    }
+
+    async fn acknowledge_applications(&self, applied: &[(Scope, u64)]) -> StoreResult<()> {
+        let mut keys = Vec::with_capacity(applied.len());
+        let mut positions = Vec::with_capacity(applied.len());
+        for &(scope, position) in applied {
+            keys.push(scope_bytes(scope)?);
+            positions.push(u64_i64(position, "journal position")?);
+        }
+        self.client().await?.execute("DELETE FROM journal_pending p USING unnest($1::bytea[], $2::bigint[]) AS a(scope,position) WHERE p.scope=a.scope AND p.position <= a.position", &[&keys, &positions]).await.map_err(journal_error)?;
+        Ok(())
+    }
+
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
         self.load_head(scope).await
     }
@@ -999,6 +1032,7 @@ impl JournalStore for PostgresJournalStore {
             client.commit().await.map_err(journal_failure)?;
             return Ok(());
         }
+        rtk_env::failpoint!("journal.advance_generation").map_err(|_| StoreError::Unavailable)?;
         client.execute("UPDATE journal_heads SET generation=$2,holder_id=$3 WHERE scope=$1 AND generation <= $2", &[&key,&u64_i64(generation.0, "storage integer")?,&holder.as_bytes().as_slice()]).await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }
@@ -1060,7 +1094,12 @@ impl JournalStore for PostgresJournalStore {
             .map_err(|e| StoreError::Invalid(e.to_string()))?;
         rtk_env::failpoint!("journal.append").map_err(|_| StoreError::Unavailable)?;
         client.execute("INSERT INTO journal_entries(scope,position,generation,prev_hash,dedup_key,body,hash) VALUES ($1,$2,$3,$4,$5,$6,$7)", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.prev_hash().0.as_slice(),&entry.dedup_key().0.as_slice(),&entry.body(),&entry.hash().0.as_slice()]).await.map_err(journal_error)?;
-        client.execute("INSERT INTO journal_heads(scope,position,generation,hash) VALUES ($1,$2,$3,$4) ON CONFLICT(scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.hash().0.as_slice()]).await.map_err(journal_error)?;
+        client.execute("WITH advanced AS (
+            INSERT INTO journal_heads(scope,position,generation,hash) VALUES ($1,$2,$3,$4)
+            ON CONFLICT(scope) DO UPDATE SET position=excluded.position,generation=excluded.generation,hash=excluded.hash
+            RETURNING scope,position)
+            INSERT INTO journal_pending SELECT scope,position FROM advanced
+            ON CONFLICT(scope) DO UPDATE SET position=excluded.position", &[&key,&u64_i64(position, "storage integer")?,&u64_i64(generation.0, "storage integer")?,&entry.hash().0.as_slice()]).await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)?;
         Ok(AppendOutcome::Committed(entry.head()))
     }
@@ -1069,13 +1108,74 @@ impl JournalStore for PostgresJournalStore {
     }
 }
 
+/// The primary's object-journal index (§19). Supply a separate pool to the
+/// same database: every ordinary connection could already hold an apply lock
+/// while its writer waits for a hint to commit.
+pub struct PostgresObjectIndex(pub Pool);
+
+impl rtk_store::ObjectJournalIndex for PostgresObjectIndex {
+    fn record(&self, kind: JournalKind, scope: Scope, position: u64) -> rtk_store::ApplyFuture<'_> {
+        Box::pin(async move {
+            checked_client(&self.0).await?.execute(
+                "INSERT INTO object_pending(kind,scope,position) VALUES ($1,$2,$3)
+                 ON CONFLICT(kind,scope) DO UPDATE SET position=GREATEST(object_pending.position,excluded.position)",
+                &[&kind.name(), &scope_bytes(scope)?, &u64_i64(position, "journal position")?],
+            ).await.map_err(pg_error)?;
+            Ok(())
+        })
+    }
+
+    fn page(
+        &self,
+        kind: JournalKind,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> rtk_store::PendingPage<'_> {
+        Box::pin(async move {
+            let start = after.map(scope_bytes).transpose()?.unwrap_or_default();
+            let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+            checked_client(&self.0).await?.query(
+                "SELECT scope,position FROM object_pending WHERE kind=$1 AND scope>$2 ORDER BY scope LIMIT $3",
+                &[&kind.name(), &start, &limit],
+            ).await.map_err(pg_error)?.into_iter().map(|row| {
+                let scope = rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0)).map_err(|e| StoreError::Invalid(e.to_string()))?;
+                Ok((scope, i64_u64(row.get(1), "journal position")?))
+            }).collect()
+        })
+    }
+
+    fn acknowledge<'a>(
+        &'a self,
+        kind: JournalKind,
+        applied: &'a [(Scope, u64)],
+    ) -> rtk_store::ApplyFuture<'a> {
+        Box::pin(async move {
+            let mut keys = Vec::with_capacity(applied.len());
+            let mut positions = Vec::with_capacity(applied.len());
+            for &(scope, position) in applied {
+                keys.push(scope_bytes(scope)?);
+                positions.push(u64_i64(position, "journal position")?);
+            }
+            checked_client(&self.0).await?.execute(
+                "DELETE FROM object_pending p USING unnest($2::bytea[], $3::bigint[]) AS a(scope,position)
+                 WHERE p.kind=$1 AND p.scope=a.scope AND p.position<=a.position",
+                &[&kind.name(), &keys, &positions],
+            ).await.map_err(pg_error)?;
+            Ok(())
+        })
+    }
+}
+
 pub struct PgApplyTxn {
     client: Option<TransactionClient>,
+    next_ping: tokio::time::Instant,
     kind: JournalKind,
     head: JournalHead,
 }
+// Leave room for scheduling and the round trip within the ten-second server limit.
+const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 async fn journal_values(
-    client: &deadpool_postgres::Client,
+    client: &Pooled,
     kind: JournalKind,
     scope: Scope,
     keys: &[DedupKey],
@@ -1139,9 +1239,32 @@ impl JournalApplier for PostgresPrimaryStore {
         }
         Ok(PgApplyTxn {
             client: Some(client),
+            next_ping: tokio::time::Instant::now() + PING_INTERVAL,
             kind,
             head,
         })
+    }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        let client = self.client().await?;
+        let rows = match after {
+            Some(cursor) => client.query("SELECT id,scope,position FROM applied_revocations WHERE id > $1 ORDER BY id LIMIT $2",
+                &[&u64_i64(cursor, "cursor")?, &u64_i64(limit as u64, "limit")?]).await,
+            None => client.query("SELECT id,scope,position FROM applied_revocations ORDER BY id DESC LIMIT 1", &[]).await,
+        }.map_err(pg_error)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    i64_u64(row.get(0), "cursor")?,
+                    rtk_codec::from_slice(&row.get::<_, Vec<u8>>(1))
+                        .map_err(|e| StoreError::Invalid(e.to_string()))?,
+                    i64_u64(row.get(2), "position")?,
+                ))
+            })
+            .collect()
     }
     async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
         let client = self.client().await?;
@@ -1210,6 +1333,24 @@ impl JournalApplier for PostgresPrimaryStore {
     }
 }
 impl ApplyTxn for PgApplyTxn {
+    async fn journal_io<R: Send>(&mut self, io: impl Future<Output = R> + Send) -> StoreResult<R> {
+        // Share one deadline across the head, dedup, append and page reads.
+        // Only the caller polls this timer. A frozen runtime still loses its locks.
+        tokio::pin!(io);
+        loop {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(self.next_ping) => {
+                    let client = self.client.take().ok_or(StoreError::Fenced)?;
+                    client.batch_execute("SELECT 1").await.map_err(pg_error)?;
+                    self.client = Some(client);
+                    self.next_ping = tokio::time::Instant::now() + PING_INTERVAL;
+                }
+                result = &mut io => return Ok(result),
+            }
+        }
+    }
+
     async fn require_e1(&mut self) -> StoreResult<()> {
         TransactionClient::require_e1(&mut self.client).await
     }
@@ -1501,6 +1642,32 @@ impl ApplyTxn for PgApplyTxn {
         .await;
         client.finish(&mut self.client, result)
     }
+    async fn index_revocation(&mut self, position: u64) -> StoreResult<()> {
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = async {
+            // Sequence allocation alone can commit out of order. Serialize writers of this
+            // index through commit so a reader never skips a still invisible row.
+            client
+                .batch_execute("LOCK TABLE applied_revocations IN SHARE ROW EXCLUSIVE MODE")
+                .await
+                .map_err(pg_error)?;
+            client
+                .execute(
+                    "INSERT INTO applied_revocations(scope,position) VALUES ($1,$2)",
+                    &[
+                        &scope_bytes(self.head.scope)?,
+                        &u64_i64(position, "position")?,
+                    ],
+                )
+                .await
+                .map_err(pg_error)?;
+            Ok(())
+        }
+        .await;
+        client.finish(&mut self.client, result)
+    }
     async fn record_applied(&mut self, entry: &JournalEntry) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Backend(
             "primary transaction unavailable".into(),
@@ -1645,11 +1812,11 @@ fn u64_i64(value: u64, field: &str) -> StoreResult<i64> {
         .map_err(|_| StoreError::Invalid(format!("{field} exceeds PostgreSQL range")))
 }
 
-async fn checked_client(pool: &Pool) -> StoreResult<deadpool_postgres::Client> {
-    let client = pool.get().await.map_err(pg_error)?;
+async fn checked_client(pool: &Pool) -> StoreResult<Pooled> {
+    let client = Pooled::get(pool).await.map_err(pg_error)?;
     let row=client.query_one("SELECT inet_client_addr() IS NULL, COALESCE((SELECT version FROM pg_stat_ssl WHERE pid=pg_backend_pid()), '')", &[]).await.map_err(pg_error)?;
     if !row.get::<_, bool>(0) && row.get::<_, String>(1) != "TLSv1.3" {
-        drop(deadpool_postgres::Client::take(client));
+        client.discard();
         return Err(StoreError::Invalid(
             "PostgreSQL TCP requires TLS 1.3".into(),
         ));
@@ -1662,7 +1829,7 @@ async fn checked_client(pool: &Pool) -> StoreResult<deadpool_postgres::Client> {
         .map_err(pg_error)?;
     Ok(client)
 }
-async fn topology(client: &deadpool_postgres::Client) -> StoreResult<Topology> {
+async fn topology(client: &Pooled) -> StoreResult<Topology> {
     let row=client.query_one("SELECT current_setting('server_version_num'),current_setting('synchronous_commit'),current_setting('synchronous_standby_names')", &[]).await.map_err(pg_error)?;
     parse_topology(&row)
 }
@@ -1684,7 +1851,7 @@ fn parse_topology(row: &Row) -> StoreResult<Topology> {
         synchronous_standby_names: row.get(2),
     })
 }
-async fn cluster_id(client: &deadpool_postgres::Client) -> StoreResult<String> {
+async fn cluster_id(client: &Pooled) -> StoreResult<String> {
     Ok(client
         .query_one(
             "SELECT system_identifier::text FROM pg_control_system()",

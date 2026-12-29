@@ -468,6 +468,39 @@ impl PrincipalFacts {
             && self.in_log(tx, None, now, trust)?)
     }
 
+    /// Whether the newest lookup was made when the log had grown as far as this endpoint has seen it
+    /// grow. What changed in the log since an earlier one may be about this principal.
+    pub(crate) fn log_seen(&self, tx: &Tx<'_>, trust: &TrustAnchors) -> Result<bool> {
+        let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
+        let Ok(log) = crate::receive::verdict(log)? else {
+            // Nothing is read there any more.
+            return Ok(true);
+        };
+        let seen = crate::verification::known_kt_head(tx, &log)?;
+        let held = self.newest_lookup().map(|proof| proof.lookup.head.size);
+        Ok(held >= seen.map(|note| note.head().size))
+    }
+
+    /// Whether the newest lookup still tells which names this principal has: nothing newer of the log is
+    /// known, or it was made at most five minutes ago. A log that never stops growing would otherwise
+    /// leave nobody a name.
+    pub(crate) fn names_count(
+        &self,
+        tx: &Tx<'_>,
+        now: Timestamp,
+        trust: &TrustAnchors,
+    ) -> Result<bool> {
+        const COUNTS: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(5);
+        let log = crate::partner::log_of(tx, trust, self.credential.statement.org);
+        let Ok(log) = crate::receive::verdict(log)? else {
+            return Ok(false);
+        };
+        let at = self
+            .newest_lookup()
+            .and_then(|proof| proof.witnessed_at(&log.kt, now));
+        Ok(at.is_some_and(|at| now.saturating_since(at) <= COUNTS) || self.log_seen(tx, trust)?)
+    }
+
     /// This card with the credential issued last, its own or the one `held` has.
     pub(crate) fn with_last_issued(mut self, held: &Self, now: Timestamp) -> Self {
         let (own, other) = (&self.credential.statement, &held.credential.statement);
@@ -1110,30 +1143,36 @@ pub(crate) fn forget_partner_marks(tx: &Tx<'_>, org: rtk_types::OrgId) -> Result
 /// that sequences it, so for a partner's space those of that broker stand. The rest is this
 /// endpoint's own: what it revoked itself, and the head of its own org's log. The log of the
 /// partner is judged where one of its people is (`crate::partner`).
+///
+/// What the space's state holds as revoked counts too. For a grant that ended by a change of rights or
+/// of the members the state is the only place that says so, and a repair or a return that undoes the
+/// change undoes that with it.
 pub(crate) fn marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
-    let home = marks(ctx.tx)?;
-    let Some(partner) = crate::sequencer::partner(ctx.tx, space)? else {
-        return Ok(home);
-    };
-    let read = partner_marks(ctx.tx, &partner)?;
-    Ok(Marks {
-        revocation: read.revocation,
-        burn: read.burn,
-        revoked: home.revoked.into_iter().chain(read.revoked).collect(),
-        kt: home.kt,
-        kt_at: home.kt_at,
-        kt_witnesses: home.kt_witnesses,
-    })
+    let mut marks = marks(ctx.tx)?;
+    if let Some(partner) = crate::sequencer::partner(ctx.tx, space)? {
+        let read = partner_marks(ctx.tx, &partner)?;
+        (marks.revocation, marks.burn) = (read.revocation, read.burn);
+        marks.revoked.extend(read.revoked);
+    }
+    if let Some(record) = crate::space::find(ctx.tx, space)? {
+        let revoked = record.policy.all_revoked();
+        marks.revoked.extend(revoked.map(|(id, _)| id.clone()));
+    }
+    Ok(marks)
+}
+
+/// The marks as they are stored: what whoever writes them back has to begin with, or what this device
+/// revoked itself would stay in them for good.
+pub(crate) fn stored_marks(tx: &Tx<'_>) -> Result<Marks> {
+    Ok(tx.get(kind::SINGLETON, MARKS)?.unwrap_or_default())
 }
 
 pub(crate) fn marks(tx: &Tx<'_>) -> Result<Marks> {
-    let mut marks: Marks = tx.get(kind::SINGLETON, MARKS)?.unwrap_or_default();
+    let mut marks = stored_marks(tx)?;
     // A local grant revoke is an authority input immediately. It is also retained in the signed
     // revocation feed when one is available, so every endpoint-side boundary observes the revoke
     // without waiting for a feed round trip.
-    for (id, _) in tx.scan::<Timestamp>(kind::GRANT_REVOKED, &[])? {
-        marks.revoked.insert(id);
-    }
+    marks.revoked.extend(crate::governance::revoked_here(tx)?);
     Ok(marks)
 }
 
@@ -1210,7 +1249,14 @@ pub(crate) fn record_at(
         let judged = judged_at(&facts, now, at);
         crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, judged)?
     };
-    record_verified(tx, trust, now, &credential, held, facts)
+    record_verified(
+        tx,
+        trust,
+        (now, Some(at.min(now))),
+        &credential,
+        held,
+        facts,
+    )
 }
 
 /// Verify the credential of `held` for an item sequenced at `at`. It was checked when it was taken on.
@@ -1230,7 +1276,8 @@ pub(crate) fn verify_held(
 }
 
 /// Put `facts` in the place of what is held of their principal: the same credential and evidence with
-/// the history that was derived from the journal ([`crate::device_history`]), checked as a whole.
+/// the history that was derived from the journal ([`crate::device_history`]), checked as a whole. This
+/// admits nobody anew, so a proof of the principal in their log counts at its own date.
 pub(crate) fn record_derived(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
@@ -1238,7 +1285,7 @@ pub(crate) fn record_derived(
     facts: PrincipalFacts,
 ) -> Result<()> {
     let credential = verify_held(tx, trust, &facts, now, now)?;
-    record_verified(tx, trust, now, &credential, None, facts)
+    record_verified(tx, trust, (now, None), &credential, None, facts)
 }
 
 /// Record `facts` with a credential the org signed again when its root was replaced (§18.6), in the
@@ -1256,7 +1303,7 @@ pub(crate) fn record_reissued(
         .min(crate::trust::last_valid(&facts.authority));
     let credential =
         crate::trust::verify_credential(tx, trust, &facts.credential, &facts.authority, last)?;
-    record_verified(tx, trust, now, &credential, held, facts)
+    record_verified(tx, trust, (now, Some(now)), &credential, held, facts)
 }
 
 /// Record the facts of somebody whose signature on a document of a space's state has to be checked
@@ -1272,13 +1319,13 @@ pub(crate) fn record_signer(
     let facts = facts.with_latest_credential(held.as_ref(), now);
     let credential =
         crate::trust::verify_departed(tx, trust, &facts.credential, &facts.authority, now)?;
-    record_verified(tx, trust, now, &credential, held, facts)
+    record_verified(tx, trust, (now, None), &credential, held, facts)
 }
 
 fn record_verified(
     tx: &Tx<'_>,
     trust: &TrustAnchors,
-    now: Timestamp,
+    (now, at): (Timestamp, Option<Timestamp>),
     credential: &PrincipalCredential,
     old: Option<PrincipalFacts>,
     mut facts: PrincipalFacts,
@@ -1313,10 +1360,26 @@ fn record_verified(
     }
     if log.partner().is_some()
         && old.is_none()
-        && !facts
-            .kt
-            .iter()
-            .any(|proof| proof.of_principal() && proof.witnessed_at(&log.kt, now).is_some())
+        && !facts.kt.iter().any(|proof| {
+            if !proof.of_principal() {
+                return false;
+            }
+            if let Some(at) = at {
+                // An Add is judged at sequencing. A later fresh lookup also works.
+                return proof.witnessed_at(&log.kt, at).is_some()
+                    || (now != at && proof.witnessed_at(&log.kt, now).is_some());
+            }
+            // A Welcome's existing leaves and departed signers need a witnessed
+            // historical binding only. Verify the full pinned quorum at its own
+            // date. This never renews a proof for a present-day admission.
+            proof
+                .checkpoint
+                .signatures()
+                .iter()
+                .filter_map(|s| rtk_kt::Cosignature::from_note_signature(s).ok())
+                .map(|s| Timestamp::from_millis(s.timestamp.saturating_mul(1000)))
+                .any(|when| when <= now && proof.witnessed_at(&log.kt, when).is_some())
+        })
     {
         return Err(Outcome::PolicyInputStale.into());
     }
@@ -1627,8 +1690,10 @@ pub(crate) fn principal_of(tx: &Tx<'_>, device: DeviceId) -> Result<Option<Princ
     if !owners.contains_key(&device) {
         return Ok(None);
     }
-    for (id, principal) in &owners {
-        tx.put(kind::DEVICE_PRINCIPAL, id.as_bytes(), principal)?;
+    if !tx.looking {
+        for (id, principal) in &owners {
+            tx.put(kind::DEVICE_PRINCIPAL, id.as_bytes(), principal)?;
+        }
     }
     Ok(owners.get(&device).copied())
 }
@@ -1776,7 +1841,7 @@ fn apply_heads(
         return Err(SdkError::ClocksApart);
     }
     let mut marks = match from {
-        None => marks(ctx.tx)?,
+        None => stored_marks(ctx.tx)?,
         Some(partner) => partner_marks(ctx.tx, partner)?,
     };
     let private_heads = kept_at(
@@ -1851,8 +1916,6 @@ fn apply_heads(
                 &tombstone,
             )?;
             crate::receive::apply_burn_notice(ctx, &notice)?;
-            ctx.tx
-                .put(kind::BURN, &seq_key(notice.space, notice.seq), &notice)?;
         }
     }
     ctx.tx.put(
@@ -1914,11 +1977,11 @@ pub(crate) fn require_fresh_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
 
 /// [`require_fresh_in`], with the marks that then stand in `space`.
 pub(crate) fn fresh_marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
-    let home = fresh_authority_marks(ctx.tx, ctx.now)?;
-    if crate::sequencer::partner(ctx.tx, space)?.is_none() {
-        return Ok(home);
-    }
+    fresh_authority_marks(ctx.tx, ctx.now)?;
     let marks = marks_in(ctx, space)?;
+    if crate::sequencer::partner(ctx.tx, space)?.is_none() {
+        return Ok(marks);
+    }
     if !crate::sequencer::followed(ctx, space)?
         || crate::rejoin::resync_held(ctx.tx, space)?
         || !feeds_fresh(&marks, ctx.now)
@@ -2006,6 +2069,7 @@ pub(crate) fn verify_tombstone_with(
             && matches!(
                 statement.burn_authorization,
                 rtk_proto::BurnAuthorization::Ceiling { .. }
+                    | rtk_proto::BurnAuthorization::Projection(_)
                     | rtk_proto::BurnAuthorization::TimeBased { .. }
             )
         {
@@ -2039,13 +2103,8 @@ pub(crate) fn verify_tombstone_with(
                     rtk_retention::Error::Contradicted("ceiling policy was not in force").into(),
                 );
             }
-            let envelope = if sealed == record.policy.generation {
-                record.policy.envelope()?
-            } else {
-                match crate::space::retention_envelope(ctx.tx, space, sealed)? {
-                    Some(envelope) => envelope,
-                    None => return Ok(None),
-                }
+            let Some(envelope) = crate::space::sealed_envelope(ctx.tx, &record, sealed)? else {
+                return Ok(None);
             };
             rtk_retention::policy::Envelope {
                 generation: policy_generation,
@@ -2066,7 +2125,7 @@ pub(crate) fn verify_tombstone_with(
     envelope.retention = rtk_retention::policy::live_retention(
         envelope.retention,
         statement.signed_header.statement.retention_class,
-    )?;
+    );
     let mut burners: BTreeSet<PrincipalId> = author.into_iter().collect();
     // A later grant cannot authorize an earlier deletion.
     burners.extend(
@@ -2534,8 +2593,6 @@ pub(crate) fn apply_burn_feed(
                     verified.record(),
                 )?;
                 crate::receive::apply_burn_notice(ctx, &notice)?;
-                ctx.tx
-                    .put(kind::BURN, &seq_key(target.space, target.seq), &notice)?;
             }
         } else if let rtk_proto::AuthorityEvent::Burn(notice) =
             rtk_codec::from_slice(item.entry.body())?
@@ -2617,10 +2674,8 @@ pub(crate) fn withdrawn(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<bool>
 /// Keep an authenticated notice without using it as deletion authority (PRD §8.5–§8.6).
 /// An endpoint that never held the target still removes excerpts and records its tombstone view.
 pub(crate) fn record_burn_notice_only(ctx: &mut Ctx<'_>, notice: &BurnNotice) -> Result<()> {
-    let key = seq_key(notice.space, notice.seq);
     if crate::receive::message(ctx.tx, notice.space, notice.seq)?.is_none() {
         crate::receive::apply_burn_notice(ctx, notice)?;
-        ctx.tx.put(kind::BURN, &key, notice)?;
     }
     Ok(())
 }

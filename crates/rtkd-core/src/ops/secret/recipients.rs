@@ -17,6 +17,7 @@ pub(super) async fn custodians(
     endpoint: &crate::endpoint::EndpointRuntime,
     space: SpaceId,
     principals: &[PrincipalId],
+    devices: &BTreeMap<PrincipalId, rtk_types::DeviceId>,
 ) -> Result<Vec<SecretRecipient>> {
     if principals.is_empty() {
         return Ok(Vec::new());
@@ -26,7 +27,12 @@ pub(super) async fn custodians(
     let sdk = endpoint.endpoint();
     for principal in principals {
         let mut recipient = sdk
-            .secret_recipient(space, *principal, source.as_ref())
+            .secret_recipient_on(
+                space,
+                *principal,
+                devices.get(principal).copied(),
+                source.as_ref(),
+            )
             .await;
         // What the device signed about its custodian may not be read here yet.
         if matches!(&recipient, Err(error) if error.outcome() == Outcome::PolicyInputStale) {
@@ -38,7 +44,12 @@ pub(super) async fn custodians(
             };
             read.map_err(domain)?;
             recipient = sdk
-                .secret_recipient(space, *principal, source.as_ref())
+                .secret_recipient_on(
+                    space,
+                    *principal,
+                    devices.get(principal).copied(),
+                    source.as_ref(),
+                )
                 .await;
         }
         found.push(recipient.map_err(|error| {
@@ -65,7 +76,7 @@ pub(super) async fn own_custodian(
 
 /// Whether `recipient` meets the custody floor of every use of
 /// `policy`: `unsupported-for-recipient` otherwise (§7.11: never to X0 or SC-3).
-fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
+pub(crate) fn floor(policy: &UsePolicy, recipient: &SecretRecipient) -> Result<()> {
     let evidence = rtk_custodian::adapter::observed_capabilities(policy);
     for clause in &policy.uses {
         let path = RecipientPath {
@@ -117,7 +128,39 @@ pub(super) async fn admit(
         .iter()
         .map(|recipient| (recipient.principal, recipient.device))
         .collect();
+    consents(client, space, policy, nonce, devices, None, None)
+        .await
+        .map(drop)
+}
+
+async fn consents(
+    client: &rtk_sdk::BrokerClient,
+    space: SpaceId,
+    policy: &UsePolicy,
+    nonce: [u8; 32],
+    devices: Vec<(PrincipalId, rtk_types::DeviceId)>,
+    transfer: Option<rtk_types::RequestId>,
+    authority: Option<rtk_proto::Signed<rtk_proto::SecretAuthority>>,
+) -> Result<Vec<rtk_sdk::SecretConsent>> {
     let offered = rtk_sdk::OfferedSecret {
+        carried_from: policy
+            .carry_key
+            .as_ref()
+            .map(|_| rtk_proto::secret_scope(policy.handle, policy.generation))
+            .transpose()
+            .map_err(domain)?,
+        transfer,
+        authority,
+        custodians: policy
+            .recipients
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r.device?,
+                    rtk_crypto::X25519Public::from_bytes(r.custodian.0),
+                ))
+            })
+            .collect(),
         handle: policy.handle,
         nonce,
         generation: policy.generation,
@@ -131,10 +174,20 @@ pub(super) async fn admit(
     let consents = client
         .secret_consents(space, devices, offered, ANSWER)
         .await
-        .map_err(|error| Error::refused(error.outcome(), "secret recipient consent"))?;
-    match consents.into_iter().find_map(|consent| consent.refusal) {
+        .map_err(|error| {
+            if policy.carry_key.is_some() && error.outcome() == Outcome::PolicyInputStale {
+                Error::refused(Outcome::UnsupportedForRecipient, "the recipient did not confirm support for signed revocation updates in the direct conversation")
+            } else {
+                Error::refused(error.outcome(), "secret recipient consent")
+            }
+        })?;
+    match consents.iter().find_map(|consent| consent.refusal.clone()) {
+        Some(Outcome::PolicyDenied) if transfer.is_some() => Err(Error::refused(
+            Outcome::PolicyDenied,
+            "The recipient already has this generation or another transfer is pending. No uses moved.",
+        )),
         Some(outcome) => Err(Error::refused(outcome, "secret recipient consent")),
-        None => Ok(()),
+        None => Ok(consents),
     }
 }
 
@@ -161,72 +214,219 @@ pub(super) async fn checkable(
 
 /// The evidence for whose key the key of `principal`'s `device` is, which a custodian apart from
 /// this daemon checks itself (§7.11 zero-trust table).
-pub(super) async fn evidence(
+pub(crate) async fn evidence(
     endpoint: &crate::endpoint::EndpointRuntime,
     principal: PrincipalId,
     device: rtk_types::DeviceId,
 ) -> Result<rtk_custodian::KeyEvidence> {
     let source = endpoint.kt_reader().await.ok();
-    let named = endpoint
-        .endpoint()
-        .named_key(principal, device, source.as_ref())
-        .await
-        .map_err(|error| Error::refused(error.outcome(), "evidence of whose key it is"))?;
-    Ok(rtk_custodian::KeyEvidence {
-        authority: named.authority,
-        named: named.named,
-        checkpoint: named.proof.checkpoint,
-        lookup: named.proof.lookup,
-    })
+    let mut retried = false;
+    loop {
+        let named = endpoint
+            .endpoint()
+            .named_key(principal, device, source.as_ref())
+            .await
+            .map_err(|error| Error::refused(error.outcome(), "evidence of whose key it is"))?;
+        let proof = rtk_custodian::KeyEvidence {
+            acceptance: None,
+            authority: named.authority,
+            named: named.named,
+            checkpoint: named.proof.checkpoint,
+            lookup: named.proof.lookup,
+        };
+        let sdk = endpoint.endpoint();
+        let root = sdk.org_root(proof.authority.org).await.map_err(domain)?;
+        match proof.check_publication(&root, principal, device, sdk.now()) {
+            Ok(()) => return Ok(proof),
+            Err(error)
+                if error.outcome == Outcome::PolicyInputStale && !retried && source.is_some() =>
+            {
+                retried = true;
+            }
+            Err(error) => {
+                return Err(Error::Explained {
+                    outcome: error.outcome,
+                    reason: format!(
+                        "{} for principal {principal}, device {device}",
+                        error.reason
+                    ),
+                });
+            }
+        }
+    }
 }
 
 /// The evidence an activation of `policy` confirmed on `device` needs before `custodian` seals the
-/// value to another one: for the confirming device and for each other custodian's device. None where
-/// the custodian takes this daemon's word or seals to itself alone.
+/// value to another one: for the confirming device and each remote recipient. A local
+/// custodian uses the current keys verified here.
 pub(super) async fn activation_evidence(
     endpoint: &crate::endpoint::EndpointRuntime,
     custodian: &crate::custody::CustodianPeer,
-    policy: &UsePolicy,
+    record: &crate::secret_state::Record,
     device: rtk_types::DeviceId,
-) -> Result<Vec<rtk_custodian::KeyEvidence>> {
-    if !custodian.stands_apart() {
-        return Ok(Vec::new());
-    }
+) -> Result<rtk_custodian::ingest::Delivery> {
+    let mut delivery = rtk_custodian::ingest::Delivery::default();
+    let policy = &record.policy;
     let own = custodian.describe().await?.identity;
     let others: Vec<_> = policy
         .recipients
         .iter()
         .filter(|recipient| {
-            recipient.custodian != own.custodian_key.into()
-                && !own
-                    .earlier
-                    .iter()
-                    .any(|key| recipient.custodian == (*key).into())
+            recipient.principal != policy.creator
+                || recipient.custodian != own.custodian_key.into()
+                    && !own
+                        .earlier
+                        .iter()
+                        .any(|key| recipient.custodian == (*key).into())
         })
         .collect();
     if others.is_empty() {
-        return Ok(Vec::new());
+        return Ok(delivery);
     }
-    let mut found = vec![evidence(endpoint, policy.creator, device).await?];
-    let source = endpoint.kt_reader().await.ok();
+    // Refresh an offer that expired while the person was deciding. The
+    // recipient's device signature, not a status from this endpoint, travels.
+    let devices = others
+        .iter()
+        .filter(|r| r.principal != policy.creator)
+        .map(|r| {
+            r.device.map(|id| (r.principal, id)).ok_or_else(|| {
+                Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut agreed = BTreeMap::new();
+    if !devices.is_empty() {
+        let authority = record
+            .authority
+            .as_ref()
+            .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "missing secret authority"))?;
+        let client = endpoint.sequencer().await?;
+        for consent in consents(
+            &client,
+            record.space,
+            policy,
+            authority.statement.nonce,
+            devices,
+            None,
+            None,
+        )
+        .await?
+        {
+            if let Some(proof) = consent.acceptance {
+                agreed.insert((proof.statement.recipient, proof.statement.device), proof);
+            }
+        }
+    }
+    if custodian.stands_apart() {
+        delivery
+            .named
+            .push(evidence(endpoint, policy.creator, device).await?);
+    }
     for recipient in others {
-        let entry = endpoint
-            .endpoint()
-            .proven_kt_entry(recipient.principal, source.as_ref())
-            .await
-            .map_err(|error| Error::refused(error.outcome(), "secret recipient custodian"))?;
-        let device = entry
-            .custodian_keys
-            .iter()
-            .find(|certificate| recipient.custodian == certificate.custodian_key.into())
-            .map(|certificate| certificate.device)
-            .ok_or_else(|| {
-                Error::refused(
-                    Outcome::DecryptFailed,
-                    "the recipient's custodian has another key now: put the secret again",
+        let device = recipient.device.ok_or_else(|| {
+            Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
+        })?;
+        let contact = contact(
+            endpoint,
+            record.space,
+            recipient.principal,
+            policy.carry_key.is_some(),
+        )
+        .await?;
+        let [current] = &custodians(
+            endpoint,
+            contact,
+            &[recipient.principal],
+            &BTreeMap::from([(recipient.principal, device)]),
+        )
+        .await?[..] else {
+            return Err(Error::refused(
+                Outcome::PolicyInputStale,
+                "missing recipient",
+            ));
+        };
+        if recipient.principal != policy.creator {
+            floor(policy, current)?;
+        }
+        if recipient.custodian != current.custodian_key.into() {
+            let source = endpoint.kt_reader().await.ok();
+            let signer = endpoint
+                .endpoint()
+                .custodian_statement_key(
+                    recipient.principal,
+                    rtk_crypto::X25519Public::from_bytes(recipient.custodian.0),
+                    source.as_ref(),
                 )
-            })?;
-        found.push(evidence(endpoint, recipient.principal, device).await?);
+                .await
+                .map_err(domain)?;
+            if signer != current.statement_key {
+                return Err(Error::refused(
+                    Outcome::PolicyInputStale,
+                    "recipient changed custodians",
+                ));
+            }
+        }
+        if custodian.stands_apart() {
+            let mut proof = evidence(endpoint, recipient.principal, device).await?;
+            proof.acceptance = agreed.remove(&(recipient.principal, device));
+            delivery.named.push(proof);
+        } else {
+            delivery.local.push(CustodianRecipient {
+                principal: recipient.principal,
+                device,
+                custodian_key: current.custodian_key,
+            });
+        }
     }
-    Ok(found)
+    Ok(delivery)
+}
+
+/// Require consent to the child, with the original maker and this relayer
+/// identified separately. A separate custodian checks the proof again.
+pub(super) async fn relay_evidence(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    peer: &crate::custody::CustodianPeer,
+    client: &rtk_sdk::BrokerClient,
+    child: &UsePolicy,
+    recipient: &SecretRecipient,
+    request_id: rtk_types::RequestId,
+    authority: rtk_proto::Signed<rtk_proto::SecretAuthority>,
+) -> Result<Option<Box<rtk_custodian::KeyEvidence>>> {
+    floor(child, recipient)?;
+    let answers = consents(
+        client,
+        authority.statement.space,
+        child,
+        authority.statement.nonce,
+        vec![(recipient.principal, recipient.device)],
+        Some(request_id),
+        Some(authority),
+    )
+    .await?;
+    let acceptance = answers
+        .into_iter()
+        .next()
+        .and_then(|a| a.acceptance)
+        .ok_or_else(|| Error::refused(Outcome::PolicyInputStale, "relay consent"))?;
+    if !peer.stands_apart() {
+        return Ok(None);
+    }
+    let mut proof = evidence(endpoint, recipient.principal, recipient.device).await?;
+    proof.acceptance = Some(acceptance);
+    Ok(Some(Box::new(proof)))
+}
+
+/// An S1 recipient outside the source answers privately, with the same
+/// roster, custody floor, publication and device checks as a member.
+pub(super) async fn contact(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    space: SpaceId,
+    peer: PrincipalId,
+    carry: bool,
+) -> Result<SpaceId> {
+    if !carry {
+        return Ok(space);
+    }
+    endpoint.endpoint().direct_space(peer).await.map_err(domain)?.ok_or_else(||
+        Error::refused(Outcome::UnsupportedForRecipient, "open a direct conversation with the final recipient for signed consent and revocation support"))
 }

@@ -70,9 +70,28 @@ pub enum VerifiedWithinPolicy {
     Within(#[schemars(with = "Via<DurationMs>")] DurationMs),
 }
 
+/// One device of a member. Null declarations are unknown. Signatures authenticate
+/// the declaration and do not establish the remote platform or its current availability.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MemberClassView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    #[schemars(with = "Via<DeviceId>")]
+    pub device: DeviceId,
+    /// Established by MLS membership for this endpoint alone, never for its delegates.
+    #[schemars(with = "Via<ReachClass>")]
+    pub endpoint_reach: ReachClass,
+    #[schemars(with = "Option<Via<EnforcementClass>>")]
+    pub declared_enforcement: Option<EnforcementClass>,
+    #[schemars(with = "Option<Via<WakeTier>>")]
+    pub declared_wake_tier: Option<WakeTier>,
+}
+
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    #[serde(default)]
+    pub member_classes: Vec<MemberClassView>,
     /// Full applied template policy (§6.15). Older daemons omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(serialize_with = "super::messaging::visible_policy")]
@@ -111,9 +130,9 @@ pub struct SpaceView {
     /// What everything sealed for the space is padded to, in bytes (PRD §5).
     pub size_buckets: Vec<u32>,
     /// Who has to leave and is still a member: whoever was revoked (PRD §4.7), and a bridge whose
-    /// attachment ended (§17.6), if this device was there when that let it in. A member who may
-    /// remove them does so by itself once its daemon is online, and a bridge only where it was there
-    /// too. Until then nobody who never met somebody revoked can join. Empty in
+    /// attachment ended (§17.6), if this device was there when that let it in. A member removes
+    /// somebody revoked by itself once its daemon is online, and a bridge only where it may and was
+    /// there too. Until then nobody who never met somebody revoked can join. Empty in
     /// the answer to a change of the space.
     #[serde(default)]
     pub leaving: Vec<RevokedMember>,
@@ -414,7 +433,7 @@ pub struct MessageSendRequest {
     pub wake_targets: Vec<PrincipalId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
-    pub burn: Option<BurnChoice>,
+    pub burn: Option<MessageBurnChoice>,
     #[schemars(with = "Option<Via<rtk_proto::DerivativePolicy>>")]
     pub derivative_policy: Option<rtk_proto::DerivativePolicy>,
 }
@@ -423,6 +442,23 @@ pub struct MessageSendRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BurnChoice {
+    #[schemars(with = "Vec<Via<BurnTrigger>>")]
+    pub triggers: Vec<BurnTrigger>,
+    /// Accept a trigger that may fire before the space's retention floor: the message is then
+    /// hidden from every view at once and deleted at the floor. Without this such a send is
+    /// refused.
+    #[serde(default)]
+    pub hide_until_floor: bool,
+}
+
+/// When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageBurnChoice {
+    /// Same-space request for a message's operational or dispute close trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub request: Option<RequestId>,
     #[schemars(with = "Vec<Via<BurnTrigger>>")]
     pub triggers: Vec<BurnTrigger>,
     /// Accept a trigger that may fire before the space's retention floor: the message is then
@@ -499,6 +535,9 @@ pub enum QuorumTarget {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct QuorumArrangeRequest {
+    /// Evaluate locally without telling the broker the condition.
+    #[serde(default)]
+    pub private: bool,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     /// Chosen by the caller. Arranging the same one again reads how it stands.
@@ -522,6 +561,9 @@ pub struct QuorumArrangeRequest {
 /// A quorum wake as it stands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct QuorumView {
+    /// Evaluate locally without telling the broker the condition.
+    #[serde(default)]
+    pub private: bool,
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     #[schemars(with = "Via<RequestId>")]
@@ -590,6 +632,17 @@ pub enum BrokerQuietHours {
     Unknown,
     Applied {
         hours: Option<QuietHours>,
+    },
+}
+
+/// A message.send retry can be identified before it has a sequenced reference.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum MessageSendResult {
+    Accepted(SendResult),
+    Queued {
+        #[schemars(with = "Via<RequestId>")]
+        idempotency_key: RequestId,
     },
 }
 
@@ -713,7 +766,7 @@ pub struct AckRequest {
     /// Say `acted-upon` instead of `acknowledged-by-agent` (PRD §9.2). Neither implies the other.
     #[serde(default)]
     pub acted_upon: bool,
-    /// Keep a moderator-only report before an acknowledgment that may burn this message (§9.4).
+    /// Keep a moderator-only copy of each reportable message this acknowledgment may burn, including the displaced register value (§9.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_for_report: Option<bool>,
 }
@@ -1095,6 +1148,14 @@ pub struct StateReadRequest {
     #[serde(deserialize_with = "page_limit")]
     #[schemars(range(min = 1, max = 256))]
     pub limit: u32,
+}
+
+/// A followed register to read with state.read (§6.13, §11.7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FollowedRegisterRef {
+    #[schemars(with = "Via<SpaceId>")]
+    pub space: SpaceId,
+    pub register: String,
 }
 
 /// Compare-and-set register write; the wire record owns the value and CAS token.

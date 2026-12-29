@@ -20,10 +20,12 @@ on_both! {
     editors_cannot_extend_a_projected_right => editor;
     publication_rechecks_an_already_closed_request => resume_request;
     deletions_wait_for_the_sealed_hold_across_role_publication => hold;
+    held_joined_wake_resumes_as_header_then_progresses => held_join;
     a_raise_without_publication_still_expires_and_withholds => abandoned;
     expired_authority_cannot_burn_or_close => ends;
     a_clock_step_back_does_not_predate_the_message => rollback;
     published_rights_end_at_the_deadline => rights_end;
+    repeated_close_does_not_resolve_a_dispute => repeated_close;
     evidence_burns_only_after_the_dispute_window => dispute_close;
     a_closed_space_takes_nothing_new_and_stays_closed => space_close;
     acknowledgments_burn_when_the_last_recipient_gave_one => after_ack;
@@ -114,6 +116,45 @@ async fn burns(
 /// Long enough for the sequencer's maintenance to have run.
 async fn settle() {
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+}
+
+async fn repeated_close(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let request = Spec::request(EffectClass::E1);
+    let sent = post(&mut owner, space, 0, &request, |header| {
+        burns_on(header, BurnTrigger::OnDisputeClose)
+    })
+    .await
+    .unwrap();
+    let target = sequenced(&sent).0;
+    for (change, generation) in [
+        (StateChange::Claim, 1),
+        (StateChange::DeadLetter, 1),
+        (StateChange::Dispute, 0),
+        (StateChange::DeadLetter, 1),
+    ] {
+        let spec = Spec::claim(request.request, change, Generation(generation));
+        post(&mut owner, space, 0, &spec, |_| {}).await.unwrap();
+        clock.advance(DurationMs::from_secs(1));
+    }
+    owner.close().await;
+    clock.advance(DurationMs::from_days(45));
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    settle().await;
+    assert_eq!(burned(&mut owner, &broker.key, target).await, None);
+    let resolve = Spec::claim(request.request, StateChange::ResolveDispute, Generation(0));
+    post(&mut owner, space, 0, &resolve, |_| {}).await.unwrap();
+    burns(&mut owner, &broker.key, target).await;
+    owner.close().await;
 }
 
 /// PRD §6.5, §8.4 `on-dispute-close`: evidence outlives the operational close. Its burn follows
@@ -318,12 +359,20 @@ async fn space_close(env: Env) {
         .await;
     let mut offline = Client::connect(broker.addr, &env.ca, &guest).await;
     resume(&mut offline, space, sequenced(&kept).0.seq.0).await;
-    let replayed = items_through(&mut offline, sequenced(&closed).0.seq.0, WAIT).await;
-    assert!(replayed.iter().any(|item| {
-        item.annotation()
+    // Catch-up applies the burn feed first (PRD §8.5), so the later burn arrives before the close.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let frame = offline.next(left).await.expect("the replayed close");
+        let item = Item::from_frame(&frame).unwrap();
+        if item
+            .annotation()
             .statement
             .same_item(&closed.annotation.statement)
-    }));
+        {
+            break;
+        }
+    }
     offline.close().await;
     let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
     for spec in [Spec::text(), close_statement()] {
@@ -492,6 +541,7 @@ async fn ends(env: Env) {
                 space,
                 epoch: 0,
                 policy,
+                retention: None,
             })
             .await,
     )
@@ -606,6 +656,71 @@ async fn hold(env: Env) {
         Outcome::BurnConflictsRetentionFloor
     );
     assert_eq!(burned(&mut owner, &broker.key, target).await, None);
+    owner.close().await;
+    broker.stop().await;
+}
+
+// PRD §8.3 and §11.5. First prove the stored row carries a joined wake.
+// A trigger during the floor must still allow the cursor to move past it.
+async fn held_join(env: Env) {
+    use rtk_types::WakeLevel;
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let reader = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    add_members(&mut owner, space, 0, &[&reader]).await;
+    let wake = || Spec::text().wake(WakeLevel::Urgent, [reader.principal]);
+    let first = post(&mut owner, space, 1, &wake(), |_| {}).await.unwrap();
+    let second = post(&mut owner, space, 1, &wake(), |header| {
+        burns_on(
+            header,
+            BurnTrigger::AfterDuration {
+                after: DurationMs::from_secs(5),
+            },
+        )
+    })
+    .await
+    .unwrap();
+    let mut change = close_statement();
+    change.claim = Some((
+        StateChange::RaiseRetentionFloor(DurationMs::from_secs(10)),
+        Generation(0),
+    ));
+    let marker = post(&mut owner, space, 1, &change, |_| {}).await.unwrap();
+    let extra = [rtk_types::capabilities::WAKE_JOIN.parse().unwrap()];
+    let mut client = Client::connect_offering(broker.addr, &env.ca, &reader, &extra).await;
+    let after = sequenced(&first).0.seq;
+    let read = rtk_proto::CursorRead {
+        space,
+        after,
+        max: 1,
+    };
+    let proof: rtk_proto::JoinedDelivery = client.call(&read).await.open().unwrap();
+    assert_eq!(
+        proof.join.verify(&broker.key).unwrap().message,
+        sequenced(&second).0
+    );
+    clock.advance(DurationMs::from_secs(8));
+    resume(&mut client, space, after.0).await;
+    let hidden: rtk_proto::Deliver = client.next(WAIT).await.unwrap().open().unwrap();
+    assert_eq!(
+        hidden.annotation.statement.message_ref(),
+        sequenced(&second).0
+    );
+    assert!(hidden.mls.is_empty());
+    let next: rtk_proto::Deliver = client.next(WAIT).await.unwrap().open().unwrap();
+    assert_eq!(
+        next.annotation.statement.message_ref(),
+        sequenced(&marker).0
+    );
+    client.close().await;
     owner.close().await;
     broker.stop().await;
 }

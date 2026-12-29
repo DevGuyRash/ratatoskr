@@ -838,6 +838,18 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    replay_devices(shared, principal, None).await
+}
+
+async fn replay_devices<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    session: Option<&rtk_proto::DeviceCertificate>,
+) -> BrokerResult<Recoveries>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryEventKind};
     let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
     let directory = shared.kt.entry(principal)?;
@@ -950,7 +962,7 @@ where
     // A current listing can include later rotations or a recovery being replayed.
     // Seed only devices whose first admission was outside the journal.
     let mut seen = std::collections::BTreeSet::new();
-    let base: Vec<_> = listed
+    let mut base: Vec<_> = listed
         .iter()
         .filter(|held| seen.insert(held.device))
         .filter(|held| {
@@ -961,6 +973,14 @@ where
         })
         .cloned()
         .collect();
+    // An org-enrolled device can open a session before its first KT
+    // publication. Its verified enrollment still anchors its rotations.
+    if let Some(cert) = session
+        && matches!(cert.admitted_by, rtk_proto::Admitter::OrgEnrollment(_))
+        && !seen.contains(&cert.device)
+    {
+        base.push(cert.clone());
+    }
     let binding = base
         .first()
         .and_then(|first| rtk_identity::history::first_binding(&entries, first));
@@ -1290,8 +1310,25 @@ where
 {
     shared.journals.require_not_fail_closed()?;
     let principal = principal_of(&submit.event)?;
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
+    // Everybody who shares a space with the principal reads its journal, and none of them may read
+    // whom it refuses (§3.3). What was journaled before statements were sealed is served as it is.
+    if let AuthorityEvent::ControllerSetChange(statement) = &submit.event {
+        let body = statement.statement.body.opened();
+        // These local decisions never need an identity journal entry,
+        // even though they too can be signed by a controller.
+        if body.is_readable_consent()
+            || matches!(
+                body,
+                ControllerStatementBody::ConsentNarrow(_)
+                    | ControllerStatementBody::MentionPull { .. }
+                    | ControllerStatementBody::AskAnswer { .. }
+            )
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
     }
     let record = match rtk_identity::IdentityEvent::from_authority(&submit.event) {
         Ok(Some(rtk_identity::IdentityEvent::Record(record))) => Some(record),
@@ -1461,6 +1498,7 @@ where
         }
         _ => None,
     };
+    let revoking = revokes.is_some();
     let outcome = shared
         .journals
         .commit_authority_data(
@@ -1470,20 +1508,18 @@ where
             crate::journal::AuthorityData {
                 sequenced_at: Some(now),
                 present,
-                credential: revokes.clone(),
+                credential: revokes,
                 ..Default::default()
             },
             |_| Box::pin(async { Ok(()) }),
         )
         .await?;
-    if let Some(credential) = revokes {
+    if revoking {
         if let Some(removal) = crate::journal::removal_in(event) {
             crate::authority::end_device(shared, principal, removal.statement.device);
         }
-        if let Some(federation) = &shared.federation
-            && let Some(revocation) = crate::journal::identity_revocation(event)?
-        {
-            federation.broadcast(&credential, &revocation);
+        if let Some(federation) = &shared.federation {
+            federation.confirmed_revocation();
         }
     }
     let (position, sequenced_at) = match outcome {
@@ -1539,7 +1575,7 @@ where
     let member = roster
         .members
         .get(&caller.device)
-        .is_some_and(|entry| entry.principal == caller.principal && entry.key() == caller.key);
+        .is_some_and(|entry| entry.matches_caller(caller, crate::wire::MemberKey::Current));
     if !member || roster.devices_of(principal).next().is_none() {
         return Err(BrokerError::not_found());
     }
@@ -1632,7 +1668,7 @@ where
     let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
     let federation = shared.federation.clone().ok_or_else(unavailable)?;
     let org = read.org.ok_or_else(unavailable)?;
-    let home = federation.route_to_home(org).map_err(|_| unavailable())?;
+    use futures::StreamExt;
     if evidence.is_empty() {
         return Err(BrokerError::not_found());
     }
@@ -1646,9 +1682,35 @@ where
         }
         validation.check_home(org)?;
     }
-    federation
-        .journal_read(home, read.principal, read.after, space, reader, evidence)
-        .await
+    // A receipt is for its own signing home only. Do not reveal it to a
+    // different partner merely because both are pinned for this org.
+    let mut answers = futures::stream::FuturesUnordered::new();
+    for home in federation.homes(org) {
+        let key = federation.peer_key(home).ok_or_else(unavailable)?;
+        let theirs: Vec<_> = evidence
+            .iter()
+            .filter(|receipt| receipt.statement.validation.verify(&key).is_ok())
+            .cloned()
+            .collect();
+        if !theirs.is_empty() {
+            answers.push(federation.journal_read(
+                home,
+                read.principal,
+                read.after,
+                space,
+                reader,
+                theirs,
+            ));
+        }
+    }
+    let mut refusal = unavailable();
+    while let Some(result) = answers.next().await {
+        match result {
+            Ok(page) => return Ok(page),
+            Err(error) => refusal = error,
+        }
+    }
+    Err(refusal)
 }
 
 /// A home-signed historical validation and its named sequencer's completed admission
@@ -1852,6 +1914,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    // A read straddling the deadline cannot prove there was no later veto.
+    let read_at = shared.now();
     let read = read_page(shared, principal, after).await?;
     let through = read.through;
     let entries = read
@@ -1868,6 +1932,7 @@ where
     // no reader on through it, nor hold back an entry it covers.
     let progress = Signed::sign(
         IdentityLogProgress {
+            read_at: (entries.is_empty() && through == after).then_some(read_at),
             principal,
             after,
             through,
@@ -2055,7 +2120,12 @@ where
     if request.statement.requester != caller.device {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    let known = recoveries(shared, caller.principal).await?;
+    let known = replay_devices(
+        shared,
+        caller.principal,
+        Some(&caller.certificate.statement),
+    )
+    .await?;
     let stale = || BrokerError::refused(Outcome::PolicyInputStale);
     if let Some((position, _)) = known
         .rotations

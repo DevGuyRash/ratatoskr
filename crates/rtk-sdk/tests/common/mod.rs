@@ -5,12 +5,14 @@
 
 pub mod blobs;
 pub mod broker;
+pub mod consent;
 pub mod kt;
 pub mod pg;
 pub mod process;
 pub mod raw;
 pub mod recovery;
 pub mod release;
+pub mod withheld;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -52,6 +54,8 @@ pub const HANDLE_DOMAIN: &str = "test.example";
 
 /// The trust roots of one test deployment.
 pub struct Pki {
+    list_number: std::sync::atomic::AtomicU64,
+    pub kt_trust: rtk_sdk::KtTrust,
     kt_log: Arc<std::sync::Mutex<kt::Log>>,
     /// Roots of other orgs this deployment's endpoints pin (§18.1).
     pub peers: Vec<OrgRoot>,
@@ -170,7 +174,7 @@ impl Pki {
                 },
                 addresses: vec![address.ip()],
             },
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             witness_routes: Default::default(),
         }
     }
@@ -181,6 +185,10 @@ impl Pki {
         partners: Vec<rtk_sdk::provision::Connection>,
     ) -> Signed<rtk_sdk::PartnerList> {
         let list = rtk_sdk::PartnerList {
+            issued_at: Timestamp::from_millis(
+                self.list_number
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ),
             org: self.org,
             partners,
         };
@@ -223,6 +231,8 @@ impl Pki {
             .unwrap(),
         );
         Pki {
+            list_number: Default::default(),
+            kt_trust: kt::trust(),
             kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
             peers: Vec::new(),
             org,
@@ -266,7 +276,7 @@ impl Pki {
         )
         .unwrap();
         TrustAnchors {
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             org_roots: std::iter::once(org).chain(self.peers.clone()).collect(),
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
@@ -727,13 +737,77 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        Self::enroll_identity(pki, seed, kind, feeds, custody, org_managed, true).await
+    }
+
+    /// Reproduce a stored signature made before IDs were derived from the home.
+    pub async fn legacy_human(pki: &Pki, seed: u64) -> Member {
+        Self::enroll_identity(
+            pki,
+            seed,
+            PrincipalKind::Human,
+            pki.feeds(1),
+            KeyCustody::PrincipalHeld,
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn enroll_identity(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: Signed<AuthorityFeeds>,
+        custody: KeyCustody,
+        org_managed: bool,
+        home_bound: bool,
+    ) -> Member {
+        let mut member =
+            Self::unpublished(pki, seed, kind, custody, org_managed, None, home_bound).await;
+        let endpoint = &member.endpoint;
+        let certificate = endpoint.identity().await.unwrap().certificate.statement;
+        member.facts.kt.push(pki.kt(certificate));
+        endpoint
+            .record_principal(member.facts.clone())
+            .await
+            .unwrap();
+        pki.install_posture(endpoint).await;
+        endpoint.apply_feeds(feeds).await.unwrap();
+        member
+    }
+
+    /// Stop before publishing the first device, so a test with a running log can pin it
+    /// at creation and obtain the first proof from that log.
+    pub async fn enroll_unpublished(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        custody: KeyCustody,
+        org_managed: bool,
+        kt: Option<rtk_sdk::KtTrust>,
+    ) -> Member {
+        Self::unpublished(pki, seed, kind, custody, org_managed, kt, true).await
+    }
+
+    async fn unpublished(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        custody: KeyCustody,
+        org_managed: bool,
+        kt: Option<rtk_sdk::KtTrust>,
+        home_bound: bool,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
         let store = EndpointStore::open(&db).unwrap();
-        let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
-            .await
-            .unwrap();
+        let mut config = pki.config(keystore.clone(), seed);
+        if let Some(kt) = kt {
+            config.trust.kt = kt;
+        }
+        let endpoint = Endpoint::create(store, config).await.unwrap();
         let now = pki.now();
         let mut rng = SeededRng::from_u64(seed ^ 0xA5A5);
         let (mut ticket, token) = EnrollmentTicket::issue_default(
@@ -752,7 +826,11 @@ impl Member {
         let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
         let claim = ticket.redeem(&token, &proof, now).unwrap();
         let nonce = rand16(&mut rng);
-        let principal = PrincipalCredential::id_for_home(pki.org, nonce);
+        let principal = if home_bound {
+            PrincipalCredential::id_for_home(pki.org, nonce)
+        } else {
+            PrincipalId::from_bytes(nonce)
+        };
         let mut template = ticket
             .certificate_template(
                 &claim,
@@ -779,7 +857,7 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
-                home_nonce: Some(nonce),
+                home_nonce: home_bound.then_some(nonce),
                 principal_id: principal,
                 kind,
                 org: pki.org,
@@ -793,31 +871,14 @@ impl Member {
         .unwrap();
         endpoint
             .install_identity(Identity {
-                certificate: certificate.clone(),
+                certificate,
                 certificate_signer,
-                credential: credential.clone(),
+                credential,
                 authority: pki.authority_cert.clone(),
             })
             .await
             .unwrap();
-        let facts = PrincipalFacts {
-            credential,
-            authority: pki.authority_cert.clone(),
-            chain: vec![ChainEntry {
-                proof: rtk_identity::DeviceProof::Enrollment,
-                certificate,
-                signer: certificate_signer,
-            }],
-            recovery_key: None,
-            recovery_binding: None,
-            recovery_changes: Vec::new(),
-            kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
-            removals: Vec::new(),
-            rotations: Vec::new(),
-        };
-        endpoint.record_principal(facts.clone()).await.unwrap();
-        pki.install_posture(&endpoint).await;
-        endpoint.apply_feeds(feeds).await.unwrap();
+        let facts = endpoint.identity_facts(principal).await.unwrap();
         let device = endpoint.device();
         Member {
             endpoint,
@@ -885,11 +946,15 @@ impl Member {
     }
 
     pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
-        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
-        let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         let mut config = pki.config(self.keystore.clone(), self.seed);
         config.wake = wake;
+        self.reopen_with_config(pki, config).await;
+    }
+
+    pub async fn reopen_with_config(&mut self, pki: &Pki, config: EndpointConfig) {
+        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
+        let store = EndpointStore::open(&self.db).unwrap();
         self.endpoint = Endpoint::open(store, config).await.unwrap();
         // The broker answers for every space the reopened copy asks about. One that is missing in
         // the later record is one this device was removed from, by a commit it had read.
@@ -926,6 +991,18 @@ impl Member {
 }
 
 impl Member {
+    pub async fn withdraw_manifest(&self, pki: &Pki) {
+        let withdrawal = rtk_policy::CapabilityWithdrawal {
+            capability: "consent.manifest".parse().unwrap(),
+            withdrawn_at: pki.now(),
+            reason: "retired locally".into(),
+        };
+        self.endpoint
+            .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &pki.release).unwrap())
+            .await
+            .unwrap();
+    }
+
     /// Narrow this member's consent manifest (version 1 → 2): the enrollment allowances for
     /// `keep` stay, within their original expiry, and `rules` are added (a deny for a subject,
     /// or an ask that replaces an allowance left out of `keep`).

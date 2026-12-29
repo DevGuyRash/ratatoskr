@@ -56,6 +56,13 @@ struct SpaceLog {
     last_at: rtk_types::Timestamp,
 }
 
+#[derive(Default)]
+struct HeldAnswers {
+    page: Option<(rtk_types::PrincipalId, u64)>,
+    space: Option<SpaceId>,
+    answers: Vec<(u64, Frame)>,
+}
+
 struct SessionHandle {
     cursor_reads: BTreeSet<SpaceId>,
     selected_e1: bool,
@@ -91,9 +98,11 @@ struct Told {
     resumes: usize,
     omit_report: Option<Seq>,
     kept_reads: Vec<u64>,
+    kept_probe: Option<OverloadProbe<u64>>,
     silent_kept: bool,
     kept_denial: Option<Denial>,
     silent_reads: bool,
+    report_probe: Option<(DeviceId, Seq, OverloadProbe<()>)>,
     read_probe: Option<OverloadProbe<rtk_proto::CursorRead>>,
     omit_next_read: bool,
     readers: BTreeSet<u64>,
@@ -194,7 +203,7 @@ struct Inner<P, J> {
     gaps: StdMutex<BTreeSet<rtk_types::RequestId>>,
     /// What it shows endpoints in place of its evidence journal.
     shown_journal: StdMutex<Option<Vec<rtk_proto::JournalEntry>>>,
-    after_attempt: StdMutex<Option<(rtk_env::ManualClock, DurationMs)>>,
+    after_attempt: StdMutex<Option<(super::OffClock, DurationMs)>>,
     /// A broker that does not fence results (hostile or faulty), so endpoints' own checks show.
     unfenced_results: AtomicBool,
     accepted: AtomicU64,
@@ -234,7 +243,8 @@ struct Inner<P, J> {
     keys: StdMutex<BTreeMap<DeviceId, VerifyingKey>>,
     /// The principals whose identity journals were read, in order, with the org each read named
     /// and the position it read after.
-    identity_reads: StdMutex<Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>, u64)>>,
+    identity_reads: StdMutex<Vec<rtk_broker::wire::IdentityLogRead>>,
+    held_answers: StdMutex<HeldAnswers>,
     /// The key that signs identity-journal receipts and pages, when not this broker's.
     identity_signer: StdMutex<Option<SigningKey>>,
     /// The identity-journal pages this broker answers with.
@@ -254,15 +264,22 @@ struct Inner<P, J> {
 pub enum JournalPage {
     /// The page, its progress signed.
     Genuine,
+    EmptyProgress,
     /// Leave the second request pending so that a caller can cancel the read.
     StallAfterFirst,
     /// No entries and no progress, claiming to cover through `through`.
-    EmptyUnsigned { through: u64 },
+    EmptyUnsigned {
+        through: u64,
+    },
     /// The page claiming to cover through `through`, under its own signed progress.
-    Inflated { through: u64 },
+    Inflated {
+        through: u64,
+    },
     /// The page claiming to cover through `through`, under progress for that signed with a key
     /// nobody names.
-    Forged { through: u64 },
+    Forged {
+        through: u64,
+    },
     /// What the devices of one principal submitted, in that order. Only here this broker takes any of
     /// it, and like the shipped one it does not judge whether a change counts.
     Kept,
@@ -355,6 +372,7 @@ where
                 refused_removals: AtomicU64::new(0),
                 keys: StdMutex::new(BTreeMap::new()),
                 identity_reads: StdMutex::new(Vec::new()),
+                held_answers: Default::default(),
                 identity_signer: StdMutex::new(None),
                 journal_pages: StdMutex::new(JournalPage::Genuine),
                 kept_journal: StdMutex::new(Vec::new()),
@@ -502,7 +520,41 @@ where
     pub fn take_identity_reads(
         &self,
     ) -> Vec<(rtk_types::PrincipalId, Option<rtk_types::OrgId>, u64)> {
+        self.take_log_requests()
+            .into_iter()
+            .map(|r| (r.principal, r.org, r.after))
+            .collect()
+    }
+
+    pub fn take_log_requests(&self) -> Vec<rtk_broker::wire::IdentityLogRead> {
         std::mem::take(&mut *self.inner.identity_reads.lock().unwrap())
+    }
+
+    /// Keep only the selected member response and optional space acceptance.
+    /// The session continues processing other frames until release.
+    pub fn hold_answers(
+        &self,
+        principal: rtk_types::PrincipalId,
+        after: u64,
+        space: Option<SpaceId>,
+    ) {
+        let mut held = self.inner.held_answers.lock().unwrap();
+        held.page = Some((principal, after));
+        held.space = space;
+    }
+
+    pub fn held_answers(&self) -> usize {
+        self.inner.held_answers.lock().unwrap().answers.len()
+    }
+
+    pub async fn release_answers(&self) {
+        let held = std::mem::take(&mut *self.inner.held_answers.lock().unwrap());
+        for (number, frame) in held.answers {
+            let outbound = self.inner.state.lock().await.sessions[&number]
+                .outbound
+                .clone();
+            outbound.send(frame).await.unwrap();
+        }
     }
 
     /// Answer identity-journal reads with `pages` from now on.
@@ -522,8 +574,13 @@ where
         *self.inner.kept_journal.lock().unwrap() = entries.collect();
     }
 
+    /// What it holds of that journal, as it serves it to everybody.
+    pub fn journal(&self) -> Vec<rtk_broker::wire::IdentityLogEntry> {
+        self.inner.kept_journal.lock().unwrap().clone()
+    }
+
     /// Journal `event` behind what it holds. The same event again gets its first receipt.
-    fn keep_event(
+    pub fn keep_event(
         &self,
         event: rtk_proto::AuthorityEvent,
     ) -> Option<Signed<rtk_broker::wire::IdentitySequenced>> {
@@ -580,6 +637,7 @@ where
             .map_or(after, |last| last.receipt.statement.position);
         let progress = Signed::sign(
             rtk_broker::wire::IdentityLogProgress {
+                read_at: Some(self.inner.clock.now()),
                 principal,
                 after,
                 through,
@@ -617,7 +675,7 @@ where
     }
 
     /// Advance decision time at the journal commit, before returning its acknowledgment.
-    pub fn advance_after_next_attempt(&self, clock: rtk_env::ManualClock, by: DurationMs) {
+    pub fn advance_after_next_attempt(&self, clock: super::OffClock, by: DurationMs) {
         *self.inner.after_attempt.lock().unwrap() = Some((clock, by));
     }
 
@@ -780,6 +838,10 @@ where
         self.inner.fence_next.store(count, Ordering::SeqCst);
     }
 
+    pub fn remaining_quorum_answers(&self) -> usize {
+        self.inner.quorum_answers.lock().unwrap().len()
+    }
+
     pub fn answer_quorums(
         &self,
         answers: impl IntoIterator<Item = Result<rtk_broker::quorum::QuorumDecision, Outcome>>,
@@ -894,6 +956,24 @@ where
     ) -> mpsc::Receiver<(std::time::Instant, SessionResume)> {
         let (probe, rx) = OverloadProbe::new(delay);
         *self.inner.resume_probe.lock().unwrap() = Some(probe);
+        rx
+    }
+
+    /// Refuse the first frame reporting this message, and timestamp each attempt.
+    pub fn overload_report(
+        &self,
+        device: DeviceId,
+        message: MessageRef,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, ())> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(message.space)
+            .or_default()
+            .report_probe = Some((device, message.seq, probe));
         rx
     }
 
@@ -1029,6 +1109,22 @@ where
             .unwrap()
             .get(&space)
             .is_some_and(|t| t.omit_report.is_none())
+    }
+
+    pub fn overload_kept(
+        &self,
+        space: SpaceId,
+        delay: DurationMs,
+    ) -> mpsc::Receiver<(std::time::Instant, u64)> {
+        let (probe, rx) = OverloadProbe::new(delay);
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .kept_probe = Some(probe);
+        rx
     }
 
     pub fn silence_kept(&self, space: SpaceId) {
@@ -1167,6 +1263,7 @@ where
         Signed::sign(
             DeliveryAnnotation {
                 readmitted: None,
+                claim_exhausted: false,
                 space,
                 seq,
                 generation: Generation(1),
@@ -1646,6 +1743,21 @@ where
                     let reply: rtk_broker::wire::OrgRoots = rtk_codec::from_slice(&body).ok()?;
                     Frame::wrap(frame.corr, &reply).ok()?
                 }
+                Ok(body) if frame.is::<rtk_broker::wire::OwnPings>() => Frame {
+                    body,
+                    op: rtk_broker::wire::ops::OWN_PINGS_RESULT.into(),
+                    ..frame
+                },
+                Ok(body) if frame.is::<rtk_broker::wire::IdentityMembership>() => {
+                    let reply: rtk_broker::wire::IdentityMembershipAccepted =
+                        rtk_codec::from_slice(&body).ok()?;
+                    Frame::wrap(frame.corr, &reply).ok()?
+                }
+                Ok(body) if frame.is::<rtk_broker::wire::CheckProjection>() => Frame::wrap(
+                    frame.corr,
+                    &rtk_codec::from_slice::<rtk_broker::wire::ProjectionStatus>(&body).ok()?,
+                )
+                .ok()?,
                 Ok(body) => Frame { body, ..frame },
                 Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
             }]);
@@ -1832,6 +1944,13 @@ where
             let mut told = self.inner.told.lock().unwrap();
             let state = told.entry(space).or_default();
             state.kept_reads.push(taken);
+            if let Some(overload) = state
+                .kept_probe
+                .as_mut()
+                .and_then(|probe| probe.observe(taken))
+            {
+                return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+            }
             if state.silent_kept {
                 return None;
             }
@@ -1998,6 +2117,13 @@ where
             let reply = self
                 .sequence(Some(session), device, frame.corr, send, readmitted)
                 .await;
+            if reply.is::<SendAccepted>() {
+                let mut held = self.inner.held_answers.lock().unwrap();
+                if held.space == Some(header.statement.space) {
+                    held.answers.push((session, reply));
+                    return None;
+                }
+            }
             if reply.is::<SendAccepted>()
                 && self
                     .inner
@@ -2052,23 +2178,26 @@ where
             }
             if frame.is::<rtk_broker::wire::IdentityLogRead>() {
                 let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
+                self.inner.identity_reads.lock().unwrap().push(read.clone());
                 let after = match pages {
                     JournalPage::Withheld => u64::MAX,
                     _ => read.after,
                 };
                 let log = self.kept_after(read.principal, read.after, after)?;
-                return Some(vec![Frame::wrap(frame.corr, &log).ok()?]);
+                let answer = Frame::wrap(frame.corr, &log).ok()?;
+                let mut held = self.inner.held_answers.lock().unwrap();
+                if read.authority.is_none() && held.page == Some((read.principal, read.after)) {
+                    held.answers.push((session, answer));
+                    return None;
+                }
+                return Some(vec![answer]);
             }
         }
         // Every principal's identity journal holds one more controller statement than any read
         // reaches: a journal that never runs out.
         if frame.is::<rtk_broker::wire::IdentityLogRead>() {
             let read: rtk_broker::wire::IdentityLogRead = frame.open().ok()?;
-            self.inner
-                .identity_reads
-                .lock()
-                .unwrap()
-                .push((read.principal, read.org, read.after));
+            self.inner.identity_reads.lock().unwrap().push(read.clone());
             if pages == JournalPage::StallAfterFirst && read.after != 0 {
                 return Some(Vec::new());
             }
@@ -2108,10 +2237,15 @@ where
                 &signer,
             )
             .ok()?;
-            let entries = vec![rtk_broker::wire::IdentityLogEntry { receipt, event }];
+            let entries = if pages == JournalPage::EmptyProgress {
+                vec![]
+            } else {
+                vec![rtk_broker::wire::IdentityLogEntry { receipt, event }]
+            };
             let progress = |through: u64, signer: &SigningKey| {
                 Signed::sign(
                     rtk_broker::wire::IdentityLogProgress {
+                        read_at: Some(self.inner.clock.now()),
                         principal: read.principal,
                         after: read.after,
                         through,
@@ -2125,13 +2259,13 @@ where
             let log = match pages {
                 // Answered above.
                 JournalPage::Kept | JournalPage::Withheld => return None,
-                JournalPage::Genuine | JournalPage::StallAfterFirst => {
-                    rtk_broker::wire::IdentityLog {
-                        progress: Some(progress(position, &signer)?),
-                        entries,
-                        through: position,
-                    }
-                }
+                JournalPage::Genuine
+                | JournalPage::EmptyProgress
+                | JournalPage::StallAfterFirst => rtk_broker::wire::IdentityLog {
+                    progress: Some(progress(position, &signer)?),
+                    entries,
+                    through: position,
+                },
                 JournalPage::EmptyUnsigned { through } => rtk_broker::wire::IdentityLog {
                     entries: Vec::new(),
                     through,
@@ -2181,6 +2315,21 @@ where
                     }
                 });
                 let about: Vec<_> = about.collect();
+                // Several receipts for the same message in one frame are one attempt.
+                if let Some((space, _)) = about.first()
+                    && let Some((who, target, probe)) = self
+                        .inner
+                        .told
+                        .lock()
+                        .unwrap()
+                        .get_mut(space)
+                        .and_then(|info| info.report_probe.as_mut())
+                    && *who == device
+                    && about.iter().any(|(_, reported)| *reported == *target)
+                    && let Some(overload) = probe.observe(())
+                {
+                    return Some(vec![Frame::wrap(frame.corr, &overload).ok()?]);
+                }
                 if about.iter().any(|(space, seq)| {
                     self.inner
                         .told
@@ -2700,6 +2849,7 @@ where
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 readmitted,
+                claim_exhausted: false,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,

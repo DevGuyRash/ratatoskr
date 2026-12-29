@@ -414,3 +414,255 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     }
     drop(witnesses);
 }
+
+/// Wait for a verified copy at the other server. The totals come from the
+/// owner's independently witnessed heads, never from the replica being tested.
+fn mirrored(peer: &Server, owner: &Server, heads: &Path, after: u64) -> u64 {
+    let connection = rtkd_core::connection::read(&owner.directory.join("connection.toml")).unwrap();
+    let state = peer.directory.join("broker");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let (copied, note) = step(
+            &owner.machine,
+            "heads",
+            &owner.directory,
+            &["--to", text(heads)],
+        );
+        if copied {
+            let path = std::fs::read_dir(heads)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|file| {
+                    file.extension().is_some_and(|ext| ext == "rce")
+                        && !text(file).ends_with(".audit.rce")
+                })
+                .unwrap();
+            let snapshot: rtk_broker::WitnessedHeads =
+                rtk_codec::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let [authority, evidence] = [snapshot.authority, snapshot.evidence]
+                .map(|heads| heads.iter().map(|h| h.journal_head.position).sum::<u64>());
+            if authority > after
+                && let Ok([a, e]) = rtk_broker::mirror::inspect(&state, &connection.broker.broker)
+                && a >= authority
+                && e >= evidence
+            {
+                return a;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting for partner to mirror past {after}: {note}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// An ordinary backup predates a new enrollment. Only the lost server
+/// resumes. Its partner keeps running with its earlier view of the journals.
+#[test]
+fn a_partner_recognizes_the_server_resumed_from_an_older_backup() {
+    let store = ObjectStore::serve();
+    store.readable_by(0o600);
+    let tables = store.tables();
+    let journals = ["--journals", text(&tables), "--backup-retention-days", "21"];
+    let mut old = Server::set_up_with(
+        Machine::with_id("a").for_partners(),
+        rtk_testkit::free_port(),
+        "example.org",
+        &journals,
+    );
+    let mut peer = Server::set_up_for(
+        Machine::new().for_partners(),
+        rtk_testkit::free_port(),
+        "example.net",
+    );
+    let _watching = [watched(&mut old), watched(&mut peer)];
+    let [running, other] = peer_operators(&old, &peer);
+    let (visitor, visitor_daemon, id) = partner_member(&old);
+    let (host, host_daemon, _) = partner_member(&peer);
+    // Keep the conversation at the surviving sequencer. We are testing a
+    // change of the other server's journal origin, not lost space history.
+    let space = open_between(&host, &visitor, &id);
+    say(&host, &space, "before the server was lost");
+    hears_once(&visitor, "before the server was lost");
+    visitor_daemon.stop();
+
+    let disk = tempfile::tempdir().unwrap();
+    let backup = disk.path().join("backup");
+    let heads = disk.path().join("heads");
+    succeeds(
+        &old.machine,
+        "backup",
+        &old.directory,
+        &["--to", text(&backup)],
+    );
+    let (_, later, _, _) = old.enroll_person();
+    later.stop();
+    let before = mirrored(&peer, &old, &heads, 0);
+    running.lose();
+    let fingerprint = old.fingerprint.clone();
+    drop(old);
+
+    let mut machine = Machine::with_id("b").for_partners();
+    let directory = machine.disk.path().join("server");
+    machine.state = directory.join("operator");
+    let from = ["--from", text(&backup), "--witnessed", text(&heads)];
+    succeeds(&machine, "restore", &directory, &from);
+    let resumed = succeeds(&machine, "resume", &directory, &["--original-is-gone"]);
+    assert!(
+        resumed.contains("Enrolled after the backup: 1."),
+        "{resumed}"
+    );
+    let new = Server {
+        machine,
+        directory,
+        fingerprint,
+    };
+    let service = new.run();
+    let visitor_daemon = visitor.daemon();
+    say(&host, &space, "a visitor comes back");
+    hears_once(&visitor, "a visitor comes back");
+    say(&visitor, &space, "from the replacement server");
+    hears_once(&host, "from the replacement server");
+    let (_, another, _, _) = new.enroll_person();
+    another.stop();
+    mirrored(&peer, &new, &disk.path().join("later-heads"), before);
+    for process in [visitor_daemon, host_daemon, service, other] {
+        process.stop();
+    }
+}
+
+#[test]
+fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
+    let store = ObjectStore::serve();
+    store.readable_by(0o600);
+    let tables = store.tables();
+    let mut owner = Server::set_up_with(
+        Machine::new().for_partners(),
+        rtk_testkit::free_port(),
+        "example.org",
+        &["--journals", text(&tables), "--backup-retention-days", "21"],
+    );
+    let mut holder = Server::set_up_for(
+        Machine::new().for_partners(),
+        rtk_testkit::free_port(),
+        "example.net",
+    );
+    let _watching = [watched(&mut owner), watched(&mut holder)];
+    let [running, holding] = peer_operators(&owner, &holder);
+    let away = tempfile::tempdir().unwrap();
+    let backup = away.path().join("backup");
+    let heads = away.path().join("heads");
+    succeeds(
+        &owner.machine,
+        "backup",
+        &owner.directory,
+        &["--to", text(&backup)],
+    );
+    // Compare the holding server's verified count to the independently
+    // copied witnessed positions, waiting for publication after enrollment.
+    let wait_for_mirror = |server: &Server, previous: u64, file: &str| {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            let (copied, why) = step(
+                &server.machine,
+                "heads",
+                &server.directory,
+                &["--to", text(&heads)],
+            );
+            let (ok, said) = step(
+                &holder.machine,
+                "mirror",
+                &holder.directory,
+                &["--owner", "peer.example.org"],
+            );
+            if copied && ok && heads.join(file).is_file() {
+                let snapshot: rtk_broker::WitnessedHeads =
+                    rtk_codec::from_slice(&std::fs::read(heads.join(file)).unwrap()).unwrap();
+                let count = snapshot
+                    .authority
+                    .iter()
+                    .map(|h| h.journal_head.position)
+                    .sum::<u64>();
+                if count > previous && said.contains(&format!("authority={count} ")) {
+                    let (_, status) = step(&server.machine, "check", &server.directory, &[]);
+                    if status.contains("Journal mirror peer.example.net")
+                        && status.contains("caught up")
+                    {
+                        return count;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "previous={previous} {said} {why}"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    };
+    let before = wait_for_mirror(&owner, 0, "heads.rce");
+    let (_member, daemon, _, _) = owner.enroll_person();
+    daemon.stop();
+    let after = wait_for_mirror(&owner, before, "heads.rce");
+    let package = away.path().join("sealed");
+    succeeds(
+        &holder.machine,
+        "mirror",
+        &holder.directory,
+        &["--owner", "peer.example.org", "--to", text(&package)],
+    );
+    running.lose();
+    store.fake.objects.lock().unwrap().clear();
+    let mut machine = Machine::new().for_partners();
+    let directory = machine.disk.path().join("server");
+    machine.state = directory.join("operator");
+    succeeds(
+        &machine,
+        "restore",
+        &directory,
+        &["--from", text(&backup), "--witnessed", text(&heads)],
+    );
+    let (ok, said) = step(
+        &machine,
+        "resume",
+        &directory,
+        &["--from-peer", "peer.example.net"],
+    );
+    assert!(!ok && said.contains("--original-is-gone"), "{said}");
+    let n = std::fs::metadata(&package).unwrap().len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&package)
+        .unwrap()
+        .set_len(n - 1)
+        .unwrap();
+    let (ok, said) = step(
+        &machine,
+        "resume",
+        &directory,
+        &["--original-is-gone", "--from-mirror", text(&package)],
+    );
+    assert!(!ok && said.contains("position"), "{said}");
+    assert!(store.fake.objects.lock().unwrap().is_empty());
+    let said = succeeds(
+        &machine,
+        "resume",
+        &directory,
+        &["--original-is-gone", "--from-peer", "peer.example.net"],
+    );
+    assert!(said.contains("Enrolled after the backup: 1."), "{said}");
+    assert!(said.contains("witnessed positions"), "{said}");
+    assert!(!store.fake.objects.lock().unwrap().is_empty());
+    let restored = Server {
+        machine,
+        directory,
+        fingerprint: owner.fingerprint,
+    };
+    let running = restored.run();
+    let (_other, daemon, _, _) = restored.enroll_person();
+    daemon.stop();
+    // The same partner continues from the old copy after the owner changes log origin.
+    wait_for_mirror(&restored, after, "heads-2.rce");
+    running.stop();
+    holding.stop();
+}
