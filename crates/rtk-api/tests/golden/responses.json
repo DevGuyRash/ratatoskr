@@ -10422,24 +10422,31 @@
     },
     "schema": "cli.json.state.watch/3"
   },
-  "state.write": {
-    "operation": "state.write",
+  "state.result": {
+    "operation": "state.result",
     "reply": {
       "result": {
-        "author": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "register": "plan",
-        "seq": 7,
-        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "value": {
-          "form": "unvalidated",
-          "value": {
-            "owner": "alice"
-          }
-        }
+        "generation": 1,
+        "seq": 7
       },
       "status": "completed"
     },
-    "schema": "cli.json.state.write/3"
+    "schema": "cli.json.state.result/1"
+  },
+  "state.write": {
+    "operation": "state.write",
+    "reply": {
+      "outcome": "durably-queued",
+      "proposal_id": null,
+      "reason": "Pass reply.result to rtk state result --args on this endpoint. Poll while durably-queued.",
+      "result": {
+        "entry": "00000000000000000000000000000000",
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "retry_after": null,
+      "status": "reported"
+    },
+    "schema": "cli.json.state.write/4"
   },
   "state.writers": {
     "operation": "state.writers",

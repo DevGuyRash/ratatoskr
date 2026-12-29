@@ -1523,6 +1523,12 @@
     "response": "0b3311c766776f60a96c27e86b190fd89ec265b431174843c347172c0a21c5e8",
     "schema": "cli.json.state.read/3"
   },
+  "state.result": {
+    "outcomes": "7573a5c3d85726747649ccc2de3132830894e8607c6aa4fba6727a900310f178",
+    "request": "b1288f80d0e9f0183507b6fbaa5cb90bf422e327cf7e8631c1a15b7f7568d271",
+    "response": "f0c9bc957b8b1667517d32fcc29e168677384c3ea90427151a98dd67815a55a7",
+    "schema": "cli.json.state.result/1"
+  },
   "state.watch": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
     "request": "1513eed3d36c1352795366d392c7dc54bd5940459ef040273399a8377597d19c",
@@ -1531,9 +1537,9 @@
   },
   "state.write": {
     "outcomes": "7573a5c3d85726747649ccc2de3132830894e8607c6aa4fba6727a900310f178",
-    "request": "614532fbc71e00d266bf53110062d36be810384607ca105601969f37117b2011",
-    "response": "daf3440cb5b7316d64dd7d2e0775039e1efd3db4f7383a7948859d1eed44b93e",
-    "schema": "cli.json.state.write/3"
+    "request": "5c4dabbbd46c10f00363f543bff88f387506fd66ecd6b051b091248bdc691aa3",
+    "response": "804ff593e6d77bbc7f2b5606356a56c39a4dc0807de7d72c327b50a9726e4b81",
+    "schema": "cli.json.state.write/4"
   },
   "state.writers": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",

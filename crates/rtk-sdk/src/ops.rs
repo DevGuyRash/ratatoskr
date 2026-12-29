@@ -1116,35 +1116,34 @@ pub(crate) fn apply_sequenced(
                     Err(Outcome::PolicyDenied)
                 },
             );
-            if result.is_ok() {
-                log.writes.push((message.seq, write.clone(), false));
-                let mode: rtk_delivery::RegisterHistory = ctx
-                    .tx
-                    .get(
-                        "register-history-mode",
-                        &rtk_codec::to_vec(&(record.space, &write.register))?,
-                    )?
-                    .unwrap_or(rtk_delivery::RegisterHistory::All);
-                if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) =
-                    (mode, prior)
-                {
-                    // Each acknowledgment waits independently. Only verified evidence
-                    // supplies a deadline, even if this replacement itself burns first.
-                    match trigger {
-                        BurnTrigger::AfterAck => ctx.tx.put(
-                            crate::acknowledgment::REPLACED,
-                            &seq_key(record.space, message.seq),
-                            &seq,
-                        )?,
-                        BurnTrigger::AtTime { at } => retire_by(ctx, seq, message, at)?,
-                        BurnTrigger::AfterDuration { after } => retire_by(
-                            ctx,
-                            seq,
-                            message,
-                            annotation.statement.delivered_at.saturating_add(after),
-                        )?,
-                        _ => return Err(Outcome::PolicyDenied.into()),
-                    }
+            if let Err(error) = result {
+                return Ok(own.then(|| error.outcome()));
+            }
+            log.writes.push((message.seq, write.clone(), false));
+            let mode: rtk_delivery::RegisterHistory = ctx
+                .tx
+                .get(
+                    "register-history-mode",
+                    &rtk_codec::to_vec(&(record.space, &write.register))?,
+                )?
+                .unwrap_or(rtk_delivery::RegisterHistory::All);
+            if let (rtk_delivery::RegisterHistory::LatestOnly(trigger), Some(seq)) = (mode, prior) {
+                // Each acknowledgment waits independently. Only verified evidence
+                // supplies a deadline, even if this replacement itself burns first.
+                match trigger {
+                    BurnTrigger::AfterAck => ctx.tx.put(
+                        crate::acknowledgment::REPLACED,
+                        &seq_key(record.space, message.seq),
+                        &seq,
+                    )?,
+                    BurnTrigger::AtTime { at } => retire_by(ctx, seq, message, at)?,
+                    BurnTrigger::AfterDuration { after } => retire_by(
+                        ctx,
+                        seq,
+                        message,
+                        annotation.statement.delivered_at.saturating_add(after),
+                    )?,
+                    _ => return Err(Outcome::PolicyDenied.into()),
                 }
             }
             ctx.tx.put(kind::REGISTER, &key, &log)?;
@@ -1153,9 +1152,6 @@ pub(crate) fn apply_sequenced(
                 &seq_key(record.space, message.seq),
                 &write.register,
             )?;
-            if let Err(error) = result {
-                return Ok(own.then(|| error.outcome()));
-            }
         }
         Payload::Text(TextPayload {
             supersedes: Some(target),

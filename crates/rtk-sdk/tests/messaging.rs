@@ -153,6 +153,15 @@ async fn racing_conditional_register_writes_resolve_alike_and_the_loser_learns_c
             .unwrap()
             .unwrap();
         assert_eq!(current.value, value);
+        let history = member
+            .endpoint
+            .register_history_refs(space, name(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            history.iter().map(|item| item.seq).collect::<Vec<_>>(),
+            [base, winner]
+        );
     }
     a.close().await;
     b.close().await;
