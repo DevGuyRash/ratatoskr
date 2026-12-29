@@ -135,7 +135,16 @@ pub(super) fn run(
     let mut ledger = LeakageLedger::new(policy.lineage, 128, 80, None)?;
     ledger.allocate(source.id, source.custodian, 48)?;
     let initial = UseState::new(&policy, now)?;
-    initial.check_retry(&valid, &passport, &context, &ledger, now)?;
+    for _ in 0..100 {
+        initial.check_retry(&valid, &passport, &context, &ledger, now)?;
+        if initial.remaining_count(Some(source.custodian)) != Some(1)
+            || !initial
+                .rate_refusals(&policy, source.custodian, now)
+                .is_empty()
+        {
+            return Err(Error::Refused(Outcome::SecretBudgetExhausted));
+        }
+    }
     super::spending::run(
         results.entry("H-SEC-5").or_default(),
         rng,

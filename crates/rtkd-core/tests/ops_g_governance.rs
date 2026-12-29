@@ -2184,6 +2184,22 @@ async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
         b.call::<ops::MessageSend>(&retry).await,
         Outcome::CasConflict,
     );
+    // A fresh key reaches the real copy-source checks, beyond the retry gate.
+    let mut copy = retry.clone();
+    copy.idempotency_key = rtk_types::RequestId::from_bytes([62; 16]);
+    let preview = PreflightRequest {
+        action: PreflightAction::Send(copy),
+        cached_only: true,
+    };
+    for _ in 0..100 {
+        let report = api::completed(b.call::<ops::Preflight>(&preview).await);
+        assert!(
+            report
+                .unknown
+                .iter()
+                .any(|s| s.contains("view authorization"))
+        );
+    }
     let read = AttachmentReadRequest {
         message,
         index: 0,
