@@ -1453,7 +1453,7 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 
 /// Whether `payload` only stops content from leaving the space, or a secret from being used: the end of
 /// a bridge's attachment, an author's withdrawal of a consent, a creator's word on which of its
-/// secrets stand, or a person's to their own devices on what they accept, which name no content. Nothing holds it up.
+/// secrets stand, a batch of carried ends, or a person's to their own devices on what they accept, which name no content. Nothing holds it up.
 fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> {
     match payload {
         Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
@@ -1463,6 +1463,11 @@ fn takes_back(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Result<bool> 
                 || name == crate::openings::CONTROL =>
         {
             Ok(true)
+        }
+        Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
+            if name == crate::secret_proof::CONTROL =>
+        {
+            Ok(crate::secret_proof::only_ends(body))
         }
         Payload::Control(rtk_proto::ControlPayload::Domain { name, body })
             if name == crate::derivation::CONSENT_CONTROL =>

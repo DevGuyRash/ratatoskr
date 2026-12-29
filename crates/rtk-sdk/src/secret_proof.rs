@@ -58,6 +58,13 @@ enum Word {
     /// Everything of this maker's that the sending device carries out of this space.
     Carrying(BTreeSet<Subject>),
 }
+
+/// Only a nonempty batch of ends may pass a pending membership confirmation.
+pub(crate) fn only_ends(body: &[u8]) -> bool {
+    matches!(rtk_codec::from_slice(body), Ok(Word::Proofs(proofs))
+        if !proofs.is_empty() && proofs.iter().all(|proof| proof.statement.end.is_some()))
+}
+
 #[derive(Serialize, Deserialize)]
 struct Route {
     /// As its own space knows it.
