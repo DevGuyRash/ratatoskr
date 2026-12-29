@@ -588,6 +588,7 @@ async fn group_journey(env: Env) {
         people.try_into().unwrap_or_else(|_| panic!("five people"));
     let ka = provisioned::device_key(&mut a).await;
     let kb = provisioned::device_key(&mut b).await;
+    let kc = provisioned::device_key(&mut c).await;
     let kd = provisioned::device_key(&mut d).await;
     let owner = up(&a, &remote).await;
     let deputy = up(&b, &remote).await;
@@ -629,6 +630,20 @@ async fn group_journey(env: Env) {
         .cli(&["operator", "succession", "--config", config], None)
         .await;
     let id = key["broker"].as_str().unwrap();
+    let third = env.path("alternate.toml");
+    fs::write(
+        &third,
+        fs::read_to_string(config)
+            .unwrap()
+            .replace("successor = 2", "successor = 3"),
+    )
+    .unwrap();
+    let alternate = third.to_str().unwrap();
+    let (_, candidate) = a
+        .cli(&["operator", "succession", "--config", alternate], None)
+        .await;
+    let other = candidate["broker"].as_str().unwrap();
+    assert_ne!(id, other);
     for invalid in ["1", "4"] {
         let (_, denied) = a
             .cli(
@@ -648,7 +663,17 @@ async fn group_journey(env: Env) {
     }
     let plan = done(
         &a,
-        &["space", "successors", space, "--name", id, "--quorum", "2"],
+        &[
+            "space",
+            "successors",
+            space,
+            "--name",
+            id,
+            "--name",
+            other,
+            "--quorum",
+            "2",
+        ],
     )
     .await;
     assert!(
@@ -742,6 +767,10 @@ async fn group_journey(env: Env) {
                 config,
                 "--space",
                 space,
+                "--voter",
+                &owner.principal.to_string(),
+                "--voter",
+                &deputy.principal.to_string(),
             ],
             None,
         )
@@ -790,6 +819,70 @@ async fn group_journey(env: Env) {
         serde_json::to_vec(&approve(&b, &kb, deputy.device, space, file, &offer).await).unwrap(),
     )
     .unwrap();
+
+    // The intersection of two possible majorities cannot sign for the
+    // other server without a receipt for the earlier decision.
+    let (_, rival) = a
+        .cli(
+            &[
+                "operator",
+                "succession",
+                "--config",
+                alternate,
+                "--space",
+                space,
+                "--voter",
+                &owner.principal.to_string(),
+                "--voter",
+                &absent.principal.to_string(),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(rival["broker"], other, "{rival}");
+    let other_file = env.path("rival.json");
+    fs::write(&other_file, rival.to_string()).unwrap();
+    let (_, busy) = a
+        .cli(
+            &[
+                "space",
+                "approve-successor",
+                space,
+                "--offer",
+                other_file.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(busy["reply"]["outcome"], "cas-conflict", "{busy}");
+    // A third administrator's genuine signature cannot stand for
+    // either of the two intended voters.
+    let mut outsider: Value = serde_json::from_slice(&fs::read(one).unwrap()).unwrap();
+    let original = data_encoding::BASE64
+        .decode(outsider["vote"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let mut ballot: rtk_delivery::SuccessionVote = rtk_codec::from_slice(&original).unwrap();
+    ballot.device = absent.device;
+    ballot.statement = rtk_proto::Signed::sign(ballot.statement.statement, &kc).unwrap();
+    outsider["vote"] = json!(data_encoding::BASE64.encode(&rtk_codec::to_vec(&ballot).unwrap()));
+    let unauthorized = env.path("unauthorized.json");
+    fs::write(&unauthorized, outsider.to_string()).unwrap();
+    let (_, denied) = a
+        .cli(
+            &[
+                "operator",
+                "succession",
+                "--config",
+                config,
+                "--vote",
+                one,
+                "--vote",
+                unauthorized.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(denied["reply"]["outcome"], "policy-denied", "{denied}");
     // The original server and its key are gone. Only a member with the
     // complete signed record can supply this missing stretch now.
     let dir = env.path("last-stretch");

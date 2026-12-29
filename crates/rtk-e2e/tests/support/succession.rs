@@ -38,7 +38,12 @@ pub async fn approve(
     offer: &Value,
 ) -> Value {
     let checked = done(person, &["space", "successors", space, "--offer", file]).await;
-    let candidate = &checked["successors"][0];
+    let candidate = checked["successors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["broker"] == offer["broker"])
+        .unwrap();
     assert_eq!(candidate["ready_for_approval"], true, "{checked}");
     assert_eq!(candidate["can_take_over"], false);
     let (_, asked) = person
