@@ -7128,7 +7128,13 @@ where
         if !std::mem::take(&mut self.taken_over) || !self.exists() {
             return Ok(());
         }
-        // Stays set if a step below fails, so that the next command publishes first.
+        let settled = self.publish_owed().await;
+        // After a failure the next use of the lease does all of it again.
+        self.taken_over = settled.is_err();
+        settled
+    }
+
+    async fn publish_owed(&mut self) -> BrokerResult<()> {
         self.notices_pending = true;
         // The broker before may have stopped even before it applied its decision.
         self.shared
