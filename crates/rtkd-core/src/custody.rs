@@ -677,6 +677,7 @@ enum Command {
     /// Provisioning is separate from signing a rotation. An installed
     /// custodian requires independent evidence of the current certificate.
     Provision {
+        principal: PrincipalId,
         device: rtk_types::DeviceId,
         key: rtk_crypto::VerifyingKey,
         rotations: Vec<rtk_identity::DeviceKeyRotation>,
@@ -1261,6 +1262,7 @@ impl CustodianPeer {
             .await
             .map_err(domain)?;
         let command = Command::Provision {
+            principal: runtime.principal(),
             device: runtime.device(),
             key: endpoint.device_key(),
             rotations,
@@ -1956,6 +1958,7 @@ impl Calls {
         Ok(match decode::<Command>(bytes) {
             Ok(Command::Describe) => Answer::Description(Box::new((*self.info()).clone())),
             Ok(Command::Provision {
+                principal,
                 device,
                 key,
                 rotations,
@@ -1963,10 +1966,12 @@ impl Calls {
             }) => {
                 let provisioned = if self.restores.replaceable {
                     self.custodian
-                        .provision_device(device, key, &rotations)
+                        .provision_device(principal, device, key, &rotations)
                         .await
                 } else if let Some(evidence) = evidence.filter(|proof| {
-                    proof.named.statement.device == device && proof.named.statement.key == key
+                    proof.named.statement.principal == principal
+                        && proof.named.statement.device == device
+                        && proof.named.statement.key == key
                 }) {
                     self.custodian
                         .provision_named_device(&evidence, &rotations)
@@ -2414,12 +2419,13 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     }
     match crate::endpoint::load_remote_provision(&state)? {
         Some(provision) => {
-            custodian.pin_feed(provision.broker).map_err(domain)?;
-            crate::partners::start_custodian(
+            let state = state.clone();
+            crate::partners::pin_at_start(
                 &custodian,
                 &provision,
-                Ok(crate::partners::installed(&state)),
-            );
+                move || crate::partners::installed(&state),
+                context.cancellation.clone(),
+            )?;
         }
         None => custodian
             .pin_feed(rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?)

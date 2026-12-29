@@ -106,13 +106,22 @@ impl DeviceInput {
         wait: std::time::Duration,
     ) -> Result<Zeroizing<Vec<u8>>> {
         let deadline = tokio::time::Instant::now() + wait;
+        let mut scanned = 0;
         loop {
-            if let Some(end) = self.buffered.iter().position(|byte| *byte == b'\n') {
+            if let Some(offset) = self.buffered[scanned..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+            {
+                let end = scanned + offset;
+                if end > max {
+                    return Err(Error::malformed(what));
+                }
                 let line = Zeroizing::new(self.buffered[..=end].to_vec());
                 self.buffered.drain(..=end);
                 return Ok(line);
             }
-            if self.buffered.len() > max {
+            scanned = self.buffered.len();
+            if scanned > max {
                 return Err(Error::malformed(what));
             }
             match tokio::time::timeout_at(deadline, self.chunks.recv()).await {

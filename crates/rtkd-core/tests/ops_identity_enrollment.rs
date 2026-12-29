@@ -44,6 +44,7 @@ macro_rules! on_daemon_stack {
 }
 
 on_daemon_stack! {
+    order_review_adoption_after_a_code_change_and_a_recovery
     an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_once
     a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_code_once
     a_new_device_recovers_with_the_recovery_code_once_in_an_objection_window
@@ -727,6 +728,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         principal,
         new_key: next.verifying_key(),
         rotated_at: now,
+        old_key: None,
     };
     let recover = enroll(EnrollLink::RecoverWithKey {
         certificate: Rce::new(&Signed {
@@ -804,6 +806,7 @@ async fn a_new_device_recovers_with_the_recovery_code_once_in_an_objection_windo
         principal,
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
+        old_key: None,
     };
     let admit = |code: &RecoveryCode, rotation: &RecoveryKeyRotation| {
         let admission = admitted_with(&thief, &stolen, code, rotation);
@@ -1010,6 +1013,19 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
         Outcome::PolicyDenied,
     );
 
+    // Refusal alone cannot show whether the authority discarded the sealed grant.
+    let retained = || {
+        rusqlite::Connection::open_with_flags(
+            f.dirs[0].path().join("endpoint.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM sdk_records WHERE key=?1 AND (instr(value, ?2)>0 OR instr(secret, ?2)>0))",
+            rusqlite::params![principal.as_bytes(), rtk_codec::to_vec(&ticket.sealed_token).unwrap()],
+            |row| row.get::<_, bool>(0),
+        ).unwrap()
+    };
+    assert!(retained());
+
     // The surviving device vetoes the re-issuance: it never takes effect.
     reported(
         d.call::<ops::IdentityVeto>(&IdentityVetoRequest {
@@ -1021,6 +1037,53 @@ async fn a_re_issuance_waits_out_its_window_and_a_surviving_device_vetoes_it() {
     );
     reported(
         a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::PolicyDenied,
+    );
+    assert!(
+        !retained(),
+        "the verified veto ends delivery of the sealed grant"
+    );
+    // A veto rejects one request. A later loss requires a fresh decision
+    // with its own full window, even when the operator uses the same key.
+    let fresh = api::completed(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::Reissue {
+            principal,
+            recipient: operator.public_key().to_bytes(),
+            kind: TicketPrincipal::Agent,
+        }))
+        .await,
+    );
+    assert_ne!(fresh.proposal.unwrap(), proposal);
+    let replacement = fresh.ticket.unwrap().decode().unwrap();
+    assert_ne!(replacement.ticket.principal, ticket.ticket.principal);
+    let state = f.members[0]
+        .endpoint()
+        .identity_events(principal)
+        .await
+        .unwrap();
+    assert_eq!(state.recoveries.len(), 2);
+    assert_eq!(state.recoveries[0].state, RecoveryState::Vetoed);
+    let second = &state.recoveries[1];
+    assert_eq!(
+        second.state,
+        RecoveryState::WindowOpen {
+            until: second
+                .sequenced_at
+                .saturating_add(DurationMs::from_hours(72)),
+        }
+    );
+    reported(
+        a.call::<ops::Enroll>(&redeem()).await,
+        Outcome::PolicyDenied,
+    );
+    let new_claim = claim(
+        &replacement,
+        &open(&operator, &replacement),
+        other_presentation(&replacement.ticket, 93, f.members[0].endpoint().now()),
+    );
+    reported(
+        a.call::<ops::Enroll>(&enroll(EnrollLink::RedeemTicket { claim: new_claim }))
+            .await,
         Outcome::PolicyDenied,
     );
     assert!(!kt_devices(&f, principal).await.is_empty());
@@ -1063,6 +1126,75 @@ async fn linked(f: &Fixture, a: &api::Api, d: &api::Api) -> Rce<rtk_identity::Li
         .unwrap()
 }
 
+/// Close the native client after the daemon released the code, without delivering
+/// the answer. Repeat both commands from scratch on the same devices.
+async fn interrupted_save(state: &std::path::Path, daemon: &api::Api) -> RecoveryCode {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let mut original = None;
+    loop {
+        let mut client = Command::new(&binary)
+            .args(["recovery", "save", "--state-dir"])
+            .arg(state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = client.stdin.take().unwrap();
+        let mut lines = BufReader::new(client.stdout.take().unwrap()).lines();
+        let mut read =
+            || serde_json::from_str::<serde_json::Value>(&lines.next().unwrap().unwrap()).unwrap();
+        let recipient = data_encoding::HEXLOWER
+            .decode(read()["recipient"].as_str().unwrap().as_bytes())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let id = proposed(
+            daemon
+                .call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup { recipient }))
+                .await,
+            Outcome::CeremonyRequired,
+        );
+        let view = api::completed(
+            daemon
+                .call::<ops::ProposalGet>(&ProposalRequest { proposal: id })
+                .await,
+        );
+        writeln!(input, "{}", serde_json::json!({"proposal": view.proposal})).unwrap();
+        writeln!(input, "CONFIRM {}", read()["code"].as_str().unwrap()).unwrap();
+        let confirmation = serde_json::from_value(read()["confirmation"].take()).unwrap();
+        let sealed = api::completed(
+            daemon
+                .call::<ops::Enroll>(&enroll(EnrollLink::RecoveryCode { confirmation }))
+                .await,
+        )
+        .recovery_code
+        .unwrap();
+        let Some((first_id, first)) = &original else {
+            original = Some((id, sealed.decode().unwrap()));
+            client.kill().unwrap();
+            client.wait().unwrap();
+            reported(
+                daemon
+                    .call::<ops::Enroll>(&enroll(EnrollLink::RecoverySetup {
+                        recipient: native_key().public_key().to_bytes(),
+                    }))
+                    .await,
+                Outcome::NotFound,
+            );
+            continue;
+        };
+        assert_eq!(id, *first_id);
+        assert!(sealed.decode().unwrap() == *first);
+        writeln!(input, "{}", serde_json::json!({"recovery_code": sealed})).unwrap();
+        let bytes = rtkd_core::recovery::typed(read()["code"].as_str().unwrap()).unwrap();
+        writeln!(input, "CONFIRM {}", read()["code"].as_str().unwrap()).unwrap();
+        assert!(client.wait().unwrap().success());
+        return RecoveryCode::from_bytes(bytes.as_slice()).unwrap();
+    }
+}
+
 /// A person whose own daemon is their identity authority recovers with their code (PRD §4.6): that
 /// daemon announces it with the authority's access, and another device of theirs, which has none,
 /// reads that the 72 hours have begun.
@@ -1077,11 +1209,30 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = linked(&f, &a, &d).await;
     rtkd_core::identity::maintain(first).await.unwrap();
-    let (d_runtime, d) = install(&f, &d_dir, d, d_runtime, approval).await;
-
-    let identity = first.endpoint().identity().await.unwrap();
-    let controllers = identity.credential.statement.controller_set.unwrap();
-    let code = written_code(&f, &a, first, &f.devices[0], &controllers).await;
+    api::completed(
+        d.call::<ops::Enroll>(&enroll(EnrollLink::Install { approval }))
+            .await,
+    );
+    let controllers = first.endpoint().controller_set().await.unwrap();
+    first
+        .endpoint()
+        .record_posture(posture(
+            &f,
+            first.principal(),
+            d_runtime.device(),
+            &controllers,
+            first.endpoint().now(),
+        ))
+        .await
+        .unwrap();
+    d.close().await;
+    drop(d_runtime);
+    drop(support::keys(d_dir.path()).await);
+    let code = interrupted_save(d_dir.path(), &a).await;
+    let d_runtime = rtkd_core::endpoint::EndpointRuntime::open(d_dir.path())
+        .await
+        .unwrap();
+    support::connect(&d_runtime, &f.address).await;
     let key = SigningKey::generate(&mut rand_core::OsRng, KeyClass::Device);
     let now = first.endpoint().now();
     let recovered = DeviceCertificate {
@@ -1097,6 +1248,7 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
+        old_key: None,
     };
     let admission = admitted_with(&key, &recovered, &code, &rotation);
     api::completed(
@@ -1114,7 +1266,6 @@ async fn a_person_who_is_their_own_authority_recovers_with_their_code() {
         Some(recovered.device)
     );
     assert!(matches!(announced.state, RecoveryState::WindowOpen { .. }));
-    d.close().await;
     a.close().await;
     drop(d_runtime);
     f.close().await;
@@ -1276,6 +1427,7 @@ async fn a_daemon_lets_nobody_in_with_a_code_that_came_before_its_own() {
         principal: first.principal(),
         new_key: RecoveryCode::generate(&mut rand_core::OsRng).verifying_key(),
         rotated_at: now,
+        old_key: None,
     };
     let admission = admitted_with(&key, &thief, &code, &rotation);
     let admit = enroll(EnrollLink::AdmitRecovery { admission });
@@ -1391,6 +1543,7 @@ async fn a_persons_second_daemon_is_let_into_a_space_by_the_first() {
         space: Some(f.space),
         link: None,
         note: "my laptop".into(),
+        accept_disclosure: false,
         introduction: None,
     };
     let request = api::completed(d.call::<ops::Join>(&join).await).request;
@@ -2186,6 +2339,15 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
         d.call::<ops::SpaceCreate>(&team("undeclared")).await,
         Outcome::SeparationRequired,
     );
+    // Nor is there a name for a key: the authority has not followed this journal yet, so nothing can be
+    // brought to a custodian that takes no key on this daemon's word.
+    for device in [second.device(), runtime.device()] {
+        let evidence = runtime.endpoint().named_key(principal, device, None).await;
+        assert_eq!(
+            rtk_types::HasOutcome::outcome(&evidence.unwrap_err()),
+            Outcome::PolicyInputStale
+        );
+    }
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
     rtkd_core::identity::maintain(&runtime).await.unwrap();
     let declared = runtime
@@ -2619,7 +2781,7 @@ async fn nothing_an_agent_changes_in_a_carried_text_is_taken() {
         ("the journal", Box::new(|h| h.journal.clear())),
         (
             "objection window",
-            Box::new(|h| h.pending = Some(h.journal[0].receipt.statement.sequenced_at)),
+            Box::new(|h| h.pending = Some(rtk_types::Timestamp::from_millis(1))),
         ),
     ];
     for (part, swap) in &swaps {
@@ -2931,4 +3093,77 @@ async fn a_peer_accepts_a_member_by_the_declaration_it_reads_in_the_members_jour
             .await,
         Outcome::SeparationRequired,
     );
+}
+
+/// §4.6. The first handle request opens the local authority. It adopts the
+/// recovery following an ordinary change, including the code that change made.
+async fn order_review_adoption_after_a_code_change_and_a_recovery() {
+    let dir = rtk_testkit::private_tempdir().unwrap();
+    let runtime = support::open_runtime(dir.path()).await;
+    let endpoint = runtime.endpoint();
+    endpoint.prepare_recovery_handoff().await.unwrap().unwrap();
+    let first = endpoint.unsaved_recovery_code().await.unwrap().unwrap();
+    let first = RecoveryCode::from_bytes(&first).unwrap();
+    drop(runtime);
+    let device = rtk_crypto::KeyStore::signing_key(
+        support::keys(dir.path()).await.as_ref(),
+        rtk_sdk::DEVICE_KEY,
+    )
+    .unwrap()
+    .unwrap();
+    let runtime = std::sync::Arc::new(support::open_runtime(dir.path()).await);
+    let principal = runtime.principal();
+    let endpoint = runtime.endpoint();
+    let mut rng = SeededRng::from_u64(39170);
+    let second = RecoveryCode::generate(&mut rng);
+    let rotation = RecoveryKeyRotation {
+        principal,
+        old_key: Some(first.verifying_key()),
+        new_key: second.verifying_key(),
+        rotated_at: endpoint.now(),
+    };
+    let approval = device
+        .sign(rtk_identity::DEVICE_SET_RECOVERY_KEY_ROTATION, &rotation)
+        .unwrap();
+    let signed = Signed {
+        signature: first.sign(&rotation).unwrap(),
+        statement: rotation,
+    };
+    endpoint
+        .record_recovery_change(signed, approval, device.verifying_key())
+        .await
+        .unwrap();
+    let key = SigningKey::generate(&mut rng, KeyClass::Device);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let recovered = DeviceCertificate {
+        device: DeviceId::from_bytes([85; 16]),
+        principal,
+        device_key: key.verifying_key(),
+        client_class: ClientClass::Native,
+        key_custody: KeyCustody::PrincipalHeld,
+        admitted_by: Admitter::RecoverySigner(principal),
+        issued_at: endpoint.now(),
+    };
+    let next = RecoveryKeyRotation {
+        principal,
+        old_key: Some(second.verifying_key()),
+        new_key: RecoveryCode::generate(&mut rng).verifying_key(),
+        rotated_at: recovered.issued_at,
+    };
+    let admission = admitted_with(&key, &recovered, &second, &next)
+        .decode()
+        .unwrap();
+    let authority = endpoint.identity().await.unwrap().authority.key;
+    endpoint
+        .admit_recovered_device(admission, authority)
+        .await
+        .unwrap();
+    let api = api::Api::start(dir.path(), runtime).await;
+    let request = HandleIssueRequest {
+        principal,
+        handle: "restored@local.invalid".into(),
+    };
+    let result = api::completed(api.call::<ops::HandleIssue>(&request).await);
+    assert_eq!(result.principal, principal);
+    api.close().await;
 }
