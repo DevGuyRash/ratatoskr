@@ -226,10 +226,9 @@ async fn only_a_controller_issues_a_version_and_only_the_reviewed_rules() {
         .unwrap();
 }
 
-/// F3: the reference manifest nobody signed lets no stranger in by itself; what the person who
-/// controls the agent approved does.
+/// A review of ordinary contact rules never accepts a stranger's introduction.
 #[tokio::test(flavor = "multi_thread")]
-async fn introductions_wait_until_a_controller_approved_the_reference() {
+async fn introductions_wait_even_after_a_controller_approved_the_reference() {
     let agent = Agent::undecided().await;
     let stranger = Member::enroll(&agent.pki, 43, PrincipalKind::Agent).await;
     common::introduce(&stranger, &agent.member).await;
@@ -250,11 +249,10 @@ async fn introductions_wait_until_a_controller_approved_the_reference() {
     assert!(matches!(held, JoinDecision::Held { .. }), "{held:?}");
     assert_eq!(endpoint.airlock().await.unwrap().len(), 1);
 
-    // The approval decides what waited, and what comes after it.
     agent.review().await;
-    assert!(endpoint.airlock().await.unwrap().is_empty());
-    let admitted = introduce().await;
-    assert!(matches!(admitted, JoinDecision::Offer(_)), "{admitted:?}");
+    assert_eq!(endpoint.airlock().await.unwrap().len(), 1);
+    let next = introduce().await;
+    assert!(matches!(next, JoinDecision::Held { .. }), "{next:?}");
 }
 
 /// §12.9: blocking somebody never depends on what waits in the airlock. An invitation that the
