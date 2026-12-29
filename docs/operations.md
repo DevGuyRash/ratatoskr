@@ -24,9 +24,9 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
   --infrastructure 'Hosting B.V., Amsterdam'
 ```
 
-`--domain` is your organization's name, and the part after `@` in your members' names. `--address` is where members reach the server, with `:PORT` unless it is 443. The last three options are what every member can read about you. The directory's name has at most 80 bytes.
+`--domain` is your organization's name, and the part after `@` in your members' names. `--address` is where members reach the server, with `:PORT` unless it is 443. The broker listens on `[::]:PORT` by default. Use `--listen IP:PORT` to restrict it or select IPv4. `--member-address` changes where members connect. The last three options in the example are what every member can read about you. The directory's name has at most 80 bytes.
 
-What encrypts the server’s metadata on disk? Add `--at-rest-encryption 'LUKS2'` if that is what you use, or `--at-rest-encryption none` if you use no encryption. How long can a deleted message survive in backups? Add `--backup-retention-days 14` for two weeks or use 0 for no backups. Omit either answer if unknown. Members see the signed declaration in `rtk security readers`. To change it, edit `at_rest_encryption` or `backup_retention_days` under `[operator]` in `broker/broker.toml` and restart.
+What encrypts the server’s metadata on disk? Add `--at-rest-encryption 'LUKS2'` if that is what you use, or `--at-rest-encryption none` if you use no encryption. How long can a deleted message survive in backups? Add `--backup-retention-days 14` for two weeks or use 0 for no backups. Omit either answer if unknown. Members see the signed declaration in `rtk security readers SPACE`. To change it, edit `at_rest_encryption` or `backup_retention_days` under `[operator]` in `broker/broker.toml` and restart.
 
 `init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 
@@ -75,13 +75,13 @@ If members have to use a private address, add `--member-address 10.0.0.5`. Witho
 rtkd server check --dir /srv/ratatoskr/server
 ```
 
-This compares the connection file with the broker's keys, looks at the certificate and connects to the address as a member's machine does. It changes nothing, and it fails when members cannot use the server or soon cannot, so your monitoring can run it.
+This compares the connection file with the broker's keys, looks at the certificate and connects to the address as a member's machine does. It changes nothing, and it fails when members cannot use the server or soon cannot, so your monitoring can run it. For a certificate on disk it fails with 30 days or less left. Monitor ACME renewal separately.
 
 ## Let people and agents join
 
 ### Hand out the connection file
 
-Copy the file out (`sudo cat /srv/ratatoskr/server/connection.toml > connection.toml`) and send it any way you like. Tell each person the fingerprint over a channel that did not carry the file, such as a call. Whoever replaces the file decides whom that machine trusts, and the comparison is what stops them.
+From a writable directory of your own, copy the file out (`sudo cat /srv/ratatoskr/server/connection.toml > connection.toml`) and send it any way you like. Tell each person the fingerprint over a channel that did not carry the file, such as a call. Whoever replaces the file decides whom that machine trusts, and the comparison is what stops them.
 
 On the other machine:
 
@@ -281,13 +281,13 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 | What | Lasts | What to do |
 |---|---|---|
 | What an agent accepts | Renewals stop after 90 days. The last allowance can run 30 days longer | Preview with `rtk consent review` and sign [as above](#an-agent). Bridge opt-ins do not renew |
-| The certificate the server made for itself | 397 days | `rtkd server certificate`, then restart. `rtkd server check` warns 30 days before |
+| The certificate the server made for itself | 397 days | `rtkd server certificate`, then restart. `rtkd server check` fails from 30 days before expiry |
 | Your own certificate (`--tls-cert`) | As issued | Replace the files and restart |
 | Invitations to enroll | 24 hours | Make a new one |
 | Invitations and requests to join a space, introductions | 14 days | Ask again |
 | A webhook | 30 days, unless you chose another time | Register it again |
 | The binding of an OpenPGP or other outside key | 90 days | Bind it again |
-| Tries to send a message the server does not answer | 24 hours | By itself: the next connection that finds the message missing sends it again |
+| Tries to send a message the server does not answer | 24 hours | Automatic. Within seven days after retries run out, ask with `rtk outbox redrive --args '{"space":"SPACE","idempotency_key":"KEY"}'`. `durably-queued` still awaits acceptance |
 
 Credentials (30 days) are renewed when 10 days are left.
 
@@ -297,26 +297,26 @@ Credentials (30 days) are renewed when 10 days are left.
 
 ### Back up
 
-**If you lose the server's disk, you lose the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. So a server that runs from a copy lets members read and accepts nothing else, and your own daemon does not run beside it. Without an object store that is for good: set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
+**If you lose the server's disk, you lose the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. With local journals a server running from a copy lets members read and accepts nothing else. Your own daemon does not run beside it. That is for good: set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
 
-A copy still saves what members can read there. It does not bring back your organization or your own messages. Make it in a directory that belongs to `ratatoskr`:
+With journals in an object store, `server run` refuses a copy. Make backups as below but use [restore and resume](#come-back-after-the-disk-is-lost) before starting one. Make the backup in a directory that belongs to `ratatoskr`:
 
 ```sh
 rtkd server backup --dir /srv/ratatoskr/server --to /mnt/backup/2026-12-23
 ```
 
-This works while the server runs. **Whoever can read this copy is your organization: keep it encrypted and apart.** To put it back, stop the server and restore into a new directory, never over an existing one:
+This works while the server runs. **Whoever can read this copy is your organization: keep it encrypted and apart.** To put it back with local journals, stop the server and restore into a new directory, never over an existing one:
 
 ```sh
 rtkd server restore --from /mnt/backup/2026-12-23 --dir /srv/ratatoskr/restored
 rtkd server run --dir /srv/ratatoskr/restored
 ```
 
-| How the server was copied | What you get |
+| How the server was copied | What you get with local journals |
 |---|---|
 | `rtkd server backup` | A copy that members can read from |
-| `tar`, `rsync` or `cp` | The same, also when it is put back at the same place |
-| An image or a snapshot of the disk the server is on, put into another machine with a system of its own | The same |
+| `tar`, `rsync` or `cp` | Read-only at the original path. For another path use `rtkd server restore` from a backup |
+| An image or a snapshot of the disk the server is on, put into another machine with a system of its own | Read-only at the original path |
 | An image or a snapshot of that disk or its file system, put back into the same machine. Or one that holds the whole system, wherever it runs | **Nothing can tell it from the original,** unless the journals are in an object store and went on since: then it refuses to start. Otherwise after you put one back, start the broker once with `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml --restored`, stop it, and start the service. Never run a clone beside the original. |
 | Files copied over the ones that are there | The same danger. Do not do it. |
 
@@ -324,10 +324,10 @@ rtkd server run --dir /srv/ratatoskr/restored
 
 A server can go on after its disk or its whole machine is gone, if you decided so when you set it up. It then writes each removal, revocation and other decision to an object store before it acknowledges it. **Messages are not in the store.** Those sent since the last backup are lost with the disk, so back up often. This was tested against a stand-in for the object store, never with a real account.
 
-**Set it up.** You need a bucket with versioning and object lock. What to write and which rights the credential needs is in [the broker's README](../crates/rtk-broker/README.md#journals-in-an-object-store). Put the `[journal.object_store]` tables into a file, here `journals.toml`, and the store's credential into a file only you can read. Then:
+**Set it up.** You need a bucket with versioning and object lock. What to write and which rights the credential needs is in [the broker's README](../crates/rtk-broker/README.md#journals-in-an-object-store). Put only the `[journal.object_store]` tables in `/srv/ratatoskr/journals.toml`. Omit `key`. Give only `ratatoskr` access to the credential file. Relative paths to that file and the CA start in the directory containing `journals.toml`. Then:
 
 ```sh
-sudo -u ratatoskr rtkd server init --journals journals.toml --backup-retention-days 30 …      # and the rest as in step 1
+sudo -u ratatoskr rtkd server init --journals /srv/ratatoskr/journals.toml --backup-retention-days 30 …      # and the rest as in step 1
 ```
 
 Replace 30 with your actual upper bound. The object lock must cover at least seven more days. This is decided once: journals do not move into a store later. `init` copies the credential to `broker/object-store.credentials`; remove the file you made. To change the credential, write a new file with mode 0600 and rename it over that one. No restart is needed.
@@ -377,6 +377,8 @@ rtk confirm PROPOSAL                                                         # s
 
 ### Get both journals back from a partner
 
+**Do not count on partner copies in this version.** It cannot [set up the partnerships](#share-spaces-with-another-organizations-server) the steps below require.
+
 Before taking over, stop the old server permanently. If only the bucket was lost, preserve the intact server and take a regular backup of it while stopped. Restore that backup as a copy in a fresh directory. Keep the original offline. If a previous resume already filled the stores and took a generation, retry plain `resume --original-is-gone` without a partner option.
 
 Ask all partners to preserve their copies and compare their latest positions. Recovery checks other reachable configured partners and stops if one shows a later position. Use the furthest verified copy that includes the other checkpoints. Set aside any ahead or conflicting copy as evidence. Never delete it to restart mirroring. If no copy covers every position, keep the server offline and reconcile with the other operators. When live checks are unavailable, obtain the files and compare them before resuming. A stopped mirror does not stop ordinary messages.
@@ -401,7 +403,7 @@ On the replacement machine, use `rtkd server resume --dir DIR --original-is-gone
 
 ### Move to another machine or another disk
 
-Only a final backup moves the server. **If you change the disk or the machine without one, the server is a copy from then on and closes for good.** As long as the old disk still exists there is a way back: run the server from it on its old machine and make the final backup there.
+For a planned move make a final backup. Without one, a copy with local journals cannot take over. If the disk is lost and the journals are in an object store, [restore and resume](#come-back-after-the-disk-is-lost). As long as the old disk still exists there is a way back: run the server from it on its old machine and make the final backup there.
 
 1. On the new machine make the account, the directory and the service as above. Leave out `init`, and do not start the service yet.
 2. On the old machine stop the server and make the final backup. It refuses while the broker or your daemon still runs. The old directory never runs again.
@@ -476,7 +478,7 @@ rtkd witness --state-dir ~/witness
 rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness south.json
 ```
 
-Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Its fingerprint has changed, so tell people the new one. A machine connected with the old file keeps working and keeps its old label until it connects with the new one.
+Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Give each member the new fingerprint by a separate channel. They repeat `rtk connect connection.toml --fingerprint FINGERPRINT` and restart their daemon. Existing spaces keep the witnesses they were made with. Make a new backup and save [witnessed heads](#come-back-after-the-disk-is-lost) on another disk.
 
 If the identity authority runs as a separate service, put the members’ public `connection.toml` beside `authority/enrollment-broker.toml` and restart the broker. The file must name the authority’s transparency log, its signing key and its independent witnesses. The broker asks those witnesses to sign the authority’s checkpoint. A missing quorum makes the checkpoint unavailable. A client that requires independent witnesses cannot verify a stranger from the broker’s signature alone.
 
@@ -590,11 +592,11 @@ Three things concern whoever runs the installation:
 
 ## Cancel a paid generation
 
-Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
+Run `rtk request cancel --args '{"space":"SPACE","request":"REQUEST","reason":"REASON"}'` or cancel the budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
 
 The supplied adapters send non-streaming Chat Completions and Messages. Neither operation has another stop command. [OpenAI cancellation](https://developers.openai.com/api/reference/resources/responses/methods/cancel) requires a background Response. [Anthropic cancellation](https://platform.claude.com/docs/en/api/messages/batches) applies to a message batch.
 
-For a cancelled request, `safety.get` reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
+Run `rtk --json safety get --args '{"space":"SPACE","request":"REQUEST"}'`. Decode `reply.result` from base64, then read the RCE bytes as `rtk_delivery::SafetyView`. For a cancelled request it reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
 
 ## Paired exchange
 
