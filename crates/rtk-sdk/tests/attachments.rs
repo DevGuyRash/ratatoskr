@@ -262,6 +262,7 @@ async fn attachments<P, J>(
                 supersedes: None,
             }),
         );
+        let hash = attachment.info().ciphertext_hash;
         compose.attachments.push(attachment);
         compose.burn = Some(rtk_proto::HeaderBurnClass {
             triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]),
@@ -280,6 +281,14 @@ async fn attachments<P, J>(
             .await
             .unwrap();
         if attachment_first {
+            blobs.corrupt(space, hash, 0);
+            assert!(
+                bob.endpoint
+                    .read_attachment(message, 0, 64, &blobs)
+                    .await
+                    .is_err()
+            );
+            blobs.corrupt(space, hash, 0);
             assert_eq!(
                 bob.endpoint
                     .read_attachment(message, 0, 64, &blobs)

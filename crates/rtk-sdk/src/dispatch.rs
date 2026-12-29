@@ -1423,17 +1423,11 @@ fn gate(
     }
     // The per-principal view claim (§8.4): the one permitted attempt is recorded durably, with
     // its signed `dispatch-attempted` receipt, in this transaction, before anything is returned.
-    // Ask the retention machine to verify this device owns an unacknowledged attempt.
-    // The clone is discarded: reading a component does not actually acknowledge it.
-    let active = if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
-        let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
-        matches!(entry.state, InboxState::Dispatched(_))
-            && claims
-                .acknowledge(&receipt, &roster(ctx.tx, ctx.now, &ctx.inner.trust)?)
-                .is_ok()
-    } else {
-        false
-    };
+    let active = matches!(entry.state, InboxState::Dispatched(_))
+        && ctx
+            .tx
+            .get::<ReadClaims>(kind::CLAIM, &key)?
+            .is_some_and(|claims| claims.open_for(ctx.inner.device));
     let mut parts: std::collections::BTreeSet<u64> = if active {
         ctx.tx.get(VIEW_PARTS, &key)?.unwrap_or_default()
     } else {
@@ -1995,6 +1989,7 @@ impl Endpoint {
                 let roster = roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
                 let exhausted = claims.acknowledge(&receipt, &roster)?;
                 ctx.tx.delete(VIEW_PARTS, &key)?;
+                crate::attachment::clear_cache(ctx.tx, message)?;
                 ctx.tx.put(kind::CLAIM, &key, &claims)?;
                 if exhausted {
                     retire_local(ctx, message, LocalBurn::Consumed)?;

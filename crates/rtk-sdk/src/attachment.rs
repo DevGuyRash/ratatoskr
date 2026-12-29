@@ -343,7 +343,7 @@ impl Endpoint {
             .ok_or(SdkError::Outcome(Outcome::Malformed))?;
         let key = cache_key(message, index)?;
         let range_key = key.clone();
-        let selected = self
+        let (selected, once) = self
             .run_changed(move |ctx| {
                 let (attachment, once) = match attachment(ctx, message, index)? {
                     Ok(attachment) => attachment,
@@ -352,38 +352,7 @@ impl Endpoint {
                 if end > attachment.size {
                     return Err(Outcome::NotFound.into());
                 }
-                if once && length != 0 {
-                    let (next, ordinal) = ctx
-                        .tx
-                        .get::<(u64, u32)>(RANGE, &range_key)?
-                        .unwrap_or((0, 0));
-                    if next != offset {
-                        return Ok(Err(Outcome::PolicyDenied));
-                    }
-                    let base = u64::try_from(index)
-                        .map_err(|_| SdkError::Outcome(Outcome::Malformed))?
-                        .checked_add(1)
-                        .ok_or(SdkError::Outcome(Outcome::Malformed))?;
-                    let part = if ordinal == 0 {
-                        base
-                    } else {
-                        (base << 32) | u64::from(ordinal)
-                    };
-                    if let Err(outcome) = crate::dispatch::component(ctx, message, part)? {
-                        return Ok(Err(outcome));
-                    }
-                    ctx.tx.put(
-                        RANGE,
-                        &range_key,
-                        &(
-                            end,
-                            ordinal
-                                .checked_add(1)
-                                .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-                        ),
-                    )?;
-                }
-                Ok(Ok(attachment))
+                Ok(Ok((attachment, once)))
             })
             .await?
             .map_err(SdkError::Outcome)?;
@@ -393,10 +362,11 @@ impl Endpoint {
             return Ok((Zeroizing::new(Vec::new()), total));
         }
         let marker = key.clone();
-        let cached = self
-            .run(move |ctx| ctx.tx.get::<[u8; 32]>(VERIFIED, &marker))
-            .await?
-            == Some(selected.sealed.ciphertext_hash);
+        let cached = !once
+            && self
+                .run(move |ctx| ctx.tx.get::<[u8; 32]>(VERIFIED, &marker))
+                .await?
+                == Some(selected.sealed.ciphertext_hash);
         let count = selected.size.max(1).div_ceil(CHUNK_SIZE as u64);
         if !cached {
             let mut hash = rtk_crypto::Sha256Stream::new();
@@ -486,9 +456,45 @@ impl Endpoint {
                     .ok_or(SdkError::Outcome(Outcome::HeaderMismatch))?,
             );
         }
-        self.run_changed(move |ctx| read_gate(ctx, message, deadline))
-            .await?
-            .map_err(SdkError::Outcome)?;
+        self.run_changed(move |ctx| {
+            if let Err(outcome) = read_gate(ctx, message, deadline)? {
+                return Ok(Err(outcome));
+            }
+            if once {
+                let (next, ordinal) = ctx
+                    .tx
+                    .get::<(u64, u32)>(RANGE, &range_key)?
+                    .unwrap_or((0, 0));
+                if next != offset {
+                    return Ok(Err(Outcome::PolicyDenied));
+                }
+                let base = u64::try_from(index)
+                    .map_err(|_| SdkError::Outcome(Outcome::Malformed))?
+                    .checked_add(1)
+                    .ok_or(SdkError::Outcome(Outcome::Malformed))?;
+                let part = if ordinal == 0 {
+                    base
+                } else {
+                    (base << 32) | u64::from(ordinal)
+                };
+                if let Err(outcome) = crate::dispatch::component(ctx, message, part)? {
+                    return Ok(Err(outcome));
+                }
+                ctx.tx.put(
+                    RANGE,
+                    &range_key,
+                    &(
+                        end,
+                        ordinal
+                            .checked_add(1)
+                            .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                    ),
+                )?;
+            }
+            Ok(Ok(()))
+        })
+        .await?
+        .map_err(SdkError::Outcome)?;
         Ok((plain, total))
     }
     /// Encrypt a reader using a fresh per-attachment STREAM key. Only two plaintext chunks
@@ -784,7 +790,8 @@ impl Endpoint {
 
     /// Retrieve and authenticate an attachment. No plaintext is returned until the final
     /// STREAM flag, index sequence and complete ciphertext hash have all verified. A
-    /// per-principal message consumes its dispatch attempt before any download begins.
+    /// per-principal message needs a recorded broker claim before transfer. Mark the
+    /// part presented only after authentication so interrupted transfers can resume.
     pub async fn read_attachment<B: BlobTransport>(
         &self,
         message: MessageRef,
@@ -805,10 +812,6 @@ impl Endpoint {
             })
             .await?
             .map_err(SdkError::Outcome)?;
-        if once {
-            self.dispatch_part(message, (index as u64).saturating_add(1))
-                .await?;
-        }
         let plaintext = self
             .fetch_sealed(
                 message.space,
@@ -822,6 +825,10 @@ impl Endpoint {
             .run_changed(move |ctx| read_gate(ctx, message, attachment.expires_at))
             .await?;
         visible.map_err(SdkError::Outcome)?;
+        if once {
+            self.dispatch_part(message, (index as u64).saturating_add(1))
+                .await?;
+        }
         Ok(plaintext)
     }
 
