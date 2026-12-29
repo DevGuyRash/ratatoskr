@@ -1,5 +1,8 @@
 #![cfg(feature = "email")]
 #[cfg(feature = "openpgp")]
+#[path = "support/certificates.rs"]
+mod certificates;
+#[cfg(feature = "openpgp")]
 #[path = "support/mail.rs"]
 mod mail;
 #[cfg(feature = "openpgp")]
@@ -484,37 +487,17 @@ fn deliver_to_first_subkey(secret: &pgp::composed::SignedSecretKey, armored: &st
 #[cfg(feature = "openpgp")]
 #[test]
 fn unknown_subkey_after_a_usable_recipient_keeps_its_binding_separate() {
-    use pgp::ser::Serialize;
     let mut rng = rtk_crypto::SeededRng::from_u64(21);
     let secret = mail::recipient_with_two_encryption_subkeys(&mut rng);
-    let mut public = secret.to_public_key();
-    let last = public.public_subkeys.pop().unwrap();
-    let mut bytes = public.to_bytes().unwrap();
-    let mut extra = last.to_bytes().unwrap();
-    // New-format header with one length octet, followed by the v4 version.
-    assert_eq!(extra[0], 0xce);
-    assert_eq!(extra[2], 4);
-    extra[2] = 5;
-    bytes.extend(extra);
-    let armored = format!(
-        "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\n{}\n-----END PGP PUBLIC KEY BLOCK-----\n",
-        data_encoding::BASE64.encode(&bytes)
-    );
+    let armored = certificates::unknown_last_subkey(secret.to_public_key());
     deliver_to_first_subkey(&secret, &armored);
 }
 
 #[cfg(feature = "openpgp")]
 #[test]
 fn third_party_p256_certification_neither_blocks_mail_nor_replaces_self_certification() {
-    use pgp::{
-        composed::KeyType,
-        crypto::{ecc_curve::ECCCurve, hash::HashAlgorithm},
-        packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData},
-        types::{KeyDetails, Password, Tag, Timestamp},
-    };
+    use pgp::{composed::KeyType, crypto::ecc_curve::ECCCurve, types::KeyDetails};
     let mut rng = rtk_crypto::SeededRng::from_u64(22);
-    let other = mail::recipient_key(&mut rng, KeyType::ECDSA(ECCCurve::P256), vec![]);
-    let issuer = &other.primary_key;
     for kind in [
         KeyType::ECDSA(ECCCurve::P384),
         KeyType::ECDSA(ECCCurve::P521),
@@ -526,33 +509,7 @@ fn third_party_p256_certification_neither_blocks_mail_nor_replaces_self_certific
             vec![KeyType::ECDH(ECCCurve::Curve25519Legacy)],
         );
         let mut public = secret.to_public_key();
-        let user = &mut public.details.users[0];
-        let mut config = SignatureConfig::v4(
-            SignatureType::CertPositive,
-            issuer.algorithm(),
-            HashAlgorithm::Sha256,
-        );
-        config.hashed_subpackets = vec![
-            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
-            Subpacket::regular(SubpacketData::IssuerFingerprint(issuer.fingerprint())).unwrap(),
-        ];
-        let sig = config
-            .sign_certification_third_party(
-                issuer,
-                &Password::empty(),
-                &public.primary_key,
-                Tag::UserId,
-                &user.id,
-            )
-            .unwrap();
-        sig.verify_third_party_certification(
-            &public.primary_key,
-            issuer.public_key(),
-            Tag::UserId,
-            &user.id,
-        )
-        .unwrap();
-        user.signatures.push(sig);
+        certificates::certify_with_p256(&mut rng, &mut public);
         let armored = public.to_armored_string(Default::default()).unwrap();
         let cert = rtk_crypto::OpenPgpCert::from_armored(&armored).unwrap();
         cert.signing_key_expiry(&cert.fingerprint()).unwrap();
