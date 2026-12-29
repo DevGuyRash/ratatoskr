@@ -848,7 +848,8 @@ async fn a_message_burned_before_dispatch_is_never_injected() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
-    let (pki, alice, mut bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    let (pki, alice, mut bob, a, b, space, broker) = burning_pair(Arc::new(SystemClock)).await;
+    broker.forward_receipts();
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let mut first = None;
     for text in ["once", "once more"] {
@@ -892,6 +893,22 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
         refused.to_string(),
         Outcome::ViewConsumedUnconfirmed.to_string()
     );
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(two).await.unwrap() == Some(Outcome::ViewConsumedUnconfirmed)
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .history_entry(two)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Burned
+    );
+    b.close().await;
     a.close().await;
 }
 
