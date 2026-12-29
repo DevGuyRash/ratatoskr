@@ -4277,6 +4277,7 @@ where
         if matches!(record, LogRecord::Message(_)) {
             // A previous-version lease holder can still hand off this new
             // message. A burn needs the roster to find those legacy receipts.
+            rtk_env::failpoints::rendezvous("broker.prepare_recipients").await;
             let devices: Vec<_> = self.roster.members.keys().copied().collect();
             txn.put(
                 StateTable::Registers,
