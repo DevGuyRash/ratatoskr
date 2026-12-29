@@ -229,6 +229,7 @@ struct BrokerSession {
     /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
     /// run for as long as the session does.
     links: tokio_util::task::AbortOnDropHandle<()>,
+    checkpoints: tokio_util::task::AbortOnDropHandle<()>,
     /// Follows the servers and the logs of partner orgs (§18.1). One that is slow or away holds up
     /// its own spaces and nothing else.
     partners: tokio_util::task::AbortOnDropHandle<()>,
@@ -244,6 +245,18 @@ impl BrokerSession {
         remote: Option<RemoteRoute>,
         listed: crate::partners::Listed,
     ) -> Self {
+        let relay = Arc::downgrade(&client);
+        let checkpoints = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let Some(client) = relay.upgrade() else { break };
+                if client.connected(std::time::Duration::ZERO).await.is_ok()
+                    && let Err(error) = client.refresh_device_checkpoints().await
+                {
+                    tracing::debug!(outcome = %error.outcome(), "device checkpoint exchange deferred");
+                }
+            }
+        });
         let mut changes = endpoint.changes();
         let worker = Arc::downgrade(&client);
         let follow = endpoint.clone();
@@ -314,6 +327,7 @@ impl BrokerSession {
         let publications = tokio::spawn(publish_waiting(endpoint.clone(), Arc::downgrade(&client)));
         Self {
             links: tokio_util::task::AbortOnDropHandle::new(links),
+            checkpoints: tokio_util::task::AbortOnDropHandle::new(checkpoints),
             partners: tokio_util::task::AbortOnDropHandle::new(partners),
             publications: tokio_util::task::AbortOnDropHandle::new(publications),
             client,
@@ -1202,6 +1216,7 @@ impl EndpointRuntime {
         let mut session = self.broker.lock().await;
         if let Some(session) = session.as_mut() {
             end(&mut session.links).await;
+            end(&mut session.checkpoints).await;
             end(&mut session.partners).await;
             end(&mut session.publications).await;
         }

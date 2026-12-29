@@ -62,6 +62,9 @@ where
     if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
+    if frame.op == "endpoint.checkpoint" {
+        return exchange(shared, caller, frame).await;
+    }
     let state_key = crate::wire::state_key("sdk-device-state", caller.device.as_bytes());
     let scope = Scope::Principal(caller.principal);
     let lock = shared.scope_lock(scope);
@@ -349,4 +352,63 @@ where
         .await?
         .ok_or_else(BrokerError::not_found)?;
     crate::wire::decode(&bytes)
+}
+
+/// One cached statement per direction between current members. This is a relay, never
+/// an update to the startup register. A reader need not wait for the other device.
+async fn exchange<P, J>(
+    shared: &Shared<P, J>,
+    caller: &crate::Caller,
+    frame: &Frame,
+) -> BrokerResult<Frame>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let signed: Signed<rtk_proto::GenerationExchange> = crate::wire::decode(&frame.body)?;
+    let query = signed.verify(&caller.key)?;
+    let current = query.current.verify(&caller.key)?;
+    let space = current.space;
+    let members = roster(shared, space).await?.members;
+    let other = query.recipient;
+    if current.device != caller.device
+        || current.observer != caller.device
+        || other == caller.device
+        || !members
+            .get(&caller.device)
+            .is_some_and(|m| m.matches_caller(caller, crate::wire::MemberKey::Current))
+    {
+        return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    let peer = members.get(&other).ok_or_else(BrokerError::not_found)?;
+    let key = |from, to| -> BrokerResult<_> {
+        Ok(crate::wire::state_key(
+            "endpoint-checkpoint",
+            &rtk_codec::to_vec(&(space, from, to))?,
+        ))
+    };
+    let primary = &shared.journals.primary;
+    let scope = Scope::Principal(caller.principal);
+    let own = key(caller.device, other)?;
+    let prior = primary.state(JournalKind::Authority, scope, own).await?;
+    if prior.as_ref() != Some(&frame.body) {
+        let lock = shared.scope_lock(scope);
+        let _guard = lock.lock().await;
+        let mut tx = primary
+            .begin_apply(JournalKind::Authority, scope, None)
+            .await?;
+        tx.put(own, frame.body.clone()).await?;
+        tx.commit().await?;
+    }
+    let answer = primary
+        .state(
+            JournalKind::Authority,
+            Scope::Principal(peer.principal),
+            key(other, caller.device)?,
+        )
+        .await?;
+    Ok(Frame {
+        body: answer.unwrap_or_default(),
+        ..frame.clone()
+    })
 }
