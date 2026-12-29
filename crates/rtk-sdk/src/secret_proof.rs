@@ -615,8 +615,10 @@ struct Load {
     /// Whether the maker's last word on one of them runs out.
     low: bool,
 }
-/// What this device carries, by maker, and why it cannot read all of it, if so.
-fn carried(ctx: &mut Ctx<'_>) -> Result<(BTreeMap<(SpaceId, DeviceId), Load>, Option<Outcome>)> {
+/// What this device carries, by space and maker.
+type Loads = BTreeMap<(SpaceId, DeviceId), Load>;
+/// All it carries, and why it cannot read all of it, if so.
+fn carried(ctx: &mut Ctx<'_>) -> Result<(Loads, Option<Outcome>)> {
     let mut all = BTreeMap::new();
     let mut unread = None;
     let mut count = |ctx: &mut Ctx<'_>, key: &[u8]| {
