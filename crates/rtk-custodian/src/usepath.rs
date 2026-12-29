@@ -390,6 +390,14 @@ impl Custodian {
         .await
     }
 
+    async fn before_start(&self, call: &UseCall, outcome: Outcome) -> Result<Option<UseAnswer>> {
+        let ledger = self.record_refusal(call, outcome.clone()).await?;
+        Ok(Some(UseAnswer {
+            before_call: true,
+            ..refused(outcome, ledger)
+        }))
+    }
+
     /// A sequenced use's every check without the use (§7.11 `sequenced`): `None` when this
     /// use's winner or its bound attempt is already held here, otherwise the use's answer — a
     /// refusal, or `reserve` once the passport waits for its spend-register winner. Nothing is
@@ -449,6 +457,15 @@ impl Custodian {
         let mut prepared = self
             .prepare_use(&record, principal, &request, content, &call.facts, now)
             .await?;
+        let deadline = tokio::time::Instant::now() + crate::cells::START_BUDGET;
+        let _place = if prepared.clause.form.is_veiled() {
+            let Ok(place) = self.inner.veiled.places.try_acquire() else {
+                return self.before_start(call, Outcome::Overloaded).await;
+            };
+            Some(place)
+        } else {
+            None
+        };
         // One cell has one ordered release channel. Queue its charged uses before
         // admission so a live release barrier is never reported as a policy refusal.
         let needs_release = record.bundle.policy.high_value
@@ -480,11 +497,20 @@ impl Custodian {
             None
         };
         let _cell_use = match &cell_lock {
+            Some(lock) if prepared.clause.form.is_veiled() => {
+                let Ok(guard) = tokio::time::timeout_at(deadline, lock.lock()).await else {
+                    return self.before_start(call, Outcome::CapabilityAbsent).await;
+                };
+                Some(guard)
+            }
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
         let mut now = self.now();
         let mut reserved = false;
+        // The use task owns the permit through the scheduled release, even
+        // when the program exits early or the caller stops waiting.
+        let mut _core = None;
         let admitted = loop {
             let admission = self
                 .admit_use(
@@ -508,14 +534,15 @@ impl Custodian {
             let Destination::Executable { digest, .. } = &prepared.clause.destination else {
                 return Err(Error::denied("veiled use needs an executable destination"));
             };
-            let Some(ready) = self.inner.cells.start(digest).await else {
-                let outcome = Outcome::CapabilityAbsent;
-                let ledger = self.record_refusal(call, outcome.clone()).await?;
-                return Ok(Some(UseAnswer {
-                    before_call: true,
-                    ..refused(outcome, ledger)
-                }));
+            let Some((ready, permit)) = self
+                .inner
+                .cells
+                .start(digest, &self.inner.veiled, deadline)
+                .await
+            else {
+                return self.before_start(call, Outcome::CapabilityAbsent).await;
             };
+            _core = Some(permit);
             prepared.ready = Some(ready);
             now = self.now();
         };

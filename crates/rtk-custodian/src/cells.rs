@@ -28,10 +28,6 @@ use rtk_secrets::{CellId, CustodianId, ReleaseId, SliceId};
 use rtk_types::{LineageId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-#[cfg(any(
-    feature = "cell-test-backend",
-    all(feature = "cell-hypervisor", target_os = "linux")
-))]
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -189,9 +185,21 @@ impl CellBackend {
     }
 
     /// Start only trusted init. A failure here precedes any delivery or observation.
-    pub(crate) async fn start(&self, digest: &[u8; 32]) -> Option<ReadyCell> {
-        match tokio::time::timeout(START_BUDGET, self.boot(digest)).await {
-            Ok(Ok(cell)) => Some(cell),
+    pub(crate) async fn start(
+        &self,
+        digest: &[u8; 32],
+        core: &VeiledCore,
+        deadline: Instant,
+    ) -> Option<(ReadyCell, CorePermit)> {
+        let start = async {
+            let permit = Arc::new(core.exclusive.clone().lock_owned().await);
+            if Instant::now() >= deadline {
+                return Err("the core was busy until the startup deadline");
+            }
+            self.boot(digest, &permit).await.map(|cell| (cell, permit))
+        };
+        match tokio::time::timeout_at(deadline, start).await {
+            Ok(Ok(started)) => Some(started),
             Ok(Err(reason)) => {
                 tracing::warn!(reason, "veiled cell unavailable");
                 None
@@ -203,12 +211,16 @@ impl CellBackend {
         }
     }
 
-    async fn boot(&self, _digest: &[u8; 32]) -> std::result::Result<ReadyCell, &'static str> {
+    async fn boot(
+        &self,
+        _digest: &[u8; 32],
+        _permit: &CorePermit,
+    ) -> std::result::Result<ReadyCell, &'static str> {
         match self {
             Self::Unavailable | Self::Unconstructed(_) => Err("no cell backend"),
             #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
             Self::Hypervisor(vm) => {
-                let guest = vm.clone().start(*_digest).await?;
+                let guest = vm.clone().start(*_digest, _permit).await?;
                 Ok(ReadyCell::new(
                     RUN_BUDGET_MS,
                     Machine::Guest(Box::new(guest)),
@@ -231,9 +243,27 @@ impl CellBackend {
     }
 }
 
+/// One physical core per custodian. Bound the line before even waiting on the
+/// caller's own release channel, leaving connections for other operations.
+pub(crate) struct VeiledCore {
+    pub places: tokio::sync::Semaphore,
+    exclusive: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for VeiledCore {
+    fn default() -> Self {
+        Self {
+            places: tokio::sync::Semaphore::new(1 + 2),
+            exclusive: Default::default(),
+        }
+    }
+}
+
+pub(crate) type CorePermit = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 /// The in-process stand-in's short run budget.
 pub const VEILED_RUN_BUDGET_MS: u64 = 300;
-const START_BUDGET: Duration = Duration::from_secs(40);
+pub(crate) const START_BUDGET: Duration = Duration::from_secs(40);
 pub(crate) const RUN_BUDGET_MS: u64 = 15_000;
 /// Caller allowance for one veiled use, including five seconds for the surrounding work.
 pub const VEILED_USE_WAIT: Duration = START_BUDGET

@@ -172,11 +172,18 @@ impl Hypervisor {
     pub(crate) async fn start(
         self: std::sync::Arc<Self>,
         digest: [u8; 32],
+        permit: &crate::cells::CorePermit,
     ) -> Result<Guest, &'static str> {
         let owner = self.clone();
-        let initramfs = tokio::task::spawn_blocking(move || owner.initramfs(&digest))
-            .await
-            .map_err(|_| "the cell image")??;
+        // A timed-out caller cannot cancel a blocking image read or process
+        // creation. Keep the core reserved until that work actually stops.
+        let building = permit.clone();
+        let initramfs = tokio::task::spawn_blocking(move || {
+            let _permit = building;
+            owner.initramfs(&digest)
+        })
+        .await
+        .map_err(|_| "the cell image")??;
         let mut command = tokio::process::Command::new(QEMU);
         command
             .args([
@@ -225,9 +232,11 @@ impl Hypervisor {
         let threads = self.threads;
         let runtime = tokio::runtime::Handle::current();
         let (spawned, started) = tokio::sync::oneshot::channel();
+        let spawning = permit.clone();
         std::thread::Builder::new()
             .name("rtk-cell-start".into())
             .spawn(move || {
+                let _permit = spawning;
                 let _runtime = runtime.enter();
                 let cell = nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &threads)
                     .map_err(|_| "the cells' core")
