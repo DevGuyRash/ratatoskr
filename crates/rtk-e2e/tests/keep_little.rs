@@ -344,7 +344,7 @@ async fn after_ack_then_expiry_and_disk_inventory() {
         message: last,
         index: 0,
         offset: 0,
-        length: 1024,
+        length: u32::try_from(FILE.len()).unwrap(),
     };
     assert_eq!(
         completed(reader.call::<ops::AttachmentRead>(&file).await).data,

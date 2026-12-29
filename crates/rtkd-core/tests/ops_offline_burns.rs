@@ -1118,6 +1118,7 @@ async fn the_ceiling_a_space_was_made_with_ends_a_control_that_names_none() {
     policy.andon_pre_wired = true;
     let ceiling = DurationMs::from_secs(20);
     let options = rtk_sdk::space_management::CreationOptions {
+        default_burn: None,
         name: "brief".into(),
         confidentiality: policy.confidentiality,
         discoverability: policy.discoverability,
