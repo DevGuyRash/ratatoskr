@@ -160,6 +160,7 @@ where
         return Err(BrokerError::not_found());
     }
     let now = shared.now();
+    crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     let signing = shared.keys.signing().clone();
     crate::space::run_compute(shared, move || {

@@ -1655,6 +1655,7 @@ where
             .transparency(crate::TransparencyQuery::Lookup(identifier))
             .await;
     }
+    crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     crate::space::run_compute(shared, move || {
         kt.require_complete()?;
@@ -1918,6 +1919,11 @@ where
     } else {
         None
     };
+    if remote.is_none()
+        && let Err(error) = crate::kt::refresh(&shared).await
+    {
+        return kt_answer(Err(error), content);
+    }
     let kt = shared.kt.clone();
     let keys = shared.keys.clone();
     let member_operated = server.member_operated_log;
@@ -1964,7 +1970,10 @@ where
             "application/octet-stream",
         );
     }
-    if let Err(error) = shared.kt.require_complete() {
+    if let Err(error) = crate::kt::refresh(shared)
+        .await
+        .and_then(|()| shared.kt.require_complete())
+    {
         return kt_answer(Err(error), "application/octet-stream");
     }
     let old = LogHead {
