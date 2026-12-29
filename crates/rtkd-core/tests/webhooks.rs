@@ -3543,6 +3543,20 @@ async fn host_ingest() {
             .reply,
     );
     let first = raw_secret(view.secret.as_ref().expect("shown when it is made"));
+    let host_marks = async || {
+        alice
+            .endpoint
+            .space_inventories(open)
+            .await
+            .unwrap()
+            .exported
+            .host_readable_disclosures
+    };
+    assert_eq!(
+        host_marks().await,
+        1,
+        "the host now receives inbound events"
+    );
     let url = view.callback_url.clone().unwrap();
     assert!(url.starts_with(&broker), "{url} is the broker's");
     let shown = r.view(view.registration).await;
@@ -3615,6 +3629,11 @@ async fn host_ingest() {
     awaited("the next event", || async { external().await.len() >= 2 }).await;
     let held = external().await;
     assert_eq!(held.len(), 2);
+    assert_eq!(
+        host_marks().await,
+        3,
+        "one enrollment and two distinct payloads"
+    );
     // Someone who joins now never saw the declaration, and is told of it again.
     let (late, _late_client) = r.base.late_member(open).await;
     let third_event = standard_event(&first, "evt-late", now(), "stopped once more");

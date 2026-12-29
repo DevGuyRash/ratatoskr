@@ -193,6 +193,18 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
     s.apply_through(seq).await;
     let after = s.history().await;
     assert_eq!(&after[..before.len()], &before);
+    let inventory = s.alice.endpoint.space_inventories(s.id).await.unwrap();
+    assert_eq!(inventory.exported.host_readable_disclosures, 1);
+    let renewed = s
+        .bob
+        .endpoint
+        .refresh_egress_declaration(s.id)
+        .await
+        .unwrap();
+    s.apply_through(s.sender.wait_accepted(renewed, WAIT).await.unwrap())
+        .await;
+    let inventory = s.alice.endpoint.space_inventories(s.id).await.unwrap();
+    assert_eq!(inventory.exported.host_readable_disclosures, 1);
     let current = after.last().unwrap();
     assert_eq!(current.from.seq, seq);
     assert!(
