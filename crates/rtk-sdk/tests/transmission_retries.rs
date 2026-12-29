@@ -692,9 +692,10 @@ async fn stale_during_backoff(burn: bool) {
         sender.reopen(&pki).await;
         let messages = common::exported_messages(&sender, space).await;
         assert!(messages.iter().all(|m| m.header != original.header));
+        // The copy exported last was sealed for the epoch that still runs, and can arrive.
         assert_eq!(
             sender.endpoint.outbox_status(id).await.unwrap(),
-            OutboxStatus::Failed(Outcome::BurnedBeforeDelivery)
+            OutboxStatus::Failed(Outcome::OutcomeUnknown { reason: None })
         );
         for client in clients {
             client.close().await;

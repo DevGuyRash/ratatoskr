@@ -2161,70 +2161,140 @@ async fn delayed_authority(authorized: bool) {
     a.close().await;
 }
 
+/// Bob holds a message of Alice's and is offline, on a clock that the test moves.
+struct Ahead {
+    clock: std::sync::Arc<rtk_env::ManualClock>,
+    pki: common::Pki,
+    broker: common::SqliteBroker,
+    alice: Member,
+    bob: Member,
+    a: BrokerClient,
+    space: SpaceId,
+    thread: rtk_types::ThreadId,
+    target: rtk_types::MessageRef,
+    /// Something Bob wrote himself before.
+    own: rtk_types::MessageRef,
+}
+
+impl Ahead {
+    async fn new(seed: u64) -> Self {
+        let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+            &rtk_env::SystemClock,
+        )));
+        let pki = common::Pki::new(clock.clone());
+        let broker = pki.sqlite_broker();
+        let alice = Member::enroll(&pki, seed, rtk_proto::PrincipalKind::Human).await;
+        let bob = Member::enroll(&pki, seed + 1, rtk_proto::PrincipalKind::Human).await;
+        common::introduce(&alice, &bob).await;
+        let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+        let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+        a.connected(WAIT).await.unwrap();
+        b.connected(WAIT).await.unwrap();
+        let space = common::direct_space(&pki, &alice, &a, &bob).await;
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let say = async |member: &Member, client: &BrokerClient, words: &str| {
+            let endpoint = &member.endpoint;
+            let id = endpoint.send_text(space, thread, words.into()).await;
+            let id = id.unwrap();
+            client.wait_accepted(id, WAIT).await.unwrap();
+            endpoint.sent_ref(id).await.unwrap()
+        };
+        let own = say(&bob, &b, "Bob's own").await;
+        let target = say(&alice, &a, "one day").await;
+        eventually(&bob.endpoint, || async {
+            bob.endpoint.body(target).await.is_ok()
+        })
+        .await;
+        b.close().await;
+        Ahead {
+            clock,
+            pki,
+            broker,
+            alice,
+            bob,
+            a,
+            space,
+            thread,
+            target,
+            own,
+        }
+    }
+
+    /// The burn feed tells Bob that Alice burned her message, before the log gets there.
+    async fn burn(&self) {
+        self.clock.advance(rtk_types::DurationMs::from_secs(1));
+        let burn = self
+            .pki
+            .global_burn(&self.broker, &self.alice, self.target, 2);
+        let proof = burn.await.statement.tombstones.remove(0);
+        let log = self.broker.log(self.space).await;
+        let annotation = log
+            .into_iter()
+            .find(|delivery| delivery.annotation.statement.message_ref() == self.target)
+            .unwrap()
+            .annotation;
+        self.clock.advance(rtk_types::DurationMs::from_secs(30));
+        let burned = proof.statement.notice().unwrap();
+        let page = feed_page(&self.pki, self.space, burned, Some((proof, annotation)));
+        self.broker.burn_sync_page(self.space, Ok(page));
+        let feed =
+            BrokerClient::start_bootstrap(self.bob.endpoint.clone(), self.broker.connector());
+        feed.connected(WAIT).await.unwrap();
+        feed.synchronize_burns().await.unwrap();
+        feed.close().await;
+        let shown = self.bob.endpoint.body(self.target).await;
+        assert_eq!(shown.unwrap_err().outcome(), Outcome::NotVisible);
+    }
+
+    /// Bob writes `words`, made of Alice's message or not, as an edit of what he wrote before or not.
+    async fn write(&self, words: &str, made: bool, edit: bool) -> rtk_sdk::OutboxId {
+        let payload = rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: words.into(),
+            supersedes: edit.then_some(self.own),
+        });
+        let mut text = rtk_sdk::Compose::new(self.space, self.thread, payload);
+        text.derived_from.extend(made.then_some(self.target));
+        self.bob.endpoint.send(text).await.unwrap()
+    }
+
+    /// Seal what waits, into a file that nobody is given.
+    async fn seal(&self) {
+        let (space, after) = (self.space, self.target.seq);
+        let endpoint = &self.bob.endpoint;
+        let staged = endpoint.stage_bundle_files(space, after, 1 << 20, 128, true);
+        let _ = staged.await.unwrap();
+    }
+}
+
 /// §8.5: the authority feed can outrun the space log. A verified burn waits at most
 /// one day from observation, even if this endpoint never sees the next log position.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authorized_burn_ahead_of_the_log_waits_exactly_one_day() {
     use rtk_types::DurationMs;
-    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
-        &rtk_env::SystemClock,
-    )));
-    let pki = common::Pki::new(clock.clone());
-    let broker = pki.sqlite_broker();
-    let alice = Member::enroll(&pki, 220, rtk_proto::PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 221, rtk_proto::PrincipalKind::Human).await;
-    common::introduce(&alice, &bob).await;
-    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
-    a.connected(WAIT).await.unwrap();
-    b.connected(WAIT).await.unwrap();
-    let space = common::direct_space(&pki, &alice, &a, &bob).await;
-    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
-    let id = alice
-        .endpoint
-        .send_text(space, thread, "one day".into())
-        .await
-        .unwrap();
-    a.wait_accepted(id, WAIT).await.unwrap();
-    let target = alice.endpoint.sent_ref(id).await.unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint.body(target).await.is_ok()
-    })
-    .await;
-    b.close().await;
+    let ahead = Ahead::new(220).await;
+    // Bob made two texts of it, of which one is sealed already.
+    let sealed = ahead.write("the sealed text", true, false).await;
+    ahead.seal().await;
+    let queued = ahead.write("the queued text", true, false).await;
+    let (bob, clock) = (&ahead.bob, &ahead.clock);
+    let (space, target) = (ahead.space, ahead.target);
+    let words_kept = || {
+        let snapshot = bob.snapshot();
+        [b"the sealed text", b"the queued text"].map(|words| {
+            let mut places = snapshot.windows(words.len());
+            places.any(|bytes| bytes == words)
+        })
+    };
     let cursor = bob.endpoint.space_info(space).await.unwrap().cursor;
-    clock.advance(DurationMs::from_secs(1));
-    let proof = pki
-        .global_burn(&broker, &alice, target, 2)
-        .await
-        .statement
-        .tombstones
-        .remove(0);
-    let annotation = broker
-        .log(space)
-        .await
-        .into_iter()
-        .find(|delivery| delivery.annotation.statement.message_ref() == target)
-        .unwrap()
-        .annotation;
-    clock.advance(DurationMs::from_secs(30));
-    broker.burn_sync_page(
-        space,
-        Ok(feed_page(
-            &pki,
-            space,
-            proof.statement.notice().unwrap(),
-            Some((proof, annotation)),
-        )),
-    );
-    let feed = BrokerClient::start_bootstrap(bob.endpoint.clone(), broker.connector());
-    feed.connected(WAIT).await.unwrap();
-    feed.synchronize_burns().await.unwrap();
-    feed.close().await;
-    assert_eq!(
-        bob.endpoint.body(target).await.unwrap_err().outcome(),
-        Outcome::NotVisible
-    );
+    ahead.burn().await;
+    // Whether the burn counts is open, so what Bob made of the message neither leaves nor ends.
+    assert!(bob.endpoint.outbox_batch(16).await.unwrap().is_empty());
+    assert!(common::exported_messages(bob, space).await.is_empty());
+    for id in [sealed, queued] {
+        let status = bob.endpoint.outbox_status(id).await.unwrap();
+        assert_eq!(status, rtk_sdk::OutboxStatus::Queued);
+    }
+    assert_eq!(words_kept(), [true, true]);
     clock.advance(DurationMs::from_millis(86_399_999));
     bob.endpoint.settle_due_burns().await.unwrap();
     assert_eq!(
@@ -2237,6 +2307,126 @@ async fn an_authorized_burn_ahead_of_the_log_waits_exactly_one_day() {
         bob.endpoint.erasure(target).await.unwrap(),
         rtk_sdk::Erasure::Burned
     );
+    assert_eq!(words_kept(), [false, false]);
+    assert!(bob.endpoint.outbox_batch(16).await.unwrap().is_empty());
+    for id in [sealed, queued] {
+        let status = bob.endpoint.outbox_status(id).await.unwrap();
+        assert_eq!(status, rtk_sdk::OutboxStatus::Failed(Outcome::TargetBurned));
+    }
     assert_eq!(bob.endpoint.space_info(space).await.unwrap().cursor, cursor);
-    a.close().await;
+    ahead.a.close().await;
+}
+
+/// A burn ahead of the log holds back what Bob made of the message, and nothing else he wrote: that goes
+/// ahead in its order, through a file and through the broker. A later version of the same message keeps
+/// its place behind the one that waits (§8.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_does_not_depend_on_a_hidden_message_goes_ahead() {
+    for (seed, in_a_file) in [(222, true), (224, false)] {
+        let ahead = Ahead::new(seed).await;
+        let endpoint = &ahead.bob.endpoint;
+        let made = ahead.write("made of it", true, false).await;
+        let edit = ahead.write("an edit made of it", true, true).await;
+        ahead.seal().await;
+        ahead.burn().await;
+        let one = ahead.write("one", false, false).await;
+        let second = ahead.write("a second edit", false, true).await;
+        let two = ahead.write("two", false, false).await;
+        let key = |id: rtk_sdk::OutboxId| rtk_proto::IdempotencyKey(id.0);
+        if in_a_file {
+            let sent = common::exported_messages(&ahead.bob, ahead.space).await;
+            let sent = sent.iter().map(|sent| &sent.header.statement);
+            let sent: Vec<_> = sent.map(|header| header.idempotency_key).collect();
+            assert_eq!(sent, [key(one), key(two)]);
+            for id in [made, edit, second] {
+                let status = endpoint.outbox_status(id).await.unwrap();
+                assert_eq!(status, rtk_sdk::OutboxStatus::Queued);
+            }
+        }
+        // What the broker takes now shows Bob that the burn counts, and that ends the wait.
+        let b = BrokerClient::start(endpoint.clone(), ahead.broker.connector());
+        for id in [one, two, second] {
+            b.wait_accepted(id, WAIT).await.unwrap();
+        }
+        for id in [made, edit] {
+            let gone = b.wait_accepted(id, WAIT).await.unwrap_err();
+            assert_eq!(gone.outcome(), Outcome::TargetBurned);
+        }
+        let log = ahead.broker.log(ahead.space).await;
+        let place = |id| {
+            let mut log = log.iter();
+            log.position(|item| item.header.statement.idempotency_key == key(id))
+        };
+        assert!(place(one) < place(two) && place(two) < place(second));
+        assert_eq!((place(made), place(edit)), (None, None));
+        b.close().await;
+        ahead.a.close().await;
+    }
+}
+
+/// A copy of what waits left before the burn was known. It may be sequenced yet, and then stands where
+/// it was signed for, so nothing is signed for that place (§8.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nothing_passes_a_hidden_message_that_left_already() {
+    let ahead = Ahead::new(226).await;
+    let endpoint = &ahead.bob.endpoint;
+    let made = ahead.write("made of it", true, false).await;
+    assert_eq!(endpoint.outbox_batch(16).await.unwrap()[0].0, made);
+    ahead.burn().await;
+    ahead.write("one", false, false).await;
+    assert!(endpoint.outbox_batch(16).await.unwrap().is_empty());
+    let sent = common::exported_messages(&ahead.bob, ahead.space).await;
+    assert!(sent.is_empty());
+    ahead.a.close().await;
+}
+
+/// Bob quotes a message and then closes the space, while a burn of that message is ahead of the log. The
+/// close takes effect after what he wrote before, so it waits too, with what he wrote after it. Once the
+/// log shows the burn, the reply leaves without the quote, and then the close.
+async fn a_close_follows_what_waits(seed: u64, in_a_file: bool) {
+    let ahead = Ahead::new(seed).await;
+    let (endpoint, space) = (&ahead.bob.endpoint, ahead.space);
+    let reply = endpoint.reply(
+        ahead.target,
+        ahead.thread,
+        "I agree".into(),
+        Some("one day".into()),
+    );
+    let reply = reply.await.unwrap();
+    ahead.burn().await;
+    let close = endpoint.close_space(space).await.unwrap();
+    let too_late = endpoint.send_text(space, ahead.thread, "too late".into());
+    too_late.await.unwrap();
+    if in_a_file {
+        assert!(
+            common::exported_messages(&ahead.bob, space)
+                .await
+                .is_empty()
+        );
+    } else {
+        assert!(endpoint.outbox_batch(16).await.unwrap().is_empty());
+    }
+    let alice = &ahead.alice.endpoint;
+    let words = alice.send_text(space, ahead.thread, "go on".into()).await;
+    ahead.a.wait_accepted(words.unwrap(), WAIT).await.unwrap();
+    let b = BrokerClient::start(endpoint.clone(), ahead.broker.connector());
+    let replied = b.wait_accepted(reply, WAIT).await.unwrap();
+    let closed = b.wait_accepted(close, WAIT).await.unwrap();
+    assert!(replied < closed);
+    let reply = endpoint.sent_ref(reply).await.unwrap();
+    eventually(alice, || async { alice.body(reply).await.is_ok() }).await;
+    let came = alice.body(reply).await.unwrap();
+    assert!(matches!(came.payload, rtk_proto::Payload::Text(t) if t.text == "I agree"));
+    b.close().await;
+    ahead.a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_does_not_pass_a_hidden_reply() {
+    a_close_follows_what_waits(228, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_does_not_pass_a_hidden_reply_in_a_file() {
+    a_close_follows_what_waits(230, true).await;
 }
