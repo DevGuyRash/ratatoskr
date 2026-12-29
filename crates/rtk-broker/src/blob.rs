@@ -131,6 +131,8 @@ pub(crate) struct BlobStore {
     key: Arc<rtk_crypto::AeadKey>,
     broker: rtk_proto::BrokerId,
     deadlines: Mutex<HashMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>,
+    /// Until when each space keeps what a restore withheld, as last reported.
+    withheld: Mutex<HashMap<SpaceId, Timestamp>>,
 }
 
 const CARDS: &str = "cards";
@@ -402,6 +404,7 @@ impl BlobStore {
             key: keys.file_state.clone(),
             broker: keys.broker_id(),
             deadlines: Mutex::default(),
+            withheld: Mutex::default(),
         }
     }
 
@@ -867,6 +870,9 @@ impl BlobStore {
             let Some(id) = directory_id(&space).map(SpaceId::from_bytes) else {
                 continue;
             };
+            if let Err(error) = self.report_withheld(journals, id, now).await {
+                failure = Some(error);
+            }
             let deadlines = self.deadlines(id);
             for blob in entries(&space).await? {
                 let Some(hash) = directory_id(&blob) else {
@@ -910,6 +916,49 @@ impl BlobStore {
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Tell the operator until when withheld files are kept: after every start, and
+    /// again once a hold moved the date or its end released them (§19).
+    async fn report_withheld<P, J>(
+        &self,
+        journals: &crate::journal::Journals<P, J>,
+        space: SpaceId,
+        now: Timestamp,
+    ) -> BrokerResult<()>
+    where
+        P: PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+        J: rtk_store::JournalStore + Clone + 'static,
+    {
+        let Some(bytes) = journals
+            .primary
+            .read_register(space, recovery_key())
+            .await?
+        else {
+            return Ok(());
+        };
+        let (start, until): (Timestamp, Timestamp) = decode(&bytes)?;
+        let changes: AttachmentFloors = journals
+            .primary
+            .read_register(space, floors_key())
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        let due = changes.recovery_end(start, until);
+        let mut withheld = self.withheld.lock().unwrap_or_else(|e| e.into_inner());
+        let told = withheld.get(&space).copied();
+        if due > now {
+            if told != Some(due) {
+                withheld.insert(space, due);
+                tracing::warn!(%space, until = %due.rfc3339(), "cleanup of withheld files deferred");
+            }
+        } else if told.is_some() {
+            withheld.remove(&space);
+            tracing::info!(%space, "withheld files released");
+        }
+        Ok(())
     }
 
     /// The primary's space fence serializes both journal-first changes

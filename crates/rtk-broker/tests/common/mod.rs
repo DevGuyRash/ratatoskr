@@ -3316,21 +3316,33 @@ pub async fn older_primary(env: &Env) -> Stores {
     stores
 }
 
+/// The owner's signed change of `space` to `policy`, keeping messages as `retention` says.
+pub fn envelope_frame(
+    owner: &Identity,
+    space: SpaceId,
+    policy: rtk_broker::SpacePolicy,
+    retention: rtk_types::RetentionClass,
+) -> Frame {
+    let change = rtk_broker::retention_policy::Change {
+        through: None,
+        policy: rtk_broker::wire::PolicyChange { space, policy },
+        retention,
+    };
+    Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "retention.policy".into(),
+        corr: 901,
+        body: rtk_codec::to_vec(&Signed::sign(change, &owner.key).unwrap()).unwrap(),
+    }
+}
+
 pub async fn attach(
     client: &mut Client,
     send: &mut rtk_proto::SendMessage,
     files: &[([u8; 32], Option<rtk_types::Timestamp>)],
     at: rtk_types::Timestamp,
 ) -> rtk_proto::files::SequencerKey {
-    use rtk_proto::files::{FileEnd, FileInstruction, FileUse, SequencerKey};
-    let space = send.header.statement.space;
-    let published = open_or_refusal::<rtk_broker::wire::Accepted>(
-        &client
-            .call(&rtk_broker::sequencer_key::KeyRequest { space })
-            .await,
-    )
-    .unwrap();
-    let key: Signed<SequencerKey> = rtk_codec::from_slice(&published.data.unwrap()).unwrap();
+    use rtk_proto::files::{FileEnd, FileUse};
     let opening = rtk_crypto::FileOpening::generate(&mut rtk_crypto::OsRng);
     let uses = files
         .iter()
@@ -3343,14 +3355,39 @@ pub async fn attach(
     h.file_commitment = Some(rtk_proto::files::commitment(&opening, &uses).unwrap());
     let header = Signed::sign(h, &client.id.key).unwrap();
     let epoch = u64::from_be_bytes(send.mls[21..29].try_into().unwrap());
-    *send = message_with(header, space, epoch, &mls_payload(&send.mls));
+    *send = message_with(
+        header,
+        send.header.statement.space,
+        epoch,
+        &mls_payload(&send.mls),
+    );
+    declare(client, send, &opening, &uses, at).await
+}
+
+/// Seal the files of the signed message `send` to the sequencer's current key, again if it must be.
+pub async fn declare(
+    client: &mut Client,
+    send: &mut rtk_proto::SendMessage,
+    opening: &rtk_crypto::FileOpening,
+    uses: &[rtk_proto::files::FileUse],
+    at: rtk_types::Timestamp,
+) -> rtk_proto::files::SequencerKey {
+    let space = send.header.statement.space;
+    let published = open_or_refusal::<rtk_broker::wire::Accepted>(
+        &client
+            .call(&rtk_broker::sequencer_key::KeyRequest { space })
+            .await,
+    )
+    .unwrap();
+    let key: Signed<rtk_proto::files::SequencerKey> =
+        rtk_codec::from_slice(&published.data.unwrap()).unwrap();
     send.file_instruction = Some(
-        FileInstruction::seal(
+        rtk_proto::files::FileInstruction::seal(
             &key.statement,
             &send.header,
             &send.mls,
-            &opening,
-            &uses,
+            opening,
+            uses,
             at,
             &client.id.key,
         )

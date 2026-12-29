@@ -402,16 +402,9 @@ where
         // Keep the original cut through interrupted replay and retries.
         let recovery = crate::wire::state_key("file-restore-cut", b"");
         let authority = rtk_store::JournalKind::Authority;
-        let pending = journals
-            .primary
-            .state(authority, Scope::Deployment, recovery)
-            .await?;
         let mut backups = std::collections::BTreeMap::new();
         let mut file_start = self.file_fence.unwrap_or(start);
-        if let Some(bytes) = pending {
-            (file_start, backups) = decode(&bytes)?;
-            self.restored = true;
-        } else if self.restored {
+        if self.restored {
             for (_, scope) in journals.registry().await? {
                 if let rtk_proto::Scope::Space(space) = scope {
                     let changes: rtk_retention::policy::AttachmentFloors = journals
@@ -435,6 +428,22 @@ where
                 tx.put(recovery, crate::wire::encode(&(file_start, &backups))?)
                     .await?;
             }
+            tx.commit().await?;
+        } else if !self.postgres
+            && journals
+                .primary
+                .state(authority, Scope::Deployment, recovery)
+                .await?
+                .is_some()
+        {
+            // The disk was run elsewhere as a copy and is back in its place
+            // (`crate::place`). A later restore takes its own cut. In a shared
+            // primary the cut may belong to another server's restore.
+            let mut tx = journals
+                .primary
+                .begin_apply(authority, Scope::Deployment, None)
+                .await?;
+            tx.delete(recovery).await?;
             tx.commit().await?;
         }
         let mut report = journals

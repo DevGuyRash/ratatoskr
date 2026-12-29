@@ -23,19 +23,106 @@ impl std::io::Write for Capture {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn protected_file_route() {
+/// Everything the servers of this program log.
+static LOGS: std::sync::LazyLock<Capture> = std::sync::LazyLock::new(|| {
     let logs = Capture::default();
     let writer = logs.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
     tracing::subscriber::set_global_default(subscriber).unwrap();
+    logs
+});
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protected_file_route() {
+    let logs = LOGS.clone();
     for backend in [Backend::Sqlite, Backend::Postgres] {
         let env = Env::new(backend).await.unwrap();
         rtk_testkit::boxed(|| route(env, logs.clone())).await;
     }
+}
+
+/// §19: the operator hears until when withheld files are kept, and again when a hold moves the date.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_after_a_restore_moves_the_reported_cleanup_date() {
+    let logs = LOGS.clone();
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let env = Env::new(backend).await.unwrap();
+        rtk_testkit::boxed(|| moved_date(env, logs.clone())).await;
+    }
+}
+
+async fn moved_date(env: Env, logs: Capture) {
+    use rtk_types::{DurationMs, Generation, RetentionClass};
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let owner = env.org.identity();
+    let hold = |space, generation, days| {
+        let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+        policy.generation = Generation(generation);
+        let class = RetentionClass::new(DurationMs::from_days(days), None).unwrap();
+        envelope_frame(&owner, space, policy, class)
+    };
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    open_or_refusal::<AuthorityAck>(&a.call_frame(hold(space, 2, 7)).await).unwrap();
+    let (chunks, file) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"a draft").unwrap();
+    let blob = file.ciphertext_hash;
+    let chunk = chunks[0].clone();
+    let put = BlobPut {
+        space,
+        blob,
+        index: 0,
+        chunk,
+        cards: None,
+    };
+    open_or_refusal::<Accepted>(&a.call(&put).await).unwrap();
+    a.close().await;
+    broker.stop().await;
+    let backup = older_primary(&env).await;
+    let said = |days| {
+        let until = clock.now().saturating_add(DurationMs::from_days(days));
+        (space.to_string(), until.rfc3339())
+    };
+    let hears = |(space, until): (String, String)| {
+        let logs = logs.clone();
+        async move {
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let output = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+                    if output.lines().any(|line| {
+                        line.contains("cleanup of withheld files deferred")
+                            && line.contains(&space)
+                            && line.contains(&until)
+                    }) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let broker = counting::restore_files(&env, &backup, space, start())
+        .await
+        .unwrap();
+    assert_eq!(broker.report.files.withheld, 1);
+    hears(said(7)).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    open_or_refusal::<AuthorityAck>(&a.call_frame(hold(space, 3, 9)).await).unwrap();
+    a.close().await;
+    broker.stop().await;
+    let broker = env.start_with(&backup, env.seed, start(), None).await;
+    hears(said(9)).await;
+    broker.stop().await;
 }
 
 async fn no_reference(env: &Env, stores: &Stores, blob: [u8; 32]) {
@@ -66,7 +153,9 @@ async fn route(env: Env, logs: Capture) {
     let q_site = Site::main(&env, &ca, "q.peers.test", env.org.id, "q.example");
     let r_site = Site::other(&env, &ca, "r.peers.test", r_org.id, "r.example").await;
     let h_site = Site::other(&env, &ca, "h.peers.test", b_org.id, "h.example").await;
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
     let options = || Start {
+        clock: Some(clock.clone()),
         trust: Some(vec![
             env.org.anchor.clone(),
             b_org.anchor.clone(),
@@ -122,7 +211,19 @@ async fn route(env: Env, logs: Capture) {
         .await,
     )
     .unwrap();
-    let mut send = message(&bob_id, space, 1, &Spec::text(), b"encrypted projection");
+    // The copy of a message from another space, kept for a minute even if it is deleted.
+    let floor = rtk_types::DurationMs::from_mins(1);
+    let header = altered_header(
+        &bob_id,
+        space,
+        &Spec::text(),
+        b"encrypted projection",
+        |h| {
+            h.retention_class = rtk_types::RetentionClass::new(floor, None).unwrap();
+            h.burn_class.hide_until_floor = true;
+        },
+    );
+    let mut send = message_with(header, space, 1, b"encrypted projection");
     let key = attach(&mut bob, &mut send, &[(blob, None)], now()).await;
     assert_eq!(key.broker, q.id);
     let wire = rtk_codec::to_vec(&send).unwrap();
@@ -188,6 +289,29 @@ async fn route(env: Env, logs: Capture) {
         rtk_types::Outcome::NotFound
     );
     alice.close().await;
+    // The uploader is still away, and nobody tells the server which file it was.
+    let stored = env
+        .path(&q_site.stores.state)
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&blob));
+    assert!(stored.join("0").exists());
+    q.stop().await;
+    let accepted_at = accepted.annotation.statement.delivered_at;
+    clock.set(accepted_at.saturating_add(rtk_types::DurationMs::from_millis(59_999)));
+    let q = q_site.start(&env, vec![r_at_q.clone()], options()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(stored.join("0").exists());
+    q.stop().await;
+    clock.set(accepted_at.saturating_add(floor));
+    let q = q_site.start(&env, vec![r_at_q.clone()], options()).await;
+    tokio::time::timeout(WAIT, async {
+        while stored.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
     for site in [&q_site, &r_site, &h_site] {
         no_reference(&env, &site.stores, blob).await;
     }
