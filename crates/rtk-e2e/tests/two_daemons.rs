@@ -1619,12 +1619,24 @@ async fn a_budgeted_request_reaches_the_other_daemon_and_binds_the_retry_key() {
             .contains("advisory, no bound")
     );
     completed(pair.alice.call::<ops::RequestSubmit>(&input).await);
-    input.budget_claim.as_mut().unwrap().amount = 14;
-    assert!(matches!(
-        pair.alice.call::<ops::RequestSubmit>(&input).await.reply,
-        Reply::Reported {
-            outcome: Outcome::CasConflict,
-            ..
-        }
-    ));
+    for changed in [
+        Some(RequestBudget {
+            ledger: "42".repeat(16),
+            amount: 14,
+        }),
+        Some(RequestBudget {
+            ledger: "43".repeat(16),
+            amount: 15,
+        }),
+        None,
+    ] {
+        input.budget_claim = changed;
+        assert!(matches!(
+            pair.alice.call::<ops::RequestSubmit>(&input).await.reply,
+            Reply::Reported {
+                outcome: Outcome::CasConflict,
+                ..
+            }
+        ));
+    }
 }

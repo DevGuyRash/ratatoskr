@@ -57,12 +57,7 @@ pub(super) async fn dispatch(
                 input.wake,
                 &input.targets,
             );
-            let intent = if let Some(claim) = &input.budget_claim {
-                super::message::intent_digest(
-                    operation,
-                    &(fields, input.independently_reproducible_evidence, claim),
-                )?
-            } else if input.independently_reproducible_evidence {
+            let intent = if input.independently_reproducible_evidence {
                 super::message::intent_digest(
                     operation,
                     &(fields, "independently-reproducible-evidence"),
@@ -70,6 +65,11 @@ pub(super) async fn dispatch(
             } else {
                 // Existing clients and persisted retry keys retain their original intent.
                 super::message::intent_digest(operation, &fields)?
+            };
+            // Bind the debit to the complete routing intent, before looking up a prior send.
+            let intent = match &input.budget_claim {
+                Some(claim) => super::message::intent_digest(operation, &(intent, claim))?,
+                None => intent,
             };
             let previous = endpoint
                 .endpoint()
