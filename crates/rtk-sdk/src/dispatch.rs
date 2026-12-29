@@ -937,6 +937,8 @@ const ROLE_CHARGES: &str = "wake-role-charges";
 #[derive(Serialize, Deserialize)]
 struct Charges {
     window: rtk_wake::DispatchWindow,
+    #[serde(default)]
+    signed: Option<rtk_types::DurationMs>,
     pending: u64,
 }
 
@@ -958,17 +960,15 @@ pub(crate) fn realign_windows(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<()>
             .tx
             .last::<Charges>(ROLE_CHARGES, &sender_key(record.space, sender))?
         {
-            let end = charges.window.end();
-            if ctx.now < end {
-                charges.window.realign(
-                    ctx.now,
-                    crate::authority::wake_limits(&record.policy, sender, ctx.now).window(),
-                );
+            let duration = crate::authority::wake_limits(&record.policy, sender, ctx.now).window();
+            // Unrelated edits must not undo an extension from the broker.
+            if charges.signed != Some(duration) {
+                charges.window.realign(ctx.now, duration);
+                charges.signed = Some(duration);
+                ctx.tx.put(ROLE_CHARGES, &key, &charges)?;
             }
             if charges.pending == 0 && ctx.now >= charges.window.end() {
                 ctx.tx.delete(ROLE_CHARGES, &key)?;
-            } else if end != charges.window.end() {
-                ctx.tx.put(ROLE_CHARGES, &key, &charges)?;
             }
         }
     }
@@ -989,23 +989,21 @@ pub(crate) fn register_window(
     };
     let tx = ctx.tx;
     let prior = tx.last::<Charges>(ROLE_CHARGES, &sender_key(entry.message.space, entry.sender))?;
-    let signed = crate::authority::wake_limits(&record.policy, entry.sender, at);
+    let signed = crate::authority::wake_limits(&record.policy, entry.sender, at).window();
     // Check the broker's statement, then hold it to at least the signed
     // role duration, including before the new policy reaches the sequencer.
     if at < start || at >= start.saturating_add(duration) {
         return Ok(());
     }
-    let duration = duration.max(signed.window());
-    let mut previous = prior.as_ref().map(|(_, c)| c.window);
-    if let Some(window) = &mut previous {
-        window.realign(at, duration);
-        if start < window.start() || (start < window.end() && start != window.start()) {
-            return Ok(());
-        }
-    }
-    let Some(window) =
-        rtk_wake::DispatchWindow::select(at, start, duration, previous.filter(|w| w.end() > start))
-    else {
+    let previous = prior.as_ref().map(|(_, c)| c.window);
+    // Anchor the signed minimum once. Starting it afresh on every shorter
+    // broker interval would turn a fixed limit into a sliding one.
+    let duration = if previous.is_some_and(|w| start < w.end()) {
+        duration
+    } else {
+        duration.max(signed)
+    };
+    let Some(window) = rtk_wake::DispatchWindow::select(at, start, duration, previous) else {
         return Ok(());
     };
     let mut pending = 0;
@@ -1022,6 +1020,7 @@ pub(crate) fn register_window(
         &window_key(entry, window.start()),
         &Charges {
             window,
+            signed: Some(signed),
             pending: pending.saturating_add(1),
         },
     )

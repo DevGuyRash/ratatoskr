@@ -534,8 +534,8 @@ pub struct DispatchWindow {
 }
 
 impl DispatchWindow {
-    /// The driver supplies the first saved interval ending after this start.
-    /// Since saved intervals are disjoint, only that one can overlap.
+    /// Reconcile an incoming interval with the saved one. Overlap preserves
+    /// the local origin and charges, and can only extend the end.
     pub fn select(
         at: Timestamp,
         start: Timestamp,
@@ -547,9 +547,10 @@ impl DispatchWindow {
             return None;
         }
         match next {
-            Some(prior) if prior.start < end => {
-                (prior.start == start && prior.end == end).then_some(prior)
-            }
+            Some(prior) if prior.start < end && start < prior.end => Some(Self {
+                end: prior.end.max(end),
+                ..prior
+            }),
             _ => Some(Self {
                 start,
                 end,

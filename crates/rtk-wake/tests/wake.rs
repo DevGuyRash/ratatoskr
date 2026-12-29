@@ -912,6 +912,9 @@ fn role_charges_follow_nonoverlapping_grant_windows_even_out_of_order() {
     let earlier = interval(1, 0, Some(later)).unwrap();
     assert_eq!(earlier.end(), time(30_000));
     assert_eq!(interval(34_000, 30_000, Some(later)), Some(later));
-    assert!(interval(34_000, 31_000, Some(later)).is_none());
+    let extended = interval(34_000, 31_000, Some(later)).unwrap();
+    assert_eq!(extended.start(), later.start());
+    assert_eq!(extended.end(), time(61_000));
+    assert_eq!(interval(35_000, 30_000, Some(extended)), Some(extended));
     assert!(interval(34_000, 0, None).is_none());
 }
