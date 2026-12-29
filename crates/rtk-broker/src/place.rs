@@ -305,7 +305,7 @@ pub(crate) fn progress_error(
     at(
         path,
         format!(
-            "{error}. Check free space and quota. Restore private access for the broker user or repair the counters. If they are lost, set only the damaged counter folder aside before declaring a restore. {}",
+            "{error}. Check free space, quota and private access for the broker user. Check and repair the counters before retrying. Only if the counters are lost, set the damaged counter folder aside and declare a restore. {}",
             advice(directory)
         ),
     )

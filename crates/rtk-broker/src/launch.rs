@@ -664,10 +664,15 @@ async fn open_sqlite<T>(
         }
     }
     let store = open(&path).map_err(|error| {
-        if config.state.embedded && matches!(error, rtk_store::StoreError::Backend(_)) {
-            place::progress_error(&config.state.dir, &path, error)
-        } else {
-            BrokerError::from(error)
+        match error {
+            rtk_store::StoreError::Progress { path, reason } => {
+                place::progress_error(&config.state.dir, &path, reason)
+            }
+            rtk_store::StoreError::Backend(_) if config.state.embedded => BrokerError::Config(format!(
+                "cannot open SQLite database {}: {error}. Check free space, quota, permissions and database integrity before retrying.",
+                path.display()
+            )),
+            other => BrokerError::from(other),
         }
     })?;
     drop(lock);

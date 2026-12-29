@@ -446,10 +446,10 @@ struct Progress {
 }
 
 fn record_error(path: &Path, error: StoreError) -> StoreError {
-    StoreError::Backend(format!(
-        "progress record {}: {error}. Check ownership, free space and quota, or repair the damaged record before retrying.",
-        path.display()
-    ))
+    StoreError::Progress {
+        path: path.to_owned(),
+        reason: error.to_string(),
+    }
 }
 
 impl Progress {

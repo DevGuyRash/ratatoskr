@@ -147,6 +147,12 @@ pub enum StoreError {
     /// A bounded configuration was rejected.
     #[error("bound-violated:{parameter}")]
     BoundViolated { parameter: Param },
+    /// The separate SQLite progress record could not be read or updated (§5.1).
+    #[error("progress record {}: {reason}. Check ownership, free space and quota, or repair the damaged record before retrying.", path.display())]
+    Progress {
+        path: std::path::PathBuf,
+        reason: String,
+    },
     /// A backend returned a non-protocol error. Its text is for diagnostics only.
     #[error("storage backend error: {0}")]
     Backend(String),
@@ -173,7 +179,9 @@ impl HasOutcome for StoreError {
             Self::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
             },
-            Self::Invalid(_) | Self::Forged(_) | Self::Backend(_) => Outcome::Failed,
+            Self::Invalid(_) | Self::Forged(_) | Self::Backend(_) | Self::Progress { .. } => {
+                Outcome::Failed
+            }
         }
     }
 
