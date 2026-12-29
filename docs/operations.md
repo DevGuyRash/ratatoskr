@@ -140,6 +140,8 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**. Write it down with the principal and keep them apart from the computer. Type `CONFIRM` and the short prompt code to finish. Until you confirm, run the same command again after an interruption. The first display needs the server to record the code. After that, you can repeat the display and confirm offline even if you already deleted the invitation. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
+A controller widening a rule must name the current manifest version, even after an automatic renewal. On `cas-conflict`, read `rtk consent ls` again and review and sign the change against the new version.
+
 A tighter rule applies before the next dispatch, even if the daemon has prepared the briefing. New permissions for requests, secrets and notifications take effect after the device sequences an empty marker in each space. A request that arrived at the server earlier still faces the earlier rules even if you were offline. The marker carries no rules.
 
 ### Stop sending when a space changes

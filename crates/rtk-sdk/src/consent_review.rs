@@ -193,16 +193,17 @@ fn decision(ctx: &Ctx<'_>, held: &ConsentManifest) -> Result<Decision> {
         }))
 }
 
-/// The version a loosening or replacement a controller signed becomes here. It names the version
-/// it was made from, which has to be the one in force, or one that says the same with other ends:
-/// renewing an allowance must not void what a controller decided meanwhile. Where nobody decided
-/// anything yet, which is so on a device linked later, it applies whatever it was made from.
+/// A controller can only widen the exact version it signed against. Keep
+/// a withdrawal pending across expiry-only renewals if it still only narrows.
 pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<ConsentManifest> {
     if signed.principal != ctx.principal()? {
         return Err(Outcome::CasConflict.into());
     }
     bounded(ctx, signed, ctx.now)?;
-    let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
+    let Some(mut held) = crate::ops::consent_config(ctx.tx)?.0 else {
+        if signed.base_version.unwrap_or(0) != 0 || signed.version != 1 {
+            return Err(Outcome::CasConflict.into());
+        }
         return Ok(signed.clone());
     };
     let decision = decision(ctx, &held)?;
@@ -213,11 +214,23 @@ pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<Con
     if !applies {
         return Err(Outcome::CasConflict.into());
     }
-    let mut next = signed.clone();
-    if next.base_version != Some(held.version) || next.version <= held.version {
-        next.base_version = Some(held.version);
-        next.version = next.version.max(held.version.saturating_add(1));
+    if signed.base_version == Some(held.version) {
+        if signed.version <= held.version {
+            return Err(Outcome::CasConflict.into());
+        }
+        return Ok(signed.clone());
     }
+    let mut next = signed.clone();
+    next.base_version = Some(held.version);
+    next.version = held.version.checked_add(1).ok_or(Outcome::CasConflict)?;
+    // Removing contact permission returns to ask or deny. An intervening
+    // renewal cannot keep strangers admitted against the controller's will.
+    held.rules.retain(|r| {
+        r.action() != rtk_proto::ConsentAction::Contact
+            || r.decision() != ConsentDecision::Allow
+            || next.rules.iter().any(|n| n.action() == r.action())
+    });
+    rtk_policy::validate_narrowing(&held, &next).map_err(|_| Outcome::CasConflict)?;
     Ok(next)
 }
 
