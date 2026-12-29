@@ -3,7 +3,7 @@
 use crate::endpoint::Ctx;
 use crate::{Endpoint, Result, SdkError};
 use rtk_crypto::{KeyClass, StatementClass};
-use rtk_proto::{PublicHeader, Signed, Statement};
+use rtk_proto::{Signed, Statement};
 use rtk_types::{Generation, Outcome, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +66,17 @@ impl Endpoint {
 pub(crate) fn admit_claim(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,
-    thread: rtk_types::ThreadId,
-    claim: &rtk_proto::BudgetClaim,
+    meta: &crate::outbox::SendMeta,
 ) -> Result<()> {
+    let Some(claim) = &meta.budget_claim else {
+        if meta.kind == rtk_types::Kind::Request
+            && record.policy.policy.swarm_budget.is_some()
+            && !to_itself(&meta.audience, Some(ctx.principal()?))
+        {
+            return Err(Outcome::BudgetDenied.into());
+        }
+        return Ok(());
+    };
     if claim.amount == 0 {
         return Err(Outcome::BudgetDenied.into());
     }
@@ -81,7 +89,7 @@ pub(crate) fn admit_claim(
         record,
         ctx.principal()?,
         Some(ctx.inner.device),
-        Some(thread),
+        Some(meta.thread),
         &claim.ledger,
     )
 }
@@ -127,7 +135,11 @@ pub(crate) fn check(
         // The budgets of a `swarm` bound the work members ask of each other (§6.15). A request
         // whose sender alone is its audience asks nobody: it journals an act of the sender's own,
         // such as the use of a secret, which its own budget and rate bound.
-        return if record.policy.policy.swarm_budget.is_none() || to_itself(ctx, header)? {
+        return if record.policy.policy.swarm_budget.is_none()
+            || to_itself(
+                &header.audience,
+                crate::facts::principal_of(ctx.tx, header.sender_device)?,
+            ) {
             Ok(())
         } else {
             Err(Outcome::BudgetDenied.into())
@@ -168,12 +180,9 @@ pub(crate) fn check(
     Ok(())
 }
 
-fn to_itself(ctx: &Ctx<'_>, header: &PublicHeader) -> Result<bool> {
-    let rtk_proto::Audience::Principals(audience) = &header.audience else {
-        return Ok(false);
-    };
-    let sender = crate::facts::principal_of(ctx.tx, header.sender_device)?;
-    Ok(audience.len() == 1 && audience.first().copied() == sender)
+fn to_itself(audience: &rtk_proto::Audience, sender: Option<rtk_types::PrincipalId>) -> bool {
+    matches!(audience, rtk_proto::Audience::Principals(only)
+        if only.len() == 1 && only.first().copied() == sender)
 }
 
 /// The native sequencer commits the debit and message together. Its delivery signature

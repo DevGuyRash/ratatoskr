@@ -1121,9 +1121,6 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     crate::mention::prepare(ctx, &mut compose)?;
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
-    if let Some(claim) = &compose.budget_claim {
-        crate::budget::admit_claim(ctx, &record, compose.thread, claim)?;
-    }
     check_mechanisms(ctx, &record, &compose.payload, &compose.refs)?;
     crate::egress::check_send(ctx, compose.space, &compose.payload)?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
@@ -1375,6 +1372,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         effect_class,
         capability_ref: delegated_capability.or(capability),
     };
+    crate::budget::admit_claim(ctx, &record, &meta)?;
     let entry = OutboxEntry {
         id,
         space: compose.space,
@@ -1567,15 +1565,7 @@ fn held_by_pre_send(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
 /// error, the entry stays queued, and it is gated again when the fault is gone.
 fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     let record = space::load(ctx.tx, entry.space)?;
-    if let Some(claim) = &entry.meta.budget_claim
-        && verdict(crate::budget::admit_claim(
-            ctx,
-            &record,
-            entry.meta.thread,
-            claim,
-        ))?
-        .is_err()
-    {
+    if verdict(crate::budget::admit_claim(ctx, &record, &entry.meta))?.is_err() {
         return Ok(SendGate::Refused);
     }
     if verdict(crate::delegate::recheck_queued(ctx, &record, entry))?.is_err() {
