@@ -2614,10 +2614,15 @@ where
                 .unwrap();
             }
         }
-        // A reconciler's resolution verifies under its device key in the space's evidence
-        // state; the real broker records it once it authorizes the named reconciler.
-        if let EvidenceEvent::Reconciliation(record) = &append.event
-            && let Some(key) = self.device_key(record.statement.reconciler)
+        let signer = match &append.event {
+            EvidenceEvent::Reconciliation(record) => Some(record.statement.reconciler),
+            EvidenceEvent::Attempt(a) if a.standalone_disclosure() => {
+                Some(a.record().statement.executor)
+            }
+            _ => None,
+        };
+        if let Some(device) = signer
+            && let Some(key) = self.device_key(device)
         {
             let registered = async {
                 let mut tx = self
@@ -2629,11 +2634,8 @@ where
                         Some(self.lease()),
                     )
                     .await?;
-                tx.put(
-                    rtk_store::device_key_id(record.statement.reconciler),
-                    key.to_bytes().to_vec(),
-                )
-                .await?;
+                tx.put(rtk_store::device_key_id(device), key.to_bytes().to_vec())
+                    .await?;
                 tx.commit().await
             }
             .await;

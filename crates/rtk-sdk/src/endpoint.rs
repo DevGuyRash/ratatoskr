@@ -141,6 +141,8 @@ pub(crate) struct Inner {
     pub effect_locks: crate::effect::EffectLocks,
     /// One complete evidence replay per space, shared by every endpoint client.
     pub evidence_locks: crate::evidence::ReplayLocks,
+    /// Current broker session, without keeping its driver alive.
+    pub disclosure_session: Mutex<Option<crate::client::DisclosureSession>>,
     /// One speculative MLS application opening at a time per group.
     pub openings: SharedLocks<SpaceId>,
     #[cfg(feature = "test-support")]
@@ -249,6 +251,7 @@ pub(crate) struct Ctx<'a> {
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
     pub opening: Option<crate::opening::Opening>,
+    pub disclosures: crate::derivation::Disclosures,
 }
 
 impl Ctx<'_> {
@@ -751,6 +754,7 @@ impl Endpoint {
                 member_maintenance: Default::default(),
                 outbound_policy_locks: Default::default(),
                 admission_locks: Default::default(),
+                disclosure_session: Default::default(),
                 wake: Mutex::new(crate::dispatch::WakeRuntime::new(config.wake)),
                 told_public: Default::default(),
                 quorum: Default::default(),
@@ -1244,6 +1248,7 @@ impl Inner {
                 repairing: std::cell::Cell::default(),
                 waiting: std::cell::Cell::default(),
                 opening: None,
+                disclosures: Default::default(),
             };
             if ctx.preview.is_some() {
                 return apply(&mut ctx);

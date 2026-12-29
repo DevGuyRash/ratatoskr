@@ -1181,7 +1181,7 @@ impl Endpoint {
         id: CallId,
         operator: OperatingParty,
     ) -> Result<()> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             ready(ctx, space)?;
             space::require_sendable(&space::load(ctx.tx, space)?)?;
             require_released(ctx, space)?;
@@ -1237,7 +1237,7 @@ impl Endpoint {
         command: CallCommand,
         wake: Wake,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             ready(ctx, space)?;
             space::require_sendable(&space::load(ctx.tx, space)?)?;
             if !command.without_content() {

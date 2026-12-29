@@ -4198,6 +4198,25 @@ pub(crate) fn receive_disclosure(
     sender: rtk_types::PrincipalId,
     bytes: &[u8],
 ) -> Result<()> {
+    // A standalone disclosure has no request whose claim can authenticate
+    // a separate attempt control. Verify the pair before recording either half.
+    if let Ok(event) = rtk_codec::from_slice::<rtk_proto::AttemptEvent>(bytes) {
+        let intent = event.disclosure().ok_or(Outcome::Malformed)?;
+        if !event.standalone_disclosure()
+            || intent.statement.space != space
+            || intent.statement.time > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        crate::facts::sent(ctx, sender, intent.statement.actor, intent)?;
+        crate::facts::sent(ctx, sender, intent.statement.actor, event.record())?;
+        record_disclosure(ctx, intent)?;
+        return crate::label_state::record_event(
+            ctx,
+            space,
+            &EvidenceEvent::Attempt(Box::new(event)),
+        );
+    }
     let intent: Signed<DisclosureIntent> = rtk_codec::from_slice(bytes)?;
     if intent.statement.space != space
         || intent.statement.time > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
