@@ -132,7 +132,7 @@ async fn create_when_led(client: &mut Client, create: &SpaceCreate, expect: &str
 }
 
 /// A device has only HTTPS to one broker. Only another broker has the
-/// operator's authenticated session and the log entry for its principal.
+/// operator's authenticated session. Both nodes serve the same log.
 async fn enrollment(env: Env) {
     use rtk_broker::wire::{EnrollmentAnswer, EnrollmentExchange, EnrollmentPage, EnrollmentPost};
 

@@ -6,7 +6,9 @@ mod common;
 mod support;
 
 use common::{peers::PeerCa, *};
-use rtk_broker::wire::{KtPublication, KtPublish, KtPublished};
+use rtk_broker::wire::{
+    AuthorityAck, KtCurrent, KtPublication, KtPublish, KtPublished, KtRead, MemberRevoke,
+};
 use rtk_kt::{CheckpointNote, KtEntry};
 use rtk_types::Outcome;
 use serde_json::Value;
@@ -22,6 +24,7 @@ on_both! {
     operator_continues_at_b_when_a_stops => takeover;
     removal_at_a_closes_b => remove;
     replaced_key_at_a_stops_working_at_b => rotate;
+    expulsion_at_a_reaches_live_and_returning_nodes => expel;
 }
 
 struct Node {
@@ -280,10 +283,14 @@ async fn change(env: Env, rotate: bool) {
     let mut entry = kt_entry_of(device.principal, &device.credential, &[&device.certificate]);
     let first = publish(&env, &mut operator, entry.clone(), None).await;
     let old = a.checkpoint(&env).await;
-    Client::connect(b.process.addr, &env.ca, &device)
-        .await
-        .close()
-        .await;
+    let mut active = Client::connect(b.process.addr, &env.ca, &device).await;
+    let read = KtRead {
+        principal: device.principal,
+    };
+    assert_eq!(
+        active.call(&read).await.open::<KtCurrent>().unwrap().entry,
+        Some(entry.clone())
+    );
     let mut replacement = device.clone();
     entry.devices.clear();
     if rotate {
@@ -299,6 +306,10 @@ async fn change(env: Env, rotate: bool) {
             .push(replacement.certificate.statement.clone());
     }
     publish(&env, &mut operator, entry, Some(first.entry)).await;
+    if let Some(reply) = active.try_call(&read).await {
+        assert_eq!(refused(&reply), Outcome::NotAdmitted);
+    }
+    active.close().await;
     assert_eq!(
         Client::establish(b.process.addr, &env.ca, &device, Binding::Exporter)
             .await
@@ -327,6 +338,65 @@ async fn change(env: Env, rotate: bool) {
         .await;
     assert_eq!(proof.status, 200);
     rtk_kt::verify_consistency(old.head(), current.head(), &proof.body).unwrap();
+    operator.close().await;
+    for node in [a, b, c] {
+        node.process.stop().await;
+    }
+}
+
+async fn expel(env: Env) {
+    let [a, b, c] = cluster(&env, None).await;
+    let mut operator = Client::connect(a.process.addr, &env.ca, &env.org.identity()).await;
+    let member = env.org.identity();
+    let principal = member.principal;
+    publish(
+        &env,
+        &mut operator,
+        kt_entry_of(principal, &member.credential, &[&member.certificate]),
+        None,
+    )
+    .await;
+    let mut live = Client::connect(b.process.addr, &env.ca, &member).await;
+    let before = c.checkpoint(&env).await;
+    c.process.stop().await;
+    let expulsion = MemberRevoke {
+        access: env.org.authority_access(principal, now()),
+        credential: member.credential.clone(),
+        expulsion: env.org.sign_as_authority(rtk_identity::Expulsion {
+            principal,
+            org: env.org.id,
+            at: now(),
+            device: None,
+        }),
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        match open_or_refusal::<AuthorityAck>(&operator.call(&expulsion).await) {
+            Ok(_) => break,
+            Err(error) => assert_eq!(error, Outcome::Fenced),
+        }
+        assert!(tokio::time::Instant::now() < deadline, "new leader");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        live.ended(WAIT).await.is_some(),
+        "idle session was not closed"
+    );
+    let c = Node {
+        process: Process::spawn(&c.dir.join("broker.toml"), None, false).await,
+        dir: c.dir,
+    };
+    let after = c.checkpoint(&env).await;
+    assert!(after.head().size > before.head().size);
+    assert_eq!(b.checkpoint(&env).await.head(), after.head());
+    for node in [&b, &c] {
+        assert_eq!(
+            Client::establish(node.process.addr, &env.ca, &member, Binding::Exporter)
+                .await
+                .err(),
+            Some(Outcome::NotAdmitted)
+        );
+    }
     operator.close().await;
     for node in [a, b, c] {
         node.process.stop().await;
