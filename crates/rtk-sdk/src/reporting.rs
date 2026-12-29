@@ -94,7 +94,21 @@ impl crate::SpacePolicy {
     }
 }
 /// What the space's label says about reporting (§9.4: a space that disables it says so).
-pub(crate) fn label_line(policy: &crate::SpacePolicy) -> String {
+impl crate::SpacePolicy {
+    /// The current moderation model and costs of reporting (§9.4, §12.7).
+    pub fn reporting_label(&self) -> String {
+        let line = label_line(self);
+        if self.policy.confidentiality == rtk_types::Confidentiality::Sealed {
+            format!(
+                "{line} Sealed-space moderation through member reports provides {}.",
+                rtk_policy::SEALED_MODERATION
+            )
+        } else {
+            line
+        }
+    }
+}
+fn label_line(policy: &crate::SpacePolicy) -> String {
     use rtk_labels::{ReportingMode, reporting_label};
     let r = match policy.reporting() {
         Reporting::Off => {

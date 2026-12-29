@@ -227,7 +227,7 @@ const MAP: [EnforcementMapRow; 35] = [
         rule: "sealed-space content moderation",
         where_enforced: "member reports",
         needs_plaintext: true,
-        label: "accountability only",
+        label: SEALED_MODERATION,
         assurance: Assurance::EnforcedConditional,
     },
     EnforcementMapRow {
@@ -438,3 +438,6 @@ impl EnforcementReport {
         }
     }
 }
+
+/// Member reporting in a sealed space (§12.7, row 24).
+pub const SEALED_MODERATION: &str = "accountability only";

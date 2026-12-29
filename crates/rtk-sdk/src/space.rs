@@ -2991,10 +2991,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
             (label.label, label_text)
         }
     };
-    let mut label_text = format!(
-        "{label_text}\n{}",
-        crate::reporting::label_line(&record.policy)
-    );
+    let mut label_text = format!("{label_text}\n{}", record.policy.reporting_label());
     for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
         label_text.push('\n');
         label_text.push_str(&line);

@@ -459,7 +459,11 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
                 .contains(&format!("Members can report messages to {}", bob.principal)),
             "{label}"
         );
-        for warning in ["non-deniable to the moderator", "cannot reverse", "accountability only"] {
+        for warning in [
+            "non-deniable to the moderator",
+            "cannot reverse",
+            "accountability only",
+        ] {
             assert!(label.as_str().unwrap().contains(warning), "{label}");
         }
     }

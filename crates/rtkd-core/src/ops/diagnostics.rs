@@ -1350,6 +1350,13 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                detail["current_reporting"] = Value::String(
+                    endpoint
+                        .managed_policy(message.space)
+                        .await
+                        .map_err(domain)?
+                        .reporting_label(),
+                );
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
