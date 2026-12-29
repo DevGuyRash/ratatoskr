@@ -1798,6 +1798,23 @@ async fn a_path_limit_cannot_be_left() {
     client.ready().await.unwrap();
     assert_ne!(client.send_request(rerouted).await.unwrap().status(), 200);
     assert_eq!(
+        session.emitted.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the allowed path reached the gate for journaling"
+    );
+    assert!(
+        custodian
+            .ledger(p.handle, 0)
+            .await
+            .unwrap()
+            .iter()
+            .any(
+                |e| matches!(e.statement.outcome, Some(Outcome::SecretUseDenied { .. }))
+                    && e.statement.attempt.is_none()
+                    && e.statement.stamp.is_none()
+            )
+    );
+    assert_eq!(
         fake.seen().len(),
         1,
         "only the request within the limit left"
@@ -2401,6 +2418,13 @@ async fn a_typed_session_reaches_each_allowed_operation_of_its_adapter() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(created["outcome"], "created");
+    let (status, _) = session
+        .typed(
+            &json!({"use": create_order.name, "parameters": {"sku":"widget","quantity":1001}})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(status, 403);
     let (status, body) = session
         .typed(
             &json!({"use": "bound:acme-http:verify_key_prefix", "parameters": {"prefix": "ac"}})
@@ -2413,6 +2437,13 @@ async fn a_typed_session_reaches_each_allowed_operation_of_its_adapter() {
     );
     assert_eq!(session.emitted.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(fake.seen().len(), 2);
+    let entries = custodian.ledger(p.handle, 0).await.unwrap();
+    for name in ["unknown-use", create_order.name.as_str()] {
+        assert!(entries.iter().any(|e| e.statement.use_name == name
+            && matches!(e.statement.outcome, Some(Outcome::SecretUseDenied { .. }))
+            && e.statement.attempt.is_none()
+            && e.statement.stamp.is_none()));
+    }
 }
 
 /// R4 for typed uses (§7.11 Tier L, "Using a secret"): a typed use of a Tier L credential is
