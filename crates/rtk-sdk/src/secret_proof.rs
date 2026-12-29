@@ -657,24 +657,25 @@ fn carried(ctx: &mut Ctx<'_>) -> Result<(Loads, Option<Outcome>)> {
 fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
     let mut sent = Vec::new();
     for ((space, maker), load) in carried(ctx)?.0 {
-        if maker == ctx.inner.device {
-            carrying(ctx, space, (load.principal, maker), load.subjects)?;
-            continue;
-        }
-        let key = carrier_key(space, maker);
-        if let Some(told) = ctx.tx.get::<Told>(TOLD, &key)? {
-            let state = outbox::load(ctx.tx, told.sent)?.map(|entry| entry.state);
-            let again = if load.low { RENEWED } else { CARRYING_REPEATED };
-            let waits = matches!(
-                state,
-                Some(EntryState::Queued | EntryState::Prepared { .. })
-            );
-            if load.subjects.is_subset(&told.subjects) && (waits || within(ctx, told.at, again)) {
-                continue;
-            }
-        }
-        let word = Word::Carrying(load.subjects.clone());
         let id = apart(ctx, |ctx| {
+            if maker == ctx.inner.device {
+                carrying(ctx, space, (load.principal, maker), load.subjects)?;
+                return Ok(None);
+            }
+            let key = carrier_key(space, maker);
+            if let Some(told) = ctx.tx.get::<Told>(TOLD, &key)? {
+                let state = outbox::load(ctx.tx, told.sent)?.map(|entry| entry.state);
+                let again = if load.low { RENEWED } else { CARRYING_REPEATED };
+                let waits = matches!(
+                    state,
+                    Some(EntryState::Queued | EntryState::Prepared { .. })
+                );
+                if load.subjects.is_subset(&told.subjects) && (waits || within(ctx, told.at, again))
+                {
+                    return Ok(None);
+                }
+            }
+            let word = Word::Carrying(load.subjects.clone());
             let id = queue(ctx, space, [load.principal].into(), &word)?;
             let told = Told {
                 at: ctx.clock,
@@ -682,9 +683,9 @@ fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
                 sent: id,
             };
             ctx.tx.put(TOLD, &key, &told)?;
-            Ok(id)
+            Ok(Some(id))
         })?;
-        sent.extend(id);
+        sent.extend(id.flatten());
     }
     Ok(sent)
 }
