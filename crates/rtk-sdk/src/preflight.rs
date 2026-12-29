@@ -32,7 +32,36 @@ pub struct SendPreviewInput {
     pub quote: Option<rtk_proto::Quote>,
 }
 
+fn policy_snapshot(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    info: &SpaceInfo,
+) -> Result<[u8; 32]> {
+    Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        &record.policy,
+        ctx.now,
+        info.epoch,
+        info.cursor,
+    ))?))
+}
+
 impl Endpoint {
+    /// The readable policy when a retry or an early refusal has no new delivery to evaluate.
+    pub async fn preflight_space_snapshot(
+        &self,
+        space: SpaceId,
+    ) -> Result<([u8; 32], rtk_types::ConfidentialityLabel)> {
+        self.inspect(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+                return Err(Outcome::NotVisible.into());
+            }
+            let info = crate::space::info(ctx, space)?;
+            Ok((policy_snapshot(ctx, &record, &info)?, info.label))
+        })
+        .await
+    }
+
     /// Source metadata is read without claiming a view, creating a disclosure, or exporting.
     pub async fn preflight_link_inputs(
         &self,
@@ -338,12 +367,7 @@ fn send_in(
                 .map(|destination| destination.name)
         })
         .collect();
-    let snapshot = rtk_crypto::sha256(&rtk_codec::to_vec(&(
-        &record.policy,
-        ctx.now,
-        info.epoch,
-        info.cursor,
-    ))?);
+    let snapshot = policy_snapshot(ctx, &record, &info)?;
     Ok((
         SendPreview {
             snapshot,

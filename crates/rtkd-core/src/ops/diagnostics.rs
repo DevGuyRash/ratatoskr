@@ -204,11 +204,42 @@ async fn evaluate_preflight(
     input: rtk_api::dto::PreflightRequest,
     context: &DispatchContext,
 ) -> Result<Value> {
-    if matches!(input.action, rtk_api::dto::PreflightAction::Send(_)) {
+    let space = preflight_space(&input.action);
+    let prediction = if matches!(input.action, rtk_api::dto::PreflightAction::Send(_)) {
         preflight_endpoint(operation, input, context).await
     } else {
         preflight_other(operation, input, context).await
+    };
+    // Idempotent retries and early admission refusals have no new delivery to evaluate.
+    // Never reopen an upload or return space metadata to someone without read authority.
+    let (Some(space), Err(error)) = (space, &prediction) else {
+        return prediction;
+    };
+    if !matches!(
+        error.outcome(),
+        Outcome::Unknown
+            | Outcome::PolicyDenied
+            | Outcome::CasConflict
+            | Outcome::CapabilityAbsent
+            | Outcome::CapabilityWithdrawn { .. }
+            | Outcome::TimedOut
+            | Outcome::UnsupportedForRecipient
+            | Outcome::DeclinedByRecipientPolicy
+    ) {
+        return prediction;
     }
+    let endpoint = context.endpoint()?;
+    let Ok((snapshot, label)) = endpoint.endpoint().preflight_space_snapshot(space).await else {
+        return prediction;
+    };
+    let mut result = local_preview(label, snapshot);
+    result.unknown.push("no new delivery evaluated".into());
+    reported_preview(
+        operation,
+        error.outcome(),
+        result,
+        error.reason().unwrap_or("action refused"),
+    )
 }
 
 /// Endpoint-owned preflight used by the daemon's local API driver.
@@ -226,12 +257,10 @@ async fn preflight_endpoint(
     };
     let runtime = context.endpoint()?;
     let replay = || {
-        crate::api::reported(
-            operation,
+        Err(Error::refused(
             Outcome::Unknown,
-            None,
-            Some("this retry reuses an existing submission. There is no new delivery to predict"),
-        )
+            "this retry reuses an existing submission. There is no new delivery to predict",
+        ))
     };
     let idempotency_key = send.idempotency_key;
     let super::message::Submission::New(draft) =
