@@ -576,28 +576,30 @@ async fn withdraw(config: &GatewayConfig, principal: PrincipalId) -> Value {
     result
 }
 
+/// A space of the maker's own, where it may make gifts and send them on.
+pub async fn source(pki: &sdk::Pki, maker: (&Member, &BrokerClient)) -> SpaceId {
+    let template = pki.template(rtk_policy::SpaceTemplate::Team);
+    let endpoint = &maker.0.endpoint;
+    let space = endpoint.create_space(template, rtk_sdk::SpaceKind::Group);
+    let space = space.await.unwrap();
+    endpoint.publish_space(maker.1, space).await.unwrap();
+    for right in ["secret:create", "secret:share"] {
+        super::group::allow(maker, space, maker.0.principal, right).await;
+    }
+    space
+}
+
 /// PRD §7.11 S1 carry. The gateway is not in the space where the gift was made. Its delegate uses
 /// it in the space that somebody carried it into, and goes on after the word it came with ran out.
 pub async fn carried(
     config: &GatewayConfig,
     (remote, destination): (&Remote, &Destination),
-    pki: &sdk::Pki,
     member: &Member,
     sender: (&Member, &BrokerClient),
-    space: SpaceId,
-    elsewhere: SpaceId,
+    (source, space, elsewhere): (SpaceId, SpaceId, SpaceId),
 ) -> (Vec<Canary>, Vec<Value>) {
     let mut answers = Vec::new();
     let (maker, client) = sender;
-    let template = pki.template(rtk_policy::SpaceTemplate::Team);
-    let source = maker
-        .endpoint
-        .create_space(template, rtk_sdk::SpaceKind::Group);
-    let source = source.await.unwrap();
-    maker.endpoint.publish_space(client, source).await.unwrap();
-    for right in ["secret:create", "secret:share"] {
-        super::group::allow(sender, source, maker.principal, right).await;
-    }
     let thread = maker.endpoint.space_info(space).await.unwrap().main_thread;
     let carry = async |id| {
         let made = seal(remote, destination, member, sender, (source, true), id, 2).await;

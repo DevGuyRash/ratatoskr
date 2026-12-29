@@ -708,6 +708,7 @@ async fn scenario(mut env: Env) {
     }
     group::allow_gifts(&member, &client, space, &sender).await;
     let elsewhere = group::space(&pki, &member, &client).await;
+    let made_in = gateway_use::source(&pki, (&sender, &sender_client)).await;
     client.close().await;
     let (destination, network_config) = gateway_use::Destination::start(&pki).await;
     let remote = Box::pin(remote::Remote::start(
@@ -2218,11 +2219,9 @@ async fn scenario(mut env: Env) {
     let carried = Box::pin(gateway_use::carried(
         &config,
         (&remote, &destination),
-        &pki,
         &member,
         (&sender, &sender_client),
-        space,
-        elsewhere,
+        (made_in, space, elsewhere),
     ))
     .await;
     let scan = Box::pin(gateway_use::journey(
