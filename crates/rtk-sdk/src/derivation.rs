@@ -411,6 +411,12 @@ fn repeats(ctx: &Ctx<'_>, projection: &rtk_policy::ConsentProjection) -> Result<
     Ok(queued == Some(projection.cg))
 }
 
+/// Whether `queued` only says a no again that is not lost any more: what came since shows that the members
+/// hold it, or that the controllers opened it later. It does not leave ([`send_check`]).
+fn needless(ctx: &Ctx<'_>, queued: &rtk_policy::ConsentProjection) -> Result<bool> {
+    Ok(repeats(ctx, queued)? && lost(ctx, queued.space)?.is_none())
+}
+
 /// The projection queued for `me` under the generation `cg` does not leave: it says nothing of them any more.
 fn forget_queued(ctx: &Ctx<'_>, space: SpaceId, me: PrincipalId, cg: u64) -> Result<()> {
     let key = rtk_codec::to_vec(&(space, me))?;
@@ -419,7 +425,6 @@ fn forget_queued(ctx: &Ctx<'_>, space: SpaceId, me: PrincipalId, cg: u64) -> Res
         for of in [CONSENT_QUEUED, WIDENING_QUEUED, OPT_INS_QUEUED] {
             ctx.tx.delete(of, &key)?;
         }
-        ctx.tx.delete(SAID_AGAIN, space.as_bytes())?;
     }
     Ok(())
 }
@@ -638,6 +643,9 @@ fn takes_back(next: &rtk_policy::ConsentProjection, last: &rtk_policy::ConsentPr
 /// `space`: somebody who says no is heard at once, whoever joined meanwhile.
 pub(crate) fn withdraws(ctx: &Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<bool> {
     let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(bytes)?;
+    if needless(ctx, &next)? {
+        return Ok(false);
+    }
     let Some(held) = last_published(ctx, space, ctx.principal()?)? else {
         return Ok(false);
     };
@@ -3102,8 +3110,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         // Written while this device was away, and withdrawn from another meanwhile. With the same
         // generation it goes out and loses the race for it, which its author is told.
         let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(body)?;
-        // Said again after one copy, and the next one showed that nothing was lost.
-        if repeats(ctx, &next)? && lost(ctx, next.space)?.is_none() {
+        if needless(ctx, &next)? {
             forget_queued(ctx, next.space, next.principal, next.cg)?;
             return Err(Outcome::PolicyDenied.into());
         }
