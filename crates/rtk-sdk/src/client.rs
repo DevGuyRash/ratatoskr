@@ -1389,6 +1389,7 @@ async fn drive<C: Connector>(
 pub(crate) struct Session<T: FrameTransport> {
     transport: T,
     key: SigningKey,
+    pool: Arc<rtk_crypto::ComputePool>,
     session: SessionId,
     batch: u64,
     corr: u64,
@@ -1411,8 +1412,12 @@ impl<T: FrameTransport> Session<T> {
             batch: self.batch,
             frames,
         };
-        let signed = Signed::sign(batch, &self.key)?;
-        self.transport.send(SessionBatch::wrap(&signed)?).await?;
+        let key = self.key.clone();
+        let frame = self
+            .pool
+            .submit(move || SessionBatch::wrap(&Signed::sign(batch, &key)?))?
+            .await??;
+        self.transport.send(frame).await?;
         Ok(())
     }
 }
@@ -1557,9 +1562,19 @@ async fn handshake<T: FrameTransport>(
     };
     transport.send(Frame::wrap(0, &hello)?).await?;
     let frame = recv_within(&mut transport, HANDSHAKE_DEADLINE).await?;
-    let challenge: Signed<BrokerChallenge> = frame.open()?;
-    let statement = challenge.verify(&endpoint.inner.trust.broker)?.clone();
-    statement.check(&hello)?;
+    let broker = endpoint.inner.trust.broker;
+    let (statement, transcript) = endpoint
+        .pool
+        .submit(move || -> Result<_> {
+            let challenge: Signed<BrokerChallenge> = frame.open()?;
+            let statement = challenge.verify(&broker)?;
+            statement.check(&hello)?;
+            Ok((
+                statement.clone(),
+                rtk_proto::transcript(&hello, &challenge)?,
+            ))
+        })?
+        .await??;
     // Check the authenticated selection before signing it or sending credentials.
     if !proof.required.is_empty()
         && let Err(error) = endpoint.require_mechanisms(proof.required.to_vec()).await
@@ -1590,11 +1605,14 @@ async fn handshake<T: FrameTransport>(
         device: endpoint.device(),
         session: statement.session,
         session_key: key.verifying_key(),
-        transcript: rtk_proto::transcript(&hello, &challenge)?,
+        transcript,
         tls_exporter: exporter,
         expires: endpoint.now().saturating_add(SESSION_LIFETIME),
     };
-    let proof = Signed::sign(proof, keys.signing())?;
+    let proof = endpoint
+        .pool
+        .submit(move || Signed::sign(proof, keys.signing()))?
+        .await??;
     crate::https::prove(
         endpoint,
         &key,
@@ -1624,6 +1642,7 @@ async fn handshake<T: FrameTransport>(
     Ok(Ok(Session {
         transport,
         key,
+        pool: endpoint.pool.clone(),
         session: statement.session,
         batch: 0,
         corr: 0,
@@ -2752,10 +2771,14 @@ async fn handle_frame(
         if let Some(admission) = inflight.sends.remove(&frame.corr) {
             let id = admission.id;
             let space = accepted.annotation.statement.space;
-            let broker = endpoint
-                .run(move |ctx| crate::sequencer::key(ctx, space))
+            endpoint
+                .run(move |ctx| {
+                    accepted
+                        .receipt
+                        .verify(&crate::sequencer::key(ctx, space)?)?;
+                    Ok(())
+                })
                 .await?;
-            accepted.receipt.verify(&broker)?;
             let (annotation, wake) = (accepted.annotation, accepted.wake);
             let at = (annotation.statement.space, annotation.statement.seq);
             let taken = match endpoint
