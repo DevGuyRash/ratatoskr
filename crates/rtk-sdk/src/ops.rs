@@ -520,6 +520,18 @@ pub(crate) fn apply_sequenced(
     {
         return Ok(Some(Outcome::HeaderMismatch));
     }
+    // Only cache a structural count proved here. An author's higher claim
+    // applies to that reply alone and cannot certify the ancestry of another.
+    if let Some(parent) = body.reply_to {
+        let depth = derived_depth(ctx.tx, 0, Some(parent))?;
+        if depth.verified {
+            ctx.tx.put(
+                VERIFIED_DEPTH,
+                &seq_key(message.space, message.seq),
+                &depth.depth,
+            )?;
+        }
+    }
     crate::mention::track(ctx.tx, record.space, header.statement.thread, sender)?;
     crate::derivation::record(ctx, message, sender, body)?;
     if own && !history_only {
@@ -1367,11 +1379,23 @@ pub(crate) fn reply_meta(tx: &Tx<'_>, reply: MessageRef, body: &SealedBody) -> R
     })
 }
 
+pub(crate) const VERIFIED_DEPTH: &str = "reply-verified-depth";
+
 fn derived_depth(
     tx: &Tx<'_>,
     claimed: u32,
     parent: Option<MessageRef>,
 ) -> Result<rtk_wake::ReplyDepth> {
+    if let Some(target) = parent
+        && let Some(depth) = tx.get::<u32>(VERIFIED_DEPTH, &seq_key(target.space, target.seq))?
+        && receive::message(tx, target.space, target.seq)?
+            .is_some_and(|held| held.reference() == target && held.has_content())
+    {
+        return Ok(rtk_wake::ReplyDepth {
+            depth: claimed.max(depth.saturating_add(1)),
+            verified: true,
+        });
+    }
     rtk_wake::reply_depth(claimed, parent, |target| {
         let Some(held) = receive::message(tx, target.space, target.seq)? else {
             return Ok(None);

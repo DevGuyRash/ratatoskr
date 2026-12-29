@@ -130,6 +130,7 @@ pub(crate) fn derived(
     }
     tx.delete(kind::NOTICE, &key)?;
     tx.delete(kind::TOOK_EFFECT, &key)?;
+    tx.delete(crate::ops::VERIFIED_DEPTH, &key)?;
     tx.delete_prefix(kind::MENTION_RESULT, &key)?;
     tx.delete_prefix(kind::REACTION, &key)?;
     if let Some(rtk_proto::Payload::Reaction(reaction)) = body.map(|b| &b.payload) {
