@@ -418,7 +418,11 @@ impl Worker {
     }
     /// A forwarder for one call: somebody else's, if the operator named one, or a process of this
     /// daemon. With it, the address its socket is to have, and who else runs it.
-    async fn forwarder(&self) -> Result<(Component, IpAddr, Option<OperatingParty>)> {
+    async fn forwarder(
+        &self,
+        space: SpaceId,
+        id: CallId,
+    ) -> Result<(Component, IpAddr, Option<OperatingParty>)> {
         let Some(path) = &self.config.forwarder_access else {
             let bind_ip = self.bind_ip()?;
             return Ok((self.component("rtk-forwarder").await?, bind_ip, None));
@@ -434,6 +438,10 @@ impl Worker {
                     "calls.forwarder_access names no file with the access that a forwarder's operator gave out, readable by this user alone",
                 )
             })?;
+        self.endpoint()
+            .prepare_call_forwarder(space, id, access.operator().clone())
+            .await
+            .map_err(domain)?;
         let forwarder = Component::connect(&access).await.map_err(|error| {
             let why = match error.outcome() {
                 Outcome::PolicyDenied => {
@@ -824,7 +832,8 @@ impl Worker {
         if let Some(state) = running {
             return Err(self.occupied(&state).await);
         }
-        let (mut forwarder, bind_ip, forwarded_by) = self.forwarder().await?;
+        let id = nonce();
+        let (mut forwarder, bind_ip, forwarded_by) = self.forwarder(input.space, id).await?;
         let bound = forwarder
             .control(Control::BindForwarder {
                 bind: (bind_ip, 0).into(),
@@ -838,7 +847,7 @@ impl Worker {
                     input.space,
                     input.thread,
                     CallCommand::Start {
-                        id: nonce(),
+                        id,
                         forwarder: local,
                         forwarded_by,
                         bandwidth,

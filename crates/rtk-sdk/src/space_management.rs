@@ -1161,9 +1161,18 @@ pub(crate) fn thread_envelope(
     record: &SpaceRecord,
     thread: ThreadId,
 ) -> Result<rtk_retention::policy::Envelope> {
-    let mut envelope = record.policy.envelope()?;
+    in_thread(tx, record.space, record.policy.envelope()?, thread)
+}
+
+/// What the rules `envelope` of `space` are in `thread`.
+fn in_thread(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    mut envelope: rtk_retention::policy::Envelope,
+    thread: ThreadId,
+) -> Result<rtk_retention::policy::Envelope> {
     if let Some(retention) =
-        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(record.space, thread))?
+        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(space, thread))?
     {
         envelope.retention = rtk_retention::policy::live_retention(envelope.retention, retention);
     }
@@ -1177,10 +1186,40 @@ pub(crate) fn message_envelope(
     record: &SpaceRecord,
     header: &rtk_proto::PublicHeader,
 ) -> Result<rtk_retention::policy::Envelope> {
-    let mut envelope = thread_envelope(tx, record, header.thread)?;
+    envelope_under(tx, record.policy.envelope()?, header)
+}
+
+/// [`message_envelope`] under the rules `envelope` of the message's space.
+pub(crate) fn envelope_under(
+    tx: &crate::store::Tx<'_>,
+    envelope: rtk_retention::policy::Envelope,
+    header: &rtk_proto::PublicHeader,
+) -> Result<rtk_retention::policy::Envelope> {
+    // A control has the ceiling of its thread in its header, unless all have to read it: then it names
+    // none and lasts as long as the space lets ([`crate::state_control::lasts`]).
+    let mut envelope = match header.kind {
+        rtk_types::Kind::Control => envelope,
+        _ => in_thread(tx, header.space, envelope, header.thread)?,
+    };
     envelope.retention =
         rtk_retention::policy::live_retention(envelope.retention, header.retention_class);
     Ok(envelope)
+}
+
+/// What `held` passes on to whatever is made of it: how long it lives now, which its header alone does
+/// not say (§6.6, §8.8).
+pub(crate) fn source_class(
+    tx: &crate::store::Tx<'_>,
+    record: &SpaceRecord,
+    held: &crate::receive::MessageRecord,
+) -> Result<rtk_retention::derivatives::SourceClass> {
+    let header = &held.header.statement;
+    Ok(rtk_retention::derivatives::SourceClass {
+        source: held.reference(),
+        sequenced_at: held.annotation.statement.delivered_at,
+        burn: header.burn_class.clone(),
+        retention: message_envelope(tx, record, header)?.retention,
+    })
 }
 
 pub(crate) fn apply_thread(

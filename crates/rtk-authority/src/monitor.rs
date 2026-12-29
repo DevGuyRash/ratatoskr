@@ -825,7 +825,6 @@ pub fn verify_external_revocation(
     document: &[u8],
 ) -> Result<Option<ExternalRevocation>> {
     use pgp::{
-        composed::{Deserializable, SignedPublicKey},
         packet::{RevocationCode, SignatureType},
         types::KeyDetails,
     };
@@ -840,8 +839,9 @@ pub fn verify_external_revocation(
         return Err(denied());
     };
     let text = std::str::from_utf8(document).map_err(|_| Error::Refused(Outcome::Malformed))?;
-    let (cert, _) =
-        SignedPublicKey::from_string(text).map_err(|_| Error::Refused(Outcome::Malformed))?;
+    let cert = rtk_crypto::OpenPgpCert::from_armored(text)
+        .map_err(|_| Error::Refused(Outcome::Malformed))?
+        .into_public_key();
     if cert.primary_key.fingerprint().as_bytes() != primary {
         return Err(denied());
     }

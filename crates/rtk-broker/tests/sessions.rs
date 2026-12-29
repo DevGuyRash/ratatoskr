@@ -1604,6 +1604,7 @@ async fn creation_retry(env: Env) {
         space: create_space(&mut owner).await,
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(id.principal),
+        retention: None,
     };
     open_or_refusal::<SpaceCreated>(&owner.call(&create).await).unwrap();
     owner.close().await;

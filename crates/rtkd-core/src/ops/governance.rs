@@ -8,7 +8,7 @@ fn governance_refused(operation: OperationId, outcome: Outcome) -> Result<Value>
 fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStatementBody) -> bool {
     use rtk_proto::ControllerStatementBody;
     matches!(
-        (operation, body),
+        (operation, body.opened()),
         (
             OperationId::ConsentLoosen,
             ControllerStatementBody::ConsentLoosen(_)
@@ -17,6 +17,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
         ) | (
             OperationId::ConsentReplace,
             ControllerStatementBody::ConsentReplace(_)
+                | ControllerStatementBody::ConsentReset { .. }
         ) | (
             OperationId::ConsentBridgeOptIn,
             ControllerStatementBody::BridgeOptIn { .. }
@@ -95,6 +96,7 @@ pub(super) async fn dispatch(
                     controller_set: rtk_api::dto::Rce::new(&controller_set)
                         .map_err(|_| Error::malformed("controller set"))?,
                     pending,
+                    unread_consent: endpoint.endpoint().unread_consent().await.map_err(domain)?,
                     custody: endpoint
                         .endpoint()
                         .controller_custody(endpoint.principal(), endpoint.device())
@@ -518,6 +520,25 @@ pub(super) async fn dispatch(
                     version: manifest.statement.version,
                     manifest: rtk_api::dto::Rce::new(&manifest)
                         .map_err(|_| Error::malformed("consent manifest"))?,
+                    mention_pulls: if allowances.is_some() {
+                        Some(
+                            endpoint
+                                .endpoint()
+                                .mention_pull_allowances()
+                                .await
+                                .map_err(domain)?
+                                .into_iter()
+                                .map(|pull| rtk_api::dto::MentionPullAllowance {
+                                    space: pull.space,
+                                    sender: pull.sender,
+                                    device: pull.device,
+                                    expiry: pull.expiry,
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    },
                     allowances,
                 },
             )
@@ -676,14 +697,28 @@ pub(super) async fn dispatch(
                     lifted.join(", ")
                 )
             });
+            let reach = if matches!(
+                operation,
+                OperationId::ConsentLoosen | OperationId::ConsentReplace
+            ) {
+                crate::consent::unreached(sdk).await
+            } else {
+                None
+            };
+            let notices = [lifted, reach]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let notices = (!notices.is_empty()).then_some(notices.as_str());
             match result {
                 rtk_sdk::ControllerWrite::Applied => {
-                    crate::api::reported(operation, Outcome::DurablyQueued, None, lifted.as_deref())
+                    crate::api::reported(operation, Outcome::DurablyQueued, None, notices)
                 }
                 rtk_sdk::ControllerWrite::Pending(change) => {
                     let window =
                         "PRD §12.9: the change takes effect after an unvetoed objection window.";
-                    let reason = [Some(window), lifted.as_deref()];
+                    let reason = [Some(window), notices];
                     let reason: Vec<_> = reason.into_iter().flatten().collect();
                     crate::api::reported(
                         operation,
@@ -935,17 +970,9 @@ async fn narrow_manifest(
     let principal = endpoint.principal();
     let current = endpoint
         .endpoint()
-        .consent_manifest(principal)
+        .consent_for_narrowing()
         .await
-        .map_err(domain)?
-        .map(|signed| signed.statement)
-        .unwrap_or(rtk_proto::ConsentManifest {
-            principal,
-            version: 0,
-            base_version: None,
-            rules: Vec::new(),
-            issued_at: endpoint.endpoint().now(),
-        });
+        .map_err(domain)?;
     if current.version != input.base_version {
         return Err(Error::refused(
             Outcome::PolicyInputStale,

@@ -1389,13 +1389,22 @@ async fn shared_wake_budget(env: Env) {
             .await
             .unwrap()
         };
-        let mut client = Client::connect(broker.addr, &env.ca, device).await;
-        send_text(&mut client, space, 1, b"load actor").await;
+        let client = Client::connect(broker.addr, &env.ca, device).await;
         (broker, client)
     };
-    // Neither contender should reuse the setup broker’s older tenure marker.
-    let ((a, mut first), (b, mut second)) =
-        tokio::join!(load("first-state", &owner), load("other-state", &sibling));
+    // Transfer the journal tenure in order. The two space actors still race at the
+    // barrier before either can advance the space generation.
+    common::carry_tenure(
+        &env.path(&Stores::main(&env).state),
+        &env.path("first-state"),
+    );
+    let (a, mut first) = load("first-state", &owner).await;
+    common::carry_tenure(&env.path("first-state"), &env.path("other-state"));
+    let (b, mut second) = load("other-state", &sibling).await;
+    tokio::join!(
+        send_text(&mut first, space, 1, b"load actor"),
+        send_text(&mut second, space, 1, b"load actor")
+    );
 
     // Reverse the winner in the next budget window to exercise both caches.
     for (via_first, elapsed_ms, granted) in [
@@ -1440,6 +1449,10 @@ async fn another_broker(env: Env) {
         state: "other-state".into(),
         ..Stores::main(&env)
     };
+    common::carry_tenure(
+        &env.path(&Stores::main(&env).state),
+        &env.path(&stores.state),
+    );
     let telling = env.start_with(&stores, env.seed, start(), None).await;
     let owner_id = env.org.identity();
     let member_id = env.org.identity();
@@ -2037,8 +2050,8 @@ async fn readmission(env: Env) {
     let corr = read.corr;
     owner.send_frames(vec![read]).await;
     let first = owner.response(corr).await.expect("an answer");
-    let welcome: rtk_broker::wire::WelcomeDeliver = open_or_refusal(&first).unwrap();
-    assert_eq!(welcome.annotation.statement.seq, at);
+    let swap_commit: rtk_proto::Deliver = open_or_refusal(&first).unwrap();
+    assert_eq!(swap_commit.annotation.statement.seq, at);
     let end = loop {
         let frame = owner.response(corr).await.expect("the read completes");
         if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
@@ -2046,6 +2059,25 @@ async fn readmission(env: Env) {
         }
     };
     assert!(end.through > at, "not the end of the old stay");
+    // From further back it is the old stay, which ends with that commit, whole: the old leaf judges it.
+    let read = owner.frame(&rtk_proto::CursorRead {
+        space,
+        after: Seq(at.0 - 2),
+        max: 64,
+    });
+    let corr = read.corr;
+    owner.send_frames(vec![read]).await;
+    let mut last = None;
+    let end = loop {
+        let frame = owner.response(corr).await.expect("the read completes");
+        if let Ok(end) = frame.open::<rtk_proto::CursorEnd>() {
+            break end;
+        }
+        last = frame.open::<rtk_proto::Deliver>().ok().or(last);
+    };
+    let last = last.expect("the commit");
+    assert_eq!((last.annotation.statement.seq, end.through), (at, at));
+    assert!(!last.mls.is_empty());
     open_or_refusal::<Accepted>(&owner.call(&ask(space)).await).unwrap();
     let denied = bob.call(&swap(bob_id, owner_id, 2, 2)).await;
     assert_eq!(refused(&denied), Outcome::PolicyDenied);

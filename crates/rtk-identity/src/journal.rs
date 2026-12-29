@@ -700,10 +700,11 @@ impl IdentityEvent {
         }))
     }
 
-    /// The authority event that journals this identity event.
+    /// The authority event that journals this identity event. Whoever reads the journal learns of a
+    /// sealed consent that there is one, so its opening stays behind here (§3.3).
     pub fn to_authority(&self) -> Result<AuthorityEvent, IdentityError> {
         Ok(match self {
-            Self::Statement(statement) => AuthorityEvent::ControllerSetChange(statement.clone()),
+            Self::Statement(statement) => AuthorityEvent::ControllerSetChange(statement.closed()),
             Self::ControllerVeto(statement) => AuthorityEvent::ControllerVeto(statement.clone()),
             Self::Record(record) => AuthorityEvent::IdentityRecord {
                 principal: record.principal(),
