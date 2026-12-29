@@ -178,17 +178,9 @@ async fn broker(args: &[String]) {
     )
     .await
     .unwrap();
-    // BrokerSession normally kills and reaps this child. EOF covers an abrupt parent exit.
-    #[cfg(not(target_os = "linux"))]
-    {
-        assert!(args.iter().any(|arg| arg == "--parent-stdin"));
-        rtk_broker::parent_closed().await.unwrap();
-    }
-    #[cfg(target_os = "linux")]
-    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .unwrap()
-        .recv()
-        .await;
+    // The real daemon closes the lifetime pipe after retiring the session.
+    assert!(args.iter().any(|arg| arg == "--parent-stdin"));
+    rtk_broker::parent_closed().await.unwrap();
     broker.shutdown().await;
 }
 fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {
