@@ -598,9 +598,8 @@ pub(crate) fn apply_sequenced(
                 if let Err(error @ SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) =
                     &applied
                 {
-                    let from = (sender, header.statement.thread);
                     let carried = !history_only
-                        && crate::derivation::refused(ctx, from, (name, bytes), error)?;
+                        && crate::derivation::refused(ctx, sender, (name, bytes), error)?;
                     // Elsewhere the refusal would undo what was carried.
                     if carried && (!own || name == crate::derivation::CONSENT_CONTROL) {
                         return Ok(None);

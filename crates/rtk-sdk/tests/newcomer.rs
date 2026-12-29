@@ -9194,9 +9194,15 @@ async fn phone_says(
 }
 /// Somebody joins, so no copy helps the phone any more, and Bob lets it in again. It is offline all the
 /// time, and starts anew right after it took the Welcome.
-async fn phone_returns(t: &Team, phone: &mut Member, seed: u64) -> BrokerClient {
+async fn phone_returns(
+    t: &Team,
+    phone: &mut Member,
+    seed: u64,
+    others: &[&Member],
+) -> (Member, BrokerClient) {
     let b = t.b.as_ref().unwrap();
-    let (carol, c) = person(t, seed, &[&t.alice, &t.bob, phone]).await;
+    let known = [&[&t.alice, &t.bob, &*phone], others].concat();
+    let (carol, c) = person(t, seed, &known).await;
     common::join(&t.pki, &t.bob, b, &carol, t.space).await;
     deliver_altered(t, phone, &[], withhold).await;
     eventually(&phone.endpoint, || async {
@@ -9214,7 +9220,7 @@ async fn phone_returns(t: &Team, phone: &mut Member, seed: u64) -> BrokerClient 
     phone.endpoint.accept_welcome(welcome).await.unwrap();
     assert_eq!(t.state(phone).await, SpaceState::Active);
     phone.reopen(&t.pki).await;
-    c
+    (carol, c)
 }
 /// The phone goes online and says something, so whatever it had to say before that is in the log. Bob and
 /// the phone read all of it, and hold `last` of Alice.
@@ -9254,7 +9260,7 @@ async fn a_no_that_a_return_shows_to_be_lost_is_said_again() {
         let renewed = 1 + renewals;
         let held = decision_of(&t, &t.bob, &t.alice).await;
         assert_eq!(held, Some((renewed, Allow)));
-        let c = phone_returns(&t, &mut phone, seed + 6).await;
+        let (_, c) = phone_returns(&t, &mut phone, seed + 6, &[]).await;
         phone_ends_with(&t, &phone, (renewed + 1, Deny)).await;
         t.close(vec![c]).await;
     }
@@ -9274,7 +9280,7 @@ async fn a_return_leaves_open_what_the_controllers_opened_after_the_no() {
     let _spare = t.alice_away(14_229).await;
     deliver_altered(&t, &phone, &[opened], withhold).await;
     assert_eq!(decision_of(&t, &phone, &t.alice).await, Some((4, Deny)));
-    let c = phone_returns(&t, &mut phone, 14_227).await;
+    let (_, c) = phone_returns(&t, &mut phone, 14_227, &[]).await;
     phone_ends_with(&t, &phone, (4, Allow)).await;
     t.close(vec![c]).await;
 }
@@ -9293,7 +9299,7 @@ async fn a_waiting_no_that_fails_on_a_return_is_said_again_with_the_lost_one() {
     assert_eq!(held, Some((2, Allow)));
     let waits = phone.endpoint.publish_derivative_consent(t.space, Deny);
     waits.await.unwrap();
-    let c = phone_returns(&t, &mut phone, 14_237).await;
+    let (_, c) = phone_returns(&t, &mut phone, 14_237, &[]).await;
     phone_ends_with(&t, &phone, (3, Deny)).await;
     t.close(vec![c]).await;
 }
@@ -9339,9 +9345,10 @@ async fn copies_that_come_one_by_one_close_nothing_that_was_opened_later() {
     }
 }
 
-/// The laptop said no and Alice's controllers opened again, which the phone missed. So it lost with what it
-/// took from a bridge under the same number as that no. The opening came later, but it gives no bridge
-/// anything: the phone takes the permission from it once more and leaves the rest open.
+/// Everybody holds Alice's no, and the phone missed that her controllers opened again. It takes the
+/// permission from a bridge by itself, under the number of that opening, so the others refuse that. Her no
+/// is only copied there, and stays older than the opening. But an opening gives no bridge anything. So the
+/// phone takes the permission from the bridge once more and leaves the rest open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_opening_does_not_hide_that_a_bridge_lost_the_permission() {
     use rtk_proto::DerivativeValue::{Allow, Deny};
@@ -9351,7 +9358,9 @@ async fn an_opening_does_not_hide_that_a_bridge_lost_the_permission() {
     opts_in.bridge_attachments.insert(bridge);
     publishes_as_it_is(&t, (&t.alice, &t.a), &opts_in).await;
     deliver_altered(&t, &phone, &[], withhold).await;
-    let missing = [decides_on_copies(&t, Deny).await, loosens(&t, Allow).await];
+    decides_on_copies(&t, Deny).await;
+    deliver_altered(&t, &phone, &[], withhold).await;
+    let missing = [loosens(&t, Allow).await];
     let _spare = t.alice_away(14_269).await;
     let gives_up = phone.endpoint.sync_bridge_consent(t.space, vec![]).await;
     let gives_up = gives_up.unwrap().expect("a withdrawal");
@@ -9362,12 +9371,57 @@ async fn an_opening_does_not_hide_that_a_bridge_lost_the_permission() {
     p.close().await;
     assert!(!names_a_bridge(&t, &phone).await);
     assert!(names_a_bridge(&t, &t.bob).await);
-    let c = phone_returns(&t, &mut phone, 14_267).await;
+    let (_, c) = phone_returns(&t, &mut phone, 14_267, &[]).await;
     phone_ends_with(&t, &phone, (5, Allow)).await;
     for member in [&t.bob, &phone] {
         assert!(!names_a_bridge(&t, member).await);
     }
     t.close(vec![c]).await;
+}
+/// The phone said its lost no again when it was let in, and that was sequenced. Then Alice's controllers
+/// opened, which the phone missed. A second return says nothing more against that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_no_that_was_said_again_does_not_close_a_later_opening_on_the_next_return() {
+    use rtk_proto::DerivativeValue::{Allow, Deny};
+    let (mut t, mut phone) = phone_is_offline(14_271).await;
+    let missing = renews(&t, 2).await;
+    let spare = t.alice_away(14_279).await;
+    phone_says(&t, &phone, Deny, &[missing]).await;
+    let (carol, c) = phone_returns(&t, &mut phone, 14_277, &[]).await;
+    phone_ends_with(&t, &phone, (3, Deny)).await;
+    introduce(&t.alice, &carol).await;
+    t.alice_back(spare).await;
+    t.caught_up(&[&t.alice]).await;
+    common::confirm_growth(&t.alice, t.space).await;
+    let opened = loosens(&t, Allow).await;
+    deliver_altered(&t, &phone, &[opened], withhold).await;
+    let held = decision_of(&t, &phone, &t.alice).await;
+    assert_eq!(held.map(|held| held.1), Some(Deny));
+    let (_, d) = phone_returns(&t, &mut phone, 14_278, &[&carol]).await;
+    phone_ends_with(&t, &phone, (4, Allow)).await;
+    t.close(vec![c, d]).await;
+}
+
+/// Alice's phone and her tablet both counted a no that the others had refused. The phone is let in again
+/// first and says it once more. The tablet comes later and has nothing left to say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_second_device_that_returns_does_not_say_the_same_no_again() {
+    use rtk_proto::DerivativeValue::Deny;
+    let (mut t, mut phone) = phone_is_offline(14_281).await;
+    let (mut tablet, p) = phone_of_alice(&mut t, 14_290).await;
+    p.close().await;
+    phone.facts = tablet.facts.clone();
+    introduce(&phone, &tablet).await;
+    let missing = renews(&t, 2).await;
+    let _spare = t.alice_away(14_289).await;
+    phone_says(&t, &phone, Deny, &[missing]).await;
+    deliver_altered(&t, &tablet, &[missing], withhold).await;
+    assert_eq!(decision_of(&t, &tablet, &t.alice).await, Some((2, Deny)));
+    let (carol, c) = phone_returns(&t, &mut phone, 14_287, &[&tablet]).await;
+    phone_ends_with(&t, &phone, (3, Deny)).await;
+    let (_, d) = phone_returns(&t, &mut tablet, 14_288, &[&phone, &carol]).await;
+    phone_ends_with(&t, &tablet, (3, Deny)).await;
+    t.close(vec![c, d]).await;
 }
 /// Whether a bridge may carry what Alice writes, as `member` holds it.
 async fn names_a_bridge(t: &Team, member: &Member) -> bool {

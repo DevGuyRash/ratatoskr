@@ -251,6 +251,9 @@ struct Refusals {
     /// Bridges that lost the permission while something of this principal's was missing. Otherwise the
     /// members hold that too, and whatever names the bridge again came later.
     bridges: BTreeMap<rtk_types::RegistrationId, u64>,
+    /// What the person last decided on this device. Another decision that repeats the one before it may be a
+    /// copy that a device made by itself, for a bridge.
+    asked: u64,
 }
 
 /// The generation of a no that was never published: nothing is known to have opened it.
@@ -270,12 +273,14 @@ impl Refusals {
         before: Option<&rtk_policy::ConsentProjection>,
         bridges: bool,
     ) {
-        // One that only changes the bridges repeats the general decision without anybody saying it again.
-        let only_bridges = before.is_some_and(|before| {
-            before.value == next.value && before.bridge_attachments != next.bridge_attachments
-        });
+        let copied = self.asked != next.cg
+            && before.is_some_and(|before| {
+                let named = &next.bridge_attachments;
+                before.value == next.value
+                    && (!named.is_empty() || *named != before.bridge_attachments)
+            });
         match next.value {
-            _ if only_bridges => {}
+            _ if copied => {}
             DerivativeValue::Deny => self.deny = self.deny.max(cg),
             DerivativeValue::WithinSpace => self.within = self.within.max(cg),
             DerivativeValue::Allow => {}
@@ -339,6 +344,7 @@ fn remember(
     let known = Refusals::of(ctx, next.space)?;
     let mut now = known.clone();
     let lacks = crate::missed::lacks_some_of(ctx.tx, next.space, next.principal)?;
+    let says = says && (counts || !repeats(ctx, next)?);
     if says && widening.is_none_or(|widening| widening.takes_back) {
         now.refuse(next, next.cg, before, lacks);
     }
@@ -354,10 +360,16 @@ fn remember(
         }
     }
     if counts && !lacks {
-        // Nothing is missing, so a bridge that this adds was given the permission after it lost it.
+        // Nothing is missing, so a bridge that this adds was given the permission after it lost it, and one
+        // that it leaves out has lost it for everybody.
+        let repairing = ctx.repairing.get();
         now.bridges.retain(|bridge, refused| {
             let named = before.is_some_and(|before| before.bridge_attachments.contains(bridge));
-            named || !next.bridge_attachments.contains(bridge) || *refused >= next.cg
+            if next.bridge_attachments.contains(bridge) {
+                named || *refused >= next.cg
+            } else {
+                repairing
+            }
         });
     }
     if now != known {
@@ -382,15 +394,21 @@ pub(crate) fn given_up(ctx: &Ctx<'_>, space: SpaceId, payload: &Payload) -> Resu
     if (queued.principal, queued.space) != (ctx.principal()?, space) {
         return Ok(());
     }
-    let repeats = ctx.tx.get(SAID_AGAIN, space.as_bytes())? == Some(queued.cg);
     let refuses = widening.is_none_or(|widening| widening.takes_back) && !undecided(&queued);
-    if refuses && !repeats {
+    if refuses && !repeats(ctx, &queued)? {
         let before = last_published(ctx, space, queued.principal)?;
         let mut known = Refusals::of(ctx, space)?;
         known.refuse(&queued, UNPUBLISHED, before.as_ref(), true);
         ctx.tx.put(REFUSALS, space.as_bytes(), &known)?;
     }
     forget_queued(ctx, space, queued.principal, queued.cg)
+}
+
+/// Whether [`say_again`] queued `projection` last. As long as it does not count, the no in it is as old as
+/// it was before.
+fn repeats(ctx: &Ctx<'_>, projection: &rtk_policy::ConsentProjection) -> Result<bool> {
+    let queued: Option<u64> = ctx.tx.get(SAID_AGAIN, projection.space.as_bytes())?;
+    Ok(queued == Some(projection.cg))
 }
 
 /// The projection queued for `me` under the generation `cg` does not leave: it says nothing of them any more.
@@ -427,15 +445,16 @@ fn lost(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<rtk_policy::ConsentProje
     Refusals::of(ctx, space)?.lost(ctx, &held)
 }
 
-/// The state of `space` was just taken over or repaired. Publish again what this principal refused if the
-/// members do not hold it (§12.9). Where this device cannot tell whether the no or an opening came first,
-/// the no counts. Its log says that it was said again, or why it could not be, and what was taken over
-/// stands.
-pub(crate) fn say_again(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+/// The state of `space` was just taken over or repaired, or a publication of this principal was refused
+/// there. Publish again what they refused if the members do not hold it (§12.9). Where this device cannot
+/// tell whether the no or an opening came first, the no counts. Its log says that it was said again, or why
+/// it could not be, and what was taken over stands. Returns whether something is on its way.
+pub(crate) fn say_again(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
     let me = ctx.principal()?;
+    let mut waits = false;
     if let Some(mut next) = lost(ctx, space)? {
         let latest = latest_to_follow(ctx, space, me)?;
-        let waits = (latest.as_ref())
+        waits = (latest.as_ref())
             .is_some_and(|latest| latest.cg > next.cg && !takes_back(&next, latest));
         if !waits {
             next.cg = next_generation(ctx, space, me, latest.as_ref())?;
@@ -447,6 +466,7 @@ pub(crate) fn say_again(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             let queued = queue_projection(ctx, thread, &next);
             match crate::receive::verdict(queued)? {
                 Ok(_) => {
+                    waits = true;
                     ctx.tx.put(SAID_AGAIN, space.as_bytes(), &next.cg)?;
                     tracing::warn!(target: "rtk_sdk", %space, generation = next.cg, "a withdrawal of consent had not reached the members and is published again");
                 }
@@ -469,7 +489,7 @@ pub(crate) fn say_again(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
         unpublished.for_each(|cg| *cg = now);
         ctx.tx.put(REFUSALS, space.as_bytes(), &known)?;
     }
-    Ok(())
+    Ok(waits)
 }
 
 /// The projection of `me` that may be published again because it grows old: the last published one, and
@@ -875,7 +895,7 @@ pub(crate) fn generation_seen(
 /// still to be taken back.
 pub(crate) fn refused(
     ctx: &mut Ctx<'_>,
-    (sender, thread): (PrincipalId, ThreadId),
+    sender: PrincipalId,
     (name, bytes): (&str, &[u8]),
     error: &SdkError,
 ) -> Result<bool> {
@@ -886,24 +906,27 @@ pub(crate) fn refused(
     {
         return Ok(false);
     }
-    let (publication, _) = publication(name, bytes)?;
+    let (publication, widening) = publication(name, bytes)?;
     let space = publication.space;
-    let held = recorded_projection(ctx.tx, space, sender)?;
-    if publication.cg > held.map_or(floor(ctx, space, sender)?, |held| held.cg) {
+    let before = last_published(ctx, space, sender)?;
+    let held = match &before {
+        Some(before) => before.cg,
+        None => floor(ctx, space, sender)?,
+    };
+    if publication.cg > held
+        || ctx.repairing.get()
+        || undecided(&publication)
+        || widening.is_some_and(|widening| !widening.takes_back)
+    {
         return Ok(false);
     }
-    if ctx.repairing.get() {
-        return Ok(false);
+    if !repeats(ctx, &publication)? {
+        // It was sequenced after what is held, whatever its own number.
+        let mut known = Refusals::of(ctx, space)?;
+        known.refuse(&publication, held, before.as_ref(), true);
+        ctx.tx.put(REFUSALS, space.as_bytes(), &known)?;
     }
-    let carried = carry_lost_tightening(ctx, thread, name, bytes);
-    Ok(match crate::receive::verdict(carried)? {
-        Ok(carried) => carried,
-        // What was being read stands, whether or not this device may publish now.
-        Err(outcome) => {
-            tracing::warn!(target: "rtk_sdk", %outcome, "a lost withdrawal of consent was not published again");
-            false
-        }
-    })
+    say_again(ctx, space)
 }
 
 /// Run `repair`, which judges a part of the log of `space` again, and then publish what this principal
@@ -917,7 +940,7 @@ pub(crate) fn repairing(
     let repaired = repair(ctx);
     ctx.repairing.set(false);
     repaired?;
-    say_again(ctx, space)
+    say_again(ctx, space).map(drop)
 }
 
 /// Take the publication in `bytes`, sequenced after what this endpoint holds of its author, and hold what
@@ -1609,7 +1632,11 @@ impl Endpoint {
                     .unwrap_or_default(),
                 published_at: ctx.now,
             };
-            queue_projection(ctx, record.main_thread, &projection)
+            let id = queue_projection(ctx, record.main_thread, &projection)?;
+            let mut known = Refusals::of(ctx, space)?;
+            known.asked = projection.cg;
+            ctx.tx.put(REFUSALS, space.as_bytes(), &known)?;
+            Ok(id)
         })
         .await
     }
@@ -3076,9 +3103,7 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
         // generation it goes out and loses the race for it, which its author is told.
         let next: rtk_policy::ConsentProjection = rtk_codec::from_slice(body)?;
         // Said again after one copy, and the next one showed that nothing was lost.
-        if ctx.tx.get(SAID_AGAIN, next.space.as_bytes())? == Some(next.cg)
-            && lost(ctx, next.space)?.is_none()
-        {
+        if repeats(ctx, &next)? && lost(ctx, next.space)?.is_none() {
             forget_queued(ctx, next.space, next.principal, next.cg)?;
             return Err(Outcome::PolicyDenied.into());
         }
