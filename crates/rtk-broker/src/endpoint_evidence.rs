@@ -165,7 +165,9 @@ where
     let signed: Signed<SyncRequest> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?;
     sync_rights(shared, caller.clone(), query.space).await?;
-    let head = shared
+    // Taken first: what is appended from here on may be missing below, and the proof must not cover it.
+    let at = shared.now();
+    let mut head = shared
         .journals
         .evidence
         .head(Scope::Space(query.space))
@@ -200,6 +202,12 @@ where
             .await?;
         let claims = tx.claims().await?;
         drop(tx);
+        // Nor what came before a claim that was made since. The caller goes on reading to this head.
+        head = shared
+            .journals
+            .evidence
+            .head(Scope::Space(query.space))
+            .await?;
         relevant_claims(claims, caller.device)
     } else {
         std::collections::BTreeMap::new()
@@ -208,7 +216,7 @@ where
         space: query.space,
         nonce: query.nonce,
         head,
-        at: shared.now(),
+        at,
         claims,
     };
     let key = shared.keys.signing().clone();

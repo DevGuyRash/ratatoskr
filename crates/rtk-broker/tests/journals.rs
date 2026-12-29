@@ -628,6 +628,7 @@ async fn broken_authority_chain(env: Env) {
             space: rtk_types::SpaceId::from_bytes(random16()),
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(bob_id.principal),
+            retention: None,
         })
         .await,
         "a space creation",
@@ -2195,6 +2196,7 @@ async fn local_restore(env: Env) {
             space: rtk_types::SpaceId::from_bytes(random16()),
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+            retention: None,
         })
         .await;
     assert_eq!(
@@ -2795,6 +2797,7 @@ async fn journal_unavailable(env: Env) {
             space,
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+            retention: None,
         })
         .await;
     assert_eq!(

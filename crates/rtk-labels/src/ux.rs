@@ -358,6 +358,7 @@ impl DisclosureLine {
                 rtk_proto::DisclosurePath::Archive => "archive".into(),
                 rtk_proto::DisclosurePath::GatewayRead => "gateway read".into(),
                 rtk_proto::DisclosurePath::CallRecording => "call recording".into(),
+                rtk_proto::DisclosurePath::SecretCarry=>"sealed gift, original space and log position, signed status and deletion updates".into(),
                 rtk_proto::DisclosurePath::CallForwarding(_) => "call forwarding".into(),
                 rtk_proto::DisclosurePath::Backup => "user backup".into(),
             },

@@ -50,6 +50,19 @@ pub(crate) fn bindings(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<DeviceId,
         .collect()
 }
 
+/// Hold `bindings` in `space` and no other.
+pub(crate) fn restore(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    bindings: &BTreeMap<DeviceId, Binding>,
+) -> Result<()> {
+    tx.delete_prefix(BOUND, space.as_bytes())?;
+    for (device, binding) in bindings {
+        bind(tx, space, *device, *binding)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn bind(tx: &Tx<'_>, space: SpaceId, device: DeviceId, binding: Binding) -> Result<()> {
     tx.put(BOUND, &key(space, device), &binding)
 }
