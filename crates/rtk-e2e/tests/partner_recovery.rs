@@ -66,7 +66,7 @@ fn a_fresh_directory_finishes_a_return_that_stopped_before_its_marks() {
     run_journey(Return::Early);
 }
 
-/// The partner copied the first return's own records, and its marks with them.
+/// The partner copied the first return’s gap batch.
 #[test]
 fn a_second_return_from_the_same_partner_keeps_the_marks_of_the_first() {
     run_journey(Return::Twice);
@@ -84,8 +84,8 @@ fn a_failed_read_of_the_last_return_does_not_lose_the_marks_of_a_later_backup() 
     run_journey(Return::Unread);
 }
 
-/// The partner's copy holds the records of an earlier return, and a removal that these journals lack.
-/// While those records are copied, none of them says how far this return is.
+/// The partner's copy holds earlier gap marks and a removal these journals lack.
+/// Neither a matching prefix nor the earlier note makes the new copy whole.
 #[test]
 fn an_earlier_returns_records_do_not_pass_for_the_state_of_a_later_one() {
     run_journey(Return::Behind);
@@ -790,7 +790,11 @@ async fn journey(case: Return) {
         error.to_string().contains("ahead") && error.to_string().contains(&remote.name),
         "{error}"
     );
-    let deployment = || object_head(&store, "evidence", rtk_proto::Scope::Deployment);
+    let recovery = || {
+        let objects = store.objects.lock().unwrap();
+        let (body, _) = &objects["/bucket/journals/evidence/recovery/head"];
+        rtk_codec::from_slice::<rtk_store::Recovery>(&body[32..]).unwrap()
+    };
     let pending = directory.join("partner-recovery.rce");
     if case == Return::Pinned {
         let binary =
@@ -809,17 +813,21 @@ async fn journey(case: Return) {
                 && String::from_utf8_lossy(&cut.stderr).contains("interrupted partner restore"),
             "{cut:?}"
         );
-        assert_eq!(deployment().unwrap().head.position, 0);
+        let copying = recovery();
+        assert!(!copying.whole);
+        assert!(object_head(&store, "evidence", rtk_proto::Scope::Space(space)).is_none());
         std::fs::remove_file(&pending).unwrap();
         // No other live server now supplies a higher floor.
         holder.stop().await;
         let offline = rtk_broker::BrokerConfig::load(&path).unwrap();
         let rejected = recover(&offline, Source::File(&earlier)).await;
         assert!(
-            rejected.as_ref().is_err_and(|error| error.to_string().contains("same target")),
+            rejected
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("same target")),
             "accepted a downgrade or failed before comparing the selected target: {rejected:?}"
         );
-        assert_eq!(deployment().unwrap().head.position, 0);
+        assert_eq!(recovery(), copying);
         let holder = remote.start(&env, pins.clone(), options()).await;
         assert_eq!(
             recover(&config, Source::Partner(&remote.name))
@@ -838,7 +846,7 @@ async fn journey(case: Return) {
                 .await
                 .unwrap();
         let cut = tokio::process::Command::new(binary)
-            .env("RTK_FAILPOINTS", "mirror.fill_fence=error")
+            .env("RTK_FAILPOINTS", "mirror.generation=error")
             .args(["--recover-journals", &remote.name])
             .arg(&path)
             .output()
@@ -849,12 +857,24 @@ async fn journey(case: Return) {
                 && String::from_utf8_lossy(&cut.stderr).contains("interrupted partner restore"),
             "{cut:?}"
         );
-        let head = deployment().unwrap();
+        let head = object_head(&store, "evidence", rtk_proto::Scope::Space(space)).unwrap();
+        assert_eq!(head.head.position, 0);
+        assert_eq!(head.holder, home.id());
         assert_eq!(
-            (head.head.position, head.head.generation, head.holder),
-            (1, Generation(2), home.id())
+            head.head.generation,
+            snapshot
+                .evidence
+                .iter()
+                .find(|h| h.journal_head.scope == head.head.scope)
+                .unwrap()
+                .journal_head
+                .generation
         );
-        store.copy("/bucket/journals/", "/bucket/again/", "/none");
+        store.copy(
+            "/bucket/journals/",
+            "/bucket/again/",
+            "/bucket/journals/evidence/recovery/",
+        );
     }
     if case == Return::Cut {
         let binary =
@@ -893,31 +913,22 @@ async fn journey(case: Return) {
     );
     let genuine = std::fs::read(&pending).unwrap();
     if case == Return::Repeat {
-        let before = deployment().unwrap();
+        let before = recovery();
+        assert!(before.whole);
         assert_eq!(
             recover(&config, Source::Partner(&remote.name))
                 .await
                 .unwrap(),
             counts
         );
-        let after = deployment().unwrap();
-        assert_eq!(
-            before.head, after.head,
-            "same source appended a second return"
-        );
-        assert_eq!(before.revision, after.revision);
+        assert_eq!(before, recovery(), "same source started a second return");
     }
-    // Where the store keeps the state of returns.
-    let records = format!(
-        "evidence/{}/",
-        data_encoding::HEXLOWER.encode(&rtk_codec::to_vec(&rtk_proto::Scope::Deployment).unwrap())
-    );
     if matches!(case, Return::Behind | Return::OldNote) {
         // Journals with the same beginning that no return has filled yet.
         store.copy(
             "/bucket/journals/",
             "/bucket/again/",
-            &format!("/bucket/journals/{records}"),
+            "/bucket/journals/evidence/recovery/",
         );
     }
     let summary = std::fs::read_to_string(directory.join("partner-return.txt")).unwrap();
@@ -972,7 +983,7 @@ async fn journey(case: Return) {
         } else {
             assert_ne!(after, older);
         }
-        let before = deployment().unwrap().head;
+        let before = recovery();
         std::fs::write(&pending, &genuine).unwrap();
         let late = Box::pin(rtk_broker::launch(&config, true)).await.unwrap();
         let mut alice = Client::connect(late.local_addr, &env.ca, &alice_id).await;
@@ -990,7 +1001,7 @@ async fn journey(case: Return) {
         alice.close().await;
         late.shutdown().await;
         assert!(result.is_ok(), "late importer marked a new job: {result:?}");
-        assert_eq!(deployment().unwrap().head, before);
+        assert_eq!(recovery(), before);
         assert!(!pending.exists());
         holder.stop().await;
         s1.shutdown().await.unwrap();
@@ -1008,7 +1019,7 @@ async fn journey(case: Return) {
         std::fs::copy(env.path("later-primary.db"), backup.path().join("primary")).unwrap();
         put_back(backup.path(), &directory, &primary);
         if case == Return::Unread {
-            let path = format!("/bucket/journals/{records}head");
+            let path = "/bucket/journals/evidence/recovery/head".to_string();
             assert!(store.objects.lock().unwrap().contains_key(&path));
             *store.fail_read.lock().unwrap() = Some(path);
             assert!(
@@ -1058,7 +1069,12 @@ async fn journey(case: Return) {
             .unwrap();
     if !publish {
         if matches!(case, Return::Crash) {
-            for step in ["mirror.reported", "journal.after_append", "mirror.marked"] {
+            for step in [
+                "mirror.reported",
+                "journal.after_append",
+                "mirror.marked",
+                "mirror.completed",
+            ] {
                 let cut = tokio::process::Command::new(&standalone)
                     .env("RTK_FAILPOINTS", format!("{step}=error"))
                     .args(["--restore", "--parent-stdin"])
@@ -1211,12 +1227,12 @@ async fn journey(case: Return) {
             rtk_broker::BrokerConfig::load(&path).unwrap()
         };
         other_directory();
-        // The first copied evidence on the old implementation is the older Begun.
+        // The prior gap batch precedes the removal in this import.
         // Its genuine note must never authorize serving this prefix.
         let cuts: &[&str] = if case == Return::OldNote {
             &["evidence"]
         } else {
-            &["fenced", "authority", "evidence"]
+            &["fenced", "evidence", "authority", "fill_fence"]
         };
         for stop in cuts {
             let cut = tokio::process::Command::new(&standalone)

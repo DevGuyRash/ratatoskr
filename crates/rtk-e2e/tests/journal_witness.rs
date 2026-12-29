@@ -1764,8 +1764,8 @@ async fn journal_return(env: Env, large: bool) {
             "prepared",
             "begun",
             "generation",
-            "authority",
             "evidence",
+            "authority",
             "filled",
         ] {
             let result = tokio::process::Command::new(&standalone)

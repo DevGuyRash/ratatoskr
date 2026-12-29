@@ -80,6 +80,7 @@ pub struct StandingReads {
 #[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
+    independent: bool,
     fence: Option<(SpaceId, Arc<tokio::sync::Barrier>)>,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
@@ -104,6 +105,7 @@ impl<S> Counting<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
+            independent: false,
             fence: None,
             reads: Arc::default(),
             apply_failure: Arc::default(),
@@ -122,6 +124,14 @@ impl<S> Counting<S> {
             begin_waiters: Arc::default(),
             refused_fences: Arc::default(),
             begun_stall: Arc::default(),
+        }
+    }
+
+    /// Model independent placement over the test's local SQL databases.
+    pub fn independent(inner: S) -> Self {
+        Self {
+            independent: true,
+            ..Self::new(inner)
         }
     }
 
@@ -711,6 +721,12 @@ impl<S: JournalStore> JournalStore for Counting<S> {
     }
 
     fn qualification(&self) -> Qualification {
-        self.inner.qualification()
+        if self.independent {
+            Qualification::Independent {
+                kind: IndependentKind::PostgresSynchronous,
+            }
+        } else {
+            self.inner.qualification()
+        }
     }
 }

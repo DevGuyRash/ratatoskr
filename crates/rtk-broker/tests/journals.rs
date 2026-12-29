@@ -48,7 +48,90 @@ on_both! {
     a_first_lease_the_journal_did_not_take_is_tried_again => first_lease_failed;
 }
 
-/// §19 step 4. Start with the partner note but an unreadable checkpoint.
+/// Use real SQL journals and primary locks. Only the placement in independent
+/// failure domains is simulated here. Local-only restore is tested separately.
+async fn start_recovery(env: &Env, stores: Stores, options: Start) -> TestBroker {
+    use counting::Counting;
+    if let Some(pg) = &env.pg {
+        let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 16))
+            .await
+            .unwrap();
+        let authority =
+            rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&stores.authority, 8), &primary)
+                .await
+                .unwrap();
+        let evidence =
+            rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&stores.evidence, 8), &primary)
+                .await
+                .unwrap();
+        env.run(
+            primary,
+            Counting::independent(authority),
+            Counting::independent(evidence),
+            options,
+            true,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+        .unwrap()
+    } else {
+        let primary = rtk_store::SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
+        let authority = rtk_store::SqliteJournalStore::open(env.path(&stores.authority)).unwrap();
+        let evidence = rtk_store::SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
+        env.run(
+            primary,
+            Counting::independent(authority),
+            Counting::independent(evidence),
+            options,
+            false,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+async fn filled(env: &Env, heads: &rtk_broker::WitnessedHeads) {
+    use rtk_store::{Recovery, RecoveryId, RecoveryTarget};
+    let mut record = Recovery {
+        id: RecoveryId(random16()),
+        target: RecoveryTarget {
+            log: rtk_crypto::sha256(
+                &rtk_codec::to_vec(&(&heads.origin, &heads.log_key, &heads.policy)).unwrap(),
+            ),
+            authority: heads.authority.iter().map(|h| h.journal_head).collect(),
+            evidence: heads.evidence.iter().map(|h| h.journal_head).collect(),
+        },
+        whole: false,
+    };
+    async fn publish(journal: impl rtk_store::JournalStore, record: &mut Recovery) {
+        journal.save_recovery(record).await.unwrap();
+        record.whole = true;
+        journal.save_recovery(record).await.unwrap();
+    }
+    if let Some(pg) = &env.pg {
+        let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 2))
+            .await
+            .unwrap();
+        let evidence =
+            rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 2), &primary)
+                .await
+                .unwrap();
+        publish(evidence, &mut record).await;
+    } else {
+        publish(
+            rtk_store::SqliteJournalStore::open(env.path("evidence.db")).unwrap(),
+            &mut record,
+        )
+        .await;
+    }
+}
+
+/// §19 step 4. Start with a completed copy but an unreadable checkpoint.
 /// Repair it, repeat the return, then replay the journal into an older primary.
 async fn partner_marks(env: Env) {
     use rtk_proto::{
@@ -79,6 +162,7 @@ async fn partner_marks(env: Env) {
     let head = env.journal_head(Db::Evidence, scope).await;
     assert_eq!(head.position, 1);
     let heads = witnessed_pair(&[], &[head], &log_key(7));
+    filled(&env, &heads).await;
     let pending = env.path("state/partner-recovery.rce");
     let note = rtk_codec::to_vec(&heads).unwrap();
     std::fs::write(&pending, &note).unwrap();
@@ -93,7 +177,7 @@ async fn partner_marks(env: Env) {
         &[scope_bytes(scope)],
     )
     .await;
-    let failed = env.start(options()).await;
+    let failed = start_recovery(&env, Stores::main(&env), options()).await;
     assert_ne!(failed.mode, ServingMode::Serving);
     assert!(pending.exists());
     assert!(report().contains(&closed.to_string()));
@@ -107,7 +191,7 @@ async fn partner_marks(env: Env) {
 
     for _ in 0..2 {
         std::fs::write(&pending, &note).unwrap();
-        let returned = env.start(options()).await;
+        let returned = start_recovery(&env, Stores::main(&env), options()).await;
         assert_eq!(returned.mode, ServingMode::Serving);
         assert!(!pending.exists());
         assert_eq!(returned.report.evidence_gaps.len(), 2);
@@ -181,7 +265,7 @@ async fn partner_marks(env: Env) {
     broker.stop().await;
 
     // This whole primary predates both the return and the subsequent reconciliation.
-    let restored = env.start_with(&backup, env.seed, options(), None).await;
+    let restored = start_recovery(&env, backup, options()).await;
     let gaps = restored.report.evidence_gaps.clone();
     restored.stop().await;
     assert!(
@@ -310,7 +394,11 @@ async fn later_leases(env: Env) {
         rtk_codec::to_vec(&heads).unwrap(),
     )
     .unwrap();
-    let returned = env.start(options()).await;
+    filled(&env, &heads).await;
+    let local = env.start(options()).await;
+    assert_eq!(local.mode, ServingMode::FailClosed);
+    local.stop().await;
+    let returned = start_recovery(&env, Stores::main(&env), options()).await;
     assert_eq!(returned.mode, ServingMode::Serving);
     assert_eq!(
         returned.report.evidence_gaps,
