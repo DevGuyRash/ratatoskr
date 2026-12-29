@@ -867,10 +867,17 @@ fn independent_interrupt_does_not_raise_a_budget_limited_urgent_join() {
     assert_eq!(grant_wake(first).unwrap().granted, WakeLevel::Urgent);
     role.borrowed.insert(
         WakeLevel::Urgent,
-        vec![WakeBounds {
-            maximum: Some(0),
-            ..Default::default()
-        }],
+        WakeSources {
+            direct: false,
+            loans: vec![WakeLoan {
+                id: WakeLoanId([1; 32]),
+                bounds: WakeBounds {
+                    maximum: Some(0),
+                    ..Default::default()
+                },
+                expiry: time(100_000),
+            }],
+        },
     );
     let joined = grant_wake(grant_input(&urgent, &role, &mut budgets, &mut coalescer)).unwrap();
     assert_eq!(joined.coalesced_level, Some(WakeLevel::Normal));

@@ -396,41 +396,55 @@ pub(crate) fn wake_limits(
     if policy.grants.is_empty() {
         return limits;
     }
+    let rules = policy.rules(principal);
+    let inherited = rtk_wake::WakeBounds {
+        targets: bounds(rules.iter().flat_map(|rules| rules.inherited.as_set())).targets,
+        ..Default::default()
+    };
     for (level, names) in [
         (WakeLevel::Normal, &["wake:normal", "wake:urgent"][..]),
         (WakeLevel::Urgent, &["wake:urgent"]),
         (WakeLevel::Interrupt, &["interrupt", "wake:interrupt"]),
     ] {
-        if names
+        let direct = names
             .iter()
-            .any(|name| policy.exercises(principal, name, now))
-        {
+            .any(|name| policy.exercises(principal, name, now));
+        if direct && limits.direct.targets.is_none() {
             continue;
         }
         for issuance in policy.live_issuances(principal, now) {
-            if !issuance.grants.iter().any(|g| {
-                matches!(g.target, rtk_policy::GrantTarget::Space(_))
-                    && g.issued_at <= now
-                    && now <= g.expiry
-                    && names.iter().any(|name| {
-                        policy.permitted(principal, name)
-                            && Right::new(*name).is_ok_and(|right| g.right.covers(&right))
-                    })
-            }) {
+            let Some(id) = issuance.revocation.first() else {
                 continue;
+            };
+            for grant in &issuance.grants {
+                if !matches!(grant.target, rtk_policy::GrantTarget::Space(_))
+                    || grant.issued_at > now
+                    || now > grant.expiry
+                    || !names.iter().any(|name| {
+                        policy.permitted(principal, name)
+                            && Right::new(*name).is_ok_and(|right| grant.right.covers(&right))
+                    })
+                {
+                    continue;
+                }
+                let mut bounds = role_limits(policy, issuance.issuer, now);
+                bounds.intersect(&inherited);
+                if let Some(issued) = &issuance.wake_bounds {
+                    bounds.intersect(issued);
+                }
+                if let Some(kept) = policy.grant_wake_bounds.get(id) {
+                    bounds.intersect(kept);
+                }
+                // Name the signed right, not its index, current bounds or fallback level.
+                let key = [id.as_slice(), grant.right.as_str().as_bytes()].concat();
+                let sources = limits.borrowed.entry(level).or_default();
+                sources.direct = direct;
+                sources.loans.push(rtk_wake::WakeLoan {
+                    id: rtk_wake::WakeLoanId(rtk_crypto::sha256(&key)),
+                    bounds,
+                    expiry: grant.expiry,
+                });
             }
-            let mut source = role_limits(policy, issuance.issuer, now);
-            if let Some(issued) = &issuance.wake_bounds {
-                source.intersect(issued);
-            }
-            if let Some(kept) = issuance
-                .revocation
-                .first()
-                .and_then(|id| policy.grant_wake_bounds.get(id))
-            {
-                source.intersect(kept);
-            }
-            limits.borrowed.entry(level).or_default().push(source);
         }
     }
     limits

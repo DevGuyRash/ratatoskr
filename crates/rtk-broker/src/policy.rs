@@ -404,30 +404,38 @@ impl SpacePolicy {
                         if !available {
                             continue;
                         }
-                        match limits.borrowed.get_mut(&level) {
-                            None => {
+                        let Some(new) = limits.borrowed.get_mut(&level) else {
+                            // The holder can keep exercising its own right after a loan ends.
+                            if !sources.direct {
                                 limits.borrowed.insert(level, sources.clone());
                                 changed = true;
                             }
-                            Some(new) => {
-                                let mut safe = Vec::new();
-                                for source in new.iter() {
-                                    if sources.iter().any(|prior| source.tightens(prior)) {
-                                        safe.push(source.clone());
-                                    } else {
-                                        changed = true;
-                                        for prior in sources {
-                                            let mut bound = source.clone();
-                                            bound.intersect(prior);
-                                            if !safe.contains(&bound) {
-                                                safe.push(bound);
-                                            }
-                                        }
-                                    }
-                                }
-                                *new = safe;
-                            }
+                            continue;
+                        };
+                        if new.direct && !sources.direct {
+                            new.direct = false;
+                            changed = true;
                         }
+                        // A replacement ID must not reset a live cap. A withdrawal simply
+                        // removes that source, even when another loan covers the same level.
+                        new.loans.retain_mut(|loan| {
+                            if let Some(prior) = sources.loans.iter().find(|p| p.id == loan.id) {
+                                if !loan.bounds.tightens(&prior.bounds)
+                                    || loan.expiry > prior.expiry
+                                {
+                                    loan.bounds.intersect(&prior.bounds);
+                                    loan.expiry = loan.expiry.min(prior.expiry);
+                                    changed = true;
+                                }
+                                return true;
+                            }
+                            let covered = sources.loans.iter().any(|prior| {
+                                prior.bounds.maximum.is_none()
+                                    && loan.bounds.tightens(&prior.bounds)
+                            });
+                            changed |= !covered;
+                            covered
+                        });
                     }
                 }
                 if steps
@@ -697,15 +705,13 @@ pub fn authorize(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeLimits {
     pub direct: rtk_wake::WakeBounds,
-    pub borrowed: BTreeMap<WakeLevel, Vec<rtk_wake::WakeBounds>>,
+    pub borrowed: BTreeMap<WakeLevel, rtk_wake::WakeSources>,
 }
 
 impl WakeLimits {
-    /// The shared counting interval of the projected sender restrictions.
+    /// Only the direct role sets the interval in the delivery annotation.
     pub fn window(&self) -> rtk_types::DurationMs {
-        let mut rights = WakeRights::none();
-        self.apply(&mut rights);
-        rights.role_window()
+        self.direct.window.unwrap_or(rtk_wake::ROLE_WINDOW)
     }
 
     pub fn apply(&self, rights: &mut WakeRights) {

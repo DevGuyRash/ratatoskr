@@ -28,7 +28,7 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
     CapabilityDef {
         id: SPACE_CONTROLS,
         kind: SpaceRequired,
-        semantics: "Shared space controls bind wake limits and their counting intervals to signed roles and grants, with call controls conditional on call.sframe (§11.3, §23.4).",
+        semantics: "Shared space controls count every wake against signed role limits and charge each borrowed right separately when needed, with call controls conditional on call.sframe (§11.3, §23.4).",
         bounds: &[],
         withdrawn: false,
     },

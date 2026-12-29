@@ -1183,8 +1183,48 @@ pub(crate) fn apply_role_edit(
     }
     let role = edit.role.clone();
     crate::mention::keep_holders(ctx.tx, space, &record.policy, &role)?;
+    // An existing loan may add targets to the holder's own list. A subsequent
+    // narrowing of that list also binds outstanding loans (§12.2).
+    let mut old_targets = BTreeMap::new();
+    for signed in &record.policy.grants {
+        if let Some(holder) = signed.statement.grantee()
+            && let Some(id) = signed.statement.revocation.first()
+        {
+            old_targets
+                .entry(holder)
+                .or_insert_with(|| {
+                    (
+                        crate::authority::role_limits(&record.policy, holder, ctx.now).targets,
+                        Vec::new(),
+                    )
+                })
+                .1
+                .push(id.clone());
+        }
+    }
     record.policy.departed.roles.remove(&role);
     record.policy.roles.insert(role, signed);
+    for (holder, (old, ids)) in old_targets {
+        let Some(targets) = crate::authority::role_limits(&record.policy, holder, ctx.now).targets
+        else {
+            continue;
+        };
+        if old.is_some_and(|prior| prior.is_subset(&targets)) {
+            continue;
+        }
+        let cap = rtk_wake::WakeBounds {
+            targets: Some(targets),
+            ..Default::default()
+        };
+        for id in ids {
+            record
+                .policy
+                .grant_wake_bounds
+                .entry(id)
+                .or_default()
+                .intersect(&cap);
+        }
+    }
     prune_grants(ctx, &mut record.policy, ctx.now)?;
     crate::dispatch::realign_windows(ctx, &record)?;
     space::store(ctx.tx, &record)?;

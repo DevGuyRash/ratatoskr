@@ -1302,7 +1302,8 @@ fn gate(
     };
     if !reuse
         && window.is_none()
-        && (annotation.wake_granted != WakeLevel::None || (joined.is_some() && rights.budgeted()))
+        && (annotation.wake_granted != WakeLevel::None
+            || (joined.is_some() && rights.sender_limit.is_some()))
     {
         local_ceiling = WakeLevel::None;
     }
@@ -1365,7 +1366,11 @@ fn gate(
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
         // delivered without a wake (`wake-downgraded: rate-limit`).
         let mut ledger = budgets(ctx.tx, limits)?;
-        if !ledger.try_consume(ctx.now, entry.sender, me, Some(message.space), None) {
+        let choice = ledger.choose_wake(&rights, level, me, ctx.now);
+        level = choice.level;
+        if level == WakeLevel::None
+            || !ledger.try_consume(ctx.now, entry.sender, me, Some(message.space), None)
+        {
             level = WakeLevel::None;
         } else {
             looped = matches!(
@@ -1376,6 +1381,7 @@ fn gate(
             if looped {
                 level = WakeLevel::None;
             } else {
+                choice.pay(&mut ledger);
                 let history = rtk_wake::WakeHistory::capture(
                     &ledger,
                     &rtk_wake::WakeCoalescer::new(rtk_types::DurationMs::ZERO),

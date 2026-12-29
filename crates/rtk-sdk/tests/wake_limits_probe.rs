@@ -1468,3 +1468,33 @@ async fn wake_last_future_local_bucket_expires_across_restart() {
         .await;
     p.close().await;
 }
+
+/// The same urgent right also funds a normal wake outside the role's target list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wake_loan_pays_for_another_target_and_shares_its_fallback_levels() {
+    use WakeLevel::{Normal, Urgent};
+    let p = probe().await;
+    let alice = &p.world.alice;
+    p.role(
+        "direct",
+        &["send"],
+        Some(Constraint::WakeTargets([p.carol.principal].into())),
+        alice,
+    )
+    .await;
+    p.role(
+        "lender",
+        &["grant:issue", "wake:urgent"],
+        Some(daily()),
+        &p.bob,
+    )
+    .await;
+    p.lend_urgent(alice).await;
+    assert_eq!(p.align(alice, &p.world.client).await, Ok(true));
+    assert_eq!(p.wake(&p.carol, Normal).await.0, Normal);
+    p.check_wake(Normal, Normal, Normal).await;
+    p.clock.advance(DurationMs::from_secs(3));
+    p.check_wake(Urgent, WakeLevel::None, WakeLevel::None).await;
+    assert_eq!(p.wake(&p.carol, Urgent).await.0, Normal);
+    p.close().await;
+}
