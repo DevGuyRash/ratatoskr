@@ -4569,3 +4569,100 @@ async fn fork_burn_skips_a_compacted_copy() {
 async fn fork_burn_skips_eight_waiting_copies() {
     delete_forks(ForkCase::Waiting).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spending_on_own_request_requires_current_right_and_class_even_at_provider_start() {
+    let team = Team::new(8174).await;
+    let endpoint = &team.alice.endpoint;
+    let space = team.space;
+    let ledger = BudgetId([45; 16]);
+    let first = team.submit().await;
+    let second = team.submit().await;
+    for command in [
+        Budget::Create {
+            ledger,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 100,
+            concurrency: 2,
+        },
+        Budget::Prices {
+            ledger,
+            prices: rtk_delivery::PriceTable {
+                version: Generation(1),
+                input_price: 2,
+                output_price: 3,
+            },
+        },
+    ] {
+        endpoint.monetary_budget(command).await.unwrap();
+    }
+    let reserve = |request| Budget::Reserve {
+        ledger,
+        space,
+        request,
+        input: rtk_delivery::CostInput {
+            max_input: Some(3),
+            max_output: Some(4),
+            provider_output_cap: true,
+            tool_cost: Some(0),
+        },
+    };
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(first))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    common::permit_spend(&team.alice, &team.a, space).await;
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(first))
+            .await
+            .unwrap()
+            .reserved,
+        18
+    );
+    let mut rules = endpoint
+        .authority_view(space, team.alice.principal)
+        .await
+        .unwrap()
+        .rules;
+    rules.minimums.require(
+        rtk_policy::Right::new("spend").unwrap(),
+        rtk_types::EnforcementClass::X1,
+    );
+    let change = endpoint
+        .publish_authority(space, team.alice.principal, rules)
+        .await
+        .unwrap();
+    team.through(team.a.wait_accepted(change, WAIT).await.unwrap())
+        .await;
+    assert_eq!(
+        endpoint
+            .monetary_budget(reserve(second))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert_eq!(
+        endpoint
+            .begin_provider_usage(ledger, first)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let view = endpoint
+        .monetary_budget(Budget::Cancel {
+            ledger,
+            request: first,
+        })
+        .await
+        .unwrap();
+    assert_eq!((view.headroom, view.reserved, view.disputed), (100, 0, 0));
+    team.close().await;
+}
