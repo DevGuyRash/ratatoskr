@@ -14,7 +14,7 @@ use std::sync::Arc;
 use common::{Backend, Env, Start, Stores};
 use rtk_broker::succession::{Appointment, Proposal, propose};
 use rtk_broker::{Broker, BrokerBuilder, BrokerKeys, Leases};
-use rtk_crypto::{KeyClass, KeyStore, SeededRng, SigningKey};
+use rtk_crypto::{KeyStore, SigningKey};
 use rtk_env::failpoints::{self, Action};
 use rtk_proto::{CeremonyChannel, CeremonyDecision, Scope};
 use rtk_sdk::{BrokerClient, SdkError, SpaceKind};
@@ -312,17 +312,9 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
     }
 }
 
-fn signer(seed: &[u8; 32]) -> SigningKey {
-    let mut signing = zeroize::Zeroizing::new([0; 32]);
-    rtk_crypto::hkdf_sha256(
-        b"ratatoskr.broker.keys/1",
-        seed,
-        b"ratatoskr.broker.signing",
-        &mut *signing,
-    )
-    .unwrap();
-    SigningKey::generate(&mut SeededRng::from_seed(*signing), KeyClass::Broker)
-}
+#[path = "support/succession_signer.rs"]
+mod succession_signer;
+use succession_signer::signer;
 
 const SECOND: [u8; 32] = [91; 32];
 const THIRD: [u8; 32] = [92; 32];
@@ -2633,6 +2625,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .unwrap();
         seat.connect(&world, space, third.local_addr()).await;
     }
+    let earlier = installed;
     let last = b.say(space, "six").await;
     assert_eq!(last, Seq(again.0 + 1));
     a.sees(space, last, &["one", "two", "three", "four", "five", "six"])
@@ -2767,5 +2760,27 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert_eq!(
         reopened.sequencer_key(space).await.unwrap(),
         fourth.verifying_key()
+    );
+    reopened
+        .compare_installation(earlier.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    let mut conflicting = earlier.statement;
+    conflicting.0.anchor.hash[0] ^= 1;
+    let proof = rtk_proto::Signed::sign(conflicting, &signer(&THIRD)).unwrap();
+    assert_eq!(
+        reopened
+            .compare_installation(proof)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Fenced
+    );
+    assert!(
+        matches!(reopened.fork_response(space).await.unwrap(), rtk_sdk::ForkResponse::BrokerSuccession { broker, .. } if broker == signer(&THIRD).verifying_key())
     );
 }

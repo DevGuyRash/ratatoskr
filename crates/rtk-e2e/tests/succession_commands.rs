@@ -10,6 +10,8 @@ mod live_links;
 mod provisioned;
 #[path = "support/replacement.rs"]
 mod replacement;
+#[path = "support/succession_signer.rs"]
+mod succession_signer;
 mod support;
 
 use common::{Backend, Env};
@@ -198,6 +200,44 @@ async fn direct(
     .expect("direct introduction after publication and acceptance")
 }
 
+// Give the test replacement its own fixture identity, so we can present
+// a second statement signed by that same server after a simulated restore.
+fn test_replacement(state: &std::path::Path) -> rtk_crypto::SigningKey {
+    use std::io::Write;
+    let dir = state.join("sequencer-2");
+    fs::create_dir_all(&dir).unwrap();
+    let seed = zeroize::Zeroizing::new([81u8; 32]);
+    rtk_crypto::private_fs::create(&dir.join("broker.seed"))
+        .unwrap()
+        .write_all(&seed[..])
+        .unwrap();
+    succession_signer::signer(&seed)
+}
+
+async fn check_installation_conflict(
+    person: &mut Daemon,
+    space: &str,
+    proof: rtk_broker::succession::Installed,
+    key: &rtk_crypto::SigningKey,
+) {
+    let signed = rtk_proto::Signed::sign(proof, key).unwrap();
+    let proof = data_encoding::BASE64.encode(&rtk_codec::to_vec(&signed).unwrap());
+    let rejected = recovery_step(
+        person,
+        json!({"step":"decision","space":space,"proof":proof}),
+    )
+    .await;
+    assert_eq!(rejected["outcome"], "fenced", "{rejected}");
+    person.restart().await;
+    let status = done(person, &["space", "recovery", space]).await;
+    assert_eq!(
+        status["contradiction"]["fault"]["party"], "broker",
+        "{status}"
+    );
+    let stopped = recovery_step(person, json!({"step":"propose","space":space,"members":[]})).await;
+    assert_eq!(stopped["outcome"], "fenced", "{stopped}");
+}
+
 async fn journey(env: Env, race: bool) {
     let (mut people, mut old, remote) = provisioned::direct_pair(&env).await;
     let mut b = people.pop().unwrap();
@@ -227,6 +267,7 @@ async fn journey(env: Env, race: bool) {
     })
     .await;
     let (state, replacement, address) = replacement_config(&env, &remote);
+    let writer = test_replacement(&state);
     let peer = replacement::member(&b, kb.clone());
     let other_key = replacement::new_key(&peer, peer.device);
     let addr = address.parse().unwrap();
@@ -553,6 +594,20 @@ async fn journey(env: Env, race: bool) {
     })
     .await;
     assert!(!state.join("broker.seed").exists());
+    let saved = recovery_step(&b, json!({"step":"decision","space":space})).await;
+    let bytes = data_encoding::BASE64
+        .decode(
+            saved["result"]["handovers"][0]["text"]
+                .as_str()
+                .unwrap()
+                .as_bytes(),
+        )
+        .unwrap();
+    let signed: rtk_proto::Signed<rtk_broker::succession::Installed> =
+        rtk_codec::from_slice(&bytes).unwrap();
+    let mut proof = signed.verify(&writer.verifying_key()).unwrap().clone();
+    proof.0.anchor.hash[0] ^= 1;
+    check_installation_conflict(&mut b, space, proof, &writer).await;
     drop(a.process.take());
     drop(b.process.take());
     let creator = replacement::member(&a, ka);
@@ -1268,6 +1323,7 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     let name = team.to_string();
     let space = name.as_str();
     let (state, replacement, address) = replacement_config(&env, &remote);
+    let writer = test_replacement(&state);
     let config = replacement.to_str().unwrap();
     let (_, candidate) = a
         .cli(&["operator", "succession", "--config", config], None)
@@ -1348,6 +1404,38 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     let (_, again) = a.cli(&inspect, None).await;
     assert_eq!(again["through"], complete["through"]);
     receives(&a, "after the vote").await;
+    let request = recovery_step(&a, json!({"step":"retire-vote","space":space})).await;
+    let path = env.path("retire.json");
+    fs::write(&path, json!({"reply":request}).to_string()).unwrap();
+    let (_, receipt) = a
+        .cli(
+            &[
+                "operator",
+                "succession",
+                "--config",
+                config,
+                "--retire",
+                path.to_str().unwrap(),
+            ],
+            None,
+        )
+        .await;
+    let recorded = recovery_step(
+        &a,
+        json!({"step":"record-retirement","receipt":receipt["retirement"]}),
+    )
+    .await;
+    assert_eq!(recorded["status"], "completed", "{recorded}");
+    let bytes = data_encoding::BASE64
+        .decode(receipt["retirement"].as_str().unwrap().as_bytes())
+        .unwrap();
+    let receipt: rtk_proto::Signed<rtk_delivery::Retirement> =
+        rtk_codec::from_slice(&bytes).unwrap();
+    let proof = rtk_broker::succession::Installed(
+        receipt.statement.decision,
+        rtk_env::Clock::now(&rtk_env::SystemClock),
+    );
+    check_installation_conflict(&mut a, space, proof, &writer).await;
 }
 
 /// §18.4. One person checked the final message. Neither the operator nor
