@@ -270,3 +270,21 @@ async fn different_parents_distinguish_copying_back_from_moving_back() {
     let returned = prepare(&second, &first);
     assert_eq!(start(&returned, false).await, "Serving");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_error_does_not_recommend_declaring_a_restore() {
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let root = env.path("personal");
+    let config = personal(&env, &root);
+    assert_eq!(start(&config, false).await, "Serving");
+    let journal = root.join("broker/authority.db");
+    let original = std::fs::read(&journal).unwrap();
+    std::fs::write(&journal, b"damaged").unwrap();
+    let why = start(&config, false).await;
+    std::fs::write(&journal, original).unwrap();
+    assert_eq!(start(&config, false).await, "Serving");
+    assert!(
+        why.contains("authority.db") && !why.contains("--restored") && !why.contains("original"),
+        "{why}"
+    );
+}
