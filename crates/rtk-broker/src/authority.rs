@@ -656,6 +656,13 @@ where
     let scope = event.scope();
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
+    // A deduplicated append can still apply a missing journal suffix. Only
+    // skip the confirmation if the withdrawal was already in force.
+    let key = event.dedup_key()?;
+    if shared.journals.applied(scope, key).await? {
+        enforce(shared, sessions, target);
+        return Ok(true);
+    }
     let committed = async {
         let lease = scope_lease(shared, scope).await?;
         let data = crate::journal::AuthorityData {
@@ -664,17 +671,13 @@ where
         };
         shared
             .journals
-            .commit_authority_data(lease, event, event.dedup_key()?, data, |_| {
-                Box::pin(async { Ok(()) })
-            })
+            .commit_authority_data(lease, event, key, data, |_| Box::pin(async { Ok(()) }))
             .await
     }
     .await;
     let applied = match committed {
         // Another node writes this scope. It may have applied the same entry.
-        Err(BrokerError::Refused(Outcome::Fenced)) => {
-            shared.journals.applied(scope, event.dedup_key()?).await?
-        }
+        Err(BrokerError::Refused(Outcome::Fenced)) => shared.journals.applied(scope, key).await?,
         committed => {
             committed?;
             tracing::info!("a peer's revocation committed and enforced");
