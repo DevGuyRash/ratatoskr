@@ -252,8 +252,8 @@ impl Pending {
 }
 
 #[derive(Deserialize)]
-struct Header<'a> {
-    alg: &'a str,
+struct Header {
+    alg: String,
     // No JOSE extensions in this profile. Even an explicit null is invalid.
     #[serde(default, deserialize_with = "reject_extension")]
     crit: (),
@@ -266,19 +266,17 @@ fn reject_extension<'de, D: serde::Deserializer<'de>>(_: D) -> std::result::Resu
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum Audience<'a> {
-    #[serde(borrow)]
-    Single(&'a str),
-    List(Vec<&'a str>),
+enum Audience {
+    Single(String),
+    List(Vec<String>),
 }
 #[derive(Deserialize)]
-struct Claims<'a> {
-    iss: &'a str,
-    sub: &'a str,
-    #[serde(borrow)]
-    aud: Audience<'a>,
-    azp: Option<&'a str>,
-    nonce: &'a str,
+struct Claims {
+    iss: String,
+    sub: String,
+    aud: Audience,
+    azp: Option<String>,
+    nonce: String,
     auth_time: u64,
     iat: u64,
     exp: u64,
@@ -311,17 +309,17 @@ fn verify(
     rtk_crypto::verify_oidc_rs256(&key, input.as_bytes(), &decode(signature)?)
         .map_err(|_| rejected())?;
     let payload = Zeroizing::new(decode(payload)?);
-    let claims: Claims<'_> = serde_json::from_slice(&payload).map_err(|_| rejected())?;
-    let audience = match claims.aud {
+    let claims: Claims = serde_json::from_slice(&payload).map_err(|_| rejected())?;
+    let audience = match &claims.aud {
         Audience::Single(one) => one,
-        Audience::List(list) if list.len() == 1 => list[0],
+        Audience::List(list) if list.len() == 1 => &list[0],
         _ => return Err(rejected()),
     };
     let seconds = now.as_millis() / 1000;
     let latest = seconds.saturating_add(60);
     let fresh = |time: u64| time <= latest && time.saturating_add(60) >= issued.as_millis() / 1000;
     if claims.iss != provider.issuer
-        || audience != provider.client_id
+        || audience != &provider.client_id
         || claims.azp.is_some_and(|party| party != provider.client_id)
         || claims.sub.is_empty()
         || claims.sub.len() > 255
@@ -329,7 +327,7 @@ fn verify(
         || claims.nonce != expected
         || claims.exp <= seconds
         || claims.exp <= claims.iat
-        || claims.nbf.is_some_and(|start| start > seconds)
+        || claims.nbf.is_some_and(|start| start > latest)
         || !fresh(claims.iat)
         || !fresh(claims.auth_time)
     {
