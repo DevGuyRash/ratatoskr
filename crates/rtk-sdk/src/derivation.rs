@@ -265,6 +265,24 @@ impl Refusals {
         Ok(held.unwrap_or_default())
     }
 
+    /// Zero means no refusal. Keep the unpublished mark until there is a generation to date it by.
+    fn date_unpublished(&mut self, generation: u64) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        let mut changed = false;
+        for cg in [&mut self.deny, &mut self.within]
+            .into_iter()
+            .chain(self.bridges.values_mut())
+        {
+            if *cg == UNPUBLISHED {
+                *cg = generation;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Remember what `next` takes back under the generation `cg`, where its author had published `before`.
     fn refuse(
         &mut self,
@@ -343,6 +361,9 @@ fn remember(
     }
     let known = Refusals::of(ctx, next.space)?;
     let mut now = known.clone();
+    if counts && before.is_none() {
+        now.date_unpublished(next.cg);
+    }
     let lacks = crate::missed::lacks_some_of(ctx.tx, next.space, next.principal)?;
     if says && widening.is_none_or(|widening| widening.takes_back) {
         now.refuse(next, next.cg, before, lacks);
@@ -494,13 +515,7 @@ pub(crate) fn say_again(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
     let mut known = Refusals::of(ctx, space)?;
     let held = last_published(ctx, space, me)?;
     let now = held.map_or(floor(ctx, space, me)?, |held| held.cg);
-    let numbers = [&mut known.deny, &mut known.within].into_iter();
-    let mut unpublished = numbers
-        .chain(known.bridges.values_mut())
-        .filter(|cg| **cg == UNPUBLISHED)
-        .peekable();
-    if unpublished.peek().is_some() {
-        unpublished.for_each(|cg| *cg = now);
+    if known.date_unpublished(now) {
         ctx.tx.put(REFUSALS, space.as_bytes(), &known)?;
     }
     Ok(waits)
