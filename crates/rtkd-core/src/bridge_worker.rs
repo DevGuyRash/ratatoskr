@@ -242,7 +242,10 @@ async fn keep(
         // The journal can answer before this endpoint has caught up with
         // the bridge's declaration. A failed read leaves it for the next pass.
         client.read_through(space, TICK).await.map_err(refused)?;
-        if attach::has_come(endpoint, &registration).await? {
+        if attach::has_come(endpoint, &registration).await?
+            || endpoint.state_confirmation(space).await.map_err(refused)?
+                != rtk_sdk::StateConfirmation::Confirmed
+        {
             return Ok(());
         }
         record.stood = false;

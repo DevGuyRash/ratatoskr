@@ -759,8 +759,10 @@ pub async fn never_came(endpoint: &rtk_sdk::Endpoint, registration: &Registratio
         registration.put(STANDING_SINCE, now).await?;
         return Ok(false);
     };
-    Ok(now.saturating_since(since) >= rtk_broker::wire::BRIDGE_HANDOFF_KEPT
-        && !has_come(endpoint, registration).await?)
+    Ok(
+        now.saturating_since(since) >= rtk_broker::wire::BRIDGE_HANDOFF_KEPT
+            && !has_come(endpoint, registration).await?,
+    )
 }
 
 /// Whether any device spoke during this uninterrupted membership.

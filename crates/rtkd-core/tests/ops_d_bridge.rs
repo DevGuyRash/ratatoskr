@@ -1316,7 +1316,8 @@ fn a_long_stop_before_observing_the_announcement_does_not_withdraw_a_quiet_bridg
         rtk_env::failpoints::set(stop, rtk_env::failpoints::Action::Error);
         let id = attached(&base, &daemon).await;
         rtk_env::failpoints::remove(stop);
-        base.pass_time(&clock, rtk_types::DurationMs::from_hours(25)).await;
+        base.pass_time(&clock, rtk_types::DurationMs::from_hours(25))
+            .await;
         daemon.worker_pass().await;
         assert!(!journal_ended(&base, id).await);
         let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
@@ -1325,7 +1326,8 @@ fn a_long_stop_before_observing_the_announcement_does_not_withdraw_a_quiet_bridg
             base.bridge.adopt().await.unwrap();
             let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
             (listed[0].state == BridgeState::Joined).then_some(())
-        }).await;
+        })
+        .await;
         daemon.close().await;
     });
 }
@@ -1349,8 +1351,13 @@ fn a_second_attachment_is_no_evidence_of_arrival() {
         daemon.worker_pass().await;
         let listed = completed(daemon.call::<ops::BridgeList>(&page()).await).items;
         assert_eq!(listed.len(), 2);
-        assert!(listed.iter().all(|item| item.state == BridgeState::Admitting));
-        base.pass_time(&clock, rtk_types::DurationMs::from_hours(25)).await;
+        assert!(
+            listed
+                .iter()
+                .all(|item| item.state == BridgeState::Admitting)
+        );
+        base.pass_time(&clock, rtk_types::DurationMs::from_hours(25))
+            .await;
         for _ in 0..2 {
             daemon.worker_pass().await;
         }
@@ -1471,7 +1478,11 @@ async fn attached_again(join_during_return: bool) {
     base.m.flush();
     sdk::eventually(&base.bob.endpoint, || async {
         let _ = base.bridge.adopt().await;
-        base.bob.endpoint.heard_from(space, bridge).await.unwrap() > 0
+        base.bob
+            .endpoint
+            .heard_bridge_this_stay(space, bridge)
+            .await
+            .unwrap()
     })
     .await;
     let detached = detach(&daemon, first).await;
@@ -1506,7 +1517,16 @@ async fn attached_again(join_during_return: bool) {
         // old chain head but must not count it as activity in this stay.
         let (late, client) = base.late_member(space).await;
         held_by(&late, space, &[view.registration]).await;
-        assert!(late.endpoint.heard_from(space, bridge).await.unwrap() > 0);
+        assert!(
+            late.endpoint
+                .chain_checkpoint(space)
+                .await
+                .unwrap()
+                .statement
+                .chain_heads
+                .iter()
+                .any(|head| head.sender == base.member.device && head.position > 0)
+        );
         let reader = Daemon::start_for(&base, &late, client).await;
         let list = completed(reader.call::<ops::BridgeList>(&page()).await);
         let item = list
@@ -1620,20 +1640,35 @@ fn a_late_member_sees_a_quiet_bridge_as_joined() {
         let id = attached(&base, &alice).await;
         sdk_until(&base, || async {
             base.bridge.adopt().await.unwrap();
-            (base.alice.endpoint.heard_from(space, bridge).await.unwrap() > 0).then_some(())
+            base.alice
+                .endpoint
+                .heard_bridge_this_stay(space, bridge)
+                .await
+                .unwrap()
+                .then_some(())
         })
         .await;
         base.m.stop().await.unwrap();
         base.a.read_through(space, sdk::WAIT).await.unwrap();
-        let before = base.alice.endpoint.heard_from(space, bridge).await.unwrap();
+        let position = async |member: &sdk::Member| {
+            member
+                .endpoint
+                .chain_checkpoint(space)
+                .await
+                .unwrap()
+                .statement
+                .chain_heads
+                .into_iter()
+                .find(|head| head.sender == base.member.device)
+                .unwrap()
+                .position
+        };
+        let before = position(&base.alice).await;
         alice.close().await;
 
         let (late, client) = base.late_member(space).await;
         held_by(&late, space, &[id]).await;
-        assert_eq!(
-            late.endpoint.heard_from(space, bridge).await.unwrap(),
-            before
-        );
+        assert_eq!(position(&late).await, before);
         let daemon = Daemon::start_for(&base, &late, client).await;
         let list = completed(daemon.call::<ops::BridgeList>(&page()).await);
         let item = list
@@ -2287,7 +2322,12 @@ async fn delayed_delivery() {
     daemon.close().await;
     base.a.stop().await.unwrap();
     let endpoint = &base.alice.endpoint;
-    let heard = async || endpoint.heard_from(space, bridge).await.unwrap();
+    let heard = async || {
+        endpoint
+            .heard_bridge_this_stay(space, bridge)
+            .await
+            .unwrap()
+    };
     let before = heard().await;
     assert!(base.bridge.serve_handoffs(space).await.unwrap().joined);
     let adopted = sdk_until(&base, || async {
