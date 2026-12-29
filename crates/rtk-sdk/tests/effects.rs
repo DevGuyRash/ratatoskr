@@ -6498,13 +6498,6 @@ async fn exercise_extension(end: End, marked: bool, retire: Option<Retirement>) 
                     .unwrap()
                     .unwrap();
                 let answer = system.lookup(&permit).await;
-                if matches!(answer, rtk_sdk::LookupAnswer::NotFound) {
-                    system.2 = End::Resume;
-                    carol
-                        .resume_extension(&t.c, &permit, &system)
-                        .await
-                        .unwrap();
-                }
                 let calls = fake.requests();
                 assert_eq!(fake.counts().performed, 1, "{calls:?}");
                 assert!(
