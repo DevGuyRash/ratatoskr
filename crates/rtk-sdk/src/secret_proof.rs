@@ -553,7 +553,12 @@ pub(crate) fn may_carry(
     payload: &SecretPayload,
 ) -> Result<()> {
     let subject = Proof::subject(payload)?;
-    let others = carried(ctx)?.remove(&(gift.space, gift.device));
+    let (mut loads, unread) = carried(ctx)?;
+    if let Some(outcome) = unread {
+        // It may hold a place too, so nobody can say that one is free.
+        return Err(outcome.into());
+    }
+    let others = loads.remove(&(gift.space, gift.device));
     let mut subjects = others.map(|load| load.subjects).unwrap_or_default();
     subjects.insert(subject);
     if subjects.len() > MOST_CARRIED {
@@ -610,9 +615,11 @@ struct Load {
     /// Whether the maker's last word on one of them runs out.
     low: bool,
 }
-fn carried(ctx: &mut Ctx<'_>) -> Result<BTreeMap<(SpaceId, DeviceId), Load>> {
+/// What this device carries, by maker, and why it cannot read all of it, if so.
+fn carried(ctx: &mut Ctx<'_>) -> Result<(BTreeMap<(SpaceId, DeviceId), Load>, Option<Outcome>)> {
     let mut all = BTreeMap::new();
-    ctx.recover_records(ROUTE, |ctx, key| {
+    let mut unread = None;
+    let mut count = |ctx: &mut Ctx<'_>, key: &[u8]| {
         let Some(route) = ctx.tx.get::<Route>(ROUTE, key)? else {
             return Ok(());
         };
@@ -635,8 +642,11 @@ fn carried(ctx: &mut Ctx<'_>) -> Result<BTreeMap<(SpaceId, DeviceId), Load>> {
         load.subjects.insert(route.subject);
         load.low |= last.is_none_or(|p| !within(ctx, p.statement.as_of, LOW));
         Ok(())
+    };
+    ctx.recover_records(ROUTE, |ctx, key| {
+        count(ctx, key).inspect_err(|error: &SdkError| unread = Some(error.outcome()))
     })?;
-    Ok(all)
+    Ok((all, unread))
 }
 
 /// Say to each maker what this device carries: at once when that grows, now and then while it
@@ -644,7 +654,7 @@ fn carried(ctx: &mut Ctx<'_>) -> Result<BTreeMap<(SpaceId, DeviceId), Load>> {
 /// it anew.
 fn tell_makers(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
     let mut sent = Vec::new();
-    for ((space, maker), load) in carried(ctx)? {
+    for ((space, maker), load) in carried(ctx)?.0 {
         if maker == ctx.inner.device {
             carrying(ctx, space, (load.principal, maker), load.subjects)?;
             continue;
