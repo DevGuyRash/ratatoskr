@@ -105,6 +105,7 @@ pub fn statement_risk(statement: &rtk_proto::ControllerStatement) -> StatementRi
         | ControllerStatementBody::DerivativeLoosen { .. }
         | ControllerStatementBody::MentionPull { .. }
         | ControllerStatementBody::BridgeOptIn { .. }
+        | ControllerStatementBody::Approval { .. }
         | ControllerStatementBody::Reveal { .. }
         | ControllerStatementBody::RoleBinding(_) => StatementRisk::HighRisk,
     }

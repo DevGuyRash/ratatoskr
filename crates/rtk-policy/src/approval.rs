@@ -61,10 +61,14 @@ impl ApprovalRequirement {
         Self {
             threshold: if descriptor.approval_required { 1 } else { 0 },
             human_required: descriptor.ceremony_required,
-            high_risk: descriptor.approval_required
-                && (descriptor.effect_class == rtk_types::EffectClass::E3
-                    || descriptor.required_rights.iter().any(template_floor_right)),
+            high_risk: descriptor.approval_required && Self::high_risk_operation(descriptor),
         }
+    }
+
+    /// F1 applies to a decision even when the space, rather than the registry, asks for it.
+    pub fn high_risk_operation(descriptor: &OperationDescriptor) -> bool {
+        descriptor.effect_class == rtk_types::EffectClass::E3
+            || descriptor.required_rights.iter().any(template_floor_right)
     }
 }
 

@@ -471,6 +471,11 @@ pub enum ControllerStatementBody {
         /// The secret.
         secret: SecretHandleId,
     },
+    /// F1 approval of an exact decision, without exposing the space or request in the identity journal.
+    Approval {
+        /// Commitment to the typed approval, including scope, generation and lifetime.
+        digest: [u8; 32],
+    },
     /// An external-key role binding (the controller direction).
     RoleBinding(RoleBinding),
 }
@@ -688,6 +693,7 @@ impl Statement for ControllerStatement {
             ControllerStatementBody::MentionPull { .. } => classes::CONTROLLER_MENTION_PULL,
             ControllerStatementBody::BridgeOptIn { .. } => classes::CONTROLLER_BRIDGE_OPT_IN,
             ControllerStatementBody::AskAnswer { .. } => classes::CONTROLLER_ASK_ANSWER,
+            ControllerStatementBody::Approval { .. } => classes::CONTROLLER_APPROVAL,
             ControllerStatementBody::Reveal { .. } => classes::CONTROLLER_REVEAL,
             ControllerStatementBody::RoleBinding(_) => classes::CONTROLLER_ROLE_BINDING,
         }

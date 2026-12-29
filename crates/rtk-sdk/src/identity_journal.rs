@@ -119,6 +119,15 @@ pub(crate) fn unopposed_times(
     ctx: &Ctx<'_>,
     principal: PrincipalId,
 ) -> Result<std::collections::BTreeMap<[u8; 32], Timestamp>> {
+    applied_times(ctx, principal, |_| true)
+}
+
+/// Only a signed read through the effective time proves an unopposed decision.
+pub(crate) fn applied_times(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    matches: impl Fn(&ControllerStatementBody) -> bool,
+) -> Result<std::collections::BTreeMap<[u8; 32], Timestamp>> {
     let Some(read) = completed_at(ctx, principal)? else {
         return Ok(Default::default());
     };
@@ -129,6 +138,7 @@ pub(crate) fn unopposed_times(
     Ok(state
         .statements
         .iter()
+        .filter(|record| matches(&record.statement.statement.body))
         .filter_map(|record| match record.state {
             StatementState::Applied { at } if record.position <= through && at <= read => {
                 Some((record.digest, at))

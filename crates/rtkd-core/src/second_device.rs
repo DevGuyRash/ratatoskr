@@ -1013,8 +1013,35 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     let line = input
         .text(MAX_TEXT, "controller statement on this device")
         .await?;
-    let body: ControllerStatementBody =
-        serde_json::from_slice(&line).map_err(|_| Error::malformed("controller statement"))?;
+    // A raw commitment says nothing a person can check. Derive it here from the typed proposal.
+    let (body, rendered) = if let Ok(encoded) =
+        serde_json::from_slice::<rtk_api::dto::Rce<rtk_proto::Proposal>>(&line)
+    {
+        let proposal = encoded.decode().map_err(domain)?;
+        let rtk_sdk::TypedDecision::HumanApproval(decision) =
+            rtk_sdk::proposal_decision(&proposal).map_err(domain)?
+        else {
+            return Err(Error::malformed("approval decision"));
+        };
+        if decision.approval.approver_principal != runtime.principal()
+            || decision.approval.decision != rtk_proto::ApprovalDecision::Approve
+            || decision.approval.expiry <= runtime.endpoint().now()
+        {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "approval principal or lifetime",
+            ));
+        }
+        (
+            decision.approval.controller_body(&decision.schema).map_err(domain)?,
+            Some(rtk_sdk::render_proposal(&proposal).map_err(domain)?.text),
+        )
+    } else {
+        (
+            serde_json::from_slice(&line).map_err(|_| Error::malformed("controller statement"))?,
+            None,
+        )
+    };
     // These name what they are about by an ID alone, and this device has nothing to show for it.
     let elsewhere = match &body {
         ControllerStatementBody::AskAnswer { .. } => {
@@ -1037,7 +1064,10 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
         body: body.sealed(&mut rand_core::OsRng).map_err(domain)?,
         signed_at: endpoint.now(),
     };
-    let shown = rtk_policy::render_statement(&statement).map_err(domain)?;
+    let shown = match rendered {
+        Some(text) => text,
+        None => rtk_policy::render_statement(&statement).map_err(domain)?,
+    };
     let digest = data_encoding::HEXLOWER.encode(
         &rtk_proto::tagged_digest("ratatoskr.daemon.controller-statement", &statement)
             .map_err(domain)?,

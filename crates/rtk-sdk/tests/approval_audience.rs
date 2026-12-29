@@ -1230,11 +1230,100 @@ async fn a_question_whose_request_closed_does_not_come_back_when_the_answer_expi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_e3_approval_waits_for_controllers() {
-    let w = world(8680).await;
-    w.asks(id(8), common::NOTIFY_E3, rtk_codec::to_vec(&1u32).unwrap(), &[&w.bob, &w.robot]).await;
-    let question = w.robot.endpoint.approval_request(w.space, id(8)).await.unwrap();
-    let proposal = propose(&w.robot, question).await.unwrap();
-    assert!(w.robot.endpoint.proposal(proposal).await.unwrap().text.contains(common::NOTIFY_E3));
+    let w = world(8681).await;
+    w.asks(
+        id(8),
+        common::NOTIFY_E3,
+        rtk_codec::to_vec(&1u32).unwrap(),
+        &[&w.bob, &w.robot],
+    )
+    .await;
+    let agent = &w.robot.endpoint;
+    let question = agent.approval_request(w.space, id(8)).await.unwrap();
+    let proposal = propose(&w.robot, question.clone()).await.unwrap();
+    let shown = agent.proposal(proposal).await.unwrap();
+    let rtk_sdk::TypedDecision::HumanApproval(value) =
+        rtk_sdk::proposal_decision(&shown.proposal).unwrap()
+    else {
+        panic!("typed approval")
+    };
+    let statement = rtk_proto::ControllerStatement {
+        principal: w.robot.principal,
+        body: value.approval.controller_body(&value.schema).unwrap(),
+        signed_at: agent.now(),
+    };
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        statement,
+        &[&common::controller_key(w.robot.principal)],
+    )
+    .unwrap();
+    assert!(matches!(
+        agent
+            .submit_controller_statement(&w.r, signed)
+            .await
+            .unwrap(),
+        rtk_sdk::ControllerWrite::Pending(_)
+    ));
+    agent.sync_identity(&w.r).await.unwrap();
+    assert_eq!(propose(&w.robot, question).await.unwrap(), proposal);
     assert!(w.said(&w.robot).await.is_empty());
+    w.close().await;
+}
+
+#[cfg(feature = "surface")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_decide_sends_the_exact_two_key_decision() {
+    let w = world(8680).await;
+    w.asks(
+        id(8),
+        common::NOTIFY_E3,
+        rtk_codec::to_vec(&1u32).unwrap(),
+        &[&w.bob, &w.robot],
+    )
+    .await;
+    let asked = w.bob_asks(id(8)).await;
+    let input = rtk_api::dto::ApprovalDecisionRequest {
+        message: w.at(asked).await,
+        decision: rtk_api::dto::ApprovalDecisionView::Approve,
+    };
+    let agent = &w.robot.endpoint;
+    let Err(SdkError::CeremonyRequired(id)) = agent.decide_approval(input.clone()).await else {
+        panic!("an agent device alone cannot approve an E3 operation");
+    };
+    let shown = agent.proposal(id).await.unwrap();
+    assert!(shown.text.contains(common::NOTIFY_E3));
+    assert!(shown.proposal.expiry > agent.now().saturating_add(DurationMs::from_hours(72)));
+    let rtk_sdk::TypedDecision::HumanApproval(value) =
+        rtk_sdk::proposal_decision(&shown.proposal).unwrap()
+    else {
+        panic!("typed approval")
+    };
+    assert!(w.said(&w.robot).await.is_empty());
+    let controllers = common::controller_keys(w.robot.principal);
+    let statement = rtk_proto::ControllerStatement {
+        principal: w.robot.principal,
+        body: value.approval.controller_body(&value.schema).unwrap(),
+        signed_at: agent.now(),
+    };
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        statement,
+        &[&controllers[0], &controllers[1]],
+    )
+    .unwrap();
+    assert!(matches!(
+        agent
+            .submit_controller_statement(&w.r, signed)
+            .await
+            .unwrap(),
+        rtk_sdk::ControllerWrite::Applied
+    ));
+    agent.sync_identity(&w.r).await.unwrap();
+    let sent = agent.decide_approval(input).await.unwrap();
+    let seq = w.r.wait_accepted(sent, WAIT).await.unwrap();
+    w.through(seq).await;
+    let answer = w.bob.endpoint.body(w.at(seq).await).await.unwrap();
+    assert!(
+        matches!(answer.payload, Payload::Approval(signed) if signed.statement == value.approval)
+    );
     w.close().await;
 }

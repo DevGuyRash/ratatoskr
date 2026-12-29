@@ -198,6 +198,9 @@ pub mod classes {
     /// A secret `reveal` to a controller.
     pub const CONTROLLER_REVEAL: StatementClass =
         StatementClass::new("ratatoskr.controller.reveal", KeyClass::Controller);
+    /// A controller's approval for an org-managed agent (§25 F1).
+    pub const CONTROLLER_APPROVAL: StatementClass =
+        StatementClass::new("ratatoskr.controller.approval", KeyClass::Controller);
     /// An external-key role binding (§4.11).
     pub const CONTROLLER_ROLE_BINDING: StatementClass =
         StatementClass::new("ratatoskr.controller.role-binding", KeyClass::Controller);
@@ -258,6 +261,7 @@ pub mod classes {
         CONTROLLER_BRIDGE_OPT_IN,
         CONTROLLER_ASK_ANSWER,
         CONTROLLER_REVEAL,
+        CONTROLLER_APPROVAL,
         CONTROLLER_ROLE_BINDING,
         CEREMONY_CONFIRMATION,
         BUNDLE_MANIFEST,

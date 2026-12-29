@@ -23,7 +23,7 @@ fn statement_matches(operation: OperationId, body: &rtk_proto::ControllerStateme
             ControllerStatementBody::BridgeOptIn { .. }
         ) | (
             OperationId::ConsentAnswer,
-            ControllerStatementBody::AskAnswer { .. }
+            ControllerStatementBody::AskAnswer { .. } | ControllerStatementBody::Approval { .. }
         ) | (
             OperationId::ConsentDerivativeRelax,
             ControllerStatementBody::DerivativeRelax { .. }
