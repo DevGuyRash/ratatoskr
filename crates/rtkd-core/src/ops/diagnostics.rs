@@ -2268,14 +2268,23 @@ async fn preflight_other(
             // The creator can preview an upload before activation, or a
             // confirmed use before the first delivery to custody. A denied
             // panel never falls through to the local policy.
-            let (policy, ended) = match held_page(context, secret.handle, 0).await? {
-                Some(panel) => (panel.policy, panel.revoked || panel.burned),
+            let (policy, limit) = match held_page(context, secret.handle, 0).await? {
+                Some(panel) => {
+                    let limit = if panel.revoked || panel.burned {
+                        Some(Outcome::PolicyDenied)
+                    } else if panel.held_for == me && panel.handle.budget_remaining() == Some(0) {
+                        Some(Outcome::SecretBudgetExhausted)
+                    } else {
+                        None
+                    };
+                    (panel.policy, limit)
+                }
                 None => {
                     let record = crate::bound_use::usable(context, secret.handle).await?;
                     if record.space != secret.space || record.policy.creator != me {
                         return Err(Error::refused(Outcome::NotFound, "secret metadata"));
                     }
-                    (record.policy, false)
+                    (record.policy, None)
                 }
             };
             let clause = policy
@@ -2301,7 +2310,7 @@ async fn preflight_other(
                 use_class: Some(clause.class),
                 reveal_equivalent: clause.class
                     == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4),
-                outcome: outcome.or_else(|| ended.then_some(Outcome::PolicyDenied)),
+                outcome: outcome.or(limit),
             });
             (
                 "secret.use".into(),
@@ -2390,7 +2399,7 @@ async fn preflight_other(
     result.registration = registration;
     if let Some(effect) = use_effect {
         result.effect = effect;
-        result.unknown.push("Existing request results, live authority, custodian limits and budget reservations are checked at execution".into());
+        result.unknown.push("Existing request results, live authority, the custodian rate window and budget reservations are checked at execution".into());
         if secrets
             .iter()
             .any(|prediction| prediction.outcome == Some(Outcome::CeremonyRequired))
