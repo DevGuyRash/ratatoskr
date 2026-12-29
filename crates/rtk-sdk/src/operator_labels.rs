@@ -24,8 +24,7 @@ impl Endpoint {
                     && (ctx
                         .tx
                         .any_with_prefix(crate::store::kind::PARTNER_ORG, &[])?
-                        || crate::sequencer::partner(ctx.tx, space)?.is_some()
-                        || crate::identity_journal::has_peers(ctx.tx)?))
+                        || crate::sequencer::partner(ctx.tx, space)?.is_some()))
             })
             .await?;
         if !federated {

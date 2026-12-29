@@ -143,12 +143,6 @@ const IN_FORCE: &str = "controllers-in-force";
 /// The proof of its own membership this device keeps for each space.
 const MEMBERSHIP_UPGRADED: &str = "identity-membership-upgraded";
 
-pub(crate) fn has_peers(tx: &Tx<'_>) -> Result<bool> {
-    Ok(tx
-        .get::<Signed<PeerDirectory>>(kind::SINGLETON, PEER_DIRECTORY)?
-        .is_some_and(|d| !d.statement.peers.is_empty()))
-}
-
 /// A journaled identity event and the sequencer's signed receipt for it: the copy each device
 /// keeps and the body of a broadcast notice.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
