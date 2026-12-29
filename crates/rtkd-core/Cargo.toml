@@ -131,7 +131,6 @@ seccompiler.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
-rtk-sdk = { workspace = true, features = ["test-support"] }
 rtk-custodian = { workspace = true, features = ["adapter-ci", "cell-test-backend", "remote-custodian"] }
 rtk-net.workspace = true
 proptest.workspace = true

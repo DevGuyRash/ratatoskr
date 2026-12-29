@@ -448,7 +448,8 @@ impl Endpoint {
                 compose.request = Some(outbox::RequestHeader {
                     request_id: request,
                     parent: None,
-                    op_class: rtk_types::OpClass::Control,
+                    // It takes nothing from anybody: a member that misses it lacks no stop.
+                    op_class: rtk_types::OpClass::Inform,
                     effect_class: None,
                     capability: None,
                     effect_key: None,

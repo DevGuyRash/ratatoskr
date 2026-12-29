@@ -71,19 +71,7 @@ pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Snapshot> {
     // retain the normal dependency-missing refusal.
     let mut budget = 128 * 1024usize;
     for (key, ()) in tx.scan_after::<()>(ACTIVE, space.as_bytes(), None, 1024)? {
-        let parties = tx.require(PARTIES, &key, "request parties")?;
-        let request = RequestId::from_bytes(
-            *key.last_chunk::<16>()
-                .ok_or_else(|| crate::store::corrupt(PARTIES))?,
-        );
-        let timeline = tx
-            .get::<RequestTimeline>(TIMELINE, &key)?
-            .unwrap_or_default();
-        let pending = Pending {
-            parent: tx.get(PARENT, &key)?,
-            parties,
-            timeline,
-        };
+        let (request, pending) = pending(tx, &key)?;
         let Some(left) = budget.checked_sub(16 + rtk_codec::to_vec(&pending)?.len()) else {
             break;
         };
@@ -93,15 +81,99 @@ pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Snapshot> {
     Ok(result)
 }
 
+fn pending(tx: &Tx<'_>, key: &[u8]) -> Result<(RequestId, Pending)> {
+    let request = RequestId::from_bytes(
+        *key.last_chunk::<16>()
+            .ok_or_else(|| crate::store::corrupt(PARTIES))?,
+    );
+    let pending = Pending {
+        parent: tx.get(PARENT, key)?,
+        parties: tx.require(PARTIES, key, "request parties")?,
+        timeline: tx
+            .get::<RequestTimeline>(TIMELINE, key)?
+            .unwrap_or_default(),
+    };
+    Ok((request, pending))
+}
+
 pub(crate) fn install(tx: &Tx<'_>, space: SpaceId, snapshot: &Snapshot) -> Result<()> {
+    put(tx, space, snapshot)?;
+    for (request, pending) in snapshot {
+        let key = crate::request::key(space, *request);
+        tx.put(ADMITTED, &key, &pending.timeline)?;
+    }
+    Ok(())
+}
+fn put(tx: &Tx<'_>, space: SpaceId, snapshot: &Snapshot) -> Result<()> {
     rebuild(tx, space, snapshot)?;
     for (request, pending) in snapshot {
         let key = crate::request::key(space, *request);
         tx.put(PARTIES, &key, &pending.parties)?;
         tx.put(TIMELINE, &key, &pending.timeline)?;
-        tx.put(ADMITTED, &key, &pending.timeline)?;
     }
     Ok(())
+}
+
+/// What was recorded of requests since the state that a missed control would be judged on, by space
+/// and position. It is kept as long as that state is ([`crate::missed`]).
+const SINCE: &str = "request-close-since";
+
+/// One position that bears on a request.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Step {
+    /// A signed header of this principal.
+    Header(PrincipalId),
+    /// The sequencer's notice that it closed the request.
+    Forced(RequestId, HeaderDigest, Timestamp),
+}
+
+fn keep(tx: &Tx<'_>, space: SpaceId, seq: Seq, step: Step) -> Result<()> {
+    if crate::missed::goes_back(tx, space)? {
+        tx.put(SINCE, &crate::receive::seq_key(space, seq), &step)?;
+    }
+    Ok(())
+}
+pub(crate) fn since(tx: &Tx<'_>, space: SpaceId) -> Result<std::collections::BTreeMap<Seq, Step>> {
+    tx.scan::<Step>(SINCE, space.as_bytes())?
+        .into_iter()
+        .map(|(key, step)| {
+            let seq = crate::store::exact(&key[16..], "position of a request's change")?;
+            Ok((Seq(u64::from_be_bytes(seq)), step))
+        })
+        .collect()
+}
+pub(crate) fn forget_since(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.delete_prefix(SINCE, space.as_bytes())
+}
+
+/// Every request of `space` that members compare, without the bound of a handoff.
+pub(crate) fn all(tx: &Tx<'_>, space: SpaceId) -> Result<Snapshot> {
+    let mut all = Snapshot::new();
+    for (key, ()) in tx.scan::<()>(ACTIVE, space.as_bytes())? {
+        let (request, pending) = pending(tx, &key)?;
+        all.insert(request, pending);
+    }
+    Ok(all)
+}
+/// Go back to `cut`: a request that began since begins again with [`again`].
+pub(crate) fn restore(tx: &Tx<'_>, space: SpaceId, cut: &Snapshot) -> Result<()> {
+    for (key, ()) in tx.scan::<()>(ACTIVE, space.as_bytes())? {
+        tx.delete(PARTIES, &key)?;
+        tx.delete(TIMELINE, &key)?;
+    }
+    put(tx, space, cut)
+}
+/// Take `step` at `seq` once more, now that the state before it is what the members hold. Who may
+/// claim follows from that state, and members compare what a request came to. The work itself never
+/// waited for this: it follows the claims in the order of the log.
+pub(crate) fn again(ctx: &mut Ctx<'_>, space: SpaceId, seq: Seq, step: Step) -> Result<()> {
+    match step {
+        Step::Forced(request, digest, at) => force(ctx.tx, space, request, digest, at),
+        Step::Header(sender) => match crate::receive::message(ctx.tx, space, seq)? {
+            Some(held) => take(ctx, &held.annotation, &held.header, sender, true),
+            None => Ok(()),
+        },
+    }
 }
 
 const PARENT: &str = "closure-parent";
@@ -168,6 +240,19 @@ pub(crate) fn record(
     header: &SignedHeader,
     sender: PrincipalId,
 ) -> Result<()> {
+    let at = &annotation.statement;
+    keep(ctx.tx, at.space, at.seq, Step::Header(sender))?;
+    take(ctx, annotation, header, sender, false)
+}
+
+/// `again` says that this position is judged once more: then what it did to the work itself stands.
+fn take(
+    ctx: &mut Ctx<'_>,
+    annotation: &SignedAnnotation,
+    header: &SignedHeader,
+    sender: PrincipalId,
+    again: bool,
+) -> Result<()> {
     let statement = &header.statement;
     let (space, request) = (statement.space, statement.subject_request());
     let annotated = &annotation.statement;
@@ -227,22 +312,23 @@ pub(crate) fn record(
         && crate::space::shown_roster(ctx, space)?
             .iter()
             .any(|m| m.device == author.device && m.principal == sender);
-    if replay && statement.kind == Kind::Progress {
+    if !again && replay && statement.kind == Kind::Progress {
         crate::request::apply_claim(ctx, statement, sender, at)?;
     }
     // A decline can itself confirm a pending stop. A control queued
     // while claimed can also arrive after the holder has already declined.
     // A missing appointment can also cause a readable body to be declined.
     // A verified resolution still applies when that appointment is gone.
-    if replay
-        || matches!(
-            transition,
-            rtk_proto::StateChange::Dispute
-                | rtk_proto::StateChange::ResolveDispute
-                | rtk_proto::StateChange::AppointedResolve(_)
-        )
-        || (transition == rtk_proto::StateChange::Cancel
-            && item.as_ref().is_some_and(MessageRecord::has_content))
+    if !again
+        && (replay
+            || matches!(
+                transition,
+                rtk_proto::StateChange::Dispute
+                    | rtk_proto::StateChange::ResolveDispute
+                    | rtk_proto::StateChange::AppointedResolve(_)
+            )
+            || (transition == rtk_proto::StateChange::Cancel
+                && item.as_ref().is_some_and(MessageRecord::has_content)))
     {
         crate::request_lifecycle::follow(ctx, statement, request, transition, sender, at)?;
     }
@@ -252,10 +338,11 @@ pub(crate) fn record(
             change,
             rtk_proto::StateChange::Cancel | rtk_proto::StateChange::CancelDescendants
         );
-    if cancels_tree && replay {
+    if !again && cancels_tree && replay {
         crate::safety::stop_known(ctx, space, request)?;
     }
-    if transition == rtk_proto::StateChange::Cancel
+    if !again
+        && transition == rtk_proto::StateChange::Cancel
         && (cancels_tree || change == rtk_proto::StateChange::Decline)
     {
         crate::safety::released(ctx, space, request, at)?;
@@ -281,11 +368,13 @@ pub(crate) fn record(
                 if closed {
                     // A repeated control preserves the original cleanup plan,
                     // but this can be the first evidence the child's lease ended.
-                    crate::safety::released(ctx, space, id, at)?;
+                    if !again {
+                        crate::safety::released(ctx, space, id, at)?;
+                    }
                     force(ctx.tx, space, id, annotated.header_digest, at)?;
                     // A local stop alone never closes a child across a cut.
                     // Both live and header-only cancellations use these edges.
-                    if replay || item.as_ref().is_some_and(MessageRecord::has_content) {
+                    if !again && (replay || item.as_ref().is_some_and(MessageRecord::has_content)) {
                         crate::request_lifecycle::follow(
                             ctx,
                             statement,
@@ -331,8 +420,19 @@ pub(crate) fn record(
     )
 }
 
-/// The caller has verified the notice's sequencer signature and payload binding.
-pub(crate) fn force(
+/// The caller has verified the signature and payload binding of the sequencer's notice at `seq`.
+pub(crate) fn forced(
+    tx: &Tx<'_>,
+    (space, seq): (SpaceId, Seq),
+    request: RequestId,
+    digest: HeaderDigest,
+    at: Timestamp,
+) -> Result<()> {
+    keep(tx, space, seq, Step::Forced(request, digest, at))?;
+    force(tx, space, request, digest, at)
+}
+
+fn force(
     tx: &Tx<'_>,
     space: SpaceId,
     request: RequestId,

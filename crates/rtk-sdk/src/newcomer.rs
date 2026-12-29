@@ -356,8 +356,10 @@ fn no_call(call: &crate::calls::Kept) -> bool {
 }
 /// The state of `space` as it is now.
 pub(crate) fn cut(ctx: &Ctx<'_>, space: SpaceId) -> Result<Cut> {
+    let mut state = capture(ctx, space)?;
+    state.requests = crate::request_close::all(ctx.tx, space)?;
     Ok(Cut {
-        state: capture(ctx, space)?,
+        state,
         #[cfg(feature = "calls")]
         call: crate::calls::kept(ctx.tx, space)?,
     })
@@ -366,6 +368,7 @@ pub(crate) fn cut(ctx: &Ctx<'_>, space: SpaceId) -> Result<Cut> {
 /// and those are not judged again.
 pub(crate) fn restore(ctx: &mut Ctx<'_>, space: SpaceId, cut: &Cut) -> Result<()> {
     install(ctx, space, &cut.state)?;
+    crate::request_close::restore(ctx.tx, space, &cut.state.requests)?;
     crate::bridge_approval::restore(ctx.tx, space, &cut.state.bridges)?;
     crate::let_in::restore(ctx.tx, space, &cut.state.bridge_admissions)?;
     crate::derivation::restore(ctx, space, &cut.state.derivatives)?;
