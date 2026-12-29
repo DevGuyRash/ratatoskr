@@ -1180,7 +1180,7 @@ async fn a_cross_post_accepted_unheard_is_deleted_with_its_source() {
 
     world.held.send_replace(deployment::Held {
         spaces: vec![to],
-        from_commit: false,
+        ..Default::default()
     });
     let done = runner.run(&b, from, request, &system).await.unwrap();
     let rtk_sdk::EffectOutcome::Done { response, .. } = done else {

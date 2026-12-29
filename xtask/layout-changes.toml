@@ -82,6 +82,8 @@
 "secret_consent.rs rtk-sdk::OfferedSecret.custodians: added BTreeMap<DeviceId, X25519Public> default skip_serializing_if=std::collections::BTreeMap::is_empty without a known default and omission pair" = "A consent offer binds the selected device keys."
 "secret_consent.rs rtk-sdk::Answer.acceptance: added Option<Signed<SecretAcceptance>> without a known default and omission pair" = "The consent reply transports signed acceptance."
 "secret_standing.rs rtk-sdk::GivenSecret.onward: added bool default without a known default and omission pair" = "The endpoint remembers whether the maker authorized onward delivery in this unreleased store."
+"secret_standing.rs rtk-sdk::SecretGift: removed type named { after: Seq, creator: PrincipalId, device: DeviceId, expires: Timestamp, generation: Generation, handle: SecretHandleId, space: SpaceId }" = "Re-exported from rtk-proto with the same fields."
+"protocol.rs rtk-custodian::AcceptFacts.twin_of: removed Option<SecretHandleId>" = "Sent only, between a daemon and the custodian installed with it."
 "policy.rs rtk-secrets::RelayCertificate.after: added Seq without a known default and omission pair" = "A new relay certificate signs the authority cursor."
 "config.rs rtkd-core::RemoteCustodian: removed type named { addresses: Vec<IpAddr>, ca: PathBuf, client_certificate: PathBuf, client_key: PathBuf, custodian_key: String, endpoint: String, spki: Vec<String>, statement_key: String }" = "Remote configuration is now shared as rtk_custodian::RemoteConfig."
 "custody.rs rtkd-core::Command::Activate.evidence: added Delivery without a known default and omission pair" = "The activation command carries the evidence needed to verify delivery."
