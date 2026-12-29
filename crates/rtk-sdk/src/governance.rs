@@ -844,10 +844,9 @@ pub(crate) fn held_capability(
     required: &BTreeSet<Right>,
 ) -> Result<Option<CapabilityRef>> {
     let revoked = crate::facts::marks(ctx.tx)?.revoked;
-    for issuance in record.policy.grants.iter().map(|signed| &signed.statement) {
-        if issuance.grantee() == Some(principal)
+    for issuance in record.policy.live_issuances(principal, ctx.now) {
+        if issuance.held_by(record, ctx.inner.keys().verifying_key())?
             && !issuance.revocation.iter().any(|id| revoked.contains(id))
-            && record.policy.stands_behind(issuance, ctx.now)
             && issuance.grants.iter().all(|grant| grant.expiry > ctx.now)
             && required.iter().all(|right| {
                 issuance
@@ -903,6 +902,13 @@ fn first_expiry(issuance: &GrantIssuance) -> Timestamp {
 }
 
 impl GrantIssuance {
+    /// Whether this device can exercise the grant itself, without a further delegation.
+    pub(crate) fn held_by(&self, record: &SpaceRecord, key: VerifyingKey) -> Result<bool> {
+        let token = capability_of(self)?;
+        let issuer = crate::capability::certified(record, &token)?;
+        Ok(token.claims(issuer.root)?.holder == key.to_bytes())
+    }
+
     /// The one principal every grant of this issuance is for.
     pub(crate) fn grantee(&self) -> Option<PrincipalId> {
         let first = self.grants.first()?.grantee;

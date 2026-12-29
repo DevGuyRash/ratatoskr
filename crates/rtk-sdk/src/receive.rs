@@ -910,46 +910,20 @@ pub(crate) fn operation_authority_constraints(
     }
     let revoked: Vec<Vec<u8>> = marks.revoked.iter().cloned().collect();
     let audience = format!("space:{}", record.space.to_bare_string());
-    // Grants are issued to a principal but remain holder-bound. A principal may have more than
-    // one active device, so accept the token when its concrete holder is any current device of
-    // that principal. No principal-level authority is inferred from a failed candidate.
-    let mut holders = vec![holder];
-    if let Some(principal_facts) = facts::load(ctx.tx, sender.principal)? {
-        let device_set =
-            principal_facts.device_set_with_trust(ctx.tx, ctx.now, &ctx.inner.trust)?;
-        for key in device_set.active_device_keys() {
-            if !holders.contains(&key) {
-                holders.push(key);
-            }
-        }
-    }
+    // The authenticated sender (or the proxy's signed attribution) fixes the presenting
+    // key. Only the token's own delegation proofs may extend its set of holders (§4.10).
     let issuer = crate::capability::issuer(ctx, record, &token)?;
-    let mut verification = None;
-    let mut last_error = None;
-    for candidate in holders {
-        match verify_capability(
-            registry,
-            &token,
-            issuer.root,
-            ctx.now,
-            operation,
-            &audience,
-            candidate.to_bytes(),
-            &revoked,
-            revocation_as_of,
-        ) {
-            Ok(value) => {
-                verification = Some(value);
-                break;
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-    let verification = verification.ok_or_else(|| {
-        last_error
-            .map(|error| error.outcome())
-            .unwrap_or(Outcome::PolicyDenied)
-    })?;
+    let verification = verify_capability(
+        registry,
+        &token,
+        issuer.root,
+        ctx.now,
+        operation,
+        &audience,
+        holder.to_bytes(),
+        &revoked,
+        revocation_as_of,
+    ).map_err(|error| error.outcome())?;
     crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let rules = record.policy.rules(sender.principal).unwrap_or_default();
