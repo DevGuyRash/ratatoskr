@@ -112,6 +112,7 @@ impl BoundaryChecks for MirrorBoundary {
         if kind == OutboundKind::BurnDeletion {
             return Ok(());
         }
+        crate::attach::require_mode(&self.endpoint, config.mode.wire()).await?;
         if self.statement {
             return Ok(());
         }

@@ -403,14 +403,74 @@ enum RemoteStep {
         #[arg(long)]
         code: String,
     },
+    /// At the infrastructure authority, sign a verified placement proposal.
+    Endorse {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        code: String,
+        #[arg(long)]
+        daemon_controller: String,
+        #[arg(long)]
+        custodian_controller: String,
+    },
+    /// Install the signed declaration and print the answer to carry to the daemon.
+    Place {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        owner: String,
+    },
     /// On the agent's machine: use the custodian whose answer is on the input, from the daemon's
     /// next start.
     Connect {
         #[arg(long)]
         state_dir: PathBuf,
+        /// Independent authority public key. Without it an unsigned pairing stays SC-3.
+        #[arg(long)]
+        owner: Option<String>,
         /// The code the answer was printed with.
         #[arg(long)]
         code: String,
+    },
+    /// On the custodian host, compare and pin the recovery code's public backup key.
+    BackupKey {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        name: String,
+    },
+    /// On a fresh custodian host, stage a local backup before init.
+    Restore {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        backup: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+    },
+    /// After stopping the remote service, end the admitted daemon's access.
+    Disconnect {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// On the custodian machine, pin the organization and log for recipient checks.
+    Trust {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        connection: PathBuf,
+        #[arg(long)]
+        fingerprint: String,
+    },
+    /// On the custodian machine, replace the signed partner list and restart to apply.
+    Partners {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        partner_orgs: PathBuf,
     },
     /// On the custodian's machine: serve the use API.
     Serve {
@@ -703,10 +763,41 @@ enum Command {
         #[arg(long)]
         state_dir: PathBuf,
     },
-    Verifier,
+    /// Pin a signed initial V set from stdin before custody first starts.
+    #[cfg(any(unix, windows))]
+    VerifierInit(VerifierArgs),
+    /// Print the public key for a single-transition log. Supply its origin on stdin.
+    #[cfg(any(unix, windows))]
+    VerifierLogKey(VerifierArgs),
+    /// Freeze, witness and adopt the successor plan from stdin, or resume that handover.
+    #[cfg(any(unix, windows))]
+    VerifierChange(VerifierArgs),
+    /// Check the active V set with a fresh signed challenge.
+    #[cfg(any(unix, windows))]
+    VerifierCheck(VerifierArgs),
+    /// Install a dedicated HTTPS verifier from a JSON declaration on stdin.
+    #[cfg(any(unix, windows))]
+    VerifierInstall {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
+    /// Serve the installed verifier.
+    Verifier {
+        #[arg(long)]
+        state_dir: PathBuf,
+    },
     /// Install, upgrade or remove the Linux system install as root, or stage its files for
     /// review (§17.5). Options left out of an upgrade keep what is installed.
     Install(Box<InstallArgs>),
+}
+#[cfg(any(unix, windows))]
+#[derive(clap::Args)]
+struct VerifierArgs {
+    #[arg(long)]
+    state_dir: PathBuf,
+    /// Use the gateway custodian state directory and key layout.
+    #[arg(long)]
+    gateway: bool,
 }
 #[derive(clap::Args)]
 struct InstallArgs {
@@ -754,7 +845,8 @@ struct InstallArgs {
     /// A service's remote broker and its pinned trust.
     #[arg(long = "broker", value_name = "SERVICE=FILE")]
     brokers: Vec<String>,
-    /// The key-transparency trust of the organization a service enrolls in with `rtk enroll`.
+    /// The key-transparency log a service's remote broker hosts. Name it with every `--broker`: a
+    /// service without it can be introduced to nobody there.
     #[arg(long = "kt-trust", value_name = "SERVICE=FILE")]
     kt_trust: Vec<String>,
     /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
@@ -1218,6 +1310,43 @@ fn execute(cli: Cli) -> Result<()> {
             runtime()?.block_on(service.start())
         }
         #[cfg(any(unix, windows))]
+        Command::VerifierInit(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::initialize(
+                &args.state_dir,
+                args.gateway,
+                verifier_input()?,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
+        Command::VerifierLogKey(args) => verifier_output(rtkd_core::roles::verifiers::log_key(
+            &args.state_dir,
+            args.gateway,
+            verifier_input()?,
+        )?),
+        #[cfg(any(unix, windows))]
+        Command::VerifierChange(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::change(
+                &args.state_dir,
+                args.gateway,
+                verifier_input()?,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
+        Command::VerifierCheck(args) => runtime()?
+            .block_on(rtkd_core::roles::verifiers::check(
+                &args.state_dir,
+                args.gateway,
+            ))
+            .and_then(verifier_output),
+        #[cfg(any(unix, windows))]
+        Command::VerifierInstall { state_dir } => verifier_output(
+            rtkd_core::roles::verifiers::install(&state_dir, verifier_input()?)?,
+        ),
+        #[cfg(any(unix, windows))]
+        Command::Verifier { state_dir } => {
+            runtime()?.block_on(rtkd_core::roles::verifiers::serve(&state_dir))
+        }
+        #[cfg(any(unix, windows))]
         Command::VerifierKey { state_dir } => {
             let mut bytes = Vec::new();
             std::io::stdin()
@@ -1624,12 +1753,32 @@ fn execute(cli: Cli) -> Result<()> {
             Outcome::CapabilityAbsent,
             "extension process isolation construction",
         )),
-        Command::Authority | Command::Witness { .. } | Command::Verifier => Err(Error::refused(
+        #[cfg(not(any(unix, windows)))]
+        Command::Verifier { .. } => Err(Error::refused(Outcome::CapabilityAbsent, "verifier")),
+        Command::Authority | Command::Witness { .. } => Err(Error::refused(
             Outcome::TargetUnavailable,
             "role requires authenticated deployment configuration",
         )),
     }
 }
+#[cfg(any(unix, windows))]
+fn verifier_input() -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(1_048_577)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 1_048_576 {
+        return Err(Error::refused(Outcome::Overloaded, "verifier installation"));
+    }
+    Ok(bytes)
+}
+#[cfg(any(unix, windows))]
+fn verifier_output(report: serde_json::Value) -> Result<()> {
+    serde_json::to_writer(std::io::stdout().lock(), &report)
+        .map_err(|_| Error::refused(Outcome::Failed, "verifier report"))
+}
+
 fn daemon_config(state_dir: &std::path::Path) -> Result<rtkd_core::config::DaemonConfig> {
     let path = state_dir.join("daemon.toml");
     if path.try_exists()? {
@@ -1788,7 +1937,40 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
         RemoteStep::Status { state_dir } => remote_host::status(&state_dir),
         RemoteStep::Request { state_dir } => remote_host::request(&state_dir),
         RemoteStep::Admit { state_dir, code } => remote_host::admit(&state_dir, &code).await,
-        RemoteStep::Connect { state_dir, code } => remote_host::connect(&state_dir, &code).await,
+        RemoteStep::Endorse {
+            state_dir,
+            code,
+            daemon_controller,
+            custodian_controller,
+        } => {
+            remote_host::endorse(&state_dir, &code, [daemon_controller, custodian_controller]).await
+        }
+        RemoteStep::Place { state_dir, owner } => remote_host::place(&state_dir, &owner).await,
+        RemoteStep::Connect {
+            state_dir,
+            code,
+            owner,
+        } => remote_host::connect(&state_dir, &code, owner.as_deref()).await,
+        RemoteStep::BackupKey {
+            state_dir,
+            file,
+            name,
+        } => remote_host::backup_key(&state_dir, &file, &name),
+        RemoteStep::Restore {
+            state_dir,
+            backup,
+            key_file,
+        } => remote_host::restore(&state_dir, &backup, &key_file),
+        RemoteStep::Disconnect { state_dir } => remote_host::disconnect(&state_dir),
+        RemoteStep::Partners {
+            state_dir,
+            partner_orgs,
+        } => remote_host::partners(&state_dir, &partner_orgs),
+        RemoteStep::Trust {
+            state_dir,
+            connection,
+            fingerprint,
+        } => remote_host::trust(&state_dir, &connection, &fingerprint),
         RemoteStep::Serve { state_dir } => {
             remote_host::serve(&state_dir, async {
                 let _ = shutdown_signal().await;
@@ -1983,6 +2165,11 @@ async fn run(
     // authority calls are refused, with the typed reason where it is known, and the supervisor
     // restarts a failed role with backoff.
     let mut plan = SupervisorPlan::user(std::env::current_exe()?);
+    for child in &mut plan.children {
+        if child.role == ProcessRole::Custodian {
+            child.required = false;
+        }
+    }
     if remote.is_some() || installed.is_some() {
         plan.children
             .retain(|child| child.role != ProcessRole::Custodian);
@@ -2021,7 +2208,7 @@ async fn run(
     let supervisor = if plan.children.is_empty() {
         None
     } else {
-        Some(Supervisor::start_in(
+        Some(Supervisor::start_for(
             plan,
             RestartPolicy {
                 start_timeout: rtkd_core::supervisor::START_PATIENCE,
@@ -2029,6 +2216,7 @@ async fn run(
             },
             Arc::new(rtk_env::SystemClock),
             state_dir.clone(),
+            bridge.is_some(),
         )?)
     };
     let supervised = |role: ProcessRole| match &supervisor {
@@ -2036,7 +2224,6 @@ async fn run(
         None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
     };
     let result = async {
-        let mut veiled_unavailable = false;
         let (custodian_peer, mut peers) = match &remote {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             None if installed.is_some() => {
@@ -2044,30 +2231,20 @@ async fn run(
                     unreachable!("an installed custodian")
                 };
                 let peer = rtkd_core::custody::CustodianPeer::Service(peer.clone());
-                // Its unit started first; without it nothing here can serve (§17.5).
-                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(target: "rtk_service", %reason, "veiled use is unavailable");
-                    veiled_unavailable = true;
-                }
+                // Its unit started first. Without it, or with somebody else on its socket, an
+                // installed service does not serve (§17.5): the service manager starts it again.
+                peer.describe().await?;
                 (peer, Vec::new())
             }
             None => {
-                let mut custodian = supervised(ProcessRole::Custodian)?;
-                custodian.wait_running().await?;
+                let custodian = supervised(ProcessRole::Custodian)?;
                 let peer = rtkd_core::custody::CustodianPeer::Local(custodian.clone());
-                // Veiled use is reported unavailable, with the custodian's reason, where this
-                // host constructs no T-CELL (§7.11). Most people's machines construct none, so the
-                // default log says it only when a secret is refused for it.
-                if let Some(reason) = peer.describe().await?.veiled_unavailable() {
-                    tracing::warn!(%reason, "veiled use is unavailable");
-                    veiled_unavailable = true;
-                }
                 (peer, vec![(ProcessRole::Custodian, custodian)])
             }
             #[cfg(feature = "remote-custodian")]
             Some(remote) => (
                 rtkd_core::custody::CustodianPeer::Remote(Arc::new(
-                    rtkd_core::custody::RemoteCustodian::connect(remote).await?,
+                    rtkd_core::custody::RemoteCustodian::configured(remote.clone()),
                 )),
                 Vec::new(),
             ),
@@ -2088,7 +2265,6 @@ async fn run(
         );
         // Without a separated custodian; `current_classes` adds what one earns now. No cell runs
         // beside a remote one (§7.11 T-CELL).
-        let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         let (changes, _) = tokio::sync::watch::channel(0);
         let config_store = rtkd_core::config::ConfigStore::open(
             state_dir.join("daemon.toml"),
@@ -2117,6 +2293,9 @@ async fn run(
         };
         rtkd_core::second_device::require_not_second_device(&state_dir)?;
         let endpoint = rtkd_core::endpoint::EndpointRuntime::open_as(&state_dir, &enroll).await?;
+        let lifecycle = rtkd_core::ops::daemon::Lifecycle::default();
+        let veiled_unavailable = lifecycle.prepare_custody(&custodian_peer, &endpoint).await;
+        let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         if rtk_env::JsonLinesSink::requested() {
             let sink = rtk_env::JsonLinesSink::create_run(&state_dir.join("endpoint-decisions.jsonl"), |path| rtk_crypto::private_fs::create(path))?;
             endpoint.endpoint().trace_decisions(Arc::new(sink));
@@ -2228,7 +2407,7 @@ async fn run(
             tokens: tokens.clone(),
             agents,
             caller: None,
-            lifecycle: Default::default(),
+            lifecycle,
         });
         context.agents.attach().await;
         context.resume_joins().await;
@@ -2301,9 +2480,14 @@ async fn run(
                     }
                     pause = (pause * 2).min(std::time::Duration::from_secs(60));
                 }
-                context.agents.attach().await;
             })
         });
+        let attached_agents = tokio::spawn(
+            context
+                .agents
+                .clone()
+                .keep_attached(context.lifecycle.shutdown.clone()),
+        );
         // Keep the principal's identity journal current and publish its state in KT.
         let maintenance = context.endpoint.clone().map(|runtime| {
             tokio::spawn(rtkd_core::identity::run_maintenance(
@@ -2482,6 +2666,7 @@ async fn run(
         let _ = archives.await;
         let _ = reminders.await;
         let _ = secrets.await;
+        let _ = attached_agents.await;
         if let Some(maintenance) = maintenance {
             let _ = maintenance.await;
         }

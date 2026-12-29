@@ -979,6 +979,9 @@ async fn remove(
     context: &DispatchContext,
     endpoint: &EndpointRuntime,
 ) -> Result<Value> {
+    if principal == endpoint.principal() {
+        context.require_secret_owner().await?;
+    }
     if device == Some(endpoint.device()) {
         return Err(Error::refused(
             Outcome::PolicyDenied,
@@ -1017,7 +1020,12 @@ async fn remove(
                 },
             );
         }
-        if info.state == rtk_sdk::SpaceState::Rejoining {
+        if endpoint
+            .endpoint()
+            .awaits_return(space)
+            .await
+            .map_err(domain)?
+        {
             // Nothing can be signed into the space without a fresh leaf (PRD §4.6). The ends of what
             // this device knows it gave are written now, and the daemon goes on publishing them.
             let published = crate::secret_ends::end_all_in(context, endpoint, space)
@@ -1038,9 +1046,15 @@ async fn remove(
                     operation,
                     Outcome::LeavePending,
                     None,
-                    Some(&format!(
-                        "This device gave the space up. It was restored from a backup, so its old place there, if it still has one, stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
-                    )),
+                    Some(&if info.state == rtk_sdk::SpaceState::Contradicted {
+                        format!(
+                            "This device gave the space up. It had stopped there because it missed a change, and cannot sign a leave. If it still has a place there, that stays until a member removes it. {ended_secrets} secrets it shared {known}."
+                        )
+                    } else {
+                        format!(
+                            "This device gave the space up. It was restored from a backup, so its old place there, if it still has one, stays until a member removes it. {ended_secrets} secrets it knows it shared {known}. What it shared after the backup it does not know: that can be used until it expires, or until this device is removed or revoked."
+                        )
+                    }),
                 );
             }
             return crate::api::completed(
@@ -1086,8 +1100,14 @@ async fn remove(
             )),
         );
     }
-    let client = endpoint.sequencer().await?;
     let sdk = endpoint.endpoint();
+    // Who may not remove anybody hears that, whether or not the sequencer can be reached. An order
+    // is kept only where it can be: it goes on by itself once it is written down.
+    match sdk.managed_member_devices(space, principal, true).await {
+        Err(error) if error.outcome() != Outcome::NotFound => return Err(domain(error)),
+        _ => {}
+    }
+    let client = endpoint.sequencer().await?;
     let members = sdk
         .order_removal(space, principal, device)
         .await

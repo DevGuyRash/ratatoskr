@@ -402,17 +402,33 @@ async fn joins<C>(w: &World<C>, seed: u64) -> (Member, BrokerClient) {
     (erin, e)
 }
 
-/// Bob starts nothing after a header that nobody signed, until the members have compared what they
-/// hold. They do that when somebody joins.
-async fn goes_on(w: &World<common::OffClock>, seed: u64) -> (Member, BrokerClient) {
-    let bob = &w.bob.endpoint;
-    assert!(bob.space_info(w.space).await.unwrap().agents_held);
-    let joined = joins(w, seed).await;
-    eventually(bob, || async {
-        !bob.space_info(w.space).await.unwrap().agents_held
-    })
+/// Bob starts nothing after a header that nobody signed. It may stand where a stop was, and nobody can
+/// show him what it was. That the members ask each other about it frees nothing (§12.1, §14.5).
+async fn stays_held<C>(w: &World<C>) {
+    for member in [&w.alice, &w.bob, &w.carol] {
+        assert!(
+            member
+                .endpoint
+                .space_info(w.space)
+                .await
+                .unwrap()
+                .agents_held
+        );
+        member.endpoint.request_state_confirmations().await.unwrap();
+    }
+    w.through(
+        w.broker
+            .log(w.space)
+            .await
+            .last()
+            .unwrap()
+            .annotation
+            .statement
+            .seq,
+    )
     .await;
-    joined
+    let bob = w.bob.endpoint.space_info(w.space).await.unwrap();
+    assert!(bob.agents_held);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -510,6 +526,13 @@ async fn an_approver_who_came_later_answers_whoever_that_question_was_put_to() {
     read_to(&erin, w.space, questions[3]).await;
     answers.push(answer(&erin, &e, w.at(questions[3]).await).await);
 
+    // What she approved, runs.
+    w.through(*answers.last().unwrap()).await;
+    for n in 1..=4 {
+        done(w.runs(id(n), &w.system).await);
+    }
+    assert_eq!(w.fake.counts().performed, 4);
+
     // And one that nobody signed.
     let mut forged = w.item(asked[4]).await.header;
     forged.statement.audience = everybody();
@@ -534,13 +557,13 @@ async fn an_approver_who_came_later_answers_whoever_that_question_was_put_to() {
         cannot_read(&w.robot, message).await;
     }
     w.through(*answers.last().unwrap()).await;
-    let (_, f) = goes_on(&w, 8220).await;
-    for n in 1..=5 {
-        done(w.runs(id(n), &w.system).await);
-    }
-    assert_eq!(w.fake.counts().performed, 5);
+    stays_held(&w).await;
+    // The fifth she approved as well, and it waits.
+    let runner = EffectRunner::new(w.bob.endpoint.clone());
+    let claimed = runner.claim(&w.b, w.space, id(5), Generation(1)).await;
+    assert_eq!(claimed.unwrap_err().outcome(), Outcome::PolicyDenied);
+    assert_eq!(w.fake.counts().performed, 4);
     e.close().await;
-    f.close().await;
     w.close().await;
 }
 
@@ -616,14 +639,12 @@ async fn a_private_cross_post_is_asked_about_as_privately() {
             assert_eq!(audience, three, "{what}, forged first: {forged}");
             cannot_read(&w.dave, message).await;
         }
-        let newcomer = match forged {
-            true => Some(goes_on(&w, 8310).await),
-            false => None,
-        };
-        let system = bob.export_system(plan).await.unwrap();
-        done(w.runs(request, &system).await);
-        if let Some((_, client)) = newcomer {
-            client.close().await;
+        if forged {
+            // The first ran. This one was answered alike and waits.
+            stays_held(&w).await;
+        } else {
+            let system = bob.export_system(plan).await.unwrap();
+            done(w.runs(request, &system).await);
         }
     }
     w.close().await;
@@ -1138,5 +1159,71 @@ async fn delivery_review_answer_without_evidence_is_still_open() {
     lost.lift();
     assert_eq!(open, [question]);
     assert!(shown(&w.carol, w.space).await.is_empty());
+    w.close().await;
+}
+
+/// Somebody offline sends by writing a bundle (§5.1): what they decided and what they wrote after it
+/// all travel in that one file, the proof before the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_given_offline_leaves_with_its_proof_in_one_bundle() {
+    let mut w = world(9100).await;
+    w.asks_for_payout(id(1), 5).await;
+    let question = w.bob_asks(id(1)).await;
+    let question = w.at(question).await;
+    let carol = &w.carol.endpoint;
+    let ask = carol.approval_ask(question).await.unwrap();
+    let proposal = propose(&w.carol, ask).await.unwrap();
+    let signed = common::confirmed(&w.carol, proposal).await;
+    w.c.close().await;
+    let answer = carol.approve_with_ceremony(proposal, signed).await.unwrap();
+    carol
+        .send_text(w.space, w.thread, "written after it".into())
+        .await
+        .unwrap();
+
+    let files = carol
+        .export_bundle(w.space, Seq(u64::MAX), 4 * 1024 * 1024, 128)
+        .await
+        .unwrap();
+    let mut left = Vec::new();
+    for file in files {
+        let bundle = rtk_proto::UnverifiedBundle::decode(&file).unwrap();
+        let bundle = bundle.verify(&carol.device_key()).unwrap();
+        for item in bundle.items() {
+            if let rtk_proto::BundleItem::SignedOutbound(send) = item {
+                left.push(send.statement.header.statement.kind.clone());
+            }
+        }
+    }
+    use rtk_types::Kind;
+    assert_eq!(left, [Kind::Control, Kind::Approval, Kind::Text]);
+
+    w.c = BrokerClient::start(carol.clone(), w.broker.connector());
+    let answered = w.c.wait_accepted(answer, WAIT).await.unwrap();
+    w.through(answered).await;
+    done(w.runs(id(1), &w.system).await);
+    w.close().await;
+}
+
+/// Carol is no party to the request and holds only the question. Once the operation has run, the
+/// question asks for nothing, also after her answer has expired. The second one is still open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_question_whose_request_closed_does_not_come_back_when_the_answer_expires() {
+    let w = world(9200).await;
+    w.asks_for_payout(id(1), 5).await;
+    w.asks_for_payout(id(2), 6).await;
+    let first = w.bob_asks(id(1)).await;
+    let second = w.bob_asks(id(2)).await;
+    assert_eq!(shown(&w.carol, w.space).await, [first, second]);
+    let answered = answer(&w.carol, &w.c, w.at(first).await).await;
+    w.through(answered).await;
+    done(w.runs(id(1), &w.system).await);
+    let ran = w.bob.endpoint.space_info(w.space).await.unwrap().cursor;
+    w.through(ran).await;
+    assert_eq!(shown(&w.carol, w.space).await, [second]);
+
+    // `propose` lets an answer stand for twenty minutes, and the requests for an hour.
+    w.clock.advance(DurationMs::from_mins(21));
+    assert_eq!(shown(&w.carol, w.space).await, [second]);
     w.close().await;
 }

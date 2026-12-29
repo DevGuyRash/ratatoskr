@@ -18,12 +18,7 @@ pub(crate) struct ProviderBudget {
 }
 
 /// Whether `operation` calls a provider that charges for it.
-pub(crate) fn charges(operation: &OperationManifest) -> bool {
-    operation
-        .params
-        .iter()
-        .any(|param| param.name == "reservation_sha256")
-}
+pub(crate) use rtk_sdk::secret_driver::bound::charges;
 
 impl ProviderBudget {
     /// Reserve every input token the conversation of `operation` can hold, and the output that
@@ -132,5 +127,45 @@ pub(crate) async fn cancel_unstarted(endpoint: &Endpoint, ledger: BudgetId, requ
         .await
     {
         tracing::warn!(outcome = %error.outcome(), "provider reservation stays reserved until recovery settles it");
+    }
+}
+
+/// Keep the original use alive to finish accounting. A stop goes over a separate
+/// authenticated connection because the use connection is waiting for its answer.
+pub(crate) async fn watch<T>(
+    endpoint: &Endpoint,
+    ledger: BudgetId,
+    permit: &EffectPermit,
+    peer: &crate::custody::CustodianPeer,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let interrupt = async {
+        if let Err(error) = endpoint
+            .wait_provider_cancel(ledger, permit.space, permit.request)
+            .await
+        {
+            tracing::warn!(outcome = %error.outcome(), "provider cancellation unavailable");
+            return;
+        }
+        loop {
+            match peer
+                .gate(GateCall::CancelGeneration {
+                    attempt: permit.attempt,
+                    ext_key: permit.ext_key,
+                })
+                .await
+            {
+                Ok(GateAnswer::Done) => return,
+                // Authorization and transport setup can still be in progress. This
+                // signal is idempotent and never starts or repeats a generation.
+                _ => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+            }
+        }
+    };
+    tokio::pin!(work);
+    tokio::select! {
+        answer = &mut work => answer,
+        () = interrupt => work.await,
     }
 }

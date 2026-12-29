@@ -31,6 +31,7 @@ pub fn policy() -> UsePolicy {
             production: false,
         },
         recipients: vec![Recipient {
+            device: None,
             principal: principal(2),
             agent: true,
             custodian: CustodianId([1; 32]),

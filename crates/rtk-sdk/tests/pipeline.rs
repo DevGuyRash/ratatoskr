@@ -1237,3 +1237,27 @@ async fn a_secret_reaches_a_model_context_only_as_its_handle() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_manifest_cannot_authorize_dispatch() {
+    let (pki, alice, bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    bob.withdraw_manifest(&pki).await;
+    let message = typed_request(
+        &alice,
+        &bob,
+        &a,
+        space,
+        common::NOTIFY_E3,
+        common::NOTIFY_E3,
+    )
+    .await;
+    let history = bob.endpoint.history(space).await.unwrap();
+    let entry = history.iter().find(|e| e.message == message).unwrap();
+    assert_eq!(
+        entry.status,
+        HistoryStatus::Denied(Outcome::DeclinedByExecutor)
+    );
+    assert!(bob.endpoint.inbox_entry(message).await.unwrap().is_none());
+    a.close().await;
+    b.close().await;
+}

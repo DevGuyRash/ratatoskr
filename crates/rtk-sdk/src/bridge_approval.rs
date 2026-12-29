@@ -392,7 +392,7 @@ impl StandingApproval {
             .map(|carried| carried.approval.digest())
             .collect::<std::result::Result<_, _>>()?)
     }
-    fn approvers(&self) -> BTreeSet<PrincipalId> {
+    pub(crate) fn approvers(&self) -> BTreeSet<PrincipalId> {
         self.approvals
             .iter()
             .map(|carried| carried.approval.statement.approver_principal)
@@ -453,6 +453,22 @@ fn decidable<S: Standing + serde::de::DeserializeOwned>(
     })
 }
 
+/// Whether the request closed after the question about it was put, as the signed headers tell a
+/// device that does not hold the request. One that was taken up again asks anew.
+fn closed_since(ctx: &crate::endpoint::Ctx<'_>, request: &ApprovalRequest) -> Result<bool> {
+    let Some(question) = request.question else {
+        return Ok(false);
+    };
+    let Some(asked) = crate::receive::message(ctx.tx, question.space, question.seq)? else {
+        return Ok(false);
+    };
+    let asked_at = asked.annotation.statement.delivered_at;
+    Ok(
+        crate::request_close::closed_at(ctx.tx, request.space, request.request)?
+            .is_some_and(|closed| asked_at <= closed),
+    )
+}
+
 /// For an ordinary operation the executor excludes the original requester (§6.9).
 /// A later member may have only the question. Until it knows the original sender
 /// it excludes the asker, so other approvers can still answer the typed question.
@@ -482,6 +498,7 @@ pub(crate) fn can_answer(
                 crate::safety::header_record(ctx, space, request.request)?
                     .map_or(asker, |header| header.sender)
                     != member
+                    && !closed_since(ctx, request)?
             }
         },
     })
@@ -1157,6 +1174,16 @@ pub(crate) fn replace(
             tx.put(PAST, &row_key(space, registration), &row)?;
         }
     }
+    restore(tx, space, rows)
+}
+
+/// Go back to `rows`, the attachments this device held in `space` before it judges the controls since
+/// once more.
+pub(crate) fn restore(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    rows: &BTreeMap<RegistrationId, HeldAttachment>,
+) -> Result<()> {
     tx.delete_prefix(ANNOUNCED, space.as_bytes())?;
     for (registration, row) in rows {
         tx.put(ANNOUNCED, &row_key(space, *registration), row)?;
@@ -1268,7 +1295,7 @@ fn judge_in_space(
         else {
             continue;
         };
-        verify_posture(ctx, carried, signer.principal, ctx.now)?;
+        shown_posture(ctx, carried, signer.principal, ctx.now)?;
         let confirmed = match &carried.ceremony {
             Some(evidence) => approval::confirmed_by(
                 evidence,
@@ -1473,6 +1500,29 @@ pub(crate) fn is_bridge(
     Ok(false)
 }
 
+/// What the approver's org declared of the device that confirmed, as it came with the approval. Every
+/// member judges it alike.
+fn shown_posture(
+    ctx: &crate::endpoint::Ctx<'_>,
+    carried: &Carried,
+    principal: PrincipalId,
+    at: Timestamp,
+) -> Result<crate::MemberPosture> {
+    let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
+    let device = evidence.confirmation.statement.device;
+    let signed = carried
+        .posture
+        .as_ref()
+        .ok_or(Outcome::SeparationRequired)?;
+    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    if posture.declaration.controller_separation == rtk_types::ControllerSeparation::Cc3 {
+        return Err(Outcome::SeparationRequired.into());
+    }
+    Ok(posture)
+}
+
+/// The same, with what this endpoint itself knows of the approver's devices. Members know different
+/// things of them, so this decides nothing that the space's state follows from.
 fn verify_posture(
     ctx: &crate::endpoint::Ctx<'_>,
     carried: &Carried,
@@ -1481,11 +1531,7 @@ fn verify_posture(
 ) -> Result<()> {
     let evidence = carried.ceremony.as_ref().ok_or(Outcome::CeremonyRequired)?;
     let device = evidence.confirmation.statement.device;
-    let signed = carried
-        .posture
-        .as_ref()
-        .ok_or(Outcome::SeparationRequired)?;
-    let posture = crate::posture::presented(ctx, signed, (principal, device), at)?;
+    let posture = shown_posture(ctx, carried, principal, at)?;
     // A chain supplied by the attacher cannot override a removal or
     // rotation already known to this member.
     if let Some(facts) = crate::facts::load(ctx.tx, principal)? {

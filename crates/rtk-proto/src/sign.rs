@@ -146,6 +146,9 @@ pub mod classes {
     /// cell's ephemeral key.
     pub const SECRET_USE: StatementClass =
         StatementClass::new("ratatoskr.secret-use", KeyClass::Session);
+    /// A recipient's consent to precisely one secret offer (§7.11).
+    pub const SECRET_ACCEPTANCE: StatementClass =
+        StatementClass::new("ratatoskr.secret-acceptance", KeyClass::Device);
     /// Whose the policy issuer of a secret is (§7.11), signed by its creator's device.
     pub const SECRET_AUTHORITY: StatementClass =
         StatementClass::new("ratatoskr.secret-authority", KeyClass::Device);
@@ -155,6 +158,12 @@ pub mod classes {
     /// Controller statements (§12.9): one tag per statement kind, all controller-class.
     pub const CONTROLLER_CONSENT_NARROW: StatementClass =
         StatementClass::new("ratatoskr.controller.consent-narrow", KeyClass::Controller);
+    /// A consent statement signed by its commitment.
+    pub const CONTROLLER_CONSENT_SEALED: StatementClass =
+        StatementClass::new("ratatoskr.controller.consent-sealed", KeyClass::Controller);
+    /// The `consent:replace` that starts anew.
+    pub const CONTROLLER_CONSENT_RESET: StatementClass =
+        StatementClass::new("ratatoskr.controller.consent-reset", KeyClass::Controller);
     /// `consent:loosen`.
     pub const CONTROLLER_CONSENT_LOOSEN: StatementClass =
         StatementClass::new("ratatoskr.controller.consent-loosen", KeyClass::Controller);
@@ -234,8 +243,11 @@ pub mod classes {
         HTTP_REQUEST,
         SECRET_USE,
         SECRET_AUTHORITY,
+        SECRET_ACCEPTANCE,
         CONSENT_NARROW,
         CONTROLLER_CONSENT_NARROW,
+        CONTROLLER_CONSENT_SEALED,
+        CONTROLLER_CONSENT_RESET,
         CONTROLLER_CONSENT_LOOSEN,
         CONTROLLER_CONSENT_REPLACE,
         CONTROLLER_CHANGE,

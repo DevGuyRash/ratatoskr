@@ -8,7 +8,8 @@
 //!   `std::process::abort()`. Nothing else runs, as with `kill -9`.
 //! - `error`: return [`FailpointError`]; the caller maps it to the typed failure that site
 //!   produces in reality (for example `journal-unavailable`).
-//! - `sleep(ms)`: block the calling thread for `ms` milliseconds, then continue.
+//! - `sleep(ms)`: block the calling thread for `ms` milliseconds, or until the entry is changed
+//!   or removed, then continue.
 //!
 //! Example: `RTK_FAILPOINTS=executor.after_journal=crash,journal.append=sleep(250)`.
 //! A malformed `RTK_FAILPOINTS` aborts the process at first use with a message, so a typo
@@ -23,8 +24,8 @@ use rtk_types::{HasOutcome, Outcome};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, RwLock, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, Once, RwLock, mpsc};
+use std::time::{Duration, Instant};
 
 /// The environment variable holding the failpoint configuration.
 pub const ENV_VAR: &str = "RTK_FAILPOINTS";
@@ -38,7 +39,8 @@ pub enum Action {
     Crash,
     /// Return [`FailpointError`] to the caller.
     Error,
-    /// Block the thread for this many milliseconds, then continue.
+    /// Block the thread for this many milliseconds, or until the entry is changed or removed, then
+    /// continue.
     Sleep(u64),
 }
 
@@ -95,7 +97,7 @@ macro_rules! failpoint {
 
 static ENV_LOADED: Once = Once::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static TABLE: RwLock<BTreeMap<String, Action>> = RwLock::new(BTreeMap::new());
+static TABLE: RwLock<BTreeMap<String, Entry>> = RwLock::new(BTreeMap::new());
 
 /// A one-shot pause for a real runtime test. Drop it to release the thread
 /// stopped at the named persistence boundary, including on test failure.
@@ -223,12 +225,107 @@ fn abort_malformed(message: std::fmt::Arguments<'_>) -> ! {
     std::process::abort()
 }
 
-fn insert(name: String, action: Action) {
-    let mut table = TABLE
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    table.insert(name, action);
+#[derive(Clone)]
+enum Entry {
+    Crash,
+    Error,
+    Sleep(SleepHandle),
+}
+
+#[derive(Default)]
+struct State {
+    first: Option<Instant>,
+    released: bool,
+}
+
+/// Observes the first evaluation of one installed sleep, even when the
+/// same name is reused. Dropping a handle does not change the configuration.
+#[derive(Clone)]
+pub struct SleepHandle {
+    run: fn(&dyn Fn()),
+    duration: Duration,
+    shared: Arc<(Mutex<State>, Condvar)>,
+}
+
+impl SleepHandle {
+    fn block(&self) {
+        let (state, changed) = &*self.shared;
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.first.is_none() && !state.released {
+            state.first = Some(Instant::now());
+            changed.notify_all();
+        }
+        // Each evaluation gets its full interval. Waiting unlocks the same
+        // mutex the observer takes, so it cannot signal before entry.
+        drop(
+            changed
+                .wait_timeout_while(state, self.duration, |s| !s.released)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+
+    fn release(&self) {
+        let (state, changed) = &*self.shared;
+        state.lock().unwrap_or_else(|e| e.into_inner()).released = true;
+        changed.notify_all();
+    }
+
+    /// Block the observing thread until the first worker is held. Returns
+    /// false on timeout, expiry, removal or replacement.
+    pub fn wait_until_held(&self, timeout: Duration) -> bool {
+        let (state, changed) = &*self.shared;
+        let state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = changed
+            .wait_timeout_while(state, timeout, |s| s.first.is_none() && !s.released)
+            .unwrap_or_else(|e| e.into_inner());
+        !state.released && state.first.is_some_and(|at| at.elapsed() < self.duration)
+    }
+
+    /// Whether the first worker is still paused. A later arrival cannot
+    /// make this true again after the first worker's timeout.
+    pub fn is_held(&self) -> bool {
+        self.wait_until_held(Duration::ZERO)
+    }
+}
+
+fn replace(name: String, entry: Entry) {
+    let mut table = TABLE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(Entry::Sleep(old)) = table.insert(name, entry) {
+        old.release();
+    }
     ACTIVE.store(true, Ordering::Release);
+}
+
+/// Install a sleep with a hang guard in milliseconds and observe its first worker.
+pub fn set_sleep(name: &str, millis: u64) -> SleepHandle {
+    set_sleep_with(name, millis, |wait| wait())
+}
+
+/// As [`set_sleep`], with a synchronous blocking region supplied by
+/// the test runtime. `run` must call the wait once before returning.
+pub fn set_sleep_with(name: &str, millis: u64, run: fn(&dyn Fn())) -> SleepHandle {
+    ENV_LOADED.call_once(load_env);
+    install_sleep(name.to_owned(), millis, run)
+}
+
+fn install_sleep(name: String, millis: u64, run: fn(&dyn Fn())) -> SleepHandle {
+    let handle = SleepHandle {
+        run,
+        duration: Duration::from_millis(millis),
+        shared: Arc::default(),
+    };
+    replace(name, Entry::Sleep(handle.clone()));
+    handle
+}
+
+fn insert(name: String, action: Action) {
+    match action {
+        Action::Crash => replace(name, Entry::Crash),
+        Action::Error => replace(name, Entry::Error),
+        Action::Sleep(ms) => {
+            install_sleep(name, ms, |wait| wait());
+        }
+    }
 }
 
 /// Configures `name` in this process, replacing any earlier action for it.
@@ -243,7 +340,16 @@ pub fn remove(name: &str) {
     let mut table = TABLE
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    table.remove(name);
+    if let Some(Entry::Sleep(old)) = table.remove(name) {
+        old.release();
+    }
+}
+
+fn configured(name: &str) -> Option<Entry> {
+    let table = TABLE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    table.get(name).cloned()
 }
 
 /// Evaluates a failpoint; use the [`failpoint!`](crate::failpoint) macro at call sites.
@@ -265,22 +371,16 @@ pub fn eval(name: &str) -> Result<(), FailpointError> {
             });
         }
     }
-    let action = {
-        let table = TABLE
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        table.get(name).copied()
-    };
-    match action {
+    match configured(name) {
         None => Ok(()),
-        Some(Action::Error) => Err(FailpointError {
+        Some(Entry::Error) => Err(FailpointError {
             name: name.to_owned(),
         }),
-        Some(Action::Sleep(ms)) => {
-            std::thread::sleep(Duration::from_millis(ms));
+        Some(Entry::Sleep(handle)) => {
+            (handle.run)(&|| handle.block());
             Ok(())
         }
-        Some(Action::Crash) => {
+        Some(Entry::Crash) => {
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "rtk failpoint {name}: crash");
             let _ = stderr.flush();

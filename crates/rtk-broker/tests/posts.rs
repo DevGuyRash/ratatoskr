@@ -79,6 +79,7 @@ async fn space(
             space,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
@@ -495,6 +496,7 @@ async fn listing(env: Env) {
         space: place,
         epoch: 0,
         policy: policy.clone(),
+        retention: None,
     };
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&alice.call(&created).await).unwrap();
     add_members(&mut alice, place, 0, &[&bob_id]).await;

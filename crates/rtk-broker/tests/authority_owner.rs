@@ -38,17 +38,7 @@ async fn an_expired_submitter_cannot_leave_a_late_append_invisible() {
             tokio::spawn(
                 async move { writer.frames(vec![Frame::wrap(1, &request).unwrap()]).await },
             );
-        tokio::time::timeout(WAIT, async {
-            while !pause.entered() {
-                assert!(
-                    !pending.is_finished(),
-                    "request ended before journal.append"
-                );
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        paused(&pause).await;
         let answers = tokio::time::timeout(WAIT, pending)
             .await
             .expect("session expires inside append")
