@@ -485,8 +485,15 @@ pub(crate) fn epoch_started(
         removes.iter().map(|removed| removed.device),
     )?;
     missed::epoch_started(ctx.tx, space)?;
-    crate::let_in::members_changed(ctx.tx, space, (committer.device, seq), adds, removes)?;
     let group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
+    crate::let_in::members_changed(
+        ctx.tx,
+        space,
+        (committer.device, seq),
+        adds,
+        removes,
+        &group.members,
+    )?;
     let mut open = admissions(ctx.tx, space)?;
     open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));
     for device in adds {
@@ -612,11 +619,13 @@ pub(crate) fn projected_size(
 ) -> Result<usize> {
     let mut state = capture(ctx, space)?;
     let candidate = &admission.certificate.statement;
-    if let Some(id) = admission.bridge {
-        state.bridge_admissions.insert(
-            candidate.device,
-            crate::let_in::Binding::at_add(ctx.tx, space, candidate.device, id)?,
-        );
+    if let Some(binding) =
+        crate::let_in::Binding::at_add(ctx.tx, space, candidate.device, admission.bridge)?
+    {
+        state
+            .bridge_admissions
+            .entry(candidate.device)
+            .or_insert(binding);
     }
     let mut roster = space::roster(ctx, space)?;
     roster.retain(|member| member.device != candidate.device);
@@ -722,7 +731,7 @@ pub(crate) fn accept(
     commit: Seq,
     committer: (DeviceId, PrincipalId),
     committer_key: &VerifyingKey,
-    sealed: &[u8],
+    (sealed, heads): (&[u8], &[rtk_proto::ChainHead]),
     held: Option<&SpaceRecord>,
 ) -> Result<Option<crate::LabelStateSnapshot>> {
     let me = ctx.inner.device;
@@ -794,7 +803,12 @@ pub(crate) fn accept(
     crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
     for (&device, &binding) in &state.bridge_admissions {
-        if !group.members.iter().any(|member| member.device == device) {
+        let member = group
+            .members
+            .iter()
+            .find(|member| member.device == device)
+            .ok_or(Outcome::HeaderMismatch)?;
+        if !binding.agrees_with(ctx.tx, member, heads)? {
             return Err(Outcome::HeaderMismatch.into());
         }
         crate::let_in::bind(ctx.tx, space, device, binding)?;
@@ -1240,6 +1254,9 @@ const FALSIFIED: &str = "newcomer-falsified";
 #[cfg(feature = "test-support")]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FalseState {
+    /// A false sender position at the named device's Add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_add: Option<(DeviceId, u64)>,
     /// Role versions put in place of the held ones.
     pub roles: BTreeMap<String, Signed<crate::RoleEdit>>,
     /// Whether the stops in force are left out.
@@ -1267,6 +1284,13 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
     let Some(lie) = ctx.tx.get::<FalseState>(FALSIFIED, space.as_bytes())? else {
         return Ok(state);
     };
+    if let Some((device, position)) = lie.at_add {
+        let binding = state
+            .bridge_admissions
+            .get_mut(&device)
+            .ok_or(Outcome::NotFound)?;
+        binding.heard_before.position = position;
+    }
     if lie.without_stops {
         state.andons.clear();
     }

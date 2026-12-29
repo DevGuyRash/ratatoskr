@@ -577,22 +577,6 @@ impl Endpoint {
         Ok(asked || departures.iter().any(|gone| gone.principal == member))
     }
 
-    /// How much `member` has said in `space` as far as this device knows, in any stay there and on any
-    /// device, also one that is out by now. So it only grows, and only a device that joined can make
-    /// it grow.
-    pub async fn heard_from(&self, space: SpaceId, member: PrincipalId) -> Result<u64> {
-        self.run(move |ctx| {
-            let mut heard = 0u64;
-            for head in crate::chain::heads(ctx.tx, space)? {
-                if crate::facts::principal_of(ctx.tx, head.sender)? == Some(member) {
-                    heard = heard.saturating_add(head.position);
-                }
-            }
-            Ok(heard)
-        })
-        .await
-    }
-
     /// Queue the native Remove only while this admission still has to end. Another commit
     /// or a second attachment may have arrived since the caller read the departures.
     pub async fn queue_bridge_removal(

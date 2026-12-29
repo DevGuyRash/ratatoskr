@@ -3,8 +3,9 @@
 //! somebody invited by hand.
 //!
 //! The Add names the registration. The shared record survives expiry of the announcement and
-//! travels in the anchored state handed to later members. A local note can also cover a legacy
-//! admission or an end the space has not seen. It never becomes another member's evidence.
+//! travels in the anchored state handed to later members. A local note can also cover an end
+//! the space has not seen. It never becomes another member's evidence.
+use crate::chain::ChainState;
 use crate::endpoint::Ctx;
 use crate::store::Tx;
 use crate::{Endpoint, Result};
@@ -17,10 +18,12 @@ const BOUND: &str = "bridge-admission";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Binding {
-    registration: RegistrationId,
-    // Sender chains continue across stays. The Add, not a later observer's
-    // Welcome, determines which positions belong to the previous stay.
-    heard_before: u64,
+    registration: Option<RegistrationId>,
+    // Chains continue across stays. Keep the link too, so a changed
+    // position cannot turn equality with the checkpoint into inequality.
+    pub(crate) heard_before: ChainState,
+    // Another device spoke and left during this principal's continuous stay.
+    spoke_on: Option<DeviceId>,
     // Once announced, absence from the current attachments also proves expiry to a newcomer.
     announced: bool,
 }
@@ -30,14 +33,59 @@ impl Binding {
         tx: &Tx<'_>,
         space: SpaceId,
         device: DeviceId,
-        registration: RegistrationId,
-    ) -> Result<Self> {
-        Ok(Self {
-            registration,
-            heard_before: crate::chain::load(tx, space, device)?.map_or(0, |head| head.position),
-            announced: false,
-        })
+        registration: Option<RegistrationId>,
+    ) -> Result<Option<Self>> {
+        let before = crate::chain::load(tx, space, device)?.unwrap_or(ChainState::GENESIS);
+        // A first invitation by hand needs no record.
+        Ok(
+            (registration.is_some() || before.position != 0).then_some(Self {
+                registration,
+                heard_before: before,
+                spoke_on: None,
+                announced: false,
+            }),
+        )
     }
+
+    pub(crate) fn agrees_with(
+        self,
+        tx: &Tx<'_>,
+        member: &DeviceCertificate,
+        heads: &[rtk_proto::ChainHead],
+    ) -> Result<bool> {
+        let head = |sender| {
+            heads
+                .binary_search_by_key(&sender, |h| h.sender)
+                .ok()
+                .map(|i| heads[i])
+        };
+        if let Some(other) = self.spoke_on
+            && (head(other).is_none_or(|h| h.position == 0)
+                || crate::facts::principal_of(tx, other)?
+                    .is_some_and(|owner| owner != member.principal))
+        {
+            return Ok(false);
+        }
+        let current = head(member.device).map_or(ChainState::GENESIS, |h| ChainState {
+            position: h.position,
+            link: h.link,
+        });
+        let before = self.heard_before;
+        Ok(before.position <= current.position
+            && (before.position == current.position) == (before.link == current.link)
+            && (before.position == 0) == (before.link == rtk_proto::ChainLink::GENESIS))
+    }
+}
+
+fn speaker(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<DeviceId>> {
+    let binding = tx.get::<Binding>(BOUND, &key(space, device))?;
+    if let Some(other) = binding.and_then(|b| b.spoke_on) {
+        return Ok(Some(other));
+    }
+    let before = binding.map_or(0, |b| b.heard_before.position);
+    Ok(crate::chain::load(tx, space, device)?
+        .filter(|head| head.position > before)
+        .map(|_| device))
 }
 
 pub(crate) fn bindings(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<DeviceId, Binding>> {
@@ -88,13 +136,17 @@ fn key(space: SpaceId, device: DeviceId) -> Vec<u8> {
 pub(crate) fn of(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Option<LetIn>> {
     let at = key(space, device);
     let local = tx.get::<LetIn>(LET_IN, &at)?;
-    let Some(binding) = tx.get::<Binding>(BOUND, &at)? else {
+    let Some(Binding {
+        registration: Some(id),
+        announced,
+        ..
+    }) = tx.get::<Binding>(BOUND, &at)?
+    else {
         return Ok(local);
     };
     let mut known = local.unwrap_or_default();
-    known.over =
-        binding.announced || (known.attachment == Some(binding.registration) && known.over);
-    known.attachment = Some(binding.registration);
+    known.over = announced || (known.attachment == Some(id) && known.over);
+    known.attachment = Some(id);
     Ok(Some(known))
 }
 
@@ -106,9 +158,31 @@ pub(crate) fn members_changed(
     (committer, seq): (DeviceId, Seq),
     adds: &[DeviceId],
     removes: &[DeviceCertificate],
+    roster: &[DeviceCertificate],
 ) -> Result<()> {
     let removed = |device: &DeviceId| removes.iter().any(|gone| gone.device == *device);
     for gone in removes.iter().filter(|gone| !adds.contains(&gone.device)) {
+        // One surviving device suffices. Choose the same one on every
+        // endpoint. Its own admission and departure obligations do not change.
+        if let Some(next) = roster
+            .iter()
+            .filter(|m| m.principal == gone.principal)
+            .map(|m| m.device)
+            .min()
+            && let Some(spoke_on) = speaker(tx, space, gone.device)?
+            && speaker(tx, space, next)?.is_none()
+        {
+            let mut binding = tx
+                .get::<Binding>(BOUND, &key(space, next))?
+                .unwrap_or(Binding {
+                    registration: None,
+                    heard_before: ChainState::GENESIS,
+                    spoke_on: None,
+                    announced: false,
+                });
+            binding.spoke_on = Some(spoke_on);
+            bind(tx, space, next, binding)?;
+        }
         tx.delete(BOUND, &key(space, gone.device))?;
         tx.delete(LET_IN, &key(space, gone.device))?;
     }
@@ -146,7 +220,7 @@ pub(crate) fn announced(
 ) -> Result<()> {
     for member in roster.iter().filter(|m| m.principal == bridge) {
         if let Some(mut binding) = tx.get::<Binding>(BOUND, &key(space, member.device))?
-            && binding.registration == registration
+            && binding.registration == Some(registration)
         {
             binding.announced = true;
             bind(tx, space, member.device, binding)?;
@@ -166,8 +240,8 @@ pub(crate) fn is_person(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<Option<
 }
 
 impl Endpoint {
-    /// Whether a current device of the bridge has spoken since its admission
-    /// for the bridge (§17.6). For an existing member, earlier speech counts.
+    /// Whether any device spoke during the bridge's current uninterrupted
+    /// membership (§17.6), including a device that has since left.
     pub async fn heard_bridge_this_stay(
         &self,
         space: SpaceId,
@@ -175,16 +249,7 @@ impl Endpoint {
     ) -> Result<bool> {
         self.run(move |ctx| {
             for member in crate::space::shown_roster(ctx, space)? {
-                if member.principal != bridge {
-                    continue;
-                }
-                let before = ctx
-                    .tx
-                    .get::<Binding>(BOUND, &key(space, member.device))?
-                    .map_or(0, |binding| binding.heard_before);
-                if crate::chain::load(ctx.tx, space, member.device)?
-                    .is_some_and(|head| head.position > before)
-                {
+                if member.principal == bridge && speaker(ctx.tx, space, member.device)?.is_some() {
                     return Ok(true);
                 }
             }

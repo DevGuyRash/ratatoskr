@@ -5475,7 +5475,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         commit_seq,
         (statement.inviter_device, statement.inviter),
         &inviter_key,
-        &welcome.state,
+        (&welcome.state, &welcome.checkpoint.statement.chain_heads),
         behind.as_ref(),
     );
     ctx.now = local_now;
@@ -5598,11 +5598,11 @@ pub(crate) fn commit_accepted(
             }
             let snapshot = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
             let data = admission_data(ctx.tx, space, consent.statement.key_package_ref, me.device)?;
-            if let Some(id) = data.bridge
-                && replaces.is_none()
+            let device = data.certificate.statement.device;
+            if replaces.is_none()
+                && let Some(binding) =
+                    crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
             {
-                let device = data.certificate.statement.device;
-                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
                 crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             if let Some(redemption) = &data.redemption {
@@ -5885,11 +5885,11 @@ pub(crate) fn record_commit(
                 added.key_package_ref,
                 summary.committer.device,
             )?;
-            if let Some(id) = data.bridge
-                && !readmitted.contains(&added.certificate.device)
+            let device = added.certificate.device;
+            if !readmitted.contains(&added.certificate.device)
+                && let Some(binding) =
+                    crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
             {
-                let device = added.certificate.device;
-                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
                 crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             crate::governance::arrived(
