@@ -225,11 +225,19 @@ pub(crate) fn is_for_all(audience: &Audience, roster: &[DeviceCertificate]) -> b
     }
 }
 
+/// The broker cannot distinguish a tightening inside a sealed document, so every
+/// version takes the journal path. A narrowing by snapshot has the same effect as
+/// a role edit, and a withdrawn grant must stay withdrawn after restore (§19).
+pub(crate) fn journaled(payload: &Payload) -> bool {
+    matches!(of(payload), Some((crate::governance::ROLE_CONTROL | crate::authority::CONTROL | crate::governance::GRANT_REVOKE_CONTROL, _)))
+}
+
 /// Whether `payload` takes something away and `header` does not say it. The sequencer orders commits
 /// against such controls by their headers (`rtk_broker::wire::CommitBasis`), and a member that never reads
 /// one learns from its header that it lacks it.
 pub(crate) fn hides_what_it_takes(header: &rtk_proto::PublicHeader, payload: &Payload) -> bool {
-    takes_away(payload) && header.op_class != rtk_types::OpClass::Control
+    (takes_away(payload) && header.op_class != rtk_types::OpClass::Control)
+        || journaled(payload) != (header.claimed_state_change == Some(rtk_proto::StateChange::AuthorityChange))
 }
 
 /// Every member receives the control, for as long as the space keeps anything, and it says nothing

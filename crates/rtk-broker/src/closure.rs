@@ -1,4 +1,5 @@
-//! The closures messages burn with (PRD §6.5, §8.4): a space's and a request's.
+//! Closures (§6.5, §8.4) and the journal-first send shared by a space's closure
+//! and its sealed changes of authority (§12.2, §19).
 //!
 //! A space's closure (`on-space-close`): what the sequencer keeps of the signed close
 //! statement, and what it no longer takes once the statement is sequenced.
@@ -67,7 +68,7 @@ pub(crate) fn dependents_key(request: RequestId) -> rtk_proto::DedupKey {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Prepared {
-    pub closed: Closure,
+    pub closed: Option<Closure>,
     pub item: rtk_store::SequencedItem,
     pub recipients: Vec<rtk_types::DeviceId>,
     pub acknowledgement: Vec<u8>,
@@ -89,7 +90,7 @@ pub(crate) async fn prepare(
 ) -> BrokerResult<rtk_proto::AuthorityEvent> {
     use crate::delivery_outcome::{audience_key, candidates_key};
     use rtk_store::StateTable::Registers;
-    let missing = || crate::BrokerError::Failed("missing staged closure state");
+    let missing = || crate::BrokerError::Failed("missing staged control state");
     let seq = send.item.seq;
     let record = Record {
         candidates: tx
@@ -111,9 +112,13 @@ pub(crate) async fn prepare(
         },
         send,
     };
-    Ok(rtk_proto::AuthorityEvent::SpaceClosed {
-        space: record.send.item.space,
-        record: crate::wire::encode(&record)?,
+    let space = record.send.item.space;
+    let closed = record.send.closed.is_some();
+    let record = crate::wire::encode(&record)?;
+    Ok(if closed {
+        rtk_proto::AuthorityEvent::SpaceClosed { space, record }
+    } else {
+        rtk_proto::AuthorityEvent::SealedAuthority { space, record }
     })
 }
 
@@ -140,7 +145,7 @@ pub(crate) async fn apply(
     let current = tx.get_sequenced(Registers, space_state_key()).await?;
     // An older primary can lack ordinary messages that no authority entry
     // can reconstruct. Refuse this suffix through the §19 restore path before
-    // publishing a close that no reader can ever reach.
+    // publishing a control that no reader can ever reach.
     let before = current
         .as_deref()
         .map(rtk_codec::from_slice::<crate::journal::SpaceState>)
@@ -179,8 +184,14 @@ pub(crate) async fn apply(
         crate::space::merge_e1_state(current, store_encode(&send.next)?).map_err(store_invalid)?;
     tx.put_sequenced(Registers, space_state_key(), state)
         .await?;
-    tx.put_sequenced(Registers, key(), store_encode(&send.closed)?)
-        .await?;
+    if let Some(closed) = send.closed {
+        tx.put_sequenced(Registers, key(), store_encode(&closed)?).await?;
+        tx.put_sequenced(
+            Registers,
+            crate::retention_policy::deadline_key(),
+            store_encode(&Some(closed.at))?,
+        ).await?;
+    }
     tx.put_sequenced(
         Registers,
         crate::space::grant_head_key(),
@@ -195,10 +206,5 @@ pub(crate) async fn apply(
         tx.put_sequenced(Registers, crate::metadata::rate_key(sender), debit)
             .await?;
     }
-    tx.put_sequenced(
-        Registers,
-        crate::retention_policy::deadline_key(),
-        store_encode(&Some(send.closed.at))?,
-    )
-    .await
+    Ok(())
 }

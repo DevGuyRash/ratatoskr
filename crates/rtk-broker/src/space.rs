@@ -2539,7 +2539,7 @@ where
                         principals.extend(header.wake_targets.intersection(&members).copied());
                     }
                     if let Some(change) = header.claimed_state_change
-                        && change != StateChange::CloseSpace
+                        && !matches!(change, StateChange::CloseSpace | StateChange::AuthorityChange)
                     {
                         let request = header.subject_request();
                         let record: ClaimRecord = tx
@@ -2743,6 +2743,13 @@ where
             .map_err(|error| BrokerError::from_outcome(&error))?;
         }
         let closing = header.claimed_state_change == Some(StateChange::CloseSpace);
+        let authority_change = header.claimed_state_change == Some(StateChange::AuthorityChange);
+        if authority_change && (header.op_class != OpClass::Control
+            || header.wake_requested != WakeLevel::None
+            || !header.wake_targets.is_empty()
+            || header.retention_class.ceiling().is_some()) {
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
         if header.kind != Kind::Reaction
             && !closing
             && self
@@ -2752,9 +2759,8 @@ where
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
-        // Every member has to learn that the space closed, so the statement goes to all of them and
-        // carries no trigger of its own.
-        if closing
+        // Every member must receive the durable control and it carries no trigger of its own.
+        if (closing || authority_change)
             && (header.kind != Kind::Control
                 || header.audience != rtk_proto::Audience::ThreadSubscribers
                 || header.budget_claim.is_some()
@@ -2865,7 +2871,7 @@ where
             closed_external,
         } = if let Some(change) = header.claimed_state_change
             && !closing
-            && !matches!(change, StateChange::RaiseRetentionFloor(_))
+            && !matches!(change, StateChange::RaiseRetentionFloor(_) | StateChange::AuthorityChange)
         {
             self.apply_claim(&mut txn, &caller, &header, change, now, &enrollment)
                 .await?
@@ -3019,13 +3025,13 @@ where
         machine.commit(request, &sequencer_decision)?;
         rtk_env::failpoint!("broker.before_send_commit")
             .map_err(|_| BrokerError::refused(Outcome::Failed))?;
-        if let Some(closed) = closure {
-            // The staged append fixes the sequence and applies the usual queue limits. Only
-            // the journal may commit it, together with the decision to stop accepting work.
+        if closing || authority_change {
+            // Staging fixes the sequence and applies queue limits. Only the journal may
+            // commit this control, before the sender or any member hears of it.
             let event = crate::closure::prepare(
                 &mut txn,
                 crate::closure::Prepared {
-                    closed,
+                    closed: closure,
                     item,
                     recipients,
                     acknowledgement: encode(&acceptance)?,
@@ -3790,6 +3796,7 @@ where
             | StateChange::Dispute
             | StateChange::ResolveDispute
             | StateChange::RaiseRetentionFloor(_)
+            | StateChange::AuthorityChange
             | StateChange::CloseSpace => {
                 return Ok(ClaimChange::default());
             }

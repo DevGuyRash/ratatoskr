@@ -1093,6 +1093,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             }
         }
     }
+    if crate::state_control::journaled(&compose.payload) {
+        compose.state_change = Some((StateChange::AuthorityChange, Generation(0)));
+    }
     crate::ops::prepare_quote(ctx, &mut compose)?;
     if let Some(id) = crate::delegate::before(ctx, &compose)? {
         return Ok(id);

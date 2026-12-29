@@ -504,7 +504,7 @@ where
                             }),
                         )
                     }
-                    rtk_proto::AuthorityEvent::RoleDowngrade { space, .. } => {
+                    rtk_proto::AuthorityEvent::RoleDowngrade { space, .. } | rtk_proto::AuthorityEvent::SealedAuthority { space, .. } => {
                         (K::RoleChanged, S::Space(space))
                     }
                     rtk_proto::AuthorityEvent::PolicyGeneration { space, .. } => {

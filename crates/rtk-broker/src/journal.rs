@@ -2009,7 +2009,7 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
             AuthorityEvent::ViewConsumed { space, counter } => {
                 crate::read_claim::apply(tx, *space, counter).await
             }
-            AuthorityEvent::SpaceClosed { space, record } => {
+            AuthorityEvent::SpaceClosed { space, record } | AuthorityEvent::SealedAuthority { space, record } => {
                 crate::closure::apply(tx, *space, record).await
             }
             AuthorityEvent::Burn(notice) => {
