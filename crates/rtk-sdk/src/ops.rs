@@ -552,6 +552,15 @@ pub(crate) fn apply_sequenced(
             crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::secret_audit::CONTROL => {
+                crate::secret_audit::receive(
+                    ctx,
+                    message,
+                    sender,
+                    &header.statement.audience,
+                    bytes,
+                )?;
+            }
             crate::secret_proof::CONTROL if !own && !history_only => {
                 crate::secret_proof::receive(ctx, record.space, at, bytes)?;
             }

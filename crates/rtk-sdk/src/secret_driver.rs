@@ -500,7 +500,7 @@ pub async fn queue_ledger(
         endpoint,
         space,
         &ledger.statement.readers,
-        "rtk.secret.use-ledger/1",
+        crate::secret_audit::CONTROL,
         body,
     )
     .await

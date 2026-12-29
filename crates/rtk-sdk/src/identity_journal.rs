@@ -1364,6 +1364,7 @@ fn take_on(
     }
     if !fresh.is_empty() {
         keep_in_force(ctx, principal, true)?;
+        crate::secret_audit::retry(ctx, principal)?;
     }
     for event in &fresh {
         if let IdentityEvent::Record(record) = event {

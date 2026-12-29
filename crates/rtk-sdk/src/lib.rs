@@ -275,6 +275,7 @@ mod surface;
 pub use surface::HistoricalMessage;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
+mod secret_audit;
 mod secret_carry;
 mod secret_consent;
 mod secret_delivery;

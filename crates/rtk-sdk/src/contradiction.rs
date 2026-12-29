@@ -277,6 +277,13 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
             evidence: evidence.digest()?,
         }));
     }
+    if let Some(conflict) = crate::secret_audit::conflict(ctx.tx, space)? {
+        return Ok(Some(Fork {
+            kind: conflict.kind().into(),
+            response: None,
+            evidence: conflict.digest()?,
+        }));
+    }
     let kind = recorded(ctx.tx, space)?.unwrap_or_else(|| "unrecorded".into());
     let evidence = rtk_proto::tagged_digest("ratatoskr.sdk.contradiction", &(space, &kind))?;
     Ok(Some(Fork {

@@ -366,6 +366,10 @@ rtk confirm PROPOSAL                                                         # s
 
 **If the old machine turns up again,** its server refuses to start and says that the journals went on without it. If it still runs somewhere, it stops accepting anything within about ten seconds, and what it accepted in that time is lost. It learns this from the object store: one that cannot reach the store does not notice. So `--original-is-gone` remains your word. Switch the old machine off if you can.
 
+### When two uses claim the same allowance
+
+Run `rtk space recovery SPACE` on the device that stopped. A duplicate use ordinal means one custodian signed two debits for the same place in its slice. Overlapping winning reservations mean two claims on a shared count. The creator and recipients compare signed use records, including late deliveries. A repeated message spends nothing extra. A new generation has its own count. The device keeps both conflicting records and stops sending and running automation in the space.
+
 ### Get both journals back from a partner
 
 Before taking over, stop the old server permanently. If only the bucket was lost, preserve the intact server and take a regular backup of it while stopped. Restore that backup as a copy in a fresh directory. Keep the original offline. If a previous resume already filled the stores and took a generation, retry plain `resume --original-is-gone` without a partner option.
