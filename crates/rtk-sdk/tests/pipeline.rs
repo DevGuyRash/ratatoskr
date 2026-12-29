@@ -596,14 +596,13 @@ where
         .unwrap();
     for (salt, retention) in [
         (45, RetentionClass::default()),
-        (47, RetentionClass::default()),
         (
             46,
             RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(1))).unwrap(),
         ),
     ] {
         let request = RequestId::from_bytes([salt; 16]);
-        let mut header = PublicHeader {
+        let header = PublicHeader {
             kind: Kind::Request,
             op_class: send_class,
             request_id: request,
@@ -614,7 +613,7 @@ where
             idempotency_key: IdempotencyKey([salt; 16]),
             ..header_template.clone()
         };
-        let mut body = SealedBody::new(
+        let body = SealedBody::new(
             Payload::Request(RequestPayload {
                 op: "send".into(),
                 args: args.clone(),
@@ -623,15 +622,7 @@ where
             }),
             raw.franking(),
         );
-        if salt == 47 {
-            body.attachments = std::mem::take(&mut timed.attachments);
-            body.file_opening = Some(rtk_crypto::FileOpening::from_bytes([54; 32]));
-            header.file_commitment = body.file_commitment().unwrap();
-        }
-        let mut send = raw.seal(&pki, space, header, &body);
-        if salt == 47 {
-            add_instruction(&raw, &mut send, &body);
-        }
+        let send = raw.seal(&pki, space, header, &body);
         let accepted: rtk_proto::SendAccepted =
             broker.sequence_raw(raw.device, send).await.open().unwrap();
         let reference = accepted.annotation.statement.message_ref();
@@ -927,6 +918,122 @@ where
     assert!(evidence(&alice, &key));
     let original = [space.as_bytes().as_slice(), &lie.seq.0.to_be_bytes()].concat();
     assert!(evidence(&alice, &original));
+}
+
+/// §8.4. The message outlasts the dispute, and only its file would end before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_incoming_request_is_refused_for_its_short_lived_evidence() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 14, PrincipalKind::Human).await;
+    let mut raw = RawDevice::new(&pki, 15);
+    alice
+        .endpoint
+        .record_principal(raw.facts.clone())
+        .await
+        .unwrap();
+    raw.know(&alice.facts);
+    broker.register_device(raw.device, raw.signer.verifying_key().unwrap());
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let invitation = alice.endpoint.invite(space, raw.principal).await.unwrap();
+    let offer = raw.offer(&pki, invitation);
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    raw.join(&pki, &welcome);
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = alice
+        .endpoint
+        .issue_grant(
+            space,
+            raw.principal,
+            raw.signer.verifying_key().unwrap(),
+            BTreeSet::from([rtk_policy::Right::new("send").unwrap()]),
+            pki.now().saturating_add(DurationMs::from_mins(5)),
+            None,
+        )
+        .await
+        .unwrap();
+    let args = std::collections::BTreeMap::from([("text", "evidence")]);
+    for (salt, life) in [
+        (1, None),
+        (2, Some(DurationMs::from_hours(1))),
+        (3, Some(DurationMs::from_days(90))),
+    ] {
+        let request = RequestId::from_bytes([salt; 16]);
+        let mut body = SealedBody::new(
+            Payload::Request(RequestPayload {
+                op: "send".into(),
+                args: rtk_codec::to_vec(&args).unwrap(),
+                deadline: pki.now().saturating_add(DurationMs::from_mins(1)),
+                independently_reproducible_evidence: true,
+            }),
+            raw.franking(),
+        );
+        if life.is_some() {
+            let (_, sealed) =
+                rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"proof").unwrap();
+            body.attachments.push(rtk_proto::Attachment {
+                expires_after: life,
+                expires_at: None,
+                sealed,
+                size: 5,
+                name: "proof.txt".into(),
+                media_type: "text/plain".into(),
+            });
+            body.file_opening = Some(rtk_crypto::FileOpening::from_bytes([salt; 32]));
+        }
+        let header = PublicHeader {
+            space,
+            thread,
+            sender_device: raw.device,
+            kind: Kind::Request,
+            op_class: common::operations().resolve("send").op_class,
+            request_id: request,
+            parent_request: None,
+            ancestry_digest: AncestryDigest::root(&space, &request),
+            hop_count: 0,
+            claimed_state_change: None,
+            claim_generation: Generation(0),
+            size_bucket: SizeBucket(0),
+            audience: Audience::ThreadSubscribers,
+            wake_requested: WakeLevel::None,
+            wake_targets: BTreeSet::new(),
+            budget_claim: None,
+            burn_class: HeaderBurnClass::default(),
+            retention_class: RetentionClass::default(),
+            effect_class: Some(rtk_types::EffectClass::E1),
+            idempotency_key: IdempotencyKey([salt; 16]),
+            file_commitment: body.file_commitment().unwrap(),
+            content_commitment: rtk_crypto::ContentCommitment([0; 32]),
+            policy_generation: Generation(1),
+            capability_ref: Some(capability.clone()),
+            prev_link: rtk_proto::ChainLink::GENESIS,
+        };
+        let send = raw.seal(&pki, space, header, &body);
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reference = accepted.annotation.statement.message_ref();
+        eventually(&alice.endpoint, || async {
+            alice.endpoint.space_info(space).await.unwrap().cursor >= reference.seq
+        })
+        .await;
+        let short = salt == 2;
+        let refusal = alice.endpoint.refusal(reference).await.unwrap();
+        assert_eq!(
+            refusal.map(|refusal| refusal.outcome),
+            short.then_some(Outcome::BurnConflictsAcceptanceContract)
+        );
+        let snapshot = alice.endpoint.request_snapshot(space, request).await;
+        assert_eq!(snapshot.unwrap().is_none(), short);
+    }
+    a.close().await;
 }
 
 async fn burning_pair(
