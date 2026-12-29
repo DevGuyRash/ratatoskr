@@ -138,7 +138,13 @@ rtk --state-dir /srv/ratatoskr/server/operator enroll --issue-ticket --human   #
 rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 ```
 
-The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
+The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**. Write it down with the principal and keep them apart from the computer. Type `CONFIRM` and the short prompt code to finish. Until you confirm, run the same command again after an interruption. The first display needs the server to record the code. After that, you can repeat the display and confirm offline even if you already deleted the invitation. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
+
+### When the consent rules are lost
+
+If `rtk consent review` reports a change this device cannot read, bring another device online in the same note-to-self or give this one the original signed statement. The controller report and diagnostics list the affected changes under `unread_consent`.
+
+If no copy survives, run `rtk consent reset` to preview a new list. It keeps known denials, asks about first contact and admission, and denies the other actions. A block known only to a lost device cannot be reconstructed. Review the proposed rules and the devices that will miss them. Repeat with `--code CODE` to sign on this machine or follow the instructions for signing on a separate device. A single controller signature starts the objection window. Check the resulting rules with `rtk consent ls`.
 
 #### With organization sign-in (OIDC)
 
@@ -184,7 +190,7 @@ With a link nothing is carried back and forth: you compare a short code with who
 rtk --state-dir /srv/ratatoskr/server/operator invite SPACE --link --enroll agent    # or: person
 ```
 
-It prints the link, what the other side runs, and how you say yes. The link works once, for 24 hours at most, and makes somebody of your organization who is in no space yet.
+It prints the link, what the other side runs, and how you say yes. The link works once and makes somebody of your organization who is in no space yet. It lasts 24 hours by default. Use `--expires` for up to seven days.
 
 ### Give people names
 
@@ -377,7 +383,7 @@ rtkd server run --dir /srv/ratatoskr/server
 Afterwards:
 
 - Everybody you removed stays removed, also since the backup. If the heads are a few minutes old, the store alone vouches for what is newer. `resume` says so: compare your last removals with your own list.
-- Every open invitation has ended. Issue new ones.
+- Every open invitation has ended. Replace ordinary invitations. For an unfinished re-issue, repeat the re-issue request for the original principal with the intended kind and recipient key, even if you began it after the backup. The new ticket keeps the same replacement and the original objection deadline. A veto still counts. If the replacement already enrolled and lost its device, re-identify that member and request a re-issue for the replacement principal. An expelled member cannot use an earlier ticket to return. An announcement made by an older development build without a replacement ID needs the reservation in the backup. Without either record, the server cannot tell which replacement to check against the key log and refuses the request.
 - Somebody enrolled after the backup goes on, and you can remove them as soon as their daemon was connected once.
 - Make a new backup and a new copy of the heads.
 
@@ -392,7 +398,33 @@ rtk confirm PROPOSAL                                                         # s
 
 **A space in which anything was written after the backup cannot go on, also when no person wrote.** The devices of its members compare the log of keys in it by themselves, by default about every half hour while they are online. So only a backup that is minutes old keeps most conversations. The server would give the next message a position under which some members already hold another one, and to them it would look like a server that tells people different things. Nor can members give the server back what it lost: it takes a message only from its sender and at the end of the record. They keep what they hold and go on in a new space, with `rtk dm PRINCIPAL` or `rtk space create`, and say again what the others missed. A space that was made after the backup is lost in the same way.
 
+**When upgrading a server without a `generation` file**, normal startup works only at journal generation zero. If the journal has advanced, check that no other server is using it. Only once the original is stopped, start the intended successor once with `rtk-broker --restore` or `rtkd broker --restored`. The same applies if the file was lost.
+
 **If the old machine turns up again,** its server refuses to start and says that the journals went on without it. If it still runs somewhere, it stops accepting anything within about ten seconds, and what it accepted in that time is lost. It learns this from the object store: one that cannot reach the store does not notice. So `--original-is-gone` remains your word. Switch the old machine off if you can.
+
+### Get both journals back from a partner
+
+Before taking over, stop the old server permanently. If only the bucket was lost, preserve the intact server and take a regular backup of it while stopped. Restore that backup as a copy in a fresh directory. Keep the original offline. If a previous resume already filled the stores and took a generation, retry plain `resume --original-is-gone` without a partner option.
+
+Ask all partners to preserve their copies and compare their latest positions. Recovery checks other reachable configured partners and stops if one shows a later position. Use the furthest verified copy that includes the other checkpoints. Set aside any ahead or conflicting copy as evidence. Never delete it to restart mirroring. If no copy covers every position, keep the server offline and reconcile with the other operators. When live checks are unavailable, obtain the files and compare them before resuming. A stopped mirror does not stop ordinary messages.
+
+
+A witnessed server with federation enabled sends each current partner sealed journal entries up to the witnessed heads. Partners can check the signatures, order and final hashes. Only your broker can open the entries with the seed in its backup. Keep that backup and keep running `rtkd server heads` to a separate disk. A partner may have missed the latest checkpoint or may still be catching up. The journals contain no ordinary messages or attachments. They cannot tell you which events happened after the last checkpoint.
+
+If the original is permanently gone and its journal store is lost too, restore your backup with the latest independent heads as above. An older independent checkpoint is enough if every anchored hash occurs in the returned chains. The command reports its age and how many later entries were recovered. Use a backup that includes the partner and the current witness configuration. In the restored `broker/broker.toml`, point the journal configuration at an empty replacement object store meeting the [same independence and locking requirements](../crates/rtk-broker/README.md#journals-in-an-object-store). Keep the original keys. Check the partner name in `[[federation.peers]]` and run the following in place of the usual resume command.
+
+```sh
+rtkd server resume --dir DIR --original-is-gone --from-peer peer.example.net
+```
+
+If either side can no longer verify a current transparency checkpoint or reach the other, the holding operator can check what arrived and make a file while the owner is offline. Use the owner's federation name on that side. Send the file only to the verified operator over a private channel. Discard any file from a failed export.
+
+```sh
+rtkd server mirror --dir THEIR_DIR --owner peer.example.org
+rtkd server mirror --dir THEIR_DIR --owner peer.example.org --to NEW_FILE
+```
+
+On the replacement machine, use `rtkd server resume --dir DIR --original-is-gone --from-mirror NEW_FILE`. Both paths verify every entry against your own heads before filling the store. Allow up to 1 GiB for staging. If the returned journals stop short, the error gives the affected journal, scope and first missing position. Check the latest independent heads and try another partner. Never replace your heads with an older set to get a match. A local-only journal still cannot qualify a backup for service. The usual restore checks and the steps for reconciling missing work still apply. Repeat any removals, revocations and deletions (including burns) from the last minutes that did not survive. Read the list of affected requests printed by resume and saved in `broker/partner-gaps.txt`. Leave uncertain E2 and E3 attempts at `outcome-unknown: evidence-gap`. Look up E2 by its external key and send E3 to the reconciler. Never repeat an attempt to discover its outcome.
 
 ### Move to another machine or another disk
 
@@ -473,11 +505,17 @@ rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness
 
 Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Its fingerprint has changed, so tell people the new one. A machine connected with the old file keeps working and keeps its old label until it connects with the new one.
 
+If the identity authority runs as a separate service, put the members’ public `connection.toml` beside `authority/enrollment-broker.toml` and restart the broker. The file must name the authority’s transparency log, its signing key and its independent witnesses. The broker asks those witnesses to sign the authority’s checkpoint. A missing quorum makes the checkpoint unavailable. A client that requires independent witnesses cannot verify a stranger from the broker’s signature alone.
+
 ## Share spaces with another organization's server
 
 **This version does not offer it:** the commands below answer `capability-absent`, because the test across two servers has not passed ([what is open](FOLLOWUPS.md#spaces-and-members)). The steps are for a version that does.
 
 People of two organizations can share spaces once their servers peer and each organization lists the other as a partner (PRD §18.1). Both operators do the same steps. Each server needs [independent witnesses](#add-independent-witnesses) first: servers peer only over a log that somebody else watches too.
+
+**What you disclose to each partner.** With journal witnessing enabled, each partner gets a sealed copy of both complete journals, including scopes outside your shared spaces. The partner learns the broker, the journal kind, space, principal and organization IDs or deployment scope, positions and counts, generations, chain hashes, encrypted lengths, log origins and changes, checkpoint proofs and witness details. It sees when checkpoints arrive (normally checked every minute), how much changed, outages, retries and recovery requests. These reveal patterns of activity. Entries carry no readable body or deduplication key. Anyone who also has the original broker seed can open them. Protect the seed separately.
+
+**Space and retention.** Budget 1 GiB for entries per pinned broker plus up to 64 MiB for the latest and last complete heads and room for temporary writes and SQLite rollback. If the allocation fills, the partner keeps the prefix and retries. Each partner has one shared 32 MiB assembly budget for incoming journal data across scopes. Allow additional memory for decoding, verification and the pending scope list. Retries back off from five seconds to five minutes. Check the last reported counts, status and time on the owner with `rtkd server check --dir DIR`. A stale report does not establish completeness. Check the logs for storage errors and use [the mirror command](#get-both-journals-back-from-a-partner) before relying on a copy. Removing a partner and restarting ends transfer. It cannot erase copies already made. Agree on retention and deletion, including exports and backups, before peering. Preserve any ahead copies in `broker/peer-heads`, including after removal. Match the basename to the broker ID, never to a shared domain name.
 
 1. Choose a port for the partner's server, and an address it reaches yours at:
 
@@ -492,20 +530,33 @@ People of two organizations can share spaces once their servers peer and each or
    rtkd server peer add --dir /srv/ratatoskr/server --connection their-connection.toml --peering their-peering.toml --fingerprint THEIRS
    ```
 
-4. Stop your server and sign the list of all your partners. The list replaces the earlier one, so name every partner each time:
+4. Once both operators have added each other, stop your server and sign the list of all your partners. The list replaces the earlier one, so name every partner each time:
 
    ```sh
    rtkd org-root partners --state-dir /srv/ratatoskr/server/operator --out partners.rce their-connection.toml
    ```
 
-5. Start the server. On every machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. A service installed with `--system` gets it as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
+5. Install the list for the operator before starting the server.
+
+   ```sh
+   rtk --state-dir /srv/ratatoskr/server/operator install --partner-orgs partners.rce
+   rtkd server run --dir /srv/ratatoskr/server
+   ```
+
+6. On every other machine of your organization, run `rtk install --partner-orgs partners.rce` and restart its daemon. Each replacement must have a later signing date. Keep the signing machine’s clock accurate. The installer verifies the list against the installed organization root, so update that pin first after a root change. For a system service, configure its broker first or in the same command. Install the list as root: `rtkd install --system --partner-orgs endpoint=partners.rce`.
+
+Signing and installation refuse a list dated more than five minutes ahead of the local clock. If a machine starts with its clock that far behind an installed list, the daemon and the custodian start without partners and say so. Shortly after the clock is right, the list installed by then counts, without a restart. An installed list that does not count for any other reason, such as a root replaced since, also stops only the partners. Check the signing machine against an independent clock before preparing the list. The signer checks again after confirmation, but cannot detect a clock that stays fast throughout.
+
+If an older installation accepted a future date, correct the clocks and discard the misdated file on every machine. Stop the daemons. Repeat step 4 with no connection files to sign an empty list. Install it on every affected machine, including services, and restart each daemon with that empty list so the endpoint also records the removal. Do both within five minutes of signing: the daemon checks the date again when it starts. For a machine that missed that, sign another empty list. This removes all partner trust. Verify it with `rtk daemon status`. Then sign a later list of the intended partners and repeat steps 5 and 6. Deleting the installed file alone leaves the remembered date in place.
+
+The server of the person who creates a space sequences it. Its operator sees metadata for the entire space, including membership and who writes when. Each home or forwarding server sees headers for the traffic it handles, including sealed controls. Check the operator statements before agreeing to share a space.
 
 `rtk daemon status` then shows the partner. Your people write to somebody there by their handle or ID with `rtk dm`, and invite them with `rtk invite`. A person is always asked before they enter a space of another organization, and an agent enters none by itself.
 
 To end it, begin with the devices and take the partner's server out last:
 
 1. Sign a list without that partner, as in step 4. A list without any connection file removes them all.
-2. Install it on every machine of your organization and restart its daemon, as in step 5. From then on that daemon takes in no message of that organization's people and asks for nothing in the spaces their server runs. What it has of them stays readable. Before you go on, check that every running daemon was restarted with the new list. A sleeping laptop counts as running; a machine that is switched off can wait, as long as it gets the new list before its daemon runs again.
+2. Install it on every machine including the operator’s, as in steps 5 and 6. Restart member daemons with the new list and leave the server stopped until step 3. From then on that daemon takes in no message of that organization's people and asks for nothing in the spaces their server runs. What it has of them stays readable. Before you go on, check that every running daemon was restarted with the new list. A sleeping laptop counts as running; a machine that is switched off can wait, as long as it gets the new list before its daemon runs again.
 3. Run `rtkd server peer remove --dir /srv/ratatoskr/server --organization ORG` and restart the server. Now nothing passes between the two servers.
 
 Keep this order, also when the partner's server is gone for good. A daemon that still has the old list looks for the partner's spaces at your server. Once that one no longer peers, it answers that they do not exist, and the daemon reports that your server lost its record and starts no work with outside effects in any space until somebody has looked into it. Installing the new list afterwards does not clear that: run `rtk space recover` with the step `acknowledge-regression` for each such space on that machine ([what it does](../crates/rtk-cli/README.md#when-a-space-stops)).
@@ -514,13 +565,35 @@ The other organization's operator has to do the same on their side. Until then t
 
 In a space that your own server runs, the partner's people stay members until somebody removes them with `rtk space remove`. If you leave the link between the servers in place, they can read on there.
 
-When a partner changes its root, its witnesses or its address, repeat steps 3 to 5 with its new files.
+If a partner signs conflicting key histories, spaces with its members stop sending and running automation. Other spaces remain available. Run `rtk daemon status` to identify the partner by domain and organization ID. Keep both signed checkpoints and ask your administrator to compare them with the partner through an independent channel. Removing the partner stops further admissions. It does not clear the contradiction or make the affected space safe again.
 
-**A space holds people of at most two organizations.** Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. `rtk` does not say yet that this is another organization's server.
+While a partner is away, keep its pins and signed list in place if you expect it back. Its members cannot reach a space that your server sequences, and your members cannot reach a space it sequences. A local queue receipt tells you that the device has saved the message. Wait for delivery before assuming the other person has it. Once the partner’s checkpoint is an hour old, the broker needs a fresh witnessed checkpoint before it can use the route. On reconnect the brokers exchange outstanding revocations before resuming ordinary traffic.
+
+Renew the peer certificate with `rtkd server certificate` and restart the server. A renewal under the same authority leaves partner pins in place. Keep the same broker identity when moving the server. If a partner changes its root, witnesses or address, check its new fingerprint independently and repeat steps 3 to 6 with its new files. After a compromise obtain the replacement pin out of band before trusting new admissions.
+
+A server that passes requests on between two others checks each sender itself, so it needs the root of the sender's organization too, pinned as in step 3. Without it, it answers `not-admitted`.
+
+**How long can a retired device keep using a partner's space?** With a working link, a known signing key and no backlog, expect a few seconds. Each server acts after applying the journal entry. A link checks for applied changes at least once per second when idle. A receiving server that needs another writer hands the request to it. That writer looks again after one second and processes up to 16 eligible requests per round. Each server checks for newly applied removals affecting its idle sessions after one second. The ordinary two-organization test requires application at the partner within five seconds of submission.
+
+**What happens when a writer stops?** The durable journal append commits the decision. If it never landed, retry with the same request identifier. If it landed but the primary transaction failed, the server finishes it automatically. The primary records the change, its journal position and any removal notification together. Delivery starts after that transaction commits.
+
+- **One server**, including an embedded server, checks for unfinished entries and closes affected idle sessions while running. After a stop it checks the full journals at startup. Restoring a backup still requires proof of completeness. A local journal alone cannot supply that proof.
+- **Several servers sharing PostgreSQL** can each finish a principal or organization entry under the primary lock, without waiting for lease expiry or changing generations. This includes progress for another server's transparency journal. Only its owner publishes to that log or advances its generation. A returning writer checks its generation as usual and recovers its own log. PostgreSQL ends a store transaction left idle for ten seconds, including one held by a frozen process. While waiting for journal reads or appends, the same task sends a statement every three seconds so a slow catch-up can finish. A frozen task sends nothing.
+- **Space changes and execution evidence** go through the space's actor, which refreshes its view. Succession needs the space lease and all storage fences. A PostgreSQL lease normally expires after ten seconds. With **Raft**, new leases also need a reachable majority. Replaying an existing principal removal requires no new lease.
+- **SQL journals** record changed scopes in the append transaction. **Object journals** record the highest pending position per journal and scope in the shared primary before updating the head. Idle recovery polls read only that index. PostgreSQL uses up to four additional connections to the primary. If the primary cannot record the position, the writer stops before committing the head. After an outage the server resumes checking pending positions. A failed head update can leave an extra candidate until the next append at that position. Only a committed head can be applied. Startup still checks the full scope registry on both kinds of store.
+- **Partners** resume from saved positions, replay applied history and then follow new applications. Each incoming link queues at most 256 authority frames and 8 MiB of encoded data, plus the event being processed and the frame waiting for room. Each sending partner also has a separate limit across the receiving deployment of 256 verified requests awaiting a writer and 8 MiB of payload. A full queue delays that partner and its checkpoint. A stalled link can reset after 40 seconds and replay on reconnection.
+
+Each server checks up to 128 candidates per journal with up to four concurrent checks, pausing a second between pages. After four seconds a live check rolls back and starts over on a later pass. If a scope repeatedly takes longer, the next append in that scope or a restart can finish the replay without this deadline. The PostgreSQL test allows 18 seconds after a writer stops for partner notification and idle session closure. These test limits assume responsive stores and a short queue. There is no finite worst-case delay. A partition, missing proof, lack of a required majority or a store too slow to complete a check can prevent progress. The next dial after a failed connection can take another 30 seconds to start.
+
+Your server believes a partner's word that somebody lost their standing only if the partner's identity authority proves it. If the log says `a peer's revocation is not in force`, your server does not hold the key that signed that person's credential. It names the person, keeps the revocation, takes in whatever follows, and tries again when it starts and when the partner's keys change. Get the partner's present files and repeat steps 3 to 6. Until then, remove the person from your spaces with `rtk space remove` if you must be sure.
+
+**A space holds people of at most two organizations.** Whoever runs a space's server sees who is in it, who writes and when, as in a space of your own organization. Before you accept, `rtk` tells you when a partner runs the space and what the servers see.
 
 ## When the organization's root key was stolen
 
 Whoever has the root key can certify members in your name. Stop the server and follow [Changing an org's root](../crates/rtkd-core/README.md#changing-an-orgs-root) for the state directory `/srv/ratatoskr/server/operator`. At its next start the server takes the new root on, writes a new `connection.toml` and prints its fingerprint. Destroy every copy of the old file.
+
+When you replace a compromised root, review the list of decisions by principal and journal position. Vetoes stay in force. A reissue or controller reset recorded from the declared compromise time onward is excluded by default. To keep a verified decision, repeat `rtkd org-root replace` with `--keep-decision PRINCIPAL:POSITION` for each such entry before confirming. A reissue you keep needs a new invitation: ask for it again as you did before, because the one you gave out no longer works. Excluding a reissue leaves the old identity in place unless it ended separately. Excluding a controller reset leaves the previous controllers or their contest in place.
 
 Whoever you expelled stays out, and you do not repeat it. A thief can have expelled somebody with your keys, and that cannot be taken back either. `rtkd org-root replace` lists everybody who was expelled: whoever you did not expel yourself needs a new invitation and comes back as somebody new.
 
@@ -536,9 +609,25 @@ Three things concern whoever runs the installation:
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
 - An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.
 
+## Cancel a paid generation
+
+Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
+
+The supplied adapters send non-streaming Chat Completions and Messages. Neither operation has another stop command. [OpenAI cancellation](https://developers.openai.com/api/reference/resources/responses/methods/cancel) requires a background Response. [Anthropic cancellation](https://platform.claude.com/docs/en/api/messages/batches) applies to a message batch.
+
+For a cancelled request, `safety.get` reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
+
+## Paired exchange
+
+A reviewed twin read requires two different authorization codes for the same subject and scope. Upload both directly to the custodian in one message, each as a code optionally followed by LF and its PKCE verifier. Separate the two entries with two LF bytes. Leave off the trailing newline. The ordinary single-code format stays unchanged. No production operation currently has the required signed release review.
+
+If either response is lost, keep the original attempt. The custodian can return a completed pair or request closure of both issuer keys, retaining each confirmed closure across interruptions. A partial result never activates a pair. The issuer must answer for both keys before closure is complete.
+
 ## When an exchange ends without an answer
 
-An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows.
+An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows. After installation the daemon acknowledges the sealed answer so custody can discard its recovery copy. The attempt and its spent key remain on record. Losing that acknowledgement cannot redeem the code again.
+
+If you end a secret while creation or rotation is still being settled, the daemon keeps the exchange request and stops installation. It asks the issuer to close that key even when the custodian received a credential. A queued revocation names the open exchange. Check it at the issuer if it stays open. An issuer that already returned a credential must confirm revocation. A claim that nothing was issued then leaves the exchange unresolved.
 
 An issuer you run, or one that offers it, can close such an exchange. Name its endpoint as `settlement_url` beside `token_url` in the metadata of `rtk secret put`; it must be HTTPS at the same origin. The person who activates the secret sees it. Then:
 
@@ -563,3 +652,15 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 ### Moderate directory cards
 
 To hide a listing on this broker, add a top-level `suppressed_cards = [{ principal = "PRINCIPAL_ID" }, { space = "SPACE_ID" }]` before the first table in the broker TOML. Substitute the IDs to suppress and omit any unwanted entries. Restart the broker. Suppression follows the subject through edits, relisting and journal replay. Remove the entry and restart to show the latest card if still listed. Owners still see their listing policy and signed card. Public join-card reads stop and transparent feeds omit the card title and description. Exact handles, membership, feed posts and previously obtained copies are unaffected.
+
+### Custodian commit recovery and verifier time (§7.11)
+
+With an installed verifier set, the custodian reserves the next write in its store before asking for votes. A restart or a second member sharing the store finishes that sealed write before making another decision or handing over to a successor. The reservation grants no use. Before asking the old set to freeze, verifier-change reserves the current head for that transition. If interrupted, repeat the same command with the same plan. Custody cannot write against that head until the change finishes. Keep the store and key store together, including the next wrapping key during a rotation. A missing quorum blocks progress until it returns. A failure after reservation means outcome-unknown. Retry internal uses with the same signed request. An internal reservation is charged once and requires a separate committed claim before execution. Once claimed, a lost result can remain unknown. For journaled uses keep the original effect key and present a fresh passport.
+
+Local custody reserves a separate stream for revoke, burn, retirement and release of staged imports. Each use destination admits at most two requests including any still waiting for a late reply. An overload before admission means nothing was sent. A caller deadline includes queue time and can leave the outcome unknown. Local settlement handles known ends before contacting brokers, then publishes in order within each space, up to eight spaces at once.
+
+A PostgreSQL snapshot may take as long as needed while rows keep arriving. Five seconds without a row during the scan abandons the connection. The supervised child answers a heartbeat after reaching the commit lock, observing another row or while a commit waits for its verifiers. A vote ends once the quorum has answered.
+
+The custodian proposes an hourly epoch. Each installed verifier refuses to sign an advance beyond its own current hour and journals its signed step with the head. Keep the clocks of the custodian and verifiers synchronized. A fast custodian alone cannot move the quorum into the future. A fast quorum together with a fast custodian, or a fast local bootstrap clock, can still defer the next allowance until time catches up. Rolling back the counter would renew spent allowance.
+
+During a custodian key rotation the daemon hands over unopened local envelopes, including those awaiting a confined first use. The custodian seals them to the new key along with any completed exchange answers that still await installation. The same policy and first-use checks still apply. If the unopened envelopes exceed the rotation request limit, use or retire some secrets before rotating.

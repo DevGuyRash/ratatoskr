@@ -94,7 +94,7 @@ pub use opaque::{
     OpaqueServerSetup,
 };
 #[cfg(feature = "openpgp")]
-pub use openpgp::{OpenPgpCert, verify_openpgp_detached};
+pub use openpgp::{OpenPgpCert, parse_openpgp_signature, verify_openpgp_detached};
 pub use passphrase::{
     Argon2Params, DEFAULT_PASSPHRASE_BITS, MIN_PASSPHRASE_BITS, Passphrase, PassphraseWrapped,
     WEAK_PASSPHRASE_WARNING, unwrap_with_passphrase, wrap_with_passphrase,

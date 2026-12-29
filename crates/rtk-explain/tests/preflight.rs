@@ -611,3 +611,22 @@ fn keyed_extension_requires_lookup_evidence_and_retention_beyond_the_deployment_
         })
     );
 }
+
+#[test]
+fn a_non_direct_space_is_not_a_broken_bound() {
+    let mut s = snapshot();
+    let condition = "the space remains a direct space";
+    s.observations.conditions.insert(condition.into(), false);
+    let report = evaluate(&s, &action());
+    assert_eq!(
+        report.conditions["direct-space-lock"][condition],
+        Some(false)
+    );
+    assert!(
+        report
+            .unavailable_guarantees
+            .iter()
+            .flatten()
+            .all(|view| view.record.id != "direct-space-lock")
+    );
+}

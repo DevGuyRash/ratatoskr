@@ -8,6 +8,58 @@ use rtk_kt::{CheckpointNote, NoteRole, TransparencySigningKey};
 use rtk_proto::PrincipalKind;
 use rtk_sdk::MonitorState;
 use rtk_types::{DurationMs, HasOutcome, Outcome};
+#[tokio::test]
+async fn the_original_enrollment_certificate_is_expected_but_no_substitute_is() {
+    let pki = system_pki();
+    let alice = Member::enroll(&pki, 19510, PrincipalKind::Human).await;
+    let identity = alice.endpoint.identity().await.unwrap();
+    let first = identity.certificate;
+    let mut old = alice.facts.kt[0].clone();
+    alice
+        .endpoint
+        .expect_kt_entry(old.lookup.entry.clone())
+        .await
+        .unwrap();
+    for genuine in [true, false] {
+        let mut entry = old.lookup.entry.clone();
+        let mut certificate = first.clone();
+        if !genuine {
+            certificate.statement.device = rtk_types::DeviceId::from_bytes([91; 16]);
+        }
+        let attribute = rtk_kt::KtAttribute::EnrollmentCertificate(Box::new(certificate));
+        let signature = rtk_kt::KtAttribute::CredentialSignature(if genuine {
+            identity.credential.signature
+        } else {
+            first.signature
+        });
+        entry.attributes = vec![attribute.clone(), signature.clone()];
+        let proof = pki.kt_entry(entry);
+        let consistency = pki.kt_consistency(old.checkpoint.head());
+        let status = alice
+            .endpoint
+            .monitor_transparency(
+                proof.checkpoint.clone(),
+                consistency,
+                proof.lookup.clone(),
+                direct(&proof.checkpoint),
+            )
+            .await
+            .unwrap();
+        if genuine {
+            assert_eq!(status.state, MonitorState::Fresh);
+        } else {
+            assert_eq!(
+                status.alerts,
+                vec![
+                    rtk_kt::MonitorAlert::UnexpectedAttribute(attribute),
+                    rtk_kt::MonitorAlert::UnexpectedAttribute(signature),
+                ]
+            );
+        }
+        old = proof;
+    }
+}
+
 fn direct(note: &CheckpointNote) -> Vec<(String, CheckpointNote)> {
     vec![("w1".into(), note.clone()), ("w2".into(), note.clone())]
 }
@@ -688,4 +740,196 @@ async fn a_certified_custodian_is_published_replaced_and_expected() {
     assert!(second.attributes.contains(&published(2)));
     assert!(!second.attributes.contains(&published(1)));
     assert!(!second.attributes.contains(&published(8)));
+}
+
+/// A real append after the checkpoint GET and before answering the self-lookup POST.
+/// The independent witness paths already serve the new head when the endpoint asks.
+#[tokio::test]
+async fn monitoring_follows_one_consistent_append_but_never_retries_an_outage() {
+    monitor_during_append(false).await;
+}
+
+#[tokio::test]
+async fn monitoring_follows_an_append_between_checkpoint_and_consistency_proof() {
+    monitor_during_append(true).await;
+}
+
+async fn monitor_during_append(before_proof: bool) {
+    use http_body_util::{BodyExt, Full};
+    use hyper::{
+        Request,
+        body::{Bytes, Incoming},
+        service::service_fn,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let broker = format!("https://127.0.0.1:{port}");
+    let ca = rtk_testkit::TestCa::new();
+    let network = common::loopback_network(&ca, Arc::new(SystemClock), &[port]);
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(ca.issue_localhost().server_config()));
+    let mut pki = system_pki();
+    for (seed, witness) in (1u8..).zip(&mut pki.kt_trust.witnesses.witnesses) {
+        witness.cosigning_endpoint = format!("{broker}/w{seed}");
+        *witness = witness
+            .clone()
+            .sign_declaration(&common::release::signer(
+                seed,
+                rtk_crypto::KeyClass::Witness,
+            ))
+            .unwrap();
+    }
+    let member = Member::enroll(&pki, 19128, PrincipalKind::Human).await;
+    let original = member.facts.kt[0].clone();
+    let entry = original.lookup.entry.clone();
+    member
+        .endpoint
+        .expect_kt_entry(entry.clone())
+        .await
+        .unwrap();
+    let first = if before_proof {
+        member
+            .endpoint
+            .monitor_transparency(
+                original.checkpoint.clone(),
+                vec![],
+                original.lookup,
+                direct(&original.checkpoint),
+            )
+            .await
+            .unwrap();
+        let known = member
+            .endpoint
+            .monitoring_inputs()
+            .await
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(known.head(), original.checkpoint.head());
+        pki.kt_entry(entry.clone()).checkpoint
+    } else {
+        original.checkpoint.clone()
+    };
+    let answer = pki.kt_answers();
+    let checkpoints = AtomicUsize::new(0);
+    let lookups = AtomicUsize::new(0);
+    let service = service_fn(|request: Request<Incoming>| async {
+        let (parts, body) = request.into_parts();
+        let body = body.collect().await.unwrap().to_bytes();
+        let path = parts.uri.path();
+        let (status, bytes) = match path {
+            rtk_sdk::KT_CHECKPOINT_PATH => {
+                checkpoints.fetch_add(1, SeqCst);
+                answer(path, &body)
+            }
+            rtk_sdk::KT_LOOKUP_PATH => match lookups.fetch_add(1, SeqCst) {
+                0 => {
+                    assert_eq!(checkpoints.load(SeqCst), 1);
+                    if !before_proof {
+                        pki.kt_entry(entry.clone());
+                    }
+                    answer(path, &body)
+                }
+                2 => {
+                    pki.kt_entry(entry.clone());
+                    answer(path, &body)
+                }
+                _ => (503, Vec::new()),
+            },
+            "/v1/kt/consistency" if before_proof && lookups.load(SeqCst) == 0 => {
+                assert_eq!(checkpoints.load(SeqCst), 1);
+                pki.kt_entry(entry.clone());
+                (200, pki.kt_consistency(original.checkpoint.head()))
+            }
+            "/v1/kt/consistency" if lookups.load(SeqCst) == 1 => {
+                let from = if parts
+                    .uri
+                    .query()
+                    .unwrap()
+                    .starts_with(&format!("size={}&", first.head().size))
+                {
+                    first.head()
+                } else {
+                    original.checkpoint.head()
+                };
+                (200, pki.kt_consistency(from))
+            }
+            "/v1/kt/consistency" => (200, Vec::new()),
+            _ => answer(path, &body),
+        };
+        Ok::<_, std::convert::Infallible>(
+            http::Response::builder()
+                .status(status)
+                .body(Full::new(Bytes::from(bytes)))
+                .unwrap(),
+        )
+    });
+    let serve = async {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let stream = tls.accept(tcp).await.unwrap();
+            hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        }
+    };
+    let check = async {
+        let status = member
+            .endpoint
+            .refresh_transparency(&network, &broker, None)
+            .await
+            .unwrap();
+        assert_eq!(status.state, MonitorState::Fresh);
+        assert_eq!(checkpoints.load(SeqCst), 2);
+        assert_eq!(lookups.load(SeqCst), 1);
+        let head = member
+            .endpoint
+            .monitoring_inputs()
+            .await
+            .unwrap()
+            .2
+            .unwrap();
+        assert_eq!(head.head().size, first.head().size + 1);
+        assert!(
+            member
+                .endpoint
+                .refresh_transparency(&network, &broker, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(lookups.load(SeqCst), 2);
+        assert_eq!(checkpoints.load(SeqCst), 3);
+        assert_eq!(
+            member.endpoint.transparency_status().await.unwrap().state,
+            MonitorState::Stale
+        );
+        // Another append, this time without a valid extension proof. No
+        // replacement checkpoint is requested and the prior anchor survives.
+        assert!(
+            member
+                .endpoint
+                .refresh_transparency(&network, &broker, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(lookups.load(SeqCst), 3);
+        assert_eq!(checkpoints.load(SeqCst), 4);
+        assert_eq!(
+            member
+                .endpoint
+                .monitoring_inputs()
+                .await
+                .unwrap()
+                .2
+                .unwrap()
+                .head(),
+            head.head()
+        );
+    };
+    tokio::select! {
+        () = serve => panic!("log stopped"),
+        () = check => {}
+    }
 }

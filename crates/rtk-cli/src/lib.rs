@@ -106,9 +106,11 @@ pub enum SurfaceError {
     #[error("malformed local API request")]
     Malformed,
     #[error(
-        "say what opens the backup: --key-file FILE, which `rtkd recovery open-backup` writes with your recovery code, or --passphrase-file FILE"
+        "say what opens the backup: --key-file FILE, which `rtkd recovery open-backup` writes with your recovery code, --passphrase-file FILE or --passkey FILE"
     )]
     NoBackupKey,
+    #[error("backup passkey: {1}")]
+    BackupPasskey(Outcome, String),
     #[error("capability is unavailable in this build")]
     CapabilityAbsent,
     #[error("local API bound violated")]
@@ -167,6 +169,7 @@ pub enum SurfaceError {
 impl HasOutcome for SurfaceError {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::BackupPasskey(outcome, _) => outcome.clone(),
             Self::Malformed | Self::TwoAgents | Self::NoBackupKey => Outcome::Malformed,
             Self::CapabilityAbsent => Outcome::CapabilityAbsent,
             Self::BoundViolated(parameter) => Outcome::BoundViolated {
@@ -1122,8 +1125,18 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
                 // A new backup's contents were read before its file was written.
                 .or_else(|| result.get("contacts").and_then(|_| backup_contents(result)));
             // Under a long answer, where a terminal ends.
-            let below =
-                identity_note(result).or_else(|| invitation_note(result).map(str::to_owned));
+            let below = identity_note(result)
+                .or_else(|| invitation_note(result).map(str::to_owned))
+                .or_else(|| {
+                    [
+                        OperationId::SecretGet,
+                        OperationId::SecretList,
+                        OperationId::SecretRevoke,
+                    ]
+                    .iter()
+                    .any(|op| value["operation"] == op.as_str())
+                    .then(|| rtk_types::SECRET_END_NOTICE.to_owned())
+                });
             [above, Some(text), below]
                 .into_iter()
                 .flatten()

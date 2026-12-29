@@ -366,26 +366,20 @@ pub(crate) fn forget(state: &std::path::Path) {
 /// reply can be recovered with the same confirmed presentation.
 pub(crate) async fn sign_in(
     runtime: &EndpointRuntime,
-    handover: Option<&str>,
-    secret: &X25519Secret,
+    handover: Option<&std::path::Path>,
+    secret: &crate::recovery::CodeRecipient,
 ) -> Result<Zeroizing<String>> {
     let recipient = secret.public_key();
     let file = runtime.state_directory().join(SAVED);
-    let open = |grant| {
-        rtk_sdk::TicketHandoff::open(grant, secret)
-            .map_err(domain)?
-            .to_text()
-            .map_err(domain)
-    };
     if let Ok(text) = std::fs::read_to_string(&file) {
         let (_, target, grant) = decode::<Grant>(&text)?.check(runtime, GRANT)?;
         if target == recipient && grant.ticket.expiry > runtime.endpoint().now() {
             println!("Resuming the enrollment you signed in for earlier.");
-            return open(grant);
+            return secret.invitation(grant);
         }
     }
     let text = match handover {
-        Some(text) => text.to_owned(),
+        Some(path) => std::fs::read_to_string(path)?,
         None => ask(runtime, Request::Start).await?,
     };
     let Offer { provider, key, .. } = offer(runtime, &text)?;
@@ -403,7 +397,7 @@ pub(crate) async fn sign_in(
     if (challenge, target) != (key, recipient) {
         return Err(rejected());
     }
-    let invitation = open(grant)?;
+    let invitation = secret.invitation(grant)?;
     let mut temp = tempfile::NamedTempFile::new_in(runtime.state_directory())?;
     std::io::Write::write_all(&mut temp, text.as_bytes())?;
     temp.as_file().sync_all()?;

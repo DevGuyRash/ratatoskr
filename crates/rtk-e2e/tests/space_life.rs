@@ -123,7 +123,9 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
                 .await
                 .reply
             {
-                Reply::Completed { result } => return result.message,
+                Reply::Completed {
+                    result: MessageSendResult::Accepted(result),
+                } => return result.message,
                 Reply::Reported {
                     outcome: Outcome::DurablyQueued,
                     ..

@@ -49,6 +49,7 @@ fn removal(member: &Member, at: Timestamp) -> PrincipalFacts {
         )
         .unwrap(),
         signer: key.verifying_key(),
+        signed_after: None,
     });
     facts
 }
@@ -80,9 +81,10 @@ fn learned(pki: &Pki, what: &Learned, alice: &Member, carol: &Member) -> Option<
             facts.rotations.push(rtk_sdk::KeyRotationRecord {
                 after_certificates: facts.chain.len(),
                 rotation: rtk_identity::DeviceKeyRotation::sign(
+                    alice.principal,
                     alice.device,
                     &device_key(alice),
-                    next.verifying_key(),
+                    &next,
                     pki.now(),
                 )
                 .unwrap(),
@@ -236,4 +238,99 @@ async fn after_a_committer_whose_clock_ran_ahead_lost_the_device() {
         Ahead::Committer,
     )
     .await;
+}
+
+/// The newcomer is of a partner organization. The committer's card brings what that log said when it
+/// was added, and Bob reads it `away` later.
+async fn partners_newcomer_after(seed: u64, away: DurationMs) {
+    let start = SystemClock.now().as_millis() - away.as_millis() - 60_000;
+    let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
+    let pki = Pki::new(clock.clone());
+    let partner = pki.separate_org(9);
+    let file = |org: &Pki| org.connection("127.0.0.1:9443".parse().unwrap(), vec![1; 32]);
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
+    let carol = Member::enroll(&partner, seed + 2, PrincipalKind::Human).await;
+    for member in [&alice, &bob] {
+        let list = pki.partners(vec![file(&partner)]);
+        member.endpoint.trust_partners(Some(list)).await.unwrap();
+    }
+    let list = partner.partners(vec![file(&pki)]);
+    carol.endpoint.trust_partners(Some(list)).await.unwrap();
+    introduce(&alice, &bob).await;
+    introduce(&alice, &carol).await;
+    let connect =
+        |member: &Member| BrokerClient::start(member.endpoint.clone(), broker.connector());
+    let (a, b) = (connect(&alice), connect(&bob));
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    b.close().await;
+
+    // Carol needs no connection: only the commit that adds her matters here.
+    let invitation = alice.endpoint.invite(space, carol.principal).await.unwrap();
+    let offer = match carol
+        .endpoint
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&carol, space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("her manifest allows it"),
+    };
+    let prepared = alice
+        .endpoint
+        .prepare_introductions(&a, None, space, carol.principal);
+    prepared.await.unwrap();
+    let pending = alice.endpoint.admit(offer).await.unwrap();
+    a.wait_accepted(pending.commit, WAIT).await.unwrap();
+    let epoch = alice.endpoint.space_info(space).await.unwrap().epoch;
+    let welcome = alice.endpoint.welcome(pending).await.unwrap();
+    a.close().await;
+
+    clock.advance(away);
+    if away <= DurationMs::from_days(28) {
+        // Bob is a stranger in the partner log to Carol. His introduction
+        // proves the old leaf, without a live lookup during the absence.
+        carol.endpoint.accept_welcome(welcome).await.unwrap();
+        let info = carol.endpoint.space_info(space).await.unwrap();
+        assert!(info.devices.contains(&bob.device));
+    }
+    let b = connect(&bob);
+    b.connected(WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(space).await.unwrap().epoch == epoch
+    })
+    .await;
+    let info = bob.endpoint.space_info(space).await.unwrap();
+    assert_eq!(info.state, SpaceState::Active);
+    assert!(info.devices.contains(&carol.device));
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_newcomer_after_two_hours() {
+    partners_newcomer_after(12_191, DurationMs::from_hours(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_newcomer_after_two_days() {
+    partners_newcomer_after(12_201, DurationMs::from_days(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_newcomer_after_twenty_eight_days() {
+    partners_newcomer_after(12_211, DurationMs::from_days(28)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partners_newcomer_after_thirty_one_days() {
+    partners_newcomer_after(12_221, DurationMs::from_days(31)).await;
 }

@@ -5,12 +5,14 @@
 
 pub mod blobs;
 pub mod broker;
+pub mod consent;
 pub mod kt;
 pub mod pg;
 pub mod process;
 pub mod raw;
 pub mod recovery;
 pub mod release;
+pub mod withheld;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -52,6 +54,8 @@ pub const HANDLE_DOMAIN: &str = "test.example";
 
 /// The trust roots of one test deployment.
 pub struct Pki {
+    list_number: std::sync::atomic::AtomicU64,
+    pub kt_trust: rtk_sdk::KtTrust,
     kt_log: Arc<std::sync::Mutex<kt::Log>>,
     /// Roots of other orgs this deployment's endpoints pin (§18.1).
     pub peers: Vec<OrgRoot>,
@@ -170,7 +174,7 @@ impl Pki {
                 },
                 addresses: vec![address.ip()],
             },
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             witness_routes: Default::default(),
         }
     }
@@ -181,6 +185,10 @@ impl Pki {
         partners: Vec<rtk_sdk::provision::Connection>,
     ) -> Signed<rtk_sdk::PartnerList> {
         let list = rtk_sdk::PartnerList {
+            issued_at: Timestamp::from_millis(
+                self.list_number
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            ),
             org: self.org,
             partners,
         };
@@ -223,6 +231,8 @@ impl Pki {
             .unwrap(),
         );
         Pki {
+            list_number: Default::default(),
+            kt_trust: kt::trust(),
             kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
             peers: Vec::new(),
             org,
@@ -266,7 +276,7 @@ impl Pki {
         )
         .unwrap();
         TrustAnchors {
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             org_roots: std::iter::once(org).chain(self.peers.clone()).collect(),
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
@@ -727,8 +737,34 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        Self::enroll_identity(pki, seed, kind, feeds, custody, org_managed, true).await
+    }
+
+    /// Reproduce a stored signature made before IDs were derived from the home.
+    pub async fn legacy_human(pki: &Pki, seed: u64) -> Member {
+        Self::enroll_identity(
+            pki,
+            seed,
+            PrincipalKind::Human,
+            pki.feeds(1),
+            KeyCustody::PrincipalHeld,
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn enroll_identity(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        feeds: Signed<AuthorityFeeds>,
+        custody: KeyCustody,
+        org_managed: bool,
+        home_bound: bool,
+    ) -> Member {
         let mut member =
-            Self::enroll_unpublished(pki, seed, kind, custody, org_managed, None).await;
+            Self::unpublished(pki, seed, kind, custody, org_managed, None, home_bound).await;
         let endpoint = &member.endpoint;
         let certificate = endpoint.identity().await.unwrap().certificate.statement;
         member.facts.kt.push(pki.kt(certificate));
@@ -750,6 +786,18 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
         kt: Option<rtk_sdk::KtTrust>,
+    ) -> Member {
+        Self::unpublished(pki, seed, kind, custody, org_managed, kt, true).await
+    }
+
+    async fn unpublished(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        custody: KeyCustody,
+        org_managed: bool,
+        kt: Option<rtk_sdk::KtTrust>,
+        home_bound: bool,
     ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
@@ -777,7 +825,12 @@ impl Member {
         .unwrap();
         let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
         let claim = ticket.redeem(&token, &proof, now).unwrap();
-        let principal = PrincipalId::from_bytes(rand16(&mut rng));
+        let nonce = rand16(&mut rng);
+        let principal = if home_bound {
+            PrincipalCredential::id_for_home(pki.org, nonce)
+        } else {
+            PrincipalId::from_bytes(nonce)
+        };
         let mut template = ticket
             .certificate_template(
                 &claim,
@@ -804,6 +857,7 @@ impl Member {
         };
         let credential = Signed::sign(
             PrincipalCredential {
+                home_nonce: home_bound.then_some(nonce),
                 principal_id: principal,
                 kind,
                 org: pki.org,
@@ -845,9 +899,8 @@ impl Member {
     pub async fn link_device(&mut self, pki: &Pki, seed: u64) -> Member {
         use rtk_proto::{Admitter, DeviceCertificate};
         let made = NewDevice::create(pki, seed).await;
-        let certificate = self
-            .endpoint
-            .certify_device(DeviceCertificate {
+        let certificate = rtk_proto::Signed::sign(
+            DeviceCertificate {
                 device: made.endpoint.device(),
                 principal: self.principal,
                 device_key: made.endpoint.device_key(),
@@ -855,11 +908,21 @@ impl Member {
                 key_custody: KeyCustody::PrincipalHeld,
                 admitted_by: Admitter::Device(self.device),
                 issued_at: self.endpoint.now(),
-            })
-            .await
-            .unwrap();
+            },
+            &rtk_crypto::KeyStore::signing_key(&*self.keystore, rtk_sdk::DEVICE_KEY)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let mut facts = self.facts.clone();
         facts.chain.push(ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(
+                &certificate,
+                &rtk_crypto::KeyStore::signing_key(&*made.keystore, rtk_sdk::DEVICE_KEY)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap(),
             certificate: certificate.clone(),
             signer: self.endpoint.device_key(),
         });
@@ -928,6 +991,18 @@ impl Member {
 }
 
 impl Member {
+    pub async fn withdraw_manifest(&self, pki: &Pki) {
+        let withdrawal = rtk_policy::CapabilityWithdrawal {
+            capability: "consent.manifest".parse().unwrap(),
+            withdrawn_at: pki.now(),
+            reason: "retired locally".into(),
+        };
+        self.endpoint
+            .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &pki.release).unwrap())
+            .await
+            .unwrap();
+    }
+
     /// Narrow this member's consent manifest (version 1 → 2): the enrollment allowances for
     /// `keep` stay, within their original expiry, and `rules` are added (a deny for a subject,
     /// or an ask that replaces an allowance left out of `keep`).
@@ -1158,6 +1233,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
     };
     agent.facts.kt = vec![pki.kt_entry(entry(&first.statement))];
     agent.facts.chain = vec![ChainEntry {
+        proof: rtk_identity::DeviceProof::Enrollment,
         certificate: first,
         signer,
     }];
@@ -1170,24 +1246,27 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         .await
         .unwrap();
     let device = endpoint.device();
-    let second = agent
-        .endpoint
-        .certify_device(DeviceCertificate {
+    let second = rtk_proto::Signed::sign(
+        DeviceCertificate {
             device,
             device_key: endpoint.device_key(),
             admitted_by: Admitter::Device(agent.device),
             issued_at: pki.now(),
             ..agent.facts.chain[0].certificate.statement.clone()
-        })
-        .await
-        .unwrap();
+        },
+        &rtk_crypto::KeyStore::signing_key(&*agent.keystore, rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     let certificate_signer = agent.endpoint.device_key();
     let mut facts = agent.facts.clone();
+    let device_key = keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
     facts.chain.push(ChainEntry {
+        proof: rtk_identity::DeviceProof::direct(&second, &device_key).unwrap(),
         certificate: second.clone(),
         signer: certificate_signer,
     });
-    let device_key = keystore.signing_key(rtk_sdk::DEVICE_KEY).unwrap().unwrap();
     facts.removals = vec![rtk_sdk::DeviceRemoval {
         after_certificates: 2,
         removal: Signed::sign(
@@ -1200,6 +1279,7 @@ pub async fn sponsor(pki: &Pki, human: &Member, agent: &mut Member, seed: u64) -
         )
         .unwrap(),
         signer: device_key.verifying_key(),
+        signed_after: None,
     }];
     facts.kt.push(pki.kt_entry(entry(&second.statement)));
     endpoint.record_principal(facts.clone()).await.unwrap();

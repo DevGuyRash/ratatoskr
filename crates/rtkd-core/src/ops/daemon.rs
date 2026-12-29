@@ -4,31 +4,98 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Shutdown of the endpoint supervisor is owned by `rtkd run`, never by a detached task.
 #[derive(Clone)]
 pub struct Lifecycle {
+    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+    pub(crate) approvals: crate::secret_run::implementation::PendingApprovals,
     endpoint_running: Arc<AtomicBool>,
+    veiled_available: Arc<AtomicBool>,
+    custody_failure: Arc<std::sync::Mutex<Option<String>>>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub(super) reminders: Arc<tokio::sync::Notify>,
     /// What each local agent's adapter is doing.
     pub(crate) adapters: Arc<crate::agent::Adapters>,
     /// Asks for an introduction pass now, by whoever waits for one to finish.
     pub(super) introductions: Arc<tokio::sync::Notify>,
-    /// The execution cell of `secret.use`, kept between its calls.
-    #[cfg(feature = "notify")]
-    pub(crate) bound_uses: Arc<crate::bound_use::BoundUses>,
 }
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
+            #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+            approvals: Default::default(),
             endpoint_running: Arc::new(AtomicBool::new(true)),
+            veiled_available: Default::default(),
+            custody_failure: Default::default(),
             shutdown: Default::default(),
             reminders: Default::default(),
             adapters: Default::default(),
             introductions: Default::default(),
-            #[cfg(feature = "notify")]
-            bound_uses: Default::default(),
         }
     }
 }
 impl Lifecycle {
+    pub(crate) fn custody_failure(&self) -> Option<String> {
+        self.custody_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    pub(super) fn veiled_unavailable(&self) -> bool {
+        !self.veiled_available.load(Ordering::Acquire)
+    }
+
+    /// Whether veiled use is unavailable. Only the installation's own
+    /// device provisions its local custodian. It can repeat this after a
+    /// lost answer without creating a second device.
+    pub async fn prepare_custody(&self, peer: &CustodianPeer, endpoint: &EndpointRuntime) -> bool {
+        let check = async {
+            if let CustodianPeer::Local(role) = peer {
+                role.clone().first_start().await?;
+                peer.provision(endpoint).await?;
+            }
+            peer.describe().await
+        };
+        let result = tokio::time::timeout(
+            crate::supervisor::RestartPolicy::default().call_timeout,
+            check,
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(Error::refused(
+                Outcome::TimedOut,
+                "custodian startup deadline",
+            ))
+        });
+        let mut failure = self
+            .custody_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unavailable = match result {
+            Ok(info) => {
+                if failure.take().is_some() {
+                    tracing::info!(target: "rtk_service", "custodian available again");
+                }
+                if let Some(reason) = info.veiled_unavailable() {
+                    tracing::warn!(%reason, "veiled use is unavailable");
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(error) => {
+                let reason = format!(
+                    "The custodian is unavailable ({error}). Messages still work. The daemon will retry."
+                );
+                if failure.as_ref() != Some(&reason) {
+                    tracing::warn!(target: "rtk_service", %reason, "secrets unavailable");
+                    *failure = Some(reason);
+                }
+                true
+            }
+        };
+        self.veiled_available.store(!unavailable, Ordering::Release);
+        unavailable
+    }
+
     pub(super) fn require_endpoint(&self) -> Result<()> {
         if !self.endpoint_running.load(Ordering::Acquire) {
             return Err(Error::refused(
@@ -138,6 +205,7 @@ pub(super) async fn dispatch(
 }
 async fn status(operation: OperationId, context: &DispatchContext) -> Result<Value> {
     let mut running = context.running.clone();
+    let mut secrets_unavailable = context.lifecycle.custody_failure();
     if context.lifecycle.require_endpoint().is_err() {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Endpoint);
     }
@@ -152,6 +220,11 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             running.retain(|candidate| candidate != &role);
             if peer.check().is_ok() {
                 running.push(role);
+            } else if role == rtk_api::dto::DaemonRole::Custodian && secrets_unavailable.is_none() {
+                secrets_unavailable = Some(format!(
+                    "The custodian is not running ({:?}). Messages still work.",
+                    peer.state()
+                ));
             }
         }
     }
@@ -159,8 +232,12 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(peer @ crate::custody::CustodianPeer::Service(_)) = &context.custodian {
         running.retain(|role| *role != rtk_api::dto::DaemonRole::Custodian);
-        if peer.describe().await.is_ok() {
-            running.push(rtk_api::dto::DaemonRole::Custodian);
+        match peer.describe().await {
+            Ok(_) => running.push(rtk_api::dto::DaemonRole::Custodian),
+            Err(error) => {
+                secrets_unavailable =
+                    Some(format!("The installed custodian is unavailable ({error})."))
+            }
         }
     }
     if !context
@@ -173,6 +250,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     let mut held = None;
     let mut rejoining = Vec::new();
     let mut removals = Vec::new();
+    let mut unpublished = Vec::new();
     if let Some(endpoint) = &context.endpoint {
         if !running.contains(&rtk_api::dto::DaemonRole::Broker)
             && endpoint.sequencer().await.is_ok()
@@ -180,6 +258,7 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
             running.push(rtk_api::dto::DaemonRole::Broker);
         }
         removals = recent_removals(endpoint).await?;
+        unpublished = unpublished_spaces(endpoint).await?;
         rejoining = endpoint
             .endpoint()
             .awaited_readmissions()
@@ -251,9 +330,20 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
         }
         let accepted = agent.endpoint().accepted_first_codes().await;
         for code in accepted.map_err(domain)? {
+            let mut description = code.describe();
+            if agent
+                .endpoint()
+                .recovery_registration_matches()
+                .await
+                .map_err(domain)?
+                == Some(false)
+            {
+                description.push(' ');
+                description.push_str(crate::recovery::DIFFERENT_CODE);
+            }
             accepted_codes.push(rtk_api::dto::AcceptedRecoveryCode {
                 principal: agent.principal(),
-                description: code.describe(),
+                description,
             });
         }
         let watched = agent.endpoint().transparency_status().await;
@@ -325,12 +415,14 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
                 .is_some_and(|e| e.endpoint().disclosure_retirement_overdue())
                 || context.agents.disclosure_retirement_overdue().await,
             running,
+            secrets_unavailable,
             classes: context.current_classes().await,
             held,
             expiring,
             clock,
             rejoining,
             removals,
+            unpublished,
             org_roots,
             partners,
             partners_refused,
@@ -365,6 +457,31 @@ async fn recent_removals(endpoint: &EndpointRuntime) -> Result<Vec<rtk_api::dto:
         .collect())
 }
 
+/// The spaces made here whose publication failed. One whose first try is still under way is not told.
+async fn unpublished_spaces(
+    endpoint: &EndpointRuntime,
+) -> Result<Vec<rtk_api::dto::UnpublishedSpace>> {
+    let waiting = endpoint.endpoint().unpublished_spaces().await;
+    Ok(waiting
+        .map_err(domain)?
+        .into_iter()
+        .filter_map(|waiting| {
+            let outcome = waiting.failed?;
+            let remedy = if outcome == Outcome::PolicyDenied {
+                "the server refuses it. The daemon still tries again now and then. Ask the server's operator why, or make a new space"
+            } else {
+                "the daemon tries again by itself, at the latest every ten minutes. If it stays so, check the connection to the server and ask its operator"
+            };
+            Some(rtk_api::dto::UnpublishedSpace {
+                space: waiting.space,
+                name: waiting.name,
+                outcome,
+                remedy: remedy.into(),
+            })
+        })
+        .collect())
+}
+
 /// The partners the installed list names, or why it does not count (§18.1).
 async fn partner_organizations(
     endpoint: &EndpointRuntime,
@@ -389,7 +506,7 @@ async fn partner_organizations(
         Err(outcome) => {
             let remedy = match outcome {
                 Outcome::PolicyInputStale => {
-                    "the organization's root was declared stolen: pin the root that replaces it, then have the operator sign the list again with `rtkd org-root partners`"
+                    "check the root pin and both clocks. If this machine's clock was behind, the list counts again soon after you set it right, or at the next restart of the daemon. If the list is dated ahead or an older one, sign a newer list with `rtkd org-root partners`. To clear an accepted future date, install a freshly signed empty list first and restart the daemon within five minutes of signing it. If the root was compromised, pin its replacement before signing"
                 }
                 Outcome::Malformed => {
                     "the list names this organization's own domain, or one domain twice: have the operator find out whose it is and sign a list without the other"

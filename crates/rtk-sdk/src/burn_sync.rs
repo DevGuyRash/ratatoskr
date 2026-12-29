@@ -85,6 +85,11 @@ pub(crate) fn passed(ctx: &Ctx<'_>, space: SpaceId, time: Timestamp) -> Result<b
     Ok(crate::receive::applied_until(ctx.tx, space)?.is_some_and(|at| at > time))
 }
 
+/// Whether any burn arrived ahead of the log and still waits for it.
+pub(crate) fn any_waiting(tx: &crate::store::Tx<'_>) -> Result<bool> {
+    tx.any_with_prefix(WAITING, &[])
+}
+
 /// Whether a burn that arrived ahead of the log hides this message until the log gets there.
 pub(crate) fn hidden(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<bool> {
     match ctx.tx.get::<Waiting>(WAITING, &seq_key(space, seq))? {
@@ -152,8 +157,7 @@ fn commit(
     if let Some(annotation) = annotation {
         ctx.tx.put("burn-annotation", &key, annotation)?;
     }
-    crate::receive::apply_burn_notice(ctx, &notice)?;
-    ctx.tx.put(kind::BURN, &key, &notice)
+    crate::receive::apply_burn_notice(ctx, &notice)
 }
 
 fn unverified(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<(Vec<u8>, Entry)>> {
@@ -253,6 +257,7 @@ impl BrokerClient {
                 for record in crate::space::all(ctx.tx)? {
                     if record.is_followed()
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
+                        && !crate::native_broker::is_unpublished(ctx.tx, record.space)?
                     {
                         spaces.push(record.space);
                     }

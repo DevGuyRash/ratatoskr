@@ -35,6 +35,8 @@ pub mod delegates;
 #[cfg(target_os = "linux")]
 pub(crate) mod descriptor;
 #[cfg(any(unix, windows))]
+mod device_handover;
+#[cfg(any(unix, windows))]
 pub mod endpoint;
 mod error;
 #[cfg(any(unix, windows))]
@@ -64,6 +66,8 @@ mod oidc;
 pub mod operator_files;
 #[cfg(any(unix, windows))]
 pub mod ops;
+#[cfg(any(unix, windows))]
+pub mod org_operator;
 pub mod org_root;
 #[cfg(any(unix, windows))]
 pub mod partners;
@@ -105,7 +109,6 @@ pub(crate) mod secret_register;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_run;
 #[cfg(any(unix, windows))]
-mod secret_sharing;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_state;
 #[cfg(all(any(unix, windows), feature = "notify"))]

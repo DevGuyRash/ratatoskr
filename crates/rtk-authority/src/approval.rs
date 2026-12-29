@@ -518,7 +518,8 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         {
             return Err(denied());
         }
-        let routine = match &statement.body {
+        let body = statement.body.opened();
+        let routine = match body {
             ControllerStatementBody::ConsentReplace(m)
             | ControllerStatementBody::ConsentLoosen(m) => {
                 let mut rules = Vec::new();
@@ -544,7 +545,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }
             _ => false,
         };
-        let within = routine || review.version.permitted_bodies.contains(&statement.body);
+        let within = routine || review.version.permitted_bodies.contains(body);
         if !routine {
             let proposal = approval_proposal(statement, request.operator)?;
             let confirmation = request
