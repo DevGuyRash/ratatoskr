@@ -55,8 +55,8 @@ pub mod withdrawal;
 /// The background owners of one endpoint: its join exchanges, its link duties and its reconciler.
 pub struct Drivers {
     joins: rtk_sdk::JoinDriver,
-    _links: tokio_util::task::AbortOnDropHandle<()>,
-    _reconciler: tokio_util::task::AbortOnDropHandle<()>,
+    links: tokio_util::task::AbortOnDropHandle<()>,
+    reconciler: tokio_util::task::AbortOnDropHandle<()>,
 }
 
 /// Shared state made available to every family module.
@@ -153,10 +153,13 @@ impl DispatchContext {
         result
     }
 
+    /// End the background owners of every endpoint, and wait until none holds its runtime any more.
     pub async fn close_joins(&self) {
         let drivers = std::mem::take(&mut *self.join_driver.lock().await);
-        for (_, driver) in drivers {
+        for (_, mut driver) in drivers {
             driver.joins.close().await;
+            crate::endpoint::end(&mut driver.links).await;
+            crate::endpoint::end(&mut driver.reconciler).await;
         }
     }
     /// This context as a background task of its own may hold it: a request's context is gone
@@ -213,8 +216,8 @@ impl DispatchContext {
             device,
             Drivers {
                 joins: driver,
-                _links: links,
-                _reconciler: reconciler,
+                links,
+                reconciler,
             },
         );
     }

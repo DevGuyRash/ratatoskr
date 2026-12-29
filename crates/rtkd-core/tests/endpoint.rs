@@ -528,8 +528,9 @@ async fn a_space_the_server_refuses_for_good_waits_alone_and_is_shown() {
     };
     for restarted in [false, true] {
         if restarted {
-            let before = std::sync::Arc::into_inner(made.runtime).unwrap();
-            drop(before);
+            made.runtime.shutdown().await;
+            let before = std::sync::Arc::into_inner(made.runtime);
+            drop(before.expect("nothing holds the runtime after its end"));
             made.runtime =
                 std::sync::Arc::new(EndpointRuntime::open(made.state.path()).await.unwrap());
         }

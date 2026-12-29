@@ -464,7 +464,7 @@ impl BrokerClient {
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
         let mut tasks = JoinSet::new();
-        tasks.spawn(drive(
+        let driver = drive(
             endpoint.clone(),
             connector,
             Commands {
@@ -472,10 +472,15 @@ impl BrokerClient {
                 stop: stop.clone(),
             },
             flush.clone(),
-            status_tx,
+            status_tx.clone(),
             sending,
             native,
-        ));
+        );
+        tasks.spawn(async move {
+            driver.await;
+            // Whoever waits for the driver's end may open the endpoint anew: all of it is gone now.
+            drop(status_tx);
+        });
         BrokerClient {
             commands,
             stop,

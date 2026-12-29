@@ -228,12 +228,12 @@ struct BrokerSession {
     remote: Option<RemoteRoute>,
     /// The action-time checks of links and the screening of drop-box deposits (§13.8), which
     /// run for as long as the session does.
-    _links: tokio_util::task::AbortOnDropHandle<()>,
+    links: tokio_util::task::AbortOnDropHandle<()>,
     /// Follows the servers and the logs of partner orgs (§18.1). One that is slow or away holds up
     /// its own spaces and nothing else.
-    _partners: tokio_util::task::AbortOnDropHandle<()>,
+    partners: tokio_util::task::AbortOnDropHandle<()>,
     /// Publishes the spaces whose first publication failed.
-    _publications: tokio_util::task::AbortOnDropHandle<()>,
+    publications: tokio_util::task::AbortOnDropHandle<()>,
 }
 impl BrokerSession {
     fn new(
@@ -313,9 +313,9 @@ impl BrokerSession {
         ));
         let publications = tokio::spawn(publish_waiting(endpoint.clone(), Arc::downgrade(&client)));
         Self {
-            _links: tokio_util::task::AbortOnDropHandle::new(links),
-            _partners: tokio_util::task::AbortOnDropHandle::new(partners),
-            _publications: tokio_util::task::AbortOnDropHandle::new(publications),
+            links: tokio_util::task::AbortOnDropHandle::new(links),
+            partners: tokio_util::task::AbortOnDropHandle::new(partners),
+            publications: tokio_util::task::AbortOnDropHandle::new(publications),
             client,
             child,
             local,
@@ -451,6 +451,14 @@ async fn publish_waiting(endpoint: Endpoint, client: std::sync::Weak<rtk_sdk::Br
                 tracing::warn!(%space, outcome = %error.outcome(), "attachments of a fork stay held");
             }
         }
+    }
+}
+
+/// Stop `task` and wait until it let go of what it held. One that ended already is left alone.
+pub(crate) async fn end(task: &mut tokio_util::task::AbortOnDropHandle<()>) {
+    task.abort();
+    if !task.is_finished() {
+        let _ = task.await;
     }
 }
 
@@ -1191,15 +1199,19 @@ impl EndpointRuntime {
     /// Stop background work and retire the remote session when the daemon exits.
     pub async fn shutdown(&self) {
         self.stop_monitoring().await;
+        let mut session = self.broker.lock().await;
+        if let Some(session) = session.as_mut() {
+            end(&mut session.links).await;
+            end(&mut session.partners).await;
+            end(&mut session.publications).await;
+        }
         // The remote broker survives a daemon restart. Retire the live session
         // before dropping the driver, including on the socketless HTTPS binding.
-        let client = self
-            .broker
-            .lock()
-            .await
+        let client = session
             .as_ref()
             .filter(|session| session.child.is_none())
             .map(|session| session.client.clone());
+        drop(session);
         if let Some(client) = client {
             let _ = client.stop().await;
         }
