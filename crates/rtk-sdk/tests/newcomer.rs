@@ -9201,7 +9201,8 @@ async fn phone_returns(
     others: &[&Member],
 ) -> (Member, BrokerClient) {
     let b = t.b.as_ref().unwrap();
-    let known = [&[&t.alice, &t.bob, &*phone], others].concat();
+    let mut known = vec![&t.alice, &t.bob, &*phone];
+    known.extend(others);
     let (carol, c) = person(t, seed, &known).await;
     common::join(&t.pki, &t.bob, b, &carol, t.space).await;
     deliver_altered(t, phone, &[], withhold).await;
