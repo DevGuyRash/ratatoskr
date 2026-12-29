@@ -211,21 +211,16 @@ fn authorize_spend(
         return Err(Outcome::PolicyDenied.into());
     }
     let record = crate::space::load(ctx.tx, held.space)?;
-    let mut operation = rtk_policy::OperationRequest::new("spend", Vec::new());
-    operation.space = Some(held.space);
-    operation.thread = Some(held.header.statement.thread);
-    operation.budget = Some(data_encoding::HEXLOWER.encode(&ledger.0));
-    let decision = crate::authority::decide(
+    if crate::andon::on_own_work(ctx, held.space)?.engaged() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::budget::spend(
         ctx,
         &record,
         principal,
-        &operation,
-        rtk_policy::Boundary::BudgetReservation,
-    )?;
-    if !decision.allowed {
-        return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
-    }
-    Ok(())
+        Some(held.header.statement.thread),
+        &data_encoding::HEXLOWER.encode(&ledger.0),
+    )
 }
 
 fn view(ledger: &BudgetLedger) -> Result<BudgetView> {

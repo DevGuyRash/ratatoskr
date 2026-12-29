@@ -61,6 +61,48 @@ impl Endpoint {
         .await
     }
 }
+/// Recheck a proposed debit before it leaves the endpoint, including a prepared retry.
+/// Only the resulting spend rights are projected to the broker, never the sealed andon.
+pub(crate) fn admit_claim(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    thread: rtk_types::ThreadId,
+    claim: &rtk_proto::BudgetClaim,
+) -> Result<()> {
+    if claim.amount == 0 {
+        return Err(Outcome::BudgetDenied.into());
+    }
+    if ctx.delegate.is_some() || crate::andon::on_own_work(ctx, record.space)?.engaged() {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::identity_journal::require_high_risk(ctx)?;
+    spend(ctx, record, ctx.principal()?, Some(thread), &claim.ledger)
+}
+
+pub(crate) fn spend(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    principal: rtk_types::PrincipalId,
+    thread: Option<rtk_types::ThreadId>,
+    ledger: &str,
+) -> Result<()> {
+    let mut operation = rtk_policy::OperationRequest::new("spend", Vec::new());
+    operation.space = Some(record.space);
+    operation.thread = thread;
+    operation.budget = Some(ledger.to_owned());
+    let decision = crate::authority::decide(
+        ctx,
+        record,
+        principal,
+        &operation,
+        rtk_policy::Boundary::BudgetReservation,
+    )?;
+    if !decision.allowed {
+        return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
+    }
+    Ok(())
+}
+
 pub(crate) fn check(
     ctx: &Ctx<'_>,
     record: &crate::space::SpaceRecord,

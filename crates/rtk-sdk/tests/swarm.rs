@@ -188,6 +188,7 @@ where
             .unwrap()
             .contains("sandbox-op")
     );
+    common::permit_spend(&alice, &a, space).await;
     a.close().await;
     let capability = alice
         .endpoint
@@ -362,6 +363,7 @@ async fn a_member_refuses_a_spend_inside_the_senders_recovery_window() {
             .unwrap();
     }
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    common::permit_spend(&alice, &a, space).await;
     a.close().await;
 
     // The org's identity authority re-issued Alice's identity; her device broadcasts the
