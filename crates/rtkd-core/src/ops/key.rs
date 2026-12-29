@@ -134,7 +134,7 @@ pub(super) async fn views(
         .try_exists()?
         && !context.state_dir.join("remote-broker.rce").try_exists()?
     {
-        let (authority, _) = crate::identity_authority::open(runtime, &context.state_dir).await?;
+        let authority = crate::identity_authority::open(runtime, &context.state_dir).await?;
         bindings = authority.key_bindings(principal).await.map_err(domain)?;
         if let Some(key) = key {
             status = match authority.external_status(principal, key).await {

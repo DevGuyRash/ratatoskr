@@ -611,6 +611,17 @@ async fn restored_rejoin_case<P, J>(
         b.close().await;
         return;
     }
+    // A sequenced Add alone does not show whose leaf was replaced. A
+    // refusal must leave the fresh package usable with the full evidence.
+    let mut unmarked = welcome.clone();
+    unmarked.commit.statement.readmitted = None;
+    unmarked.commit = rtk_proto::Signed::sign(unmarked.commit.statement, &pki.broker).unwrap();
+    let refused = bob.endpoint.accept_welcome(unmarked).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::HeaderMismatch);
+    assert_eq!(
+        bob.endpoint.space_info(space).await.unwrap().state,
+        SpaceState::Rejoining
+    );
     bob.endpoint.accept_welcome(welcome).await.unwrap();
     let info = bob.endpoint.space_info(space).await.unwrap();
     assert_eq!(info.state, SpaceState::Active);

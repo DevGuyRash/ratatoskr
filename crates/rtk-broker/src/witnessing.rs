@@ -556,7 +556,7 @@ impl Publisher {
         })
         .await?;
         if changed && let Some(federation) = &shared.federation {
-            federation.mirror_heads(&retained);
+            federation.mirror_heads();
         }
         if let Err(error) = self.witness_keys(shared).await {
             tracing::warn!(outcome = %error.outcome(), "KT witnessing unavailable");

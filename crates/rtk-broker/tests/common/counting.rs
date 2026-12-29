@@ -6,6 +6,8 @@ use rtk_types::{DeviceId, Generation, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::{Arc, Mutex};
 
 struct ApplyFailure {
+    /// Nothing fails before a transaction of this scope began.
+    after: Option<Scope>,
     scope: Scope,
     outcome: Outcome,
     remaining: usize,
@@ -82,20 +84,26 @@ pub struct Counting<S> {
     inner: S,
     fence: Option<(SpaceId, Arc<tokio::sync::Barrier>)>,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
+    lookups: Arc<Mutex<Vec<Scope>>>,
     apply_failure: Arc<Mutex<Option<ApplyFailure>>>,
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     fail_after_fence: Arc<Mutex<Option<(Scope, bool)>>>,
     heads: Arc<Mutex<Vec<Scope>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
+    index_reads: Arc<Mutex<usize>>,
+    index_gate: Arc<tokio::sync::RwLock<()>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, StandingReads>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
+    appended_stall: Arc<Mutex<Option<ScopeStall>>>,
     generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
     generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Option<RegisterStall>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
+    begin_stall: Arc<Mutex<Option<ScopeStall>>>,
+    state_stall: Arc<Mutex<Option<(DedupKey, ScopeStall)>>>,
     register_failure: Arc<Mutex<Option<SpaceId>>>,
     begin_waiters: Arc<Mutex<Vec<Scope>>>,
     begun_stall: Arc<Mutex<Option<(tokio::task::Id, ScopeStall)>>>,
@@ -108,20 +116,26 @@ impl<S> Counting<S> {
             inner,
             fence: None,
             reads: Arc::default(),
+            lookups: Arc::default(),
             apply_failure: Arc::default(),
             apply_calls: Arc::default(),
             fail_after_fence: Arc::default(),
             heads: Arc::default(),
             scopes_before_failure: Arc::default(),
             unavailable: Arc::default(),
+            index_reads: Arc::default(),
+            index_gate: Arc::default(),
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
             head_stall: Arc::default(),
+            appended_stall: Arc::default(),
             generation_task: Arc::default(),
             generation_stall: Arc::default(),
             page_stall: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
+            begin_stall: Arc::default(),
+            state_stall: Arc::default(),
             register_failure: Arc::default(),
             begin_waiters: Arc::default(),
             refused_fences: Arc::default(),
@@ -144,6 +158,23 @@ impl<S> Counting<S> {
 
     pub fn refuse_standing(&self, scope: Scope) {
         *self.unavailable.lock().unwrap() = Some(scope);
+    }
+
+    /// Hold every read of the index of revocations until the guard is dropped.
+    pub async fn hold_revocations(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.index_gate.clone().write_owned().await
+    }
+
+    pub fn revocation_reads(&self) -> (usize, usize) {
+        (
+            *self.index_reads.lock().unwrap(),
+            self.standing_reads
+                .lock()
+                .unwrap()
+                .values()
+                .map(|reads| reads.count)
+                .sum(),
+        )
     }
 
     pub fn allow_standing(&self) {
@@ -173,6 +204,17 @@ impl<S> Counting<S> {
         hold_scope(&self.standing_stall, scope)
     }
 
+    /// Dropping the release handle simulates losing the commit response.
+    pub fn hold_after_append(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.appended_stall, scope)
+    }
+
     pub fn hold_head(
         &self,
         scope: Scope,
@@ -181,6 +223,10 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.head_stall, scope)
+    }
+
+    pub fn take_lookups(&self) -> Vec<Scope> {
+        std::mem::take(&mut *self.lookups.lock().unwrap())
     }
 
     pub fn take_reads(&self) -> Vec<(Scope, u64)> {
@@ -286,8 +332,33 @@ impl<S> Counting<S> {
         (seen, release)
     }
 
-    /// When `task` next begins a transaction about `scope`, it has it and does nothing until
-    /// released.
+    /// Pause before the next transaction of `scope` begins.
+    pub fn hold_next_apply(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.begin_stall, scope)
+    }
+
+    /// Pause before the next read of what `scope` keeps under `key`.
+    pub fn hold_next_state(
+        &self,
+        scope: Scope,
+        key: DedupKey,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let next = Mutex::default();
+        let pair = hold_scope(&next, scope);
+        *self.state_stall.lock().unwrap() = next.into_inner().unwrap().map(|stall| (key, stall));
+        pair
+    }
+
+    /// Hold the transaction of this task after it starts.
     pub fn hold_begun(
         &self,
         scope: Scope,
@@ -313,6 +384,17 @@ impl<S> Counting<S> {
         self.fail_applies(scope, Outcome::JournalUnavailable, 1)
     }
 
+    /// Fail the next transaction of `scope` that begins after one of `first` did.
+    pub fn fail_apply_after(
+        &self,
+        first: Scope,
+        scope: Scope,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let observed = self.fail_next_apply(scope);
+        self.apply_failure.lock().unwrap().as_mut().unwrap().after = Some(first);
+        observed
+    }
+
     pub fn apply_calls(&self, scope: Scope) -> usize {
         self.apply_calls
             .lock()
@@ -331,6 +413,7 @@ impl<S> Counting<S> {
         assert!(remaining > 0);
         let (sent, observed) = tokio::sync::oneshot::channel();
         *self.apply_failure.lock().unwrap() = Some(ApplyFailure {
+            after: None,
             scope,
             outcome,
             remaining,
@@ -420,6 +503,63 @@ pub async fn start_with(
         .await
         .unwrap();
     (broker, primary, authority)
+}
+
+/// Start `site` over its PostgreSQL stores, with the primary and the authority journal counted.
+pub async fn start_site(
+    env: &Env,
+    site: &super::peers::Site,
+    peers: Vec<rtk_broker::federation::Peer>,
+    options: Start,
+) -> (
+    TestBroker,
+    Counting<rtk_store_pg::PostgresPrimaryStore>,
+    Counting<rtk_store_pg::PostgresJournalStore>,
+) {
+    let (broker, primary, authority, _) = start_site_journals(env, site, peers, options).await;
+    (broker, primary, authority)
+}
+
+pub async fn start_site_journals(
+    env: &Env,
+    site: &super::peers::Site,
+    peers: Vec<rtk_broker::federation::Peer>,
+    options: Start,
+) -> (
+    TestBroker,
+    Counting<rtk_store_pg::PostgresPrimaryStore>,
+    Counting<rtk_store_pg::PostgresJournalStore>,
+    Counting<rtk_store_pg::PostgresJournalStore>,
+) {
+    let pg = env.pg.as_ref().unwrap();
+    let pool = pg.pool(&site.stores.primary, 16);
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool)
+        .await
+        .unwrap();
+    let journal =
+        |db: &str| rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(db, 8), &primary);
+    let authority = Counting::new(journal(&site.stores.authority).await.unwrap());
+    let evidence = Counting::new(journal(&site.stores.evidence).await.unwrap());
+    let counted = Counting::new(primary.clone());
+    let settings = rtk_broker::federation::FederationSettings {
+        listen: site.address(),
+        identity: site.cert.identity(),
+        peers,
+    };
+    let broker = env
+        .run(
+            counted.clone(),
+            authority.clone(),
+            evidence.clone(),
+            options,
+            true,
+            site.seed,
+            &site.stores.state,
+            Some(settings),
+        )
+        .await
+        .unwrap();
+    (broker, counted, authority, evidence)
 }
 
 impl<S: PrimaryStore> PrimaryStore for Counting<S> {
@@ -560,10 +700,27 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
                 let _ = stall.released.await;
             }
         }
+        let stall = self
+            .begin_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
         *self.apply_calls.lock().unwrap().entry(scope).or_default() += 1;
         let failed = {
             let mut failure = self.apply_failure.lock().unwrap();
-            if let Some(target) = failure.as_mut().filter(|target| target.scope == scope) {
+            if let Some(target) = failure.as_mut()
+                && target.after == Some(scope)
+            {
+                target.after = None;
+                None
+            } else if let Some(target) = failure
+                .as_mut()
+                .filter(|target| target.after.is_none() && target.scope == scope)
+            {
                 let result = (target.outcome.clone(), target.observed.take());
                 target.remaining -= 1;
                 if target.remaining == 0 {
@@ -593,6 +750,15 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         Ok(begun)
     }
 
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        *self.index_reads.lock().unwrap() += 1;
+        let _open = self.index_gate.read().await;
+        self.inner.revocations(after, limit).await
+    }
     fn applied_head(
         &self,
         kind: JournalKind,
@@ -629,13 +795,22 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
         Ok(found)
     }
 
-    fn state(
+    async fn state(
         &self,
         kind: JournalKind,
         scope: Scope,
         key: DedupKey,
-    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send {
-        self.inner.state(kind, scope, key)
+    ) -> StoreResult<Option<Vec<u8>>> {
+        let stall = self
+            .state_stall
+            .lock()
+            .unwrap()
+            .take_if(|(held, pending)| *held == key && pending.scope == scope);
+        if let Some((_, stall)) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        self.inner.state(kind, scope, key).await
     }
 }
 
@@ -651,6 +826,18 @@ impl<S: JournalStore> JournalStore for Counting<S> {
             }
         }
         self.inner.scopes().await
+    }
+
+    async fn pending_applications(
+        &self,
+        after: Option<Scope>,
+        limit: usize,
+    ) -> StoreResult<Vec<(Scope, Option<u64>)>> {
+        self.inner.pending_applications(after, limit).await
+    }
+
+    async fn acknowledge_applications(&self, applied: &[(Scope, u64)]) -> StoreResult<()> {
+        self.inner.acknowledge_applications(applied).await
     }
 
     async fn head(&self, scope: Scope) -> StoreResult<JournalHead> {
@@ -685,6 +872,7 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         scope: Scope,
         key: DedupKey,
     ) -> impl Future<Output = StoreResult<Option<JournalEntry>>> + Send {
+        self.lookups.lock().unwrap().push(scope);
         self.inner.find_dedup(scope, key)
     }
 
@@ -720,9 +908,23 @@ impl<S: JournalStore> JournalStore for Counting<S> {
             // The caller already owns the apply fence, including the PG row lock.
             rtk_env::failpoints::rendezvous("broker.space_journal_append").await;
         }
-        self.inner
+        let outcome = self
+            .inner
             .append_cas(scope, position, lease, prev_hash, dedup_key, body)
-            .await
+            .await?;
+        let stall = self
+            .appended_stall
+            .lock()
+            .unwrap()
+            .take_if(|pending| pending.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            stall
+                .released
+                .await
+                .map_err(|_| StoreError::CommitUnknown)?;
+        }
+        Ok(outcome)
     }
 
     fn qualification(&self) -> Qualification {

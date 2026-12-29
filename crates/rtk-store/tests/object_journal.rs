@@ -1115,6 +1115,7 @@ async fn sqlite_sends_during_a_conditional_head_put_and_honors_a_lost_cas() {
         .unwrap();
     armed.store(true, SeqCst);
     let kind = JournalKind::Authority;
+    let journal = journal.with_index(kind, primary.object_journal_index());
     let result = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         let append = commit_journal_first(
             &primary,
@@ -1127,6 +1128,11 @@ async fn sqlite_sends_during_a_conditional_head_put_and_honors_a_lost_cas() {
         );
         let send = async {
             entered.notified().await;
+            // Independently visible while the writer still holds the reservation.
+            assert_eq!(
+                journal.pending_applications(None, 1).await.unwrap(),
+                vec![(scope, Some(1))]
+            );
             let mut tx = primary.sequenced(quiet, lease).await.unwrap();
             tx.append_ciphertext(DedupKey([4; 32]), vec![4])
                 .await
@@ -1277,6 +1283,89 @@ async fn concurrent_store_registrations_preserve_both_scopes() {
             Generation(1)
         );
     }
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn only_changed_objects_need_replay_and_an_old_ack_cannot_hide_a_new_append() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _serial = SERIAL.lock().await;
+    let (endpoint, state, task, client) = fake_s3().await;
+    let dir = tempfile::tempdir().unwrap();
+    let index = || {
+        std::sync::Arc::new(
+            rtk_store::SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
+        )
+    };
+    let kind = rtk_store::JournalKind::Authority;
+    let writer = ObjectJournalStore::new(&endpoint, client.clone(), server::key())
+        .await
+        .unwrap()
+        .with_index(kind, index());
+    let lease = rtk_store::SequencerLease::new(Generation(1), BrokerId::from_bytes([1; 32]));
+    let scope = Scope::Deployment;
+    for id in 0..32 {
+        writer
+            .advance_generation(
+                Scope::Space(SpaceId::from_bytes([id; 16])),
+                lease.generation,
+                lease.holder,
+            )
+            .await
+            .unwrap();
+    }
+    writer
+        .advance_generation(scope, lease.generation, lease.holder)
+        .await
+        .unwrap();
+    let first = writer
+        .append_cas(
+            scope,
+            1,
+            lease,
+            EntryHash::GENESIS,
+            DedupKey([1; 32]),
+            vec![1],
+        )
+        .await
+        .unwrap();
+    let AppendOutcome::Committed(first) = first else {
+        panic!("new entry")
+    };
+    let reader = ObjectJournalStore::new(&endpoint, client, server::key())
+        .await
+        .unwrap()
+        .with_index(kind, index());
+    assert_eq!(
+        reader.pending_applications(None, 128).await.unwrap(),
+        vec![(scope, Some(1))]
+    );
+    writer
+        .append_cas(scope, 2, lease, first.hash, DedupKey([2; 32]), vec![2])
+        .await
+        .unwrap();
+    reader
+        .acknowledge_applications(&[(scope, 1)])
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.pending_applications(None, 128).await.unwrap(),
+        vec![(scope, Some(2))]
+    );
+    reader
+        .acknowledge_applications(&[(scope, 2)])
+        .await
+        .unwrap();
+    state.requests.store(0, SeqCst);
+    assert!(
+        reader
+            .pending_applications(None, 128)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(state.requests.load(SeqCst), 0);
     task.abort();
     let _ = task.await;
 }

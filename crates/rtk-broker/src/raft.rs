@@ -184,6 +184,7 @@ impl Answer {
 }
 
 pub(crate) struct Coordinator {
+    pub(crate) storage: crate::raft_store::Storage,
     raft: openraft::Raft<TypeConfig>,
     id: NodeId,
     members: BTreeSet<BrokerId>,
@@ -246,7 +247,7 @@ impl Coordinator {
             Arc::new(config),
             Factory(Arc::downgrade(federation)),
             storage.clone(),
-            storage,
+            storage.clone(),
         )
         .await
         .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
@@ -294,6 +295,7 @@ impl Coordinator {
             }
         }
         Ok(Self {
+            storage,
             raft,
             id,
             members,
