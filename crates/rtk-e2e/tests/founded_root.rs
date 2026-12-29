@@ -925,3 +925,46 @@ async fn a_reissue_kept_through_a_replacement_can_still_be_handed_out() {
     let (_, left_out_after) = reissue(&operator, &left_out).await;
     assert_ne!(left_out_after.principal, left_out_before.principal);
 }
+
+/// PRD §4.1. The operator takes the root away and later uses it to replace the online key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_founder_keeps_serving_and_changes_authority() {
+    let mut operator = Daemon::start_person().await;
+    attach_own(&operator).await;
+    let first = operator.public_bootstrap();
+    let rtkd = operator.executable().to_owned();
+    let state = operator.state.path().to_owned();
+    let media = tempfile::tempdir().unwrap();
+    let keys = media.path().join("keys");
+    let away = media.path().join("away");
+    let renew = [
+        "renew",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--key-dir",
+        keys.to_str().unwrap(),
+    ];
+    drop(operator.process.take());
+    step(&rtkd, &renew, None, true, None).unwrap();
+    std::fs::rename(&keys, &away).unwrap();
+    operator.restart().await;
+    attach_own(&operator).await;
+    let second = operator.public_bootstrap();
+    assert_eq!(first.anchor.root, second.anchor.root);
+    assert_ne!(first.identity.authority.key, second.identity.authority.key);
+    let _member = Member::enroll(&operator).await;
+    drop(operator.process.take());
+    assert!(step(&rtkd, &renew, None, true, None).is_err());
+    std::fs::rename(&away, &keys).unwrap();
+    step(&rtkd, &renew, None, true, None).unwrap();
+    std::fs::rename(&keys, &away).unwrap();
+    operator.restart().await;
+    attach_own(&operator).await;
+    let third = operator.public_bootstrap();
+    assert_eq!(first.anchor.root, third.anchor.root);
+    assert_ne!(second.identity.authority.key, third.identity.authority.key);
+    assert_eq!(
+        first.identity.credential.statement.principal_id,
+        third.identity.credential.statement.principal_id
+    );
+}
