@@ -1169,6 +1169,7 @@ where
         restored: bool,
         embedded: bool,
         noted: bool,
+        directory: &std::path::Path,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
     ) -> BrokerResult<(RestoreReport, Option<Unjournaled>)> {
@@ -1366,6 +1367,9 @@ where
                 spaces.insert(*space);
             }
         }
+        if partner_return {
+            crate::mirror::boundary(&format!("scan.{}", directory.display()))?;
+        }
         if evidence_incomplete || partner_return {
             // A space keeps its requests only where an independent journal shows its evidence
             // whole, and nothing is wrong with the journal as such.
@@ -1375,8 +1379,12 @@ where
                 && found.all(|(_, scope, _)| *scope != Scope::Deployment)
                 && self.evidence.qualification() != Qualification::LocalOnly;
             spaces.extend(
-                self.mark_gaps(some_scopes_only.then_some(&evidence), &boundaries)
-                    .await?,
+                self.mark_gaps(
+                    some_scopes_only.then_some(&evidence),
+                    &boundaries,
+                    directory,
+                )
+                .await?,
             );
         }
         // Report the outstanding marks, including those replayed from another
@@ -1462,6 +1470,7 @@ where
         &self,
         inspected: Option<&std::collections::BTreeMap<Scope, bool>>,
         boundaries: &std::collections::BTreeMap<Scope, u64>,
+        directory: &std::path::Path,
     ) -> BrokerResult<BTreeSet<SpaceId>> {
         let claims = self.primary.claims_since(Timestamp::UNIX_EPOCH).await?;
         let spaces: BTreeSet<_> = claims.into_iter().map(|(space, _)| space).collect();
@@ -1479,6 +1488,7 @@ where
             if complete {
                 continue;
             }
+            crate::mirror::boundary(&format!("enumerated.{}", directory.display()))?;
             mark_witnessed_gaps(&self.primary, space, boundaries.get(&scope).copied()).await?;
         }
         Ok(spaces)

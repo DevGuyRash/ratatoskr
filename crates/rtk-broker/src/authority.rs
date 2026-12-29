@@ -58,6 +58,9 @@ where
         shared.leases.release(scope);
         return Err(error);
     }
+    if scope == crate::kt::scope(&shared.keys)? {
+        crate::mirror::boundary("generation_file")?;
+    }
     if let Err(error) = shared
         .journals
         .authority

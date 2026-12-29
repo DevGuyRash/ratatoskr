@@ -1762,11 +1762,11 @@ async fn journal_return(env: Env, large: bool) {
     if !large {
         for step in [
             "prepared",
+            "begun",
             "generation",
             "authority",
             "evidence",
             "filled",
-            "begun",
         ] {
             let result = tokio::process::Command::new(&standalone)
                 .env("RTK_FAILPOINTS", format!("mirror.{step}=error"))
@@ -1831,6 +1831,11 @@ async fn journal_return(env: Env, large: bool) {
     );
 
     async fn verify(db: impl JournalStore, heads: &[rtk_kt::WitnessedJournalHead]) {
+        assert_eq!(
+            db.head(rtk_proto::Scope::Deployment).await.unwrap(),
+            rtk_proto::JournalHead::genesis(rtk_proto::Scope::Deployment),
+            "a return changed journal history"
+        );
         for expected in heads {
             let end = expected.journal_head;
             assert_eq!(db.head(end.scope).await.unwrap(), end);

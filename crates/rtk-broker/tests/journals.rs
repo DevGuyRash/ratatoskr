@@ -75,6 +75,7 @@ async fn partner_marks(env: Env) {
     member.close().await;
     broker.stop().await;
 
+    let backup = older_primary(&env).await;
     let head = env.journal_head(Db::Evidence, scope).await;
     assert_eq!(head.position, 1);
     let heads = witnessed_pair(&[], &[head], &log_key(7));
@@ -178,6 +179,17 @@ async fn partner_marks(env: Env) {
     assert_eq!(settled.position, 3);
     owner.close().await;
     broker.stop().await;
+
+    // This whole primary predates both the return and the subsequent reconciliation.
+    let restored = env.start_with(&backup, env.seed, options(), None).await;
+    let gaps = restored.report.evidence_gaps.clone();
+    restored.stop().await;
+    assert!(
+        !gaps.iter().any(|(_, gap)| gap.request_id == request),
+        "recreated a reconciled gap"
+    );
+    assert!(!report().contains(&request.to_string()));
+    assert_eq!(env.journal_head(Db::Evidence, scope).await.position, 3);
 
     // A backup can predate even the claim mirrored in a partner's journal.
     for sql in [

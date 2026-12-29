@@ -411,6 +411,7 @@ where
                 self.restored,
                 self.embedded,
                 noted,
+                &self.state_dir,
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )

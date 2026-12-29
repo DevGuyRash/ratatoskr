@@ -134,6 +134,9 @@ async fn append<J: JournalStore>(
         .advance_generation(Scope::Deployment, generation, holder)
         .await?;
     crate::mirror::boundary("fenced")?;
+    if step == Step::Filled {
+        crate::mirror::boundary("fill_fence")?;
+    }
     let body = encode(&Record {
         after: head.position,
         partner_return: step,
