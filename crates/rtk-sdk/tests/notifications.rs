@@ -425,6 +425,31 @@ async fn a_mention_into_an_unfollowed_thread_is_valid_but_not_delivered_until_su
         t.alice.endpoint.mention_results(mention).await.unwrap(),
         vec![(t.bob.principal, MentionResult::Valid)]
     );
+    t.bob.endpoint.burn_local(mention).await.unwrap();
+    assert!(
+        !t.bob
+            .endpoint
+            .inbox_entry(mention)
+            .await
+            .unwrap()
+            .unwrap()
+            .mentioned
+    );
+    assert_eq!(
+        t.alice.endpoint.mention_results(mention).await.unwrap(),
+        vec![(t.bob.principal, MentionResult::Valid)],
+        "burning one copy does not change the sender's copy"
+    );
+    t.alice.endpoint.burn_local(mention).await.unwrap();
+    assert_eq!(
+        t.alice
+            .endpoint
+            .mention_results(mention)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
     t.close().await;
 }
 
