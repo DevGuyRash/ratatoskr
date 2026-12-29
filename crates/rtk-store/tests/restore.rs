@@ -39,6 +39,22 @@ async fn restore_reports_truncation_forks_behind_witness_and_both_failures() {
         decide_restore(&healthy, &healthy, independent, independent, vec![]),
         RestoreDecision::Serve
     );
+    // The latest fence covers generation two, but the second entry was
+    // committed at one. A witness cannot have seen two before that entry.
+    journal
+        .advance_generation(scope, Generation(2), lease.holder)
+        .await
+        .unwrap();
+    let mut premature = witness.unwrap();
+    premature.generation = Generation(2);
+    let impossible = inspect_journal(&journal, scope, 1, Some(premature)).await;
+    assert_eq!(impossible.failures(), &[RestoreFailure::HashChainGap]);
+    assert_eq!(impossible.verified_witness(), None);
+    assert!(
+        inspect_journal(&journal, scope, 1, witness)
+            .await
+            .complete()
+    );
     let mut fork = witness.unwrap();
     fork.hash = EntryHash([99; 32]);
     assert_eq!(

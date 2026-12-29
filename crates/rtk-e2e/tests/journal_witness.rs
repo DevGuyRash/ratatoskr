@@ -1784,6 +1784,40 @@ async fn journal_return(env: Env, large: bool) {
             if matches!(step, "prepared" | "filled") {
                 continue;
             }
+            if step == "generation" {
+                // Model the same prefix fenced by another machine. The only
+                // head so far is the one just advanced before its first entry.
+                let set_holder = async |id: rtk_proto::BrokerId| {
+                    let bytes = id.as_bytes().to_vec();
+                    if let Some(pg) = &env.pg {
+                        let db = pg.cluster.connect(&home.stores.evidence).await;
+                        assert_eq!(
+                            db.execute("UPDATE journal_heads SET holder_id=$1", &[&bytes])
+                                .await
+                                .unwrap(),
+                            1
+                        );
+                    } else {
+                        let db =
+                            rusqlite::Connection::open(env.path(&home.stores.evidence)).unwrap();
+                        assert_eq!(
+                            db.execute("UPDATE journal_heads SET holder=?1", [bytes])
+                                .unwrap(),
+                            1
+                        );
+                    }
+                };
+                set_holder(remote.id()).await;
+                let refused = rtk_broker::mirror::recover(&config, Source::Partner(&remote.name))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    refused.contains("machine that began") && refused.contains("empty stores"),
+                    "{refused}"
+                );
+                set_holder(home.id()).await;
+            }
             // Without the note, as in a fresh directory: the stores themselves say it.
             std::fs::remove_file(config.state.dir.join("partner-recovery.rce")).unwrap();
             let started = tokio::process::Command::new(&standalone)
