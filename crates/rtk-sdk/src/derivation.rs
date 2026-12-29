@@ -3369,11 +3369,21 @@ fn order_key(key: &[u8], stamp: u64) -> Vec<u8> {
 }
 
 fn unschedule(tx: &crate::store::Tx<'_>, key: &[u8]) -> Result<()> {
-    if let Some(old) = tx.get::<u64>(LAST, key)? {
-        tx.delete(ORDER, &order_key(key, old))?;
-        tx.delete(LAST, key)?;
+    match tx.get::<u64>(LAST, key) {
+        Ok(None) => return Ok(()),
+        Ok(Some(old)) => tx.delete(ORDER, &order_key(key, old))?,
+        Err(error) if crate::receive::permanent_fault(&error) => {
+            // The reverse index is disposable. Recover this copy's visits from the
+            // timestamp-prefixed keys before check_at installs its new visit.
+            for ordered in tx.keys_after(ORDER, &[], &[], usize::MAX)? {
+                if ordered.get(8..) == Some(key) {
+                    tx.delete(ORDER, &ordered)?;
+                }
+            }
+        }
+        Err(error) => return Err(error),
     }
-    Ok(())
+    tx.delete(LAST, key)
 }
 
 fn unwatch(tx: &crate::store::Tx<'_>, key: &[u8]) -> Result<()> {
