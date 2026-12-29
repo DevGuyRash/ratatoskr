@@ -24,7 +24,8 @@ pub(super) fn repo(s: &str) -> Result<String> {
 /// a GitHub App's key), by the digest of the exchange that minted them. They live in custodian
 /// memory only, are never returned, and are dropped before they expire, when the platform refuses
 /// one, and when a platform credential is retired.
-pub(super) type Tokens = BTreeMap<[u8; 32], (Zeroizing<String>, Timestamp)>;
+type CachedToken = std::sync::Arc<tokio::sync::Mutex<Option<(Zeroizing<String>, Timestamp)>>>;
+pub(super) type Tokens = BTreeMap<[u8; 32], CachedToken>;
 
 /// The app ID and connector service path of a Teams account (`<app id>/teams`).
 fn teams_account(account: &str) -> Result<(&str, &str)> {
@@ -344,10 +345,13 @@ impl Custodian {
         // Kept as it arrived, before any reading of it decides anything (§7.11 Tier L).
         received.keep_reply(&response.headers, &response.body);
         let status = response.status.as_u16();
-        if rtk_delivery::definite_refusal(status)
-            || plan.platform == "slack"
-                && (200..300).contains(&status)
-                && slack_response(&response.body).is_err_and(|e| e.outcome == Outcome::Failed)
+        if rtk_delivery::definite_refusal(status) {
+            if let Some(earlier) = earlier {
+                received.refusal(earlier);
+            }
+        } else if plan.platform == "slack"
+            && (200..300).contains(&status)
+            && slack_response(&response.body).is_err_and(|e| e.outcome == Outcome::Failed)
         {
             unchanged();
         }
@@ -394,15 +398,28 @@ impl Custodian {
         ))?);
         identity.extend_from_slice(value.expose());
         let key = rtk_crypto::sha256(&identity);
-        // Held across the exchange, so concurrent uses share one token.
-        let mut tokens = self.inner.platform_sessions.1.lock().await;
+        // Only wait for the same credential. Retirement can detach the
+        // whole cache while a mint is in flight, without repopulating it.
+        let slot = {
+            let mut tokens = self.inner.platform_sessions.1.lock().await;
+            let now = self.now();
+            tokens.retain(|_, slot| {
+                std::sync::Arc::strong_count(slot) > 1
+                    || slot
+                        .try_lock()
+                        .is_ok_and(|entry| entry.as_ref().is_some_and(|(_, until)| now < *until))
+            });
+            tokens.entry(key).or_default().clone()
+        };
+        let mut cached = slot.lock().await;
         let now = self.now();
-        tokens.retain(|_, (_, until)| now < *until);
-        if let Some((token, _)) = tokens.get(&key) {
+        if let Some((token, until)) = cached.as_ref()
+            && now < *until
+        {
             return Ok(token.clone());
         }
         let (token, lifetime) = exchange.await?;
-        tokens.insert(key, (token.clone(), now.saturating_add(lifetime)));
+        *cached = Some((token.clone(), now.saturating_add(lifetime)));
         Ok(token)
     }
     /// The bot's connector access token: the client secret exchanged at the creator-pinned

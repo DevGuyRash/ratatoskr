@@ -2595,6 +2595,7 @@ pub async fn create_space(client: &mut Client) -> SpaceId {
             space,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<SpaceCreated>(&reply).unwrap();

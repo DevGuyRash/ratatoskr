@@ -114,7 +114,7 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
 
     // ---- On another machine ----
     let machine = tokio::task::block_in_place(|| remote::Machine::start(&rtkd, BEHIND));
-    assert_eq!(machine.status["states"], "SC-1", "{}", machine.status);
+    assert_eq!(machine.status["states"], "SC-3", "{}", machine.status);
     let state = rtk_testkit::private_tempdir().unwrap();
     provision(&desk, state.path());
     let connected = tokio::task::block_in_place(|| machine.connect(&rtkd, state.path()));
@@ -211,4 +211,44 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
     desk.stop().await;
     tokio::task::block_in_place(|| machine.stop());
     remote::write_proof(&rtkd);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_outage_retries_remote_files_without_local_fallback() {
+    let rtkd = support::binary("rtkd", "rtkd").await;
+    let home = rtk_testkit::private_tempdir().unwrap();
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let (_serving, connected) =
+        tokio::task::block_in_place(|| remote::beside(&rtkd, home.path(), state.path()));
+    assert_eq!(connected["reached"], true);
+    let certificate = state.path().join("remote-custodian/authority.der");
+    let unavailable = home.path().join("unavailable.der");
+    std::fs::rename(&certificate, &unavailable).unwrap();
+    let daemon = Daemon::resume_binary(state, rtkd).await;
+    let (_, report) = daemon.cli(&["doctor"], None).await;
+    assert!(report["reply"]["result"]["secrets_unavailable"].is_string());
+    completed(
+        daemon
+            .call::<ops::Up>(&UpRequest {
+                broker: None,
+                display_name: None,
+            })
+            .await,
+    );
+    std::fs::rename(unavailable, certificate).unwrap();
+    eventually("the configured custodian answers again", async || {
+        let status = completed(daemon.call::<ops::DaemonStatus>(&Empty {}).await);
+        assert!(!status.running.contains(&DaemonRole::Custodian));
+        if let Some(why) = status.secrets_unavailable {
+            return Err(json!(why));
+        }
+        completed(
+            daemon
+                .call::<ops::CustodianGet>(&CustodianKeyRequest::default())
+                .await,
+        );
+        Ok(())
+    })
+    .await;
+    assert!(!daemon.state.path().join("custodian").exists());
 }

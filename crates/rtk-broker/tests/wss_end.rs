@@ -94,6 +94,7 @@ async fn transport_loss_cancels_only_sends_not_yet_admitted() {
                 space,
                 epoch: 0,
                 policy: rtk_broker::SpacePolicy::new_private(id.principal),
+                retention: None,
             };
             let made = open_or_refusal::<SpaceCreated>(&client.call(&create).await).unwrap();
             let created = logged(&env, space).await;

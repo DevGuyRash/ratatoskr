@@ -1965,7 +1965,11 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
 }
 
 /// What members read in the log of a space about an authority decision, if anything.
-pub(crate) fn notice_of(event: AuthorityEvent) -> BrokerResult<Option<crate::wire::Notice>> {
+pub(crate) fn notice_of(
+    scope: Scope,
+    event: AuthorityEvent,
+    data: &AuthorityData,
+) -> BrokerResult<Option<crate::wire::Notice>> {
     use crate::wire::Notice;
     Ok(match event {
         AuthorityEvent::RequestForceClose {
@@ -1984,6 +1988,9 @@ pub(crate) fn notice_of(event: AuthorityEvent) -> BrokerResult<Option<crate::wir
                 None => Notice::Policy(Box::new(policy)),
             })
         }
+        AuthorityEvent::Revocation { target, .. } => {
+            crate::authority::secret_end(scope, target, data).map(Notice::SecretRevoked)
+        }
         AuthorityEvent::Burn(notice) => Some(Notice::Burn(notice)),
         _ => None,
     })
@@ -2001,8 +2008,8 @@ fn apply_replayed<'a, T: ApplyTxn>(
         let Ok((event, data)) = authority_record(entry.body()) else {
             return Ok(());
         };
-        let (Some(notice), Some(said)) = (data.notice, notice_of(event).map_err(store_invalid)?)
-        else {
+        let said = notice_of(entry.scope(), event, &data).map_err(store_invalid)?;
+        let (Some(notice), Some(said)) = (data.notice, said) else {
             return Ok(());
         };
         let mut state = replay_state(tx, notice.seq, slots.as_deref()).await?;

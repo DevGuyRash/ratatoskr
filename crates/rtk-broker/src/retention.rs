@@ -195,7 +195,9 @@ where
     }
 }
 
-pub(super) fn retention_envelope(
+/// What holds `header`'s content: the space's `policy`, tightened by the header, and a legal hold that is
+/// `pending`.
+pub(crate) fn retention_envelope(
     header: &rtk_proto::PublicHeader,
     policy: Option<(Generation, rtk_types::RetentionClass)>,
     pending: Option<(Seq, DurationMs)>,

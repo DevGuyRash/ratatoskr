@@ -145,6 +145,98 @@ fn jwt_call(
     )
 }
 
+/// §4.9, §7.11. Restore both agents on a fresh custodian. Each key must still
+/// perform its own signed use, only from its own recipient's cell.
+#[tokio::test]
+async fn shared_custody_backup_restores_each_agents_signing_key() {
+    use rtk_custodian::{backup, keys::BACKUP_DECLARATION};
+    let env = Env::new();
+    let service = open(&env).await;
+    let creator = Creator::new(1);
+    let key = service.identity().custodian_key;
+    let mut standing = BTreeSet::new();
+    let mut agents = Vec::new();
+    for n in [AGENT, 3, 4] {
+        let mut policy = policy(
+            &creator,
+            key,
+            SecretKind::SigningKey,
+            vec![jwt_clause()],
+            None,
+            env.now(),
+        );
+        policy.recipients[0].principal = principal(n);
+        let mut request = creator.request(&policy, IngestOrigin::Generate, key, 0, env.now());
+        request.recipients[0].principal = principal(n);
+        request.recipients[0].device = DeviceId::from_bytes([n; 16]);
+        let IngestAnswer::Sealed {
+            payload, public, ..
+        } = service
+            .generate(&creator.context(), request, GenerateSpec::Ed25519SigningKey)
+            .await
+        else {
+            panic!("generated");
+        };
+        service
+            .accept(payload, creator.facts(IngestOrigin::Generate))
+            .await
+            .unwrap();
+        // An assessment by another principal cannot put the third key in the backup.
+        standing.insert((
+            principal(if n == 4 { AGENT } else { n }),
+            policy.handle,
+            policy.generation,
+        ));
+        agents.push((principal(n), policy, public.unwrap()));
+    }
+    let code = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    let (sealed, coverage) = service
+        .backup_custody(code.public_key(), BACKUP_DECLARATION, &standing)
+        .await
+        .unwrap();
+    assert_eq!(coverage.included.len(), 2);
+    assert_eq!(coverage.omitted, BTreeSet::from([principal(4)]));
+    let fresh = Env::new();
+    let seed = backup::unwrap_key(&sealed, &code).unwrap();
+    let opened =
+        backup::RestoredCustody::open(&sealed, &seed, fresh.key_store.as_ref(), &mut OsRng)
+            .unwrap();
+    let mut config = fresh.config();
+    config.reviewed_adapters = REVIEWED.iter().map(|a| reviewed(a)).collect();
+    let restored = Custodian::open_restored(config, &opened).await.unwrap();
+    assert!(
+        restored
+            .inventory(principal(4), None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for (who, policy, public) in &agents[..2] {
+        let cell = Cell::register_for(&restored, *who, fresh.now()).await;
+        for (owner, other, _) in &agents[..2] {
+            let answer = restored
+                .use_secret(jwt_call(&cell, &creator, other, 600, &fresh))
+                .await;
+            if who != owner {
+                assert!(matches!(answer.result, UseResult::Refused(_)));
+                continue;
+            }
+            assert_eq!(other.handle, policy.handle);
+            let output: serde_json::Value = serde_json::from_slice(&done(&answer)).unwrap();
+            let (signed, encoded) = output["token"].as_str().unwrap().rsplit_once('.').unwrap();
+            let bytes = data_encoding::BASE64URL_NOPAD
+                .decode(encoded.as_bytes())
+                .unwrap();
+            let signature = ed25519_dalek::Signature::from_slice(&bytes).unwrap();
+            let key: [u8; 32] = public.clone().try_into().unwrap();
+            ed25519_dalek::VerifyingKey::from_bytes(&key)
+                .unwrap()
+                .verify_strict(signed.as_bytes(), &signature)
+                .unwrap();
+        }
+    }
+}
+
 /// SEC-7.11-MRA1, SEC-7.11-ADAPTER-CRYPTO-SIGN, APX-F-NO-RAW-CRYPTO: a key-bound use returns
 /// only a token the gate built from typed claims, verifiable with the public key; the policy
 /// pins issuer, audience and key ID, and no token outlives the policy.
@@ -1362,6 +1454,7 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     child.depth = 1;
     child.relay = None;
     child.recipients = vec![Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: b_id,
@@ -1379,6 +1472,9 @@ async fn relay_moves_uses_to_the_recipient_custodian_and_never_widens() {
     let b_cell_key = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relayer = rtk_crypto::SigningKey::generate(&mut OsRng, rtk_crypto::KeyClass::Session);
     let relay = |child: &UsePolicy| RelayCall {
+        intent: [0; 32],
+        after: rtk_types::Seq(1),
+        evidence: None,
         request: RelayRequest {
             handle: parent.handle,
             to: RelayTarget::Principal(principal(3)),
@@ -1813,6 +1909,7 @@ fn rotation(
         .unwrap()
     };
     rtk_custodian::KeyRotation {
+        unopened: Vec::new(),
         old: certify(old),
         new: certify(new),
         device_key: device.verifying_key(),
@@ -1855,6 +1952,14 @@ async fn a_rotated_custodian_key_keeps_every_secret_and_every_spent_use() {
     let custodian = open(&env).await;
     let creator = Creator::new(1);
     let device = device_key();
+    custodian
+        .provision_device(
+            DeviceId::from_bytes([AGENT; 16]),
+            device.verifying_key(),
+            &[],
+        )
+        .await
+        .unwrap();
     let first = custodian.identity().custodian_key;
     let counted = policy(
         &creator,
@@ -2066,6 +2171,14 @@ async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
     let custodian = open(&env).await;
     let creator = Creator::new(1);
     let device = device_key();
+    custodian
+        .provision_device(
+            DeviceId::from_bytes([AGENT; 16]),
+            device.verifying_key(),
+            &[],
+        )
+        .await
+        .unwrap();
     let (counted, _) = generated_key(&env, &custodian, &creator, vec![jwt_clause()], Some(9)).await;
     let first = custodian.identity().custodian_key;
     let cell = Cell::register(&custodian, env.now()).await;
@@ -2088,9 +2201,19 @@ async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
     );
     let next = custodian.next_key().await.unwrap();
     let other = open(&Env::new()).await.identity().custodian_key;
+    let unrelated = device_key();
+    custodian
+        .provision_device(
+            DeviceId::from_bytes([AGENT; 16]),
+            unrelated.verifying_key(),
+            &[],
+        )
+        .await
+        .unwrap_err();
     let mut mixed = rotation(&device, first, next, env.now());
     mixed.old = rotation(&device_key(), first, next, env.now()).old;
     for word in [
+        rotation(&unrelated, first, next, env.now()),
         rotation(&device, first, other, env.now()),
         rotation(&device, other, next, env.now()),
         mixed,
@@ -2131,4 +2254,125 @@ async fn an_interrupted_key_rotation_leaves_one_whole_custodian() {
         Outcome::DecryptFailed,
         "the old key is destroyed with its wrapping key"
     );
+}
+
+/// §7.11 and §13.5. A box and a local import spend the same allowance. A retry of
+/// an import already staged by the custodian does not spend it again.
+#[tokio::test]
+async fn deposited_imports_survive_restart_and_share_each_verifier_epoch() {
+    let env = Env::new();
+    let creator = Creator::new(1);
+    let other = Creator::new(7);
+    let service = open(&env).await;
+    let key = service.identity().custodian_key;
+    let box_id = random32();
+    let target: age::x25519::Recipient = service
+        .drop_box_recipient(&box_id)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let request = |who: &Creator| {
+        let clause = bound(
+            "acme-http",
+            "create_order",
+            "acme",
+            executable(),
+            MraClass::Mra3,
+            EffectClass::E3,
+        );
+        let p = policy(who, key, SecretKind::Token, vec![clause], None, env.now());
+        who.request(&p, IngestOrigin::Import, key, 64, env.now())
+    };
+    let value = || data_encoding::HEXLOWER.encode(&random32()).into_bytes();
+    let first = request(&creator);
+    let first_policy = rtk_custodian::PolicyBundle::decode(&first.policy)
+        .unwrap()
+        .policy;
+    let ciphertext = age::encrypt(&target, &value()).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            service
+                .import_deposit(
+                    &creator.context(),
+                    first.clone(),
+                    &box_id,
+                    principal(3),
+                    &ciphertext
+                )
+                .await
+                .unwrap(),
+            IngestAnswer::PendingActivation { .. }
+        ));
+    }
+    for _ in 1..rtk_types::defaults::N_IMPORT {
+        assert!(matches!(
+            service
+                .put(
+                    &other.context(),
+                    request(&other),
+                    zeroize::Zeroizing::new(value())
+                )
+                .await,
+            IngestAnswer::PendingActivation { .. }
+        ));
+    }
+    drop(service);
+    let service = open(&env).await;
+    let waiting = request(&creator);
+    let next = age::encrypt(&target, &value()).unwrap();
+    let blocked = service
+        .import_deposit(
+            &creator.context(),
+            waiting.clone(),
+            &box_id,
+            principal(3),
+            &next,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        blocked.outcome,
+        Outcome::BoundViolated {
+            parameter: rtk_types::Param::NImport
+        }
+    );
+    env.clock.advance(rtk_types::DurationMs::from_hours(1));
+    for (request, bytes) in [(waiting, next), (first, ciphertext)] {
+        assert!(matches!(
+            service
+                .import_deposit(&creator.context(), request, &box_id, principal(3), &bytes)
+                .await
+                .unwrap(),
+            IngestAnswer::PendingActivation { .. }
+        ));
+    }
+    assert!(matches!(
+        service
+            .put(
+                &other.context(),
+                request(&other),
+                zeroize::Zeroizing::new(value())
+            )
+            .await,
+        IngestAnswer::PendingActivation { .. }
+    ));
+    let device = device_key();
+    let confirmation = creator.confirm(
+        &device,
+        first_policy.handle,
+        first_policy.generation,
+        env.now(),
+    );
+    let activated = sealed(
+        service
+            .activate(
+                &creator.context(),
+                first_policy.handle,
+                &confirmation,
+                &device.verifying_key(),
+                &[],
+            )
+            .await,
+    );
+    assert_eq!(activated.handle.id(), first_policy.handle);
 }
