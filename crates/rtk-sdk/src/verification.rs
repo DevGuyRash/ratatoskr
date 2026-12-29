@@ -106,6 +106,20 @@ struct Exchange {
     asked_at: Option<Timestamp>,
     /// This device's latest comparison control.
     sent: Option<OutboxId>,
+    #[serde(default)]
+    before: Option<Before>,
+    #[serde(default)]
+    answer: bool,
+}
+
+/// One exchange for one named send. Only a signed view covering our
+/// sequenced question can release it, even if the clock has not advanced.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Before {
+    entry: OutboxId,
+    generation: rtk_types::Generation,
+    question: OutboxId,
+    agreed: Option<Timestamp>,
 }
 
 fn exchange(tx: &Tx<'_>, space: SpaceId) -> Result<Exchange> {
@@ -182,6 +196,7 @@ pub(crate) fn epoch_started(
     // A guest cannot verify a member's view. Its independently provable
     // contradictions are still processed by observe.
     let policy = crate::space::load(ctx.tx, space)?.policy;
+    exchange.before = None;
     exchange.others = members
         .iter()
         .any(|member| member.principal != me && !policy.is_guest(member.principal));
@@ -676,10 +691,26 @@ pub(crate) fn receive(
     }
     observe(ctx, view, Some(at))?;
     if let Some(round) = asks
-        && !asked_too_soon(ctx, space, device, at)?
+        && !asked_too_soon(ctx, carrier, device, at)?
         && answers(ctx, space, seq, sender, round)?
     {
-        send(ctx, space, None)?;
+        if carrier == space {
+            // The sender chain and cursor advance after the body is applied. A
+            // response signed here would omit the question it is answering.
+            let mut state = exchange(ctx.tx, space)?;
+            state.answer = true;
+            put_exchange(ctx.tx, space, &state)?;
+        } else {
+            let direct = crate::space::load(ctx.tx, carrier)?;
+            if !shared_direct(ctx, &direct, space)?
+                || note(ctx.tx, &OrgLog::own(&ctx.inner.trust))?.is_none()
+            {
+                return Ok(());
+            }
+            let view = own(ctx, space)?;
+            let reply = rtk_codec::to_vec(&Comparison { view, asks: None })?;
+            queue_view(ctx, &direct, reply)?;
+        }
     }
     Ok(())
 }
@@ -837,6 +868,15 @@ pub(crate) fn observe(
         VerificationState::Verified { .. } => {
             let mut exchange = exchange(ctx.tx, space)?;
             exchange.verified = exchange.verified.max(at.map(|at| at.min(ctx.now)));
+            if let Some(before) = &mut exchange.before
+                && let Some(question) = crate::outbox::load(ctx.tx, before.question)?
+                && let EntryState::Accepted { seq, .. } = question.state
+                && pair.right.checkpoint.statement.position >= seq
+                && last_epoch(ctx.tx, space)?
+                    .is_some_and(|(epoch, _)| epoch == pair.right.checkpoint.statement.epoch)
+            {
+                before.agreed = at.map(|at| at.min(ctx.now));
+            }
             exchange.asked = 0;
             put_exchange(ctx.tx, space, &exchange)?;
         }
@@ -1032,8 +1072,54 @@ fn ask(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
     send(ctx, space, Some(exchange.asked))
 }
 
+/// Whether the exchange specifically required for this send is still missing.
+pub(crate) fn waiting_for_peer(ctx: &Ctx<'_>, record: &SpaceRecord, id: OutboxId) -> Result<bool> {
+    let state = exchange(ctx.tx, record.space)?;
+    Ok(!state.before.is_some_and(|before| {
+        before.entry == id
+            && before.generation == record.policy.generation
+            && before
+                .agreed
+                .is_some_and(|at| at.is_fresh(ctx.now, record.policy.kt_max_staleness))
+    }) || crate::transparency::isolated(ctx)?)
+}
+
+pub(crate) fn start_exchange(ctx: &mut Ctx<'_>, record: &SpaceRecord, id: OutboxId) -> Result<()> {
+    let space = record.space;
+    let state = exchange(ctx.tx, space)?;
+    if !state.others || !record.is_operational() {
+        return Ok(());
+    }
+    let generation = record.policy.generation;
+    let pending = state
+        .before
+        .is_some_and(|gate| gate.entry == id && gate.generation == generation);
+    let question = if pending {
+        ask(ctx, space)?
+    } else {
+        send(ctx, space, Some(0))?
+    };
+    if let Some(question) = question {
+        let mut state = exchange(ctx.tx, space)?;
+        state.before = Some(Before {
+            entry: id,
+            generation,
+            question,
+            agreed: None,
+        });
+        put_exchange(ctx.tx, space, &state)?;
+    }
+    Ok(())
+}
+
 /// After an item of `space` was applied: a device whose content waits asks at once.
 pub(crate) fn after_item(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let mut state = exchange(ctx.tx, space)?;
+    if state.answer {
+        state.answer = false;
+        put_exchange(ctx.tx, space, &state)?;
+        send(ctx, space, None)?;
+    }
     if let Some(record) = crate::space::find(ctx.tx, space)?
         && record.is_operational()
         && hold(ctx, &record)?.is_some()

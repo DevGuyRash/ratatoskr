@@ -531,6 +531,8 @@ fn default_webhooks_allowed() -> bool {
 #[allow(dead_code)]
 #[schemars(rename = "TemplatePolicy")]
 struct TemplatePolicySchema {
+    #[schemars(default)]
+    pub checkpoint_before: std::collections::BTreeSet<String>,
     pub notify_allowed: bool,
     #[schemars(default = "default_webhooks_allowed")]
     pub webhooks_allowed: bool,

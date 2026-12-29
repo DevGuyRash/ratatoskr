@@ -438,6 +438,10 @@ In `rtk space get SPACE_ID` and `rtk space list`, look under `member_classes` fo
 
 Each of you runs `rtk checkpoint --args '{"space":"SPACE_ID"}'` with the same space ID. Call each other on a separate trusted channel. Check the space and epoch first. If the epochs differ, let both devices catch up and try again. Read all eight groups of digits to each other. If they differ at the same epoch, stop using the space and keep both signed checkpoints for investigation. A match checks the shared MLS epoch. It does not attest to log freshness or message delivery. The number also works offline. With `--json`, use `Checkpoint::safety_number` on the decoded signed statement.
 
+### Require another comparison before sending
+
+In the full template policy supplied to `space.create` or `space.update`, set `"checkpoint_before":["approval","secret","billing.transfer"]` to require a separate exchange before each approval, secret message or request whose operation is exactly `billing.transfer`. Use the content kind `request` for every request or `text` for every text message. An empty list clears this rule. Until a peer signs a matching view that covers the new question, the send waits with `verification-stale`, even when the previous agreement is recent. A space without another member cannot complete such a send. The rule covers sending content, so maintenance controls can still get through.
+
 ## Add independent witnesses
 
 When witness contact fails, `rtk space get` shows a previously verified comparison as `stale` immediately. Existing members can still send until the last agreement ages past the space’s verification window. After that, messages wait for witness contact and a fresh comparison. A contradiction stops sending immediately.

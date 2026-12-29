@@ -163,6 +163,14 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         policy.kt_max_staleness,
     ))?;
     policy.verified_within.check()?;
+    let names = &policy.policy.checkpoint_before;
+    if names.len() > 256
+        || names.iter().any(|name| {
+            name.is_empty() || name.len() > 256 || name.chars().any(char::is_whitespace)
+        })
+    {
+        return Err(Outcome::Malformed.into());
+    }
     if !rtk_proto::SizeBucket::valid(policy.padding()) {
         return Err(Outcome::PolicyDenied.into());
     }
