@@ -278,6 +278,15 @@ async fn a_delegate_capability_is_scoped_to_its_threads() {
 /// (§3.9).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
+    renewal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawal_stops_automatic_derivative_renewal() {
+    renewal(true).await;
+}
+
+async fn renewal(withdraw: bool) {
     use rtk_proto::{DerivativePolicy, DerivativeValue};
     let start = rtk_env::Clock::now(&rtk_env::SystemClock).as_millis() - 3 * 60 * 60 * 1000;
     let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
@@ -316,6 +325,32 @@ async fn an_authors_decision_about_derivatives_is_the_default_and_is_renewed() {
         common::eventually(endpoint, || async { renew().await }).await;
         assert!(!renew().await);
         assert_eq!(standing().await, decided);
+    }
+
+    if withdraw {
+        // The previous renewal must be applied: a pending decision would
+        // independently prevent renewal, even with a usable manifest.
+        let generation = async || {
+            endpoint
+                .consent_projections(space, [alice.principal].into())
+                .await
+                .unwrap()
+                .fresh(
+                    alice.principal,
+                    space,
+                    endpoint.now(),
+                    DurationMs::from_days(1),
+                )
+                .map(|p| p.cg)
+        };
+        common::eventually(endpoint, || async { generation().await == Some(3) }).await;
+        alice.withdraw_manifest(&pki).await;
+        clock.advance(DurationMs::from_mins(31));
+        assert!(!renew().await);
+        assert_eq!(standing().await, DerivativePolicy::default());
+        assert_eq!(generation().await, Some(3));
+        client.close().await;
+        return;
     }
 
     // Taken back, it is no default any more and nothing renews it.
@@ -358,6 +393,39 @@ async fn a_host_confidential_space_refuses_a_device_whose_code_the_host_serves()
     assert_eq!(
         admitted.map(|_| ()).map_err(|error| error.outcome()),
         Err(Outcome::NotAdmitted)
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawal_stops_a_queued_derivative_grant_on_reconnect() {
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 12_522, PrincipalKind::Human).await;
+    let endpoint = &alice.endpoint;
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Announce), SpaceKind::Group)
+        .await
+        .unwrap();
+    let broker = pki.sqlite_broker();
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    client.close().await;
+    let queued = endpoint
+        .publish_derivative_consent(space, rtk_proto::DerivativeValue::Allow)
+        .await
+        .unwrap();
+    alice.withdraw_manifest(&pki).await;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    assert_eq!(
+        client
+            .wait_accepted(queued, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityWithdrawn {
+            id: "consent.manifest".parse().unwrap()
+        }
     );
     client.close().await;
 }

@@ -219,6 +219,10 @@ fn text<T: Serialize>(value: &T) -> Result<String> {
     Ok(data_encoding::BASE64.encode(&rtk_codec::to_vec(value).map_err(domain)?))
 }
 
+/// What a person is told wherever they recover: only their own devices and backups say whom they had
+/// blocked (§12.9), and the server cannot give that back.
+pub(crate) const BLOCKS_GONE: &str = "Whom you had blocked is known only to devices you still have and to your backups. If you have neither, your blocks are gone: people you had blocked can reach you again as anybody can whom you never decided about. Restore a backup, or block them again with `rtk consent block`.";
+
 /// What the person keeps. Whoever holds it can take over the identity, and it says so (§4.6).
 fn sheet(principal: PrincipalId, code: &[u8; CODE_BYTES]) -> serde_json::Value {
     serde_json::json!({
@@ -314,7 +318,12 @@ pub(crate) fn backup_key_name(key: &X25519Public) -> String {
 }
 
 /// What [`backup_key`] printed, in a file.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    feature = "remote-custodian",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+))]
 pub(crate) fn printed_backup_key(text: &[u8]) -> Result<Signed<BackupKeyBinding>> {
     printed(text, "recovery_key", "backup key")
 }
@@ -374,6 +383,14 @@ fn carried_backup(path: &Path) -> Result<Carried> {
         Err(_) => {
             printed(&bytes, "backup", what).map(|custody| Carried::Custody(Box::new(custody)))
         }
+    }
+}
+
+#[cfg(feature = "remote-custodian")]
+pub(crate) fn custody_file(path: &Path) -> Result<rtk_proto::CustodyBackup> {
+    match carried_backup(path)? {
+        Carried::Custody(backup) => Ok(*backup),
+        Carried::Endpoint(_) => Err(Error::malformed("expected custody backup")),
     }
 }
 
@@ -622,7 +639,7 @@ async fn authorize(
         ""
     };
     let rendered = format!(
-        "Recover principal {} onto the new device {} (key {}).{decides}",
+        "Recover principal {} onto the new device {} (key {}).{decides} {BLOCKS_GONE}",
         request.principal,
         request.device,
         fingerprint(&request.device_key),
@@ -841,7 +858,7 @@ pub async fn finish(state: &Path) -> Result<()> {
         "device": runtime.device(),
         "controllers": controllers,
         "objection_until": until.map(|until| until.rfc3339()),
-        "note": note,
+        "note": format!("{note} {BLOCKS_GONE}"),
     }))
 }
 

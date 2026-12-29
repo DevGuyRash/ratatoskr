@@ -21,7 +21,7 @@ const PULL_APPROVAL: &str = "mention-pull-approval";
 /// The end of an agent's allowance and what its controllers signed.
 const PULL_DECISION: &str = "mention-pull-decision";
 /// How long an allowance lasts (§12.9: every one has an end).
-const PULL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_days(30);
+pub const PULL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_days(30);
 const APPEARED: &str = "thread-participant";
 /// Authenticated author/thread metadata, independent of content or mention text. Retaining
 /// this does not retain content after a burn: headers already retain author and thread.
@@ -336,18 +336,59 @@ pub(crate) fn may_pull(
     sender: PrincipalId,
 ) -> Result<bool> {
     let key = rtk_codec::to_vec(&(space, sender))?;
+    Ok(pull_expiry(tx, now, &key)?.is_some())
+}
+
+fn pull_expiry(
+    tx: &Tx<'_>,
+    now: rtk_types::Timestamp,
+    key: &[u8],
+) -> Result<Option<rtk_types::Timestamp>> {
+    if !tx.get::<bool>(PULL, key)?.unwrap_or(false) {
+        return Ok(None);
+    }
     let approval: Option<(
         rtk_types::Timestamp,
         rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
-    )> = tx.get(PULL_APPROVAL, &key)?;
+    )> = tx.get(PULL_APPROVAL, key)?;
     let decision: Option<(rtk_types::Timestamp, SignedControllerStatement)> =
-        tx.get(PULL_DECISION, &key)?;
+        tx.get(PULL_DECISION, key)?;
     let ends = approval
         .map(|(expires, _)| expires)
         .max(decision.map(|(expires, _)| expires));
-    Ok(tx.get::<bool>(PULL, &key)?.unwrap_or(false) && ends.is_some_and(|ends| now < ends))
+    Ok(ends.filter(|ends| now < *ends))
 }
+
+/// A live permission for one sender's mentions to reach this device in one space (§12.9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionPullAllowance {
+    pub space: SpaceId,
+    pub sender: PrincipalId,
+    pub device: rtk_types::DeviceId,
+    pub expiry: rtk_types::Timestamp,
+}
+
 impl Endpoint {
+    /// The live pull permissions of this device, for the owner's inventory (§12.9).
+    pub async fn mention_pull_allowances(&self) -> Result<Vec<MentionPullAllowance>> {
+        self.run(|ctx| {
+            let mut pulls = Vec::new();
+            for (key, _) in ctx.tx.scan::<bool>(PULL, &[])? {
+                if let Some(expiry) = pull_expiry(ctx.tx, ctx.now, &key)? {
+                    let (space, sender) = rtk_codec::from_slice(&key)?;
+                    pulls.push(MentionPullAllowance {
+                        space,
+                        sender,
+                        device: ctx.inner.device,
+                        expiry,
+                    });
+                }
+            }
+            Ok(pulls)
+        })
+        .await
+    }
+
     /// The results of this principal's mentions in one of its own messages, per mentioned
     /// principal: valid unless the target does not follow the thread, is outside the roster, or
     /// its endpoint reported otherwise (§6.8).

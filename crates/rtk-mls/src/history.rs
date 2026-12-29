@@ -31,11 +31,13 @@ impl HistoryPolicy {
     pub fn weaker_forward_secrecy(&self) -> bool {
         matches!(self, Self::Archive { .. })
     }
-    /// Archive eligibility at send time. Actual per-message wrapping, deletion, and rotation
-    /// are endpoint/archive operations; a later burn or shorter ceiling requires deletion.
+    /// Archive eligibility at send time, by the header alone. A control is never archived: one that
+    /// every member has to read names no ceiling, although the space's ends it (§7.9, §8.3). Actual
+    /// per-message wrapping, deletion, and rotation are endpoint/archive operations; a later burn or
+    /// shorter ceiling requires deletion.
     pub fn archive_allowed(&self, header: &PublicHeader) -> bool {
         matches!(self, Self::Archive {retention,..}
-            if header.kind != Kind::Secret && header.burn_class.triggers.is_none()
+            if !matches!(header.kind, Kind::Secret | Kind::Control) && header.burn_class.triggers.is_none()
             && header.retention_class.ceiling().is_none_or(|ceiling| ceiling >= *retention))
     }
     /// MLS history eligibility only. The SDK must enforce the author's fresh signed consent,

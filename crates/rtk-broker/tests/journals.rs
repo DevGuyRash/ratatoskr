@@ -328,6 +328,7 @@ async fn broken_authority_chain(env: Env) {
             space: rtk_types::SpaceId::from_bytes(random16()),
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(bob_id.principal),
+            retention: None,
         })
         .await,
         "a space creation",
@@ -1896,6 +1897,7 @@ async fn local_restore(env: Env) {
             space: rtk_types::SpaceId::from_bytes(random16()),
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+            retention: None,
         })
         .await;
     assert_eq!(
@@ -2264,6 +2266,7 @@ async fn kt_two_servers(env: Env) {
         .start_with(&old_stores, env.seed, Start::default(), None)
         .await;
     publish(&old, &alice, &[&alice.certificate]).await;
+    common::carry_tenure(&env.path(&old_stores.state), &env.path(&new_stores.state));
     let new = env
         .start_with(&new_stores, env.seed, Start::default(), None)
         .await;
@@ -2495,6 +2498,7 @@ async fn journal_unavailable(env: Env) {
             space,
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+            retention: None,
         })
         .await;
     assert_eq!(
