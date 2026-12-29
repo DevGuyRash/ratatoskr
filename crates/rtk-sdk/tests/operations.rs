@@ -931,6 +931,52 @@ async fn a_reply_to_a_message_the_recipient_never_saw_renders_target_unavailable
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_of_stale_versions_share_one_sequence_order() {
+    let p = Pair::direct(189).await;
+    let root = p.text(&p.alice, &p.bob, "original").await;
+    let mut versions = vec![root];
+    for (parent, text) in [(0, "first"), (0, "second"), (1, "last")] {
+        let id = p
+            .alice
+            .endpoint
+            .edit(versions[parent], p.thread, text.into())
+            .await
+            .unwrap();
+        let current = p.delivered(&p.alice, id, &p.bob).await;
+        for prior in &versions {
+            let link = p.alice.endpoint.create_locator(*prior).await.unwrap();
+            assert_eq!(
+                p.bob.endpoint.resolve_locator(link).await.unwrap(),
+                LocatorResolution::Superseded {
+                    original: *prior,
+                    latest: current
+                }
+            );
+            assert!(
+                p.bob
+                    .endpoint
+                    .message_view(*prior)
+                    .await
+                    .unwrap()
+                    .superseded_by
+                    .is_some()
+            );
+        }
+        versions.push(current);
+    }
+    p.bob.endpoint.burn_local(versions[3]).await.unwrap();
+    let link = p.alice.endpoint.create_locator(versions[1]).await.unwrap();
+    assert_eq!(
+        p.bob.endpoint.resolve_locator(link).await.unwrap(),
+        LocatorResolution::Superseded {
+            original: versions[1],
+            latest: versions[2]
+        }
+    );
+    p.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn edits_supersede_only_their_authors_text_and_locators_follow_them() {
     let p = Pair::direct(187).await;
     let first = p.text(&p.alice, &p.bob, "draft one").await;
