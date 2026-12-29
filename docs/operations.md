@@ -142,6 +142,8 @@ The second command shows what is about to be created and asks for a code. Then i
 
 ### When the consent rules are lost
 
+Use `rtk airlock list` to find a dispatch request or secret offer waiting for you. Get the named proposal with `rtk proposal get`. On your deciding device, give `rtkd device sign` a JSON object containing the encoded proposal in `proposal` and either `"allow"` or `"deny"` in `answer`. Read the operation or the secret and its uses before signing. Return the signed statement with `rtk consent answer`. An answer covers only this item. An offer lapses after five minutes. A request lapses at its deadline or the end of the airlock period, whichever comes first. A high-risk dispatch for a managed agent needs the same controller signatures or objection period as a high-risk approval.
+
 When an organization-managed agent answers an E3 or high-authority question with `rtk approval decide`, an approval first returns `ceremony-required`. Read the typed proposal, including its scope, arguments and expiry. On a deciding device for that principal, pass the encoded proposal to `rtkd device sign`. Submit the signed statement with `rtk consent answer`. Two distinct current controller keys can authorize immediately. With one, wait for the 72-hour objection period and a complete journal sync. A timely objection stops the approval. Repeat the same decision before the proposal and request expire. A registry requirement for a human still needs an eligible person's ceremony.
 
 If `rtk consent review` reports a change this device cannot read, bring another device online in the same note-to-self or give this one the original signed statement. The controller report and diagnostics list the affected changes under `unread_consent`.

@@ -550,15 +550,29 @@ fn apply_consent(
     // recipient's consent to receive them; mentions and wakes are decided by the dispatch gates.
     match &opened.body().payload {
         Payload::Request(payload) => {
-            let result = dispatch_consent(ctx, record, sender.principal, &header, &payload.op)
-                .map_err(at_step(5))?;
+            let result = dispatch_consent(
+                ctx,
+                record,
+                sender.principal,
+                &header,
+                &payload.op,
+                opened.annotation().statement.message_ref(),
+            )
+            .map_err(at_step(5))?;
             if let Some(outcome) = result.sender_outcome(rtk_proto::ConsentAction::Dispatch) {
                 return Err(Rejection::Step(5, outcome));
             }
         }
         Payload::Secret(secret) => {
-            crate::secret_consent::receive(ctx, record, sender.principal, header.thread, secret)
-                .map_err(at_step(5))?;
+            crate::secret_consent::receive(
+                ctx,
+                record,
+                sender.principal,
+                header.thread,
+                opened.annotation().statement.message_ref(),
+                secret,
+            )
+            .map_err(at_step(5))?;
         }
         _ => {}
     }
@@ -663,6 +677,7 @@ pub(crate) fn dispatch_consent(
     sender: PrincipalId,
     header: &rtk_proto::PublicHeader,
     op: &str,
+    message: MessageRef,
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
     let mut world = dispatch_world(ctx, record, sender, header.thread, op)?;
@@ -701,7 +716,11 @@ pub(crate) fn dispatch_consent(
         policy.own_org = Some(own);
         world.sender_org = Some(own);
     }
-    rules.evaluate(ctx, rtk_proto::ConsentAction::Dispatch, &world, own)
+    let result = rules.evaluate(ctx, rtk_proto::ConsentAction::Dispatch, &world, own)?;
+    if matches!(result, ConsentResult::Ask) && crate::consent_ask::granted(ctx, message)? {
+        return Ok(ConsentResult::Allow { ceiling: None });
+    }
+    Ok(result)
 }
 
 /// Step 4 (§6.4): the capability token against effective authority for this operation and
@@ -1767,6 +1786,7 @@ pub(crate) fn shown(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Option<Sign
 }
 /// Try again the items that waited for their time. A driver calls this periodically.
 pub(crate) fn retry_early(ctx: &mut Ctx<'_>) -> Result<()> {
+    crate::consent_ask::settle(ctx)?;
     for (key, (position, deadline)) in ctx.tx.scan::<(Seq, Timestamp)>(REQUEST_WAIT, &[])? {
         if deadline <= ctx.clock {
             let space = SpaceId::from_bytes(crate::store::exact(&key, "waiting request space")?);
@@ -2901,6 +2921,59 @@ fn foreign_delivery(
     take_opened(ctx, record, opened, &sender, mls, &plaintext, bundle_state)
 }
 
+/// Reopen only the exact quarantined delivery. All checks, including a subsequent denial, still apply.
+pub(crate) fn finish_ask(
+    ctx: &mut Ctx<'_>,
+    held: MessageRecord,
+    plaintext: &[u8],
+    bundle: Option<crate::InboxState>,
+    answer: rtk_proto::AskAnswer,
+) -> Result<()> {
+    if held.status != MessageStatus::Withheld {
+        return Err(Outcome::NotVisible.into());
+    }
+    let record = space::load(ctx.tx, held.reference().space)?;
+    if answer == rtk_proto::AskAnswer::Deny || !record.is_operational() {
+        let report = deny(
+            ctx,
+            &held.annotation,
+            &held.header,
+            &held.mls,
+            held.sender,
+            Some(&record.policy),
+            5,
+            Outcome::DeclinedByExecutor,
+            Vec::new(),
+        )?;
+        return queue_report(ctx, &report);
+    }
+    let sender = held.sender_certificate.ok_or(Outcome::NotAdmitted)?;
+    let deliver = Deliver {
+        annotation: held.annotation,
+        header: held.header,
+        mls: held.mls,
+    };
+    let aad = deliver.header.aad()?;
+    let clear = crate::transparent::travels(&record, &deliver.header.statement.kind)?;
+    let mls = deliver.mls.clone();
+    let opened = UnvalidatedMessage::from(deliver)
+        .open(
+            &crate::sequencer::key(ctx, record.space)?,
+            &sender.device_key,
+            &aad,
+            plaintext,
+        )?
+        .in_the_clear(clear);
+    let Processed::Done(mut report) =
+        take_opened(ctx, &record, opened, &sender, mls, plaintext, bundle)?
+    else {
+        return Err(Outcome::PolicyInputStale.into());
+    };
+    // The first receipt was sent when the authenticated request entered the airlock.
+    report.receipts = report.receipts.into_iter().skip(1).collect();
+    queue_report(ctx, &report)
+}
+
 /// Whether `payload` brings what an Add is checked against.
 fn brings_admission(payload: &Payload) -> bool {
     matches!(payload, Payload::Control(rtk_proto::ControlPayload::Domain { name, .. })
@@ -3010,6 +3083,65 @@ fn take_opened(
         }
         judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });
+    if let Ok(checked) = &judged
+        && let Payload::Request(request) = &checked.opened.body().payload
+        && !history_only
+        && ctx.clock < request.deadline
+        && matches!(
+            dispatch_consent(
+                ctx,
+                record,
+                sender.principal,
+                &header.statement,
+                &request.op,
+                message
+            )?,
+            ConsentResult::Ask
+        )
+    {
+        let facts = facts::load(ctx.tx, ctx.principal()?)?.ok_or(Outcome::NotAdmitted)?;
+        let high_risk = crate::approval::managed(&facts)
+            && rtk_policy::ApprovalRequirement::high_risk_operation(
+                &ctx.inner.registry.resolve(&request.op),
+            );
+        let inquiry = crate::Inquiry {
+            message,
+            sender: sender.principal,
+            incoming: crate::Incoming::Dispatch {
+                op: request.op.clone(),
+                args: request.args.clone(),
+                high_risk,
+            },
+        };
+        let until = request
+            .deadline
+            .min(at.saturating_add(ctx.operational()?.airlock_window));
+        if ctx.clock < until {
+            crate::consent_ask::hold(ctx, inquiry, until, bundle_state, Some(plaintext))?;
+            ctx.tx.put(
+                kind::MESSAGE,
+                &seq_key(message.space, message.seq),
+                &MessageRecord {
+                    annotation,
+                    header,
+                    mls,
+                    sender: sender.principal,
+                    sender_certificate: Some(sender.clone()),
+                    status: MessageStatus::Withheld,
+                    received_at: ctx.now,
+                    superseded_by: None,
+                    refused_at: None,
+                    roles: Some(sender_roles(&record.policy, sender.principal, at)),
+                },
+            )?;
+            return Ok(Processed::Done(DeliveryReport {
+                message,
+                receipts,
+                denial: None,
+                expired_undelivered: false,
+            }));
+        }
+    }
     let validated = match judged.and_then(|judged| apply_consent(ctx, record, sender, judged)) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),

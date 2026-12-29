@@ -1014,7 +1014,39 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
         .text(MAX_TEXT, "controller statement on this device")
         .await?;
     // A raw commitment says nothing a person can check. Derive it here from the typed proposal.
-    let (body, rendered) = if let Ok(encoded) =
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Answer {
+        proposal: rtk_api::dto::Rce<rtk_proto::Proposal>,
+        answer: rtk_proto::AskAnswer,
+    }
+    let (body, rendered) = if let Ok(Answer { proposal, answer }) = serde_json::from_slice(&line) {
+        let proposal = proposal.decode().map_err(domain)?;
+        let typed = rtk_sdk::proposal_decision(&proposal).map_err(domain)?;
+        let rtk_sdk::TypedDecision::Incoming(inquiry) = &typed else {
+            return Err(Error::malformed("incoming decision"));
+        };
+        let shown = rtk_sdk::make_proposal(
+            runtime.principal(),
+            &typed,
+            proposal.created_at,
+            proposal.expiry,
+        )
+        .map_err(domain)?;
+        if shown != proposal || runtime.endpoint().now() >= proposal.expiry {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "ask principal or lifetime",
+            ));
+        }
+        (
+            inquiry.answer(proposal.id, answer),
+            Some(format!(
+                "Decision {answer:?}. {}",
+                rtk_sdk::render_proposal(&proposal).map_err(domain)?.text
+            )),
+        )
+    } else if let Ok(encoded) =
         serde_json::from_slice::<rtk_api::dto::Rce<rtk_proto::Proposal>>(&line)
     {
         let proposal = encoded.decode().map_err(domain)?;
@@ -1033,7 +1065,10 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
             ));
         }
         (
-            decision.approval.controller_body(&decision.schema).map_err(domain)?,
+            decision
+                .approval
+                .controller_body(&decision.schema)
+                .map_err(domain)?,
             Some(rtk_sdk::render_proposal(&proposal).map_err(domain)?.text),
         )
     } else {
@@ -1044,7 +1079,7 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     };
     // These name what they are about by an ID alone, and this device has nothing to show for it.
     let elsewhere = match &body {
-        ControllerStatementBody::AskAnswer { .. } => {
+        ControllerStatementBody::AskAnswer { .. } if rendered.is_none() => {
             Some("answer a request on its own proposal, with `rtkd device confirm`")
         }
         ControllerStatementBody::Veto { .. } => {

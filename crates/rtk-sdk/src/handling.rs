@@ -365,6 +365,7 @@ fn checks(ctx: &mut Ctx<'_>, held: &crate::request::RequestRecord) -> Result<Del
             held.requester,
             &held.header.statement,
             &held.op,
+            held.message(),
         )?
         .is_allow()
         .then_some(())

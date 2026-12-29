@@ -126,6 +126,8 @@ mod client;
 mod compaction;
 mod conformance;
 mod consent;
+mod consent_ask;
+pub use consent_ask::{Incoming, Inquiry};
 mod consent_review;
 mod contacts;
 mod contradiction;

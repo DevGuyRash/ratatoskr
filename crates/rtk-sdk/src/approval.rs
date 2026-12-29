@@ -313,7 +313,7 @@ pub(crate) fn required(record: &SpaceRecord, descriptor: &rtk_policy::OperationD
 }
 
 /// An agent's first admission establishes management for the whole chain, including linked devices.
-fn managed(facts: &crate::PrincipalFacts) -> bool {
+pub(crate) fn managed(facts: &crate::PrincipalFacts) -> bool {
     facts.credential.statement.kind == rtk_proto::PrincipalKind::Agent
         && facts.chain.first().is_some_and(|entry| {
             matches!(

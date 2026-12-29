@@ -471,6 +471,11 @@ pub enum ControllerStatementBody {
         /// The secret.
         secret: SecretHandleId,
     },
+    /// F1 authorization to dispatch one high-risk request from the airlock.
+    DispatchAllow {
+        /// The exact proposal seen by the controllers.
+        proposal: ProposalId,
+    },
     /// F1 approval of an exact decision, without exposing the space or request in the identity journal.
     Approval {
         /// Commitment to the typed approval, including scope, generation and lifetime.
@@ -693,6 +698,7 @@ impl Statement for ControllerStatement {
             ControllerStatementBody::MentionPull { .. } => classes::CONTROLLER_MENTION_PULL,
             ControllerStatementBody::BridgeOptIn { .. } => classes::CONTROLLER_BRIDGE_OPT_IN,
             ControllerStatementBody::AskAnswer { .. } => classes::CONTROLLER_ASK_ANSWER,
+            ControllerStatementBody::DispatchAllow { .. } => classes::CONTROLLER_DISPATCH_ALLOW,
             ControllerStatementBody::Approval { .. } => classes::CONTROLLER_APPROVAL,
             ControllerStatementBody::Reveal { .. } => classes::CONTROLLER_REVEAL,
             ControllerStatementBody::RoleBinding(_) => classes::CONTROLLER_ROLE_BINDING,

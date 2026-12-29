@@ -575,18 +575,31 @@ async fn a_secret_ask_waits_for_the_controller() {
         ask(&a, space, &recipient, offer.clone(), SILENCE).await,
         Err(Outcome::PolicyInputStale)
     );
-    let held=recipient.endpoint.airlock().await.unwrap();
-    assert_eq!(held.len(),1);
-    let proposal=held[0].proposal;
-    let statement=rtk_proto::ControllerStatement {
-        principal:recipient.principal,
-        body:rtk_proto::ControllerStatementBody::AskAnswer{proposal,answer:rtk_proto::AskAnswer::Allow},
-        signed_at:recipient.endpoint.now()
+    let held = recipient.endpoint.airlock().await.unwrap();
+    assert_eq!(held.len(), 1);
+    let proposal = held[0].proposal;
+    let statement = rtk_proto::ControllerStatement {
+        principal: recipient.principal,
+        body: rtk_proto::ControllerStatementBody::AskAnswer {
+            proposal,
+            answer: rtk_proto::AskAnswer::Allow,
+        },
+        signed_at: recipient.endpoint.now(),
     };
-    let signed=rtk_proto::SignedControllerStatement::sign_ed25519(statement,&[&common::controller_key(recipient.principal)]).unwrap();
-    recipient.endpoint.apply_controller_statement(signed).await.unwrap();
-    let accepted=ask(&a,space,&recipient,offer.clone(),WAIT).await.unwrap();
-    assert_eq!(accepted.acceptance.unwrap().statement.handle,offer.handle);
+    let signed = rtk_proto::SignedControllerStatement::sign_ed25519(
+        statement,
+        &[&common::controller_key(recipient.principal)],
+    )
+    .unwrap();
+    recipient
+        .endpoint
+        .apply_controller_statement(signed)
+        .await
+        .unwrap();
+    let accepted = ask(&a, space, &recipient, offer.clone(), WAIT)
+        .await
+        .unwrap();
+    assert_eq!(accepted.acceptance.unwrap().statement.handle, offer.handle);
     assert!(recipient.endpoint.airlock().await.unwrap().is_empty());
     a.close().await;
     b.close().await;
