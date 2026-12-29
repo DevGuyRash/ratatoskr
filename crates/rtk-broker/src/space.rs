@@ -1775,8 +1775,14 @@ where
                     if self.shared.journals.needs_repair(Scope::Space(self.space)) {
                         self.refresh().await?;
                     }
-                    let lease = self.fence().await?;
                     let declaration = operation.declaration(&self.shared, self.space).await?;
+                    // Refuse before staging a binding or storing a new event. A
+                    // reader may still advance, seal or remove what it held.
+                    let lease = if declaration.is_some() || operation.stores_event() {
+                        self.writable().await?
+                    } else {
+                        self.fence().await?
+                    };
                     let tx = self.begin(lease).await?;
                     let seq = operation
                         .apply(tx, device, self.now(), self.shared.limits.max_connections)
