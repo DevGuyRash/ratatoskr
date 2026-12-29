@@ -29,7 +29,6 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
-use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zeroize::Zeroizing;
 
@@ -171,7 +170,6 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     let (tokens, token) = token_from_entropy(credential("link")?)?;
     let listener =
         IpcListener::bind(&socket, PeerAuthorization::new(client, tokens.clone())).await?;
-    let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Arc::new(Calls {
         custodian: custodian.clone(),
         info: std::sync::RwLock::new(Arc::new(info)),
@@ -187,8 +185,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         token,
         installed: Some(Administered(service)),
         cancellation: cancellation.clone(),
-        sessions: TaskTracker::new(),
-        failed,
+        failed: None,
     });
     // As for its client: the check that reads the whole executable comes before the first call.
     let _ = installation.verify();
@@ -201,10 +198,6 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             () = &mut stop => break,
             () = cancellation.cancelled() => break,
             () = &mut monitor => break,
-            Some(error) = failures.recv() => {
-                // One creator's or tool's session ended badly; the custodian serves on.
-                tracing::warn!(target: "rtk_service", %error, "a custodian session failed");
-            }
             accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                 let Ok(connection) = accepted else { continue };
                 let (calls, installation) = (calls.clone(), installation.clone());
