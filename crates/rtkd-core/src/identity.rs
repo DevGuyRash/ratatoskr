@@ -928,6 +928,7 @@ pub(crate) async fn confirm(
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
         | IdentityOutcome::Rotated
+        | IdentityOutcome::ReissueAcknowledged
         | IdentityOutcome::AlertsAccepted => {
             reported(OperationId::Confirm, Outcome::DurablyQueued, None, None)
         }
@@ -2475,6 +2476,33 @@ pub(crate) async fn enroll_link(
                     ..result(runtime)
                 },
             )
+        }
+        EnrollLink::AcknowledgeReissue { principal, event } => {
+            use rtk_sdk::identity_ops::ReissueAcknowledgment;
+            match endpoint
+                .acknowledge_reissue(principal, event)
+                .await
+                .map_err(domain)?
+            {
+                ReissueAcknowledgment::Pending(proposal) => reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(
+                        "Read the re-issue and confirm on a separate device. The objection window is unchanged.",
+                    ),
+                ),
+                ReissueAcknowledgment::Seen(at) => completed(
+                    operation,
+                    EnrollmentResult {
+                        note: Some(format!(
+                            "Re-issue {event} acknowledged on this endpoint at {}.",
+                            at.rfc3339()
+                        )),
+                        ..result(runtime)
+                    },
+                ),
+            }
         }
         EnrollLink::Reissue {
             principal,

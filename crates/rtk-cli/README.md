@@ -247,6 +247,14 @@ rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation
 
 ## Confirming a decision
 
+To acknowledge a re-issue, use the affected principal and the objection ID from the journaled event. For the original identity these are the principal named in the re-issue request and the `proposal` returned with its ticket. Run this on an endpoint that has received the event.
+
+```sh
+rtk enroll --args '{"new_device":false,"display_name":"","link":{"step":"acknowledge-reissue","principal":"PRINCIPAL","event":"OBJECTION_ID"}}'
+```
+
+Confirm the **new** proposal on a separate device as described below. Repeat the command to see when this endpoint recorded your acknowledgment. This records that you saw the decision. It leaves the objection window open for its full duration, grants no rights and admits nobody.
+
 A command that reaches a decision only a person may make answers `ceremony-required` with a proposal ID (PRD §20.1). `rtk proposal get --args '{"proposal":"ID"}'` prints the decision in the words that are signed. The person confirms it on a separate device of theirs, which renders it again, and `rtk confirm` takes the signed confirmation. When another member adds somebody to a space with `expansion: hold`, such as every `team` space, a person's sends answer this way until they confirm exactly who was added. If the space grows again first, `rtk confirm` answers with the proposal for its present membership.
 
 For an ordinary proposal, use the same principal on both devices.

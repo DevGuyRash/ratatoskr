@@ -51,6 +51,8 @@ pub enum IdentityOutcome {
     Rotated,
     /// The approved key-transparency entries are expected from now on.
     AlertsAccepted,
+    /// The human acknowledged one journaled re-issue on this endpoint.
+    ReissueAcknowledged,
 }
 
 /// A confirmed decision whose remaining steps need the sequencer.
@@ -188,6 +190,24 @@ impl Endpoint {
                         Confirmed::Pending(Action::Rotate)
                     }
                     IdentityDecision::RotateDevice { .. } => Confirmed::Pending(Action::Rotate),
+                    IdentityDecision::AcknowledgeReissue {
+                        principal, digest, ..
+                    } => {
+                        let current = crate::identity_ops::reissue_decision(
+                            ctx,
+                            principal,
+                            crate::proposal_id(&digest),
+                        )?;
+                        if current != decision {
+                            return Err(Outcome::PolicyInputStale.into());
+                        }
+                        ctx.tx.put(
+                            crate::identity_ops::REISSUE_SEEN,
+                            proposal.as_bytes(),
+                            &ctx.now,
+                        )?;
+                        Confirmed::Done(IdentityOutcome::ReissueAcknowledged)
+                    }
                     IdentityDecision::AcceptAlerts { alerts } => {
                         crate::transparency::accept(ctx, &alerts, confirmation.statement.device)?;
                         Confirmed::Done(IdentityOutcome::AlertsAccepted)
