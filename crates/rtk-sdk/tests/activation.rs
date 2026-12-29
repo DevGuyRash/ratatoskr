@@ -1125,12 +1125,17 @@ async fn a_late_receipt_does_not_replace_a_newer_attempt() {
     let dispatch = ReceiptKind::DispatchAttempted;
     let earlier = signed(dispatch, first, Some(WakeTier::B));
     let receipts = vec![
+        signed(ReceiptKind::BridgePosted, last, None),
+        signed(ReceiptKind::WrittenToPty, last, Some(WakeTier::C)),
+        signed(ReceiptKind::SecretUsed, last, None),
+        signed(ReceiptKind::AcknowledgedByAgent, last, None),
+        signed(ReceiptKind::ActedUpon, last, None),
         earlier.clone(),
         signed(dispatch, last, Some(WakeTier::D)),
         signed(dispatch, last, Some(WakeTier::B)),
         earlier,
         // A different kind at the end confirms the entire batch has been processed.
-        signed(ReceiptKind::ActedUpon, last, None),
+        signed(ReceiptKind::InjectedIntoContext, last, Some(WakeTier::A)),
     ];
     t.broker.hand_receipts(t.alice.device, receipts).await;
     eventually(alice, || async {
@@ -1139,9 +1144,19 @@ async fn a_late_receipt_does_not_replace_a_newer_attempt() {
             .await
             .unwrap()
             .iter()
-            .any(|r| r.kind() == ReceiptKind::ActedUpon)
+            .any(|r| r.kind() == ReceiptKind::InjectedIntoContext)
     })
     .await;
+    for receipt in alice.receipts(message).await.unwrap() {
+        assert!(!matches!(
+            receipt.kind(),
+            ReceiptKind::BridgePosted
+                | ReceiptKind::WrittenToPty
+                | ReceiptKind::SecretUsed
+                | ReceiptKind::AcknowledgedByAgent
+                | ReceiptKind::ActedUpon
+        ));
+    }
     let attempts: Vec<_> = alice
         .receipts(message)
         .await
