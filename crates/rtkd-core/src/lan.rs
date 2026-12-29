@@ -65,13 +65,17 @@ impl Subnet {
 }
 
 /// The operator's LAN settings for the provisioned sequencer.
+#[derive(Clone)]
 pub(crate) struct Lan {
-    #[cfg_attr(not(feature = "lan"), allow(dead_code))]
     networks: Vec<Subnet>,
     identity: Option<Arc<TlsIdentity>>,
 }
 
 impl Lan {
+    pub(crate) fn discovers(&self) -> bool {
+        !self.networks.is_empty()
+    }
+
     /// `None` when the operator set nothing up for the LAN.
     pub(crate) fn load(state: &Path) -> Result<Option<Self>> {
         let bytes = match std::fs::read(state.join("lan.json")) {

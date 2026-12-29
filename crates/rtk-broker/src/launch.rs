@@ -798,7 +798,12 @@ where
                 }
                 gateways.push(gateway);
             }
-            broker.oblivious_gateways(gateways)
+            if gateway.relay_lookups.values().any(|rate| rate.per_ms == 0) {
+                return Err(BrokerError::Config(
+                    "relay lookup windows must be positive".into(),
+                ));
+            }
+            broker.oblivious_gateways(gateways).relay_lookups(gateway)?
         }
         None => broker,
     };

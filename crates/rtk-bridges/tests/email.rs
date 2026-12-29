@@ -343,10 +343,7 @@ fn a_revoked_encryption_subkey_listed_first_gives_way_to_the_current_one() {
 }
 
 /// PRD §17.6, §4.11: mail is encrypted only to X25519 subkeys and RSA ones of at least 3072 bits,
-/// the floor signing keys have. An ECDH key on a NIST
-/// curve or an X448 key would put each message's secrets through
-/// `crypto-bigint` 0.5 (RUSTSEC-2026-0387), so a certificate that offers nothing else is refused,
-/// and one that also offers an accepted key is served with that one, whichever is newer.
+/// the signing key floor. Prefer an allowed key even when a newer unsupported subkey exists.
 #[cfg(feature = "openpgp")]
 #[test]
 fn mail_is_encrypted_only_to_keys_on_the_encryption_list() {

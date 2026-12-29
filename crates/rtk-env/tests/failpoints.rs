@@ -127,15 +127,57 @@ fn a_sleep_failpoint_stalls_then_continues() {
 }
 
 #[test]
+fn reinstalling_an_equal_sleep_releases_only_the_old_workers() {
+    const NAME: &str = "test.reinstalled";
+    let limit = Duration::from_secs(5);
+    for remove_first in [true, false] {
+        let old = failpoints::set_sleep(NAME, 60_000);
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || done.send(failpoint!(NAME)).unwrap());
+        assert!(old.wait_until_held(limit));
+        if remove_first {
+            failpoints::remove(NAME);
+        }
+        let new = failpoints::set_sleep(NAME, 60_000);
+        assert!(!old.is_held());
+        assert!(!new.is_held());
+        finished.recv_timeout(limit).unwrap().unwrap();
+        worker.join().unwrap();
+
+        let next = std::thread::spawn(|| failpoint!(NAME));
+        assert!(new.wait_until_held(limit));
+        failpoints::set(NAME, Action::Error);
+        next.join().unwrap().unwrap();
+        assert!(!new.is_held());
+        assert!(failpoint!(NAME).is_err());
+        failpoints::remove(NAME);
+    }
+}
+
+#[test]
+fn an_expired_pause_does_not_claim_the_first_worker_is_still_held() {
+    let pause = failpoints::set_sleep("test.expired", 1);
+    failpoint!("test.expired").unwrap();
+    assert!(!pause.is_held());
+    failpoints::remove("test.expired");
+}
+
+#[test]
 fn removing_a_sleep_failpoint_ends_its_pause() {
-    failpoints::set("test.held", Action::Sleep(60_000));
-    let start = Instant::now();
-    let held = std::thread::spawn(|| failpoint!("test.held").is_ok());
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(!held.is_finished());
+    let pause = failpoints::set_sleep("test.held", 60_000);
+    let (done, finished) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || done.send(failpoint!("test.held")).unwrap());
+    let limit = Duration::from_secs(5);
+    assert!(
+        pause.wait_until_held(limit),
+        "worker never entered the pause"
+    );
     failpoints::remove("test.held");
-    assert!(held.join().unwrap());
-    assert!(start.elapsed() < Duration::from_secs(60));
+    finished
+        .recv_timeout(limit)
+        .expect("removal must wake the worker before its one-minute guard")
+        .unwrap();
+    worker.join().unwrap();
 }
 
 #[test]

@@ -25,6 +25,10 @@ fn domain(error: impl HasOutcome) -> Error {
 /// Spaces with people of another server's organization (§18.1) are not offered yet: their journey
 /// from beginning to end has not passed (`docs/FOLLOWUPS.md`).
 pub(crate) fn offered() -> Result<()> {
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("RTK_E2E_PARTNERS").is_some() {
+        return Ok(());
+    }
     Err(Error::absent(
         "sharing spaces with another organization's server is not in this version yet: its test from beginning to end has not passed",
     ))
@@ -40,7 +44,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Signed<PartnerList>> {
     Ok(list)
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
     use std::io::Read;
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -213,4 +217,65 @@ pub(crate) async fn trust(endpoint: &Endpoint, list: Option<Signed<PartnerList>>
     }
     tracing::warn!(target: "rtk_service", outcome = %error.outcome(), "the installed list of partner organizations does not count: nobody of another organization is trusted");
     Ok(())
+}
+
+/// The custodian host has its own connection file. A daemon's judgment
+/// of the list or of changes to the home root never replaces this check.
+pub(crate) fn verify_custodian_list(
+    home: &crate::endpoint::RemoteBrokerProvision,
+    list: &Signed<PartnerList>,
+) -> Result<()> {
+    let root = home.anchor.org_root().map_err(domain)?;
+    if root.org() != list.statement.org || root.is_compromised() {
+        return Err(Error::denied(
+            "the partner list must be signed by this custodian's organization",
+        ));
+    }
+    let signed = list.verify(&root.key()).map_err(domain)?;
+    signed.validate().map_err(domain)?;
+    for partner in &signed.partners {
+        require_own_domain(partner, root.namespace(), &signed.partners)?;
+    }
+    Ok(())
+}
+
+/// Install the host's broker and the partner list signed under its
+/// independent root. The list is replaced only on a fresh start.
+pub fn pin_custodian(
+    custodian: &rtk_custodian::Custodian,
+    home: &crate::endpoint::RemoteBrokerProvision,
+    list: Signed<PartnerList>,
+) -> Result<()> {
+    verify_custodian_list(home, &list)?;
+    custodian.pin_feed(home.broker).map_err(domain)?;
+    let pins = list
+        .statement
+        .partners
+        .into_iter()
+        .map(|p| {
+            Ok((
+                p.broker.broker,
+                crate::connection::recipient_pins(&p.broker, p.kt)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    custodian
+        .pin_partners(home.anchor.org, pins)
+        .map_err(domain)
+}
+
+/// At startup the home feed is already pinned. A fresh custodian installs
+/// all partners atomically or keeps its initial empty set. An explicit
+/// installation request still reports a bad list to the operator.
+pub(crate) fn start_custodian(
+    custodian: &rtk_custodian::Custodian,
+    home: &crate::endpoint::RemoteBrokerProvision,
+    list: Result<Option<Signed<PartnerList>>>,
+) {
+    if let Err(error) = list.and_then(|list| match list {
+        Some(list) => pin_custodian(custodian, home, list),
+        None => Ok(()),
+    }) {
+        tracing::warn!(target: "rtk_service", %error, "the custodian rejected the installed partner list and trusts no partner organization");
+    }
 }

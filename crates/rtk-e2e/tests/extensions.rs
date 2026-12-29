@@ -388,7 +388,7 @@ async fn completed_send(daemon: &Daemon, space: SpaceId, text: &str) -> bool {
     }
     false
 }
-fn completed_or_queued(reply: Reply<SendResult>) {
+fn completed_or_queued(reply: Reply<MessageSendResult>) {
     match reply {
         Reply::Completed { .. } => {}
         Reply::Reported {
