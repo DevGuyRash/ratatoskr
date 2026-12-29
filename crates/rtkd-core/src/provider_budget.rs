@@ -21,6 +21,34 @@ pub(crate) struct ProviderBudget {
 /// Whether `operation` calls a provider that charges for it.
 pub(crate) use rtk_sdk::secret_driver::bound::charges;
 
+pub(crate) fn cost_input(
+    adapter: &str,
+    operation: &OperationManifest,
+    parameters: Option<&ParamMap>,
+) -> Result<(CostInput, ProviderModel)> {
+    let Some(Parameter::Text(model)) = parameters.and_then(|p| p.get("model")) else {
+        return Err(Error::malformed("a provider call names its model"));
+    };
+    let max_output = match parameters.and_then(|parameters| parameters.get("max_tokens")) {
+        Some(Parameter::Integer(tokens)) if *tokens > 0 => *tokens as u64,
+        _ => return Err(Error::malformed("a provider call names its output limit")),
+    };
+    Ok((
+        CostInput {
+            // A token is at least one byte of the conversation.
+            max_input: operation.content_max,
+            max_output: Some(max_output),
+            provider_output_cap: true,
+            // A provider call declares no tool or side effect beyond itself.
+            tool_cost: Some(0),
+        },
+        ProviderModel {
+            adapter: adapter.to_owned(),
+            model: model.clone(),
+        },
+    ))
+}
+
 impl ProviderBudget {
     /// Reserve every input token the conversation of `operation` can hold, and the output that
     /// the provider's own limit is set to.
@@ -33,31 +61,9 @@ impl ProviderBudget {
         operation: &OperationManifest,
         parameters: Option<&ParamMap>,
     ) -> Result<Self> {
-        let Some(Parameter::Text(model)) = parameters.and_then(|p| p.get("model")) else {
-            return Err(Error::malformed("a provider call names its model"));
-        };
-        let max_output = match parameters.and_then(|parameters| parameters.get("max_tokens")) {
-            Some(Parameter::Integer(tokens)) if *tokens > 0 => *tokens as u64,
-            _ => return Err(Error::malformed("a provider call names its output limit")),
-        };
+        let (input, model) = cost_input(adapter, operation, parameters)?;
         endpoint
-            .reserve_provider(
-                ledger,
-                space,
-                request,
-                CostInput {
-                    // A token is at least one byte of the conversation.
-                    max_input: operation.content_max,
-                    max_output: Some(max_output),
-                    provider_output_cap: true,
-                    // A provider call declares no tool or side effect beyond itself.
-                    tool_cost: Some(0),
-                },
-                ProviderModel {
-                    adapter: adapter.to_owned(),
-                    model: model.clone(),
-                },
-            )
+            .reserve_provider(ledger, space, request, input, model)
             .await
             .map_err(|error| Error::refused(error.outcome(), "provider budget reservation"))?;
         let binding = endpoint

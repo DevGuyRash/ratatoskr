@@ -238,6 +238,63 @@ fn authorize_spend(
     )
 }
 
+fn reservation_content(
+    ctx: &Ctx<'_>,
+    id: BudgetId,
+    space: rtk_types::SpaceId,
+    request: RequestId,
+) -> Result<[u8; 32]> {
+    let held = crate::request::require(ctx.tx, space, request)?;
+    crate::safety::boundary(ctx, space, request)?;
+    crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
+    let content = held.header.statement.content_commitment.0;
+    authorize_spend(ctx, &held, id)?;
+    Ok(content)
+}
+
+fn check_binding(
+    previous: &ModelCostBinding,
+    space: rtk_types::SpaceId,
+    content: [u8; 32],
+    input: CostInput,
+    model: Option<&ProviderModel>,
+) -> Result<()> {
+    if previous.space != space
+        || previous.content != content
+        || previous.model.as_ref() != model
+        || previous.input != input
+    {
+        return Err(Outcome::CasConflict.into());
+    }
+    Ok(())
+}
+
+fn reservation_prices(
+    ctx: &Ctx<'_>,
+    id: BudgetId,
+    input: CostInput,
+    model: Option<&ProviderModel>,
+) -> Result<(Option<PriceTable>, Option<rtk_crypto::VerifyingKey>)> {
+    let (prices, report_key) = if let Some(provider) = model {
+        let key = tariff_key(id, provider)?;
+        let (limits, prices, report_key) = ctx
+            .tx
+            .get::<Tariff>(PROVIDER, &key)?
+            .ok_or(Outcome::BudgetUnboundable)?;
+        if input.max_input > limits.max_input
+            || input.max_output > limits.max_output
+            || input.tool_cost != limits.tool_cost
+            || !limits.provider_output_cap
+        {
+            return Err(Outcome::BudgetUnboundable.into());
+        }
+        (prices, report_key)
+    } else {
+        (ctx.tx.get::<PriceTable>(PRICES, &id.0)?, None)
+    };
+    Ok((prices, report_key))
+}
+
 fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
     let (reserved, settled, disputed) = ledger.totals();
     let amount = |n: u128| u64::try_from(n).map_err(|_| SdkError::Outcome(Outcome::BudgetDenied));
@@ -392,40 +449,13 @@ impl Endpoint {
                     input,
                 } => {
                     let mut ledger = load(ctx, id)?;
-                    let held = crate::request::require(ctx.tx, space, request)?;
-                    crate::safety::boundary(ctx, space, request)?;
-                    crate::dispatch::retention_gate(ctx, held.message())?
-                        .map_err(SdkError::Outcome)?;
-                    let content = held.header.statement.content_commitment.0;
-                    authorize_spend(ctx, &held, id)?;
+                    let content = reservation_content(ctx, id, space, request)?;
                     let key = binding_key(id, request);
                     if let Some(previous) = ctx.tx.get::<ModelCostBinding>(BINDING, &key)? {
-                        if previous.space != space
-                            || previous.content != content
-                            || previous.model != model
-                            || previous.input != input
-                        {
-                            return Err(Outcome::CasConflict.into());
-                        }
+                        check_binding(&previous, space, content, input, model.as_ref())?;
                         return view(&ledger);
                     }
-                    let (prices, report_key) = if let Some(provider) = &model {
-                        let key = tariff_key(id, provider)?;
-                        let (limits, prices, report_key) = ctx
-                            .tx
-                            .get::<Tariff>(PROVIDER, &key)?
-                            .ok_or(Outcome::BudgetUnboundable)?;
-                        if input.max_input > limits.max_input
-                            || input.max_output > limits.max_output
-                            || input.tool_cost != limits.tool_cost
-                            || !limits.provider_output_cap
-                        {
-                            return Err(Outcome::BudgetUnboundable.into());
-                        }
-                        (prices, report_key)
-                    } else {
-                        (ctx.tx.get::<PriceTable>(PRICES, &id.0)?, None)
-                    };
+                    let (prices, report_key) = reservation_prices(ctx, id, input, model.as_ref())?;
                     let mode = if ledger.advisory() {
                         rtk_delivery::BudgetMode::Advisory
                     } else {
