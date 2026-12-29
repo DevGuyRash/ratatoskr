@@ -1305,3 +1305,73 @@ async fn a_dispatch_denial_between_preparation_and_launch_stops_the_briefing() {
     );
     t.close().await;
 }
+
+/// Both requests and the change have the same clock reading. Only space order separates them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_allowance_does_not_accept_an_older_request_first_fetched_after_the_change() {
+    let mut t = Pair::new(9524).await;
+    let bob = &t.bob.endpoint;
+    let mut held = common::consent::manifest(&t.bob).await;
+    held.base_version = Some(held.version);
+    held.version += 1;
+    let dispatch = held
+        .rules
+        .iter_mut()
+        .find(|r| r.action() == ConsentAction::Dispatch)
+        .unwrap();
+    *dispatch = ConsentRule::new(
+        ConsentSubject::Principal(t.bob.principal),
+        ConsentAction::Dispatch,
+        ConsentDecision::Allow,
+        None,
+        ConsentScope::Global,
+        dispatch.expiry(),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    bob.narrow_consent(held).await.unwrap();
+    t.b.close().await;
+    let alice = &t.alice.endpoint;
+    let capability = alice
+        .grant_capability(
+            t.space,
+            alice.device_key(),
+            [rtk_policy::Right::new("send").unwrap()].into(),
+            DurationMs::from_hours(2),
+        )
+        .await
+        .unwrap();
+    let (id, _) = alice
+        .request(RequestSpec {
+            space: t.space,
+            thread: t.thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: t.pki.now().saturating_add(DurationMs::from_hours(2)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::Normal,
+            wake_targets: [t.bob.principal].into(),
+        })
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let old = alice.sent_ref(id).await.unwrap();
+    let mut policy = bob.agent_policy().await.unwrap().unwrap();
+    policy.operation_allow_list.insert("send".into());
+    bob.set_agent_policy(policy).await.unwrap();
+    t.b = common::consent::online(&t.broker, &t.bob).await;
+    let fence = bob
+        .send_text(t.space, t.thread, "ready".into())
+        .await
+        .unwrap();
+    t.b.wait_accepted(fence, WAIT).await.unwrap();
+    assert!(bob.inbox_entry(old).await.unwrap().is_none());
+    let (_, new) = t.asks().await;
+    t.held(new).await;
+    assert_eq!(messages(&bob.take_wakes(16).await.unwrap()), [new]);
+    t.close().await;
+}
