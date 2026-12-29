@@ -538,12 +538,13 @@ impl<T> Bridge<T> {
     /// fails never holds up the others: a fault that may clear is returned after the pass.
     pub async fn serve_handoffs(&self, space: SpaceId) -> Result<Handoffs> {
         let read = rtk_broker::wire::BridgeHandoffRead { space };
-        let handoffs = match self.client.request(&read, WAIT).await.map_err(mapped) {
-            // Nobody has invited the bridge, or no longer. The broker does not say whether there is
-            // such a space (§13.9).
-            Err(crate::Error(Outcome::NotFound)) => rtk_broker::wire::BridgeHandoffs::default(),
-            handoffs => handoffs?,
-        };
+        let handoffs: rtk_broker::wire::BridgeHandoffs =
+            match self.client.request(&read, WAIT).await.map_err(mapped) {
+                // A nonmember can get this while the invitation scan is still undecided
+                // (§13.9). Only a list can withdraw questions before their airlock expiry.
+                Err(crate::Error(Outcome::NotFound)) => return Ok(Handoffs::default()),
+                handoffs => handoffs?,
+            };
         let mut report = Handoffs::default();
         let mut waits = None;
         let listed = handoffs.invitations.iter().chain(&handoffs.welcomes);

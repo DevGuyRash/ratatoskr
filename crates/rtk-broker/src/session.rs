@@ -2259,7 +2259,6 @@ where
                 | wire::ops::APPROVAL_CONSUMPTION
         ),
     };
-    let handoff = frame.is::<wire::BridgeHandoffRead>();
     let mut held = Held {
         visibility: &visibility,
         abroad: partners
@@ -2309,9 +2308,7 @@ where
             stranger = overdue(shared, &session.caller, asked, &visibility, started, started + budget),
                 if lookup =>
             {
-                // A nonmember can still have an invitation. An incomplete scan cannot
-                // withdraw a question that the controller is deciding.
-                Err(if stranger && !partners && !handoff {
+                Err(if stranger && !partners {
                     BrokerError::not_found()
                 } else {
                     BrokerError::refused(Outcome::TargetUnavailable)
