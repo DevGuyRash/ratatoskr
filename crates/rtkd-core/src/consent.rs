@@ -602,7 +602,7 @@ pub(crate) async fn review(
         .await
         .map_err(domain)?;
     let waiting: Vec<_> = events.pending().map(|record| record.digest).collect();
-    let decision = render(&shown, &events);
+    let decision = render(&shown, &events, runtime.enrollment().is_ok());
     let digest = rtk_proto::tagged_digest(
         "ratatoskr.daemon.consent-review",
         &(
@@ -634,6 +634,7 @@ pub(crate) async fn review(
         };
         let now = endpoint.now();
         let timing = match &shown.review {
+            _ if runtime.enrollment().is_ok() => "Automatic renewal requires the organization's approval service and a matching security owner review within 90 days. Bridge opt-ins do not renew.\n".to_owned(),
             Some(review) if review.due() >= now => format!(
                 "The allowances renew themselves for another {} days, and the last renewal can run up to 30 days longer. A bridge opt-in does not renew.\n",
                 review.due().saturating_since(now).as_millis() / DAY
@@ -682,7 +683,11 @@ pub(crate) async fn review(
     Ok(None)
 }
 
-fn render(shown: &ConsentUnderReview, events: &rtk_identity::IdentityState) -> String {
+fn render(
+    shown: &ConsentUnderReview,
+    events: &rtk_identity::IdentityState,
+    remote: bool,
+) -> String {
     use std::fmt::Write;
     let signed = shown.review.is_some();
     let rule = |text: &mut String, rule: &rtk_proto::ConsentRule| {
@@ -769,6 +774,13 @@ fn render(shown: &ConsentUnderReview, events: &rtk_identity::IdentityState) -> S
         );
     }
     match &shown.review {
+        Some(review) if remote => {
+            let _ = writeln!(
+                text,
+                "Last recorded approval {}. This date alone does not authorize renewal.",
+                review.reviewed_at.rfc3339()
+            );
+        }
         Some(review) => {
             let _ = writeln!(
                 text,
@@ -814,6 +826,10 @@ fn render(shown: &ConsentUnderReview, events: &rtk_identity::IdentityState) -> S
             rule(&mut text, waiting);
         }
     }
-    text.push_str("Approving renews these rules, except bridge opt-ins, for another 90 days, the last time for up to 30 days more.");
+    if remote {
+        text.push_str("Approving here extends allowances for up to 30 days. Automatic renewal requires the organization's current review. Bridge opt-ins keep their original expiry.");
+    } else {
+        text.push_str("Approving renews these rules, except bridge opt-ins, for another 90 days, the last time for up to 30 days more.");
+    }
     text
 }
