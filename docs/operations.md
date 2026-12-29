@@ -225,6 +225,8 @@ Use `rtk send --reply-to` for a message you received in that space. A header alo
 
 If a quote says `quote-hidden: sync-required`, the endpoint schedules a burn feed refresh. Read the reply again after synchronization. An excerpt whose target burned stays hidden.
 
+Read `links` in a message or search result for native URLs in the same order as the sealed `refs`. Use `rtk open URL` to follow one or `rtk send --space SPACE --text TEXT --ref URL` to pass it along. The recipient still needs access to the target.
+
 Edits keep their original target in history. When two corrections name the same draft, the latest in sequence wins. Open a link to either earlier draft to find the latest available correction.
 
 With `rtk reaction send`, only your latest token counts. Reactions inherit the target’s burn rules and remaining retention time. Burning the latest reaction removes your token on that endpoint. The broker allows 30 reaction updates per principal per minute across spaces by default. Organization and probation limits also apply. New updates above the limit return `overloaded`.

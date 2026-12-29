@@ -2095,7 +2095,10 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
     let refs = args
         .refs
         .iter()
-        .map(|value| parse_value(value))
+        .map(|value| match rtk_sdk::parse_locator(value) {
+            Ok(locator) => Rce::new(&locator).map_err(|_| SurfaceError::Malformed),
+            Err(_) => parse_value(value),
+        })
         .collect::<Result<Vec<Rce<rtk_proto::Locator>>, _>>()?;
     let generated_idempotency_key = args.idempotency_key.is_none().then(generated_request_id);
     let idempotency_key = args

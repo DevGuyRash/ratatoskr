@@ -13322,6 +13322,13 @@
           "kind": {
             "$ref": "#/components/schemas/Kind"
           },
+          "links": {
+            "description": "Native links for the sealed refs, in the same order.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "mentions": {
             "items": {
               "$ref": "#/components/schemas/MentionView"
