@@ -631,6 +631,7 @@ async fn ask_and_follow_a_held_request_through_the_cli() {
     completed(
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                budget_claim: None,
                 role: None,
                 independently_reproducible_evidence: false,
                 space,

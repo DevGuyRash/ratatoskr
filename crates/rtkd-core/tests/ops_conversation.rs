@@ -242,6 +242,7 @@ async fn a_role_request_keeps_its_receipt_after_membership_changes() {
     let p = Pair::new().await;
     p.role(0, "reviewers", &[], vec![p.principal(1)]).await;
     let mut input = RequestSubmitRequest {
+        budget_claim: None,
         role: Some(RoleAddress {
             name: "reviewers".into(),
             multicast: false,
@@ -267,6 +268,21 @@ async fn a_role_request_keeps_its_receipt_after_membership_changes() {
     p.role(1, "reviewers", &[], vec![p.principal(0)]).await;
     let replay = completed(p.alice.call::<ops::RequestSubmit>(&input).await);
     assert_eq!(replay.wake, sent.wake);
+    let mut changed = input.clone();
+    changed.role.as_mut().unwrap().name = "another-role".into();
+    assert_eq!(
+        outcome(p.alice.call::<ops::RequestSubmit>(&changed).await),
+        Outcome::CasConflict
+    );
+    changed = input.clone();
+    changed.budget_claim = Some(RequestBudget {
+        ledger: "tokens".into(),
+        amount: 2,
+    });
+    assert_eq!(
+        outcome(p.alice.call::<ops::RequestSubmit>(&changed).await),
+        Outcome::CasConflict
+    );
     input.role.as_mut().unwrap().multicast = true;
     assert_eq!(
         outcome(p.alice.call::<ops::RequestSubmit>(&input).await),

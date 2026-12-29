@@ -802,10 +802,21 @@ pub struct RoleAddress {
     pub multicast: bool,
 }
 
+/// A maximum to reserve on the space sequencer, in the ledger's integer units.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestBudget {
+    pub ledger: String,
+    pub amount: u64,
+}
+
 /// Submit a named domain operation; args are checked by the domain registry, including extension schemas.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequestSubmitRequest {
+    /// Required for work addressed to other members in a swarm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_claim: Option<RequestBudget>,
     /// Instead of targets, address a role. A wake selects one worker by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<RoleAddress>,

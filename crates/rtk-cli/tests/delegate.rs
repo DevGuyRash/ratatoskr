@@ -589,6 +589,7 @@ async fn a_delegate_does_its_own_work_and_never_takes_over_its_agents() {
             parent
                 .daemon
                 .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                    budget_claim: None,
                     role: None,
                     independently_reproducible_evidence: false,
                     space: parent.space,

@@ -511,6 +511,7 @@ async fn request_lifecycle(
     let submitted = completed(
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
+                budget_claim: None,
                 role: None,
                 independently_reproducible_evidence: false,
                 space,
