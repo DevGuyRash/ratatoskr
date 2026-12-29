@@ -2,6 +2,9 @@
 //! Links and pastes through the daemon's local API (PRD §13.4–13.10): the creator receives its
 //! shareable URL only as a private handoff in its own transfer namespace, a holder opens the
 //! served box with the URL alone, and the lifecycle (read, list, revoke) is the broker's own.
+#[cfg(feature = "egress-proxy")]
+#[path = "support/governance.rs"]
+mod governance;
 #[path = "support/ops_l_api.rs"]
 mod support;
 
@@ -1394,9 +1397,7 @@ mod shortening {
         drop((runner, system, losing, client));
         runtime.shutdown().await;
         drop(runtime);
-        let reopened = rtkd_core::endpoint::EndpointRuntime::open(state.path())
-            .await
-            .unwrap();
+        let reopened = governance::open_runtime(state.path()).await;
         reopened
             .start_remote_broker(&format!(
                 "wss://127.0.0.1:{}/v1/ws",
