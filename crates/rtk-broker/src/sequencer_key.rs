@@ -25,12 +25,12 @@ const STEP: DurationMs = DurationMs::from_days(21);
 const VALID: DurationMs = DurationMs::from_days(28);
 const UNAVAILABLE: BrokerError = BrokerError::Failed("sequencer key storage");
 
-fn root(dir: &Path, broker: BrokerId) -> PathBuf {
+pub(crate) fn root(dir: &Path, broker: BrokerId) -> PathBuf {
     dir.join("keys")
         .join(data_encoding::HEXLOWER.encode(broker.as_bytes()))
 }
 
-fn slot(now: Timestamp) -> u64 {
+pub(crate) fn slot(now: Timestamp) -> u64 {
     now.as_millis() / STEP.as_millis()
 }
 
@@ -38,7 +38,7 @@ fn start(period: u64) -> Timestamp {
     Timestamp::from_millis(period.saturating_mul(STEP.as_millis()))
 }
 
-fn secret(dir: &Path, period: u64, create: bool) -> BrokerResult<X25519Secret> {
+pub(crate) fn secret(dir: &Path, period: u64, create: bool) -> BrokerResult<X25519Secret> {
     let path = dir.join(period.to_string());
     let seed = if create {
         crate::keys::load_or_create_seed(&path)?

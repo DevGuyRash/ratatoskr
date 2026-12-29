@@ -5,6 +5,8 @@
 //! ciphertext and therefore its authority in the journal apply transaction.
 //! The sweep drops spent associations and retires before unlinking.
 
+pub mod succession;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -124,6 +126,7 @@ frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 pub(crate) struct BlobStore {
     pub(crate) dir: PathBuf,
     key: Arc<rtk_crypto::AeadKey>,
+    broker: rtk_proto::BrokerId,
     deadlines: Mutex<HashMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
@@ -334,10 +337,11 @@ where
 }
 
 impl BlobStore {
-    pub(crate) fn new(dir: PathBuf, key: Arc<rtk_crypto::AeadKey>) -> Self {
+    pub(crate) fn new(dir: PathBuf, keys: &crate::BrokerKeys) -> Self {
         Self {
             dir,
-            key,
+            key: keys.file_state.clone(),
+            broker: keys.broker_id(),
             deadlines: Mutex::default(),
         }
     }
@@ -395,7 +399,7 @@ impl BlobStore {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         let _guard = self.deadlines(put.space).lock_owned().await;
-        let mut tx = file_tx(journals, put.space).await?;
+        let mut tx = file_tx(journals, self.broker, put.space).await?;
         let dir = self.path(put.space, &put.blob);
         if tx
             .get_sequenced(StateTable::Registers, binding_key(&put.blob))
@@ -502,7 +506,7 @@ impl BlobStore {
         // Chunks are write-once within an upload. Deletion and replacement
         // during hashing invalidate the result, even for the same owner.
         let _guard = self.deadlines(seal.space).lock_owned().await;
-        let mut tx = file_tx(journals, seal.space).await?;
+        let mut tx = file_tx(journals, self.broker, seal.space).await?;
         if tx
             .get_sequenced(StateTable::Registers, binding_key(&seal.blob))
             .await?
@@ -536,6 +540,7 @@ impl BlobStore {
         class: rtk_types::RetentionClass,
         uses: &[rtk_proto::files::FileUse],
     ) -> BrokerResult<()> {
+        self.require_authority(tx).await?;
         let header = &message.header.statement;
         let space = header.space;
         let changes: AttachmentFloors = tx
@@ -636,67 +641,52 @@ impl BlobStore {
         Ok(())
     }
 
-    /// Effective read/sweep end and earliest permitted explicit deletion.
-    async fn lifetime(
+    pub(crate) async fn require_authority(&self, tx: &mut impl SequencedTxn) -> BrokerResult<()> {
+        succession::check(
+            tx.get(StateTable::Registers, succession::fence_key())
+                .await?,
+            self.broker,
+        )
+    }
+
+    /// Draft and card reads share the authority and retirement fence with
+    /// acceptance. A bound file can only be read through a named use.
+    pub(crate) async fn get(
         &self,
-        primary: &impl PrimaryStore,
-        space: SpaceId,
-        blob: &BlobName,
-        reader: Option<DeviceId>,
-    ) -> BrokerResult<(Timestamp, Timestamp)> {
-        let dir = self.path(space, blob);
-        let (original, introduction) = deadline(&dir).await?;
-        let changes: AttachmentFloors = primary
-            .read_register(space, floors_key())
+        tx: &mut impl ApplyTxn,
+        get: &BlobGet,
+        device: DeviceId,
+        now: Timestamp,
+    ) -> BrokerResult<BlobChunk> {
+        let dir = self.path(get.space, &get.blob);
+        if tx
+            .get_sequenced(StateTable::Registers, binding_key(&get.blob))
+            .await?
+            .is_some()
+            || !upload_open(&dir, now).await?
+        {
+            return Err(BrokerError::not_found());
+        }
+        if self.owner(get.space, &get.blob).await? != Some(device) {
+            let Some(cards) = read_optional(&dir.join(CARDS)).await? else {
+                return Err(BrokerError::not_found());
+            };
+            if !decode::<CardPackage>(&cards)?.devices.contains(&device) {
+                return Err(BrokerError::not_found());
+            }
+        }
+        let changes: AttachmentFloors = tx
+            .get_sequenced(StateTable::Registers, floors_key())
             .await?
             .as_deref()
             .map(decode)
             .transpose()?
             .unwrap_or_default();
-        if let Some(bytes) = primary.read_register(space, binding_key(blob)).await? {
-            if reader.is_some() {
-                return Err(BrokerError::not_found());
-            }
-            let binding = self.binding(space, blob, &bytes)?;
-            return Ok(binding.lifetime(&changes));
-        }
-        if let Some(device) = reader {
-            if self.owner(space, blob).await? != Some(device) {
-                let Some(cards) = read_optional(&dir.join(CARDS)).await? else {
-                    return Err(BrokerError::not_found());
-                };
-                if !decode::<CardPackage>(&cards)?.devices.contains(&device) {
-                    return Err(BrokerError::not_found());
-                }
-            }
-        }
-        upload_lifetime(&dir, &changes, original, introduction).await
-    }
-
-    async fn ended(
-        &self,
-        primary: &impl PrimaryStore,
-        space: SpaceId,
-        blob: &BlobName,
-        now: Timestamp,
-    ) -> BrokerResult<bool> {
-        Ok(self.lifetime(primary, space, blob, None).await?.0 <= now)
-    }
-
-    /// Chunk `index` of a sealed blob that has not ended, with the blob's chunk count.
-    pub(crate) async fn get(
-        &self,
-        primary: &impl PrimaryStore,
-        get: &BlobGet,
-        device: DeviceId,
-        now: Timestamp,
-    ) -> BrokerResult<BlobChunk> {
-        if !upload_open(&self.path(get.space, &get.blob), now).await?
-            || self
-                .lifetime(primary, get.space, &get.blob, Some(device))
-                .await?
-                .0
-                <= now
+        let (original, introduction) = deadline(&dir).await?;
+        if upload_lifetime(&dir, &changes, original, introduction)
+            .await?
+            .0
+            <= now
         {
             return Err(BrokerError::not_found());
         }
@@ -710,6 +700,7 @@ impl BlobStore {
         message: rtk_types::MessageRef,
         now: Timestamp,
     ) -> BrokerResult<BlobChunk> {
+        self.require_authority(tx).await?;
         let bytes = tx
             .get(StateTable::Registers, binding_key(&get.blob))
             .await?
@@ -754,7 +745,7 @@ impl BlobStore {
     /// Note when the blob of `device` ends.
     pub(crate) async fn expire(
         &self,
-        primary: &impl PrimaryStore,
+        tx: &mut impl ApplyTxn,
         device: DeviceId,
         expire: &BlobExpire,
         now: Timestamp,
@@ -765,8 +756,8 @@ impl BlobStore {
         }
         let blob = self.path(expire.space, &expire.blob);
         let (previous, introduction) = deadline(&blob).await?;
-        if primary
-            .read_register(expire.space, binding_key(&expire.blob))
+        if tx
+            .get_sequenced(StateTable::Registers, binding_key(&expire.blob))
             .await?
             .is_some()
             || introduction != expire.introduction
@@ -782,7 +773,7 @@ impl BlobStore {
             until.push(1);
         }
         until.extend_from_slice(&expire.until.as_millis().to_be_bytes());
-        if self.ended(primary, expire.space, &expire.blob, now).await? {
+        if !upload_open(&blob, now).await? {
             return Err(BrokerError::refused(Outcome::TargetBurned));
         }
         write_atomic(&blob.join(UNTIL), &until).await
@@ -877,7 +868,7 @@ impl BlobStore {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
         }
-        let begin = file_tx(journals, space);
+        let begin = file_tx(journals, self.broker, space);
         let mut tx = if caller.is_none() {
             let Ok(result) =
                 tokio::time::timeout(std::time::Duration::from_millis(250), begin).await
@@ -1012,6 +1003,22 @@ impl Binding {
 }
 
 impl BlobStore {
+    async fn complete(&self, space: SpaceId, blob: &BlobName) -> BrokerResult<bool> {
+        let Some(count) = self.sealed(space, blob).await? else {
+            return Ok(false);
+        };
+        let mut hash = rtk_crypto::Sha256Stream::new();
+        for index in 0..count {
+            let Some(bytes) =
+                read_optional(&self.path(space, blob).join(index.to_string())).await?
+            else {
+                return Ok(false);
+            };
+            hash.update(&bytes);
+        }
+        Ok(hash.finish() == *blob)
+    }
+
     /// Invoked after replay, before starting a listener or sweeper. Even an
     /// apparently unused draft might have been accepted after the snapshot.
     pub(crate) async fn reconcile<P: rtk_store::JournalApplier>(
@@ -1032,6 +1039,11 @@ impl BlobStore {
             let mut tx = primary
                 .begin_apply(rtk_store::JournalKind::Authority, scope, None)
                 .await?;
+            succession::check(
+                tx.get_sequenced(StateTable::Registers, succession::fence_key())
+                    .await?,
+                self.broker,
+            )?;
             let changes: AttachmentFloors = tx
                 .get_sequenced(StateTable::Registers, floors_key())
                 .await?
@@ -1075,22 +1087,7 @@ impl BlobStore {
                         Binding::default()
                     };
                 binding.settle(&mut tx, &changes, now).await?;
-                let complete = match self.sealed(space, &blob).await? {
-                    Some(chunks) => {
-                        let mut complete = true;
-                        for index in 0..chunks {
-                            if !tokio::fs::try_exists(dir.join(index.to_string()))
-                                .await
-                                .map_err(io)?
-                            {
-                                complete = false;
-                                break;
-                            }
-                        }
-                        complete
-                    }
-                    None => false,
-                };
+                let complete = self.complete(space, &blob).await?;
                 if !complete && !binding.uses.is_empty() {
                     report.missing += 1;
                     for usage in &mut binding.uses {
@@ -1125,8 +1122,9 @@ async fn upload_open(dir: &Path, now: Timestamp) -> BrokerResult<bool> {
     Ok((cards || now < start.saturating_add(DRAFT)) && until.is_none_or(|end| now < end))
 }
 
-async fn file_tx<P, J>(
+pub(crate) async fn file_tx<P, J>(
     journals: &crate::journal::Journals<P, J>,
+    broker: rtk_proto::BrokerId,
     space: SpaceId,
 ) -> BrokerResult<P::ApplyTxn>
 where
@@ -1149,6 +1147,11 @@ where
         return Err(BrokerError::refused(Outcome::JournalUnavailable));
     }
     tx.reacquire_writer().await?;
+    succession::check(
+        tx.get_sequenced(StateTable::Registers, succession::fence_key())
+            .await?,
+        broker,
+    )?;
     journals.require_serving()?;
     Ok(tx)
 }

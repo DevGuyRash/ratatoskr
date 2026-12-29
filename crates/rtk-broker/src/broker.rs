@@ -445,8 +445,7 @@ where
             self.keys.kt_vrf(),
             self.restored,
         )?;
-        let blobs =
-            crate::blob::BlobStore::new(self.state_dir.join("blobs"), self.keys.file_state.clone());
+        let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"), &self.keys);
         if self.restored && report.mode == ServingMode::Serving {
             report.files = blobs
                 .reconcile(

@@ -16,6 +16,8 @@ use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
     scoped_sequencer_key_is_published_to_members => key_publication;
+    an_appointment_moves_only_anchored_files => transfer_files;
+    a_lost_file_authority_grants_no_access => lost_authority;
     a_burn_closes_only_the_named_use => shared_burn;
     ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
     a_floor_in_force_before_publication_survives_restart => pending_floor;
@@ -5899,4 +5901,76 @@ async fn shared_burn(env: Env) {
         .join(data_encoding::HEXLOWER.encode(&blob));
     wait_for_sweep(&path).await;
     restarted.stop().await;
+}
+
+async fn transfer_files(env:Env){transfer_case(env,true).await;}
+async fn lost_authority(env:Env){transfer_case(env,false).await;}
+
+async fn transfer_case(env:Env,intact:bool) {
+    match env.backend {
+        Backend::Sqlite=>{
+            let (broker,p,j)=counting::start(&env,Start::default()).await;
+            transfer(&env,broker,p,j,intact).await;
+        }
+        Backend::Postgres=>{
+            let (broker,p,j)=counting::start_pg(&env,Start::default(),8).await;
+            transfer(&env,broker,p,j,intact).await;
+        }
+    }
+}
+
+async fn transfer<P,J>(env:&Env,broker:TestBroker,primary:P,authority:J,intact:bool)
+where P:rtk_store::PrimaryStore+rtk_store::JournalApplier,J:rtk_store::JournalStore {
+    use rtk_broker::{BrokerKeys,blob::succession::{Appointment,FileServer}};
+    use rtk_store::SequencerLease;
+    let owner=env.org.identity();
+    let mut a=Client::connect(broker.addr,&env.ca,&owner).await;
+    let space=create_space(&mut a).await;
+    let blob=upload_file(&mut a,space).await;
+    let draft=upload_file(&mut a,space).await;
+    let mut first=message(&owner,space,0,&Spec::text(),b"anchor");
+    let key=attach(&mut a,&mut first,&[(blob,None)],now()).await;
+    let one=open_or_refusal::<SendAccepted>(&a.call(&first).await).unwrap();
+    let through=one.annotation.statement.message_ref();
+    let mut second=message(&owner,space,0,&Spec::text(),b"later");
+    attach(&mut a,&mut second,&[(blob,None)],now()).await;
+    let two=open_or_refusal::<SendAccepted>(&a.call(&second).await).unwrap();
+    let before=read_for(&mut a,through,blob).await;
+    let chunk=open_or_refusal::<BlobChunk>(&a.call(&before).await).unwrap();
+    let old=BrokerKeys::from_seed(&env.seed,rtk_broker::KT_KEY_NAME).unwrap();
+    let seed=[69;32];
+    let new=BrokerKeys::from_seed(&seed,rtk_broker::KT_KEY_NAME).unwrap();
+    let former=SequencerLease::new(key.generation,old.broker_id());
+    let successor=SequencerLease::new(Generation(key.generation.0+1),new.broker_id());
+    let decision=Appointment{former,successor,through};
+    let path=env.path("state");
+    let source=FileServer{primary:&primary,authority:&authority,state_dir:&path,keys:&old};
+    let next=FileServer{primary:&primary,authority:&authority,state_dir:&path,keys:&new};
+    let transfer=if intact {
+        let publication=next.publication(decision,now()).unwrap();
+        let sealed=source.seal(decision,&new.verifying_key(),&publication,now()).await.unwrap();
+        let bytes=rtk_codec::to_vec(&sealed).unwrap();
+        assert!(!bytes.windows(32).any(|w|w==blob));
+        assert!(open_or_refusal::<BlobChunk>(&a.call(&before).await).is_err());
+        Some(sealed)
+    }else{None};
+    a.close().await;
+    broker.stop().await;
+    primary.advance_generation(space,successor.generation,successor.holder).await.unwrap();
+    let report=next.install(decision,&old.verifying_key(),transfer.as_ref(),now()).await.unwrap();
+    assert_eq!(report.withheld,if intact{1}else{2});
+    assert!(next.install(decision,&old.verifying_key(),transfer.as_ref(),now()).await.is_err());
+    let successor=env.start_with(&Stores::main(env),seed,Start::default(),None).await;
+    let mut b=Client::connect(successor.addr,&env.ca,&owner).await;
+    let original=read_for(&mut b,through,blob).await;
+    let later=read_for(&mut b,two.annotation.statement.message_ref(),blob).await;
+    assert_eq!(refused(&b.call(&later).await),Outcome::NotFound);
+    assert_eq!(refused(&b.call(&BlobGet{space,blob:draft,index:0}).await),Outcome::NotFound);
+    if intact {
+        assert_eq!(open_or_refusal::<BlobChunk>(&b.call(&original).await).unwrap(),chunk);
+        open_or_refusal::<AuthorityAck>(&b.call(&burn_of(&owner,space,&one)).await).unwrap();
+    }
+    assert_eq!(refused(&b.call(&original).await),Outcome::NotFound);
+    b.close().await;
+    successor.stop().await;
 }

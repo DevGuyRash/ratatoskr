@@ -1399,7 +1399,9 @@ where
         self.member(caller)?;
         let lease = self.writable().await?;
         let space = self.space;
-        let tx = self.shared.journals.primary.sequenced(space, lease).await?;
+        self.shared.journals.require_serving()?;
+        let mut tx = self.shared.journals.primary.sequenced(space, lease).await?;
+        self.shared.blobs.require_authority(&mut tx).await?;
         let dir = self.shared.blobs.dir.clone();
         let keys = self.shared.keys.clone();
         let now = self.shared.now();
