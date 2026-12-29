@@ -20,6 +20,24 @@ pub(crate) struct ProviderBudget {
 /// Whether `operation` calls a provider that charges for it.
 pub(crate) use rtk_sdk::secret_driver::bound::charges;
 
+pub(crate) fn cost_input(
+    operation: &OperationManifest,
+    parameters: Option<&ParamMap>,
+) -> Result<CostInput> {
+    let max_output = match parameters.and_then(|parameters| parameters.get("max_tokens")) {
+        Some(Parameter::Integer(tokens)) if *tokens > 0 => *tokens as u64,
+        _ => return Err(Error::malformed("a provider call names its output limit")),
+    };
+    Ok(CostInput {
+        // A token is at least one byte of the conversation.
+        max_input: operation.content_max,
+        max_output: Some(max_output),
+        provider_output_cap: true,
+        // A provider call declares no tool or side effect beyond itself.
+        tool_cost: Some(0),
+    })
+}
+
 impl ProviderBudget {
     /// Reserve every input token the conversation of `operation` can hold, and the output that
     /// the provider's own limit is set to.
@@ -31,23 +49,12 @@ impl ProviderBudget {
         operation: &OperationManifest,
         parameters: Option<&ParamMap>,
     ) -> Result<Self> {
-        let max_output = match parameters.and_then(|parameters| parameters.get("max_tokens")) {
-            Some(Parameter::Integer(tokens)) if *tokens > 0 => *tokens as u64,
-            _ => return Err(Error::malformed("a provider call names its output limit")),
-        };
         endpoint
             .monetary_budget(BudgetCommand::Reserve {
                 ledger,
                 space,
                 request,
-                input: CostInput {
-                    // A token is at least one byte of the conversation.
-                    max_input: operation.content_max,
-                    max_output: Some(max_output),
-                    provider_output_cap: true,
-                    // A provider call declares no tool or side effect beyond itself.
-                    tool_cost: Some(0),
-                },
+                input: cost_input(operation, parameters)?,
             })
             .await
             .map_err(|error| Error::refused(error.outcome(), "provider budget reservation"))?;

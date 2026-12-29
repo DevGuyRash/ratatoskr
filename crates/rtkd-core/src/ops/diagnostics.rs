@@ -1703,7 +1703,7 @@ fn preflight_space(action: &rtk_api::dto::PreflightAction) -> Option<rtk_types::
         Secret(a) => Some(a.metadata.space),
         SecretUse(a) => Some(a.space),
         Request(a) => Some(a.space),
-        Space(_) | Template(_) => None,
+        Space(_) | Template(_) | Budget(_) => None,
     }
 }
 /// What each recipient's published consent predicts; unpublished consent predicts nothing.
@@ -1855,6 +1855,7 @@ fn evaluated_preflight(
         unknown.push("future approval signatures and consumption".into());
     }
     Ok(rtk_api::dto::PreflightResult {
+        reservation_maximum: None,
         conditions: report.conditions.clone(),
         unknown,
         snapshot: rtk_api::dto::PolicySnapshotId(report.snapshot_id.0),
@@ -1908,6 +1909,36 @@ fn evaluated_preflight(
         template_policy: None,
     })
 }
+fn local_preview(
+    label: rtk_types::ConfidentialityLabel,
+    snapshot: [u8; 32],
+) -> rtk_api::dto::PreflightResult {
+    use rtk_api::dto::*;
+    PreflightResult {
+        reservation_maximum: None,
+        conditions: Default::default(),
+        unknown: vec![],
+        snapshot: PolicySnapshotId(snapshot),
+        cached_only: true,
+        advisory: true,
+        label,
+        open_paths: vec![],
+        label_history: vec![],
+        destinations: vec![],
+        recipients: vec![],
+        burn_conflicts: vec![],
+        registration: None,
+        secrets: vec![],
+        aggregate_rate: None,
+        effect: rtk_types::EffectClass::E1,
+        approval_required: false,
+        ceremony_required: false,
+        unavailable: vec![],
+        andons: vec![],
+        template_policy: None,
+        space_creation: None,
+    }
+}
 async fn preflight_other(
     operation: OperationId,
     input: rtk_api::dto::PreflightRequest,
@@ -1917,6 +1948,50 @@ async fn preflight_other(
     use rtk_explain::preflight::ActionKind;
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
+    if let PreflightAction::Budget(budget) = &input.action {
+        let rtk_delivery::BudgetCommand::Reserve {
+            ledger,
+            space,
+            request,
+            input,
+        } = budget
+            .command
+            .decode()
+            .map_err(|_| Error::malformed("budget command"))?
+        else {
+            return Err(Error::malformed("preflight expects a reservation"));
+        };
+        let info = endpoint.space_info(space).await.map_err(domain)?;
+        let (snapshot, decision) = endpoint
+            .preview_reservation(ledger, space, request, input, false)
+            .await
+            .map_err(domain)?;
+        let mut result = local_preview(info.label, snapshot);
+        let restricted = if let Some(caller) = context.caller {
+            context.agents.is_managed().await && !context.agents.is_owner(caller.token).await
+        } else {
+            false
+        };
+        match if restricted {
+            Err(Outcome::PolicyDenied)
+        } else {
+            decision
+        } {
+            Ok(Some(amount)) => result.reservation_maximum = Some(amount),
+            Ok(None) => result
+                .unknown
+                .push("advisory ledger has no defensible maximum".into()),
+            Err(outcome) => result.unavailable.push(UnavailableGuarantee {
+                capability: "diag.preflight"
+                    .parse()
+                    .map_err(|_| Error::malformed("preflight capability"))?,
+                parameter: None,
+                condition: "monetary reservation".into(),
+                outcome,
+            }),
+        }
+        return crate::api::completed(operation, result);
+    }
     if let PreflightAction::Space(create)
     | PreflightAction::Template(TemplateApplyRequest { create }) = &input.action
     {
@@ -1948,29 +2023,9 @@ async fn preflight_other(
             &rtk_codec::to_vec(&(&editable, label))
                 .map_err(|_| Error::malformed("template preview"))?,
         );
-        let result = PreflightResult {
-            conditions: Default::default(),
-            unknown: vec![],
-            snapshot: PolicySnapshotId(snapshot),
-            cached_only: true,
-            advisory: true,
-            label,
-            open_paths: vec![],
-            label_history: vec![],
-            destinations: vec![],
-            recipients: vec![],
-            burn_conflicts: vec![],
-            registration: None,
-            secrets: vec![],
-            aggregate_rate: None,
-            effect: rtk_types::EffectClass::E1,
-            approval_required: false,
-            ceremony_required: false,
-            unavailable: vec![],
-            andons: vec![],
-            template_policy: editable.policy.clone(),
-            space_creation: Some(editable),
-        };
+        let mut result = local_preview(label, snapshot);
+        result.template_policy = editable.policy.clone();
+        result.space_creation = Some(editable);
         return crate::api::completed(operation, result);
     }
     let space =
@@ -1985,6 +2040,8 @@ async fn preflight_other(
     let mut registration = None;
     let mut secrets = Vec::new();
     let mut use_effect = None;
+    #[cfg(feature = "notify")]
+    let mut provider_snapshot = None;
     let mut capability = None;
     let (op, args, kind) = match &input.action {
         PreflightAction::Link(link) => {
@@ -2294,10 +2351,25 @@ async fn preflight_other(
                 .ok_or_else(|| Error::refused(Outcome::PolicyDenied, "secret use policy"))?;
             use_effect = Some(clause.effect);
             #[cfg(feature = "notify")]
-            let outcome = crate::secret_use::preview(secret, context)
-                .await
-                .err()
-                .map(|error| error.outcome());
+            let outcome = match crate::secret_use::preview(secret, context).await {
+                Err(error) => Some(error.outcome()),
+                Ok(None) => None,
+                Ok(Some((ledger, cost))) => match endpoint
+                    .preview_reservation(ledger, space, secret.request, cost, true)
+                    .await
+                {
+                    Ok((snapshot, decision)) => {
+                        provider_snapshot =
+                            Some((snapshot, decision.as_ref().ok().copied().flatten()));
+                        match decision {
+                            Ok(Some(_)) => None,
+                            Ok(None) => Some(Outcome::BudgetUnboundable),
+                            Err(outcome) => Some(outcome),
+                        }
+                    }
+                    Err(error) => Some(error.outcome()),
+                },
+            };
             #[cfg(not(feature = "notify"))]
             let outcome = Some(Outcome::CapabilityAbsent);
             secrets.push(SecretPrediction {
@@ -2397,6 +2469,15 @@ async fn preflight_other(
         registration.forbidding_rule = link.forbidden_reason.map(|rule| format!("{rule:?}"));
     }
     result.registration = registration;
+    #[cfg(feature = "notify")]
+    if let Some((snapshot, maximum)) = provider_snapshot {
+        result.snapshot.0 = rtk_proto::tagged_digest(
+            "ratatoskr.preflight.provider/1",
+            &(result.snapshot.0, snapshot),
+        )
+        .map_err(domain)?;
+        result.reservation_maximum = maximum;
+    }
     if let Some(effect) = use_effect {
         result.effect = effect;
         result.unknown.push("Existing request results, live authority, the custodian rate window and budget reservations are checked at execution".into());

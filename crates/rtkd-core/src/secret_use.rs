@@ -362,7 +362,10 @@ fn confirmation(
 
 /// Check a new call up to the live authority and reservation boundary. Never submit a
 /// request, refresh authority, or construct a reservation just to preview its digest.
-pub(crate) async fn preview(input: &SecretUseRequest, context: &DispatchContext) -> Result<()> {
+pub(crate) async fn preview(
+    input: &SecretUseRequest,
+    context: &DispatchContext,
+) -> Result<Option<(rtk_delivery::BudgetId, rtk_delivery::CostInput)>> {
     if !separate(context).await {
         return Err(Error::refused(
             Outcome::UnsupportedForRecipient,
@@ -376,19 +379,24 @@ pub(crate) async fn preview(input: &SecretUseRequest, context: &DispatchContext)
     if input.deadline.min(asked.record.policy.expires) <= context.endpoint()?.endpoint().now() {
         return Err(Error::refused(Outcome::TimedOut, "secret use deadline"));
     }
-    if asked.provider.is_some() {
+    if let Some((operation, ledger)) = asked.provider {
         asked.clause.parameters.remove("reservation_sha256");
         let mut parameters = asked.wanted.parameters().clone();
         parameters.remove("reservation_sha256");
-        return asked
+        asked
             .clause
             .validate_parameters(&parameters)
-            .map_err(domain);
+            .map_err(domain)?;
+        return Ok(Some((
+            ledger,
+            provider_budget::cost_input(operation, Some(&parameters))?,
+        )));
     }
     asked
         .clause
         .validate_parameters(asked.wanted.parameters())
-        .map_err(domain)
+        .map_err(domain)?;
+    Ok(None)
 }
 
 pub(crate) async fn use_secret(
