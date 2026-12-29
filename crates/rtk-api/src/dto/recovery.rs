@@ -58,7 +58,7 @@ pub struct ContradictionView {
 }
 
 /// Whose own signature shows that it conflicted (§7.7).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "party", rename_all = "kebab-case")]
 pub enum ForkFault {
     /// A member: the others can go on without it.
@@ -71,6 +71,8 @@ pub enum ForkFault {
     },
     /// The broker: the space needs a new sequencer first (§18.4).
     Broker {
+        /// The ID of the server that signed both records, in lowercase hex.
+        broker: String,
         #[schemars(with = "Via<Generation>")]
         generation: Generation,
         #[schemars(with = "Via<Seq>")]

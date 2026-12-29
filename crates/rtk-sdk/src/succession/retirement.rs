@@ -4,37 +4,119 @@ use crate::{Endpoint, Result, endpoint::Ctx, store::Tx};
 use rtk_broker::succession::{Installed, Proposal, RetireVote, fresh::Ballot};
 use rtk_delivery::{Retirement, SuccessionStatement, SuccessionVote};
 use rtk_proto::{BrokerId, Signed};
-use rtk_types::{Outcome, SpaceId};
+use rtk_types::{Outcome, Seq, SpaceId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 const RELEASE: &str = "succession-voter-release";
 const RETIRED: &str = "succession-retired-decision";
 const CONFLICT: &str = "succession-conflict";
 
-fn installations(
-    tx: &Tx<'_>,
-    space: SpaceId,
-) -> Result<Vec<(rtk_crypto::VerifyingKey, Signed<Installed>)>> {
+struct Local {
+    eligible: BTreeSet<BrokerId>,
+    proof: Signed<Installed>,
+}
+
+fn installations(tx: &Tx<'_>, space: SpaceId) -> Result<Vec<Local>> {
     let mut entries: Vec<_> = super::moves(tx, space)?
         .into_iter()
-        .map(|m| (m.successor, m.installed))
+        .map(|m| Local {
+            eligible: m.eligible,
+            proof: m.installed,
+        })
         .collect();
-    if let Some((dest, _, key)) = super::archive(tx, space)? {
+    if let Some((dest, _, _)) = super::archive(tx, space)? {
         let active = fresh::live(tx, dest)?.ok_or(Outcome::Fenced)?;
-        entries.push((key, active.receipt.statement.installed));
+        let policy = crate::space::load(tx, space)?.policy;
+        entries.push(Local {
+            eligible: policy.succession.ok_or(Outcome::Fenced)?.brokers,
+            proof: active.receipt.statement.installed,
+        });
     }
     Ok(entries)
 }
 
-fn contradict(ctx: &mut Ctx<'_>, source: SpaceId, proof: &impl serde::Serialize) -> Result<()> {
-    let key = rtk_proto::tagged_digest("ratatoskr.succession.conflict/1", proof)?;
+#[derive(Serialize, Deserialize)]
+enum Prior {
+    Installed(Signed<Installed>),
+    Retired(Signed<Retirement>),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Conflict {
+    prior: Prior,
+    installed: Signed<Installed>,
+}
+
+impl Conflict {
+    fn fork(&self, tx: &Tx<'_>, affected: SpaceId) -> Result<crate::Fork> {
+        let decision = Installed::verify(&self.installed).map_err(super::refused)?;
+        let source = decision.space;
+        if super::archive(tx, source)?.map_or(source, |(dest, _, _)| dest) != affected {
+            return Err(crate::store::corrupt("succession conflict space"));
+        }
+        let (same, limit) = match &self.prior {
+            Prior::Installed(proof) => {
+                let earlier = Installed::verify(proof).map_err(super::refused)?;
+                if earlier.space != source
+                    || earlier.generation != decision.generation
+                    || earlier == decision
+                {
+                    return Err(crate::store::corrupt("succession conflict"));
+                }
+                let mut limit = earlier.anchor.seq.min(decision.anchor.seq);
+                if earlier.anchor.seq == decision.anchor.seq
+                    && earlier.anchor.hash != decision.anchor.hash
+                {
+                    limit = Seq(limit.0.saturating_sub(1));
+                }
+                (proof.statement.2 == self.installed.statement.2, limit)
+            }
+            Prior::Retired(receipt) => {
+                let retired = receipt.verify(&self.installed.statement.2)?;
+                if &retired.decision != decision || retired.server != self.installed.statement.2 {
+                    return Err(crate::store::corrupt("retirement conflict"));
+                }
+                (true, decision.anchor.seq)
+            }
+        };
+        Ok(crate::Fork {
+            kind: "conflicting-succession".into(),
+            response: same.then_some(crate::ForkResponse::BrokerSuccession {
+                broker: self.installed.statement.2,
+                generation: decision.generation,
+                // A fresh group has its own positions. None precede its opening.
+                checkpoint: if source == affected { limit } else { Seq(0) },
+            }),
+            evidence: rtk_proto::tagged_digest("ratatoskr.succession.conflict/1", self)?,
+        })
+    }
+}
+
+pub(crate) fn conflict(tx: &Tx<'_>, space: SpaceId) -> Result<Option<crate::Fork>> {
+    tx.scan_after::<Conflict>(CONFLICT, space.as_bytes(), None, 1)?
+        .pop()
+        .map(|(_, proof)| proof.fork(tx, space))
+        .transpose()
+}
+
+fn contradict(ctx: &mut Ctx<'_>, prior: Prior, installed: Signed<Installed>) -> Result<()> {
+    let source = installed.statement.0.space;
+    let affected = super::archive(ctx.tx, source)?.map_or(source, |(dest, _, _)| dest);
+    let proof = Conflict { prior, installed };
+    let fork = proof.fork(ctx.tx, affected)?;
+    // Prefer direct attribution if evidence from two distinct servers arrived first.
+    let key = [
+        affected.as_bytes().as_slice(),
+        &[u8::from(fork.response.is_none())],
+        &fork.evidence,
+    ]
+    .concat();
     if ctx.tx.exists(CONFLICT, &key)? {
         return Ok(());
     }
-    ctx.tx.put(CONFLICT, &key, proof)?;
-    let affected = super::archive(ctx.tx, source)?.map_or(source, |(dest, _, _)| dest);
-    if crate::space::find(ctx.tx, affected)?.is_some() {
-        crate::space::contradict_with(ctx, affected, "conflicting-succession")?;
-    }
+    ctx.tx.put(CONFLICT, &key, &proof)?;
+    crate::space::contradict_with(ctx, affected, &fork.kind)?;
     ctx.next_generation()?;
     Ok(())
 }
@@ -100,46 +182,55 @@ impl Endpoint {
         self.run(move |ctx| {
             installations(ctx.tx, source)?
                 .pop()
-                .map(|(_, i)| i)
+                .map(|local| local.proof)
                 .ok_or(Outcome::NotFound.into())
         })
         .await
     }
 
-    /// Compare before attempting adoption. A later refusal of the carried
-    /// package must not roll back the evidence or the §7.7 stop.
-    pub async fn compare_installation(&self, proof: Signed<Installed>) -> Result<()> {
-        let conflict = self
-            .run_changed(move |ctx| {
-                let decision = &proof.statement.0;
-                let space = decision.space;
-                if let Some(retirement) =
-                    ctx.tx.get::<Signed<Retirement>>(RETIRED, &id(decision)?)?
-                {
-                    proof.verify(&retirement.statement.server)?;
-                    contradict(ctx, space, &(&retirement, &proof))?;
-                    return Ok(true);
-                }
-                for (server, earlier) in installations(ctx.tx, space)? {
-                    let prior = &earlier.statement.0;
-                    if prior.generation == decision.generation
-                        && prior.new_broker == decision.new_broker
-                    {
-                        proof.verify(&server)?;
-                        if prior != decision {
-                            contradict(ctx, space, &(&earlier, &proof))?;
-                            return Ok(true);
-                        }
-                    }
-                }
-                Ok(false)
-            })
-            .await?;
-        if conflict {
-            return Err(Outcome::Fenced.into());
-        }
-        Ok(())
+    /// Compare a supplied decision with this generation's installation or
+    /// retirement. Without either, there is no agreement to report.
+    pub async fn compare_installation(
+        &self,
+        proof: Signed<Installed>,
+    ) -> Result<Signed<Installed>> {
+        self.check_installation(proof)
+            .await?
+            .ok_or(Outcome::NotFound.into())
     }
+
+    /// A first adoption has no local installation yet. Preserve any conflict
+    /// in its own transaction before attempting to adopt the package.
+    pub(super) async fn check_installation(
+        &self,
+        proof: Signed<Installed>,
+    ) -> Result<Option<Signed<Installed>>> {
+        self.run_changed(move |ctx| {
+            let decision = Installed::verify(&proof).map_err(super::refused)?;
+            let space = decision.space;
+            if let Some(retirement) = ctx.tx.get::<Signed<Retirement>>(RETIRED, &id(decision)?)? {
+                contradict(ctx, Prior::Retired(retirement), proof)?;
+                return Ok(Err(Outcome::Fenced.into()));
+            }
+            for local in installations(ctx.tx, space)? {
+                let prior = &local.proof.statement.0;
+                if prior.generation != decision.generation {
+                    continue;
+                }
+                if !local.eligible.contains(&decision.new_broker) {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                if prior != decision {
+                    contradict(ctx, Prior::Installed(local.proof), proof)?;
+                    return Ok(Err(Outcome::Fenced.into()));
+                }
+                return Ok(Ok(Some(local.proof)));
+            }
+            Ok(Ok(None))
+        })
+        .await?
+    }
+
     /// A conflict or longer history may have made the ballot unusable.
     /// Its signer can still ask the candidate to exclude it.
     pub async fn retire_vote(&self, space: SpaceId) -> Result<Signed<RetireVote>> {
@@ -175,11 +266,9 @@ impl Endpoint {
         if self
             .run_changed(move |ctx| {
                 let space = check.statement.decision.space;
-                for (key, proof) in installations(ctx.tx, space)? {
-                    if key == check.statement.server
-                        && proof.statement.0 == check.statement.decision
-                    {
-                        contradict(ctx, space, &(&check, &proof))?;
+                for local in installations(ctx.tx, space)? {
+                    if local.proof.statement.0 == check.statement.decision {
+                        contradict(ctx, Prior::Retired(check), local.proof)?;
                         return Ok(true);
                     }
                 }

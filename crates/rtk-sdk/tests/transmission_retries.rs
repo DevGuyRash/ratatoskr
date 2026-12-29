@@ -480,6 +480,7 @@ impl<T: rtk_proto::FrameTransport> rtk_proto::FrameTransport for Pause<T> {
 fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
     #[derive(serde::Serialize)]
     struct Move {
+        eligible: std::collections::BTreeSet<rtk_proto::BrokerId>,
         previous: rtk_crypto::VerifyingKey,
         successor: rtk_crypto::VerifyingKey,
         installed: rtk_proto::Signed<rtk_broker::succession::Installed>,
@@ -496,7 +497,7 @@ fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
         },
     };
     let installed = rtk_proto::Signed::sign(
-        rtk_broker::succession::Installed(statement, member.endpoint.now()),
+        rtk_broker::succession::Installed(statement, member.endpoint.now(), successor),
         &new.broker,
     )
     .unwrap();
@@ -506,6 +507,7 @@ fn pin_route(member: &Member, space: rtk_types::SpaceId, old: &Pki, new: &Pki) {
         rusqlite::params![
             space.as_bytes(),
             rtk_codec::to_vec(&vec![Move {
+                eligible: [rtk_proto::BrokerId::from_key(&successor)].into(),
                 previous: old.broker.verifying_key(),
                 successor,
                 installed

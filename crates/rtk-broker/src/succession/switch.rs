@@ -227,7 +227,10 @@ where
                 destination: cut.plan.destination,
                 generation: cut.plan.statement.generation,
                 at,
-                installed: Signed::sign(Installed(cut.plan.statement, at), &signing)?,
+                installed: Signed::sign(
+                    Installed(cut.plan.statement, at, signing.verifying_key()),
+                    &signing,
+                )?,
             };
             Signed::sign(receipt, &signing)
         })?

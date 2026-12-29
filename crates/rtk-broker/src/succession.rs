@@ -199,7 +199,7 @@ impl Continuity {
         match &self.prior {
             None if self.previous == self.plan.origin => {}
             Some(proof) if self.plan.brokers.contains(&previous) => {
-                let prior = &proof.verify(&self.previous)?.0;
+                let prior = Installed::verify(proof)?;
                 if prior.space != self.statement.space
                     || prior.new_broker != previous
                     || prior.generation >= self.statement.generation
@@ -381,7 +381,19 @@ pub struct Appointment {
 
 /// The successor acknowledges the exact statement only after applying it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Installed(pub SuccessionStatement, pub Timestamp);
+pub struct Installed(pub SuccessionStatement, pub Timestamp, pub VerifyingKey);
+
+impl Installed {
+    /// The other endpoint may have appointed a different eligible broker.
+    /// Authenticate the signed key against the broker ID before comparison.
+    pub fn verify(proof: &Signed<Self>) -> BrokerResult<&SuccessionStatement> {
+        let installed = proof.verify(&proof.statement.2)?;
+        if BrokerId::from_key(&installed.2) != installed.0.new_broker {
+            return Err(denied());
+        }
+        Ok(&installed.0)
+    }
+}
 impl Statement for Installed {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.succession.installed", KeyClass::Broker)
@@ -1764,7 +1776,12 @@ pub(crate) async fn proof<
     let signed = shared
         .journals
         .compute()
-        .submit(move || Signed::sign(Installed(statement, at), keys.signing()))?
+        .submit(move || {
+            Signed::sign(
+                Installed(statement, at, keys.verifying_key()),
+                keys.signing(),
+            )
+        })?
         .await??;
     Ok((appointment, signed))
 }

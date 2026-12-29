@@ -218,7 +218,9 @@ fn recorded(tx: &Tx<'_>, space: SpaceId) -> Result<Option<String>> {
 /// the space. Their presence alone suffices to withhold a pending route.
 pub(crate) fn has_broker_evidence(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(tx.any_with_prefix(kind::EQUIVOCATION, space.as_bytes())?
-        || tx.exists(crate::receive::MISDATED, space.as_bytes())?)
+        || tx.exists(crate::receive::MISDATED, space.as_bytes())?
+        || crate::succession::retirement::conflict(tx, space)?
+            .is_some_and(|fork| fork.response.is_some()))
 }
 
 /// Every further step, including one begun before the evidence arrived,
@@ -262,7 +264,7 @@ pub(crate) fn broker_proof(
 
 fn broker_fork(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
     let Some((left, right)) = broker_proof(ctx.tx, space)? else {
-        return Ok(None);
+        return crate::succession::retirement::conflict(ctx.tx, space);
     };
     if left.statement.seq == right.statement.seq {
         if left.statement.space != space {

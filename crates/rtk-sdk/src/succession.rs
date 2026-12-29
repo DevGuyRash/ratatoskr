@@ -31,6 +31,8 @@ const MOVES: &str = "succession-moves";
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Move {
+    // Later policy edits must not authorize a signer for an earlier generation.
+    pub eligible: std::collections::BTreeSet<rtk_proto::BrokerId>,
     pub previous: VerifyingKey,
     pub successor: VerifyingKey,
     pub installed: Signed<Installed>,
@@ -532,7 +534,7 @@ impl Endpoint {
         decision: Appointment,
         installed: Signed<Installed>,
     ) -> Result<()> {
-        self.compare_installation(installed.clone()).await?;
+        self.check_installation(installed.clone()).await?;
         self.run_changed(move |ctx| {
             let space = proposal.space;
             let mut moves = moves(ctx.tx, space)?;
@@ -547,7 +549,7 @@ impl Endpoint {
             proposal
                 .verify(&policy, &devices, &decision)
                 .map_err(refused)?;
-            if proof.0 != statement {
+            if proof.0 != statement || proof.2 != proposal.successor {
                 return Err(Outcome::Fenced.into());
             }
             retirement::remember(ctx.tx, decision.votes.iter())?;
@@ -583,6 +585,7 @@ impl Endpoint {
             }
             let previous = sequencer::key(ctx, space)?;
             moves.push(Move {
+                eligible: policy.succession.ok_or(Outcome::Fenced)?.brokers,
                 previous,
                 successor: proposal.successor,
                 installed,

@@ -2769,6 +2769,25 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         reopened.space_info(space).await.unwrap().state,
         rtk_sdk::SpaceState::Active
     );
+    // An unrelated server cannot stop the space. Two different eligible
+    // signers stop it without proving either one individually equivocated.
+    let peer = &b.member.endpoint;
+    for (seed, expected) in [
+        ([99; 32], rtk_sdk::SpaceState::Active),
+        (FOURTH, rtk_sdk::SpaceState::Contradicted),
+    ] {
+        let key = signer(&seed);
+        let mut other = earlier.statement.clone();
+        other.2 = key.verifying_key();
+        other.0.new_broker = rtk_proto::BrokerId::from_key(&other.2);
+        let proof = rtk_proto::Signed::sign(other, &key).unwrap();
+        assert!(peer.compare_installation(proof).await.is_err());
+        assert_eq!(peer.space_info(space).await.unwrap().state, expected);
+    }
+    let trouble = peer.trouble(space).await.unwrap();
+    let fork = trouble.contradiction.unwrap().0;
+    assert_eq!(fork.kind, "conflicting-succession");
+    assert!(fork.response.is_none());
     let mut conflicting = earlier.statement;
     conflicting.0.anchor.hash[0] ^= 1;
     let proof = rtk_proto::Signed::sign(conflicting, &signer(&THIRD)).unwrap();

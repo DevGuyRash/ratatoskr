@@ -237,7 +237,8 @@ async fn check_installation_conflict(
     );
     assert_eq!(
         status["contradiction"]["fault"]["broker"],
-        data_encoding::HEXLOWER.encode(rtk_proto::BrokerId::from_key(&key.verifying_key()).as_bytes()),
+        data_encoding::HEXLOWER
+            .encode(rtk_proto::BrokerId::from_key(&key.verifying_key()).as_bytes()),
         "{status}"
     );
     let stopped = recovery_step(person, json!({"step":"propose","space":space,"members":[]})).await;
@@ -1440,6 +1441,7 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     let proof = rtk_broker::succession::Installed(
         receipt.statement.decision,
         rtk_env::Clock::now(&rtk_env::SystemClock),
+        writer.verifying_key(),
     );
     check_installation_conflict(&mut a, space, proof, &writer).await;
 }

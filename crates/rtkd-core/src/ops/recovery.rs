@@ -70,9 +70,14 @@ async fn status(
 ) -> Result<SpaceRecoveryView> {
     let archive = endpoint.fresh_archive(space).await.map_err(fresh_error)?;
     let original = archive.as_ref().map_or(space, |a| a.plan.statement.space);
-    let trouble = endpoint.trouble(original).await.map_err(domain)?;
+    let inspected = if archive.as_ref().is_some_and(|a| !a.active) {
+        original
+    } else {
+        space
+    };
+    let trouble = endpoint.trouble(inspected).await.map_err(domain)?;
     let only_inviter = endpoint
-        .space_info(original)
+        .space_info(inspected)
         .await
         .map_err(domain)?
         .only_inviter;
@@ -203,9 +208,10 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, String) {
         Some(rtk_sdk::ForkResponse::BrokerSuccession {
             generation,
             checkpoint,
-            ..
+            broker,
         }) => (
             ForkFault::Broker {
+                broker: data_encoding::HEXLOWER.encode(rtk_proto::BrokerId::from_key(&broker).as_bytes()),
                 generation,
                 last_before: checkpoint,
             },
@@ -238,29 +244,22 @@ async fn recover(
     };
     match step {
         SpaceRecoverRequest::Decision { space, proof } => {
-            let local = endpoint.installation(space).await.map_err(fresh_error)?;
-            if let Some(text) = proof {
+            let local = if let Some(text) = proof {
                 let other: rtk_proto::Signed<rtk_broker::succession::Installed> =
                     parse(&text, "Give the signed decision from the other device.")?;
-                if other.statement.0.space != space
-                    || other.statement.0.generation != local.statement.0.generation
-                {
+                if other.statement.0.space != space {
                     return Err(Error::refused(
                         Outcome::Fenced,
-                        "Compare the same original space and generation.",
+                        "Compare decisions for the same original space.",
                     ));
                 }
                 endpoint
-                    .compare_installation(other.clone())
+                    .compare_installation(other)
                     .await
-                    .map_err(fresh_error)?;
-                if other.statement.0 != local.statement.0 {
-                    return Err(Error::refused(
-                        Outcome::Fenced,
-                        "The decisions name different servers. Keep both and alert the operator.",
-                    ));
-                }
-            }
+                    .map_err(fresh_error)?
+            } else {
+                endpoint.installation(space).await.map_err(fresh_error)?
+            };
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {

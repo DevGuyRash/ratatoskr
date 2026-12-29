@@ -439,7 +439,7 @@ pub(super) fn decision(ctx: &mut Ctx<'_>, receipt: &Signed<Receipt>) -> Result<(
     // Today's membership, consent and effective rights still apply.
     let plan = super::participant(ctx, &saved.certificate, Some(ready.at))?;
     if ready.installed.verify(&key)?
-        != &rtk_broker::succession::Installed(plan.statement.clone(), ready.at)
+        != &rtk_broker::succession::Installed(plan.statement.clone(), ready.at, key)
     {
         return Err(Outcome::Fenced.into());
     }
@@ -621,7 +621,7 @@ fn activate(
 
 impl Endpoint {
     pub async fn activate_fresh(&self, receipt: Signed<Receipt>) -> Result<SpaceId> {
-        self.compare_installation(receipt.statement.installed.clone())
+        self.check_installation(receipt.statement.installed.clone())
             .await?;
         let dest = self
             .run_changed(move |ctx| activate(ctx, receipt, None))
@@ -858,7 +858,7 @@ impl Endpoint {
         receipt: Signed<Receipt>,
         welcome: crate::Welcome,
     ) -> Result<SpaceId> {
-        self.compare_installation(receipt.statement.installed.clone())
+        self.check_installation(receipt.statement.installed.clone())
             .await?;
         let dest = self
             .run_changed(move |ctx| activate(ctx, receipt, Some(welcome)))
