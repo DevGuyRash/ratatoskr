@@ -117,6 +117,7 @@ where
         .await
         .unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
+    let control = alice.endpoint.sent_ref(id).await.unwrap();
     let mut sources = Vec::new();
     for text in ["archive erased canary", "archive surviving canary"] {
         let mut message = Compose::new(
@@ -156,6 +157,11 @@ where
         retention,
         custodians: vec![consent_a, consent_b],
     };
+    // A control names no ceiling although the space's ends it, so none is archived.
+    let mut with_control = plan.clone();
+    with_control.sources.push(control);
+    let refused = bob.endpoint.archive_system(with_control).await;
+    assert_eq!(refused.err().unwrap().outcome(), Outcome::PolicyDenied);
     let system = ObservedArchive {
         inner: bob.endpoint.archive_system(plan.clone()).await.unwrap(),
         permit: std::sync::Mutex::new(None),

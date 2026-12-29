@@ -582,7 +582,7 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
         .redeem_enrollment_link(link, *presentation)
         .await
         .unwrap();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     assert!(answer.is_none(), "its creator has not decided");
     alice.drive_pending_joins(&world.client).await.unwrap();
     let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
@@ -627,7 +627,7 @@ async fn an_enrollment_link_makes_one_principal_after_the_code_is_compared() {
     drop(device);
     let (store, config) = new(362);
     let device = Endpoint::open(store, config).await.unwrap();
-    let approval = device.enrollment_link_answer(link, &network).await.unwrap();
+    let approval = enrollment_answer(&device, link, &network).await;
     let Some(rtk_sdk::LinkAnswer::Approval(approval)) = approval else {
         panic!("the identity its creator made")
     };
@@ -703,7 +703,7 @@ async fn the_ticket_behind_a_link_is_not_redeemed_past_the_code() {
     let device = new_device(&world, 472).await;
     let (principal, seen) = redeem_enrollment(&world, &device, &url).await;
     let network = world.holder();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     assert!(answer.is_none());
     alice.drive_pending_joins(&world.client).await.unwrap();
     let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
@@ -1135,7 +1135,7 @@ async fn an_open_that_ends_late_does_not_undo_an_enrollment() {
         .redeem_enrollment_link(link, *presentation)
         .await
         .unwrap();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     assert!(answer.is_none());
     alice.drive_pending_joins(&world.client).await.unwrap();
     let authority = &world.pki.authority;
@@ -1158,7 +1158,7 @@ async fn an_open_that_ends_late_does_not_undo_an_enrollment() {
     drop(device);
     let (store, config) = start(442);
     let device = Endpoint::open(store, config).await.unwrap();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer else {
         panic!("the identity its creator made")
     };
@@ -1269,7 +1269,7 @@ async fn an_enrollment_whose_use_was_taken_is_finished_whatever_happens() {
 
         // The answer is there for the device that asked, also when it asks after the link's end.
         clock.advance(DurationMs::from_mins(45));
-        let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+        let answer = enrollment_answer(&device, link, &network).await;
         let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer else {
             panic!("{what}: the identity its creator made")
         };
@@ -1306,8 +1306,8 @@ async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
         let device = new_device_at(&world, seed, std::sync::Arc::new(own.clone())).await;
         let (principal, _) = redeem_enrollment(&world, &device, &url).await;
         let network = world.holder();
-        let answer = device.enrollment_link_answer(link, &network).await;
-        assert!(answer.unwrap().is_none());
+        let answer = enrollment_answer(&device, link, &network).await;
+        assert!(answer.is_none());
         alice.drive_pending_joins(&world.client).await.unwrap();
         if ahead {
             let taken = world.client.approved_enrollments(authority).await.unwrap();
@@ -1327,8 +1327,8 @@ async fn a_machine_whose_clock_is_off_is_enrolled_all_the_same() {
             .answer_enrollment(link, approval)
             .await
             .unwrap();
-        let answer = device.enrollment_link_answer(link, &network).await;
-        let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer.unwrap() else {
+        let answer = enrollment_answer(&device, link, &network).await;
+        let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer else {
             panic!("the identity its creator made")
         };
         // A clock that is behind has to reach the credential's date first.
@@ -1437,7 +1437,7 @@ async fn an_orgs_tickets_are_handed_over_one_link_each() {
         let opened = device.open_enrollment_link(&url, None, &network).await;
         assert_eq!(opened.unwrap().1.principal, Some(agent));
         let seen = device.redeem_org_enrollment_link(link).await.unwrap();
-        let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+        let answer = enrollment_answer(&device, link, &network).await;
         assert!(answer.is_none(), "the box alone opens no ticket");
         made.push((device, link, agent, n, seen.code));
     }
@@ -1453,8 +1453,8 @@ async fn an_orgs_tickets_are_handed_over_one_link_each() {
     let (first, link, ..) = &made[0];
     assert!(ticket_gone(first, *link, &network).await);
     let (second, link, agent, n, _) = &made[1];
-    let answer = second.enrollment_link_answer(*link, &network).await;
-    let Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) = answer.unwrap() else {
+    let answer = enrollment_answer(second, *link, &network).await;
+    let Some(rtk_sdk::LinkAnswer::OrgTicket(ticket, bearer)) = answer else {
         panic!("the org's ticket")
     };
     assert_eq!(ticket.principal, Some(*agent));
@@ -1477,7 +1477,7 @@ async fn a_revoked_enrollment_link_makes_nobody() {
         let device = new_device(&world, seed).await;
         let (principal, seen) = redeem_enrollment(&world, &device, &url).await;
         let network = world.holder();
-        let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+        let answer = enrollment_answer(&device, link, &network).await;
         assert!(answer.is_none());
         alice.drive_pending_joins(&world.client).await.unwrap();
         let waiting = alice.enrollment_link_redeemer(link).await.unwrap().unwrap();
@@ -1548,7 +1548,7 @@ async fn an_enrollment_link_does_not_return_with_its_creators_right() {
     let device = new_device(&world, 431).await;
     redeem_enrollment(&world, &device, &url).await;
     let network = world.holder();
-    let answer = device.enrollment_link_answer(link, &network).await.unwrap();
+    let answer = enrollment_answer(&device, link, &network).await;
     assert!(answer.is_none());
 
     let bob_client = connect(&world, &bob);
