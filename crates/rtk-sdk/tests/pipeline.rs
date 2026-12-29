@@ -25,21 +25,23 @@ use rtk_types::{
 async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     // Keep the source and raw derivatives at one sequenced time so the one-hour
     // retention class does not restart a source's lifetime (PRD §8.8).
-    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(Arc::new(clock.clone()));
     let broker = pki.sqlite_broker();
-    mismatched_header(pki, broker).await;
+    mismatched_header(pki, broker, clock).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mismatched_header_is_refused_on_postgresql() {
-    let pki = Pki::new(Arc::new(ManualClock::new(SystemClock.now())));
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(Arc::new(clock.clone()));
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    mismatched_header(pki, broker).await;
+    mismatched_header(pki, broker, clock).await;
 }
 
-async fn mismatched_header<P, J>(pki: Pki, broker: common::TestBroker<P, J>)
+async fn mismatched_header<P, J>(pki: Pki, broker: common::TestBroker<P, J>, clock: ManualClock)
 where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
@@ -314,6 +316,101 @@ where
     );
 
     timed.file_opening = Some(rtk_crypto::FileOpening::from_bytes([53; 32]));
+    // T-HON-4. The submission opens the declaration in the signed header,
+    // but the authenticated MLS plaintext changes exactly one field.
+    let declaration = timed.file_uses().unwrap();
+    let add_instruction = |raw: &RawDevice,
+                           send: &mut rtk_proto::SendMessage,
+                           body: &SealedBody| {
+        use rtk_proto::files::{FileInstruction, SequencerKey};
+        let secret = rtk_crypto::X25519Secret::generate(&mut rtk_crypto::OsRng);
+        let key = SequencerKey {
+            space,
+            broker: rtk_proto::BrokerId::from_key(&pki.broker.verifying_key()),
+            generation: Generation(1),
+            public: secret.public_key(),
+            starts: pki.now(),
+            expires: pki.now().saturating_add(DurationMs::from_days(1)),
+        };
+        // RawDevice signs via the MLS signer. Sign the exact attempt with
+        // that device and verify it as the sequencer before delivery.
+        let attempt = FileInstruction::seal(
+            &key,
+            &send.header,
+            &send.mls,
+            body.file_opening.as_ref().unwrap(),
+            &declaration,
+            pki.now(),
+            &rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device),
+        )
+        .unwrap();
+        send.file_instruction = Some(raw.signer.sign_statement(attempt.statement).unwrap());
+        let opened = FileInstruction::open(
+            send.file_instruction.as_ref(),
+            &key,
+            &secret,
+            &send.header,
+            &send.mls,
+            &raw.signer.verifying_key().unwrap(),
+            pki.now(),
+        )
+        .unwrap();
+        assert!(opened == declaration);
+    };
+    for salt in [94, 95] {
+        let request = RequestId::from_bytes([salt; 16]);
+        let header = PublicHeader {
+            request_id: request,
+            ancestry_digest: AncestryDigest::root(&space, &request),
+            idempotency_key: IdempotencyKey([salt; 16]),
+            file_commitment: timed.file_commitment().unwrap(),
+            ..header_template.clone()
+        };
+        let old = timed.attachments[0].expires_at;
+        if salt == 94 {
+            timed.attachments[0].sealed.ciphertext_hash[0] ^= 1;
+        } else {
+            timed.attachments[0].expires_at =
+                Some(pki.now().saturating_add(DurationMs::from_secs(59)));
+        }
+        let mut send = raw.seal(&pki, space, header, &timed);
+        add_instruction(&raw, &mut send, &timed);
+        timed.attachments[0].sealed.ciphertext_hash = declaration[0].ciphertext_hash;
+        timed.attachments[0].expires_at = old;
+        let accepted: rtk_proto::SendAccepted =
+            broker.sequence_raw(raw.device, send).await.open().unwrap();
+        let reference = accepted.annotation.statement.message_ref();
+        for member in [&alice, &bob] {
+            eventually(&member.endpoint, || async {
+                member.endpoint.space_info(space).await.unwrap().cursor >= reference.seq
+            })
+            .await;
+            assert_eq!(
+                member
+                    .endpoint
+                    .history_entry(reference)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                HistoryStatus::Denied(Outcome::HeaderMismatch)
+            );
+            assert!(member.endpoint.body(reference).await.is_err());
+            assert!(member.endpoint.dispatch(reference).await.is_err());
+            assert!(
+                member
+                    .endpoint
+                    .inbox_entry(reference)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            alice.endpoint.preservable(reference).await.unwrap(),
+            Some(bob.principal)
+        );
+    }
     // A timed opening with the right deadline can still prove a kind lie.
     // Quarantine stores the exact opening for the moderator.
     let request = RequestId::from_bytes([98; 16]);
@@ -333,7 +430,8 @@ where
             deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
         }),
     );
-    let send = raw.seal(&pki, space, header, &timed);
+    let mut send = raw.seal(&pki, space, header, &timed);
+    add_instruction(&raw, &mut send, &timed);
     timed.payload = original;
     let accepted: rtk_proto::SendAccepted =
         broker.sequence_raw(raw.device, send).await.open().unwrap();
@@ -416,7 +514,10 @@ where
         } else {
             rtk_proto::TrustFloor::External
         };
-        let send = raw.seal(&pki, space, header, &body);
+        let mut send = raw.seal(&pki, space, header, &body);
+        if salt == 47 {
+            add_instruction(&raw, &mut send, &body);
+        }
         let accepted: rtk_proto::SendAccepted =
             broker.sequence_raw(raw.device, send).await.open().unwrap();
         let reference = accepted.annotation.statement.message_ref();
@@ -728,7 +829,8 @@ where
             );
         }
     }
-    // §9.4: the moderator can verify the very mismatch refused at step 3.
+    // T-FRK-13. No preservation before the individual file end.
+    clock.advance(DurationMs::from_mins(1));
     alice
         .endpoint
         .verify_client_release(
@@ -739,7 +841,7 @@ where
         .await
         .unwrap();
     let plan = rtk_sdk::ReportPlan {
-        source: lie,
+        source: mismatch,
         preserve: false,
     };
     let system = alice.endpoint.report_system(plan.clone()).await.unwrap();
@@ -800,7 +902,8 @@ where
     .await;
     let report = bob.endpoint.read_report(reference).await.unwrap();
     let verified = report.items[0].verified.as_ref().unwrap();
-    assert_eq!(verified.entry.message, lie);
+    assert_eq!(verified.entry.message, mismatch);
+    assert!(verified.body.as_ref().unwrap().attachments[0].erased);
     assert_eq!(verified.sender_device, raw.device);
     assert_eq!(verified.entry.kind, Kind::Text);
     assert!(

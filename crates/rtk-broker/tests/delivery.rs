@@ -53,6 +53,7 @@ on_both! {
     file_repair_restored_upload => restored_upload;
     lost_second_use_never_supplies_authority => lost_second_use;
     later_holds_cover_withheld_bytes => held_restore;
+    repeat_restore_with_drafts_cards_and_a_returning_replica => mixed_restore;
     file_repair_stored_introductions => stored_introductions;
     file_repair_unbound_deadline => unbound_deadline;
     file_repair_replaced_file => replaced_file;
@@ -6003,8 +6004,16 @@ where
     let space = create_space(&mut a).await;
     let blob = upload_file(&mut a, space).await;
     let draft = upload_file(&mut a, space).await;
+    let cards = put_cards(
+        &mut a,
+        space,
+        owner.device,
+        now().saturating_add(DurationMs::from_days(1)),
+    )
+    .await;
+    let lost = upload_file(&mut a, space).await;
     let mut first = message(&owner, space, 0, &Spec::text(), b"anchor");
-    let key = attach(&mut a, &mut first, &[(blob, None)], now()).await;
+    let key = attach(&mut a, &mut first, &[(blob, None), (lost, None)], now()).await;
     let one = open_or_refusal::<SendAccepted>(&a.call(&first).await).unwrap();
     let through = one.annotation.statement.message_ref();
     let tail = send_text(&mut a, space, 0, b"removed tail").await;
@@ -6044,6 +6053,9 @@ where
         .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
         .join(data_encoding::HEXLOWER.encode(&draft));
     let apart = env.path("stale-replica");
+    let lost_path = draft_path.with_file_name(data_encoding::HEXLOWER.encode(&lost));
+    let absent = env.path("missing-use");
+    std::fs::rename(&lost_path, &absent).unwrap();
     std::fs::rename(&draft_path, &apart).unwrap();
     let transfer = if intact {
         let publication = next.publication(decision, now()).unwrap();
@@ -6069,13 +6081,26 @@ where
         .advance_generation(space, successor.generation, successor.holder)
         .await
         .unwrap();
+    let mut other = decision;
+    other.anchor[0] ^= 1;
+    assert!(
+        next.install(other, &old.verifying_key(), transfer.as_ref(), now())
+            .await
+            .is_err()
+    );
+    assert!(
+        next.install(decision, &new.verifying_key(), transfer.as_ref(), now())
+            .await
+            .is_err()
+    );
     let report = next
         .install(decision, &old.verifying_key(), transfer.as_ref(), now())
         .await
         .unwrap();
-    assert_eq!(report.withheld, if intact { 1 } else { 2 });
-    assert_eq!(report.missing, 1);
+    assert_eq!(report.withheld, if intact { 3 } else { 4 });
+    assert_eq!(report.missing, 2);
     std::fs::rename(&apart, &draft_path).unwrap();
+    std::fs::rename(&absent, &lost_path).unwrap();
     assert!(
         next.install(decision, &old.verifying_key(), transfer.as_ref(), now())
             .await
@@ -6088,17 +6113,21 @@ where
     let original = read_for(&mut b, through, blob).await;
     let later = read_for(&mut b, two.annotation.statement.message_ref(), blob).await;
     assert_eq!(refused(&b.call(&later).await), Outcome::NotFound);
-    assert_eq!(
-        refused(
-            &b.call(&BlobGet {
-                space,
-                blob: draft,
-                index: 0
-            })
-            .await
-        ),
-        Outcome::NotFound
-    );
+    let missing = read_for(&mut b, through, lost).await;
+    assert_eq!(refused(&b.call(&missing).await), Outcome::NotFound);
+    for blob in [cards, draft] {
+        assert_eq!(
+            refused(
+                &b.call(&BlobGet {
+                    space,
+                    blob,
+                    index: 0
+                })
+                .await
+            ),
+            Outcome::NotFound
+        );
+    }
     if intact {
         assert_eq!(
             open_or_refusal::<BlobChunk>(&b.call(&original).await).unwrap(),
@@ -6109,4 +6138,171 @@ where
     assert_eq!(refused(&b.call(&original).await), Outcome::NotFound);
     b.close().await;
     successor.stop().await;
+}
+
+// AT-RST-12/13. The storage replica contains more than the primary
+// snapshot, and is missing a whole directory the snapshot protected.
+async fn mixed_restore(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let owner = env.org.identity();
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let draft = upload_file(&mut a, space).await;
+    let cards = put_cards(
+        &mut a,
+        space,
+        owner.device,
+        clock.now().saturating_add(DurationMs::from_days(13)),
+    )
+    .await;
+    clock.advance(DurationMs::from_days(8));
+    let live = upload_file(&mut a, space).await;
+    let lost = upload_file(&mut a, space).await;
+    let mut send = message(&owner, space, 0, &Spec::text(), b"before the gap");
+    attach(&mut a, &mut send, &[(live, None)], clock.now()).await;
+    let first = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+    let mut shown = message(&owner, space, 0, &Spec::text(), b"lost directory");
+    attach(&mut a, &mut shown, &[(lost, None)], clock.now()).await;
+    let other = open_or_refusal::<SendAccepted>(&a.call(&shown).await).unwrap();
+    a.close().await;
+    broker.stop().await;
+    let backup = older_primary(&env).await;
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let extra = upload_file(&mut a, space).await;
+    let mut later = message(&owner, space, 0, &Spec::text(), b"after the backup");
+    attach(
+        &mut a,
+        &mut later,
+        &[(live, None), (extra, None)],
+        clock.now(),
+    )
+    .await;
+    let second = open_or_refusal::<SendAccepted>(&a.call(&later).await).unwrap();
+    open_or_refusal::<AuthorityAck>(&a.call(&burn_of(&owner, space, &first)).await).unwrap();
+    let floor = DurationMs::from_days(7);
+    open_or_refusal::<AuthorityAck>(&a.call_frame(floor_frame(&owner, space, floor)).await)
+        .unwrap();
+    let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+    policy.generation = Generation(3);
+    open_or_refusal::<AuthorityAck>(
+        &a.call_frame(envelope_frame(&owner, space, policy, Default::default()))
+            .await,
+    )
+    .unwrap();
+    a.close().await;
+    broker.stop().await;
+    clock.advance(DurationMs::from_days(3));
+    let due = clock.now().saturating_add(floor);
+    let root = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()));
+    let path = |id: [u8; 32]| root.join(data_encoding::HEXLOWER.encode(&id));
+    let stale = env.path("lost-directory");
+    std::fs::rename(path(lost), &stale).unwrap();
+    for retry in [false, true] {
+        let broker = counting::restore_files(&env, &backup, space, start())
+            .await
+            .unwrap();
+        assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+        assert_eq!(broker.report.files.withheld, 5);
+        assert_eq!(broker.report.files.missing, u64::from(!retry));
+        assert_eq!(broker.report.files.deferred_until, Some(due));
+        if !retry {
+            std::fs::rename(&stale, path(lost)).unwrap();
+        }
+        let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+        for (use_of, blob) in [
+            (&first, live),
+            (&second, live),
+            (&second, extra),
+            (&other, lost),
+        ] {
+            let read = read_for(&mut a, use_of.annotation.statement.message_ref(), blob).await;
+            assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
+        }
+        for blob in [draft, cards, extra] {
+            assert_eq!(
+                refused(
+                    &a.call(&BlobGet {
+                        space,
+                        blob,
+                        index: 0
+                    })
+                    .await
+                ),
+                Outcome::NotFound
+            );
+            assert_eq!(
+                refused(
+                    &a.call(&BlobSeal {
+                        space,
+                        blob,
+                        chunks: 1
+                    })
+                    .await
+                ),
+                Outcome::PolicyDenied
+            );
+        }
+        a.close().await;
+        broker.stop().await;
+    }
+    clock.set(due.checked_sub(DurationMs::from_millis(1)).unwrap());
+    let broker = env.start_with(&backup, env.seed, start(), None).await;
+    broker.stop().await;
+    let files = [live, lost, extra, cards, draft];
+    for blob in files {
+        assert!(path(blob).join("0").exists());
+    }
+    clock.set(due);
+    let broker = env.start_with(&backup, env.seed, start(), None).await;
+    for blob in files {
+        wait_for_sweep(&path(blob)).await;
+    }
+    broker.stop().await;
+}
+
+async fn put_cards(
+    client: &mut Client,
+    space: rtk_types::SpaceId,
+    invited: rtk_types::DeviceId,
+    until: rtk_types::Timestamp,
+) -> [u8; 32] {
+    let (chunks, file) =
+        rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"member cards").unwrap();
+    let blob = file.ciphertext_hash;
+    let cards = Some(rtk_broker::blob::CardPackage {
+        devices: [invited].into(),
+        until,
+    });
+    open_or_refusal::<Accepted>(
+        &client
+            .call(&BlobPut {
+                space,
+                blob,
+                index: 0,
+                chunk: chunks[0].clone(),
+                cards,
+            })
+            .await,
+    )
+    .unwrap();
+    open_or_refusal::<Accepted>(
+        &client
+            .call(&BlobSeal {
+                space,
+                blob,
+                chunks: 1,
+            })
+            .await,
+    )
+    .unwrap();
+    blob
 }
