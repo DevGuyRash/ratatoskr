@@ -527,14 +527,17 @@ fn send(
     Ok(Some(id))
 }
 
-/// Whether this device may take `payload` out of its space, asked before anything of it is sent:
-/// not once its maker said that it is over, and not where it could not be kept up.
+/// Whether the maker has already ended this exact projected gift.
+pub(crate) fn ended(ctx: &Ctx<'_>, payload: &SecretPayload) -> Result<bool> {
+    let last = ctx
+        .tx
+        .get::<Signed<Proof>>(LAST, &Proof::subject(payload)?)?;
+    Ok(last.is_some_and(|proof| proof.statement.end.is_some()))
+}
+
+/// Whether this device has room to carry this gift out of its space.
 pub(crate) fn may_carry(ctx: &Ctx<'_>, gift: SecretGift, payload: &SecretPayload) -> Result<()> {
     let subject = Proof::subject(payload)?;
-    let last = ctx.tx.get::<Signed<Proof>>(LAST, &subject)?;
-    if last.is_some_and(|proof| proof.statement.end.is_some()) {
-        return Err(Outcome::SecretUseDenied { reason: None }.into());
-    }
     let others = carried(ctx)?.remove(&(gift.space, gift.device));
     let mut subjects = others.map(|load| load.subjects).unwrap_or_default();
     subjects.insert(subject);

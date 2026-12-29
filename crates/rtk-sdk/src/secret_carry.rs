@@ -154,10 +154,10 @@ fn carried(
         a.creator,
         a.device,
     )?)?;
+    let projected = crate::secret_proof::project(payload)?;
+    if crate::secret_proof::ended(ctx, &projected)? {
+        return Err(Outcome::SecretUseDenied { reason: None }.into());
+    }
     crate::secret_standing::require(ctx, &root.gift)?;
-    Ok((
-        root.gift,
-        crate::secret_proof::project(payload)?,
-        held.header.statement.burn_class,
-    ))
+    Ok((root.gift, projected, held.header.statement.burn_class))
 }
