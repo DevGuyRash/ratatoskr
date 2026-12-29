@@ -285,11 +285,16 @@ fn renewal_due(ctx: &Ctx<'_>, space: SpaceId, carrier: &Carrier) -> Result<bool>
         None => true,
     })
 }
-fn carriers(ctx: &Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<(SpaceId, DeviceId, Carrier)>> {
-    let prefix = only.as_ref().map_or(&[][..], |space| space.as_bytes());
-    ctx.tx
-        .scan::<(SpaceId, DeviceId, Carrier)>(CARRIER, prefix)
-        .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
+/// Every carrier this device can read about. An unreadable one holds back no word to the others.
+fn carriers(ctx: &mut Ctx<'_>, only: Option<SpaceId>) -> Result<Vec<(SpaceId, DeviceId, Carrier)>> {
+    let mut all = Vec::new();
+    ctx.recover_records(CARRIER, |ctx, key| {
+        if only.is_none_or(|space| key.starts_with(space.as_bytes())) {
+            all.extend(ctx.tx.get(CARRIER, key)?);
+        }
+        Ok(())
+    })?;
+    Ok(all)
 }
 fn carrier_key(space: SpaceId, via: DeviceId) -> Vec<u8> {
     joined(space.as_bytes(), via.as_bytes())
@@ -416,7 +421,7 @@ fn renew_for(
 }
 
 /// Whether a carrier waits only because this maker has not read its space's feed and log lately.
-pub(crate) fn waits_for_read(ctx: &Ctx<'_>) -> Result<bool> {
+pub(crate) fn waits_for_read(ctx: &mut Ctx<'_>) -> Result<bool> {
     for (space, _, carrier) in carriers(ctx, None)? {
         if renewal_due(ctx, space, &carrier)?
             && matches!(read_for(ctx, space, &carrier)?, Read::Old)
@@ -444,10 +449,9 @@ fn carrying(
         subjects.extend(ours.filter(|one| said.contains(one)));
     }
     let key = carrier_key(space, via);
-    let old = ctx
-        .tx
-        .get::<(SpaceId, DeviceId, Carrier)>(CARRIER, &key)?
-        .map(|(_, _, old)| old);
+    let old = ctx.tx.get::<(SpaceId, DeviceId, Carrier)>(CARRIER, &key);
+    // One that cannot be read is written anew here.
+    let old = old.ok().flatten().map(|(_, _, old)| old);
     let had = |one: &Subject| old.as_ref().is_some_and(|old| old.subjects.contains(one));
     let subjects: BTreeSet<_> = subjects.into_iter().take(MOST_CARRIED).collect();
     if subjects.is_empty() {
@@ -543,7 +547,11 @@ pub(crate) fn ended(ctx: &Ctx<'_>, payload: &SecretPayload) -> Result<bool> {
 }
 
 /// Whether this device has room to carry this gift out of its space.
-pub(crate) fn may_carry(ctx: &Ctx<'_>, gift: SecretGift, payload: &SecretPayload) -> Result<()> {
+pub(crate) fn may_carry(
+    ctx: &mut Ctx<'_>,
+    gift: SecretGift,
+    payload: &SecretPayload,
+) -> Result<()> {
     let subject = Proof::subject(payload)?;
     let others = carried(ctx)?.remove(&(gift.space, gift.device));
     let mut subjects = others.map(|load| load.subjects).unwrap_or_default();
@@ -602,18 +610,20 @@ struct Load {
     /// Whether the maker's last word on one of them runs out.
     low: bool,
 }
-fn carried(ctx: &Ctx<'_>) -> Result<BTreeMap<(SpaceId, DeviceId), Load>> {
+fn carried(ctx: &mut Ctx<'_>) -> Result<BTreeMap<(SpaceId, DeviceId), Load>> {
     let mut all = BTreeMap::new();
-    for (key, route) in ctx.tx.scan::<Route>(ROUTE, &[])? {
+    ctx.recover_records(ROUTE, |ctx, key| {
+        let Some(route) = ctx.tx.get::<Route>(ROUTE, key)? else {
+            return Ok(());
+        };
         let gone = crate::space::find(ctx.tx, route.space)?
             .is_none_or(|there| matches!(there.state, SpaceState::Removed | SpaceState::Closed));
         if gone || route.gift.expires <= ctx.now {
-            ctx.tx.delete(ROUTE, &key)?;
-            continue;
+            return ctx.tx.delete(ROUTE, key);
         }
         let last = ctx.tx.get::<Signed<Proof>>(LAST, &route.subject)?;
         if last.as_ref().is_some_and(|p| p.statement.end.is_some()) {
-            continue;
+            return Ok(());
         }
         let load = all
             .entry((route.gift.space, route.gift.device))
@@ -624,7 +634,8 @@ fn carried(ctx: &Ctx<'_>) -> Result<BTreeMap<(SpaceId, DeviceId), Load>> {
             });
         load.subjects.insert(route.subject);
         load.low |= last.is_none_or(|p| !within(ctx, p.statement.as_of, LOW));
-    }
+        Ok(())
+    })?;
     Ok(all)
 }
 
@@ -699,7 +710,7 @@ pub(crate) fn ends(ctx: &mut Ctx<'_>, own: Option<SpaceId>) -> Result<Vec<Outbox
 fn speak(ctx: &mut Ctx<'_>) -> Result<Vec<OutboxId>> {
     let mut sent = ends(ctx, None)?;
     sent.extend(apart(ctx, tell_makers)?.unwrap_or_default());
-    for (space, via, carrier) in apart(ctx, |ctx| carriers(ctx, None))?.unwrap_or_default() {
+    for (space, via, carrier) in carriers(ctx, None)? {
         let words = apart(ctx, |ctx| renew_for(ctx, (space, via), carrier))?;
         sent.extend(words.unwrap_or_default());
     }
