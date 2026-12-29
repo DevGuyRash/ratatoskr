@@ -919,6 +919,41 @@ enum Gate {
 pub(crate) const CYCLES: &str = "wake-cycles";
 const LOCAL_CHARGES: &str = "wake-local-charges";
 
+pub(crate) fn device_cycles(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    me: PrincipalId,
+) -> Result<rtk_wake::WakeCycleDetector> {
+    let mut cycles: rtk_wake::WakeCycleDetector =
+        ctx.tx.get(CYCLES, space.as_bytes())?.unwrap_or_default();
+    let released = cycles.release_quiet_peers(ctx.now, me);
+    if !released.is_empty() && ctx.preview.is_none() {
+        ctx.tx.put(CYCLES, space.as_bytes(), &cycles)?;
+        for peer in released {
+            tracing::info!(%space, %me, %peer, "device wake loop quarantine ended after quiet");
+        }
+    }
+    Ok(cycles)
+}
+
+pub(crate) fn observe_wake(
+    cycles: &mut rtk_wake::WakeCycleDetector,
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    sender: PrincipalId,
+    recipient: PrincipalId,
+) -> Result<bool> {
+    let stopped = cycles.is_quarantined(sender) && cycles.is_quarantined(recipient);
+    let looped = matches!(
+        cycles.record_edge(ctx.now, sender, recipient)?,
+        rtk_wake::CycleDecision::Quarantine(_)
+    );
+    if looped && !stopped && ctx.preview.is_none() {
+        tracing::warn!(%space, %sender, %recipient, "device wake loop quarantine began");
+    }
+    Ok(looped)
+}
+
 pub(crate) fn budgets(tx: &Tx<'_>, limits: WakeLimits) -> Result<rtk_wake::WakeBudgetLedger> {
     let history: rtk_wake::WakeHistory = tx
         .get(kind::SINGLETON, LOCAL_CHARGES.as_bytes())?
@@ -1316,10 +1351,18 @@ fn gate(
     let granted = joined
         .as_ref()
         .map_or(annotation.wake_granted, |join| join.statement.level);
-    let mut cycles: rtk_wake::WakeCycleDetector = ctx
-        .tx
-        .get(CYCLES, message.space.as_bytes())?
-        .unwrap_or_default();
+    let mut cycles = device_cycles(ctx, message.space, me)?;
+    // A fresh attempt between the stopped participants breaks the silence.
+    // A read, retry or wake from somebody else cannot keep this pair stopped.
+    if !reuse
+        && asked != WakeLevel::None
+        && granted != WakeLevel::None
+        && cycles.is_quarantined(entry.sender)
+        && cycles.is_quarantined(me)
+    {
+        observe_wake(&mut cycles, ctx, message.space, entry.sender, me)?;
+        ctx.tx.put(CYCLES, message.space.as_bytes(), &cycles)?;
+    }
     let dispatch = rtk_wake::dispatch_inbox(&DispatchInput {
         message_id: validated.digest(),
         request: &request,
@@ -1373,10 +1416,7 @@ fn gate(
         {
             level = WakeLevel::None;
         } else {
-            looped = matches!(
-                cycles.record_edge(ctx.now, entry.sender, me)?,
-                rtk_wake::CycleDecision::Quarantine(_)
-            );
+            looped = observe_wake(&mut cycles, ctx, message.space, entry.sender, me)?;
             ctx.tx.put(CYCLES, message.space.as_bytes(), &cycles)?;
             if looped {
                 level = WakeLevel::None;

@@ -204,3 +204,22 @@ fn authenticated_hops_and_derived_reply_depth_are_bounded() {
         Err(WakeError::ReplyDepthLimit)
     );
 }
+
+#[test]
+fn device_quiet_time_is_pair_specific_and_includes_either_direction() {
+    let mut cycles = WakeCycleDetector::new(DurationMs::from_millis(10), 8, 1);
+    for peer in [p(2), p(3)] {
+        cycles.record_edge(t(1), p(1), peer).unwrap();
+        cycles.record_edge(t(1), peer, p(1)).unwrap();
+    }
+    cycles.record_edge(t(9), p(1), p(2)).unwrap();
+    cycles.record_edge(t(10), p(4), p(1)).unwrap();
+    assert_eq!(cycles.release_quiet_peers(t(11), p(1)), [p(3)]);
+    assert!(cycles.is_quarantined(p(1)));
+    assert_eq!(cycles.release_quiet_peers(t(19), p(1)), [p(2)]);
+    assert!(!cycles.is_quarantined(p(1)));
+    assert_eq!(
+        cycles.record_edge(t(19), p(2), p(1)),
+        Ok(CycleDecision::Allowed)
+    );
+}

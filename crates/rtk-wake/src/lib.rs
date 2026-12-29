@@ -1509,6 +1509,36 @@ impl WakeCycleDetector {
         self.quarantined.contains(&principal)
     }
 
+    /// A device sees only edges to and from its own principal. A pair stays
+    /// stopped until both directions have been quiet for the detection window.
+    /// Broker graphs can have longer paths and use their own release policy.
+    pub fn release_quiet_peers(&mut self, now: Timestamp, me: PrincipalId) -> Vec<PrincipalId> {
+        let mut released = Vec::new();
+        self.quarantined.retain(|&peer| {
+            let recent = |from, to| {
+                self.edges
+                    .get(&from)
+                    .and_then(|edges| edges.get(&to))
+                    .is_some_and(|&(at, _)| at <= now && now.saturating_since(at) < self.window)
+            };
+            if peer == me || recent(me, peer) || recent(peer, me) {
+                return true;
+            }
+            released.push(peer);
+            false
+        });
+        if self.quarantined.len() == 1 {
+            self.quarantined.remove(&me);
+        }
+        for peer in &released {
+            self.edges.remove(peer);
+            if let Some(outgoing) = self.edges.get_mut(&me) {
+                outgoing.remove(peer);
+            }
+        }
+        released
+    }
+
     /// An operator can release a participant after handling the loop; incident edges are cleared
     /// so that old observations cannot immediately quarantine it again.
     pub fn release(&mut self, principal: PrincipalId) {

@@ -907,12 +907,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if compose.wake != WakeLevel::None {
         // This device's own wakes are edges of any wake cycle it is part of (§11.5).
         let me = ctx.principal()?;
-        let mut cycles: rtk_wake::WakeCycleDetector = ctx
-            .tx
-            .get(crate::dispatch::CYCLES, compose.space.as_bytes())?
-            .unwrap_or_default();
+        let mut cycles = crate::dispatch::device_cycles(ctx, compose.space, me)?;
         for target in &compose.wake_targets {
-            let _ = cycles.record_edge(ctx.now, me, *target);
+            let _ = crate::dispatch::observe_wake(&mut cycles, ctx, compose.space, me, *target);
         }
         ctx.tx
             .put(crate::dispatch::CYCLES, compose.space.as_bytes(), &cycles)?;
