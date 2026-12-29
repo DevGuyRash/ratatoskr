@@ -40540,7 +40540,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.bridge.attach/4"
+                          "const": "cli.json.bridge.attach/5"
                         }
                       }
                     }
@@ -40565,9 +40565,10 @@
         },
         "summary": "Attach a declared bridge; this never grants author opt-in.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.bridge.attach/4",
+        "x-rtk-json-capability": "cli.json.bridge.attach/5",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
@@ -42215,7 +42216,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.burn/5"
+                          "const": "cli.json.burn/6"
                         }
                       }
                     }
@@ -42240,9 +42241,10 @@
         },
         "summary": "Request an authorized burn without asserting third-party deletion.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.burn/5",
+        "x-rtk-json-capability": "cli.json.burn/6",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "budget-denied",
           "budget-unboundable",
           "burn-conflicts-acceptance-contract",
@@ -53803,7 +53805,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.floor/2"
+                          "const": "cli.json.floor/3"
                         }
                       }
                     }
@@ -53828,9 +53830,10 @@
         },
         "summary": "Request, grant or yield the broker-enforced rotating send right.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.floor/2",
+        "x-rtk-json-capability": "cli.json.floor/3",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "budget-denied",
           "budget-unboundable",
           "burn-conflicts-acceptance-contract",
@@ -58590,7 +58593,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.link.create/7"
+                          "const": "cli.json.link.create/8"
                         }
                       }
                     }
@@ -58615,9 +58618,10 @@
         },
         "summary": "Create a declared link with an explicit level, verb and expiry.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.link.create/7",
+        "x-rtk-json-capability": "cli.json.link.create/8",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "burn-conflicts-retention-floor",
           "capability-absent",
           "capability-withdrawn",
@@ -61060,7 +61064,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.moderate/1"
+                          "const": "cli.json.message.moderate/2"
                         }
                       }
                     }
@@ -61085,9 +61089,10 @@
         },
         "summary": "As a moderator the broker's operator named, hide a post of a transparent space from its search and feed, or show it again.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.moderate/1",
+        "x-rtk-json-capability": "cli.json.message.moderate/2",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "capability-absent",
           "capability-withdrawn",
           "cas-conflict",
@@ -61209,7 +61214,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.read/8"
+                          "const": "cli.json.message.read/9"
                         }
                       }
                     }
@@ -61234,9 +61239,10 @@
         },
         "summary": "Read authorized message content after burn gates. For a view-once or after-n-reads message this takes one of its views; acknowledge it with ack.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.read/8",
+        "x-rtk-json-capability": "cli.json.message.read/9",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
@@ -62340,7 +62346,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.notify.add/3"
+                          "const": "cli.json.notify.add/4"
                         }
                       }
                     }
@@ -62365,9 +62371,10 @@
         },
         "summary": "Register the caller's fixed-schema platform notifications.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.notify.add/3",
+        "x-rtk-json-capability": "cli.json.notify.add/4",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",
@@ -63349,7 +63356,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste/9"
+                          "const": "cli.json.paste/10"
                         }
                       }
                     }
@@ -63374,9 +63381,10 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste/9",
+        "x-rtk-json-capability": "cli.json.paste/10",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "burn-conflicts-retention-floor",
           "capability-absent",
           "capability-withdrawn",
@@ -64007,7 +64015,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.quorum.arrange/3"
+                          "const": "cli.json.quorum.arrange/4"
                         }
                       }
                     }
@@ -64032,9 +64040,10 @@
         },
         "summary": "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; set private to evaluate on this endpoint alone. Otherwise the broker learns the condition.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.quorum.arrange/3",
+        "x-rtk-json-capability": "cli.json.quorum.arrange/4",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "budget-denied",
           "budget-unboundable",
           "burn-conflicts-acceptance-contract",
@@ -67396,7 +67405,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.request.force-close/2"
+                          "const": "cli.json.request.force-close/3"
                         }
                       }
                     }
@@ -67421,9 +67430,10 @@
         },
         "summary": "Force-close under operator authority, recording unfinished cleanup and unknown effects.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.request.force-close/2",
+        "x-rtk-json-capability": "cli.json.request.force-close/3",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "budget-denied",
           "budget-unboundable",
           "burn-conflicts-acceptance-contract",
@@ -78426,7 +78436,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.webhook.register/7"
+                          "const": "cli.json.webhook.register/8"
                         }
                       }
                     }
@@ -78451,9 +78461,10 @@
         },
         "summary": "Register a webhook with its origin, effect stance and approval.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.webhook.register/7",
+        "x-rtk-json-capability": "cli.json.webhook.register/8",
         "x-rtk-outcome-families": [
           "bound-violated",
+          "broker-record-regressed",
           "burned-before-delivery",
           "capability-absent",
           "capability-withdrawn",

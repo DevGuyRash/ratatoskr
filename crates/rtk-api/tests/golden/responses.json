@@ -360,7 +360,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.bridge.attach/4"
+    "schema": "cli.json.bridge.attach/5"
   },
   "bridge.confirm": {
     "operation": "bridge.confirm",
@@ -518,7 +518,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.burn/5"
+    "schema": "cli.json.burn/6"
   },
   "call.end": {
     "operation": "call.end",
@@ -8336,7 +8336,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.link.create/7"
+    "schema": "cli.json.link.create/8"
   },
   "link.get": {
     "operation": "link.get",
@@ -8727,7 +8727,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.read/8"
+    "schema": "cli.json.message.read/9"
   },
   "message.search": {
     "operation": "message.search",
@@ -8936,7 +8936,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.notify.add/3"
+    "schema": "cli.json.notify.add/4"
   },
   "notify.list": {
     "operation": "notify.list",
@@ -9036,7 +9036,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.paste/9"
+    "schema": "cli.json.paste/10"
   },
   "preflight": {
     "operation": "preflight",
@@ -9221,7 +9221,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.quorum.arrange/3"
+    "schema": "cli.json.quorum.arrange/4"
   },
   "quorum.list": {
     "operation": "quorum.list",
@@ -10800,7 +10800,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.webhook.register/7"
+    "schema": "cli.json.webhook.register/8"
   },
   "webhook.remove": {
     "operation": "webhook.remove",
@@ -11139,7 +11139,7 @@
       "result": {},
       "status": "completed"
     },
-    "schema": "cli.json.message.moderate/1"
+    "schema": "cli.json.message.moderate/2"
   },
   "security.answer": {
     "operation": "security.answer",

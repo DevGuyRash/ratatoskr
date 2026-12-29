@@ -2651,7 +2651,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.quorum.arrange/3:request",
+      "$id": "urn:ratatoskr:cli.json.quorum.arrange/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send a message that wakes its targets once enough members have acted.",
@@ -9201,7 +9201,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.read/8:request",
+      "$id": "urn:ratatoskr:cli.json.message.read/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -9746,7 +9746,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.moderate/1:request",
+      "$id": "urn:ratatoskr:cli.json.message.moderate/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Hide a post of a transparent space from the broker's search and feed, or show it again, as a\nmoderator the broker's operator named (PRD §13.1). A member who holds `burn` removes a post\neverywhere with `burn` instead.",
@@ -10736,7 +10736,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.force-close/2:request",
+      "$id": "urn:ratatoskr:cli.json.request.force-close/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -11289,7 +11289,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.floor/2:request",
+      "$id": "urn:ratatoskr:cli.json.floor/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -22890,7 +22890,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.create/7:request",
+      "$id": "urn:ratatoskr:cli.json.link.create/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an authorized link; secrets and generated credentials are delivered separately.",
@@ -23750,7 +23750,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.paste/9:request",
+      "$id": "urn:ratatoskr:cli.json.paste/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "An authenticated paste built from a transient space and snapshot link.",
@@ -27215,7 +27215,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.register/7:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.register/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -27826,7 +27826,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.attach/4:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.attach/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Attach a declared bridge; authors still need their own opt-in.",
@@ -28551,7 +28551,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.add/3:request",
+      "$id": "urn:ratatoskr:cli.json.notify.add/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.",
@@ -31236,7 +31236,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.burn/5:request",
+      "$id": "urn:ratatoskr:cli.json.burn/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
