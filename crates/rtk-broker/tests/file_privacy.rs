@@ -221,7 +221,6 @@ async fn route(env: Env, logs: Capture) {
         b"encrypted projection",
         |h| {
             h.retention_class = rtk_types::RetentionClass::new(floor, None).unwrap();
-            h.burn_class.hide_until_floor = true;
         },
     );
     let mut send = message_with(header, space, 1, b"encrypted projection");
@@ -275,16 +274,25 @@ async fn route(env: Env, logs: Capture) {
         rtk_crypto::open_attachment(&file.key, blob, &[chunk.chunk]).unwrap(),
         b"sealed copy"
     );
-    let request = Signed::sign(
-        BurnRequest {
+    let burn = || {
+        let request = BurnRequest {
             target,
             requester: alice_id.device,
-            requested_at: now(),
-        },
-        &alice_id.key,
-    )
-    .unwrap();
-    open_or_refusal::<AuthorityAck>(&alice.call(&BurnSubmit { request }).await).unwrap();
+            requested_at: clock.now(),
+        };
+        BurnSubmit {
+            request: Signed::sign(request, &alice_id.key).unwrap(),
+        }
+    };
+    let accepted_at = accepted.annotation.statement.delivered_at;
+    clock.set(accepted_at.saturating_add(rtk_types::DurationMs::from_millis(59_999)));
+    assert_eq!(
+        refused(&alice.call(&burn()).await),
+        rtk_types::Outcome::BurnConflictsRetentionFloor
+    );
+    open_or_refusal::<BlobChunk>(&alice.call(&read).await).unwrap();
+    clock.set(accepted_at.saturating_add(floor));
+    open_or_refusal::<AuthorityAck>(&alice.call(&burn()).await).unwrap();
     assert_eq!(
         refused(&alice.call(&read).await),
         rtk_types::Outcome::NotFound
@@ -298,13 +306,6 @@ async fn route(env: Env, logs: Capture) {
         .join(data_encoding::HEXLOWER.encode(&blob));
     assert!(stored.join("0").exists());
     q.stop().await;
-    let accepted_at = accepted.annotation.statement.delivered_at;
-    clock.set(accepted_at.saturating_add(rtk_types::DurationMs::from_millis(59_999)));
-    let q = q_site.start(&env, vec![r_at_q.clone()], options()).await;
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    assert!(stored.join("0").exists());
-    q.stop().await;
-    clock.set(accepted_at.saturating_add(floor));
     let q = q_site.start(&env, vec![r_at_q.clone()], options()).await;
     tokio::time::timeout(WAIT, async {
         while stored.exists() {

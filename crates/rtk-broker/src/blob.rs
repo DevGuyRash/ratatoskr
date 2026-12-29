@@ -316,18 +316,12 @@ async fn deadline(dir: &Path) -> BrokerResult<(Option<Timestamp>, bool)> {
 // Until acceptance (including after rollback past the send), the upload
 // time replaces the send time. Pass the timer through policy history so
 // a later hold cannot revive an already ended draft (§8.3).
-async fn upload_lifetime(
-    dir: &Path,
+fn upload_lifetime(
+    uploaded: Timestamp,
     changes: &AttachmentFloors,
     original: Option<Timestamp>,
     introduction: bool,
 ) -> BrokerResult<(Timestamp, Timestamp)> {
-    let uploaded = read_optional(&dir.join(UPLOADED))
-        .await?
-        .as_deref()
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default();
     Ok(if introduction {
         changes.introduction_lifetime(uploaded, original.ok_or_else(BrokerError::not_found)?)
     } else {
@@ -338,6 +332,23 @@ async fn upload_lifetime(
             Some(original.unwrap_or(end).min(end)),
         )
     })
+}
+
+/// What the volume says about an upload. Its time never changes and its end only moves closer, so
+/// this is read before taking any lock: a slow volume holds up nobody who uploads or sends.
+pub(crate) struct Upload {
+    start: Timestamp,
+    end: Option<Timestamp>,
+    introduction: bool,
+}
+
+async fn uploaded(dir: &Path) -> BrokerResult<Timestamp> {
+    Ok(read_optional(&dir.join(UPLOADED))
+        .await?
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default())
 }
 
 fn directory_id<const N: usize>(path: &Path) -> Option<[u8; N]> {
@@ -426,6 +437,16 @@ impl BlobStore {
 
     fn path(&self, space: SpaceId, blob: &BlobName) -> PathBuf {
         self.dir.join(hex(space.as_bytes())).join(hex(blob))
+    }
+
+    pub(crate) async fn upload(&self, space: SpaceId, blob: &BlobName) -> BrokerResult<Upload> {
+        let dir = self.path(space, blob);
+        let (end, introduction) = deadline(&dir).await?;
+        Ok(Upload {
+            start: uploaded(&dir).await?,
+            end,
+            introduction,
+        })
     }
 
     async fn owner(&self, space: SpaceId, blob: &BlobName) -> BrokerResult<Option<DeviceId>> {
@@ -688,7 +709,8 @@ impl BlobStore {
                         .contains(&key.0)
                         || self.owner(space, blob).await? != Some(header.sender_device)
                         || !upload_open(&dir, sent).await?
-                        || upload_lifetime(&dir, &changes, original, false).await?.0 <= sent
+                        || upload_lifetime(uploaded(&dir).await?, &changes, original, false)?.0
+                            <= sent
                     {
                         return Err(denied());
                     }
@@ -754,11 +776,7 @@ impl BlobStore {
             .transpose()?
             .unwrap_or_default();
         let (original, introduction) = deadline(&dir).await?;
-        if upload_lifetime(&dir, &changes, original, introduction)
-            .await?
-            .0
-            <= now
-        {
+        if upload_lifetime(uploaded(&dir).await?, &changes, original, introduction)?.0 <= now {
             return Err(BrokerError::not_found());
         }
         self.chunk(get).await
@@ -897,6 +915,13 @@ impl BlobStore {
                         continue;
                     }
                 }
+                let upload = match self.upload(id, &hash).await {
+                    Ok(upload) => upload,
+                    Err(error) => {
+                        failure = Some(error);
+                        continue;
+                    }
+                };
                 let Ok(_guard) = deadlines.try_lock() else {
                     continue;
                 };
@@ -910,7 +935,7 @@ impl BlobStore {
                     space: id,
                     blob: hash,
                 };
-                if let Err(error) = self.remove(journals, &request, None, now).await {
+                if let Err(error) = self.remove(journals, &request, upload, None, now).await {
                     failure = Some(error);
                 }
             }
@@ -968,6 +993,7 @@ impl BlobStore {
         &self,
         journals: &crate::journal::Journals<P, J>,
         request: &BlobDelete,
+        upload: Upload,
         caller: Option<(DeviceId, bool)>,
         now: Timestamp,
     ) -> BrokerResult<()>
@@ -1006,8 +1032,6 @@ impl BlobStore {
             .unwrap_or_default();
         let key = binding_key(blob);
         let binding = tx.get_sequenced(StateTable::Registers, key).await?;
-        let dir = self.path(space, blob);
-        let (original, introduction) = deadline(&dir).await?;
         let (end, floor) = if let Some(bytes) = binding {
             let mut bound = self.binding(space, key, &bytes)?;
             let changed = bound.settle(&mut tx, &changes, now).await?;
@@ -1043,7 +1067,7 @@ impl BlobStore {
             let due = changes.recovery_end(start, until);
             (due, due)
         } else {
-            upload_lifetime(&dir, &changes, original, introduction).await?
+            upload_lifetime(upload.start, &changes, upload.end, upload.introduction)?
         };
         if caller.is_none() && end > now {
             return Ok(());
@@ -1076,7 +1100,7 @@ impl BlobStore {
         if now > end.saturating_add(rtk_types::DurationMs::from_days(1)) {
             tracing::warn!("file removal exceeded 24 hours");
         }
-        match tokio::fs::remove_dir_all(dir).await {
+        match tokio::fs::remove_dir_all(self.path(space, blob)).await {
             Ok(()) => (),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(io(error)),

@@ -3370,12 +3370,14 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
             let delete: crate::blob::BlobDelete = frame.open()?;
+            let upload = shared.blobs.upload(delete.space, &delete.blob).await?;
             let (_guard, rights) = file_access(shared, &caller, delete.space).await?;
             shared
                 .blobs
                 .remove(
                     &shared.journals,
                     &delete,
+                    upload,
                     Some((
                         caller.device,
                         crate::policy::holds(&rights, crate::policy::rights::BURN),

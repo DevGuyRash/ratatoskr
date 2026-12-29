@@ -5349,7 +5349,7 @@ async fn file_repair_seal_rechecks_the_upload_even_for_the_same_device() {
         .join("blobs")
         .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
         .join(data_encoding::HEXLOWER.encode(&blob));
-    // Stage a second real upload from this device in the same clock tick.
+    // Stage a second upload from this device in the same clock tick.
     // Swap it in at the filesystem boundary while the first read is open.
     let replacement = env.path("replacement");
     let put = BlobPut {
@@ -5360,17 +5360,17 @@ async fn file_repair_seal_rechecks_the_upload_even_for_the_same_device() {
         chunk: b"other".to_vec(),
     };
     open_or_refusal::<Accepted>(&a.call(&put).await).unwrap();
-    std::fs::rename(&dir, &replacement).unwrap();
-    open_or_refusal::<Accepted>(
-        &a.call(&BlobPut {
-            cards: None,
-            chunk: b"actual".to_vec(),
-            ..put
-        })
-        .await,
+    let chunk = dir.join("0");
+    std::fs::create_dir(&replacement).unwrap();
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), replacement.join(file.file_name())).unwrap();
+    }
+    std::fs::write(
+        replacement.join("owner"),
+        [&a.id.device.as_bytes()[..], &[7; 16]].concat(),
     )
     .unwrap();
-    let chunk = dir.join("0");
     std::fs::remove_file(&chunk).unwrap();
     assert!(
         std::process::Command::new("mkfifo")
@@ -5540,6 +5540,7 @@ async fn restore_gap(env: Env, shown: bool, hold: bool) {
     b.close().await;
     broker.stop().await;
     let backup = older_primary(&env).await;
+    let head = sender_head(space, &owner);
     let broker = env.start(start()).await;
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let mut send = message(&owner, space, 1, &Spec::text(), b"missing");
@@ -5635,6 +5636,7 @@ async fn restore_gap(env: Env, shown: bool, hold: bool) {
         policy_generation: Generation(3),
         ..Spec::text()
     };
+    rewind_sender(space, &owner, head);
     let mut reuse = message(&owner, space, 1, &spec, b"reuse");
     attach(&mut a, &mut reuse, &[(blob, None)], clock.now()).await;
     assert_eq!(refused(&a.call(&reuse).await), Outcome::PolicyDenied);
@@ -5792,7 +5794,12 @@ async fn file_repair_shared_journal_fences_delete_and_sweep() {
         refused(&b.call(&delete).await),
         Outcome::BurnConflictsRetentionFloor
     );
-    open_or_refusal::<BlobChunk>(&b.call(&get(timed)).await).unwrap();
+    // The hold keeps the bytes and gives nobody access to a draft that ended (§7.9).
+    assert_eq!(
+        open_or_refusal::<BlobChunk>(&b.call(&get(timed)).await).unwrap_err(),
+        Outcome::NotFound
+    );
+    assert!(path(timed).join("0").exists());
     b.close().await;
     clock.advance(DurationMs::from_hours(1));
     let mut b = Client::connect(files.addr, &env.ca, &uploader).await;
@@ -5946,10 +5953,9 @@ async fn file_repair_sweep_passes_a_busy_postgres_fence() {
     broker.stop().await;
     let first = std::fs::read_dir(&root)
         .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+        .map(|entry| entry.unwrap().path())
+        .find(|path| !path.ends_with("keys"))
+        .unwrap();
     if !paths[0].1.starts_with(&first) {
         paths.swap(0, 1);
     }
@@ -6258,6 +6264,8 @@ async fn mixed_restore(env: Env) {
     )
     .await;
     clock.advance(DurationMs::from_days(8));
+    a.close().await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let live = upload_file(&mut a, space).await;
     let lost = upload_file(&mut a, space).await;
     let mut send = message(&owner, space, 0, &Spec::text(), b"before the gap");
@@ -6411,7 +6419,7 @@ async fn delayed_declarations(env: Env) {
     let step = DurationMs::from_days(21).as_millis();
     let renewal = Timestamp::from_millis((now().as_millis() / step + 1) * step);
     let day = DurationMs::from_days(1);
-    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(renewal.checked_sub(day).unwrap()));
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
     let broker = env
         .start(Start {
             clock: Some(clock.clone()),
@@ -6420,12 +6428,20 @@ async fn delayed_declarations(env: Env) {
         .await;
     let owner = env.org.identity();
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
-    let space = create_space(&mut a).await;
+    let member = env.org.identity();
+    let mut b = Client::connect(broker.addr, &env.ca, &member).await;
+    let (space, _) = space_with(&mut a, &mut [&mut b]).await;
+    a.close().await;
+    b.close().await;
+    clock.set(renewal.checked_sub(day).unwrap().max(clock.now()));
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &member).await;
     let mut files = Vec::new();
-    for _ in 0..4 {
-        files.push(upload_file(&mut a, space).await);
+    for theirs in [false, true, false, false] {
+        let client = if theirs { &mut b } else { &mut a };
+        files.push(upload_file(client, space).await);
     }
-    let mut first = message(&owner, space, 0, &Spec::text(), b"three days");
+    let mut first = message(&owner, space, 1, &Spec::text(), b"three days");
     let old = attach(&mut a, &mut first, &[(files[0], None)], clock.now()).await;
 
     let opening = rtk_crypto::FileOpening::generate(&mut rtk_crypto::OsRng);
@@ -6433,39 +6449,45 @@ async fn delayed_declarations(env: Env) {
         ciphertext_hash: files[1],
         end: FileEnd::Message,
     }];
-    let header = altered_header(&owner, space, &Spec::text(), b"eight days", |h| {
+    let header = altered_header(&member, space, &Spec::text(), b"eight days", |h| {
         h.file_commitment = Some(commitment(&opening, &uses).unwrap());
     });
-    let mut second = message_with(header, space, 0, b"eight days");
-    declare(&mut a, &mut second, &opening, &uses, clock.now()).await;
+    let mut second = message_with(header, space, 1, b"eight days");
+    declare(&mut b, &mut second, &opening, &uses, clock.now()).await;
 
     clock.advance(DurationMs::from_days(3));
+    a.close().await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let accepted = open_or_refusal::<SendAccepted>(&a.call(&first).await).unwrap();
     assert!(!accepted.deduplicated);
     clock.advance(DurationMs::from_days(4));
     clock.advance(DurationMs::from_millis(1));
-    assert_eq!(refused(&a.call(&second).await), Outcome::PolicyInputStale);
+    a.close().await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    b.close().await;
+    let mut b = Client::connect(broker.addr, &env.ca, &member).await;
+    assert_eq!(refused(&b.call(&second).await), Outcome::PolicyInputStale);
     // The result of an accepted send stays available without another use.
     let again = open_or_refusal::<SendAccepted>(&a.call(&first).await).unwrap();
     assert!(again.deduplicated);
     assert_eq!(again.annotation, accepted.annotation);
 
-    let new = declare(&mut a, &mut second, &opening, &uses, clock.now()).await;
+    let new = declare(&mut b, &mut second, &opening, &uses, clock.now()).await;
     assert_ne!(old.public, new.public);
-    let accepted = open_or_refusal::<SendAccepted>(&a.call(&second).await).unwrap();
+    let accepted = open_or_refusal::<SendAccepted>(&b.call(&second).await).unwrap();
     assert!(!accepted.deduplicated);
     let read = read_for(
-        &mut a,
+        &mut b,
         accepted.annotation.statement.message_ref(),
         files[1],
     )
     .await;
-    open_or_refusal::<BlobChunk>(&a.call(&read).await).unwrap();
+    open_or_refusal::<BlobChunk>(&b.call(&read).await).unwrap();
 
     // Devices do not agree with the server to the millisecond.
     for (file, minutes, taken) in [(files[2], 4, true), (files[3], 6, false)] {
         let ahead = clock.now().saturating_add(DurationMs::from_mins(minutes));
-        let mut send = message(&owner, space, 0, &Spec::text(), b"clock ahead");
+        let mut send = message(&owner, space, 1, &Spec::text(), b"clock ahead");
         attach(&mut a, &mut send, &[(file, None)], ahead).await;
         let answer = a.call(&send).await;
         if taken {
@@ -6475,6 +6497,7 @@ async fn delayed_declarations(env: Env) {
         }
     }
     a.close().await;
+    b.close().await;
     broker.stop().await;
 }
 
@@ -6544,6 +6567,12 @@ async fn drafts_and_cards(env: Env) {
     clock.advance(DurationMs::from_millis(
         DurationMs::from_days(14).as_millis() - 1,
     ));
+    let guest = invited.id.clone();
+    for client in [a, invited, other] {
+        client.close().await;
+    }
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut invited = Client::connect(broker.addr, &env.ca, &guest).await;
     open_or_refusal::<Accepted>(&a.call(&put(0)).await).unwrap();
     open_or_refusal::<BlobChunk>(&a.call(&get(whole)).await).unwrap();
     clock.advance(DurationMs::from_millis(1));
@@ -6558,9 +6587,8 @@ async fn drafts_and_cards(env: Env) {
     open_or_refusal::<BlobChunk>(&invited.call(&get(cards)).await).unwrap();
     open_or_refusal::<Accepted>(&a.call(&BlobDelete { space, blob: cards }).await).unwrap();
     assert_eq!(refused(&invited.call(&get(cards)).await), Outcome::NotFound);
-    for client in [a, invited, other] {
-        client.close().await;
-    }
+    a.close().await;
+    invited.close().await;
     broker.stop().await;
     let broker = env.start(start()).await;
     let root = env

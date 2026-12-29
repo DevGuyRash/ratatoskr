@@ -1846,14 +1846,19 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
                 crate::closure::apply(tx, *space, record).await
             }
             AuthorityEvent::Burn(notice) => {
-                if let Some(proof) = &data.burn_proof
-                    && let Some(bytes) = tx
-                        .get_sequenced(StateTable::Registers, space_state_key())
-                        .await?
+                if let Some(bytes) = tx
+                    .get_sequenced(StateTable::Registers, space_state_key())
+                    .await?
                 {
                     let mut state: SpaceState =
                         rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
-                    state.stamp(proof.0.statement.time);
+                    if let Some(proof) = &data.burn_proof {
+                        state.stamp(proof.0.statement.time);
+                    }
+                    // A restored primary may lack the message. Its position stays taken, as in
+                    // the store below, or the space could never sequence anything again (§19).
+                    let after = rtk_types::Seq(notice.seq.0.saturating_add(1));
+                    state.next_seq = state.next_seq.max(after);
                     tx.put_sequenced(
                         StateTable::Registers,
                         space_state_key(),

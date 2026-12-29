@@ -2265,6 +2265,16 @@ pub fn accepted_header(frame: &Frame, reply: &Frame) {
     }
 }
 
+/// Where the server has `id`'s chain in `space`, or let it go on from there again: a server that
+/// comes back from a backup knows an earlier one.
+pub fn sender_head(space: SpaceId, id: &Identity) -> Option<(u64, ChainLink)> {
+    HEADS.lock().unwrap().get(&(space, id.device)).copied()
+}
+pub fn rewind_sender(space: SpaceId, id: &Identity, head: Option<(u64, ChainLink)>) {
+    let mut heads = HEADS.lock().unwrap();
+    heads.insert((space, id.device), head.unwrap_or((0, ChainLink::GENESIS)));
+}
+
 /// A signed header for a message whose content is `body` (the commitment covers it).
 pub fn header(id: &Identity, space: SpaceId, spec: &Spec, body: &[u8]) -> SignedHeader {
     let (parent_request, ancestry_digest, hop_count) = match spec.parent {
