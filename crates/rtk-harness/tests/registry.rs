@@ -92,10 +92,11 @@ fn standing_rehearsals_cover_the_crash_and_restore_axes_and_admission_rules() {
         (
             "H-REST-1",
             &[
-                "link revocation",
-                "secret revocation",
-                "webhook removal",
-                "bridge detachment",
+                "link revocation stops redemption",
+                "secret revocation denies use",
+                "webhook removal stops delivery",
+                "bridge detachment stops admission",
+                "notify removal stops admission",
                 "replaced controller",
                 "lost authority",
             ][..],
