@@ -210,6 +210,33 @@ pub struct Checkpoint {
     pub epoch_authenticator: [u8; 32],
     /// The signing device.
     pub signer: DeviceId,
+    /// The sequencer's evidence of the fresh leaf this signer returned on (§4.6, §7.7).
+    /// Covered by the device signature so a relay cannot strip or substitute it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readmission: Option<Box<crate::SignedAnnotation>>,
+}
+
+impl Checkpoint {
+    /// Identify the replacement commit, when present, using the space's pinned
+    /// sequencer key. Redelivery of the same commit is still the same admission.
+    pub fn verify_readmission(
+        &self,
+        sequencer: &rtk_crypto::VerifyingKey,
+    ) -> Result<Option<MessageRef>, ProtoError> {
+        let Some(proof) = &self.readmission else {
+            return Ok(None);
+        };
+        let item = proof.verify(sequencer)?;
+        if item.space != self.space
+            || item.readmitted != Some(self.signer)
+            || item.seq.0 == 0
+            || item.seq > self.position
+            || item.epoch >= self.epoch
+        {
+            return Err(ProtoError::EvidenceMismatch);
+        }
+        Ok(Some(item.message_ref()))
+    }
 }
 
 impl Statement for Checkpoint {

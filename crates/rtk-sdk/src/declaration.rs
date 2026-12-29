@@ -201,8 +201,7 @@ pub(crate) fn with_stated(
 impl MemberPosture {
     /// What the identity authority `authority` declares of `device` now, from what `records` hold
     /// about the keys of `set` (§12.1, §12.9). Nothing when `previous` says the same and is young.
-    /// `keys` are what it is to name the device by, with [`Self::name`]; an authority that reads no
-    /// journal of the principal names none.
+    /// `keys` are what it is to name the device by, with [`Self::name`].
     #[allow(clippy::too_many_arguments)]
     pub fn issue(
         principal: PrincipalId,
@@ -568,7 +567,7 @@ impl Endpoint {
         self.run(|ctx| has_separate_device(ctx, ctx.principal()?))
             .await
     }
-    /// What this device tells the device-code authority, or
+    /// What this device tells the separate identity authority, or
     /// nothing while the authority's last declaration is young and KT carries the custodian: its
     /// latest standing and its custodian, both as journaled.
     pub async fn standing_owed(

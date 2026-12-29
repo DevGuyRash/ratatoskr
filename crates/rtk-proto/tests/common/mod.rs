@@ -413,6 +413,7 @@ pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &
     let signed = Signed::sign(header, &keys.device).unwrap();
     let digest = signed.digest().unwrap();
     let annotation = DeliveryAnnotation {
+        readmitted: None,
         space: space(),
         seq: Seq(42),
         generation: Generation(2),
@@ -551,6 +552,7 @@ pub fn broker_receipt(keys: &Keys) -> Receipt {
 
 pub fn checkpoint() -> Checkpoint {
     Checkpoint {
+        readmission: None,
         space: space(),
         position: Seq(42),
         chain_heads: vec![ChainHead {
@@ -984,6 +986,7 @@ pub fn device_certificate(keys: &Keys, admitted_by: Admitter) -> DeviceCertifica
 
 pub fn principal_credential(keys: &Keys) -> PrincipalCredential {
     PrincipalCredential {
+        home_nonce: None,
         principal_id: principal(),
         kind: PrincipalKind::Agent,
         org: org(),

@@ -12,7 +12,9 @@ use std::sync::Arc;
 use http::{Request, Response};
 use rtk_env::Clock;
 use rtk_net::sigv4;
-use rtk_store::{JournalStore, ObjectJournalDeployment, ObjectJournalStore, ObjectKey, StoreError};
+use rtk_store::{
+    JournalKind, JournalStore, ObjectJournalDeployment, ObjectJournalStore, ObjectKey, StoreError,
+};
 use zeroize::Zeroizing;
 
 use crate::config::{BrokerConfig, ObjectStoreConfig};
@@ -182,6 +184,22 @@ impl Client {
     }
 }
 
+/// A running server follows pending positions in the shared primary. Offline
+/// restore opens the same journals without needing the primary to exist yet.
+pub(crate) async fn serving_journals(
+    config: &BrokerConfig,
+    store: &ObjectStoreConfig,
+    index: Arc<dyn rtk_store::ObjectJournalIndex>,
+    restored: bool,
+    clock: Arc<dyn Clock>,
+) -> BrokerResult<[impl JournalStore + Clone + 'static; 2]> {
+    let [authority, evidence] = journals(config, store, restored, clock).await?;
+    Ok([
+        authority.with_index(JournalKind::Authority, index.clone()),
+        evidence.with_index(JournalKind::Evidence, index),
+    ])
+}
+
 /// Open the authority and the execution-evidence journal. Each start probes the store's
 /// conditional writes and its compliance lock, so a store that cannot be independent stops the
 /// broker here instead of at the next restore.
@@ -190,7 +208,9 @@ pub(crate) async fn journals(
     store: &ObjectStoreConfig,
     restored: bool,
     clock: Arc<dyn Clock>,
-) -> BrokerResult<[impl JournalStore + Clone + 'static; 2]> {
+) -> BrokerResult<
+    [ObjectJournalStore<impl Fn(Request<Vec<u8>>) -> Reply + Clone + Send + Sync + use<>>; 2],
+> {
     let ca = match &store.ca {
         Some(path) => crate::launch::certificates(
             &crate::launch::read(&config.state_path(path))?,
@@ -271,5 +291,8 @@ pub(crate) async fn journals(
                 })
         }
     };
-    Ok([open("authority").await?, open("evidence").await?])
+    Ok([
+        open(JournalKind::Authority.name()).await?,
+        open(JournalKind::Evidence.name()).await?,
+    ])
 }

@@ -184,6 +184,7 @@ pub(super) fn run(
             device: None,
             approving_device: None,
             removed_device: None,
+            replacement: None,
             org: Some(org),
             controller_set: Some(replacement.clone()),
             proposed_at: at(202),
