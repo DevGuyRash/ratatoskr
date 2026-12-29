@@ -762,6 +762,7 @@ impl EndpointRuntime {
                 .collect::<Result<Vec<_>>>()?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    reissued: false,
                     home_nonce: Some(nonce),
                     principal_id: principal,
                     kind: who.kind(),

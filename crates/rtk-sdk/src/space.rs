@@ -4510,6 +4510,14 @@ pub(crate) fn check_admission(
         AdmissionRight::Invite => &policy.invite_holders,
         AdmissionRight::Admit | AdmissionRight::AutoAdmit => &policy.admit_holders,
     };
+    // §4.6 requires an explicit decision by an invite holder even where an
+    // ordinary request needs only admit, or a guest link needs no comparison.
+    if candidate_facts.credential.statement.reissued
+        && (!policy.invite_holders.contains(&committer.principal)
+            || (data.redemption.is_some() && data.approval.is_none()))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !holders.contains(&committer.principal) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -4629,7 +4637,7 @@ pub(crate) fn check_admission(
         if crate::auto_admit::permits(
             &record.policy,
             committer.principal,
-            candidate_facts.credential.statement.org,
+            &candidate_facts.credential.statement,
         ) {
             policy
                 .auto_admit

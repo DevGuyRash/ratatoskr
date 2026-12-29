@@ -2016,3 +2016,43 @@ async fn departed_signer() {
     }
     shutdown(world).await;
 }
+
+#[test]
+fn a_reissued_guest_requires_confirmation_even_on_an_open_link() {
+    join_runtime::on_stack(reissued_guest);
+}
+
+async fn reissued_guest() {
+    let world = world().await;
+    let (space, thread, _bob, bob_client) = open_room(&world).await;
+    let (link, url) = create(&world, request(&world, space, &[thread], false)).await;
+    let guest = Member::reissued(&world.pki, 346).await;
+    let client = session(&world, &guest).await;
+    let redemption = redeem(&world, &guest, &url).await.unwrap();
+    let host = &world.alice.endpoint;
+    let parties = [(&guest.endpoint, &client), (host, &world.client)];
+    drive(&parties, "the creator must confirm", || async {
+        !host.link_redeemers(link).await.unwrap().is_empty()
+    })
+    .await;
+    assert!(host.link_guests(space, link).await.unwrap().is_empty());
+    decide(&world, link, &redemption, CeremonyDecision::Confirm).await;
+    drive(&parties, "the guest joins after confirmation", || async {
+        for held in guest.endpoint.airlock().await.unwrap() {
+            if held.space == space {
+                common::accept_from_airlock(&guest, space).await;
+            }
+        }
+        status(&guest.endpoint, &redemption).await == JoinStatus::Admitted
+    })
+    .await;
+    assert!(
+        host.link_guests(space, link)
+            .await
+            .unwrap()
+            .contains(&guest.principal)
+    );
+    client.stop().await.ok();
+    bob_client.stop().await.ok();
+    shutdown(world).await;
+}

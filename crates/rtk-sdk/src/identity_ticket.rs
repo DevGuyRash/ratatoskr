@@ -905,7 +905,8 @@ impl Endpoint {
                 });
             }
             let (ticket, principal, enrolled) = enrollable(ctx, &claim, at)?;
-            let reserved = if let Some((previous, _)) = reissue_for(ctx, ticket.id)? {
+            let reissue = reissue_for(ctx, ticket.id)?;
+            let reserved = if let Some((previous, _)) = &reissue {
                 ctx.tx
                     .get::<PendingReissue>(kind::PENDING_REISSUE, previous.as_bytes())?
                     .filter(|pending| pending.ticket.id == ticket.id)
@@ -917,6 +918,7 @@ impl Endpoint {
             PrincipalCredential::check_home(principal, ticket.org, Some(nonce))?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    reissued: reissue.is_some(),
                     home_nonce: Some(nonce),
                     principal_id: principal,
                     kind: match (ticket.mode, &ticket.custody) {

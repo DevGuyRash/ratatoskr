@@ -53,9 +53,11 @@ impl Endpoint {
                     && announced.device == Some(device)
             });
             let event = match certificate.admitted_by {
-                _ if reissued => MembershipEvent::IdentityReissued {
-                    org: facts.credential.statement.org,
-                },
+                _ if reissued || (first && facts.credential.statement.reissued) => {
+                    MembershipEvent::IdentityReissued {
+                        org: facts.credential.statement.org,
+                    }
+                }
                 Admitter::RecoverySigner(_) => MembershipEvent::RecoveredWithRecoveryKey,
                 Admitter::Device(approver) if !first => MembershipEvent::NewDevice {
                     approved_by: approver,

@@ -227,6 +227,8 @@ Keep the daemon running. Save the returned space and request IDs, then run `rtk 
 
 ### Admission by rule
 
+After total loss, a replacement identity carries the signed mark `reissued — no continuity`. Even an open rule leaves its request pending. A member holding `invite` can invite the new principal explicitly. Approving a request also requires `invite` in addition to the usual rights. A guest link asks its creator to compare codes and confirm, even if the link normally admits automatically.
+
 A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A member you remove can come straight back while the rule covers it: end the rule first, or take its org out of it. `rtk space remove` says so when it applies. A `rule` of `null` ends it.
 
 ```sh
