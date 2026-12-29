@@ -449,7 +449,7 @@ where
             self.witnessing.as_ref(),
             storage,
         )?)?;
-        let appointed = crate::succession::start(
+        let (appointed, archive) = crate::succession::start(
             &journals,
             &self.leases,
             &self.keys,
@@ -554,6 +554,7 @@ where
         };
         let shared = Arc::new(Shared {
             appointed,
+            archive,
             trace: Default::default(),
             enrollment: self.enrollment,
             enrollment_relay: Default::default(),

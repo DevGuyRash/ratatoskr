@@ -35,7 +35,8 @@ impl Endpoint {
     /// Prepare the exact receipt a broker claim service must serialize for this principal.
     pub async fn request_read_claim(&self, message: MessageRef) -> Result<ReadClaimRequest> {
         self.run(move |ctx| {
-            crate::recovery_evidence::require_ready(ctx)?;
+            let route = crate::succession::retention_route(ctx.tx, message)?;
+            crate::succession::require_ready(ctx, route)?;
             let held = crate::receive::message(ctx.tx, message.space, message.seq)?
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
             if held.reference() != message || !held.header.statement.burn_class.is_per_principal() {
@@ -79,9 +80,13 @@ impl Endpoint {
     /// consumed once; replay, a different device, or a different message cannot authorize a view.
     pub async fn apply_read_claim(&self, signed: Signed<ReadClaimGrant>) -> Result<()> {
         self.run_changed(move |ctx| {
-            crate::recovery_evidence::require_ready(ctx)?;
+            let route =
+                crate::succession::retention_route(ctx.tx, signed.statement.prior.target())?;
+            crate::succession::require_ready(ctx, route)?;
             let space = signed.statement.prior.target().space;
-            let grant = signed.verify(&crate::sequencer::key(ctx, space)?)?.clone();
+            let grant = signed
+                .verify(&crate::succession::retention_key(ctx, space)?)?
+                .clone();
             let message = grant.prior.target();
             let key = seq_key(message.space, message.seq);
             let intent: Option<Signed<Receipt>> = ctx.tx.get(INTENT, &key)?;

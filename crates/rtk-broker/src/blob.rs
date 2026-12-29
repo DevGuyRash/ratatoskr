@@ -188,7 +188,12 @@ where
         }
         if let Err(error) = shared
             .blobs
-            .sweep(&shared.journals.primary, shared.now(), shared.appointed)
+            .sweep(
+                &shared.journals.primary,
+                shared.now(),
+                shared.appointed,
+                shared.archive.map(|a| a.space),
+            )
             .await
         {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "ended blobs not deleted");
@@ -373,6 +378,7 @@ impl BlobStore {
         primary: &P,
         now: Timestamp,
         appointed: Option<SpaceId>,
+        archive: Option<SpaceId>,
     ) -> BrokerResult<()> {
         fn name<const N: usize>(path: &Path) -> Option<[u8; N]> {
             data_encoding::HEXLOWER
@@ -385,7 +391,7 @@ impl BlobStore {
             let Some(space) = name(&dir).map(SpaceId::from_bytes) else {
                 continue;
             };
-            if appointed.is_some_and(|id| id != space) {
+            if appointed.is_some_and(|id| id != space) && archive != Some(space) {
                 continue;
             }
             for path in entries(&dir).await? {

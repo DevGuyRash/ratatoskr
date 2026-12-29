@@ -1450,6 +1450,19 @@ impl EndpointRuntime {
         Ok((origin, network))
     }
 
+    /// Only file reads, counted views and burns may follow a retirement.
+    pub(crate) async fn retention_client(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> Result<Arc<rtk_sdk::BrokerClient>> {
+        let dest = self
+            .endpoint
+            .retired_destination(space)
+            .await
+            .map_err(domain)?;
+        self.sequencer_for(dest.unwrap_or(space)).await
+    }
+
     /// The transport for this conversation. A scoped session cannot answer
     /// home requests or make another space use a replacement key.
     pub(crate) async fn sequencer_for(

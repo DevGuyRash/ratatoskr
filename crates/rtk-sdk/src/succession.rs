@@ -606,6 +606,36 @@ pub(crate) fn retired(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(fresh::RETIRED, space.as_bytes())
 }
 
+/// Authority over deletion and counted reads, never over source messages.
+pub(crate) fn archive(
+    tx: &Tx<'_>,
+    source: SpaceId,
+) -> Result<Option<(SpaceId, Seq, VerifyingKey)>> {
+    let Some(dest) = tx.get::<SpaceId>(fresh::RETIRED, source.as_bytes())? else {
+        return Ok(None);
+    };
+    let active = fresh::live(tx, dest)?.ok_or(Outcome::Fenced)?;
+    if active.plan.statement.space != source || active.plan.destination != dest {
+        return Err(Outcome::Fenced.into());
+    }
+    Ok(Some((dest, active.plan.statement.anchor.seq, active.key)))
+}
+
+pub(crate) fn retention_key(ctx: &Ctx<'_>, space: SpaceId) -> Result<VerifyingKey> {
+    match archive(ctx.tx, space)? {
+        Some((_, _, key)) => Ok(key),
+        None => sequencer::key(ctx, space),
+    }
+}
+
+pub(crate) fn retention_route(tx: &Tx<'_>, message: rtk_types::MessageRef) -> Result<SpaceId> {
+    match archive(tx, message.space)? {
+        Some((dest, through, _)) if message.seq <= through => Ok(dest),
+        Some(_) => Err(Outcome::NotVisible.into()),
+        None => Ok(message.space),
+    }
+}
+
 pub(crate) fn frozen(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(fresh::FROZEN, space.as_bytes())
 }
@@ -626,12 +656,14 @@ pub(crate) fn maintains(tx: &Tx<'_>, only: Option<SpaceId>, space: SpaceId) -> R
 #[derive(Clone, Default)]
 pub(crate) struct Route {
     pub space: Option<SpaceId>,
+    pub archive: Option<(SpaceId, Seq)>,
     moved: std::collections::BTreeSet<SpaceId>,
 }
 
 impl Route {
     pub fn load(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<(Self, VerifyingKey)> {
         let mut moved = std::collections::BTreeSet::new();
+        let mut archive = None;
         moved.extend(crate::pair_service::space(ctx.tx)?);
         for (id, ()) in ctx.tx.scan::<()>(fresh::FROZEN, &[])? {
             moved.insert(SpaceId::from_bytes(crate::store::exact(
@@ -640,6 +672,12 @@ impl Route {
             )?));
         }
         for (_, active) in ctx.tx.scan::<fresh::Active>(fresh::ACTIVE, &[])? {
+            if space == Some(active.plan.destination) {
+                archive = Some((
+                    active.plan.statement.space,
+                    active.plan.statement.anchor.seq,
+                ));
+            }
             moved.insert(active.plan.statement.space);
             moved.insert(active.plan.destination);
         }
@@ -653,7 +691,14 @@ impl Route {
             Some(space) => candidate(ctx.tx, space)?,
             None => ctx.inner.trust.broker,
         };
-        Ok((Self { space, moved }, key))
+        Ok((
+            Self {
+                space,
+                moved,
+                archive,
+            },
+            key,
+        ))
     }
 
     pub fn serves(&self, space: SpaceId) -> bool {
@@ -671,6 +716,12 @@ impl Route {
     }
 
     pub fn permits(&self, frame: &rtk_proto::Frame) -> bool {
+        if self
+            .archive
+            .is_some_and(|(source, _)| rtk_broker::archive_request(frame, source))
+        {
+            return true;
+        }
         if self.space.is_none() && self.moved.is_empty() {
             return true;
         }

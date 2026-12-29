@@ -3129,6 +3129,7 @@ impl Endpoint {
     /// this one included, deletes its copy when it applies the feed.
     pub async fn request_burn(&self, message: MessageRef) -> Result<Signed<BurnRequest>> {
         self.run(move |ctx| {
+            crate::succession::retention_route(ctx.tx, message)?;
             let sequenced_at = check_burn(ctx, message)?;
             // Members hold it against the sequencer when a burn was asked for before the message or
             // after the burn, by the sequencer's own time. Whatever this device's clock says (§3.9),

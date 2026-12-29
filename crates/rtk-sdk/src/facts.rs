@@ -2156,7 +2156,8 @@ pub(crate) fn verify_tombstone_with(
     tombstone: &Signed<Tombstone>,
     annotation: Option<&rtk_proto::SignedAnnotation>,
 ) -> Result<Option<rtk_retention::integrity::VerifiedTombstone>> {
-    let sequencer = crate::sequencer::key(ctx, tombstone.statement.signed_header.statement.space)?;
+    let sequencer =
+        crate::succession::retention_key(ctx, tombstone.statement.signed_header.statement.space)?;
     let statement = tombstone.verify(&sequencer)?;
     let space = statement.signed_header.statement.space;
     let Some(record) = crate::space::find(ctx.tx, space)? else {
@@ -2375,10 +2376,16 @@ pub(crate) fn verify_tombstone_with(
     // The tombstone is new. A retained annotation and any authorizing
     // state messages still carry the signatures from their original terms.
     let moves = crate::succession::moves(ctx.tx, space)?;
-    let prior: Vec<_> = crate::sequencer::intervals(&moves).collect();
+    let mut prior: Vec<_> = crate::sequencer::intervals(&moves).collect();
+    if let Some((_, through, _)) = crate::succession::archive(ctx.tx, space)? {
+        if statement.seq > through {
+            return Ok(None);
+        }
+        prior.push((through, crate::sequencer::key(ctx, space)?));
+    }
     let context = rtk_retention::integrity::BurnVerification {
         prior_sequencers: &prior,
-        broker_key: &crate::sequencer::key(ctx, record.space)?,
+        broker_key: &sequencer,
         devices: &roster,
         annotation: &annotation,
         envelope: &envelope,

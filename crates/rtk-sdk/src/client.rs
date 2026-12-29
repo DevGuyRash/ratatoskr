@@ -956,6 +956,10 @@ impl BrokerClient {
     /// completion only after both observations correlate to the request.
     pub async fn burn(&self, request: Signed<BurnRequest>) -> Result<rtk_proto::SignedAnnotation> {
         let target = request.statement.target;
+        let route = self
+            .endpoint
+            .run(move |ctx| crate::succession::retention_route(ctx.tx, target))
+            .await?;
         let authorization = rtk_proto::BurnAuthorization::Explicit(request.clone()).digest()?;
         let ack: rtk_broker::wire::AuthorityAck = self
             .request(
@@ -964,6 +968,33 @@ impl BrokerClient {
             )
             .await?;
         let endpoint = self.endpoint.clone();
+        if route != target.space {
+            // A closed log has no new notice position. Correlate the
+            // verified journal tombstone and return the original position.
+            self.synchronize_space_burns(target.space).await?;
+            let annotation = endpoint
+                .run(move |ctx| {
+                    if crate::facts::proven(ctx.tx, target)?
+                        && crate::facts::burn_notice(ctx.tx, target.space, target.seq)?.is_some_and(
+                            |n| {
+                                n.header_digest == target.header_digest
+                                    && (ack.deduplicated || n.authorization_ref == authorization)
+                            },
+                        )
+                        && let Some(annotation) =
+                            crate::receive::shown(ctx.tx, target.space, target.seq)?
+                        && crate::sequencer::verify_item(ctx, &annotation)?.message_ref() == target
+                    {
+                        return Ok(annotation);
+                    }
+                    Err(Outcome::OutcomeUnknown { reason: None }.into())
+                })
+                .await?;
+            if self.native {
+                self.register_endpoint_state().await?;
+            }
+            return Ok(annotation);
+        }
         let annotation = tokio::time::timeout(Duration::from_secs(10), async move {
             loop {
                 let found = endpoint

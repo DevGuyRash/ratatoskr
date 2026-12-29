@@ -285,6 +285,7 @@ fn read_gate(
     message: MessageRef,
     deadline: Option<Timestamp>,
 ) -> Result<std::result::Result<(), Outcome>> {
+    crate::succession::retention_route(ctx.tx, message)?;
     if deadline.is_some_and(|at| at <= ctx.clock) {
         return Ok(Err(Outcome::TargetBurned));
     }
@@ -852,7 +853,10 @@ impl Endpoint {
                 let (route, _) = crate::succession::Route::load(ctx, scope)?;
                 let mut pending = Vec::new();
                 let mut after = None;
-                let prefix = scope.as_ref().map_or(&[][..], |s| &s.as_bytes()[..]);
+                let prefix = scope
+                    .as_ref()
+                    .filter(|_| route.archive.is_none())
+                    .map_or(&[][..], |s| &s.as_bytes()[..]);
                 // A page of deletions for an offline server must not hide work
                 // for a connected one. Count only this route against its budget.
                 while pending.len() < limit.min(128) {
@@ -867,7 +871,11 @@ impl Endpoint {
                     }
                     for (key, (message, hash)) in rows {
                         after = Some(key.clone());
-                        if route.serves(message.space) {
+                        if route.serves(message.space)
+                            || route.archive.is_some_and(|(source, through)| {
+                                message.space == source && message.seq <= through
+                            })
+                        {
                             pending.push((key, (message, hash)));
                             if pending.len() == limit.min(128) {
                                 break;

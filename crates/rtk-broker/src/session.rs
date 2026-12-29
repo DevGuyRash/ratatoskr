@@ -2720,7 +2720,16 @@ where
                 .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|s| *s == only)),
         };
         if !allowed {
-            return Err(BrokerError::refused(Outcome::Fenced));
+            let archive = shared
+                .archive
+                .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+            if !archive_request(&frame, archive.space) {
+                return Err(BrokerError::refused(Outcome::Fenced));
+            }
+            // The authenticated session already checked the appointed
+            // device. Require continuing membership as well as the source
+            // checks in the ordinary burn, view and blob handlers below.
+            member_of(shared, &session.caller, only).await?;
         }
     }
     let mut caller = session.caller.clone();
@@ -4407,6 +4416,20 @@ where
         }
         None => Ok(None),
     }
+}
+
+/// The only source operations carried by a fresh destination session.
+pub fn archive_request(frame: &Frame, source: SpaceId) -> bool {
+    matches!(
+        (frame.cap.as_str(), frame.op.as_str()),
+        (
+            caps::SIGNATURE_BINDING,
+            wire::ops::BLOB_GET
+                | wire::ops::BLOB_DELETE
+                | "burn.sync"
+                | crate::read_claim::READ_CLAIM
+        ) | (AUTHORITY_CAP, wire::ops::BURN)
+    ) && spaces_of(frame).is_some_and(|ids| ids == [source])
 }
 
 /// The spaces a request is about.

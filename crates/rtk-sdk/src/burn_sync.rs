@@ -46,6 +46,9 @@ fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, reached: bool) -> Res
         return Ok(Judged::Verified(None));
     };
     let seq = tombstone.statement.seq;
+    if crate::succession::archive(ctx.tx, space)?.is_some_and(|(_, through, _)| seq > through) {
+        return Ok(Judged::Verified(None));
+    }
     if crate::receive::message(ctx.tx, space, seq)?.is_none() {
         // The log has not brought the message, or passed it before this device joined.
         let ahead = seq > crate::space::load(ctx.tx, space)?.cursor;
@@ -82,7 +85,10 @@ fn refuse(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, seq: Seq) -> Result<
 
 /// Whether the log is applied past everything decided at `time`.
 pub(crate) fn passed(ctx: &Ctx<'_>, space: SpaceId, time: Timestamp) -> Result<bool> {
-    Ok(crate::receive::applied_until(ctx.tx, space)?.is_some_and(|at| at > time))
+    // The opening fixed the entire applicable policy prefix. No later
+    // source message can change the decision or release a parked proof.
+    Ok(crate::succession::retired(ctx.tx, space)?
+        || crate::receive::applied_until(ctx.tx, space)?.is_some_and(|at| at > time))
 }
 
 /// Whether any burn arrived ahead of the log and still waits for it.
@@ -198,7 +204,7 @@ fn settle_one(
     reached: bool,
 ) -> Result<std::result::Result<(), Outcome>> {
     entry
-        .verify(&crate::sequencer::key(ctx, space)?)
+        .verify(&crate::succession::retention_key(ctx, space)?)
         .map_err(|_| crate::store::corrupt("unverified burn"))?;
     let Some((tombstone, annotation)) = &entry.statement.proof else {
         ctx.tx.delete(UNVERIFIED, key)?;
@@ -240,6 +246,16 @@ pub(crate) fn pending(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
         || ctx.tx.any_with_prefix(PENDING, space.as_bytes())?)
 }
 
+/// Revisit outstanding old-writer proofs in the replacement's signed
+/// projection. Keep the old feed floor, waiting markers and all erasures.
+pub(crate) fn retire(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
+    if tx.any_with_prefix(UNVERIFIED, space.as_bytes())? {
+        tx.delete_prefix(UNVERIFIED, space.as_bytes())?;
+        tx.delete("native-burn-private-anchors-v2", space.as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Judge again what waited.
 pub(crate) fn settle(
     ctx: &mut Ctx<'_>,
@@ -264,7 +280,10 @@ impl BrokerClient {
                 let (route, _) = crate::succession::Route::load(ctx, scope)?;
                 let mut spaces = Vec::new();
                 for record in crate::space::all(ctx.tx)? {
-                    if route.serves(record.space)
+                    if (route.serves(record.space)
+                        || route
+                            .archive
+                            .is_some_and(|(source, _)| source == record.space))
                         && record.is_followed()
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
                     {
@@ -319,7 +338,7 @@ impl BrokerClient {
         Ok(())
     }
 
-    async fn synchronize_space_burns(&self, space: rtk_types::SpaceId) -> Result<()> {
+    pub(crate) async fn synchronize_space_burns(&self, space: rtk_types::SpaceId) -> Result<()> {
         let lock = {
             let mut locks = self
                 .endpoint
@@ -409,7 +428,7 @@ impl BrokerClient {
             let complete = self
                 .endpoint
                 .run_changed(move |ctx| {
-                    let sequencer = crate::sequencer::key(ctx, space)?;
+                    let sequencer = crate::succession::retention_key(ctx, space)?;
                     let page = page.verify(&sequencer)?;
                     if page.query.space != query.space
                         || page.query.after != query.after

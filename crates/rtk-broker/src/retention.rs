@@ -19,6 +19,10 @@ where
     // acquire a lease, advance a fence or publish a new witnessed head (§8.1, §19).
     for scope in shared.journals.authority.scopes().await? {
         let Scope::Space(space) = scope else { continue };
+        if shared.appointed.is_some_and(|only| only != space) && shared.archive_for(space).is_none()
+        {
+            continue;
+        }
         match stored_deadline(shared, space).await {
             Ok(Some(at)) => {
                 shared
@@ -29,6 +33,9 @@ where
             }
             Ok(None) => {}
             Err(error) => retry(shared, space, &error),
+        }
+        if shared.archive_for(space).is_some() {
+            continue;
         }
         if let Err(error) = crate::member_hook::recover(shared, space).await {
             tracing::warn!(%space,%error,"member transport recovery deferred");
@@ -419,7 +426,7 @@ where
         let mut from = Seq(1);
         let mut requested = targets;
         // Individual burns revalidate their inputs at journal commit too.
-        loop {
+        'scan: loop {
             let page = match requested.as_mut() {
                 Some(requested) => {
                     let Some(seq) = requested.pop_first() else {
@@ -466,6 +473,12 @@ where
                 break;
             }
             for item in page {
+                if shared
+                    .archive_for(self.space)
+                    .is_some_and(|a| item.seq > a.through)
+                {
+                    break 'scan;
+                }
                 from = Seq(item
                     .seq
                     .0

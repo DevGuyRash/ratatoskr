@@ -308,7 +308,7 @@ pub(super) async fn dispatch(
                         .map_err(domain)?
                     {
                         endpoint
-                            .sequencer_for(input.message.space)
+                            .retention_client(input.message.space)
                             .await?
                             .claim_view(input.message)
                             .await
@@ -388,7 +388,7 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
-            let blobs = endpoint.sequencer_for(input.message.space).await?;
+            let blobs = endpoint.retention_client(input.message.space).await?;
             attachment_read(input, endpoint.endpoint(), blobs.as_ref()).await
         }
         (OperationId::MessageSearch, Request::MessageSearch(input)) => {
@@ -662,7 +662,7 @@ pub(super) async fn dispatch(
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
-            let client = endpoint.sequencer_for(input.message.space).await?;
+            let client = endpoint.retention_client(input.message.space).await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
             // Only a verified burn ends a gift. If the answer is lost, the same
             // journal notice drives secret_ends::settle_created on replay.

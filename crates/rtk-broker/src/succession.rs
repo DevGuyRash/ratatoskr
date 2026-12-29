@@ -1135,7 +1135,7 @@ pub(crate) async fn start<P, J>(
     clock: &dyn rtk_env::Clock,
     audit: &mut crate::audit::AuditStore,
     blobs: &crate::blob::BlobStore,
-) -> BrokerResult<Option<SpaceId>>
+) -> BrokerResult<(Option<SpaceId>, Option<Archive>)>
 where
     P: JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
@@ -1144,13 +1144,14 @@ where
         return if requested.is_some() {
             Err(BrokerError::refused(Outcome::JournalUnavailable))
         } else {
-            Ok(None)
+            Ok((None, None))
         };
     }
     let key = keys.verifying_key();
     let broker = BrokerId::from_key(&key);
     let scopes = journals.authority.scopes().await?;
     let mut restricted = None;
+    let mut archive = None;
     let mut found = false;
     for scope in scopes {
         let Scope::Space(space) = scope else { continue };
@@ -1249,12 +1250,26 @@ where
         if let Some(cut) = cut {
             switch::finish(journals, keys, &cut).await?;
             restricted = Some(cut.plan.destination);
+            archive = Some(Archive {
+                space,
+                through: cut.plan.statement.anchor.seq,
+                lease: SequencerLease::new(cut.plan.statement.generation, broker),
+            });
         }
     }
     if requested.is_some() && !found {
         return Err(denied());
     }
-    Ok(restricted)
+    Ok((restricted, archive))
+}
+
+/// Only the completed opening can authorize maintenance of the original
+/// scope. It keeps the same fence as settlement, including after restart.
+#[derive(Clone, Copy)]
+pub(crate) struct Archive {
+    pub space: SpaceId,
+    pub through: Seq,
+    pub lease: SequencerLease,
 }
 
 #[allow(clippy::too_many_arguments)]

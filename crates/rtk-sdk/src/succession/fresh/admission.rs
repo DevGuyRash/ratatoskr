@@ -558,6 +558,7 @@ fn activate(
             welcome: received,
         },
     )?;
+    crate::burn_sync::retire(ctx.tx, source)?;
     ctx.tx.put(RETIRED, source.as_bytes(), &dest)?;
     old.state = crate::SpaceState::Closed;
     space::store(ctx.tx, &old)?;

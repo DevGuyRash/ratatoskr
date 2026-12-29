@@ -552,6 +552,25 @@ async fn run<P, J>(
             },
         };
         let Some(command) = command else { break };
+        if let Some(archive) = shared.archive_for(space) {
+            let inner = match &command {
+                Command::Session { command, .. } => command.as_ref(),
+                other => other,
+            };
+            let allowed = match inner {
+                Command::Burn { request, .. } => request.statement.target.seq <= archive.through,
+                Command::ReadClaim { message, .. } => message.seq <= archive.through,
+                Command::Rights { .. }
+                | Command::Observe { .. }
+                | Command::RetentionTick
+                | Command::LeaseLost => true,
+                _ => false,
+            };
+            if !allowed {
+                refuse(command, BrokerError::refused(Outcome::Fenced));
+                continue;
+            }
+        }
         if !matches!(command, Command::RetentionTick) {
             last_request = tokio::time::Instant::now();
         }
@@ -1109,7 +1128,8 @@ where
     /// Load a space: its policy from the applied authority journal, its roster and state under
     /// its fence. A space without a policy does not exist; it may still be created.
     async fn load(shared: Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Self> {
-        if shared.appointed.is_some_and(|only| only != space) {
+        let archive = shared.archive_for(space).is_some();
+        if !archive && shared.appointed.is_some_and(|only| only != space) {
             return Err(BrokerError::refused(Outcome::Fenced));
         }
         if shared
@@ -1118,6 +1138,7 @@ where
             .read_register(space, crate::succession::switch::cut_key())
             .await?
             .is_some()
+            != archive
             || (shared.appointed != Some(space)
                 && shared
                     .journals
@@ -1280,6 +1301,9 @@ where
 
     /// Bring the directory in line with the space: its card while it is Listed and open (§13.1).
     fn list(&self) {
+        if self.shared.archive_for(self.space).is_some() {
+            return;
+        }
         self.shared.directory.set(
             rtk_proto::CardSubject::Space(self.space),
             (self.policy.visibility == Discoverability::Listed && self.closure.is_none())
@@ -1439,6 +1463,11 @@ where
 
     /// The lease, acquiring it (and advancing every store's fence) on first write.
     async fn writable(&mut self) -> BrokerResult<SequencerLease> {
+        if let Some(archive) = self.shared.archive_for(self.space) {
+            // Do not advance the retired fence. The primary and journal
+            // still check the opening lease on each transaction.
+            return Ok(archive.lease);
+        }
         if let Some(lease) = self.lease.as_ref().map(|owned| owned.lease) {
             self.shared
                 .journals
@@ -7126,6 +7155,11 @@ where
     /// Publish outstanding authority notices in journal order, including
     /// any left by a crash. A failed append stays pending for the next tick.
     async fn publish_notices(&mut self) -> BrokerResult<()> {
+        if self.shared.archive_for(self.space).is_some() {
+            // Only the signed authority feed advances in an archive.
+            self.notices_pending = false;
+            return Ok(());
+        }
         self.notices_pending = true;
         let shared = self.shared.clone();
         let scope = Scope::Space(self.space);
