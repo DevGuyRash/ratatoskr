@@ -545,6 +545,18 @@ async fn dispatch<P: JournalApplier, J: JournalStore>(
         Request::OrgManagedControllers(principal) => {
             Response::Controllers(Box::new(service.org_managed_controllers(principal).await?))
         }
+        Request::Members(command) => Response::Members(service.members(command).await?),
+        Request::InviteHuman(command) => {
+            if command.statement.action.mode != rtk_identity::EnrollmentMode::HumanFirstDevice {
+                return Err(rtk_authority::Error::Refused(Outcome::PolicyDenied));
+            }
+            let key = service.storage_public().await?;
+            let issued = service.issue_ticket(command, &mut OsRng).await?;
+            return Ok((
+                Response::HumanInvitation(Box::new(issued.ticket), key),
+                Some(Zeroizing::new(issued.token.expose().to_vec())),
+            ));
+        }
         Request::IssueTicket(command) => {
             let bearer = new_bearer();
             let issued = service.issue_ticket(command, &mut bearer.rng()).await?;

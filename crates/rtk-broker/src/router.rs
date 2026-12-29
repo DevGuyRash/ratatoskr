@@ -31,14 +31,15 @@ use crate::wire::AuthorityAck;
 /// A boxed future the seams return.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// The supervised org authority serves only pre-admission device-code frames (§4.2).
+/// The supervised org authority serves enrollment, membership and public KT reads (§4.2, §7.6).
 pub trait DeviceCodeService: Send + Sync {
-    /// Check standing with the issuing authority, including after broker restarts.
+    /// Check standing with the issuing authority, including after broker restarts. `None` for a
+    /// principal it did not enroll.
     fn active(
         &self,
         principal: rtk_types::PrincipalId,
         device: DeviceId,
-    ) -> Pending<'_, BrokerResult<bool>>;
+    ) -> Pending<'_, BrokerResult<Option<bool>>>;
     /// What the log is to say of `device`'s principal, when the authority enrolled the device and
     /// the log does not list it yet; `None` for a device it does not know.
     fn listing(
@@ -59,8 +60,41 @@ pub trait DeviceCodeService: Send + Sync {
         principal: rtk_types::PrincipalId,
         page: JournalPage,
     ) -> Pending<'_, BrokerResult<Option<Followed>>>;
+    /// Serve the very log members pinned. An unavailable service must never
+    /// switch a reader to the broker's independent local log.
+    fn transparency(
+        &self,
+        _query: TransparencyQuery,
+    ) -> Pending<'_, BrokerResult<Option<Vec<u8>>>> {
+        Box::pin(async {
+            Err(crate::BrokerError::refused(
+                rtk_types::Outcome::TargetUnavailable,
+            ))
+        })
+    }
+    /// The authority's current head for a signed endpoint feed (§7.6).
+    /// Implementations that contact witnesses for public reads can return
+    /// the same log head directly from the authority here.
+    fn feed_head(&self) -> Pending<'_, Option<rtk_kt::LogHead>> {
+        Box::pin(async {
+            let bytes = self
+                .transparency(TransparencyQuery::Checkpoint)
+                .await
+                .ok()??;
+            let note = rtk_kt::CheckpointNote::from_note(bytes).ok()?;
+            Some(note.head().clone())
+        })
+    }
     /// Whom the authority revoked since `from`, a place in its own journal, and where to go on.
     fn revoked(&self, from: u64) -> Pending<'_, BrokerResult<(u64, Vec<rtk_types::PrincipalId>)>>;
+}
+
+/// Public exact-match KT operations on the log of a separate authority (§7.6).
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum TransparencyQuery {
+    Lookup(rtk_kt::LookupIdentifier),
+    Checkpoint,
+    Consistency { size: u64, root: [u8; 32] },
 }
 
 /// A page of a principal's identity journal, for the authority beside the broker.
@@ -94,7 +128,7 @@ pub struct News {
     pub declarations: Vec<rtk_identity::IdentityRecord>,
     /// For a principal it revoked: the credential that names its org, and the signed word on which
     /// the members of its spaces remove it (§4.7).
-    pub expelled: Option<Expelled>,
+    pub expelled: Vec<Expelled>,
 }
 
 /// A revoked principal's credential and the record of its expulsion.

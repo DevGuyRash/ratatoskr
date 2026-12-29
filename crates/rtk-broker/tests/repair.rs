@@ -805,7 +805,10 @@ async fn cancelled_send(env: Env) {
         Some(b"committed before close".to_vec())
     );
     assert_eq!(push.pings().len(), 1);
-    assert_eq!(push.pings()[0].device, offline_id.device);
+    assert_eq!(
+        push.pings()[0].device,
+        (offline_id.principal, offline_id.device)
+    );
     let next = send_text(&mut online, space, 1, b"actor remains").await;
     assert_eq!(
         next.annotation.statement.generation,

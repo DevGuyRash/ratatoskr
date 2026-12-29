@@ -258,6 +258,51 @@ async fn namespace<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
             .outcome(),
         Outcome::NotAdmitted
     );
+    // Expulsion between issuance and redemption ends the earlier ticket.
+    // The device-only removal above, by contrast, permits re-identification.
+    let (expelled, _) = f.enroll(&a, 61, PrincipalKind::Human).await;
+    let expelled = expelled.credential.statement.principal_id;
+    let reserved = f.plan(62, PrincipalKind::Human);
+    let (pending, _) = a
+        .reidentify(
+            f.command(f.reidentification(expelled, reserved.clone())),
+            &mut f.rng,
+        )
+        .await
+        .unwrap();
+    let claimant = SigningKey::generate(&mut f.rng, KeyClass::Device);
+    let device = DeviceId::from_bytes([62; 16]);
+    let proof =
+        rtk_identity::EnrollmentProof::sign(&pending.ticket, &pending.token, device, &claimant)
+            .unwrap();
+    let certificate = Signed::sign(
+        DeviceCertificate {
+            device,
+            principal: reserved.principal,
+            device_key: claimant.verifying_key(),
+            client_class: reserved.client_class,
+            key_custody: reserved.key_custody,
+            admitted_by: Admitter::Device(device),
+            issued_at: f.clock.now(),
+        },
+        &claimant,
+    )
+    .unwrap();
+    let (submission, confirmation) =
+        f.human_submission(&pending.ticket, certificate, &claimant, None);
+    a.revoke(f.command(Revoke {
+        id: RevocationId::from_bytes([61; 16]),
+        target: RevocationTarget::Principal(expelled),
+        compromised_since: None,
+    }))
+    .await
+    .unwrap();
+    let result = a
+        .enroll_human(pending.token, proof, submission, confirmation)
+        .await;
+    assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
+    assert!(a.principal(reserved.principal).await.is_err());
+
     let replacement = f.plan(5, PrincipalKind::Human);
     let (ticket, notice) = a
         .reidentify(
