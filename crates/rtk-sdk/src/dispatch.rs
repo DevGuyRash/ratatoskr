@@ -2204,6 +2204,9 @@ pub(crate) fn sealed_view(
         }
         None => SealedBodyView::of(body, reply, reply_meta),
     };
+    if view.shared.is_none() {
+        crate::surface::resolve_mentions(ctx, message, &mut view.mentions)?;
+    }
     if let Payload::Result(result) = &mut view.payload {
         result.status = crate::request::told(ctx, message.space, result)?;
     }
@@ -2238,7 +2241,7 @@ pub struct SealedBodyView {
     /// The claimed reply depth.
     pub reply_depth: u32,
     /// Mentions.
-    pub mentions: Vec<rtk_proto::Mention>,
+    pub mentions: Vec<rtk_api::dto::MentionView>,
     /// Locators.
     pub refs: Vec<rtk_proto::Locator>,
     /// For a message a member shared with a newcomer: the original it is a copy of (§7.3). The
@@ -2277,7 +2280,17 @@ impl SealedBodyView {
             reply,
             reply_meta,
             reply_depth: body.reply_depth,
-            mentions: body.mentions.clone(),
+            mentions: body
+                .mentions
+                .iter()
+                .map(|mention| rtk_api::dto::MentionView {
+                    target: mention.target.clone(),
+                    start: mention.start,
+                    end: mention.end,
+                    state: rtk_api::dto::MentionStateView::MentionUnresolved,
+                    org: None,
+                })
+                .collect(),
             refs: body.refs.clone(),
             shared: None,
             burn_label: None,
