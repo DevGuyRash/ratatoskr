@@ -743,7 +743,9 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
     assert!(said.contains("Enrolled after the backup: 1."), "{said}");
     assert!(said.contains("witnessed positions"), "{said}");
     assert!(
-        said.contains(&format!("{space}: first missing or conflicting message at ")),
+        said.contains(&format!(
+            "{space}: first missing or conflicting message at "
+        )),
         "{said}"
     );
     assert!(!store.fake.objects.lock().unwrap().is_empty());

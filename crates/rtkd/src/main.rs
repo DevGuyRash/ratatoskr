@@ -2428,17 +2428,27 @@ async fn run(
         let veiled_unavailable = lifecycle.prepare_custody(&custodian_peer, &endpoint).await;
         let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         if rtk_env::JsonLinesSink::requested() {
-            let sink = rtk_env::JsonLinesSink::create_run(&state_dir.join("endpoint-decisions.jsonl"), |path| rtk_crypto::private_fs::create(path))?;
+            let sink = rtk_env::JsonLinesSink::create_run(
+                &state_dir.join("endpoint-decisions.jsonl"),
+                |path| rtk_crypto::private_fs::create(path),
+            )?;
             endpoint.endpoint().trace_decisions(Arc::new(sink));
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows, feature = "remote-custodian"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            windows,
+            feature = "remote-custodian"
+        ))]
         let endpoint = match &custodian_peer {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            rtkd_core::custody::CustodianPeer::Service(peer) => endpoint
-                .with_custodian(rtkd_core::custody::Separated::Service(peer.clone())),
+            rtkd_core::custody::CustodianPeer::Service(peer) => {
+                endpoint.with_custodian(rtkd_core::custody::Separated::Service(peer.clone()))
+            }
             #[cfg(feature = "remote-custodian")]
-            rtkd_core::custody::CustodianPeer::Remote(remote) => endpoint
-                .with_custodian(rtkd_core::custody::Separated::Remote(remote.clone())),
+            rtkd_core::custody::CustodianPeer::Remote(remote) => {
+                endpoint.with_custodian(rtkd_core::custody::Separated::Remote(remote.clone()))
+            }
             _ => endpoint,
         };
         endpoint
@@ -2462,10 +2472,7 @@ async fn run(
         };
         if authority == Ok(true) {
             // Its readiness is not awaited: the endpoint binds its API whether or not it starts.
-            peers.push((
-                ProcessRole::Authority,
-                supervised(ProcessRole::Authority)?,
-            ));
+            peers.push((ProcessRole::Authority, supervised(ProcessRole::Authority)?));
         }
         if enrollment_enabled {
             peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
@@ -2564,7 +2571,9 @@ async fn run(
                     context.clone(),
                     custodian_peer.clone(),
                 )),
-                Some(rtkd_core::bridge_worker::BridgeWorker::start(context.clone())),
+                Some(rtkd_core::bridge_worker::BridgeWorker::start(
+                    context.clone(),
+                )),
                 Some(rtkd_core::webhooks::WebhookWorker::start(
                     context.clone(),
                     custodian_peer,
@@ -2604,10 +2613,14 @@ async fn run(
                         () = context.lifecycle.shutdown.cancelled() => return,
                         () = tokio::time::sleep(pause) => {}
                     }
-                    let Ok(runtime) = context.endpoint() else { return };
+                    let Ok(runtime) = context.endpoint() else {
+                        return;
+                    };
                     match runtime.resume_embedded_broker().await {
                         Ok(_) => break,
-                        Err(error) => tracing::debug!(%error, "the installation's broker did not start"),
+                        Err(error) => {
+                            tracing::debug!(%error, "the installation's broker did not start")
+                        }
                     }
                     pause = (pause * 2).min(std::time::Duration::from_secs(60));
                 }
@@ -2690,7 +2703,8 @@ async fn run(
         // the agent with itself (PRD §11.7). Wakes it receives stay due for the next. A shared
         // one stays: `rtk daemon run`, the user service and `rtk-mcp` keep it.
         let of_one_command = resume_embedded && !share_token;
-        let agents = if of_one_command || matches!(enroll, rtkd_core::endpoint::EnrollAs::Bridge(_)) {
+        let agents = if of_one_command || matches!(enroll, rtkd_core::endpoint::EnrollAs::Bridge(_))
+        {
             None
         } else {
             Some(rtkd_core::agent::AgentWorker::start(context.clone(), host).await?)
@@ -2701,7 +2715,9 @@ async fn run(
             rtkd_core::service::notify_ready()?;
             let runtime = context.endpoint()?;
             let stop = context.lifecycle.shutdown.clone();
-            Some(tokio::spawn(async move { runtime.attach_provisioned(stop).await }))
+            Some(tokio::spawn(async move {
+                runtime.attach_provisioned(stop).await
+            }))
         } else {
             None
         };
