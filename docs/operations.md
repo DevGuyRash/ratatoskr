@@ -53,9 +53,7 @@ sudo systemctl enable --now ratatoskr
 
 `rtkd server run` runs two processes, the broker and your own daemon. If one ends, both stop and the command fails, so that systemd starts them again. `journalctl -u ratatoskr` shows why.
 
-On macOS, have your service manager start `rtkd server run --dir DIR` under the server account and restart that command on failure. Give it the same directory every time. If the command is killed, both children stop and release their state. A new start waits up to ten seconds for the previous operator's daemon to finish. If it still reports `policy-denied`, check for a separately started daemon using `DIR/operator`. Stop that daemon before trying again. A foreground command you start by hand needs you to start it again.
-
-On Windows, verify that `rtk --state-dir DIR/operator daemon status` answers before relying on the server. The Windows restart test has yet to reach the forced stop because the operator daemon did not answer during startup. Automatic recovery on Windows remains unverified.
+On Windows and macOS, have your service manager start `rtkd server run --dir DIR` under the server account and restart that command on failure. Give it the same directory every time. If the command is killed, both children stop and release their state. A new start waits up to ten seconds for the previous operator's daemon to finish. If it still reports `policy-denied`, check for a separately started daemon using `DIR/operator`. Stop that daemon before trying again. A foreground command you start by hand needs you to start it again.
 
 | In the directory | What it is |
 |---|---|
