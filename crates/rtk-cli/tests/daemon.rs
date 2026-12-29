@@ -241,7 +241,63 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                 })
                 .await,
         );
-        let native = rtk_sdk::native_locator(&located.locator.decode().unwrap());
+        // Use exactly what a reader receives, without decoding protocol artifacts.
+        let query = format!("linkeditem{kind:?}");
+        let sent = daemon
+            .call::<ops::MessageSend>(&MessageSendRequest {
+                space,
+                thread: None,
+                text: query.clone(),
+                idempotency_key: rtk_types::RequestId::from_bytes(match kind {
+                    LocatorKind::Message => [98; 16],
+                    LocatorKind::Thread => [99; 16],
+                    _ => [100; 16],
+                }),
+                reply_to: None,
+                automatic: None,
+                quote: None,
+                mentions: vec![],
+                role_mentions: vec![],
+                refs: vec![located.locator],
+                attachments: vec![],
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: vec![],
+                retention: None,
+                burn: None,
+                derivative_policy: None,
+            })
+            .await;
+        assert!(matches!(
+            sent.reply,
+            Reply::Completed { .. }
+                | Reply::Reported {
+                    outcome: rtk_types::Outcome::DurablyQueued,
+                    ..
+                }
+        ));
+        let native = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let found = completed(
+                    daemon
+                        .call::<ops::MessageSearch>(&SearchRequest {
+                            space: Some(space),
+                            query: query.clone(),
+                            page: support::page(Some(space), 10),
+                        })
+                        .await,
+                );
+                if let Some(message) = found.items.first() {
+                    break serde_json::to_value(message).unwrap()["refs"][0]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(native.starts_with("ratatoskr:loc/"));
         for url in [native, located.url.unwrap()] {
             let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
                 .env_clear()
