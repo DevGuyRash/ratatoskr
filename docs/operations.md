@@ -220,6 +220,8 @@ rtk send --space space:… --text 'Hello'
 ```
 
 `rtk up` prints the principal ID of the machine it runs on.
+With `rtk reaction send`, only your latest token counts. Reactions inherit the target’s burn rules and remaining retention time. Burning the latest reaction removes your token on that endpoint.
+
 
 ### Somebody who lost their computer
 

@@ -1007,7 +1007,7 @@ pub(crate) fn made_of(tx: &Tx<'_>, id: OutboxId) -> Result<BTreeSet<MessageRef>>
 pub(crate) fn inherited_burn(
     ctx: &mut Ctx<'_>,
     record: &SpaceRecord,
-    compose: &Compose,
+    compose: &mut Compose,
 ) -> Result<(HeaderBurnClass, rtk_proto::MessageLineage)> {
     let mut burn_class = chosen_burn(ctx, record, compose)?;
     if matches!(compose.payload, Payload::Text(_))
@@ -1135,7 +1135,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if record.policy.is_guest(ctx.principal()?) {
         crate::join_link::guest_says(&compose.payload)?;
     }
-    let (mut burn_class, lineage) = inherited_burn(ctx, &record, &compose)?;
+    let (mut burn_class, lineage) = inherited_burn(ctx, &record, &mut compose)?;
     let made_of = crate::lineage::direct(ctx.tx, &compose)?;
     let mut envelope = if crate::state_control::lasts(&compose.payload) {
         let envelope = record.policy.envelope()?;

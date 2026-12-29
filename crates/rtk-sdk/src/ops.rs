@@ -1154,7 +1154,16 @@ pub(crate) fn apply_sequenced(
             // Reactions coalesce per principal and carry no authority (§6.9).
             let mut key = seq_key(reaction.target.space, reaction.target.seq);
             key.extend_from_slice(sender.as_bytes());
-            ctx.tx.put(kind::REACTION, &key, &reaction.token)?;
+            if receive::message(ctx.tx, reaction.target.space, reaction.target.seq)?
+                .is_none_or(|held| held.status != MessageStatus::Burned)
+                && ctx
+                    .tx
+                    .get::<(Seq, ReactionToken)>(kind::REACTION, &key)?
+                    .is_none_or(|(seq, _)| seq < message.seq)
+            {
+                ctx.tx
+                    .put(kind::REACTION, &key, &(message.seq, reaction.token))?;
+            }
         }
         Payload::Notice(notice) => {
             match notice.supersedes {
@@ -2626,10 +2635,10 @@ impl Endpoint {
     /// How many principals reacted to `target` with `token`.
     pub async fn reactions(&self, target: MessageRef, token: ReactionToken) -> Result<usize> {
         self.run(move |ctx| {
-            let all: Vec<(Vec<u8>, ReactionToken)> = ctx
+            let all = ctx
                 .tx
-                .scan(kind::REACTION, &seq_key(target.space, target.seq))?;
-            Ok(all.into_iter().filter(|(_, t)| *t == token).count())
+                .scan::<(Seq, ReactionToken)>(kind::REACTION, &seq_key(target.space, target.seq))?;
+            Ok(all.into_iter().filter(|(_, (_, t))| *t == token).count())
         })
         .await
     }

@@ -307,7 +307,7 @@ fn send_in(
     crate::ops::prepare_quote(ctx, &mut compose)?;
     crate::ops::prepare_reply(ctx, &compose)?;
     crate::mention::prepare(ctx, &mut compose)?;
-    let (class, _) = crate::outbox::inherited_burn(ctx, &record, &compose)?;
+    let (class, _) = crate::outbox::inherited_burn(ctx, &record, &mut compose)?;
     let envelope = crate::outbox::send_envelope(ctx.tx, &record, to, compose.retention)?;
     let delivery = Delivery {
         mentions: compose.mentions,
