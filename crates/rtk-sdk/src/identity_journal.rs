@@ -1528,7 +1528,11 @@ fn replay(
         recorded: &recorded,
         verifier: ctx.inner.webauthn(),
     };
-    let mut state = rtk_identity::replay_identity(&entries, &cx, now)?;
+    let read = rtk_identity::JournalPoint {
+        position: through,
+        at: completed_at(ctx, principal)?.unwrap_or(Timestamp::from_millis(0)),
+    };
+    let mut state = rtk_identity::replay_observed_identity(&entries, &cx, now, read)?;
     // One that waits is shown, and decides nothing about the controllers yet.
     if let Some(shown) = &shown {
         state.recoveries = recoveries(shown)?;

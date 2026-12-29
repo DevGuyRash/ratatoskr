@@ -1231,7 +1231,8 @@ async fn a_question_whose_request_closed_does_not_come_back_when_the_answer_expi
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_e3_approval_waits_for_controllers() {
     let w = world(8681).await;
-    w.broker.serve_journal_pages(common::broker::JournalPage::Kept);
+    w.broker
+        .serve_journal_pages(common::broker::JournalPage::Kept);
     w.asks(
         id(8),
         common::NOTIFY_E3,
@@ -1275,7 +1276,8 @@ async fn managed_e3_approval_waits_for_controllers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_decide_sends_the_exact_two_key_decision() {
     let w = world(8680).await;
-    w.broker.serve_journal_pages(common::broker::JournalPage::Kept);
+    w.broker
+        .serve_journal_pages(common::broker::JournalPage::Kept);
     w.asks(
         id(8),
         common::NOTIFY_E3,

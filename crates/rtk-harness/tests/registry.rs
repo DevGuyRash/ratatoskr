@@ -264,7 +264,17 @@ fn merged_retention_and_approval_machines_execute_their_standing_regressions() {
             );
             assert!(!result.checks.is_empty());
             if id == "H-RACE-9" {
-                assert!(result.checks.iter().any(|(name, _)| name.contains("delayed propagation")));
+                for hour in [72, 73, 74] {
+                    let expected = format!(
+                        "delayed propagation of veto at hour {hour}, 576 two-device orders"
+                    );
+                    assert!(
+                        result
+                            .checks
+                            .iter()
+                            .any(|(name, passed)| *passed && name == &expected)
+                    );
+                }
             }
         }
     }
