@@ -2733,7 +2733,14 @@ fn initial_policy(
         template.policy.incident_retention_floor_days.unwrap_or(0),
     ));
     let mut policy = SpacePolicy {
-        labels: Default::default(),
+        labels: rtk_labels::labels::SpaceLabelPolicy {
+            egress_expansion: if template.policy.expansion_hold {
+                rtk_labels::inventory::ExpansionPolicy::Hold
+            } else {
+                rtk_labels::inventory::ExpansionPolicy::Notify
+            },
+            ..Default::default()
+        },
         name: template.template.id().to_owned(),
         retention_options: None,
         template: template.template,
@@ -6176,6 +6183,7 @@ pub(crate) fn record_admission_data(
         ]
         .concat();
         ctx.tx.put("admission-egress", &key, d)?;
+        crate::egress::applied(ctx, space, seq, d)?;
         ctx.tx.put("egress-sequenced", &key, &(seq, d))?;
     }
     if let Some(intent) = &data.join_intent {
