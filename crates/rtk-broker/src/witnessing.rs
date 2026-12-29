@@ -436,14 +436,6 @@ impl Publisher {
         let authority = crate::audit::collect(shared).await?;
         let evidence = heads(shared, &shared.journals.evidence).await?;
         shared.check_running()?;
-        let inputs = authority
-            .into_iter()
-            .map(|head| (rtk_store::JournalKind::Authority, head))
-            .chain(
-                evidence
-                    .into_iter()
-                    .map(|head| (rtk_store::JournalKind::Evidence, head)),
-            );
         let publisher = shared
             .publisher
             .clone()
@@ -456,9 +448,17 @@ impl Publisher {
                 .lock()
                 .map_err(|_| BrokerError::refused(Outcome::Failed))?;
             let mut indexed = Vec::new();
+            let inputs = authority
+                .iter()
+                .map(|head| (rtk_store::JournalKind::Authority, head))
+                .chain(
+                    evidence
+                        .iter()
+                        .map(|head| (rtk_store::JournalKind::Evidence, head)),
+                );
             for (kind, head) in inputs {
-                let index = log.append_once(rtk_kt::encode_journal_head(&head)?)?;
-                indexed.push((kind, head, index));
+                let index = log.append_once(rtk_kt::encode_journal_head(head)?)?;
+                indexed.push((kind, head.clone(), index));
             }
             let mut audit_proofs = Vec::new();
             for head in audit.heads()? {
