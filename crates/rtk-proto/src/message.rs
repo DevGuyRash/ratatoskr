@@ -540,6 +540,14 @@ impl DispatchableMessage {
         })
     }
 
+    /// Tell whoever gets it this status in place of the one a result carries. What a recipient's
+    /// failure means for the request, the endpoint of whoever asked knows better than its sender (§10.3).
+    pub fn tell(&mut self, status: crate::ResultStatus) {
+        if let Payload::Result(result) = &mut self.message.body.payload {
+            result.status = status;
+        }
+    }
+
     /// The level it is dispatched at.
     pub fn level(&self) -> WakeLevel {
         self.level
@@ -568,7 +576,7 @@ impl DispatchableMessage {
     }
 
     /// The validated message, for provenance and references. A secret payload in it has no
-    /// envelopes and no policy left.
+    /// envelopes and no policy left, and a result says what [`tell`](Self::tell) said last.
     pub fn message(&self) -> &ValidatedMessage {
         &self.message
     }

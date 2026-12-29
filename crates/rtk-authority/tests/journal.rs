@@ -419,3 +419,48 @@ async fn whoever_was_revoked_is_named_once() {
     let after = a.follow_journal(person.principal, &person.journal).await;
     assert!(after.is_err());
 }
+
+/// §20.1. The log must stop endorsing a decision immediately on replay,
+/// even while the old device declaration and controller keys still stand.
+#[tokio::test]
+async fn a_device_that_starts_serving_agents_stops_deciding_in_the_log() {
+    let mut f = Fixture::new();
+    let a = open(&f).await;
+    let (mut person, _) = Person::new(&mut f, &a, 2).await;
+    let device = person.device();
+    let principal = person.principal;
+    let controller = &f.controllers[&principal][0];
+    let holding = Signed::sign(
+        rtk_identity::ControllerHolding {
+            principal,
+            device,
+            key: controller.verifying_key(),
+        },
+        controller,
+    )
+    .unwrap();
+    for serves_agents in [false, true, false] {
+        let standing = rtk_identity::DeviceStanding {
+            principal,
+            device,
+            host: rtk_identity::HostMark::new(principal, Some(b"phone"), None),
+            serves_agents,
+            controllers: vec![holding.clone()],
+            classes: None,
+            at: f.clock.now(),
+        };
+        let signed = Signed::sign(standing, &person.key).unwrap();
+        person.write(
+            &f,
+            IdentityEvent::Record(IdentityRecord::DeviceStanding(signed)),
+        );
+        let current = person.read_by(&a).await;
+        assert_eq!(
+            current
+                .entry
+                .attributes
+                .contains(&rtk_kt::KtAttribute::DecidingDevice(device)),
+            person.journal.len() == 1
+        );
+    }
+}

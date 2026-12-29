@@ -148,10 +148,14 @@ pub(crate) fn round(ctx: &Ctx<'_>, of: &Partner) -> Result<Vec<SpaceId>> {
         }
     }
     spaces.sort_unstable();
-    let reached = lock(&ctx.inner.partners_reached);
-    if let Some(last) = reached.get(&BrokerId::from_key(&of.key)) {
-        let next = spaces.partition_point(|space| space <= last);
-        spaces.rotate_left(next);
+    let mut reached = lock(&ctx.inner.partners_reached);
+    let id = BrokerId::from_key(&of.key);
+    if let Some(last) = reached.get(&id) {
+        spaces.retain(|space| space > last);
+        if spaces.is_empty() {
+            // The remaining spaces left the round while the partner was away.
+            reached.remove(&id);
+        }
     }
     Ok(spaces)
 }

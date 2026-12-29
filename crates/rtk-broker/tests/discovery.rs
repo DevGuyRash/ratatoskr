@@ -189,6 +189,7 @@ async fn directory(env: Env) {
             space,
             epoch: 0,
             policy: policy.clone(),
+            retention: None,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
@@ -304,6 +305,7 @@ async fn directory(env: Env) {
             space: other,
             epoch: 0,
             policy: created,
+            retention: None,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
@@ -322,6 +324,7 @@ async fn directory(env: Env) {
             space: third,
             epoch: 0,
             policy: wanted,
+            retention: None,
         })
         .await;
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
@@ -406,6 +409,7 @@ async fn card_limits(env: Env) {
             space,
             epoch: 0,
             policy: admin_only,
+            retention: None,
         })
         .await;
     assert_eq!(refused(&denied), Outcome::PolicyDenied);
@@ -413,6 +417,7 @@ async fn card_limits(env: Env) {
         space,
         epoch: 0,
         policy,
+        retention: None,
     };
     for _ in 0..2 {
         open_or_refusal::<rtk_broker::wire::SpaceCreated>(&client.call(&create).await).unwrap();
@@ -474,6 +479,7 @@ async fn moderation(env: Env) {
                                 space,
                                 epoch: 0,
                                 policy,
+                                retention: None,
                             })
                             .await,
                     )
@@ -603,6 +609,7 @@ async fn principal_probation(env: Env) {
         space: SpaceId::from_bytes(random16()),
         epoch: 0,
         policy: policy.clone(),
+        retention: None,
     };
     let create = own_space();
     let created = linked.call(&create).await;
@@ -622,6 +629,7 @@ async fn principal_probation(env: Env) {
             space: hosting,
             epoch: 0,
             policy: trusted_policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
@@ -1064,6 +1072,7 @@ async fn join_requests(env: Env) {
             space: open,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
@@ -1083,6 +1092,7 @@ async fn join_requests(env: Env) {
             space: closed,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&reply).unwrap();
@@ -1638,6 +1648,7 @@ async fn join_cap(env: Env) {
                 space,
                 epoch: 0,
                 policy,
+                retention: None,
             })
             .await,
     )
@@ -1742,6 +1753,7 @@ async fn welcome_is_kept(env: Env) {
                 space,
                 epoch: 0,
                 policy,
+                retention: None,
             })
             .await,
     )
@@ -1830,6 +1842,7 @@ async fn join_poll_reads_while_a_writer_is_held(env: Env) {
                 space,
                 epoch: 0,
                 policy,
+                retention: None,
             })
             .await,
     )

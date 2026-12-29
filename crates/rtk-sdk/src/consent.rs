@@ -154,6 +154,9 @@ impl crate::Endpoint {
         &self,
     ) -> Result<Vec<rtk_explain::consent::StandingAllowance>> {
         self.run(|ctx| {
+            if !usable(ctx)? {
+                return Ok(Vec::new());
+            }
             let Some(manifest) = crate::ops::consent_config(ctx.tx)?.0 else {
                 return Ok(Vec::new());
             };
@@ -299,10 +302,11 @@ pub(crate) fn evaluate(
     action: ConsentAction,
     world: &rtk_policy::ConsentWorld,
 ) -> Result<ConsentResult> {
-    let own = matches!(
-        action,
-        ConsentAction::Derivatives | ConsentAction::SpacePosture
-    ) && world.sender == Some(ctx.principal()?);
+    // A new member is evidence for our own send posture, not a grantee.
+    // Derivative publication checks the author's restrictions here. The
+    // permission granted to other members is checked on the projection.
+    let own = action == ConsentAction::SpacePosture
+        || action == ConsentAction::Derivatives && world.sender == Some(ctx.principal()?);
     for_decision(ctx)?.evaluate(ctx, action, world, own)
 }
 
@@ -319,15 +323,20 @@ pub(crate) fn usable(ctx: &Ctx<'_>) -> Result<bool> {
 pub(crate) struct DecisionRules {
     pub manifest: Option<ConsentManifest>,
     pub policy: Option<rtk_policy::AgentConsentPolicy>,
-    withdrawn: bool,
+    pub withdrawn: bool,
 }
 
 pub(crate) fn for_decision(ctx: &Ctx<'_>) -> Result<DecisionRules> {
     let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
     let withdrawn = !usable(ctx)?;
     if withdrawn && let Some(held) = &mut manifest {
-        held.rules
-            .retain(|rule| rule.decision() != rtk_proto::ConsentDecision::Allow);
+        // Posture governs our own sends and destinations. A lapsed allowance
+        // with a ceiling still asks (§12.9).
+        held.rules.retain(|rule| {
+            rule.action() == ConsentAction::SpacePosture
+                || rule.decision() != rtk_proto::ConsentDecision::Allow
+                || rule.ceiling().is_some() && !rtk_policy::consent_rule_live(rule, ctx.now)
+        });
     }
     Ok(DecisionRules {
         manifest,
@@ -344,20 +353,34 @@ impl DecisionRules {
         world: &rtk_policy::ConsentWorld,
         own: bool,
     ) -> Result<ConsentResult> {
-        // Defaults can grant permission too. A withdrawal disables those grants without
-        // rejecting ordinary messages or excusing a principal from its own restrictions.
-        if self.withdrawn && !own {
-            return Ok(ConsentResult::Deny {
-                revealed_rule: None,
-            });
-        }
-        Ok(rtk_policy::evaluate_private_consent(
+        let kind = ctx.identity()?.credential.statement.kind;
+        let result = rtk_policy::evaluate_private_consent(
             ctx.now,
             self.manifest.as_ref(),
             action,
             world,
-            ctx.identity()?.credential.statement.kind,
+            kind,
             self.policy.as_ref(),
-        ))
+        )
+        .after_withdrawal(self.withdrawn, own);
+        if let Some(sink) = ctx.inner.consent_trace.get() {
+            use rtk_env::TraceSink;
+            let input = (
+                &self.manifest,
+                action,
+                world,
+                kind,
+                &self.policy,
+                self.withdrawn,
+                own,
+            );
+            sink.record(rtk_env::TraceRecord::new(
+                "runtime.consent.private",
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_codec::to_vec(&result).unwrap_or_default(),
+                ctx.now,
+            ));
+        }
+        Ok(result)
     }
 }
