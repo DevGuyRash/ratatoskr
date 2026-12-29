@@ -705,6 +705,9 @@ async fn introduced(
         );
     }
     if let rtk_sdk::IntroductionStatus::Ended(outcome) = sent.status {
+        if outcome == Outcome::SignatureInvalid {
+            return crate::api::reported(operation, outcome, None, Some(super::airlock::MISMATCH));
+        }
         return crate::api::reported(
             operation,
             outcome,
@@ -716,6 +719,23 @@ async fn introduced(
     }
     // Nobody thinks about what never left this machine (§12.9).
     if !sent.submitted {
+        if endpoint
+            .endpoint()
+            .who(peer)
+            .await
+            .map_err(domain)?
+            .credential
+            .is_none()
+        {
+            return crate::api::reported(
+                operation,
+                Outcome::CeremonyRequired,
+                Some(proposal),
+                Some(
+                    "Their home organization is not known yet. Nobody was asked. This device will check again and send the introduction once it can verify who they are.",
+                ),
+            );
+        }
         return crate::api::reported(
             operation,
             Outcome::CeremonyRequired,

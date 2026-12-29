@@ -769,9 +769,13 @@ impl SystemInstaller {
             crate::custody::decode_network_provision(&bytes)?;
             files.insert(service.configured("network", "rce"), bytes);
         }
+        let mut anchors = BTreeMap::new();
         for (service, path) in &self.brokers {
             let bytes = source(path, MAX_FILE)?;
             crate::endpoint::decode_remote_provision(&bytes)?;
+            if self.partner_orgs.contains_key(service) {
+                anchors.insert(*service, bytes.clone());
+            }
             files.insert(service.configured("broker", "rce"), bytes);
         }
         for (service, path) in &self.kt_trust {
@@ -782,7 +786,12 @@ impl SystemInstaller {
         }
         for (service, path) in &self.partner_orgs {
             let bytes = source(path, MAX_FILE)?;
-            crate::partners::decode(&bytes)?;
+            let broker = match anchors.remove(service) {
+                Some(bytes) => Some(bytes),
+                None => held(&service.configured("broker", "rce"))?,
+            };
+            let previous = held(&service.configured("partner-orgs", "rce"))?;
+            crate::partners::check_service(broker.as_deref(), &bytes, previous.as_deref())?;
             files.insert(service.configured("partner-orgs", "rce"), bytes);
         }
         for (service, path) in &self.backup_keys {

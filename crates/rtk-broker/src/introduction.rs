@@ -99,7 +99,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     shared.journals.require_not_fail_closed()?;
-    if shared.is_revoked(caller.principal, caller.device).await? {
+    if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
     let accepted = Accepted {
@@ -191,7 +191,10 @@ where
             .unwrap_or_default();
         if !before.contains(&caller.device) {
             for &device in &before {
-                if shared.is_revoked(caller.principal, device).await? {
+                if shared
+                    .revoked_in(caller.principal, device, Some(caller.org))
+                    .await?
+                {
                     removed.insert(device);
                 }
             }

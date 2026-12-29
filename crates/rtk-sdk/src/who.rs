@@ -88,9 +88,15 @@ impl Who {
             .as_ref()
             .and_then(|facts| facts.logged_handle(ctx.now, log.as_ref().map(|log| &log.kt)))
             .and_then(|(raw, at)| Some((handle(raw)?, at)));
-        let name = if let Some(here) = here {
+        let same_org = credential
+            .zip(own.as_ref())
+            .is_some_and(|(held, own)| held.org == own.credential.statement.org);
+        let name = if let Some(here) = here.filter(|_| same_org) {
             Name::OwnAgent(here)
-        } else if sponsored && credential.is_some_and(|held| held.kind == PrincipalKind::Agent) {
+        } else if same_org
+            && sponsored
+            && credential.is_some_and(|held| held.kind == PrincipalKind::Agent)
+        {
             Name::Admitted
         } else {
             match logged {
@@ -107,9 +113,7 @@ impl Who {
         Ok(Self {
             principal,
             credential: credential.map(|held| (held.kind, held.org)),
-            same_org: credential
-                .zip(own.as_ref())
-                .is_some_and(|(held, own)| held.org == own.credential.statement.org),
+            same_org,
             name,
         })
     }

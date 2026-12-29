@@ -192,8 +192,8 @@ async fn a_removal_that_was_cut_off_is_finished_by_the_next_start() {
     assert_eq!(roster(&alice, space).await.0, before + 1);
 }
 
-/// The daemon that expels a member is killed once the broker shut it out, before the other members
-/// have the organization's word. Its next start finishes that by itself.
+/// The issuer and embedded broker are killed after the broker accepted the whole
+/// decision. On restart the journal still supplies the proof needed for removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_expulsion_that_was_cut_off_is_finished_by_the_next_start() {
     let mut alice = Daemon::start_person().await;
@@ -318,8 +318,17 @@ async fn a_revoked_member_is_taken_out_while_everybody_who_administers_the_space
     drop(bob.process.take());
 
     expel(&alice, carol_up.principal).await;
-    // Dave may remove nobody who was not revoked.
+    let leaving = async || match view(&dave, space).await.leaving {
+        leaving if leaving.is_empty() => Err(json!("nobody has to leave")),
+        _ => Ok(()),
+    };
+    eventually("Dave knows that Carol has to leave", leaving).await;
+    let known = std::time::Instant::now();
+    // Bob comes before Dave, who waits a minute for him, and not until some later round.
     removed(&dave, space, carol_up.device).await;
+    let waited = known.elapsed();
+    assert!(waited.as_secs() < 85, "Dave took {waited:?}");
+    // Dave may remove nobody who was not revoked.
     assert!(view(&dave, space).await.leaving.is_empty());
 
     bob.restart().await;

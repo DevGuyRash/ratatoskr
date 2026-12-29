@@ -66,8 +66,8 @@ async fn pre_entitlement_signed_invitation_offer_and_rejoin_keep_their_bytes() {
     let pki = Pki::new(std::sync::Arc::new(rtk_env::ManualClock::new(
         Timestamp::from_millis(1_800_000_000_000),
     )));
-    let alice = Member::enroll(&pki, 9501, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 9502, PrincipalKind::Human).await;
+    let alice = Member::legacy_human(&pki, 9501).await;
+    let bob = Member::legacy_human(&pki, 9502).await;
     // What the invitation says is what an earlier version signed, whatever a new space says today.
     let recorded = include_str!("golden/identity-admission.txt");
     let (first, _) = recorded.split_once('\n').unwrap();
