@@ -162,8 +162,10 @@ impl Seat {
         };
         let rendered = e.proposal(id).await.unwrap();
         assert!(rendered.text.contains("Appoint broker"));
-        assert!(rendered.text.contains("ordering checkpoint only"));
-        assert!(!rendered.text.contains("reported checking"));
+        assert_ne!(
+            rendered.text.contains("ordering checkpoint only"),
+            rendered.text.contains("reported checking")
+        );
         let yes = e
             .confirm_proposal(
                 rendered.proposal,
@@ -371,7 +373,12 @@ fn conflicts_before_and_after_voting() {
 
 #[test]
 fn interrupted_removal_after_succession() {
-    run_journey(interrupted_removal);
+    run_journey(|| interrupted_removal(false));
+}
+
+#[test]
+fn unanswered_removal_at_the_inspected_tip_survives_once() {
+    run_journey(|| interrupted_removal(true));
 }
 
 #[test]
@@ -428,7 +435,7 @@ async fn name_successor(a: &Seat, space: SpaceId) {
 
 /// PRD §4.7, §18.4. A nonvoting member has two admissions. The
 /// administrator stops after the first commit, before preparing the second.
-async fn interrupted_removal() {
+async fn interrupted_removal(before_loss: bool) {
     let world = World::new().await;
     let first = world.start(world.env.seed, None).await.unwrap();
     let pki = &world.pki;
@@ -505,6 +512,34 @@ async fn interrupted_removal() {
     );
     first.shutdown().await;
     let proposal = world.propose(space, SECOND).await.unwrap();
+    let pending = if before_loss {
+        let order = e
+            .order_removal(space, other[0].member.principal, None)
+            .await
+            .unwrap();
+        let id = e.queue_native_removal(space, order[0].0).await.unwrap();
+        assert!(e.commit_native_change(&a.client, id).await.is_err());
+        assert!(e.is_undecided(id).await.unwrap());
+        let mut inspection = rtk_broker::succession::Offer {
+            checked_at: pki.now(),
+            epoch: before.epoch + 1,
+            generations: Default::default(),
+            proposal: proposal.clone(),
+        };
+        let signed = |report| rtk_proto::Signed::sign(report, &signer(&SECOND)).unwrap();
+        assert_eq!(
+            e.inspect_succession(signed(inspection.clone()))
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::Fenced
+        );
+        inspection.epoch = before.epoch;
+        e.inspect_succession(signed(inspection)).await.unwrap();
+        Some((order, id))
+    } else {
+        None
+    };
     let vote = a.vote(&proposal).await;
     let decision = Appointment {
         continuity: None,
@@ -522,12 +557,17 @@ async fn interrupted_removal() {
         space,
     );
     client.connected(sdk::WAIT).await.unwrap();
-    let order = e
-        .order_removal(space, other[0].member.principal, None)
-        .await
-        .unwrap();
+    let (order, id) = if let Some(pending) = pending {
+        pending
+    } else {
+        let order = e
+            .order_removal(space, other[0].member.principal, None)
+            .await
+            .unwrap();
+        let id = e.queue_native_removal(space, order[0].0).await.unwrap();
+        (order, id)
+    };
     assert_eq!(order.len(), 2);
-    let id = e.queue_native_removal(space, order[0].0).await.unwrap();
     e.commit_native_change(&client, id).await.unwrap();
     assert_eq!(e.space_info(space).await.unwrap().devices.len(), 2);
     // A wrong connection must not prepare, consume or lock the next order.
