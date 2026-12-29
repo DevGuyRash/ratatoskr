@@ -53,6 +53,7 @@ pub fn seal_box(
         created_at: d.created_at,
         source_label: d.source_label,
         level: d.level,
+        view_kind: None,
         content_digest: [0; 32],
     };
     let ciphertext = crate::linkbox::seal(fragment, passphrase, provenance, &content, signer, rng)?;

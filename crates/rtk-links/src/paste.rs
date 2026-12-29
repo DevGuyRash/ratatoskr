@@ -85,6 +85,7 @@ pub async fn prepare<N: PasteNotes>(
         created_at: now,
         source_label: d.source_label,
         level: d.level,
+        view_kind: Some(linkbox::ViewKind::Paste),
         content_digest: [0; 32],
     };
     let (fragment, ciphertext) = compute

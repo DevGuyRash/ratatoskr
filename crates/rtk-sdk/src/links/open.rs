@@ -33,6 +33,11 @@ impl OpenedLink {
         self.opened.provenance.statement.creator
     }
 
+    /// The view kind authenticated by the creating device, if recorded.
+    pub fn view_kind(&self) -> Option<linkbox::ViewKind> {
+        self.opened.provenance.statement.view_kind
+    }
+
     /// The authenticated content: a snapshot (see [`rtk_links::snapshot`]), pasted bytes, or a
     /// drop box descriptor.
     pub fn content(&self) -> &[u8] {

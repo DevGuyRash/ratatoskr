@@ -33,6 +33,7 @@ fn fixture() -> (
         created_at: Timestamp::from_millis(10),
         source_label: ConfidentialityLabel::Sealed,
         level: LinkLevel::L1,
+        view_kind: None,
         content_digest: [0; 32],
     };
     let fragment = Fragment::generate(Origin::parse("https://broker.example").unwrap());

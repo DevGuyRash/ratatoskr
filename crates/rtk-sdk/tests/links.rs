@@ -431,6 +431,10 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     let opened = linkbox::decrypt(&boxed, &OpenUrl::parse(&url).unwrap().fragment, None).unwrap();
     let certificate = endpoint.identity().await.unwrap().certificate.statement;
     let opened = opened.verify(&certificate, prepared.link).unwrap();
+    assert_eq!(
+        opened.provenance.statement.view_kind,
+        Some(linkbox::ViewKind::Snapshot)
+    );
     let snapshot = Snapshot::decode(&opened.content).unwrap();
     assert_eq!(snapshot.messages.len(), 1);
     assert!(
@@ -506,7 +510,7 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
     assert_eq!(world.state(&made).await, State::Live);
     let boxed = world.fetch(&made.url, true).await.unwrap();
     let content = world.open(&made, &boxed, None).await.unwrap();
-    assert!(Snapshot::is_snapshot(&content));
+    assert_eq!(Snapshot::decode(&content).unwrap().messages.len(), 1);
     assert_eq!(world.state(&made).await, State::Consumed);
     let second = world.fetch(&made.url, true).await.unwrap_err();
     assert_eq!(second.outcome(), Outcome::NotFound);
@@ -575,7 +579,7 @@ async fn an_l2_link_opens_only_with_its_passphrase() {
         .open(&made, &boxed, Some("correct horse battery staple"))
         .await
         .unwrap();
-    assert!(Snapshot::is_snapshot(&content));
+    assert_eq!(Snapshot::decode(&content).unwrap().messages.len(), 1);
     // The passphrase is gone from the creator once the link is revoked.
     world
         .client

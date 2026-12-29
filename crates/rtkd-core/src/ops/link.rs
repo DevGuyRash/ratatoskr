@@ -1087,7 +1087,7 @@ async fn open(
         )
         .await
         .map_err(domain)?;
-    if !rtk_links::snapshot::Snapshot::is_snapshot(opened.content()) {
+    if opened.view_kind() != Some(rtk_links::linkbox::ViewKind::Snapshot) {
         return Err(Error::refused(
             Outcome::TargetMismatch,
             "the link holds pasted bytes or a drop box, not messages",

@@ -300,6 +300,7 @@ async fn native_open_scenario(oblivious: bool) {
             created_at: now,
             source_label: ConfidentialityLabel::Sealed,
             level,
+            view_kind: Some(rtk_links::linkbox::ViewKind::Paste),
             content_digest: [0; 32],
         };
         let wrong = SigningKey::generate(&mut SeededRng::from_u64(90), KeyClass::Device);
