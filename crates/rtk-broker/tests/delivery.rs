@@ -5801,6 +5801,121 @@ async fn file_repair_shared_journal_fences_delete_and_sweep() {
     files.stop().await;
 }
 
+// AT-SEQ-10. Two servers, each with its own identity, share the database and the file volume.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_servers_decide_once_whether_a_file_is_used_or_removed() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let pg = env.pg.as_ref().unwrap();
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        lease_pool: Some((pg.pool(&pg.leases, 4), DurationMs::from_secs(60))),
+        ..Default::default()
+    };
+    let first = env.start(start()).await;
+    let volume = env.path("state").join("blobs");
+    std::fs::create_dir_all(&volume).unwrap();
+    let mut stores = Stores::main(&env);
+    stores.state = "second".into();
+    let apart = env.path(&stores.state);
+    broker_directory(&apart);
+    std::os::unix::fs::symlink(&volume, apart.join("blobs")).unwrap();
+    let second = env.start_with(&stores, [43; 32], start(), None).await;
+
+    let owner = env.org.identity();
+    let mut a = Client::connect(first.addr, &env.ca, &owner).await;
+    let mut m = Client::connect(first.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut a, &mut [&mut m]).await;
+    let path = |hash: [u8; 32]| {
+        volume
+            .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+            .join(data_encoding::HEXLOWER.encode(&hash))
+    };
+    let member = m.id.clone();
+    a.close().await;
+    // The member's first use of a draft meets its removal by the owner at the other server.
+    let mut a = Client::connect(second.addr, &env.ca, &owner).await;
+    for round in 0..8u8 {
+        let blob = upload_file(&mut m, space).await;
+        let mut send = message(&m.id, space, 1, &Spec::text(), &[round; 8]);
+        attach(&mut m, &mut send, &[(blob, None)], clock.now()).await;
+        let delete = BlobDelete { space, blob };
+        let (sent, removed) = tokio::join!(m.call(&send), a.call(&delete));
+        match open_or_refusal::<SendAccepted>(&sent) {
+            Ok(sent) => {
+                open_or_refusal::<Accepted>(&removed).unwrap_err();
+                let read = read_for(&mut m, sent.annotation.statement.message_ref(), blob).await;
+                open_or_refusal::<BlobChunk>(&m.call(&read).await).unwrap();
+            }
+            Err(outcome) => {
+                assert_eq!(outcome, Outcome::PolicyDenied);
+                open_or_refusal::<Accepted>(&removed).unwrap();
+                assert!(!path(blob).exists());
+            }
+        }
+    }
+    a.close().await;
+
+    // Only the sequencing server reads who uses a file. The other one grants nothing, before the
+    // burn of the last message or after it.
+    let blob = upload_file(&mut m, space).await;
+    let mut uses = Vec::new();
+    for text in [b"first use", b"other use"] {
+        let mut send = message(&m.id, space, 1, &Spec::text(), text);
+        attach(&mut m, &mut send, &[(blob, None)], clock.now()).await;
+        uses.push(open_or_refusal::<SendAccepted>(&m.call(&send).await).unwrap());
+    }
+    let draft = BlobGet {
+        space,
+        blob,
+        index: 0,
+    };
+    let mut a = Client::connect(second.addr, &env.ca, &owner).await;
+    assert_eq!(refused(&a.call(&draft).await), Outcome::NotFound);
+    a.close().await;
+    let mut a = Client::connect(first.addr, &env.ca, &owner).await;
+    let mut reads = Vec::new();
+    for sent in &uses {
+        let read = read_for(&mut m, sent.annotation.statement.message_ref(), blob).await;
+        open_or_refusal::<BlobChunk>(&m.call(&read).await).unwrap();
+        reads.push(read);
+    }
+    let kept = path(blob).join("0");
+    let bytes = std::fs::read(&kept).unwrap();
+    open_or_refusal::<AuthorityAck>(&a.call(&burn_of(&owner, space, &uses[0])).await).unwrap();
+    assert_eq!(refused(&m.call(&reads[0]).await), Outcome::NotFound);
+    open_or_refusal::<BlobChunk>(&m.call(&reads[1]).await).unwrap();
+    open_or_refusal::<AuthorityAck>(&a.call(&burn_of(&owner, space, &uses[1])).await).unwrap();
+    assert_eq!(refused(&m.call(&reads[1]).await), Outcome::NotFound);
+    let mut late = message(&m.id, space, 1, &Spec::text(), b"after the burn");
+    attach(&mut m, &mut late, &[(blob, None)], clock.now()).await;
+    assert_eq!(refused(&m.call(&late).await), Outcome::PolicyDenied);
+    open_or_refusal::<Accepted>(&m.call(&BlobDelete { space, blob }).await).unwrap();
+
+    // A server that died after the decision left the directory. The next one finishes that
+    // removal and touches nothing uploaded since.
+    std::fs::create_dir(path(blob)).unwrap();
+    std::fs::write(&kept, bytes).unwrap();
+    let fresh = upload_file(&mut m, space).await;
+    m.close().await;
+    a.close().await;
+    first.stop().await;
+    let first = env.start(start()).await;
+    wait_for_sweep(&path(blob)).await;
+    let mut m = Client::connect(first.addr, &env.ca, &member).await;
+    let get = BlobGet {
+        blob: fresh,
+        ..draft
+    };
+    open_or_refusal::<BlobChunk>(&m.call(&get).await).unwrap();
+    m.close().await;
+    second.stop().await;
+    first.stop().await;
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_repair_sweep_passes_a_busy_postgres_fence() {
