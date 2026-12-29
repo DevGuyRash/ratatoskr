@@ -1075,9 +1075,9 @@
   },
   "preflight": {
     "outcomes": "90175845e908f95aa67a7e38f5c75479329a225532c6106ae2e1c582af5e6dc3",
-    "request": "1d4e75b16f01fd9566afc0ad96d7c9114660fa122b0941f3cdbf79a3b1dd781b",
-    "response": "aabbc7401ad9af66171087b3781e3d2643020ed707a710dfb4a57cfbdc6457e7",
-    "schema": "cli.json.preflight/19"
+    "request": "a846048a5da959c0535e67ed5b6abd3568cbdc7f5aaef0cd681a30625f99c6b9",
+    "response": "fa133a12f00111255cb87199056d39cdc594c0406bffb915a05f5920d99aa6ec",
+    "schema": "cli.json.preflight/20"
   },
   "progress.send": {
     "outcomes": "261c9583f22845ccc432d4ef9e3c407104c84a74cff93f6f18b234a55f305fcf",
@@ -1399,15 +1399,15 @@
   },
   "space.create": {
     "outcomes": "23d93f4c9a2fcac11b1844919a3151c8ef09cc7f0241855d4c26e87f53e1b075",
-    "request": "9a4c9bef2c519cb308b08b1bcdb846f3c5fbc8637614b0ff77298a1197324131",
-    "response": "e519067924de0cecde5f86109dbccda092f421913fa4cb1dbfb80c3f47d38616",
-    "schema": "cli.json.space.create/10"
+    "request": "11ff8e7d6032bf97710dedb8be1dd8612cbc86c515842c0c912d93f0a8beba01",
+    "response": "721d47d0bb06deea9362ad251eed704e19f357e85358ee539b9c7e75c552c67b",
+    "schema": "cli.json.space.create/11"
   },
   "space.fork": {
     "outcomes": "67338ce513114e7ac872454969d5eae4b80fb818a2bd6f113a535d91c7fe9d22",
-    "request": "8c570af0310bdd212d5dfa5e55b9112a2e2ec673c31cd9f0feecc7acf2e72bb9",
-    "response": "de8f10058d474fecb51dca52ba6f7f9b9db42382a76aa798ce7c224661946d94",
-    "schema": "cli.json.space.fork/11"
+    "request": "a5af1803b65c5c4381a9455c40d7e1db53a17561a41756c936513e89165996a4",
+    "response": "486dbdb413a74a09eaf3f22214212665fac1f07039d08e0905dbe07e0ed03cdd",
+    "schema": "cli.json.space.fork/12"
   },
   "space.get": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
@@ -1561,9 +1561,9 @@
   },
   "template.apply": {
     "outcomes": "23d93f4c9a2fcac11b1844919a3151c8ef09cc7f0241855d4c26e87f53e1b075",
-    "request": "5e79f2261412d0bdfa63ddadc1bc7a5eb84c072e7846e2d37b276f62114c7115",
-    "response": "64efcc3787737b38751ec54dd86d61c0677bd03b79d926b02907c646260f2a88",
-    "schema": "cli.json.template.apply/10"
+    "request": "4046ace6c5f690a63a2eed872a6422feb0af0c5a38cc4be657e9c3e1e181cf29",
+    "response": "63c17ce81d4c9ef916eecf4d0d8e6a89d953467fd9c1deb0bc1a049eac2c69cc",
+    "schema": "cli.json.template.apply/11"
   },
   "template.get": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",

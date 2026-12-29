@@ -20,6 +20,9 @@ pub(super) fn visible_policy<S: serde::Serializer>(
     policy.serialize(serializer)
 }
 
+/// Absence limits shown before creating a Keep little space.
+pub const KEEP_LITTLE_WARNING: &str = "Anyone away for more than a day misses the message forever. Anyone away for more than a week must be let in again.";
+
 /// Create a space from a capability-identified template; policy is evaluated by the daemon.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -39,13 +42,12 @@ pub struct SpaceCreateRequest {
     pub required_proven: Vec<CapabilityId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
-    /// Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.
+    /// Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_little: bool,
-    /// Default trigger from the first message. After-ack requires a finite ceiling.
+    /// Default triggers from the first message, as for thread creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<Via<BurnTrigger>>")]
-    pub default_burn: Option<BurnTrigger>,
+    pub default_burn: Option<BurnChoice>,
     /// Full edited template policy; evaluated together with the explicit constraints above.
     #[serde(serialize_with = "super::messaging::visible_policy")]
     #[schemars(with = "Option<Via<rtk_policy::TemplatePolicy>>")]
@@ -456,6 +458,15 @@ pub struct BurnChoice {
     /// refused.
     #[serde(default)]
     pub hide_until_floor: bool,
+}
+
+impl From<BurnChoice> for rtk_proto::HeaderBurnClass {
+    fn from(choice: BurnChoice) -> Self {
+        Self {
+            triggers: BurnClass::new(choice.triggers),
+            hide_until_floor: choice.hide_until_floor,
+        }
+    }
 }
 
 /// A role mention before the endpoint resolves it.

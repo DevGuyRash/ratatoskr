@@ -923,8 +923,7 @@ pub struct SpaceCreateArgs {
     /// Require proof of a capability from every member (repeatable). Unavailable without build evidence.
     #[arg(long, requires = "name", conflicts_with = "args")]
     pub require_proven: Vec<rtk_types::CapabilityId>,
-    /// Keep team messages until all recipients acknowledge or 60 seconds pass. No history or archive.
-    #[arg(long, requires = "name", conflicts_with = "args")]
+    #[arg(long, requires = "name", conflicts_with = "args", help = format!("Delete team messages on the last acknowledgment or after a day. No history or archive. {}", rtk_api::dto::KEEP_LITTLE_WARNING))]
     pub keep_little: bool,
     /// Show the full editable policy and expected label without creating the space.
     #[arg(long, requires = "name", conflicts_with = "args")]

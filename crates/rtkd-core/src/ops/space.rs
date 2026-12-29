@@ -1358,12 +1358,21 @@ async fn creation_options(
     endpoint: &EndpointRuntime,
     mut input: rtk_api::dto::SpaceCreateRequest,
 ) -> Result<rtk_sdk::space_management::CreationOptions> {
+    let mut default_burn = input.default_burn.map(rtk_proto::HeaderBurnClass::from);
     if input.keep_little {
         let retention = rtk_types::RetentionClass::new(
             rtk_types::DurationMs::ZERO,
-            Some(rtk_types::DurationMs::from_secs(60)),
+            Some(rtk_types::DurationMs::from_days(7)),
         );
-        let trigger = rtk_types::BurnTrigger::AfterAck;
+        let preset = rtk_proto::HeaderBurnClass {
+            triggers: rtk_types::BurnClass::new([
+                rtk_types::BurnTrigger::AfterAck,
+                rtk_types::BurnTrigger::AfterDuration {
+                    after: rtk_types::DurationMs::from_days(1),
+                },
+            ]),
+            hide_until_floor: false,
+        };
         if input.template.as_str() != SpaceTemplate::Team.id()
             || input.confidentiality != rtk_types::Confidentiality::Sealed
             || input.discoverability != rtk_types::Discoverability::Private
@@ -1379,15 +1388,15 @@ async fn creation_options(
                     || p.discoverability != input.discoverability
             })
             || input.retention.is_some() && input.retention != retention
-            || input.default_burn.is_some_and(|burn| burn != trigger)
+            || default_burn.as_ref().is_some_and(|burn| *burn != preset)
         {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
-                "Keep little needs a private, sealed, invite-only team with no history, archive, reporting or auditor, zero floor, a 60000 ms ceiling and after-ack. Use preflight and edit the expanded policy for other settings.",
+                "Keep little needs a private, sealed, invite-only team with no history, archive, reporting or auditor, zero floor, a seven-day ceiling and deletion on acknowledgment or after one day. Use preflight and edit the expanded policy for other settings.",
             ));
         }
         input.retention = retention;
-        input.default_burn = Some(trigger);
+        default_burn = Some(preset);
     }
     let (witness_k, witness_keys) = if let Some(witnesses) = input.witnesses {
         let keys = endpoint
@@ -1425,7 +1434,7 @@ async fn creation_options(
         policy: input.policy,
         confidentiality: input.confidentiality,
         discoverability: input.discoverability,
-        default_burn: input.default_burn,
+        default_burn,
         retention: input.retention,
         group,
         witness_k,

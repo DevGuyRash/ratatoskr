@@ -3704,6 +3704,27 @@
     "description": "Create a space from a template and explicit policy.",
     "inputSchema": {
       "$defs": {
+        "BurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
         "BurnTrigger": {
           "oneOf": [
             {
@@ -3908,13 +3929,13 @@
             "default_burn": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/BurnTrigger"
+                  "$ref": "#/$defs/BurnChoice"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+              "description": "Default triggers from the first message, as for thread creation."
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
@@ -3924,7 +3945,7 @@
               "default": "none"
             },
             "keep_little": {
-              "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+              "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
               "type": "boolean"
             },
             "kt_max_staleness": {
@@ -4237,7 +4258,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.create/10:request",
+      "$id": "urn:ratatoskr:cli.json.space.create/11:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -4255,13 +4276,13 @@
         "default_burn": {
           "anyOf": [
             {
-              "$ref": "#/$defs/BurnTrigger"
+              "$ref": "#/$defs/BurnChoice"
             },
             {
               "type": "null"
             }
           ],
-          "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+          "description": "Default triggers from the first message, as for thread creation."
         },
         "discoverability": {
           "$ref": "#/$defs/Discoverability"
@@ -4271,7 +4292,7 @@
           "default": "none"
         },
         "keep_little": {
-          "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+          "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
           "type": "boolean"
         },
         "kt_max_staleness": {
@@ -5481,6 +5502,27 @@
     "description": "Create a derived space with re-encrypted, attributed history.",
     "inputSchema": {
       "$defs": {
+        "BurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
         "BurnTrigger": {
           "oneOf": [
             {
@@ -5734,13 +5776,13 @@
             "default_burn": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/BurnTrigger"
+                  "$ref": "#/$defs/BurnChoice"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+              "description": "Default triggers from the first message, as for thread creation."
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
@@ -5750,7 +5792,7 @@
               "default": "none"
             },
             "keep_little": {
-              "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+              "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
               "type": "boolean"
             },
             "kt_max_staleness": {
@@ -6067,7 +6109,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/11:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/12:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -6732,6 +6774,27 @@
     "description": "Instantiate a space template after policy checks.",
     "inputSchema": {
       "$defs": {
+        "BurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
         "BurnTrigger": {
           "oneOf": [
             {
@@ -6936,13 +6999,13 @@
             "default_burn": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/BurnTrigger"
+                  "$ref": "#/$defs/BurnChoice"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+              "description": "Default triggers from the first message, as for thread creation."
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
@@ -6952,7 +7015,7 @@
               "default": "none"
             },
             "keep_little": {
-              "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+              "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
               "type": "boolean"
             },
             "kt_max_staleness": {
@@ -7278,7 +7341,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.apply/10:request",
+      "$id": "urn:ratatoskr:cli.json.template.apply/11:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Instantiate a template using the same create DTO as direct creation.",
@@ -17922,13 +17985,13 @@
             "default_burn": {
               "anyOf": [
                 {
-                  "$ref": "#/$defs/BurnTrigger"
+                  "$ref": "#/$defs/BurnChoice"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "Default trigger from the first message. After-ack requires a finite ceiling."
+              "description": "Default triggers from the first message, as for thread creation."
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
@@ -17938,7 +18001,7 @@
               "default": "none"
             },
             "keep_little": {
-              "description": "Use a private sealed team, no history, zero floor, 60000 ms ceiling and after-ack. Conflicting settings are refused.",
+              "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
               "type": "boolean"
             },
             "kt_max_staleness": {
@@ -18613,7 +18676,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/19:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/20:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",

@@ -2942,6 +2942,44 @@ pub(crate) fn view(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
     describe(ctx, space, false)
 }
 
+fn interval(value: DurationMs) -> String {
+    let ms = value.as_millis();
+    if ms == 0 {
+        return "zero".into();
+    }
+    for (unit, name) in [
+        (86_400_000, "day"),
+        (3_600_000, "hour"),
+        (60_000, "minute"),
+        (1_000, "second"),
+        (1, "millisecond"),
+    ] {
+        if ms.is_multiple_of(unit) {
+            let n = ms / unit;
+            return if n == 1 {
+                format!("one {name}")
+            } else {
+                format!("{n} {name}s")
+            };
+        }
+    }
+    unreachable!("every interval is a whole number of milliseconds")
+}
+
+fn burn_condition(trigger: &rtk_types::BurnTrigger) -> String {
+    use rtk_types::BurnTrigger::*;
+    match trigger {
+        AfterAck => "when every recipient endpoint acknowledges".into(),
+        AfterDuration { after } => format!("after {} from sequencing", interval(*after)),
+        AtTime { at } => format!("at Unix time {} milliseconds", at.as_millis()),
+        ViewOnce => "after one view".into(),
+        AfterNReads { n } => format!("after {n} read attempts"),
+        OnOperationalClose => "when the request closes".into(),
+        OnDisputeClose => "when the dispute closes".into(),
+        OnSpaceClose => "when the space closes".into(),
+    }
+}
+
 fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo> {
     let record = load(ctx.tx, space)?;
     rtk_env::failpoint!(&format!("endpoint.describe.{space}"))?;
@@ -2994,22 +3032,20 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         let policy = &record.policy;
         let ceiling = policy
             .retention_ceiling
-            .map_or_else(|| "none".to_owned(), |d| format!("{} ms", d.as_millis()));
-        let triggers = serde_json::to_string(&policy.default_burn.triggers)
-            .map_err(|_| SdkError::Outcome(Outcome::Malformed))?;
-        label_text.push_str(&format!(
-            "\nServer and member devices apply {triggers} by default. Floor {} ms, ceiling {ceiling} from sequencing. Threads can override the trigger. Messages with burn triggers are excluded from history backups and archives.",
-            policy.retention_floor.as_millis()
-        ));
-        if policy
+            .map_or_else(|| "none".to_owned(), interval);
+        let triggers = policy
             .default_burn
             .triggers
             .triggers()
-            .contains(&rtk_types::BurnTrigger::AfterAck)
-        {
-            label_text.push_str(" After-ack waits for every recipient endpoint to acknowledge, even after a read, up to the ceiling.");
-        }
-        label_text.push_str(" Offline devices catch up on return. Metadata, old storage pages and outside copies may last indefinitely. Deletion receipts are claims. Key erasure also needs epoch changes and every key copy gone.");
+            .iter()
+            .map(burn_condition)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        label_text.push_str(&format!(
+            "\nBy default the sending device marks messages to burn {triggers}, whichever comes first. The server follows each message’s header and the space limits. Minimum retention is {}, maximum is {ceiling} from sequencing. Threads can override the default. Messages with burn triggers are excluded from history backups and archives.",
+            interval(policy.retention_floor)
+        ));
+        label_text.push_str(" Offline devices can miss messages and may need readmission if space controls expire. Metadata, old storage pages and outside copies may last indefinitely. Deletion receipts are claims. Key erasure also needs epoch changes and every key copy gone.");
         for line in crate::operator_labels::storage_facts(ctx, space)? {
             label_text.push('\n');
             label_text.push_str(&line);

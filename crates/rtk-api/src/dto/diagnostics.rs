@@ -255,6 +255,9 @@ pub struct PreflightResult {
     pub unavailable: Vec<UnavailableGuarantee>,
     /// The andons in force in the action's space (§14.5), which consent does not lift.
     pub andons: Vec<AndonView>,
+    /// What an absent member can lose with the selected preset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absence_warning: Option<String>,
     /// Editable creation request with the effective template policy and resolved defaults (§6.15).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space_creation: Option<SpaceCreateRequest>,

@@ -231,6 +231,7 @@ fn preflight_reports_unknown_consent_and_full_template_policy() {
         ceremony_required: true,
         unavailable: vec![],
         andons: vec![],
+        absence_warning: None,
         space_creation: None,
         template_policy: Some(rtk_policy::SpaceTemplate::Team.policy()),
     };

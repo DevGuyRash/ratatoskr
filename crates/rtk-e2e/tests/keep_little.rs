@@ -73,10 +73,16 @@ async fn preview_create_and_refuse_conflicting_options() {
         reply["reply"]["outcome"], "burn-conflicts-retention-floor",
         "{reply}"
     );
-    edited["retention"]["floor"] = 0.into();
-    let request: SpaceCreateRequest = serde_json::from_value(edited).unwrap();
-    let made = completed(daemon.call::<ops::SpaceCreate>(&request).await);
-    assert!(made.label_text.contains("after-ack"), "{}", made.label_text);
+    let (status, reply) = daemon.cli(CREATE, None).await;
+    assert!(status.success(), "{reply}");
+    let made: SpaceView = serde_json::from_value(reply["reply"]["result"].clone()).unwrap();
+    for words in [
+        "after one day",
+        "every recipient endpoint acknowledges",
+        "7 days",
+    ] {
+        assert!(made.label_text.contains(words), "{}", made.label_text);
+    }
 }
 
 async fn up(daemon: &Daemon, remote: &str) -> UpResult {
@@ -186,11 +192,22 @@ async fn after_ack_then_expiry_and_disk_inventory() {
     };
     up(sender, &remote).await;
     let recipient = up(reader, &remote).await;
-    let (status, reply) = sender.cli(CREATE, None).await;
+    let (status, preview) = sender.cli(&[CREATE, &["--preview"]].concat(), None).await;
+    assert!(status.success(), "{preview}");
+    let mut plan = preview["reply"]["result"]["space_creation"].clone();
+    plan["retention"]["ceiling"] = 60000.into();
+    plan["default_burn"]["triggers"][0]["after-duration"]["after"] = 40000.into();
+    let (status, reply) = sender
+        .cli(&["space", "create", "--args", &plan.to_string()], None)
+        .await;
     assert!(status.success(), "{reply}");
     let view: SpaceView = serde_json::from_value(reply["reply"]["result"].clone()).unwrap();
     let space = view.space;
-    assert!(view.label_text.contains("60000"), "{}", view.label_text);
+    assert!(
+        view.label_text.contains("one minute"),
+        "{}",
+        view.label_text
+    );
     completed(
         sender
             .call::<ops::SpaceInvite>(&InviteRequest {
@@ -209,7 +226,7 @@ async fn after_ack_then_expiry_and_disk_inventory() {
             .reply
         {
             Reply::Completed { result } => {
-                assert!(result.label_text.contains("after-ack"));
+                assert!(result.label_text.contains("after 40 seconds"));
                 Some(())
             }
             _ => None,
@@ -236,7 +253,12 @@ async fn after_ack_then_expiry_and_disk_inventory() {
         let header = &record.header.statement;
         assert_eq!(
             header.burn_class.triggers.triggers(),
-            &[BurnTrigger::AfterAck]
+            &[
+                BurnTrigger::AfterDuration {
+                    after: DurationMs::from_secs(40)
+                },
+                BurnTrigger::AfterAck
+            ]
         );
         assert_eq!(
             header.retention_class.ceiling(),
@@ -289,7 +311,7 @@ async fn after_ack_then_expiry_and_disk_inventory() {
         .then_some(())
     })
     .await;
-    assert!(before.elapsed() < Duration::from_secs(60));
+    assert!(before.elapsed() < Duration::from_secs(40));
     let proof = completed(
         sender
             .call::<ops::Explain>(&ExplainRequest {
@@ -383,18 +405,13 @@ async fn after_ack_then_expiry_and_disk_inventory() {
     };
     wait_for(async || {
         let result = completed(sender.call::<ops::Explain>(&explain).await);
-        (result
-            .denials
-            .iter()
-            .any(|d| d.outcome == Outcome::ExpiredUnacknowledged)
-            && result.burns.iter().any(|t| {
-                let stone = t.decode().unwrap().statement;
-                matches!(
-                    stone.burn_authorization,
-                    rtk_proto::BurnAuthorization::Ceiling { .. }
-                ) && stone.time >= unread.accepted_at.saturating_add(DurationMs::from_secs(60))
-            })
-            && !title(reader).await
+        (result.burns.iter().any(|t| {
+            let stone = t.decode().unwrap().statement;
+            matches!(
+                stone.burn_authorization,
+                rtk_proto::BurnAuthorization::TimeBased { .. }
+            ) && stone.time >= unread.accepted_at.saturating_add(DurationMs::from_secs(40))
+        }) && !title(reader).await
             && !title(sender).await
             && gone(sender, last).await
             && gone(reader, last).await
