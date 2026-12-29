@@ -142,6 +142,7 @@ async fn relayed_by_a_peer(env: Env) {
         max: 16,
     };
     let origin = Origin {
+        forwarders: Vec::new(),
         certificate: world.alice.certificate.clone(),
         credential: world
             .peer_org

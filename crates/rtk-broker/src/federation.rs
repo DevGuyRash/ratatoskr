@@ -223,6 +223,9 @@ pub struct Origin {
     /// those the peer pinned (§4.1). Omitted where there are none, as by peers from before it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub authorities: Vec<rtk_identity::IdentityAuthorityKeyCertificate>,
+    /// Intermediate brokers, in the order of the request path (§18.7).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forwarders: Vec<crate::wire::Forwarder>,
 }
 
 impl<'de> Deserialize<'de> for Origin {
@@ -236,6 +239,8 @@ impl<'de> Deserialize<'de> for Origin {
             #[serde(default)]
             authorities:
                 rtk_proto::compat::Newer<Vec<rtk_identity::IdentityAuthorityKeyCertificate>>,
+            #[serde(default)]
+            forwarders: rtk_proto::compat::Newer<Vec<crate::wire::Forwarder>>,
         }
         let fields: Fields = rtk_proto::compat::fields(deserializer)?;
         Ok(Self {
@@ -243,6 +248,7 @@ impl<'de> Deserialize<'de> for Origin {
             credential: fields.credential,
             probationary: fields.probationary,
             authorities: fields.authorities.0,
+            forwarders: fields.forwarders.0,
         })
     }
 }
@@ -572,8 +578,17 @@ impl Seen {
     }
 }
 
+#[derive(Default)]
+struct Observed {
+    operators: BTreeMap<BrokerId, crate::wire::Forwarder>,
+    spaces: BTreeMap<SpaceId, BTreeSet<BrokerId>>,
+}
+
 /// The federation state of one broker.
 pub(crate) struct Federation {
+    own_statement: crate::wire::Forwarder,
+    // Retain one statement per forwarder, shared across the spaces it serves.
+    observed: Mutex<Observed>,
     id: BrokerId,
     clock: Arc<dyn rtk_env::Clock>,
     peer_heads: Mutex<BTreeMap<(BrokerId, OrgId), rtk_kt::FreshHead>>,
@@ -695,6 +710,7 @@ impl Federation {
         clock: Arc<dyn rtk_env::Clock>,
         sessions: Arc<Sessions>,
         router: Arc<Router>,
+        own_statement: crate::wire::Forwarder,
     ) -> BrokerResult<Self> {
         let config = |what: &str| BrokerError::Config(format!("federation: {what}"));
         let mut roots = Vec::new();
@@ -763,6 +779,8 @@ impl Federation {
         Ok(Self {
             id,
             clock,
+            own_statement,
+            observed: Mutex::default(),
             peer_heads: Mutex::new(peer_heads),
             logs,
             peers,
@@ -1118,6 +1136,7 @@ impl Federation {
             credential: session.caller.credential.clone(),
             probationary,
             authorities,
+            forwarders: Vec::new(),
         });
         self.forwarded
             .lock()
@@ -1299,6 +1318,56 @@ impl Federation {
             .get(&device)
             .and_then(|peers| peers.get(&peer))
             .copied()
+    }
+
+    // Only relay statements may extend the disclosure. They never extend
+    // the peer trust set. The home broker is already named by the roster.
+    fn observe(&self, space: SpaceId, route: &Route, via: &[crate::wire::Forwarder]) -> bool {
+        if via.len() + 1 != route.path.len()
+            || via
+                .iter()
+                .zip(route.path.iter().skip(1))
+                .any(|(operator, id)| {
+                    BrokerId::from_key(&operator.key) != *id
+                        || operator.statement.verify(&operator.key).is_err()
+                        || !rtk_codec::to_vec(operator).is_ok_and(|bytes| bytes.len() <= 16 * 1024)
+                })
+        {
+            return false;
+        }
+        if via.is_empty() {
+            return true;
+        }
+        let mut seen = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.spaces.len() >= ROUTES && !seen.spaces.contains_key(&space) {
+            return false;
+        }
+        for operator in via {
+            let id = BrokerId::from_key(&operator.key);
+            if seen.operators.len() >= 1024 && !seen.operators.contains_key(&id) {
+                return false;
+            }
+            let ids = seen.spaces.entry(space).or_default();
+            if ids.len() >= 32 && !ids.contains(&id) {
+                return false;
+            }
+            ids.insert(id);
+            seen.operators.insert(id, operator.clone());
+        }
+        true
+    }
+
+    pub(crate) fn forwarders(&self, space: SpaceId) -> crate::wire::Forwarders {
+        let seen = self.observed.lock().unwrap_or_else(|e| e.into_inner());
+        crate::wire::Forwarders {
+            operators: seen
+                .spaces
+                .get(&space)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| seen.operators.get(id).cloned())
+                .collect(),
+        }
     }
 
     /// The pinned peers' broker keys and the orgs each homes.
@@ -2451,6 +2520,7 @@ where
                                 space,
                                 session,
                                 &over,
+                                &route,
                                 &origin,
                                 frame,
                             )
@@ -2781,6 +2851,8 @@ where
         hops_left: route.hops_left - 1,
     };
     let query = query_only(&frame);
+    let mut origin = origin;
+    origin.forwarders.push(federation.own_statement.clone());
     let asked = federation.ask(next, |id| PeerMessage::Request {
         id,
         route: onward,
@@ -2847,6 +2919,7 @@ async fn serve_request<P, J>(
     space: Option<SpaceId>,
     home: SessionId,
     over: &CancellationToken,
+    route: &Route,
     origin: &Origin,
     frame: Frame,
 ) -> Vec<Frame>
@@ -2879,6 +2952,14 @@ where
             return vec![refusal];
         }
     };
+    if let Some(space) = space
+        && !federation.observe(space, route, &origin.forwarders)
+    {
+        let mut refusal =
+            crate::session::refusal(&BrokerError::refused(Outcome::TargetUnavailable));
+        refusal.corr = corr;
+        return vec![refusal];
+    }
     crate::session::dispatch(
         shared,
         &federation.sessions,

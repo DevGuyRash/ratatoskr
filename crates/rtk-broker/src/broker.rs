@@ -475,7 +475,11 @@ where
             }
             None => None,
         };
-        let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
+        let own_statement = crate::wire::Forwarder {
+            key: self.keys.signing().verifying_key(),
+            statement,
+        };
+        let statement = Bytes::from(rtk_codec::to_vec(&own_statement.statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
         let sessions = Arc::new(Sessions::new(self.limits.max_connections));
         let routes = self.router;
@@ -495,7 +499,14 @@ where
                 let sessions = sessions.clone();
                 let router = router.clone();
                 let prepared = journals.compute().submit(move || {
-                    crate::federation::Federation::new(id, settings, clock, sessions, router)
+                    crate::federation::Federation::new(
+                        id,
+                        settings,
+                        clock,
+                        sessions,
+                        router,
+                        own_statement,
+                    )
                 })?;
                 Some(Arc::new(prepared.await??))
             }

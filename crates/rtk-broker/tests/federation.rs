@@ -3459,6 +3459,7 @@ fn forwarded(
         space,
         session: home,
         origin: Box::new(Origin {
+            forwarders: Vec::new(),
             certificate: origin.certificate.clone(),
             credential: origin.credential.clone(),
             probationary: false,
@@ -5241,6 +5242,18 @@ async fn relayed_space(env: Env) {
     assert_eq!(got[0].body().unwrap(), b"from alice");
     let from_bob = send_text(&mut bob, space, 1, b"from bob").await;
     from_bob.annotation.verify(&q.key).expect("sequenced by Q");
+    for member in [&mut alice, &mut bob] {
+        let operators: rtk_broker::wire::Forwarders = open_or_refusal(
+            &member
+                .call(&rtk_broker::wire::ForwardersRead { space })
+                .await,
+        )
+        .unwrap();
+        assert_eq!(operators.operators.len(), 1);
+        let relay = &operators.operators[0];
+        assert_eq!(relay.key, r.key);
+        relay.statement.verify(&r.key).unwrap();
+    }
     let bob_seq = from_bob.annotation.statement.seq.0;
     assert_eq!(bob_seq, seq + 1);
     for client in [&mut alice, &mut bob] {

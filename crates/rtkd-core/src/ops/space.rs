@@ -20,7 +20,12 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::SpaceGet, Request::SpaceGet(input)) => {
+            let observed = endpoint.refresh_forwarders(input.space).await;
             let mut view = held(&endpoint, input.space).await?;
+            if observed.is_err() {
+                view.label_text
+                    .push_str("\nCurrent forwarding brokers could not be checked.");
+            }
             let sdk = endpoint.endpoint();
             let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;
             view.introductions_held = holds.into_iter().map(introduction_hold).collect();
