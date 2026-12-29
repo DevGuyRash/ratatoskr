@@ -2694,6 +2694,19 @@ where
         // Serialize the cut with physical deletion, including the interval
         // between assigning the sequencing time and committing the change.
         let has_files = header.file_commitment.is_some();
+        let scope = Scope::Space(self.space);
+        let applied = if has_files && decision.is_some() {
+            shared.journals.require_serving()?;
+            Some(
+                shared
+                    .journals
+                    .primary
+                    .applied_head(JournalKind::Authority, scope)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let blob_guard = if decision.is_some()
             && (has_files
                 || matches!(
@@ -2914,7 +2927,17 @@ where
         advance_sender(&mut txn, state.next_seq, &message.header).await?;
         let mut next = state;
         next.retention_changed()?;
-        if has_files {
+        if let Some(applied) = applied {
+            let head = shared.journals.authority.head(scope).await?;
+            if head.position != applied.position || head.hash != applied.hash {
+                return Err(BrokerError::refused(Outcome::JournalUnavailable));
+            }
+            let reader = Recipient {
+                device: caller.device,
+                principal: caller.principal,
+                joined_at: self.member(&caller)?.joined_at,
+                until: None,
+            };
             if closing {
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
@@ -2941,7 +2964,7 @@ where
                     &mut txn,
                     &message,
                     accepted_at,
-                    acceptance.seq,
+                    (acceptance.seq, reader),
                     envelope.retention,
                     &uses,
                 )

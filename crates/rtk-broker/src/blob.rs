@@ -532,7 +532,7 @@ impl BlobStore {
         tx: &mut impl SequencedTxn,
         message: &rtk_proto::SendMessage,
         sent: Timestamp,
-        seq: rtk_types::Seq,
+        accepted: (rtk_types::Seq, crate::wire::Recipient),
         class: rtk_types::RetentionClass,
         uses: &[rtk_proto::files::FileUse],
     ) -> BrokerResult<()> {
@@ -545,6 +545,13 @@ impl BlobStore {
             .map(decode)
             .transpose()?
             .unwrap_or_default();
+        let (seq, reader) = accepted;
+        let mut message_end = None;
+        for &trigger in header.burn_class.triggers.triggers() {
+            let at = rtk_retention::policy::trigger_deadline(trigger, sent)
+                .map_err(|e| BrokerError::from_outcome(&e))?;
+            message_end = message_end.into_iter().chain(at).min();
+        }
         let reference = rtk_types::MessageRef {
             space,
             seq,
@@ -553,7 +560,7 @@ impl BlobStore {
         let denied = || BrokerError::refused(Outcome::PolicyDenied);
         for file in uses {
             let blob = &file.ciphertext_hash;
-            let end = file.end.deadline(sent);
+            let end = file.end.deadline(sent).into_iter().chain(message_end).min();
             if end.is_some_and(|at| at <= sent) || self.sealed(space, blob).await?.is_none() {
                 return Err(denied());
             }
@@ -583,9 +590,14 @@ impl BlobStore {
                         {
                             continue;
                         }
-                        if let Some(item) = tx.ciphertext(source.seq).await?
-                            && let crate::wire::LogRecord::Message(m) =
-                                crate::wire::LogRecord::decode(&item)?
+                        let Some(item) = tx.ciphertext(source.seq).await? else {
+                            continue;
+                        };
+                        let record = crate::wire::LogRecord::decode(&item)?;
+                        if matches!(
+                            crate::wire::classify(&record, source.seq, reader),
+                            crate::wire::ViewClass::Message(_) | crate::wire::ViewClass::Joined(_)
+                        ) && let crate::wire::LogRecord::Message(m) = record
                             && m.header.digest()? == source.header_digest
                             && !m.header.statement.burn_class.is_per_principal()
                         {
@@ -990,7 +1002,11 @@ impl Binding {
             }
         }
         let before = self.uses.len();
+        let due = self.lifetime(changes).0;
         self.uses.retain(|usage| usage.lifetime(changes).0 > now);
+        if before > 0 && self.uses.is_empty() && due <= now {
+            self.retired = Some(due);
+        }
         Ok(changed || self.uses.len() != before)
     }
 }

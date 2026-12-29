@@ -502,6 +502,7 @@ pub struct Start {
     pub limits: Limits,
     pub rates: RateLimits,
     pub restored: bool,
+    pub file_fence: Option<rtk_types::Timestamp>,
     /// Inside a member's own daemon, and not a server for others.
     pub embedded: bool,
     /// The operator dates checkpoints for a log without independent witnesses.
@@ -543,6 +544,7 @@ impl Default for Start {
             },
             rates: RateLimits::default(),
             restored: false,
+            file_fence: None,
             embedded: false,
             member_operated_log: false,
             push: None,
@@ -983,6 +985,10 @@ impl Env {
         .restored(options.restored)
         .embedded(options.embedded)
         .postgres(postgres);
+        let broker = match options.file_fence {
+            Some(at) => broker.restored_after_fencing(at),
+            None => broker,
+        };
         let broker = if options.member_operated_log {
             broker
                 .member_operated_log(true)
@@ -3351,4 +3357,31 @@ pub async fn attach(
         .unwrap(),
     );
     key.statement
+}
+
+pub async fn read_for(
+    client: &mut Client,
+    message: rtk_types::MessageRef,
+    blob: [u8; 32],
+) -> rtk_broker::sequencer_key::FileRead {
+    let space = message.space;
+    let reply = open_or_refusal::<rtk_broker::wire::Accepted>(
+        &client
+            .call(&rtk_broker::sequencer_key::KeyRequest { space })
+            .await,
+    )
+    .unwrap();
+    let key: Signed<rtk_proto::files::SequencerKey> =
+        rtk_codec::from_slice(&reply.data.unwrap()).unwrap();
+    rtk_broker::sequencer_key::FileRead::seal(
+        key.statement,
+        client.id.device,
+        message,
+        rtk_broker::blob::BlobGet {
+            space,
+            blob,
+            index: 0,
+        },
+    )
+    .unwrap()
 }

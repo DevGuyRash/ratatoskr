@@ -2581,9 +2581,18 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
         blob,
         index: 0,
     };
+    assert_eq!(refused(&phone.call(&fetch).await), Outcome::NotFound);
+    let mut send = message(&owner_id, space, 1, &Spec::text(), b"stored for the phone");
+    attach(&mut owner, &mut send, &[(blob, None)], now()).await;
+    let accepted = open_or_refusal::<rtk_proto::SendAccepted>(&owner.call(&send).await).unwrap();
+    let fetch = read_for(
+        &mut phone,
+        accepted.annotation.statement.message_ref(),
+        blob,
+    )
+    .await;
     let fetched: rtk_broker::blob::BlobChunk = open_or_refusal(&phone.call(&fetch).await).unwrap();
     assert_eq!(fetched.chunk, chunk);
-    send_text(&mut owner, space, 1, b"stored for the phone").await;
     owner.close().await;
     phone.close().await;
     broker.stop().await;

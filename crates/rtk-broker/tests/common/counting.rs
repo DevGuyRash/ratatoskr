@@ -79,6 +79,7 @@ pub struct StandingReads {
 
 #[derive(Clone)]
 pub struct Counting<S> {
+    retained: bool,
     inner: S,
     fence: Option<(SpaceId, Arc<tokio::sync::Barrier>)>,
     reads: Arc<Mutex<Vec<(Scope, u64)>>>,
@@ -105,6 +106,7 @@ impl<S> Counting<S> {
     pub fn new(inner: S) -> Self {
         Self {
             inner,
+            retained: false,
             fence: None,
             reads: Arc::default(),
             apply_failure: Arc::default(),
@@ -718,6 +720,73 @@ impl<S: JournalStore> JournalStore for Counting<S> {
     }
 
     fn qualification(&self) -> Qualification {
-        self.inner.qualification()
+        if self.retained {
+            Qualification::Independent {
+                kind: IndependentKind::ObjectStore,
+            }
+        } else {
+            self.inner.qualification()
+        }
+    }
+}
+
+/// Simulate independent journal custody for a restore drill. Only the
+/// primary is rolled back. Both journal implementations, the signed
+/// witness proof, replay and all reads and writes are real.
+pub async fn restore_files(
+    env: &Env,
+    stores: &super::Stores,
+    space: SpaceId,
+    mut options: Start,
+) -> TestBroker {
+    fn retained<J>(store: J) -> Counting<J> {
+        let mut journal = Counting::new(store);
+        journal.retained = true;
+        journal
+    }
+    options.restored = true;
+    let head = env
+        .journal_head(super::Db::Authority, Scope::Space(space))
+        .await;
+    options.witnessed = Some(super::witnessed(&[head], &super::log_key(7)));
+    if let Some(pg) = &env.pg {
+        use rtk_store_pg::{PostgresJournalStore, PostgresPrimaryStore};
+        let primary = PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 16))
+            .await
+            .unwrap();
+        let authority = PostgresJournalStore::from_pool(pg.pool(&stores.authority, 8), &primary)
+            .await
+            .unwrap();
+        let evidence = PostgresJournalStore::from_pool(pg.pool(&stores.evidence, 8), &primary)
+            .await
+            .unwrap();
+        env.run(
+            Counting::new(primary),
+            retained(authority),
+            retained(evidence),
+            options,
+            true,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+        .unwrap()
+    } else {
+        let primary = SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
+        let authority = SqliteJournalStore::open(env.path(&stores.authority)).unwrap();
+        let evidence = SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
+        env.run(
+            Counting::new(primary),
+            retained(authority),
+            retained(evidence),
+            options,
+            false,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+        .unwrap()
     }
 }
