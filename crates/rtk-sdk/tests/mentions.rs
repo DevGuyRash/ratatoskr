@@ -211,6 +211,21 @@ where
         vec![(bob.principal, MentionResult::Valid)],
         "a group mention reports on everybody but its sender"
     );
+    let mut group_wake = text(
+        space,
+        thread,
+        thread_text,
+        mention(rtk_sdk::ALL_MEMBERS_ROLE, 0),
+    );
+    group_wake.wake = rtk_types::WakeLevel::Normal;
+    group_wake.wake_targets.insert(bob.principal);
+    assert_eq!(
+        alice.endpoint.send(group_wake).await.unwrap_err().outcome(),
+        Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::NoRight)
+        },
+        "even a single group wake requires multicast permission"
+    );
     // Pull needs explicit target permission and still applies only to an expanded audience.
     let rtk_sdk::SdkError::CeremonyRequired(proposal) = bob
         .endpoint
