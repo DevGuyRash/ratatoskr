@@ -299,3 +299,16 @@ fn a_forced_server_restart_delivers_the_waiting_message_once() {
     assert_eq!(daemon.0.try_wait().unwrap(), None);
     restarted.kill();
 }
+
+#[cfg(windows)]
+#[test]
+fn the_user_service_has_one_registration_for_both_state_paths() {
+    use rtkd_core::user_service::UserService;
+    let disk = rtk_testkit::private_tempdir().unwrap();
+    let state = disk.path();
+    let canonical = state.canonicalize().unwrap();
+    assert_eq!(
+        UserService::new(state).unwrap().name(),
+        UserService::new(&canonical).unwrap().name()
+    );
+}
