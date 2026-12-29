@@ -503,37 +503,85 @@ pub(crate) fn decide(
     operation: &OperationRequest,
     boundary: Boundary,
 ) -> Result<rtk_policy::AuthorizationDecision> {
-    let rules = rules_of(record, principal).unwrap_or_default();
-    let member = rules.member.as_ref();
-    let mut rights = record.policy.rights_at(principal, ctx.now);
-    // A guest's `send` is in the threads its link names (§13.5).
-    if operation.op == "send"
-        && record.policy.is_guest(principal)
-        && operation.thread.is_some_and(|thread| {
-            let kind = rtk_types::Kind::Text;
-            record.policy.posts(principal, &kind, thread, ctx.now)
+    Ok(
+        DecisionFacts::read(ctx, record, principal, operation, boundary)?.evaluate(
+            &ctx.inner.registry,
+            record,
+            principal,
+            operation,
+        ),
+    )
+}
+
+/// Facts outside the space record must come from the same transaction as the role table.
+struct DecisionFacts {
+    grants: Vec<ScopedGrant>,
+    restrictions: MandatoryRestrictions,
+    boundary: Boundary,
+    now: Timestamp,
+}
+
+impl DecisionFacts {
+    fn read(
+        ctx: &Ctx<'_>,
+        record: &SpaceRecord,
+        principal: PrincipalId,
+        operation: &OperationRequest,
+        boundary: Boundary,
+    ) -> Result<Self> {
+        let rules = rules_of(record, principal).unwrap_or_default();
+        Ok(Self {
+            grants: grants_for(
+                ctx,
+                record,
+                principal,
+                operation,
+                boundary,
+                rules.member.as_ref(),
+            )?,
+            restrictions: restrictions_on(ctx, record, principal, boundary)?,
+            boundary,
+            now: ctx.now,
         })
-    {
-        rights.extend(rtk_policy::guest_rights());
     }
-    Ok(rtk_policy::effective_authority(
-        &rtk_policy::AuthorityInput {
-            registry: &ctx.inner.registry,
+
+    fn evaluate(
+        &self,
+        registry: &OperationRegistry,
+        record: &SpaceRecord,
+        principal: PrincipalId,
+        operation: &OperationRequest,
+    ) -> rtk_policy::AuthorizationDecision {
+        let rules = rules_of(record, principal).unwrap_or_default();
+        let member = rules.member.as_ref();
+        let mut rights = record.policy.rights_at(principal, self.now);
+        // A guest's `send` is in the threads its link names (§13.5).
+        if operation.op == "send"
+            && record.policy.is_guest(principal)
+            && operation.thread.is_some_and(|thread| {
+                let kind = rtk_types::Kind::Text;
+                record.policy.posts(principal, &kind, thread, self.now)
+            })
+        {
+            rights.extend(rtk_policy::guest_rights());
+        }
+        rtk_policy::effective_authority(&rtk_policy::AuthorityInput {
+            registry,
             principal,
             operation,
             role_rights: &rights,
-            grants: &grants_for(ctx, record, principal, operation, boundary, member)?,
+            grants: &self.grants,
             token: None,
-            inherited: &InheritedConstraints::new(constraints_on(record, principal, ctx.now)),
-            restrictions: &restrictions_on(ctx, record, principal, boundary)?,
+            inherited: &InheritedConstraints::new(constraints_on(record, principal, self.now)),
+            restrictions: &self.restrictions,
             member,
             space_minimums: Some(&rules.minimums),
             consent: None,
             revoked: rules.revoked,
-            boundary,
-            now: ctx.now,
-        },
-    ))
+            boundary: self.boundary,
+            now: self.now,
+        })
+    }
 }
 
 /// Apply a sequenced authority snapshot, checked as every member checks it at the sequenced time:
@@ -602,65 +650,78 @@ impl Endpoint {
         principal: PrincipalId,
         action: Option<AuthorityAction>,
     ) -> Result<AuthorityView> {
-        self.run(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            if !record.policy.rights.contains_key(&ctx.principal()?) {
-                return Err(Outcome::NotVisible.into());
-            }
-            if !record.policy.rights.contains_key(&principal) {
-                return Err(Outcome::NotFound.into());
-            }
-            rtk_env::failpoint!("endpoint.authority_snapshot")?;
-            let decision = match action {
-                Some(action) => {
-                    let decision = decide(
+        let (record, now, evaluation) = self
+            .run(move |ctx| {
+                let record = crate::space::load(ctx.tx, space)?;
+                if !record.policy.rights.contains_key(&ctx.principal()?) {
+                    return Err(Outcome::NotVisible.into());
+                }
+                if !record.policy.rights.contains_key(&principal) {
+                    return Err(Outcome::NotFound.into());
+                }
+                let evaluation = if let Some(action) = action {
+                    let operation = action.request(space);
+                    let facts = DecisionFacts::read(
                         ctx,
                         &record,
                         principal,
-                        &action.request(space),
+                        &operation,
                         Boundary::Dispatch,
                     )?;
-                    Some((
-                        action.operation,
+                    Some((action.operation, operation, facts))
+                } else {
+                    None
+                };
+                Ok((record, ctx.now, evaluation))
+            })
+            .await?;
+        // Evaluating the immutable snapshot holds neither the database nor the RNG lock.
+        // A later action still rechecks authority in its own transaction.
+        let inner = self.inner.clone();
+        self.pool
+            .submit(move || -> Result<_> {
+                rtk_env::failpoint!("endpoint.authority_snapshot")?;
+                let decision = evaluation.map(|(name, operation, facts)| {
+                    let decision = facts.evaluate(&inner.registry, &record, principal, &operation);
+                    (
+                        name,
                         (!decision.allowed)
                             .then(|| decision.outcome.unwrap_or(Outcome::PolicyDenied)),
-                    ))
-                }
-                None => None,
-            };
-            Ok(AuthorityView {
-                guest: record.policy.guest(principal).cloned(),
-                rules: rules_of(&record, principal)
-                    .unwrap_or_default()
-                    .into_owned(),
-                generation: record.policy.generation,
-                rights: record.policy.rights_at(principal, ctx.now),
-                grants: rules_of(&record, principal)
-                    .into_iter()
-                    .flat_map(|rules| rules.grants.clone())
-                    .chain(
-                        record
-                            .policy
-                            .live_issuances(principal, ctx.now)
-                            .flat_map(|issuance| issuance.grants.iter().cloned()),
                     )
-                    .collect(),
-                roles: record
-                    .policy
-                    .roles
-                    .values()
-                    .map(|signed| &signed.statement)
-                    .filter(|edit| {
-                        edit.holders.contains(&principal)
-                            && !record.policy.lapsed(&edit.role, principal)
-                    })
-                    .map(|edit| (edit.role.clone(), edit.version))
-                    .collect(),
-                authority_generation: record.policy.authority_generation(),
-                decision,
-            })
-        })
-        .await
+                });
+                Ok(AuthorityView {
+                    guest: record.policy.guest(principal).cloned(),
+                    rules: rules_of(&record, principal)
+                        .unwrap_or_default()
+                        .into_owned(),
+                    generation: record.policy.generation,
+                    rights: record.policy.rights_at(principal, now),
+                    grants: rules_of(&record, principal)
+                        .into_iter()
+                        .flat_map(|rules| rules.grants.clone())
+                        .chain(
+                            record
+                                .policy
+                                .live_issuances(principal, now)
+                                .flat_map(|issuance| issuance.grants.iter().cloned()),
+                        )
+                        .collect(),
+                    roles: record
+                        .policy
+                        .roles
+                        .values()
+                        .map(|signed| &signed.statement)
+                        .filter(|edit| {
+                            edit.holders.contains(&principal)
+                                && !record.policy.lapsed(&edit.role, principal)
+                        })
+                        .map(|edit| (edit.role.clone(), edit.version))
+                        .collect(),
+                    authority_generation: record.policy.authority_generation(),
+                    decision,
+                })
+            })?
+            .await?
     }
 
     /// As the space's policy issuer, change what `principal`'s authority snapshot states, made at the
