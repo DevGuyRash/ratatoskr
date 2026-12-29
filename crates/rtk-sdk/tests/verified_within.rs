@@ -148,27 +148,22 @@ impl Team {
         b.connected(WAIT).await.unwrap();
         self.b = Some(b);
     }
-    /// Alice stays connected and sends nothing more, with everything she sent read back: an
-    /// item without its answer holds the ones behind it.
+    /// A batch offers only the first eligible entry per space (outbox::first_open).
+    /// After Bob disconnects, read his last comparisons and wait for a checkpoint
+    /// queued behind Alice's replies. The broker head alone misses an unsent reply.
     async fn alice_holds(&mut self) {
-        loop {
-            let holding =
-                BrokerClient::start_bootstrap(self.alice.endpoint.clone(), self.broker.connector());
-            std::mem::replace(&mut self.a, holding).close().await;
-            let sent = self.broker.log(self.space).await;
-            if self.info(&self.alice).await.cursor == sent.last().unwrap().annotation.statement.seq
-            {
-                return;
-            }
-            let sending = BrokerClient::start(self.alice.endpoint.clone(), self.broker.connector());
-            std::mem::replace(&mut self.a, sending).close().await;
-            self.a.connected(WAIT).await.unwrap();
-            eventually(&self.alice.endpoint, || async {
-                let read = self.info(&self.alice).await.cursor;
-                read >= sent.last().unwrap().annotation.statement.seq
-            })
-            .await;
-        }
+        self.a.read_through(self.space, WAIT).await.unwrap();
+        let checkpoint = self
+            .alice
+            .endpoint
+            .send_checkpoint(self.space)
+            .await
+            .unwrap();
+        self.a.wait_accepted(checkpoint, WAIT).await.unwrap();
+        self.a.read_through(self.space, WAIT).await.unwrap();
+        let holding =
+            BrokerClient::start_bootstrap(self.alice.endpoint.clone(), self.broker.connector());
+        std::mem::replace(&mut self.a, holding).close().await;
     }
     async fn require(&self, within: VerifiedWithin) -> OutboxId {
         self.alice

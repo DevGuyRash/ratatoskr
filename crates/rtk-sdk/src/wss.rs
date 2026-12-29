@@ -96,6 +96,12 @@ pub struct WssConnector {
 }
 
 impl WssConnector {
+    /// Refresh routing to the same provisioned destination without losing the
+    /// previous HTTPS session's cleanup obligation or the evidence policy.
+    pub fn replace_network(&mut self, network: Network) {
+        self.network = network;
+    }
+
     /// Require broker build evidence before BrokerClient authenticates, on WSS
     /// and HTTPS fallback alike. Neither transport provides attestation today,
     /// so a nonempty requirement refuses the session (§23.2).

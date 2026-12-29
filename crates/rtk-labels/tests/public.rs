@@ -661,6 +661,15 @@ fn unrelated_security_bound_does_not_hide_space_label() {
 }
 
 #[test]
+fn v_quorum_does_not_decide_authority_journal_durability() {
+    let mut observations = guarantees::Observations::default();
+    let journal = |facts: &guarantees::Observations| facts.view("authority-journal", None).unwrap();
+    let before = journal(&observations);
+    observations.parameters.insert(Param::VQuorum, false);
+    assert_eq!(journal(&observations), before);
+}
+
+#[test]
 fn v_quorum_bootstrap_default_keeps_host_confidential_label() {
     let mut input = base_input();
     input.violated_bounds.insert(Param::VQuorum);
@@ -1412,19 +1421,19 @@ fn guarantee_evidence_uses_registered_capabilities() {
         conditions
             .iter()
             .find(|condition| condition.name == "fresh KT head")
-            .is_some_and(|condition| condition.holds)
+            .is_some_and(|condition| condition.holds == Some(true))
     );
     assert!(
         conditions
             .iter()
             .find(|condition| condition.name == "k independent witnesses")
-            .is_some_and(|condition| !condition.holds)
+            .is_some_and(|condition| condition.holds == Some(false))
     );
     assert!(
         conditions
             .iter()
             .find(|condition| condition.name == "independent release trust")
-            .is_some_and(|condition| condition.holds)
+            .is_some_and(|condition| condition.holds == Some(true))
     );
 
     for definition in guarantees::catalog() {
@@ -2011,7 +2020,11 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
 
 #[test]
 fn normative_catalogs_and_status_registries_are_complete() {
-    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 26);
+    assert_eq!(rtk_labels::catalog::EXPOSURE_PATHS.len(), 27);
+    let carry = rtk_labels::catalog::path_for(&rtk_proto::DisclosurePath::SecretCarry).unwrap();
+    for field in ["space ID", "log position", "deletion", "deadline"] {
+        assert!(carry.exposed.contains(field));
+    }
     assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());

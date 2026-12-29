@@ -1546,8 +1546,33 @@ where
             } => {
                 let result = match self.writable().await {
                     Ok(lease) => {
-                        crate::authority::commit_secret(&self.shared, lease, &credential, event)
-                            .await
+                        let committed = crate::authority::commit_secret(
+                            &self.shared,
+                            lease,
+                            &credential,
+                            event,
+                        )
+                        .await;
+                        if matches!(
+                            committed,
+                            Ok(crate::wire::SecretRevocationAck::Committed { .. })
+                        ) {
+                            // The journal already decided. A lost caller no longer
+                            // cancels publishing, and losing the second write is
+                            // never a refusal of the first. Retry by issuer and
+                            // target or recover via noticed_through on restart.
+                            self.command_session = None;
+                            let published = self.publish_notices().await;
+                            if self.fenced(published).await.is_err() {
+                                Err(BrokerError::refused(Outcome::OutcomeUnknown {
+                                    reason: None,
+                                }))
+                            } else {
+                                committed
+                            }
+                        } else {
+                            committed
+                        }
                     }
                     Err(error) => Err(error),
                 };
@@ -5851,6 +5876,8 @@ where
         }
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
+        rtk_env::failpoint!("broker.before_explicit_burn")
+            .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
         let outcome = shared
             .journals
             .commit_authority_data(
@@ -5871,6 +5898,8 @@ where
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
         self.publish_committed().await;
+        rtk_env::failpoint!("broker.after_explicit_burn")
+            .map_err(|_| BrokerError::refused(Outcome::OutcomeUnknown { reason: None }))?;
         Ok(ack(&outcome))
     }
 
@@ -6289,6 +6318,7 @@ where
             // However far it is, nobody comes in by a use that ended before it was consumed. Its
             // creator may have no way left to say so: until the redeemer answered an invitation,
             // the exchange takes nothing more from the creator.
+            #[cfg(feature = "gateway-links")]
             if value.asked_by(&caller)
                 && !matches!(value.phase, JoinPhase::Complete | JoinPhase::Declined)
                 && value.sealed.is_empty()
@@ -6969,6 +6999,10 @@ where
                             None => Notice::Policy(Box::new(policy)),
                         })
                     }
+                    rtk_proto::AuthorityEvent::Revocation { target, .. } => {
+                        crate::authority::secret_end(scope, target, &data)
+                            .map(Notice::SecretRevoked)
+                    }
                     rtk_proto::AuthorityEvent::Burn(notice) => {
                         // A burn applied by a replay is decided too.
                         self.burns.burn(notice.seq);
@@ -7207,6 +7241,11 @@ async fn fanout_task<P, J>(
                             let Some(subscriber) = subscriber.upgrade() else {
                                 return false;
                             };
+                            if matches!(&*item.record, LogRecord::Notice(n) if matches!(n.notice, Notice::SecretRevoked(_)))
+                                && let Some(federation) = &shared.federation
+                            {
+                                federation.hurry_end(*recipient, subscriber.session, &item);
+                            }
                             let unwoken = matches!(item.record.as_ref(), LogRecord::Message(m)
                                 if !m.grants.contains_key(&recipient.principal));
                             if cursor_unwoken && unwoken {

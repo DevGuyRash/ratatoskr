@@ -278,6 +278,7 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
         ExplainTarget::Controller(runtime.principal()),
         ExplainTarget::Key(key.into()),
         ExplainTarget::Bound(rtk_types::Param::KtMaxStaleness),
+        ExplainTarget::Bound(rtk_types::Param::VQuorum),
     ] {
         let result = completed(
             api.call::<ops::Explain>(&ExplainRequest {
@@ -306,21 +307,47 @@ async fn controller_key_bound_and_private_target_explanations_have_authorized_co
                     serde_json::json!(["controller"])
                 );
             }
+            ExplainTarget::Bound(rtk_types::Param::VQuorum) => {
+                // This runtime has no custodian. There is no measurement to report.
+                assert!(result.bounds.is_empty());
+                let detail = result.detail.unwrap();
+                assert_eq!(
+                    detail["bound"]["observations"].get(space.to_string()),
+                    Some(&serde_json::Value::Null)
+                );
+            }
             ExplainTarget::Bound(_) => {
                 let failed = runtime
                     .endpoint()
                     .checked_conditions(space)
                     .await
                     .unwrap()
-                    .bounds
+                    .bounds()
+                    .violated
                     .contains(&rtk_types::Param::KtMaxStaleness);
                 assert_eq!(!result.bounds.is_empty(), failed);
+                assert!(
+                    result
+                        .bounds
+                        .iter()
+                        .all(|b| b.parameter == Some(rtk_types::Param::KtMaxStaleness))
+                );
                 let detail = result.detail.unwrap();
                 assert_eq!(detail["bound"]["parameter"], "kt-max-staleness");
-                assert_eq!(detail["bound"]["observations"][space.to_string()], !failed);
+                let local = &detail["bound"]["by_space"][space.to_string()];
                 assert_eq!(
-                    !detail["bound"]["guarantees"].as_array().unwrap().is_empty(),
-                    failed
+                    local["host-confidentiality"]["fresh KT head"],
+                    detail["bound"]["observations"][space.to_string()]
+                );
+                assert_eq!(
+                    local["admission"]["the admission credential and join consent are valid"],
+                    serde_json::Value::Null
+                );
+                assert!(
+                    local["admission"]
+                        .as_object()
+                        .unwrap()
+                        .contains_key("the admission credential and join consent are valid")
                 );
             }
             _ => unreachable!(),

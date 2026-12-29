@@ -136,7 +136,9 @@ pub(crate) fn held_with(ctx: &crate::endpoint::Ctx<'_>, partner: &Partner) -> Re
     let mut held = Vec::new();
     for record in space::all(ctx.tx)? {
         if record.state != SpaceState::Removed
-            && (ctx.tx.exists(PARTNER_HELD, record.space.as_bytes())? || asks(ctx, &record)?)
+            && (ctx.tx.exists(PARTNER_HELD, record.space.as_bytes())?
+                || crate::missed::evidence_owed(ctx.tx, record.space)?
+                || asks(ctx, &record)?)
             && crate::sequencer::partner(ctx.tx, record.space)?.as_ref() == Some(partner)
         {
             held.push(record.space);
@@ -809,6 +811,24 @@ impl Endpoint {
         if self.run(|ctx| resync_due(ctx)).await? {
             client.refresh_authority().await?;
         }
+        let owed = self
+            .run(|ctx| {
+                let mut owed = Vec::new();
+                for record in space::all(ctx.tx)? {
+                    if crate::missed::evidence_owed(ctx.tx, record.space)?
+                        && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
+                    {
+                        owed.push(record.space);
+                    }
+                }
+                Ok(owed)
+            })
+            .await?;
+        for space in owed {
+            if let Err(error) = client.synchronize_evidence(space).await {
+                failure.get_or_insert(error);
+            }
+        }
         failure.map_or(Ok(()), Err)
     }
 
@@ -833,10 +853,11 @@ impl Endpoint {
         space: SpaceId,
     ) -> Result<()> {
         // A device that stopped because it missed a control is not held, and comes back all the same.
-        let (held, away) = self
+        let (held, owed, away) = self
             .run(move |ctx| {
                 Ok((
                     ctx.tx.exists(PARTNER_HELD, space.as_bytes())?,
+                    crate::missed::evidence_owed(ctx.tx, space)?,
                     asks(ctx, &space::load(ctx.tx, space)?)?,
                 ))
             })
@@ -844,10 +865,13 @@ impl Endpoint {
         if away {
             return self.rejoin_space(client, space).await;
         }
-        if !held {
+        if !held && !owed {
             return Ok(());
         }
         client.synchronize_evidence(space).await?;
+        if !held {
+            return Ok(());
+        }
         self.run(move |ctx| {
             if ctx.tx.exists("burn-sync-error", space.as_bytes())? {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));

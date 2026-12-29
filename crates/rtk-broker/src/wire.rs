@@ -166,6 +166,8 @@ pub mod ops {
     pub const NOTIFY_DECLARE: &str = "authority.notify-declare";
     pub const MEMBER_HOOK: &str = "authority.member-hook";
     pub const MEMBER_HOOK_STATUS: &str = "authority.member-hook-status";
+    pub const OWN_PINGS: &str = "authority.own-pings";
+    pub const OWN_PINGS_RESULT: &str = "authority.own-pings-result";
     pub const PING_HOOK: &str = "authority.ping-hook";
     pub const PING_HOOK_STATUS: &str = "authority.ping-hook-status";
     pub const INGEST_HOOK: &str = "authority.ingest-hook";
@@ -560,6 +562,8 @@ pub enum Notice {
         #[serde(with = "serde_bytes")]
         sealed: Vec<u8>,
     },
+    /// The space sequencer's statement of a committed secret end (§7.11, §18.6).
+    SecretRevoked(crate::endpoint_feeds::RevokedSecret),
 }
 
 impl Notice {
@@ -571,11 +575,11 @@ impl Notice {
         )?))
     }
 
-    /// Notices delivered first in catch-up (burns and policy changes, §15.2).
+    /// Notices delivered first in catch-up (burns, secret ends and policy changes, §15.2).
     pub fn is_authority(&self) -> bool {
         matches!(
             self,
-            Notice::Policy(_) | Notice::Floor { .. } | Notice::Burn(_)
+            Notice::Policy(_) | Notice::Floor { .. } | Notice::Burn(_) | Notice::SecretRevoked(_)
         )
     }
 }
@@ -1404,6 +1408,18 @@ pub struct PingHookStatus {
 frame_body!(PingHook, AUTHORITY_CAP, ops::PING_HOOK);
 frame_body!(PingHookStatus, AUTHORITY_CAP, ops::PING_HOOK_STATUS);
 
+/// §17.3, §23.4. Find the caller's outstanding ping registrations for removal.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OwnPings {
+    pub space: SpaceId,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OwnPingsResult {
+    pub registrations: Vec<rtk_types::RegistrationId>,
+}
+frame_body!(OwnPings, AUTHORITY_CAP, ops::OWN_PINGS);
+frame_body!(OwnPingsResult, AUTHORITY_CAP, ops::OWN_PINGS_RESULT);
+
 /// §17.3, I-2. An ingest registration this broker terminates and verifies for its registrant's
 /// device, which seals what it is handed on the broker's word alone.
 #[derive(Clone, Serialize, Deserialize)]
@@ -1900,6 +1916,10 @@ impl<'de> Deserialize<'de> for IdentityLog {
 /// does not hold.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityLogProgress {
+    /// Sequencer time before reading the page. Only a dated, signed end
+    /// of the log establishes that the objection window has elapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<Timestamp>,
     /// The principal whose journal it is.
     pub principal: PrincipalId,
     /// The position the page reads after.

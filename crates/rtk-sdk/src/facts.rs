@@ -1212,30 +1212,36 @@ pub(crate) fn forget_partner_marks(tx: &Tx<'_>, org: rtk_types::OrgId) -> Result
 /// that sequences it, so for a partner's space those of that broker stand. The rest is this
 /// endpoint's own: what it revoked itself, and the head of its own org's log. The log of the
 /// partner is judged where one of its people is (`crate::partner`).
+///
+/// What the space's state holds as revoked counts too. For a grant that ended by a change of rights or
+/// of the members the state is the only place that says so, and a repair or a return that undoes the
+/// change undoes that with it.
 pub(crate) fn marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
-    let home = marks(ctx.tx)?;
-    let Some(partner) = crate::sequencer::partner(ctx.tx, space)? else {
-        return Ok(home);
-    };
-    let read = partner_marks(ctx.tx, &partner)?;
-    Ok(Marks {
-        revocation: read.revocation,
-        burn: read.burn,
-        revoked: home.revoked.into_iter().chain(read.revoked).collect(),
-        kt: home.kt,
-        kt_at: home.kt_at,
-        kt_witnesses: home.kt_witnesses,
-    })
+    let mut marks = marks(ctx.tx)?;
+    if let Some(partner) = crate::sequencer::partner(ctx.tx, space)? {
+        let read = partner_marks(ctx.tx, &partner)?;
+        (marks.revocation, marks.burn) = (read.revocation, read.burn);
+        marks.revoked.extend(read.revoked);
+    }
+    if let Some(record) = crate::space::find(ctx.tx, space)? {
+        let revoked = record.policy.all_revoked();
+        marks.revoked.extend(revoked.map(|(id, _)| id.clone()));
+    }
+    Ok(marks)
+}
+
+/// The marks as they are stored: what whoever writes them back has to begin with, or what this device
+/// revoked itself would stay in them for good.
+pub(crate) fn stored_marks(tx: &Tx<'_>) -> Result<Marks> {
+    Ok(tx.get(kind::SINGLETON, MARKS)?.unwrap_or_default())
 }
 
 pub(crate) fn marks(tx: &Tx<'_>) -> Result<Marks> {
-    let mut marks: Marks = tx.get(kind::SINGLETON, MARKS)?.unwrap_or_default();
+    let mut marks = stored_marks(tx)?;
     // A local grant revoke is an authority input immediately. It is also retained in the signed
     // revocation feed when one is available, so every endpoint-side boundary observes the revoke
     // without waiting for a feed round trip.
-    for (id, _) in tx.scan::<Timestamp>(kind::GRANT_REVOKED, &[])? {
-        marks.revoked.insert(id);
-    }
+    marks.revoked.extend(crate::governance::revoked_here(tx)?);
     Ok(marks)
 }
 
@@ -1876,7 +1882,7 @@ fn apply_heads(
         return Err(SdkError::ClocksApart);
     }
     let mut marks = match from {
-        None => marks(ctx.tx)?,
+        None => stored_marks(ctx.tx)?,
         Some(partner) => partner_marks(ctx.tx, partner)?,
     };
     let private_heads = kept_at(
@@ -2012,11 +2018,11 @@ pub(crate) fn require_fresh_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
 
 /// [`require_fresh_in`], with the marks that then stand in `space`.
 pub(crate) fn fresh_marks_in(ctx: &Ctx<'_>, space: SpaceId) -> Result<Marks> {
-    let home = fresh_authority_marks(ctx.tx, ctx.now)?;
-    if crate::sequencer::partner(ctx.tx, space)?.is_none() {
-        return Ok(home);
-    }
+    fresh_authority_marks(ctx.tx, ctx.now)?;
     let marks = marks_in(ctx, space)?;
+    if crate::sequencer::partner(ctx.tx, space)?.is_none() {
+        return Ok(marks);
+    }
     if !crate::sequencer::followed(ctx, space)?
         || crate::rejoin::resync_held(ctx.tx, space)?
         || !feeds_fresh(&marks, ctx.now)

@@ -1154,7 +1154,11 @@ impl Session {
     /// Revalidate durable authority at the action boundary, even if a post-commit close was
     /// interrupted. Raw recovery cursor reads may proceed while authority is unavailable,
     /// but a known revocation always ends the session.
-    async fn current<P, J>(&self, shared: &Shared<P, J>, recovery_read: bool) -> BrokerResult<()>
+    pub(crate) async fn current<P, J>(
+        &self,
+        shared: &Shared<P, J>,
+        recovery_read: bool,
+    ) -> BrokerResult<()>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
@@ -1229,6 +1233,8 @@ impl Session {
             .insert(cursor.space, Arc::downgrade(&subscriber));
         drop(outbox);
         let (reply, response) = oneshot::channel();
+        rtk_env::failpoint!("broker.before_subscribe")
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
         handle(shared, cursor.space).submit(
             Command::Subscribe {
                 caller: self.caller.clone(),
@@ -1527,7 +1533,7 @@ pub(crate) struct Outbox {
     ready: VecDeque<Ready>,
 }
 
-fn wake_joins(selection: &CapabilitySelection) -> bool {
+pub(crate) fn wake_joins(selection: &CapabilitySelection) -> bool {
     selection
         .ids
         .iter()
@@ -2525,7 +2531,7 @@ where
     }
 }
 
-async fn delivery_allowed<P, J>(
+pub(crate) async fn delivery_allowed<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     seqs: Vec<Seq>,
@@ -3319,6 +3325,10 @@ where
             let selected = rtk_types::capabilities::lookup(&cap)
                 .is_some_and(|def| def.kind() == rtk_types::CapabilityKind::MandatorySecurity)
                 || session.selection.contains(&frame.cap);
+            // A client no longer offers a withdrawn level. The authenticated
+            // owner can still ask to end serving, including after reconnect.
+            #[cfg(feature = "gateway-links")]
+            let selected = selected || rtk_links::endpoint::ends_serving(&cap, &op);
             let service = router.route(&frame.cap, &op);
             match service {
                 Some(service) if selected => {
@@ -3409,6 +3419,12 @@ where
             }
             let status = crate::member_hook::request(shared, &caller, input).await?;
             Ok(vec![Frame::wrap(0, &status)?])
+        }
+        wire::ops::OWN_PINGS => {
+            let input: wire::OwnPings = frame.open()?;
+            member_of(shared, &caller, input.space).await?;
+            let result = crate::ping_hook::own_pings(shared, &caller, input.space).await?;
+            Ok(vec![Frame::wrap(0, &result)?])
         }
         wire::ops::PING_HOOK => {
             let input: wire::PingHook = frame.open()?;
@@ -4436,6 +4452,7 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             frame.open::<wire::ApprovalConsumptionQuery>().ok()?.space
         }
         (AUTHORITY_CAP, wire::ops::MEMBER_HOOK) => frame.open::<wire::MemberHook>().ok()?.space,
+        (AUTHORITY_CAP, wire::ops::OWN_PINGS) => frame.open::<wire::OwnPings>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::PING_HOOK) => frame.open::<wire::PingHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::INGEST_HOOK) => frame.open::<wire::IngestHook>().ok()?.space,
         (AUTHORITY_CAP, wire::ops::WEBHOOK_GET) => frame.open::<wire::WebhookGet>().ok()?.space,

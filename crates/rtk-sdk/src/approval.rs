@@ -19,7 +19,7 @@ use rtk_proto::{
     CeremonyConfirmation, Proposal, Signed,
 };
 use rtk_types::{
-    ControllerSeparation, DeviceId, EffectClass, MessageRef, Outcome, PrincipalId, RequestId,
+    ControllerSeparation, DeviceId, EffectClass, MessageRef, Outcome, PrincipalId, RequestId, Seq,
     SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
@@ -224,15 +224,14 @@ pub(crate) fn record_revocation(
     Ok(())
 }
 
-/// This device comes back to `space` with the state of a member. An approval is no part of that, and
-/// whether one was revoked meanwhile nobody tells it: what was not used yet has to be given again.
-pub(crate) fn forget_unused(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
-    for (key, held) in tx.scan::<HeldApproval>(kind::APPROVAL, space.as_bytes())? {
-        if !consumed(tx, &held.approval.digest()?)? {
-            tx.delete(kind::APPROVAL, &key)?;
-        }
-    }
-    Ok(())
+/// By space: the commit that let this device in again.
+const RETURNED: &str = "approval-before-return";
+
+/// This device comes back to `space` with the state of a member at `commit`. An approval is no part of
+/// that, and whether one was revoked meanwhile nobody tells it: what was not used yet has to be given
+/// again to count here. For the others it still counts, so its approver can go on to take it back.
+pub(crate) fn returned(tx: &Tx<'_>, space: SpaceId, commit: Seq) -> Result<()> {
+    tx.put(RETURNED, space.as_bytes(), &commit)
 }
 
 /// An approval as this endpoint holds it: the signed statement and the device that sent it.
@@ -591,8 +590,8 @@ pub(crate) struct Decision<'a> {
 /// An approval with the ceremony evidence that completes its human decision.
 pub(crate) type Held = (HeldApproval, Option<CeremonyEvidence>);
 
-/// The approvals this endpoint holds for `request` that are neither revoked nor consumed, with
-/// their ceremony evidence. `reusable` says whether an approval consumed by `owner` may still be
+/// The approvals this endpoint holds for `request` that are neither revoked nor consumed, nor from
+/// before it was let in again ([`returned`]), with their ceremony evidence. `reusable` says whether an approval consumed by `owner` may still be
 /// counted: the commit point's own re-check and an idempotent retry.
 pub(crate) fn held_for(
     ctx: &Ctx<'_>,
@@ -604,6 +603,7 @@ pub(crate) fn held_for(
     let stored: Vec<(Vec<u8>, HeldApproval)> = ctx
         .tx
         .scan(kind::APPROVAL, &crate::request::key(space, request))?;
+    let returned: Option<Seq> = ctx.tx.get(RETURNED, space.as_bytes())?;
     let mut held = Vec::new();
     for (_, approval) in stored {
         let Ok(digest) = approval.approval.digest() else {
@@ -620,12 +620,13 @@ pub(crate) fn held_for(
         if selected.is_some_and(|set| !set.contains(&digest)) {
             continue;
         }
-        if let Some(owner) = ctx
+        match ctx
             .tx
             .get::<(SpaceId, RequestId)>(kind::APPROVAL_CONSUMED, &digest.0)?
-            && !reusable(owner)
         {
-            continue;
+            Some(owner) if !reusable(owner) => continue,
+            None if returned.is_some_and(|returned| given < returned) => continue,
+            _ => {}
         }
         let evidence = ctx
             .tx

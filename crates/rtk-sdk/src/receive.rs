@@ -410,9 +410,8 @@ fn judge_item(
     sender: &DeviceCertificate,
     boundary: Boundary,
 ) -> std::result::Result<Judged, Rejection> {
-    if crate::state_control::takes_away(&opened.body().payload)
-        && opened.header().statement.op_class != OpClass::Control
-    {
+    let header = &opened.header().statement;
+    if crate::state_control::hides_what_it_takes(header, &opened.body().payload) {
         return Err(Rejection::Step(3, Outcome::HeaderMismatch));
     }
     // A control of the space's own state is judged where it is applied, by the control and the
@@ -667,7 +666,7 @@ pub(crate) fn dispatch_consent(
 ) -> Result<ConsentResult> {
     let identity = ctx.identity()?;
     let mut world = dispatch_world(ctx, record, sender, header.thread, op)?;
-    let (manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
+    let mut rules = crate::consent::for_decision(ctx)?;
     // Consent is what a principal accepts from others (§12.9), and the operator's allow-list says
     // what its endpoint executes for them. A request of its own, such as the use of a secret, a
     // notice or a link it creates, is its own act: authority, approvals and its executor's checks
@@ -677,25 +676,32 @@ pub(crate) fn dispatch_consent(
     let delegated = match crate::delegate::writer(ctx, header)? {
         None => false,
         Some(_) if header.sender_device != ctx.inner.device => true,
+        Some(delegate) if op == "secret.use" && header.capability_ref.as_ref().is_some() => {
+            let admitted = ctx
+                .tx
+                .get::<(PrincipalId, [u8; 32])>("gateway-use", &header.idempotency_key.0)?;
+            let own = admitted.is_some_and(|(who, digest)| {
+                who == delegate
+                    && header
+                        .capability_ref
+                        .as_ref()
+                        .is_some_and(|token| rtk_crypto::sha256(&token.0) == digest)
+            });
+            !own && !crate::local_delegate::may_use_secrets(ctx, delegate, op)?
+        }
         Some(delegate) => !crate::local_delegate::may_use_secrets(ctx, delegate, op)?,
     };
-    if sender == ctx.principal()? && !delegated {
+    let own = sender == ctx.principal()? && !delegated;
+    if own {
         // The principal is its own org, whether or not an agent policy names one: an
         // external (E3) act of its own is not another org's.
         let own = identity.credential.statement.org;
-        let policy = policy.get_or_insert_with(Default::default);
+        let policy = rules.policy.get_or_insert_with(Default::default);
         policy.operation_allow_list.insert(op.to_owned());
         policy.own_org = Some(own);
         world.sender_org = Some(own);
     }
-    Ok(rtk_policy::evaluate_private_consent(
-        ctx.now,
-        manifest.as_ref(),
-        rtk_proto::ConsentAction::Dispatch,
-        &world,
-        identity.credential.statement.kind,
-        policy.as_ref(),
-    ))
+    rules.evaluate(ctx, rtk_proto::ConsentAction::Dispatch, &world, own)
 }
 
 /// Step 4 (§6.4): the capability token against effective authority for this operation and
@@ -1224,6 +1230,24 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         // The broker sends what the space's authority decided ahead of the messages and only once,
         // however far ahead it is.
         Sequenced::BrokerNotice(notice) if notice.notice.is_authority() => {
+            // A committed end only takes authority away. Apply it even ahead
+            // of a log gap, without advancing the cursor or feed freshness.
+            // verify_item above checked this space's pinned sequencer.
+            if let rtk_broker::wire::Notice::SecretRevoked(end) = &notice.notice {
+                if end.space != statement.space
+                    || notice.notice.digest().map_err(|_| Outcome::Malformed)?
+                        != statement.header_digest
+                {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
+                crate::secret_standing::revoked(
+                    ctx,
+                    end.space,
+                    end.handle,
+                    end.issuer,
+                    end.through,
+                )?;
+            }
             if let rtk_broker::wire::Notice::Burn(burn) = &notice.notice
                 && burn.space == statement.space
                 && burn.seq > record.cursor
@@ -2054,10 +2078,12 @@ fn process_delivery(
         && header.statement.op_class != OpClass::Membership
         && !possible_admission
     {
+        crate::missed::passed_over(ctx.tx, statement.space, statement.seq)?;
         return Ok(Processed::Done(quiet));
     }
     if record.state == SpaceState::Rejoining {
         // MLS state was discarded: nothing can be decrypted until this device rejoins.
+        crate::missed::passed_over(ctx.tx, statement.space, statement.seq)?;
         return Ok(Processed::Done(quiet));
     }
     // Only here is the preceding policy in force and the header bound to
@@ -2208,7 +2234,9 @@ fn own_delivery(
         return Err(Outcome::SignatureInvalid.into());
     }
     let id = outbox::OutboxId(header.statement.idempotency_key.0);
-    match outbox::load(ctx.tx, id)? {
+    let entry = outbox::load(ctx.tx, id)?;
+    let known = entry.is_some();
+    match entry {
         Some(entry) if record.state != SpaceState::Rejoining => {
             let entry = outbox::restore_sequenced(ctx, entry, header, mls)?;
             settle_own(ctx, entry, annotation.clone())?;
@@ -2219,6 +2247,10 @@ fn own_delivery(
             crate::rejoin::restored_by_evidence(ctx)?;
         }
         None => {}
+    }
+    if !known {
+        // What this device did there itself, the older copy of its state does not say either.
+        crate::missed::passed_over(ctx.tx, record.space, annotation.statement.seq)?;
     }
     let mut record = space::load(ctx.tx, record.space)?;
     if header.statement.prev_link == record.chain_link {
@@ -2431,8 +2463,18 @@ pub(crate) fn accept_entry(
             )?;
             // From here the history holds the only plaintext copy.
             outbox::forget_body(ctx.tx, header.statement.idempotency_key)?;
+            if body.is_none() {
+                let made_of = outbox::made_of(ctx.tx, entry.id)?;
+                crate::derivation::copy_without_words(ctx, entry.id, message, made_of)?;
+                // As with any copy here whose source burned (§8.5, §8.8).
+                crate::dispatch::retire_local(ctx, message, crate::dispatch::LocalBurn::Source)?;
+            }
             if let Some(body) = body {
                 let body = crate::store::stored_body(&body)?;
+                if let Some((target, digest)) = outbox::lost_quote(ctx.tx, &entry, &header, &body)?
+                {
+                    crate::burn::sent_with_quote(ctx.tx, message, target, digest)?;
+                }
                 if let Payload::Secret(secret) = &body.payload {
                     let (me, device) = (identity.certificate.statement.principal, ctx.inner.device);
                     crate::secret_standing::given(ctx, message, me, device, secret)?;
@@ -2452,7 +2494,9 @@ pub(crate) fn accept_entry(
                 })?;
                 if let Some(outcome) = outcome {
                     let me = identity.certificate.statement.principal;
-                    crate::derivation::generation_seen(ctx, entry.space, me, &body)?;
+                    at_sequenced_time(ctx, &annotation, &body, |ctx| {
+                        crate::derivation::generation_seen(ctx, entry.space, me, &header, &body)
+                    })?;
                     // The same denied row as every other member keeps. Of a change of the space's state
                     // the content stays, for the reason that [`take_opened`] gives.
                     let key = seq_key(message.space, message.seq);
@@ -2519,6 +2563,7 @@ fn applies_in_order(payload: &Payload) -> bool {
             crate::approval::REVOKE_CONTROL,
             crate::coordination::CONTROL,
             crate::delegate::CONTROL,
+            crate::derivation::RELAX_CONTROL,
             crate::effect::DISCLOSURE_CONTROL,
             crate::effect::RECONCILIATION_CONTROL,
             crate::egress::LINK_CREATED_CONTROL,
@@ -3077,7 +3122,10 @@ fn take_opened(
         ctx.tx
             .raw()
             .execute_batch("ROLLBACK TO received_apply; RELEASE received_apply")?;
-        crate::derivation::generation_seen(ctx, record.space, sender.principal, validated.body())?;
+        let (space, body) = (record.space, validated.body());
+        at_sequenced_time(ctx, &annotation, body, |ctx| {
+            crate::derivation::generation_seen(ctx, space, sender.principal, &header, body)
+        })?;
         let refused = deny(
             ctx,
             &annotation,
@@ -3198,6 +3246,12 @@ pub(crate) fn judge_again(
     header: &SignedHeader,
     body: &SealedBody,
 ) -> Result<std::result::Result<(), Outcome>> {
+    // What it did when it was judged before says nothing now.
+    let at = &annotation.statement;
+    ctx.tx
+        .delete(kind::TOOK_EFFECT, &seq_key(at.space, at.seq))?;
+    ctx.tx
+        .delete_prefix(kind::GRANT_REVOKED_AT, &seq_key(at.space, at.seq))?;
     ctx.tx.raw().execute_batch("SAVEPOINT judged_again")?;
     let judged = at_time(ctx, annotation.statement.delivered_at, |ctx| {
         crate::state_control::apply(ctx, annotation, header, body)
@@ -3210,7 +3264,9 @@ pub(crate) fn judge_again(
     if judged.is_err() {
         let statement = &header.statement;
         if let Some(sender) = facts::principal_of(ctx.tx, statement.sender_device)? {
-            crate::derivation::generation_seen(ctx, statement.space, sender, body)?;
+            at_time(ctx, annotation.statement.delivered_at, |ctx| {
+                crate::derivation::generation_seen(ctx, statement.space, sender, header, body)
+            })?;
         }
     }
     Ok(judged)
@@ -3236,6 +3292,8 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         record.mls.clear();
         ctx.tx.put(kind::MESSAGE, &key, &record)?;
         ctx.tx.clear_secret(kind::MESSAGE, &key)?;
+        crate::ops::directed(ctx, record.reference())?;
+        crate::quorum::forget(ctx, record.reference())?;
         crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
         if original.has_content() && original.header.statement.sender_device != ctx.inner.device {
