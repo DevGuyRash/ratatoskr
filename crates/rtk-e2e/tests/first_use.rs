@@ -1151,7 +1151,7 @@ fn an_agent_reads_the_request_it_is_sent_and_the_requester_reads_the_result() {
         result["content"],
         json!({
             "kind": "result", "request": request, "status": "completed",
-            "possible_duplicates": 0,
+            "possible_duplicates": 0, "output_unavailable": false,
             "output": {"form": "unvalidated", "value": output},
         })
     );
