@@ -4988,6 +4988,11 @@ async fn run_reissue(case: Reissue) {
         "reissued — no continuity"
     );
     assert_eq!(approval.credential.statement.home_nonce, Some(home));
+    assert_eq!(
+        serde_json::to_value(&approval.credential.statement).unwrap()["reissued"],
+        true,
+        "a prospective member must carry the no-continuity mark before sharing a space"
+    );
     new.install_link(approval).await.unwrap();
     assert_eq!(
         new.identity()
