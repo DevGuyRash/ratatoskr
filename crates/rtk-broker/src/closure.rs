@@ -149,14 +149,15 @@ pub(crate) async fn apply(
         ));
     }
     let seq = send.item.seq;
+    let said = crate::wire::LogRecord::decode(&send.item.ciphertext).map_err(store_invalid)?;
     let mut before = crate::journal::replay_state(tx, seq, slots).await?;
+    let digest = said.digest().map_err(store_invalid)?;
+    crate::journal::close_at_conflict(tx, &mut before, seq, digest).await?;
     if before.gap.is_none() {
         if before.next_seq != seq {
             return Err(rtk_store::StoreError::EvidenceGap);
         }
-        let crate::wire::LogRecord::Message(message) =
-            crate::wire::LogRecord::decode(&send.item.ciphertext).map_err(store_invalid)?
-        else {
+        let crate::wire::LogRecord::Message(message) = said else {
             return Err(rtk_store::StoreError::Refused(
                 rtk_types::Outcome::Malformed,
             ));

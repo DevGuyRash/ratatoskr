@@ -2097,6 +2097,19 @@ async fn conflicts(
     Ok(item.digest().map_err(store_invalid)? != expected)
 }
 
+/// Close the space at `seq` if another history's item already stands there (§19).
+pub(crate) async fn close_at_conflict(
+    tx: &mut impl ApplyTxn,
+    state: &mut SpaceState,
+    seq: rtk_types::Seq,
+    said: rtk_types::HeaderDigest,
+) -> rtk_store::StoreResult<()> {
+    if seq < state.next_seq && conflicts(tx, seq, said).await? {
+        state.gap = Some(state.gap.unwrap_or(seq).min(seq));
+    }
+    Ok(())
+}
+
 async fn publish_replayed(
     tx: &mut impl ApplyTxn,
     entry: &JournalEntry,
@@ -2147,11 +2160,8 @@ fn apply_replayed<'a, T: ApplyTxn>(
             return Ok(());
         };
         let mut state = replay_state(tx, notice.seq, slots.as_deref()).await?;
-        if notice.seq < state.next_seq
-            && conflicts(tx, notice.seq, said.digest().map_err(store_invalid)?).await?
-        {
-            state.gap = Some(state.gap.unwrap_or(notice.seq).min(notice.seq));
-        }
+        let digest = said.digest().map_err(store_invalid)?;
+        close_at_conflict(tx, &mut state, notice.seq, digest).await?;
         if state.gap.is_none() && state.next_seq == notice.seq {
             publish_replayed(tx, entry, &mut state, said, data).await?;
             state.next_seq.0 = notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
