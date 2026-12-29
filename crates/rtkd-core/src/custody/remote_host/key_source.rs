@@ -142,7 +142,11 @@ mod linux {
     fn check_module(module: &Path) -> Result<()> {
         use std::os::unix::fs::MetadataExt;
         let own = nix::unistd::geteuid().as_raw();
-        let denied = || Error::denied("PKCS#11 module and parent directories must be owned by root or the custodian, without symlinks or group or other write access");
+        let denied = || {
+            Error::denied(
+                "PKCS#11 module and parent directories must be owned by root or the custodian, without symlinks or group or other write access",
+            )
+        };
         let mut path = PathBuf::new();
         for part in module.components() {
             if part == std::path::Component::ParentDir {
@@ -153,7 +157,11 @@ mod linux {
                 .map_err(|_| unavailable("check the PKCS#11 module path"))?;
             if (metadata.uid() != 0 && metadata.uid() != own)
                 || metadata.mode() & 0o022 != 0
-                || if path == module { !metadata.is_file() } else { !metadata.is_dir() }
+                || if path == module {
+                    !metadata.is_file()
+                } else {
+                    !metadata.is_dir()
+                }
             {
                 return Err(denied());
             }
