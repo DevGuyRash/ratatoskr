@@ -2786,7 +2786,7 @@ pub(crate) fn derivative_narrowing_gate(
         // With no matching restriction this projection adds nothing to the derivative decision.
         let decision = rtk_policy::ruled_consent(
             ctx.now,
-            &projection.statement,
+            &projection,
             rtk_proto::ConsentAction::Derivatives,
             &world,
             rtk_proto::PrincipalKind::Human,
