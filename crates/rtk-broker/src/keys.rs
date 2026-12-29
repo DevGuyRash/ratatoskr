@@ -39,6 +39,8 @@ pub struct BrokerKeys {
     kt_vrf: Zeroizing<[u8; 32]>,
     kt_journal: Zeroizing<[u8; 32]>,
     object_journal: Zeroizing<[u8; 32]>,
+    #[cfg(feature = "postgres")]
+    pub(crate) relay: rtk_crypto::AeadKey,
     pub(crate) mirror: rtk_crypto::AeadKey,
     kt_log: TransparencySigningKey,
     webhook: Zeroizing<[u8; 32]>,
@@ -100,6 +102,8 @@ impl BrokerKeys {
             kt_vrf,
             kt_journal: derive(server, b"kt-journal")?,
             object_journal: derive(seed, OBJECT_JOURNAL)?,
+            #[cfg(feature = "postgres")]
+            relay: rtk_crypto::AeadKey::from_bytes(derive(server, b"enrollment-relay/1")?),
             mirror: rtk_crypto::AeadKey::from_bytes(derive(seed, b"sealed-journal-mirror/1")?),
             kt_log,
             webhook: derive(seed, b"webhook")?,

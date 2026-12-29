@@ -4102,6 +4102,17 @@ where
         wire::ops::ENROLLMENT_EXCHANGE => {
             let exchange: wire::EnrollmentExchange = frame.open()?;
             crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
+            #[cfg(feature = "postgres")]
+            if let Some(pool) = shared.leases.postgres_pool() {
+                let requests = crate::enrollment_relay::postgres::exchange(
+                    pool,
+                    &shared.keys,
+                    exchange.access.authority.org,
+                    exchange.answers,
+                )
+                .await?;
+                return Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?]);
+            }
             let requests = if let Some(federation) = &shared.federation {
                 federation
                     .enrollment(&shared.enrollment_relay, exchange)

@@ -6,10 +6,13 @@
 //! takes it at its next poll and answers through its own session, and the device's connection
 //! carries the answer back. The broker decides nothing: a ticket's bearer token is sealed to the
 //! authority and bound to the request, and the device checks the answer against the organization's
-//! root. It holds requests in memory only, a bounded number for a bounded time, so a device whose
+//! root. It holds a bounded number of requests for a bounded time, so a device whose
 //! connection ends asks again; the authority answers a repeated request the same way.
-//! An authority's poll covers the cluster over its pinned links. Each connection and its
+//! A Raft cluster relays polls over pinned links. Each connection and its
 //! waiting request stay together on the accepting node, including across an authority reconnect.
+
+#[cfg(feature = "postgres")]
+pub(crate) mod postgres;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
@@ -25,6 +28,7 @@ use crate::wire::{EnrollmentAnswer, EnrollmentRequest};
 pub(crate) const MAX_BODY: usize = 64 * 1024;
 /// Requests held for one organization.
 const HELD: usize = 64;
+const RETRY: std::time::Duration = std::time::Duration::from_secs(4);
 /// Requests handed over at once, so that a page of them fits a frame.
 pub(crate) const PAGE: usize = 8;
 
@@ -66,6 +70,25 @@ impl Drop for Held<'_> {
 }
 
 impl Relay {
+    pub(crate) async fn post(
+        &self,
+        leases: &crate::Leases,
+        keys: &crate::BrokerKeys,
+        post: crate::wire::EnrollmentPost,
+        wait_ms: u64,
+    ) -> BrokerResult<Vec<u8>> {
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = leases.postgres_pool() {
+            return postgres::post(pool, keys, post, wait_ms).await;
+        }
+        #[cfg(not(feature = "postgres"))]
+        let _ = (leases, keys, wait_ms);
+        let mut held = self.hold(post.org, post.body)?;
+        (&mut held.answer)
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))
+    }
+
     /// Hold a device's request for `org`'s authority.
     pub(crate) fn hold(&self, org: OrgId, request: Vec<u8>) -> BrokerResult<Held<'_>> {
         let mut queues = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -141,10 +164,7 @@ impl Relay {
             };
             if let Some(waiting) = queue.waiting.get_mut(&id) {
                 queue.order.push_back(id);
-                if waiting
-                    .offered
-                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(4))
-                {
+                if waiting.offered.is_some_and(|at| at.elapsed() < RETRY) {
                     continue;
                 }
                 waiting.offered = Some(tokio::time::Instant::now());

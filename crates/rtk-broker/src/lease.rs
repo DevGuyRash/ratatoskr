@@ -180,11 +180,21 @@ impl Leases {
             )
             .await
             .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))?;
+        drop(client);
+        crate::enrollment_relay::postgres::init(&pool).await?;
         Ok(Self {
             holder,
             backend: Backend::Postgres { pool, ttl, clock },
             held: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    #[cfg(feature = "postgres")]
+    pub(crate) fn postgres_pool(&self) -> Option<&deadpool_postgres::Pool> {
+        match &self.backend {
+            Backend::Postgres { pool, .. } => Some(pool),
+            _ => None,
+        }
     }
 
     /// Whether a majority of several brokers grants the leases.

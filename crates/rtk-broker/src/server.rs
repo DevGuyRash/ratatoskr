@@ -1464,13 +1464,12 @@ where
     if shared.anchor(post.org).is_none() || post.body.len() > crate::enrollment_relay::MAX_BODY {
         return closing(not_found());
     }
-    let mut held = match shared.enrollment_relay.hold(post.org, post.body) {
-        Ok(held) => held,
-        Err(error) => return enrollment_failure(error),
-    };
+    let wait_ms = shared.limits.long_poll_ms;
     let waited = tokio::time::timeout(
-        Duration::from_millis(shared.limits.long_poll_ms),
-        &mut held.answer,
+        Duration::from_millis(wait_ms),
+        shared
+            .enrollment_relay
+            .post(&shared.leases, &shared.keys, post, wait_ms),
     );
     tokio::select! {
         () = shared.cancel.cancelled() => closing(not_found()),
@@ -1480,6 +1479,7 @@ where
                 "application/octet-stream",
                 Bytes::from(answer),
             ),
+            Ok(Err(error)) => enrollment_failure(error),
             // The authority is not attached now. Nothing was decided; the device may ask again.
             _ => enrollment_failure(BrokerError::refused(Outcome::TargetUnavailable)),
         },
