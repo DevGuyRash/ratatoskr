@@ -442,6 +442,12 @@ Each of you runs `rtk checkpoint --args '{"space":"SPACE_ID"}'` with the same sp
 
 In the full template policy supplied to `space.create` or `space.update`, set `"checkpoint_before":["approval","secret","billing.transfer"]` to require a separate exchange before each approval, secret message or request whose operation is exactly `billing.transfer`. Use the content kind `request` for every request or `text` for every text message. An empty list clears this rule. Until a peer signs a matching view that covers the new question, the send waits with `verification-stale`, even when the previous agreement is recent. A space without another member cannot complete such a send. The rule covers sending content, so maintenance controls can still get through.
 
+### Prepare recovery after a member contradicts itself
+
+The default is manual. To prepare a replacement automatically when a person confirms `acknowledge-contradiction`, put `propose_after_contradiction = true` at the top of `daemon.toml` and restart that daemon. Choose one proposer among the members. When a member’s own signatures prove the conflict, the proposer’s device prepares a plan excluding the proven offenders and carrying no history. A broker conflict still needs a new sequencer. For an unattributed dispute, people choose who goes on.
+
+Read the proposal ID in `rtk space recovery SPACE_ID`. Get the invitations with `rtk space recover --args '{"step":"propose","space":"SPACE_ID"}'`. If preparation could not finish, that command tries again. Review and confirm the plan separately. Each survivor must agree before completion. The original space stays stopped.
+
 ## Add independent witnesses
 
 When witness contact fails, `rtk space get` shows a previously verified comparison as `stale` immediately. Existing members can still send until the last agreement ages past the space’s verification window. After that, messages wait for witness contact and a fresh comparison. A contradiction stops sending immediately.
