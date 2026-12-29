@@ -242,22 +242,36 @@ async fn the_first_policy_after_takeover_follows_the_last_writers_messages() {
 /// that a start on an earlier backup puts everything where members have it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_takeover_publishes_an_owed_notice_before_a_message() {
-    owed_notice("broker.after_authority_commit=crash", false).await;
+    owed_notice("broker.after_authority_commit=crash", Then::Message).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_takeover_publishes_an_owed_notice_before_its_own_decision() {
-    owed_notice("broker.after_authority_commit=crash", true).await;
+    owed_notice("broker.after_authority_commit=crash", Then::Decision).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn a_takeover_publishes_the_notice_of_an_unapplied_decision() {
-    owed_notice("journal.after_append=crash", false).await;
+    owed_notice("journal.after_append=crash", Then::Message).await;
 }
 
-/// The first broker stops at `crash`. Then the second one ends another secret (`decides`) or
-/// takes a message.
-async fn owed_notice(crash: &str, decides: bool) {
+/// The journal cannot be applied when the space is loaded, and another part of the broker applies
+/// it before the space is used again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn a_takeover_publishes_an_owed_notice_after_a_failed_attempt() {
+    owed_notice("journal.after_append=crash", Then::FailedAttempt).await;
+}
+
+/// What the second broker does first.
+#[derive(PartialEq)]
+enum Then {
+    Message,
+    Decision,
+    FailedAttempt,
+}
+
+/// The first broker stops at `crash`, and the second one takes over.
+async fn owed_notice(crash: &str, then: Then) {
     use rtk_broker::wire::SecretRevocationAck;
     let _serial = SERIAL.lock().await;
     let Some(env) = Env::new(Backend::Postgres).await else {
@@ -304,9 +318,11 @@ async fn owed_notice(crash: &str, decides: bool) {
         )
         .await;
     let mut waiting = Client::connect(second.addr, &env.ca, &elsewhere).await;
-    // It has the space loaded now, and has found nothing to publish.
-    let early = waiting.call(&end_secret(space)).await;
-    assert_eq!(refused(&early), Outcome::Fenced);
+    if then != Then::FailedAttempt {
+        // It has the space loaded now, and has found nothing to publish.
+        let early = waiting.call(&end_secret(space)).await;
+        assert_eq!(refused(&early), Outcome::Fenced);
+    }
     assert!(owner.try_call(&end_secret(space)).await.is_none());
     assert!(!first.exit().await.success());
     drop(owner);
@@ -315,7 +331,19 @@ async fn owed_notice(crash: &str, decides: bool) {
     let expired = now().saturating_add(TTL).saturating_add(TTL);
     clock.advance(expired.saturating_since(clock_now(&clock)));
     let owed = base + 1;
-    let last = if decides {
+    if then == Then::FailedAttempt {
+        use rtk_env::failpoints::{self, Action};
+        const POINT: &str = "journal.after_domain_write";
+        failpoints::set(POINT, Action::Error);
+        let early = message(&elsewhere, space, 1, &Spec::text(), b"too early");
+        let early = waiting.call(&early).await;
+        failpoints::remove(POINT);
+        assert_eq!(refused(&early), Outcome::JournalUnavailable);
+        // Reading the deletions applies the journal, and the signed length counts the notice.
+        let page = feed_page(&mut waiting, &second.key, space).await;
+        assert_eq!(page.head.statement.through.0, owed);
+    }
+    let last = if then == Then::Decision {
         let ended = waiting.call(&end_secret(space)).await;
         open_or_refusal::<SecretRevocationAck>(&ended).unwrap();
         owed + 1
