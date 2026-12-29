@@ -656,41 +656,44 @@ where
     let scope = event.scope();
     let lock = shared.scope_lock(scope);
     let _serial = lock.lock().await;
-    // A deduplicated append can still apply a missing journal suffix. Only
-    // skip the confirmation if the withdrawal was already in force.
     let key = event.dedup_key()?;
-    if shared.journals.applied(scope, key).await? {
-        enforce(shared, sessions, target);
-        return Ok(true);
-    }
     let committed = async {
         let lease = scope_lease(shared, scope).await?;
+        // Even a deduplicated append can apply a missing journal suffix.
+        // Skip the barrier only for a withdrawal already in force.
+        let before = shared
+            .journals
+            .primary
+            .applied_head(rtk_store::JournalKind::Authority, scope)
+            .await?;
         let data = crate::journal::AuthorityData {
             credential: Some(credential.clone()),
             ..Default::default()
         };
-        shared
+        let outcome = shared
             .journals
             .commit_authority_data(lease, event, key, data, |_| Box::pin(async { Ok(()) }))
-            .await
+            .await?;
+        Ok(ack(&outcome).position > before.position)
     }
     .await;
-    let applied = match committed {
+    let confirm = match committed {
         // Another node writes this scope. It may have applied the same entry.
-        Err(BrokerError::Refused(Outcome::Fenced)) => shared.journals.applied(scope, key).await?,
-        committed => {
-            committed?;
-            tracing::info!("a peer's revocation committed and enforced");
+        Err(BrokerError::Refused(Outcome::Fenced)) => {
+            if !shared.journals.applied(scope, key).await? {
+                return Ok(false);
+            }
             true
         }
+        Ok(advanced) => advanced,
+        Err(error) => return Err(error),
     };
-    if applied {
-        enforce(shared, sessions, target);
-        if let Some(federation) = &shared.federation {
-            federation.confirmed_revocation();
-        }
+    enforce(shared, sessions, target);
+    if confirm && let Some(federation) = &shared.federation {
+        federation.confirmed_revocation();
     }
-    Ok(applied)
+    tracing::info!("a peer's revocation applied and enforced");
+    Ok(true)
 }
 
 /// Project the same journal fact into a feed page and a member notice.
