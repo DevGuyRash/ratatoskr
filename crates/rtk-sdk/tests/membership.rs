@@ -49,6 +49,21 @@ where
     assert!(info.members.contains(&bob.principal));
     assert!(info.devices.contains(&bob.device));
     assert!(!info.devices.contains(&other.device));
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(shared).await.unwrap().epoch == info.epoch
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .readable_epochs(shared, Some(other.device))
+            .await
+            .unwrap(),
+        vec![info.epoch - 1]
+    );
+    assert_eq!(
+        alice.endpoint.readable_epochs(shared, None).await.unwrap(),
+        (0..=info.epoch).collect::<Vec<_>>()
+    );
     let DirectSpace::Proposed { invitation, .. } = bob
         .endpoint
         .open_direct(

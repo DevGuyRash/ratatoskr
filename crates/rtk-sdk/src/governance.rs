@@ -525,6 +525,47 @@ impl Endpoint {
         .await
     }
 
+    /// Recorded deadlines of this principal's grants outstanding at revocation
+    /// (§4.7). A device must have held the key the capability was bound to.
+    /// These are observations, never a claim that no other token exists.
+    pub async fn grant_expiries_at(
+        &self,
+        space: SpaceId,
+        device: Option<DeviceId>,
+        at: Timestamp,
+    ) -> Result<BTreeSet<Timestamp>> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            let facts =
+                crate::facts::load(ctx.tx, me)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let mut deadlines = BTreeSet::new();
+            for signed in &record.policy.grants {
+                let issuance = &signed.statement;
+                let Some(grant) = issuance.grants.first() else {
+                    continue;
+                };
+                if grant.grantee != me || grant.issued_at > at || grant.expiry <= at {
+                    continue;
+                }
+                if let Some(device) = device {
+                    let token = capability_of(issuance)?;
+                    let issuer = crate::capability::certified(&record, &token)?;
+                    let claims = grant_claims(&record, issuance, issuer)?;
+                    if !facts
+                        .keys_of(device)
+                        .any(|key| key.to_bytes() == claims.holder)
+                    {
+                        continue;
+                    }
+                }
+                deadlines.insert(grant.expiry);
+            }
+            Ok(deadlines)
+        })
+        .await
+    }
+
     /// The live sequenced grants of one space this principal issued or holds. The capability
     /// bytes are holder-bound references, not an authority shortcut: every use still verifies
     /// the token, the revocation feed and the issuer's current rights.

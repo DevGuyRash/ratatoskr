@@ -2916,6 +2916,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     store(ctx.tx, &record)?;
     crate::secret_standing::joined(ctx, space, record.cursor)?;
     crate::label_state::record_creator(ctx, &record, &cert)?;
+    crate::security_answers::note_readers(ctx, space, 0, &[cert])?;
     crate::label_state::advance(ctx, space)?;
     // The space's locator key exists from its creation; members receive it on admission.
     crate::ops::initial_locator_key(ctx, space)?;

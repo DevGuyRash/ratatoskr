@@ -2748,29 +2748,11 @@ pub(crate) async fn suspect_ranges(endpoint: &Endpoint) -> Result<Vec<rtk_api::d
 
 /// What a revoked external key's declared compromise left behind (§4.7, §4.11): each statement
 /// it signed inside its suspect range, for `explain revocation`. Other revocations list none.
-pub(crate) async fn suspect_range_actions(
-    endpoint: &Endpoint,
-    target: &rtk_proto::RevocationTarget,
-) -> Result<Vec<String>> {
-    let rtk_proto::RevocationTarget::ExternalBinding { principal, key } = target else {
-        return Ok(Vec::new());
-    };
-    if endpoint
-        .identity()
-        .await
-        .map_err(domain)?
-        .certificate
-        .statement
-        .principal
-        != *principal
-    {
-        return Ok(Vec::new());
-    }
-    Ok(endpoint
-        .suspect_actions_of(*key)
-        .await
-        .map_err(domain)?
-        .into_iter()
+pub(crate) fn suspect_range_actions(
+    actions: &[rtk_explain::explain::SuspectAction],
+) -> Vec<String> {
+    actions
+        .iter()
         .map(|action| {
             format!(
                 "proposal {} sequenced at {} (compromised since {}): {}",
@@ -2790,5 +2772,5 @@ pub(crate) async fn suspect_range_actions(
                 }
             )
         })
-        .collect())
+        .collect()
 }

@@ -829,6 +829,41 @@ async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
     let first = revoke().await;
     assert!(first.0 > 0);
     assert_eq!(revoke().await, first);
+    let explain = async |target| {
+        let response = daemon
+            .client
+            .call::<ops::Explain>(
+                &ExplainRequest {
+                    target,
+                    diagram: false,
+                },
+                DEADLINE,
+            )
+            .await
+            .unwrap();
+        match response.reply {
+            Reply::Reported {
+                outcome: Outcome::TargetUnavailable,
+                result: Some(result),
+                ..
+            }
+            | Reply::Completed { result } => result,
+            other => panic!("missing revocation evidence: {other:?}"),
+        }
+    };
+    let secret = explain(ExplainTarget::Secret(handle)).await;
+    let id = serde_json::from_value(secret.detail.unwrap()["revocation"].clone()).unwrap();
+    let trace = explain(ExplainTarget::Revocation(id))
+        .await
+        .revocation
+        .unwrap();
+    assert!(
+        trace
+            .advice
+            .iter()
+            .any(|line| line.contains("Rotate") && line.contains(&handle.to_string()))
+    );
+    assert_eq!(trace.outstanding_tokens_until, None);
     let unknown = daemon
         .client
         .call::<ops::SecretRevoke>(
