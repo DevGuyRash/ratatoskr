@@ -238,7 +238,10 @@ fn export_items(
         } else {
             None
         };
-        let mls = if message.status == MessageStatus::Burned || withheld {
+        let mls = if message.status == MessageStatus::Burned
+            || withheld
+            || crate::burn::frame_quotes(ctx.tx, &message)?
+        {
             Vec::new()
         } else {
             message.mls
@@ -298,11 +301,14 @@ fn split(
     Ok(groups)
 }
 
-/// Outbound sends in the files selected for private staging. The driver must
-/// publish all receipts together before giving out any transfer handles.
+/// What the files selected for private staging give out: outbound sends, and history with its
+/// content. The driver must publish all receipts together before giving out any transfer handles.
 #[derive(Default)]
 #[must_use]
-pub struct BundleHandoff(Vec<(outbox::OutboxId, [u8; 32])>);
+pub struct BundleHandoff {
+    sends: Vec<(outbox::OutboxId, [u8; 32])>,
+    history: Vec<rtk_types::MessageRef>,
+}
 
 impl BundleHandoff {
     fn digest(send: &rtk_proto::SendMessage) -> Result<[u8; 32]> {
@@ -311,9 +317,15 @@ impl BundleHandoff {
 
     fn record(&mut self, items: &[BundleItem]) -> Result<()> {
         for item in items {
-            if let BundleItem::SignedOutbound(send) = item {
-                let id = outbox::OutboxId(send.statement.header.statement.idempotency_key.0);
-                self.0.push((id, Self::digest(&send.statement)?));
+            match item {
+                BundleItem::SignedOutbound(send) => {
+                    let id = outbox::OutboxId(send.statement.header.statement.idempotency_key.0);
+                    self.sends.push((id, Self::digest(&send.statement)?));
+                }
+                BundleItem::Sequenced(held) if !held.mls.is_empty() => {
+                    self.history.push(held.annotation.statement.message_ref());
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -322,13 +334,22 @@ impl BundleHandoff {
 
 impl Endpoint {
     /// Commit the handoff after private staging and before exposing the bytes.
-    /// A withdrawal or relink during staging invalidates the entire response.
+    /// A withdrawal, a relink or a burn during staging invalidates the entire response.
     pub async fn publish_bundles(&self, receipts: Vec<BundleHandoff>) -> Result<()> {
-        if receipts.iter().all(|receipt| receipt.0.is_empty()) {
+        if receipts
+            .iter()
+            .all(|receipt| receipt.sends.is_empty() && receipt.history.is_empty())
+        {
             return Ok(());
         }
         self.run(move |ctx| {
-            for (id, expected) in receipts.into_iter().flat_map(|receipt| receipt.0) {
+            for message in receipts.iter().flat_map(|receipt| &receipt.history) {
+                // A burn took its content, or that of what it quotes, from the record since.
+                receive::message(ctx.tx, message.space, message.seq)?
+                    .filter(|held| held.reference() == *message && !held.mls.is_empty())
+                    .ok_or(Outcome::BundleStale)?;
+            }
+            for (id, expected) in receipts.into_iter().flat_map(|receipt| receipt.sends) {
                 let entry = outbox::load(ctx.tx, id)?.ok_or(Outcome::BundleStale)?;
                 if !matches!(entry.state, EntryState::Prepared { .. }) {
                     return Err(Outcome::BundleStale.into());

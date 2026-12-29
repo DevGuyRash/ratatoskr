@@ -515,6 +515,8 @@ async fn exercise(
     let (status, page) = curl.get("/");
     assert_eq!(status, 200);
     assert!(page.contains(OPERATOR) && page.contains(INFRASTRUCTURE));
+    assert!(page.contains("operator holds the secret values"));
+    assert!(page.contains("External tools remain X0"));
 
     // Read by REST and MCP, and only this thread.
     until("the delegate reads its thread", || {
