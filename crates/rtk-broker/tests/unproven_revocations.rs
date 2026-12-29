@@ -2247,7 +2247,7 @@ async fn peer_order_announced_rows_keep_filling_pages() {
     full_pages(false).await;
 }
 
-async fn withdraw(env: &Env, broker: &TestBroker) -> DeviceId {
+async fn withdraw(env: &Env, broker: &TestBroker) -> (Scope, DeviceId) {
     let person = env.org.identity();
     let device = env.org.device_of(person.principal).device;
     let mut client = Client::connect(broker.addr, &env.ca, &person).await;
@@ -2263,7 +2263,7 @@ async fn withdraw(env: &Env, broker: &TestBroker) -> DeviceId {
     let ack: AuthorityAck = open_or_refusal(&client.call(&revoke).await).unwrap();
     assert!(!ack.deduplicated);
     client.close().await;
-    device
+    (Scope::Principal(person.principal), device)
 }
 
 async fn full_pages(excluded: bool) {
@@ -2285,7 +2285,7 @@ async fn full_pages(excluded: bool) {
     let mut source = partner.replay(&first, &[]).await;
     let mut peer = partner.replay_to(&second, &other, &[]).await;
     let held = primary.hold_revocations().await;
-    let device = withdraw(&env, &other).await;
+    let (_, device) = withdraw(&env, &other).await;
     let mut pages = primary.pace_revocations();
     let mut append = async || {
         if excluded {
@@ -2389,8 +2389,7 @@ async fn replay_after(stall: Stall) {
     };
     let options = partner.options(&env, partner.org.anchor.clone());
     let (broker, primary, journal) = counting::start_with(&env, options, Some(settings)).await;
-    let device = withdraw(&env, &broker).await;
-    let (_, scope, _) = primary.revocations(None, 1).await.unwrap()[0];
+    let (scope, device) = withdraw(&env, &broker).await;
     let mut gate = None;
     let blocked = match stall {
         Stall::Checkpoint => {
@@ -2459,4 +2458,71 @@ async fn replay_after(stall: Stall) {
     } if d == device));
     drop(resumed);
     broker.stop().await;
+}
+
+/// No read takes ten seconds and the peer stays responsive. A queue of
+/// slow reads still has to release a confirmed withdrawal or end the link.
+#[tokio::test]
+async fn peer_order_a_confirmation_cannot_wait_for_unlimited_slow_reads() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let settings = FederationSettings {
+        listen: partner.site.address(),
+        identity: partner.site.cert.identity(),
+        peers: vec![partner.pin.clone()],
+    };
+    let options = partner.options(&env, partner.org.anchor.clone());
+    let (broker, primary, journal) = counting::start_with(&env, options, Some(settings)).await;
+    let mut peer = partner.replay(&broker, &[]).await;
+    let held = primary.hold_revocations().await;
+    let mut rows = Vec::new();
+    for _ in 0..12 {
+        rows.push(withdraw(&env, &broker).await);
+    }
+    let last = rows.last().unwrap().1;
+    let mut read = journal.hold_read(rows[0].0);
+    drop(held);
+    rtk_testkit::with_paused_time(async {
+        for (index, row) in rows.iter().enumerate() {
+            let (started, release) = read;
+            tokio::select! {
+                result = started => result.unwrap(),
+                frame = peer.recv(WAIT) => {
+                    assert!(frame.is_none() && index >= 6);
+                    return;
+                }
+            }
+            peer.send(&PeerMessage::Ping).await;
+            tokio::time::advance(Duration::from_secs(6)).await;
+            read = journal.hold_read(rows[(index + 1) % rows.len()].0);
+            let _ = release.send(());
+            let Some(PeerMessage::Authority { event, .. }) = peer.recv(WAIT).await else {
+                assert!(index >= 6 && !broker.running.peered(peer.id));
+                return;
+            };
+            assert!(matches!(*event, AuthorityEvent::Revocation {
+                target: RevocationTarget::Device { device, .. }, ..
+            } if device == row.1));
+        }
+        panic!("a confirmed withdrawal waited over a minute on a live link");
+    })
+    .await;
+    drop(peer);
+    let mut next = partner.replay(&broker, &[]).await;
+    for _ in 0..rows.len() {
+        let Some(PeerMessage::Authority { event, .. }) = next.recv(WAIT).await else {
+            panic!("missing replay after reset")
+        };
+        if matches!(*event, AuthorityEvent::Revocation {
+            target: RevocationTarget::Device { device, .. }, ..
+        } if device == last)
+        {
+            drop(next);
+            broker.stop().await;
+            return;
+        }
+    }
+    panic!("lost the last withdrawal");
 }
