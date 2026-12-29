@@ -1464,7 +1464,7 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
         ..
     }) = &compose.payload
     {
-        return prepare_edit(ctx, *original, compose.automatic);
+        return prepare_edit(ctx, *original, compose);
     }
     let Some(target) = compose.reply_to else {
         return if compose.automatic.is_some() {
@@ -1481,6 +1481,9 @@ pub(crate) fn prepare_reply(ctx: &mut Ctx<'_>, compose: &Compose) -> Result<u32>
         .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
     if held.status == MessageStatus::Burned {
         return Err(Outcome::TargetBurned.into());
+    }
+    if !held.has_content() {
+        return Err(Outcome::NotVisible.into());
     }
     let chain = chain_of(ctx.tx, target)?;
     let automatic = match compose.automatic {
@@ -1531,10 +1534,15 @@ fn versions(tx: &Tx<'_>, space: SpaceId, seq: Seq) -> Result<Vec<receive::Messag
 /// answers them, and two agents that edit what they said in turn stop like two that reply. As
 /// for a reply, `automatic` is what its sender says, and one that a person asked for is not
 /// stopped.
-fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef, automatic: Option<bool>) -> Result<u32> {
+fn prepare_edit(ctx: &mut Ctx<'_>, original: MessageRef, compose: &Compose) -> Result<u32> {
+    let automatic = compose.automatic;
     let body = receive::message_body(ctx.tx, original.space, original.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     let answers = crate::store::stored_body(&body)?.reply_to;
+    // Editing an existing reply may preserve a since-burned target, never add a new one.
+    if answers != compose.reply_to || original.space != compose.space {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let mine = versions(ctx.tx, original.space, original.seq)?;
     let mut depth = 0;
     let mut heard: Vec<_> = answers.into_iter().collect();
