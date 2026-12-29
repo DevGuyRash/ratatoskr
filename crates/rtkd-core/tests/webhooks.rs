@@ -4686,19 +4686,24 @@ async fn operator_policy() {
     let path = r.alice.context.state_dir.join("daemon.toml");
     let config = std::fs::read_to_string(&path).unwrap();
     let origin = r.url.strip_suffix("/hook").unwrap();
-    std::fs::write(
-        &path,
-        format!(
-            "{}\ndenied_origins = [\"{origin}\"]",
-            config.replace("https://example.org", origin)
-        ),
-    )
-    .unwrap();
+    let apply = async |toml: String| {
+        completed(
+            r.alice
+                .call::<ops::ConfigSet>(&rtk_api::dto::ConfigDocument { toml })
+                .await
+                .reply,
+        );
+    };
+    apply(format!(
+        "{}\ndenied_origins = [\"{origin}\"]",
+        config.replace("https://example.org", origin)
+    ))
+    .await;
     assert_eq!(
         outcome(r.alice.call::<ops::WebhookRegister>(&request).await.reply),
         Outcome::PolicyDenied
     );
-    std::fs::write(&path, config.replace("https://example.org", origin)).unwrap();
+    apply(config.replace("https://example.org", origin)).await;
     let view = approved(&r, &request).await;
     r.prove(&view).await;
     r.says("allowed again", |_| {}).await;

@@ -661,21 +661,6 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
     gate: Arc<G>,
     stop: CancellationToken,
 ) {
-    let workers = match Workers::new(WorkerLimits {
-        total: 16,
-        per_sink: 1,
-        per_registrant: 16,
-        max_sinks: 1024,
-        requests_per_minute: 120,
-        breaker_failures: 5,
-        breaker_cooldown: DurationMs::from_secs(30),
-    }) {
-        Ok(workers) => workers,
-        Err(error) => {
-            tracing::error!(%error, "webhook workers");
-            return;
-        }
-    };
     let compute = match compute() {
         Ok(compute) => compute,
         Err(error) => {
@@ -714,13 +699,13 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
         use futures::StreamExt;
         futures::stream::iter(ids)
             .for_each_concurrent(8, |id| {
-                let (context, workers, compute, stop) = (&context, &workers, &compute, &stop);
+                let (context, compute, stop) = (&context, &compute, &stop);
                 let custody: &dyn Custody = custody.as_ref();
                 async move {
                     if stop.is_cancelled() {
                         return;
                     }
-                    if let Err(error) = Box::pin(round(context, custody, workers, compute, id, stop)).await
+                    if let Err(error) = Box::pin(round(context, custody, compute, id, stop)).await
                     {
                         // No endpoint or broker yet is the normal state of a starting daemon.
                         tracing::debug!(registration = %id, outcome = %error.outcome(), "webhook round deferred");
@@ -743,7 +728,6 @@ struct Round<'a> {
     runtime: Arc<EndpointRuntime>,
     client: Arc<BrokerClient>,
     network: rtk_net::Network,
-    workers: &'a Workers,
     compute: Arc<rtk_crypto::ComputePool>,
 }
 fn compute() -> Result<Arc<rtk_crypto::ComputePool>> {
@@ -762,7 +746,6 @@ fn compute() -> Result<Arc<rtk_crypto::ComputePool>> {
 async fn round(
     context: &DispatchContext,
     custody: &dyn Custody,
-    workers: &Workers,
     compute: &Arc<rtk_crypto::ComputePool>,
     id: RegistrationId,
     stop: &CancellationToken,
@@ -864,7 +847,6 @@ async fn round(
         network: network(context)?,
         runtime,
         client,
-        workers,
         compute: compute.clone(),
     };
     round.reconsider(id).await?;
@@ -2110,7 +2092,8 @@ impl ExternalSystem for Sink<'_> {
                 self.signers().await?
             };
             let slot = round
-                .workers
+                .runtime
+                .webhook_workers
                 .acquire_sink(config, round.endpoint().now())
                 .map_err(domain)?;
             Ok::<_, Error>((event, signers, slot))
@@ -2202,6 +2185,14 @@ impl ExternalSystem for Sink<'_> {
         let Stance::E2 { lookup_url, .. } = &self.hook.registration.config().stance else {
             return LookupAnswer::Unknown;
         };
+        let Ok(_permit) = self
+            .round
+            .runtime
+            .webhook_workers
+            .acquire_sink(self.hook.registration.config(), self.round.endpoint().now())
+        else {
+            return LookupAnswer::Unknown;
+        };
         match rtk_webhooks::send::lookup(
             &self.round.network,
             &self.hook.registration,
@@ -2228,16 +2219,16 @@ impl Clock for EndpointClock<'_> {
     }
 }
 
-/// A slot for one deliberate request of the registrant's own.
-pub(crate) fn single_worker() -> Result<Workers> {
+/// One endpoint shares the same sink limits across challenges, lookups and sends.
+pub(crate) fn worker_pool() -> Result<Workers> {
     Workers::new(WorkerLimits {
-        total: 1,
+        total: 16,
         per_sink: 1,
-        per_registrant: 1,
-        max_sinks: 1,
-        requests_per_minute: 1,
-        breaker_failures: 1,
-        breaker_cooldown: DurationMs::from_secs(1),
+        per_registrant: 16,
+        max_sinks: 1024,
+        requests_per_minute: 120,
+        breaker_failures: 5,
+        breaker_cooldown: DurationMs::from_secs(30),
     })
     .map_err(domain)
 }
@@ -2273,14 +2264,12 @@ pub(crate) async fn redrive(
         return Err(Error::denied("webhook redrive window"));
     }
     client.synchronize_burns().await.map_err(domain)?;
-    let workers = single_worker()?;
     let round = Round {
         context,
         custody: None,
         network: network(context)?,
         runtime,
         client,
-        workers: &workers,
         compute: compute()?,
     };
     match round.allowed(&hook, message).await? {
