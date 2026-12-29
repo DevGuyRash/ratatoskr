@@ -4,11 +4,8 @@ use common::{Member, Pki, WAIT, direct_space, eventually, introduce};
 use rtk_proto::{Payload, PrincipalKind, TextPayload};
 use rtk_sdk::{BrokerClient, Compose};
 
-async fn attachments<P, J>(
-    _clock: &rtk_env::ManualClock,
-    pki: &Pki,
-    broker: &common::TestBroker<P, J>,
-) where
+async fn attachments<P, J>(pki: &Pki, broker: &common::TestBroker<P, J>)
+where
     P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Send + Sync + 'static,
     J: rtk_store::JournalStore + Send + Sync + 'static,
 {
@@ -338,21 +335,23 @@ async fn attachments<P, J>(
     a.close().await;
     b.close().await;
 }
+fn frozen() -> Pki {
+    let now = common::system_pki().now();
+    Pki::new(std::sync::Arc::new(rtk_env::ManualClock::new(now)))
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_attachments_over_tls_on_sqlite() {
-    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(common::system_pki().now()));
-    let pki = Pki::new(clock.clone());
+    let pki = frozen();
     let broker = pki.sqlite_broker();
-    attachments(&clock, &pki, &broker).await;
+    attachments(&pki, &broker).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stream_attachments_over_tls_on_postgresql() {
-    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(common::system_pki().now()));
-    let pki = Pki::new(clock.clone());
+    let pki = frozen();
     let Some((broker, _cluster)) = common::pg::broker(&pki).await else {
         return;
     };
-    attachments(&clock, &pki, &broker).await;
+    attachments(&pki, &broker).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -408,14 +407,6 @@ async fn a_failed_overlapping_download_clears_the_verified_cache_marker() {
                 bytes[0] ^= 1;
             }
             Ok(bytes)
-        }
-        async fn delete(
-            &self,
-            space: SpaceId,
-            hash: [u8; 32],
-            message: MessageRef,
-        ) -> rtk_sdk::Result<()> {
-            self.inner.delete(space, hash, message).await
         }
     }
 
@@ -542,14 +533,6 @@ async fn attachment_sizes_are_padded_and_read_back_exactly() {
             index: u32,
         ) -> rtk_sdk::Result<Vec<u8>> {
             self.inner.get(space, hash, index).await
-        }
-        async fn delete(
-            &self,
-            space: SpaceId,
-            hash: [u8; 32],
-            message: MessageRef,
-        ) -> rtk_sdk::Result<()> {
-            self.inner.delete(space, hash, message).await
         }
     }
 

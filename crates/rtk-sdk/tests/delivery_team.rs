@@ -1029,9 +1029,7 @@ async fn a_file_end_attests_loss_without_revoking_acceptance() {
         compose.attachments.push(if relative {
             file.expire_after(life).unwrap()
         } else {
-            file.expire_at(team.pki.now().saturating_add(life), &team.a)
-                .await
-                .unwrap()
+            file.expire_at(team.pki.now().saturating_add(life)).unwrap()
         });
         let id = alice.send(compose).await.unwrap();
         team.through(team.a.wait_accepted(id, WAIT).await.unwrap())

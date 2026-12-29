@@ -366,6 +366,10 @@ pub struct AttachmentInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires_at: Option<Timestamp>,
+    /// Instead of `expires_at`: how long the file lasts once the message is accepted (§7.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<DurationMs>>")]
+    pub expires_after: Option<DurationMs>,
     pub name: String,
     pub media_type: String,
     pub source: AttachmentSource,

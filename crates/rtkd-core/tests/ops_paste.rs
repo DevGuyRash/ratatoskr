@@ -20,6 +20,7 @@ async fn a_paste_survives_late_note_and_link_request_acknowledgments() {
         passphrase_transfer: None,
         passphrase_proposal: None,
         content: AttachmentInput {
+            expires_after: None,
             expires_at: None,
             name: "note.txt".into(),
             media_type: "text/plain".into(),

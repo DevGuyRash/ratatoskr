@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 /// Authenticated broker blob I/O, supplied by the transport assembler. Each successful put
 /// acknowledges durable ciphertext storage. Partial uploads contain no key and are reclaimable
-/// by the broker. A delete is requested only after a verified global burn.
+/// by the broker, which also removes a file by itself once its last use has ended.
 pub trait BlobTransport: Send + Sync {
     /// The authority's publication, checked by the endpoint, even through a relay.
     fn publication(
@@ -56,12 +56,6 @@ pub trait BlobTransport: Send + Sync {
         hash: [u8; 32],
         index: u32,
     ) -> impl Future<Output = Result<Vec<u8>>> + Send;
-    fn delete(
-        &self,
-        space: SpaceId,
-        hash: [u8; 32],
-        message: MessageRef,
-    ) -> impl Future<Output = Result<()>> + Send;
 }
 /// Uploaded attachment ready for exactly one space. Its key cannot be logged or serialized;
 /// moving it into `Compose.attachments` puts the key only in the sealed message body.
@@ -92,7 +86,7 @@ impl PreparedAttachment {
         })
     }
     /// The deadline goes only to members and the sequencer at submission.
-    pub async fn expire_at(mut self, at: Timestamp, _broker: &crate::BrokerClient) -> Result<Self> {
+    pub fn expire_at(mut self, at: Timestamp) -> Result<Self> {
         if self.attachment.expires_at.is_some() || self.attachment.expires_after.is_some() {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -1073,19 +1067,5 @@ impl BlobTransport for crate::BrokerClient {
         )
         .await
         .map(|chunk: rtk_broker::blob::BlobChunk| chunk.chunk)
-    }
-
-    async fn delete(
-        &self,
-        space: rtk_types::SpaceId,
-        hash: [u8; 32],
-        _message: rtk_types::MessageRef,
-    ) -> crate::Result<()> {
-        self.request(
-            &rtk_broker::blob::BlobDelete { space, blob: hash },
-            std::time::Duration::from_secs(10),
-        )
-        .await
-        .map(|_: rtk_broker::wire::Accepted| ())
     }
 }

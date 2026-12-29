@@ -3666,12 +3666,7 @@ async fn timed_picture() {
     let until = bob
         .now()
         .saturating_add(rtk_types::DurationMs::from_mins(2));
-    let file = compose
-        .attachments
-        .remove(0)
-        .expire_at(until, &r.base.b)
-        .await
-        .unwrap();
+    let file = compose.attachments.remove(0).expire_at(until).unwrap();
     compose.attachments.insert(0, file);
     let sent = bob.send(compose).await.unwrap();
     r.base.b.wait_accepted(sent, sdk::WAIT).await.unwrap();

@@ -148,8 +148,7 @@ async fn reporting<P, J>(
         compose.attachments.push(if relative {
             file.expire_after(DurationMs::from_secs(5)).unwrap()
         } else {
-            file.expire_at(pki.now().saturating_add(DurationMs::from_secs(5)), &b)
-                .await
+            file.expire_at(pki.now().saturating_add(DurationMs::from_secs(5)))
                 .unwrap()
         });
     }

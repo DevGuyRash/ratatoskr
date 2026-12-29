@@ -2646,6 +2646,7 @@ fn paste_invocation(args: &PasteArgs) -> Result<Invocation, SurfaceError> {
     let request = PasteRequest {
         passphrase_transfer,
         content: AttachmentInput {
+            expires_after: None,
             expires_at: None,
             name: args.name.clone(),
             media_type: media_type.to_owned(),

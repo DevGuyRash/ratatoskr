@@ -108,7 +108,15 @@ pub(super) async fn draft(
     for attachment in attachments {
         rtk_sdk::validate_attachment_metadata(&attachment.name, &attachment.media_type)
             .map_err(domain)?;
+        if attachment.expires_at.is_some() && attachment.expires_after.is_some() {
+            return Err(Error::malformed("attachments"));
+        }
         deadlines.extend(attachment.expires_at);
+        deadlines.extend(
+            attachment
+                .expires_after
+                .map(|life| endpoint.now().saturating_add(life)),
+        );
         let prepared = match attachment.source {
             source @ (rtk_api::dto::AttachmentSource::Inline { .. }
             | rtk_api::dto::AttachmentSource::Staged { .. }) => {
@@ -148,9 +156,10 @@ pub(super) async fn draft(
         let prepared = prepared.map_err(domain)?;
         compose
             .attachments
-            .push(match (attachment.expires_at, blobs.as_deref()) {
-                (Some(at), Some(blobs)) => prepared.expire_at(at, blobs).await.map_err(domain)?,
-                _ => prepared,
+            .push(match (attachment.expires_at, attachment.expires_after) {
+                (Some(at), _) => prepared.expire_at(at).map_err(domain)?,
+                (None, Some(life)) => prepared.expire_after(life).map_err(domain)?,
+                (None, None) => prepared,
             });
     }
     Ok(Submission::New(Box::new(Draft {

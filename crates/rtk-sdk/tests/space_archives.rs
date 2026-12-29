@@ -594,7 +594,7 @@ async fn timed_access_ends_on_both_devices_without_losing_text_or_sibling() {
         .unwrap();
     conflict
         .attachments
-        .push(too_soon.expire_at(deadline, &a).await.unwrap());
+        .push(too_soon.expire_at(deadline).unwrap());
     assert_eq!(
         alice.endpoint.send(conflict).await.unwrap_err().outcome(),
         Outcome::BurnConflictsRetentionFloor
@@ -742,9 +742,7 @@ async fn queued_attachment(
             )
             .await
             .unwrap();
-        compose
-            .attachments
-            .push(file.expire_at(at, &a).await.unwrap());
+        compose.attachments.push(file.expire_at(at).unwrap());
     }
     close_broker_client(b).await;
     close_broker_client(a).await;
@@ -879,8 +877,7 @@ async fn reproducible_request_rejects_short_lived_attachment() {
         .unwrap();
     let mut short = make(47);
     short.attachments.push(
-        file.expire_at(now.saturating_add(DurationMs::from_hours(1)), &a)
-            .await
+        file.expire_at(now.saturating_add(DurationMs::from_hours(1)))
             .unwrap(),
     );
     endpoint
@@ -1031,8 +1028,7 @@ where
             .await
             .unwrap();
         files.push(
-            file.expire_at(start.saturating_add(DurationMs::from_millis(ms)), &a)
-                .await
+            file.expire_at(start.saturating_add(DurationMs::from_millis(ms)))
                 .unwrap(),
         );
     }

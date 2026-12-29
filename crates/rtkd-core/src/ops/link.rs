@@ -852,7 +852,7 @@ async fn paste(
             "a passphrase proposal is not a decryption factor; use the private passphrase handoff",
         ));
     }
-    if input.content.expires_at.is_some() {
+    if input.content.expires_at.is_some() || input.content.expires_after.is_some() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "use the paste expiry",
