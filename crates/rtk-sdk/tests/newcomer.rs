@@ -10120,6 +10120,7 @@ async fn a_claim_counts_once_the_missed_right_to_it_is_known() {
     };
     rules(&["claim"]).await;
     t.caught_up(&all).await;
+    assert_eq!(t.digest(&agent).await, t.digest(&t.alice).await);
     c.close().await;
 
     let missing = rules(&[]).await;
@@ -10141,11 +10142,9 @@ async fn a_claim_counts_once_the_missed_right_to_it_is_known() {
     assert_ne!(t.digest(&agent).await, held);
     let c = t.connect(&agent).await;
     t.ask(&[(&agent, &c)]).await;
-    eventually(&agent.endpoint, || async {
-        t.digest(&agent).await == t.digest(&t.alice).await
-    })
-    .await;
     t.released(&agent).await;
+    t.agree(&[&t.alice, &agent]).await;
+    assert_eq!(t.digest(&agent).await, t.digest(&t.alice).await);
 
     let (carol, d) = person(&t, 12_804, &all).await;
     t.admit(&carol).await;
