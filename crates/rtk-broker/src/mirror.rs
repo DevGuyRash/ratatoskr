@@ -1000,7 +1000,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         n.saturating_sub(head.position)
     });
     let mut report = format!(
-        "Independent heads were {} seconds old at recovery (oldest witness time). The partner supplied {additional} additional entries. Nobody can vouch for activity after the returned heads.",
+        "Independent heads were {} seconds old at recovery (oldest witness time). The partner supplied {additional} additional entries. Nobody can vouch for activity after the returned heads. Never start a newer database on an older journal image. After journal loss make a new verified copy into empty stores.",
         now.saturating_sub(signed)
     );
     if !unchecked.is_empty() {
