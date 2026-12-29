@@ -5325,9 +5325,18 @@ async fn file_repair_restore_preserves_expired_bytes() {
 
 #[cfg(unix)]
 async fn pipe_writer(path: std::path::PathBuf) -> std::fs::File {
-    tokio::task::spawn_blocking(move || std::fs::OpenOptions::new().write(true).open(path).unwrap())
-        .await
-        .unwrap()
+    let pipe = path.clone();
+    let mut open = tokio::task::spawn_blocking(move || {
+        std::fs::OpenOptions::new().write(true).open(pipe).unwrap()
+    });
+    match tokio::time::timeout(WAIT, &mut open).await {
+        Ok(writer) => writer.unwrap(),
+        Err(_) => {
+            // The blocked open would keep the runtime from ever ending. A reader frees it.
+            drop(std::fs::File::open(&path));
+            panic!("the server never read {}", path.display());
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -5986,11 +5995,15 @@ async fn file_repair_sweep_passes_a_busy_postgres_fence() {
     let pg = env.pg.as_ref().unwrap();
     let db = pg.cluster.connect(&pg.primary).await;
     db.batch_execute("BEGIN").await.unwrap();
-    db.query_one(
-        "SELECT generation FROM sequencer WHERE space_id=$1 FOR UPDATE",
-        &[&paths[0].0.as_bytes().as_slice()],
+    tokio::time::timeout(
+        WAIT,
+        db.query_one(
+            "SELECT generation FROM sequencer WHERE space_id=$1 FOR UPDATE",
+            &[&paths[0].0.as_bytes().as_slice()],
+        ),
     )
     .await
+    .expect("the sweep reads the volume without holding the space's row")
     .unwrap();
     let bytes = timer.as_millis().to_be_bytes();
     std::fs::remove_file(&until).unwrap();
@@ -6032,6 +6045,23 @@ async fn key_publication(env: Env) {
         }
         previous = Some(*key);
     }
+
+    // T-CN-5a. A session without protected file use gets no key, and its file is refused openly.
+    let blob = upload_file(&mut client, space).await;
+    let mut send = message(&owner, space, 0, &Spec::text(), b"needs protection");
+    attach(&mut client, &mut send, &[(blob, None)], now()).await;
+    client.close().await;
+    let mut plain = Client::connect_offering(broker.addr, &env.ca, &owner, &[]).await;
+    assert_eq!(
+        refused(&plain.call(&request).await),
+        Outcome::CapabilityAbsent
+    );
+    assert_eq!(refused(&plain.call(&send).await), Outcome::CapabilityAbsent);
+    plain.close().await;
+    let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
+    open_or_refusal::<SendAccepted>(&client.call(&send).await).unwrap();
+    client.close().await;
+    broker.stop().await;
 }
 
 async fn shared_burn(env: Env) {

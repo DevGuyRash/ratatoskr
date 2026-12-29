@@ -73,6 +73,29 @@ async fn native_attachment_retention_and_burn_survive_restart() {
         completed(daemon.call::<ops::AttachmentRead>(&attachment).await).data,
         b"kept until burn"
     );
+    // AT-PRE-09. A file that would end under the floor is a conflict before sending and at sending.
+    for relative in [false, true] {
+        let life = DurationMs::from_mins(10);
+        let mut early = request.clone();
+        early.text = "ends under the floor".into();
+        early.idempotency_key = RequestId::from_bytes([120 + u8::from(relative); 16]);
+        early.retention = Some(RetentionClass::new(DurationMs::from_hours(1), None).unwrap());
+        early.attachments[0].expires_after = relative.then_some(life);
+        early.attachments[0].expires_at =
+            (!relative).then(|| rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(life));
+        let checked = PreflightRequest {
+            action: PreflightAction::Send(early.clone()),
+            cached_only: false,
+        };
+        assert_eq!(
+            completed(daemon.call::<ops::Preflight>(&checked).await).burn_conflicts,
+            [Outcome::BurnConflictsRetentionFloor]
+        );
+        outcome(
+            daemon.call::<ops::MessageSend>(&early).await,
+            Outcome::BurnConflictsRetentionFloor,
+        );
+    }
     daemon.restart().await;
     daemon.up().await;
     assert_eq!(

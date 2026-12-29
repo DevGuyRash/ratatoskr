@@ -377,7 +377,8 @@ enum ServiceBroker {
         _broker: common::SqliteBroker,
     },
     Native {
-        broker: rtk_broker::Broker<rtk_store::SqlitePrimaryStore, rtk_store::SqliteJournalStore>,
+        broker:
+            Box<rtk_broker::Broker<rtk_store::SqlitePrimaryStore, rtk_store::SqliteJournalStore>>,
         _directory: tempfile::TempDir,
     },
 }
@@ -552,7 +553,7 @@ impl Team {
         Self {
             pki,
             _broker: ServiceBroker::Native {
-                broker,
+                broker: Box::new(broker),
                 _directory: directory,
             },
             alice,

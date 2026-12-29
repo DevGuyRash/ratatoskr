@@ -1273,7 +1273,7 @@ where
     let a = world.deployment.client(&alice).await;
     assert_eq!(
         a.wait_accepted(id, WAIT).await.unwrap_err().outcome(),
-        Outcome::TargetBurned
+        Outcome::PolicyDenied
     );
     close_broker_client(a).await;
     close_broker_client(b).await;
