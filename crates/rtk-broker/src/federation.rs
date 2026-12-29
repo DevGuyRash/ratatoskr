@@ -66,7 +66,7 @@ use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use crate::DeviceAddress;
@@ -1832,7 +1832,7 @@ where
         .await??;
         let file = crate::mirror::path(&shared.mirror_directory, peer);
         return tokio::select! {
-            result=serve_copy(&federation,peer,file,wire)=>result,
+            result=serve_copy(&shared,&federation,peer,file,wire)=>result,
             ()=cancel.cancelled()=>Ok(()),
         };
     }
@@ -3397,6 +3397,30 @@ impl MirrorDelay {
     }
 }
 
+/// Run a step of the journal mirror that reads, seals or writes on the compute pool. While that is
+/// full the step waits: the mirror is never so urgent that it ends for lack of room.
+async fn mirror_work<P, J, T, F>(shared: &Shared<P, J>, job: F) -> BrokerResult<T>
+where
+    F: FnOnce() -> BrokerResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let job = Arc::new(Mutex::new(Some(job)));
+    loop {
+        let work = job.clone();
+        let taken = shared.journals.compute().submit(move || {
+            let job = work.lock().unwrap_or_else(PoisonError::into_inner).take();
+            job.ok_or(BrokerError::Failed("mirror step taken twice"))?()
+        });
+        match taken {
+            Ok(pending) => return pending.await?,
+            Err(rtk_crypto::PoolError::Saturated) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 /// One worker per authenticated link (§19). Journal reads, signatures and durable writes
 /// never run in the connection loop. At most one entry is being assembled in either direction.
 async fn mirror_link<P, J>(
@@ -3495,15 +3519,13 @@ where
                     .parent()
                     .ok_or(BrokerError::Failed("broker directory"))?
                     .to_owned();
-                let steps = tokio::task::spawn_blocking(move || mirror::steps(&state))
-                    .await
-                    .map_err(|_| BrokerError::Failed("journal history"))??;
+                let steps = mirror_work(&shared, move || mirror::steps(&state)).await?;
                 if !steps.is_empty() || bytes.len() > mirror::PART {
                     let bundle = crate::wire::encode(&(&heads, steps))?;
                     if bundle.len() > mirror::MAX_HEADS {
                         let directory = shared.mirror_directory.clone();
                         let now = shared.now();
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let _ = mirror_work(&shared, move || {
                             mirror::report(
                                 &directory,
                                 peer,
@@ -3537,7 +3559,7 @@ where
             }) => {
                 let directory = shared.mirror_directory.clone();
                 let now = shared.now();
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = mirror_work(&shared, move || {
                     mirror::report(&directory, peer, stored, target, problem, now)
                 })
                 .await;
@@ -3559,12 +3581,11 @@ where
                 }
                 let now = shared.now();
                 let digest = rtk_crypto::sha256(&crate::wire::encode(&heads)?);
-                let (state, result) = tokio::task::spawn_blocking(move || {
+                let (state, result) = mirror_work(&shared, move || {
                     let result = replica.begin(&heads, &history, now);
-                    (replica, result)
+                    Ok((replica, result))
                 })
-                .await
-                .map_err(|_| BrokerError::Failed("mirror checkpoint worker"))?;
+                .await?;
                 replica = state;
                 if let Err(error) = result {
                     let reason = match error {
@@ -3614,9 +3635,7 @@ where
                     head = entry.head();
                     let keys = shared.keys.clone();
                     let bytes =
-                        tokio::task::spawn_blocking(move || mirror::seal(&keys, evidence, &entry))
-                            .await
-                            .map_err(|_| BrokerError::Failed("mirror sealing worker"))??;
+                        mirror_work(&shared, move || mirror::seal(&keys, evidence, &entry)).await?;
                     if sealed.len() + bytes.len() + 10 > mirror::MAX_SEALED {
                         break;
                     }
@@ -3640,12 +3659,11 @@ where
                 if request.is_none() {
                     continue;
                 }
-                let (state, result) = tokio::task::spawn_blocking(move || {
+                let (state, result) = mirror_work(&shared, move || {
                     let result = replica.keep(&entry);
-                    (replica, result)
+                    Ok((replica, result))
                 })
-                .await
-                .map_err(|_| BrokerError::Failed("mirror storage worker"))?;
+                .await?;
                 replica = state;
                 if let Err(error) = result {
                     tracing::warn!(?peer,%error,"mirror entry not retained; retrying");
@@ -3780,16 +3798,15 @@ impl Fetch {
     }
 }
 
-async fn serve_copy(
+async fn serve_copy<P, J>(
+    shared: &Shared<P, J>,
     federation: &Federation,
     peer: BrokerId,
     file: std::path::PathBuf,
     mut wire: Wire,
 ) -> BrokerResult<()> {
     use crate::mirror;
-    let (heads, mut reader) = tokio::task::spawn_blocking(move || mirror::reader(&file))
-        .await
-        .map_err(|_| BrokerError::Failed("open partner copy"))??;
+    let (heads, mut reader) = mirror_work(shared, move || mirror::reader(&file)).await?;
     let heads = Box::new(heads);
     let streams: Vec<_> = mirror::streams(&heads).collect();
 
@@ -3802,12 +3819,11 @@ async fn serve_copy(
         for position in 1..=end.position {
             federation.require_trust(peer)?;
             let bytes;
-            (reader, bytes) = tokio::task::spawn_blocking(move || {
+            (reader, bytes) = mirror_work(shared, move || {
                 let bytes = reader.read(kind, end.scope, position)?;
                 Ok::<_, BrokerError>((reader, bytes))
             })
-            .await
-            .map_err(|_| BrokerError::Failed("read partner copy"))??;
+            .await?;
             for part in mirror::fragments(&bytes, false) {
                 tokio::time::timeout(HEARTBEAT, wire.send(&part))
                     .await
