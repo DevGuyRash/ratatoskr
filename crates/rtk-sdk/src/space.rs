@@ -5510,6 +5510,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     if !crate::egress::posture_allows(ctx, &record, None)? {
         return Err(Outcome::PolicyDenied.into());
     }
+    crate::governance::share_restrictions(ctx, space)?;
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
     crate::blocks::pass_on(ctx, space)?;
@@ -5699,6 +5700,7 @@ pub(crate) fn commit_accepted(
         // The newcomer gets the space's current locator key, so locators made from now on
         // resolve for it too (§6.12).
         crate::ops::redistribute_locator_key(ctx, space)?;
+        crate::governance::share_restrictions(ctx, space)?;
         // And every withdrawal this member holds, which it may have applied before the
         // newcomer could read the space (§23.4).
         crate::withdrawal::republish(ctx, space)?;
@@ -5948,6 +5950,9 @@ pub(crate) fn record_commit(
         let at = (seq, admitted_at);
         let removes = &summary.removes;
         crate::newcomer::epoch_started(ctx, space, at, &summary.committer, None, &adds, removes)?;
+        if !adds.is_empty() {
+            crate::governance::share_restrictions(ctx, space)?;
+        }
         if !adds.is_empty() && record.policy.kind == SpaceKind::Solo {
             crate::reputation::pass_on(ctx, space)?;
         }

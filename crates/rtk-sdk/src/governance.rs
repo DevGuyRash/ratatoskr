@@ -619,15 +619,7 @@ impl Endpoint {
             if manifest.principal != principal {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
             }
-            let old = in_force(ctx)?;
-            rtk_policy::validate_narrowing(&old, &manifest)?;
-            publish_narrowing(ctx, Some(&old), &manifest)?;
-            crate::consent_review::narrows(ctx, &manifest)?;
-            crate::identity_bindings::retain_manifest(ctx, &old)?;
-            let denied = crate::consent_review::denied_here(ctx, Some(&old), &manifest)?;
-            crate::blocks::decided(ctx, &denied)?;
-            ctx.tx
-                .put(kind::SINGLETON, b"consent-manifest", &manifest)?;
+            install_narrowing(ctx, &manifest)?;
             crate::blocks::tell(ctx, None)
         })
         .await?;
@@ -2185,6 +2177,18 @@ fn signers(
     )?)
 }
 
+// Both device and controller narrowings have the same effect at every delivery boundary.
+fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
+    let old = in_force(ctx)?;
+    rtk_policy::validate_narrowing(&old, manifest)?;
+    publish_narrowing(ctx, Some(&old), manifest)?;
+    crate::consent_review::narrows(ctx, manifest)?;
+    crate::identity_bindings::retain_manifest(ctx, &old)?;
+    let denied = crate::consent_review::denied_here(ctx, Some(&old), manifest)?;
+    crate::blocks::decided(ctx, &denied)?;
+    ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)
+}
+
 /// A routine controller statement at this endpoint: a narrowing or an `ask` answer, signed by
 /// the set's use threshold. Everything else is an authority event of the principal's journal.
 fn apply_routine(
@@ -2216,7 +2220,11 @@ fn apply_routine(
             };
             crate::space::answer_airlock(ctx, space, *proposal, *answer)?;
         }
-        _ => apply_effect(ctx, &statement)?,
+        ControllerStatementBody::ConsentNarrow(manifest) => {
+            install_narrowing(ctx, manifest)?;
+            crate::blocks::tell(ctx, None)?;
+        }
+        _ => return Err(Outcome::JournalUnavailable.into()),
     }
     Ok(ControllerWrite::Applied)
 }
@@ -2333,12 +2341,8 @@ pub(crate) fn check_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
 pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement) -> Result<()> {
     bridge_signer(ctx, statement)?;
     match statement.statement.body.opened() {
-        ControllerStatementBody::ConsentNarrow(manifest) => {
-            let old = in_force(ctx)?;
-            rtk_policy::validate_narrowing(&old, manifest)?;
-            crate::identity_bindings::retain_manifest(ctx, &old)?;
-            ctx.tx.put(kind::SINGLETON, b"consent-manifest", manifest)?;
-        }
+        // Routine statements go through apply_routine, never journal replay.
+        ControllerStatementBody::ConsentNarrow(_) => return Err(Outcome::JournalUnavailable.into()),
         ControllerStatementBody::ConsentLoosen(manifest)
         | ControllerStatementBody::ConsentReplace(manifest) => {
             let next = crate::consent_review::replacement(ctx, manifest)?;
@@ -2463,6 +2467,7 @@ fn derivative_rules(manifest: &ConsentManifest, space: SpaceId) -> Vec<rtk_proto
         .iter()
         .filter(|rule| {
             rule.action() == rtk_proto::ConsentAction::Derivatives
+                && rule.decision() != rtk_proto::ConsentDecision::Allow
                 && match rule.scope() {
                     rtk_proto::ConsentScope::Global => true,
                     rtk_proto::ConsentScope::Space(s) | rtk_proto::ConsentScope::Thread(s, _) => {
@@ -2478,39 +2483,56 @@ pub(crate) fn publish_narrowing(
     old: Option<&ConsentManifest>,
     manifest: &ConsentManifest,
 ) -> Result<()> {
-    use crate::space::SpaceState::{Contradicted, Leaving, Removed};
     for record in crate::space::all(ctx.tx)? {
-        let rules = derivative_rules(manifest, record.space);
-        let unchanged =
-            old.map_or_else(Vec::new, |old| derivative_rules(old, record.space)) == rules;
-        // A space this device sends nothing to any more holds up no narrowing elsewhere.
-        if unchanged || matches!(record.state, Contradicted | Leaving | Removed) {
-            continue;
+        if record.is_operational() {
+            let rules = derivative_rules(manifest, record.space);
+            if old.map_or_else(Vec::new, |old| derivative_rules(old, record.space)) != rules {
+                publish_in(ctx, &record, manifest, rules)?;
+            }
         }
-        let projection = rtk_proto::Signed::sign(
-            ConsentManifest {
-                rules,
-                ..manifest.clone()
-            },
-            ctx.inner.keys().signing(),
-        )?;
-        ctx.tx.put(
-            NARROWING_PROJECTION,
-            &rtk_codec::to_vec(&(record.space, manifest.principal))?,
-            &projection,
-        )?;
-        crate::outbox::queue(
-            ctx,
-            crate::Compose::new(
-                record.space,
-                record.main_thread,
-                rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
-                    name: NARROWING_CONTROL.into(),
-                    body: rtk_codec::to_vec(&projection)?,
-                }),
-            ),
-        )?;
     }
+    Ok(())
+}
+
+/// A new member cannot read earlier controls. Include restrictions made before joining too.
+pub(crate) fn share_restrictions(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+    let held = in_force(ctx)?;
+    let rules = derivative_rules(&held, space);
+    if !rules.is_empty() {
+        publish_in(ctx, &space::load(ctx.tx, space)?, &held, rules)?;
+    }
+    Ok(())
+}
+
+fn publish_in(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    manifest: &ConsentManifest,
+    rules: Vec<rtk_proto::ConsentRule>,
+) -> Result<()> {
+    let projection = rtk_proto::Signed::sign(
+        ConsentManifest {
+            rules,
+            ..manifest.clone()
+        },
+        ctx.inner.keys().signing(),
+    )?;
+    ctx.tx.put(
+        NARROWING_PROJECTION,
+        &rtk_codec::to_vec(&(record.space, manifest.principal))?,
+        &projection,
+    )?;
+    crate::outbox::queue(
+        ctx,
+        crate::Compose::new(
+            record.space,
+            record.main_thread,
+            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: NARROWING_CONTROL.into(),
+                body: rtk_codec::to_vec(&projection)?,
+            }),
+        ),
+    )?;
     Ok(())
 }
 /// The highest version of `principal`'s consent manifest that the members of a space this endpoint

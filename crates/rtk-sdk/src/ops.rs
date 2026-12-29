@@ -1661,7 +1661,7 @@ impl Endpoint {
         manifest: Option<ConsentManifest>,
         policy: Option<AgentConsentPolicy>,
     ) -> Result<()> {
-        self.run(move |ctx| {
+        self.run_changed(move |ctx| {
             let principal = ctx.principal()?;
             let (old, _) = consent_config(ctx.tx)?;
             if let Some(new) = &manifest {
@@ -1681,6 +1681,7 @@ impl Endpoint {
                     rtk_policy::validate_narrowing(old, new)?;
                     crate::identity_bindings::retain_manifest(ctx, old)?;
                 }
+                crate::governance::publish_narrowing(ctx, old.as_ref(), new)?;
                 ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
             }
             if let Some(policy) = &policy {
