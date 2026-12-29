@@ -556,13 +556,7 @@ mod openpgp {
         let signer = &original.subkey_fingerprints()[0];
         let statement_sig = armor("PGP SIGNATURE", &historical("subkey-sig"));
         let mut tail = full.as_slice();
-        while !tail.is_empty() {
-            tail = PacketParser::new(tail)
-                .next_owned()
-                .unwrap()
-                .unwrap()
-                .skip()
-                .unwrap();
+        loop {
             let prefix = &full[..full.len() - tail.len()];
             for gap in [&[][..], trust.as_slice()] {
                 let bytes = [prefix, gap, &revocation, tail].concat();
@@ -591,6 +585,15 @@ mod openpgp {
                     1
                 );
             }
+            if tail.is_empty() {
+                break;
+            }
+            tail = PacketParser::new(tail)
+                .next_owned()
+                .unwrap()
+                .unwrap()
+                .skip()
+                .unwrap();
         }
     }
 
@@ -600,7 +603,7 @@ mod openpgp {
         bytes.extend(historical("revocation"));
         assert!(matches!(
             OpenPgpCert::from_binary(&bytes),
-            Err(CryptoError::VerificationFailed)
+            Err(CryptoError::OpenPgpUnassignedRevocation)
         ));
     }
 
@@ -728,7 +731,10 @@ mod openpgp {
                     if foreign && typ == 0x1f {
                         result.unwrap();
                     } else if foreign && typ == 0x20 {
-                        assert!(matches!(result, Err(CryptoError::VerificationFailed)));
+                        assert!(matches!(
+                            result,
+                            Err(CryptoError::OpenPgpUnassignedRevocation)
+                        ));
                     } else {
                         assert!(
                             matches!(result, Err(CryptoError::OpenPgpDigestTooShort)),

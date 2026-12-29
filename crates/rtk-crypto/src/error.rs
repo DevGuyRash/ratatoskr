@@ -17,6 +17,11 @@ pub enum CryptoError {
     /// A short digest could hide a primary key's revocation or tighter binding.
     #[error("The OpenPGP signature digest is too short for the primary key's ECDSA curve.")]
     OpenPgpDigestTooShort,
+    /// The certificate contains a primary revocation its owner did not authenticate.
+    #[error(
+        "The OpenPGP key revocation could not be verified against this certificate's primary key."
+    )]
+    OpenPgpUnassignedRevocation,
     /// Authenticated decryption failed: wrong key, wrong associated data, or tampered input.
     #[error("decryption failed")]
     DecryptionFailed,
@@ -76,9 +81,9 @@ impl HasOutcome for CryptoError {
     /// - whatever the RCE error maps to, for an encoding error.
     fn outcome(&self) -> Outcome {
         match self {
-            CryptoError::VerificationFailed | CryptoError::OpenPgpDigestTooShort => {
-                Outcome::SignatureInvalid
-            }
+            CryptoError::VerificationFailed
+            | CryptoError::OpenPgpUnassignedRevocation
+            | CryptoError::OpenPgpDigestTooShort => Outcome::SignatureInvalid,
             CryptoError::DecryptionFailed => Outcome::DecryptFailed,
             CryptoError::BoundViolated { parameter } => Outcome::BoundViolated {
                 parameter: *parameter,
