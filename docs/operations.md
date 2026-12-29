@@ -28,7 +28,7 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
 
 What encrypts the server’s metadata on disk? Add `--at-rest-encryption 'LUKS2'` if that is what you use, or `--at-rest-encryption none` if you use no encryption. How long can a deleted message survive in backups? Add `--backup-retention-days 14` for two weeks or use 0 for no backups. Omit either answer if unknown. Members see the signed declaration in `rtk security readers`. To change it, edit `at_rest_encryption` or `backup_retention_days` under `[operator]` in `broker/broker.toml` and restart.
 
-A package with a signed public pool configures those witnesses automatically. Register the log keys with the listed operators, start the server, then run `rtkd server check --dir /srv/ratatoskr/server` and wait for a quorum before inviting members. Without a public list, [add independent witnesses](#add-independent-witnesses) yourself. An invalid public list stops setup. The embedded broker in `rtk up` stays member-operated.
+A package with a signed public pool configures those witnesses automatically. The broker registers its log keys with them. After starting the server, run `rtkd server check --dir /srv/ratatoskr/server` and wait for a quorum before inviting members. Without a public list, [add independent witnesses](#add-independent-witnesses) yourself. An invalid public list stops setup. The embedded broker in `rtk up` stays member-operated.
 
 `init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 

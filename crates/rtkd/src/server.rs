@@ -393,7 +393,7 @@ async fn init(setup: Setup) -> Result<()> {
         witnesses = if connection.kt.witnesses.is_member_operated() {
             "no independent witness watches the transparency log, so spaces here are sealed and never host-confidential."
         } else {
-            "the signed public witness pool is configured. Register the log keys with its operators and check for a quorum with rtkd server check before inviting members."
+            "the signed public witness pool is configured. The broker registers its log keys on startup. Check for a quorum with rtkd server check before inviting members."
         },
         for_good = if setup.journals.is_some() {
             " until you resume it"
