@@ -1990,6 +1990,35 @@ async fn nobody_is_taken_out_of_a_space_for_a_removal_that_may_not_count() {
     }
 }
 
+/// §4.7: the org takes away one device of Alice's by its own word. Her journal holds no removal by her
+/// then, so nothing else is waited for. The device it names goes, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_word_of_the_org_about_one_device_takes_out_that_device_alone() {
+    for named in [true, false] {
+        let stolen = Stolen::from_spaces(1).await;
+        let (pki, alice) = (&stolen.pki, &stolen.alice);
+        let device = match named {
+            true => alice.device,
+            false => Device::new(43).id,
+        };
+        let expulsion = rtk_identity::Expulsion {
+            device: Some(device),
+            principal: alice.principal,
+            org: pki.org,
+            at: pki.now(),
+        };
+        let word = IdentityRecord::Expulsion {
+            expulsion: Signed::sign(expulsion, &pki.authority).unwrap(),
+            authority: pki.authority_cert.clone(),
+        };
+        let word = journaled(pki, 1, pki.now(), word);
+        stolen.broker.keep_journal(vec![word]);
+        stolen.round().await;
+        assert_eq!(stolen.is_in().await == 0, named);
+        stolen.close().await;
+    }
+}
+
 /// §4.7: Alice's journal says twice that her device is removed. What it said first counts for nothing,
 /// and Bob read that. He has only heard of the second, and what stands ahead of that he does not know.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

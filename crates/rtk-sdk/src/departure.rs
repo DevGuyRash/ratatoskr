@@ -460,12 +460,24 @@ fn turn(
 
 /// A notice can outrun earlier objections. Wait for the ordered journal to
 /// cover the removal that the identity layer accepted before acting on it.
-/// Bridge attachments and reissued expulsions have independent sources.
+/// Bridge attachments and expulsions, also of a single device, have independent sources.
 fn covered(ctx: &Ctx<'_>, departure: &Departure) -> Result<bool> {
     if departure.reason != DepartureReason::DeviceRemoved {
         return Ok(true);
     }
     let principal = departure.principal;
+    // The org's own word about this one device needs no removal in the journal: the authority says it
+    // where there is none.
+    let word = expulsion(
+        ctx.tx,
+        &ctx.inner.trust,
+        ctx.now,
+        principal,
+        Some(departure.device),
+    )?;
+    if word.is_some() {
+        return Ok(true);
+    }
     let through = crate::identity_journal::read_through(ctx, principal)?;
     let journal =
         crate::identity_journal::journal_entries(ctx.tx, principal, principal == ctx.principal()?)?;
