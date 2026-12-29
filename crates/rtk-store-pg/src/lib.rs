@@ -564,18 +564,7 @@ impl SequencedTxn for PgSequencedTxn {
         Ok(item)
     }
     async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
-        let seq = u64_i64(seq.0, "sequence")?;
-        let client = self.client.take().ok_or(StoreError::Backend(
-            "primary transaction unavailable".into(),
-        ))?;
-        let sql = "SELECT ciphertext FROM space_log
-                   WHERE space_id=$1 AND seq=$2 AND NOT burned";
-        let result = client
-            .query_opt(sql, &[&space_bytes(self.space), &seq])
-            .await
-            .map(|row| row.map(|r| r.get(0)))
-            .map_err(pg_error);
-        client.finish(&mut self.client, result)
+        read_ciphertext(&mut self.client, self.space, seq).await
     }
     async fn queue_recipients(
         &mut self,
@@ -1213,6 +1202,25 @@ impl JournalApplier for PostgresPrimaryStore {
         row.try_get(0).map_err(pg_error)
     }
 }
+async fn read_ciphertext(
+    slot: &mut Option<TransactionClient>,
+    space: SpaceId,
+    seq: Seq,
+) -> StoreResult<Option<Vec<u8>>> {
+    let seq = u64_i64(seq.0, "sequence")?;
+    let client = slot.take().ok_or(StoreError::Backend(
+        "primary transaction unavailable".into(),
+    ))?;
+    let sql = "SELECT ciphertext FROM space_log
+                   WHERE space_id=$1 AND seq=$2 AND NOT burned";
+    let result = client
+        .query_opt(sql, &[&space_bytes(space), &seq])
+        .await
+        .map(|row| row.map(|r| r.get(0)))
+        .map_err(pg_error);
+    client.finish(slot, result)
+}
+
 impl ApplyTxn for PgApplyTxn {
     async fn require_e1(&mut self) -> StoreResult<()> {
         TransactionClient::require_e1(&mut self.client).await
@@ -1468,6 +1476,9 @@ impl ApplyTxn for PgApplyTxn {
         let result =
             async { write_claim(&client, space_scope(self.head.scope)?, &claim).await }.await;
         client.finish(&mut self.client, result)
+    }
+    async fn ciphertext(&mut self, seq: Seq) -> StoreResult<Option<Vec<u8>>> {
+        read_ciphertext(&mut self.client, space_scope(self.head.scope)?, seq).await
     }
     async fn burn_ciphertext(&mut self, seq: Seq) -> StoreResult<()> {
         let client = self.client.take().ok_or(StoreError::Backend(

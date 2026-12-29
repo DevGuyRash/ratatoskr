@@ -558,15 +558,15 @@ fn closed(spaces: &[(rtk_types::SpaceId, rtk_types::Seq)]) -> String {
         return String::new();
     }
     let mut text = String::from(
-        "\n\nThese spaces can be read and take nothing new, because the journals name later positions in them than this backup holds, and members may hold the messages in between:",
+        "\n\nThese spaces can be read and take nothing new, because their histories are incomplete or conflict with the journals:",
     );
     for (space, missing) in spaces {
         text.push_str(&format!(
-            "\n  {space}: message {} is the first one missing",
+            "\n  {space}: first missing or conflicting message at {}",
             missing.0
         ));
     }
-    text.push_str("\nIf you have a newer backup, restore that one into another directory and use it instead of this server. If you have none, their members go on in a new space. All other spaces go on.");
+    text.push_str("\nCheck for a newer backup before accepting writes in any space. Restore it into another directory. Switching backups after the server has accepted writes may lose those messages or give one number to different messages. Members of spaces that stay closed can continue in a new space. Other spaces can go on.");
     text
 }
 

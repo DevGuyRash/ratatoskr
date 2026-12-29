@@ -77,6 +77,11 @@ pub trait ApplyTxn: Send {
     ) -> impl Future<Output = StoreResult<()>> + Send;
     fn put_claim(&mut self, claim: crate::SeqClaim)
     -> impl Future<Output = StoreResult<()>> + Send;
+    /// Read the surviving item under the same scope lock as its replay.
+    fn ciphertext(
+        &mut self,
+        seq: rtk_types::Seq,
+    ) -> impl Future<Output = StoreResult<Option<Vec<u8>>>> + Send;
     /// Removes ciphertext and pointers, retaining the dedup tombstone and sequence boundary.
     fn burn_ciphertext(
         &mut self,

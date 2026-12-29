@@ -388,7 +388,7 @@ impl WitnessedHeads {
 }
 
 /// What whoever runs the broker can do about one of [`RestoreReport::closed_spaces`].
-pub const SPACE_CLOSED: &str = "the restored database lacks messages of this space, which its members may hold. It can be read and takes nothing new. If there is a newer backup, restore that one instead. If not, its members go on in a new space. All other spaces go on";
+pub const SPACE_CLOSED: &str = "the restored history of this space is incomplete or conflicts with the journal. It can be read and takes nothing new. Before accepting writes anywhere, check for a newer backup. Switching backups later may lose new messages or give one number to different messages. Members can continue in a new space";
 
 /// What a startup found and decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2023,6 +2023,20 @@ pub(crate) fn notice_of(
     })
 }
 
+/// Two histories may assign the same number to different items. A journal
+/// decision for one must leave the other's content and delivery state alone.
+async fn conflicts(
+    tx: &mut impl ApplyTxn,
+    seq: rtk_types::Seq,
+    expected: rtk_types::HeaderDigest,
+) -> rtk_store::StoreResult<bool> {
+    let Some(bytes) = tx.ciphertext(seq).await? else {
+        return Ok(false);
+    };
+    let item = crate::wire::LogRecord::decode(&bytes).map_err(store_invalid)?;
+    Ok(item.digest().map_err(store_invalid)? != expected)
+}
+
 /// [`apply_authority`] at a restore. A decision's notice takes the position and time it had, before
 /// the entries that follow it: they were decided after it was sequenced.
 fn apply_replayed<'a, T: ApplyTxn>(
@@ -2031,15 +2045,33 @@ fn apply_replayed<'a, T: ApplyTxn>(
     slots: Option<Arc<ReplaySlots>>,
 ) -> ApplyFuture<'a> {
     Box::pin(async move {
-        apply_with_slots(tx, entry, slots.clone()).await?;
         let Ok((event, data)) = authority_record(entry.body()) else {
-            return Ok(());
+            return apply_with_slots(tx, entry, slots).await;
         };
+        if let AuthorityEvent::Burn(burn) = &event
+            && conflicts(tx, burn.seq, burn.header_digest).await?
+        {
+            let mut state = replay_state(tx, burn.seq, slots.as_deref()).await?;
+            state.gap = Some(state.gap.unwrap_or(burn.seq).min(burn.seq));
+            return tx
+                .put_sequenced(
+                    StateTable::Registers,
+                    space_state_key(),
+                    store_encode(&state)?,
+                )
+                .await;
+        }
+        apply_with_slots(tx, entry, slots.clone()).await?;
         let said = notice_of(entry.scope(), event, &data).map_err(store_invalid)?;
         let (Some(notice), Some(said)) = (data.notice, said) else {
             return Ok(());
         };
         let mut state = replay_state(tx, notice.seq, slots.as_deref()).await?;
+        if notice.seq < state.next_seq
+            && conflicts(tx, notice.seq, said.digest().map_err(store_invalid)?).await?
+        {
+            state.gap = Some(state.gap.unwrap_or(notice.seq).min(notice.seq));
+        }
         if state.gap.is_none() && state.next_seq == notice.seq {
             let record = crate::wire::NoticeRecord {
                 legacy_encoding: false,
