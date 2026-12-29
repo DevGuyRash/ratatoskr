@@ -44,6 +44,8 @@ To check a spend, pass the same `budget.apply` arguments to `rtk preflight` with
 
 For a bridge or egress webhook, `withheld_authors` lists whose content would be held back now. Check `unknown` for missing or stale consent. A new bridge can match your own platform and operator rule before it has an attachment ID. Other authors may publish their opt-ins later. Individual messages can restrict export further.
 
+Link previews use the declared gateway and ticket approval settings. A snapshot skips messages whose authors disallow export. An author in `withheld_authors` may also have other messages that allow it. Shorteners receive only the public URL.
+
 `rtk device alerts` lists what key transparency shows under your principal that this device did not add. If you added an entry yourself, name its `id` in `rtk device accept-alerts --args '{"alerts":["…"]}'` and confirm the proposal from a separated device. A device you link from this one raises no alert here. It also lists a first recovery code in your identity journal that was not made on this device, says when it was recorded, whether others accept it and what you can do; until you accept it, every `rtk` command reminds you. It counts already, so you can link your first separated device while it stands, and then accept it there. `rtkd device check-code --key KEY` on a computer of your own says whether the code on your paper is the one it names. `rtk daemon status` keeps saying which code was accepted, when and on which device. If that was not you, somebody else decides for your identity: ask whoever runs your organization to issue it anew.
 
 ## Asking for approval

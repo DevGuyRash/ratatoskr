@@ -38,8 +38,32 @@ impl Endpoint {
         &self,
         space: SpaceId,
         references: Vec<MessageRef>,
-        mut input: rtk_policy::LinkRequest,
+        input: rtk_policy::LinkRequest,
     ) -> Result<rtk_policy::LinkRequest> {
+        // The single-source consent probe also serves callers checking if any content can leave.
+        let mut refused = input.clone();
+        match self.preview_link(space, references, input).await {
+            Ok((request, _)) => Ok(request),
+            Err(error)
+                if matches!(
+                    rtk_types::HasOutcome::outcome(&error),
+                    Outcome::PolicyInputStale | Outcome::PolicyStaleSyncRequired
+                ) =>
+            {
+                refused.author_allows = false;
+                Ok(refused)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Resolve the exact snapshot sources creation would retain and the authors of skipped messages.
+    pub async fn preview_link(
+        &self,
+        space: SpaceId,
+        references: Vec<MessageRef>,
+        mut input: rtk_policy::LinkRequest,
+    ) -> Result<(rtk_policy::LinkRequest, BTreeSet<rtk_types::PrincipalId>)> {
         self.inspect(move |ctx| {
             crate::links::require_level(ctx.tx, input.level)?;
             let record = crate::space::load(ctx.tx, space)?;
@@ -52,58 +76,27 @@ impl Endpoint {
                 info.label == rtk_types::ConfidentialityLabel::HostConfidential;
             input.target_locked = info.kind != crate::SpaceKind::Group;
             input.now = ctx.now;
-            input.author_allows = true;
-            for reference in references {
-                if reference.space != space {
-                    return Err(Outcome::TargetMismatch.into());
+            let resolved = crate::links::resolve_sources(ctx, space, &references)?;
+            input.author_allows =
+                references.is_empty() || resolved.sources.iter().any(|s| s.derivative_allowed);
+            input.earliest_trigger = record
+                .policy
+                .retention_ceiling
+                .map(|duration| ctx.now.saturating_add(duration));
+            for source in resolved
+                .sources
+                .into_iter()
+                .filter(|s| s.derivative_allowed)
+            {
+                for cap in [source.burn_at, source.ceiling_at].into_iter().flatten() {
+                    input.earliest_trigger =
+                        Some(input.earliest_trigger.map_or(cap, |old| old.min(cap)));
                 }
-                let held = crate::receive::message(ctx.tx, space, reference.seq)?
-                    .filter(|held| held.reference() == reference)
-                    .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                input.contains_view_once |= held
-                    .header
-                    .statement
-                    .burn_class
-                    .triggers
-                    .triggers()
-                    .iter()
-                    .any(rtk_types::BurnTrigger::is_per_principal);
-                input.contains_secret |= held.header.statement.kind == rtk_types::Kind::Secret;
-                for trigger in held.header.statement.burn_class.triggers.triggers() {
-                    let time = match trigger {
-                        rtk_types::BurnTrigger::AtTime { at } => Some(*at),
-                        rtk_types::BurnTrigger::AfterDuration { after } => Some(
-                            held.annotation
-                                .statement
-                                .delivered_at
-                                .saturating_add(*after),
-                        ),
-                        _ => None,
-                    };
-                    if let Some(time) = time {
-                        input.earliest_trigger =
-                            Some(input.earliest_trigger.map_or(time, |old| old.min(time)));
-                    }
-                }
-                if input.contains_view_once || input.contains_secret {
-                    continue;
-                }
-                let body = crate::receive::held_body(ctx.tx, &held)?;
-                if body.has_timed_attachments() {
-                    return Err(Outcome::PolicyDenied.into());
-                }
-                // The author's consent is a verdict; a fault of this endpoint's own storage in
-                // reading it is not the author's refusal.
-                input.author_allows &= crate::receive::verdict(crate::derivation::author_consent(
-                    ctx,
-                    reference,
-                    held.sender,
-                    &body,
-                    rtk_policy::DerivativeKind::Snapshot,
-                ))?
-                .is_ok();
             }
-            Ok(input)
+            if let Some(cap) = input.earliest_trigger {
+                input.expiry = input.expiry.map(|expiry| expiry.min(cap));
+            }
+            Ok((input, resolved.withheld))
         })
         .await
     }

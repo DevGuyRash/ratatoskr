@@ -2059,8 +2059,12 @@ async fn preflight_other(
     let mut capability = None;
     let (op, args, kind) = match &input.action {
         PreflightAction::Link(link) => {
-            let request = endpoint
-                .preflight_link_inputs(
+            let gateway = super::link::gateway_of(link)?;
+            if link.shortener.is_some() {
+                super::link::shortener_of(link, &context.current_classes().await)?;
+            }
+            let (mut request, withheld) = endpoint
+                .preview_link(
                     space,
                     link.messages.clone(),
                     rtk_policy::LinkRequest {
@@ -2069,19 +2073,21 @@ async fn preflight_other(
                         retrieval: link.mode,
                         expiry: Some(link.expiry),
                         ceiling_rights: link.rights.iter().cloned().collect(),
-                        reader: match link.level {
-                            rtk_types::LinkLevel::L0 => rtk_types::ReachClass::R0,
-                            rtk_types::LinkLevel::L1 | rtk_types::LinkLevel::L2 => {
-                                rtk_types::ReachClass::R2
-                            }
-                            _ => rtk_types::ReachClass::R1,
-                        },
-                        through_shortener: link.shortener.is_some(),
+                        reader: rtk_types::ReachClass::R3,
+                        approve_on_redeem: link
+                            .join
+                            .as_ref()
+                            .map(|join| join.approve_on_redeem)
+                            .or_else(|| link.enroll.as_ref().map(|enroll| enroll.approve_on_redeem))
+                            .unwrap_or_default(),
+                        gateway: gateway.map(|g| g.declaration),
                         ..Default::default()
                     },
                 )
                 .await
                 .map_err(domain)?;
+            // Creation skips disallowed sources before evaluating the remaining scope.
+            request.author_allows = true;
             registration = Some(RegistrationPrediction {
                 level: Some(link.level),
                 kind: Some(RegistrationKind::Link(link.verb)),
@@ -2095,7 +2101,7 @@ async fn preflight_other(
                     _ => "gateway operator and credential holders",
                 }
                 .into(),
-                withheld_authors: vec![],
+                withheld_authors: withheld.into_iter().collect(),
                 forbidding_rule: None,
             });
             (
