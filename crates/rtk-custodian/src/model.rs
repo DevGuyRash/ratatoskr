@@ -104,3 +104,63 @@ impl ModelReservation {
         Ok(())
     }
 }
+
+type Call = (AttemptId, rtk_proto::ExtKey);
+
+/// Bounded by the custodian's admitted use tasks. Only the HTTP future is
+/// interrupted. The owning task must finish its ledger and attempt writes.
+#[derive(Default)]
+pub(crate) struct Generations(
+    std::sync::Mutex<std::collections::HashMap<Call, std::sync::Arc<tokio::sync::Notify>>>,
+);
+
+struct InFlight<'a>(&'a Generations, Call);
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.1);
+    }
+}
+impl Generations {
+    pub(crate) fn interrupt(&self, attempt: AttemptId, key: rtk_proto::ExtKey) -> bool {
+        let active = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(stop) = active.get(&(attempt, key)) {
+            stop.notify_one();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) async fn run<T>(
+        &self,
+        attempt: AttemptId,
+        key: rtk_proto::ExtKey,
+        send: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let id = (attempt, key);
+        let stop = std::sync::Arc::new(tokio::sync::Notify::new());
+        {
+            let mut active = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let std::collections::hash_map::Entry::Vacant(slot) = active.entry(id) else {
+                return Err(Error::unknown("provider call already active"));
+            };
+            slot.insert(stop.clone());
+        }
+        let _active = InFlight(self, id);
+        tokio::select! {
+            biased;
+            // Keep authenticated usage if a complete answer already arrived.
+            answer = send => answer,
+            () = stop.notified() => Err(Error::unknown("provider connection cancelled")),
+        }
+    }
+}

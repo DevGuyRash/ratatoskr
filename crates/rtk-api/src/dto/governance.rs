@@ -106,6 +106,9 @@ pub struct MirrorWait {
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    /// Why the custodian cannot serve secrets while messaging continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirror_waits: Vec<MirrorWait>,
     /// Controller, should this agent answer this message? Inspect it before directing a reply.

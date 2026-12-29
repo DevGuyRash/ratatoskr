@@ -269,6 +269,10 @@ pub struct SpaceCreate {
     pub epoch: u64,
     /// The starting policy (generation 1).
     pub policy: SpacePolicy,
+    /// How long the space keeps what is said in it (§8.3). A client that does not say it leaves that
+    /// to what each message names, until somebody publishes a policy with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<rtk_types::RetentionClass>,
 }
 
 /// The space exists; the creator may send.
@@ -558,6 +562,8 @@ pub enum Notice {
         #[serde(with = "serde_bytes")]
         sealed: Vec<u8>,
     },
+    /// The space sequencer's statement of a committed secret end (§7.11, §18.6).
+    SecretRevoked(crate::endpoint_feeds::RevokedSecret),
 }
 
 impl Notice {
@@ -569,11 +575,11 @@ impl Notice {
         )?))
     }
 
-    /// Notices delivered first in catch-up (burns and policy changes, §15.2).
+    /// Notices delivered first in catch-up (burns, secret ends and policy changes, §15.2).
     pub fn is_authority(&self) -> bool {
         matches!(
             self,
-            Notice::Policy(_) | Notice::Floor { .. } | Notice::Burn(_)
+            Notice::Policy(_) | Notice::Floor { .. } | Notice::Burn(_) | Notice::SecretRevoked(_)
         )
     }
 }
@@ -2582,8 +2588,8 @@ pub struct Roster {
     pub epoch: u64,
     /// Member devices.
     pub members: BTreeMap<DeviceId, RosterEntry>,
-    /// The latest stay of devices that were removed, so that one that was away can still read up to
-    /// its removal and learn of it. A roster without any keeps the shape stored before.
+    /// The ended stays of devices, so that one that was away can still read up to its removal and
+    /// learn of it. A roster without any keeps the shape stored before.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub departed: BTreeMap<DeviceId, Departure>,
 }
@@ -2607,30 +2613,84 @@ impl<'de> Deserialize<'de> for Roster {
     }
 }
 
-/// A stay in a space that a commit ended.
+/// The latest stay of a device that a commit ended, and those before it that it may not have read to
+/// their end: it has to learn of each, and in their order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Departure {
     /// The device as the roster held it.
     pub entry: RosterEntry,
     /// The position of the commit that removed it, the last item it may read.
     pub until: Seq,
+    /// Its unread stays before that, oldest first, at most [`MAX_UNREAD`]. One may stand for
+    /// several, each of which began with the commit that ended the one before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Stay>,
 }
+
+/// From where to where a device was in a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stay {
+    /// The position of the commit that added it.
+    pub joined_at: Seq,
+    /// The position of the commit that removed it.
+    pub until: Seq,
+}
+
+impl Departure {
+    /// Every stay it remembers, oldest first.
+    pub(crate) fn stays(&self) -> impl Iterator<Item = Stay> + '_ {
+        let latest = Stay {
+            joined_at: self.entry.joined_at,
+            until: self.until,
+        };
+        self.earlier.iter().copied().chain([latest])
+    }
+}
+
+/// How many unread stays before the latest a space remembers of one device. Each of them took a request
+/// of that device's own, and a device that is away makes none. So more take one that asks and never gets
+/// a Welcome. Then the latest two of which one began with the commit that ended the other are kept as
+/// one: whoever reads them tells them apart by that commit. A Welcome that comes late may begin any of
+/// them. One is left out only where the device was no member for a time between any two of them.
+const MAX_UNREAD: usize = 64;
 
 /// How many departures a roster names, latest first. The others stand in registers of their own.
 const MAX_DEPARTED: usize = 256;
 
-/// Where a space keeps the latest stay of a device that its roster has no more room for.
+/// Where a space keeps the departure of a device that its roster has no more room for.
 pub(crate) fn departure_key(device: DeviceId) -> rtk_proto::DedupKey {
     state_key("departure", device.as_bytes())
 }
 
 impl Roster {
-    /// The commit at `seq` removes `device`. Returns the departure the roster has no more room for,
-    /// which its caller stores under [`departure_key`].
-    pub fn remove(&mut self, device: DeviceId, seq: Seq) -> Option<(DeviceId, Departure)> {
+    /// The commit at `seq` removes `device`, which has read the space up to `read` and whose departure
+    /// `before` stands in a register, if the roster names none. Returns the departure the roster has no
+    /// more room for, which its caller stores under [`departure_key`].
+    pub fn remove(
+        &mut self,
+        device: DeviceId,
+        seq: Seq,
+        before: Option<Departure>,
+        read: Seq,
+    ) -> Option<(DeviceId, Departure)> {
         let entry = self.members.remove(&device)?;
-        self.departed
-            .insert(device, Departure { entry, until: seq });
+        let before = self.departed.remove(&device).or(before);
+        let mut earlier: Vec<Stay> = before.iter().flat_map(Departure::stays).collect();
+        earlier.retain(|stay| stay.until > read);
+        if earlier.len() > MAX_UNREAD
+            && let Some(at) = earlier
+                .windows(2)
+                .rposition(|two| two[0].until == two[1].joined_at)
+        {
+            earlier[at].until = earlier.remove(at + 1).until;
+        }
+        earlier.truncate(MAX_UNREAD);
+        let left = Departure {
+            entry,
+            until: seq,
+            earlier,
+        };
+        self.departed.insert(device, left);
         if self.departed.len() <= MAX_DEPARTED {
             return None;
         }
@@ -2719,9 +2779,11 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
             )
         }
         LogRecord::Commit(c) => {
-            if c.adds
-                .iter()
-                .any(|cert| cert.statement.device == recipient.device)
+            // A device whose leaf it replaces (§4.6) reads the commit: its old leaf has to judge it.
+            if !c.removes.contains(&recipient.device)
+                && c.adds
+                    .iter()
+                    .any(|cert| cert.statement.device == recipient.device)
             {
                 ViewClass::Welcome
             } else {

@@ -27,7 +27,7 @@ rtk-ipc.workspace = true
 rtkd-core = { workspace = true, features = ["lan", "notify", "remote-custodian", "test-support"] }
 rtk-gateway.workspace = true
 rtk-calls.workspace = true
-rtk-custodian = { workspace = true, features = ["test-support"] }
+rtk-custodian = { workspace = true, features = ["test-support", "postgres"] }
 rtk-webhooks.workspace = true
 rtk-bridges = { workspace = true, features = ["slack"] }
 hmac.workspace = true
@@ -82,6 +82,19 @@ data-encoding.workspace = true
 url.workspace = true
 rcgen = { workspace = true, features = ["x509-parser"] }
 ct-merkle.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rtkd-core = { workspace = true, features = ["egress-proxy"] }
+
+[[test]]
+name = "late_approval"
+path = "tests/late_approval.rs"
+harness = false
+
+[[test]]
+name = "secret_own_devices"
+path = "tests/secret_own_devices.rs"
+harness = false
 
 [[test]]
 name = "system_install"

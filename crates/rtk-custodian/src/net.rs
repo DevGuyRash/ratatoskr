@@ -136,7 +136,7 @@ impl Custodian {
             Err(e) => e.response_status,
         };
         if status.is_some_and(rtk_delivery::definite_refusal) {
-            received.untaken(earlier);
+            received.refusal(earlier);
         }
         match sent {
             Ok(response) => {

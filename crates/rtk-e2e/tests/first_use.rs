@@ -60,6 +60,10 @@ impl Installation {
                 String::from_utf8_lossy(&output.stderr)
             )
         });
+        // A failed bootstrap reports its phase in the reply and the broker error on stderr.
+        if args == ["up"] && value["reply"]["status"] != "completed" {
+            eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        }
         value["reply"].take()
     }
 
