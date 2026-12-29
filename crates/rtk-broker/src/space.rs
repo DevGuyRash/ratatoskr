@@ -345,13 +345,10 @@ where
 
 /// What this broker can say of a space's log.
 pub(crate) struct Observed {
-    /// The last position sequenced. Where a restore closed the space, the first one missing here:
-    /// no reader gets there, so nobody takes this record for everything there was.
-    pub(crate) through: Seq,
+    /// The last sequenced position, unknown when a restore closed the space.
+    pub(crate) through: Option<Seq>,
     /// The time of the observation, never before an earlier one.
     pub(crate) at: Timestamp,
-    /// Whether every position up to `through` is accounted for.
-    pub(crate) whole: bool,
 }
 
 /// A signed freshness observation is an ordered clock read even on an idle space.
@@ -1456,17 +1453,12 @@ where
             tx.commit().await?;
             self.state = state;
         }
-        Ok(match state.gap {
-            Some(gap) => Observed {
-                through: gap,
-                at,
-                whole: false,
-            },
-            None => Observed {
-                through: Seq(state.next_seq.0.saturating_sub(1)),
-                at,
-                whole: true,
-            },
+        Ok(Observed {
+            through: state
+                .gap
+                .is_none()
+                .then(|| Seq(state.next_seq.0.saturating_sub(1))),
+            at,
         })
     }
 

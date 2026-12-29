@@ -121,13 +121,13 @@ where
     let scope = Scope::Space(query.space);
     shared.journals.settle(scope).await?;
     let journal = crate::endpoint_feeds::member_head(shared, query.space, caller).await?;
-    let crate::space::Observed { through, at, whole } =
+    let crate::space::Observed { through, at } =
         crate::space::observe(shared, query.space, shared.now()).await?;
     // No length is signed that some member knows to be too short (§19). Whoever is refused asks for
     // the deletions alone, and an answer without a length is given only where there is none.
     let closed = frame.op == CLOSED;
-    if closed == whole {
-        return Err(BrokerError::refused(match whole {
+    if closed == through.is_some() {
+        return Err(BrokerError::refused(match closed {
             true => Outcome::PolicyInputStale,
             false => Outcome::BrokerRecordRegressed,
         }));
@@ -179,16 +179,7 @@ where
         position: journal.position,
         hash: shared.keys.member_journal_hash(scope, journal.hash)?.0,
     };
-    let body = if closed {
-        let head = rtk_retention::feed::ClosedFeedHead { space, journal, at };
-        let page = ClosedPage {
-            query,
-            evidence,
-            entries,
-            head: Signed::sign(head, key)?,
-        };
-        rtk_codec::to_vec(&Signed::sign(page, key)?)?
-    } else {
+    let body = if let Some(through) = through {
         let head = rtk_retention::feed::BurnFeedHead {
             space,
             journal,
@@ -197,6 +188,15 @@ where
         };
         let page = Page {
             query,
+            entries,
+            head: Signed::sign(head, key)?,
+        };
+        rtk_codec::to_vec(&Signed::sign(page, key)?)?
+    } else {
+        let head = rtk_retention::feed::ClosedFeedHead { space, journal, at };
+        let page = ClosedPage {
+            query,
+            evidence,
             entries,
             head: Signed::sign(head, key)?,
         };

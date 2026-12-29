@@ -115,7 +115,9 @@ where
     for space in &query.spaces {
         let head = member_head(shared, *space, caller).await?;
         let observed = crate::space::observe(shared, *space, at).await?;
-        logs.push((*space, observed.through));
+        if let Some(through) = observed.through {
+            logs.push((*space, through));
+        }
         scopes.insert(Scope::Space(*space), Some(head));
     }
     let mut after = BTreeMap::new();
