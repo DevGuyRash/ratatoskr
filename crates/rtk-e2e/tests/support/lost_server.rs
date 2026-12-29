@@ -193,13 +193,13 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     say(&ada, &space, "before the backup");
     hears(&bob, "before the backup");
     let attached = json!({
-        "space": space, "text": "file before the backup",
+        "space": space, "text": "with a file attached",
         "idempotency_key": rtk_types::RequestId::from_bytes([42; 16]),
         "attachments": [{"name": "sample", "media_type": "text/plain",
                          "source": {"kind": "inline", "data": "YWJj"}}]
     });
     ada.done(&["send", "--args", &attached.to_string()]);
-    hears(&bob, "file before the backup");
+    hears(&bob, "with a file attached");
     let with_dave = open_direct(&dave, &ada_id);
     say(&dave, &with_dave, "Dave was here");
     hears(&ada, "Dave was here");
