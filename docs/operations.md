@@ -81,7 +81,7 @@ This compares the connection file with the broker's keys, looks at the certifica
 
 ### Hand out the connection file
 
-From a writable directory of your own, copy the file out (`sudo cat /srv/ratatoskr/server/connection.toml > connection.toml`) and send it any way you like. Tell each person the fingerprint over a channel that did not carry the file, such as a call. Whoever replaces the file decides whom that machine trusts, and the comparison is what stops them.
+From a writable directory of your own, run `sudo cat /srv/ratatoskr/server/connection.toml > connection.toml` and send that public copy any way you like. Return to `/` for server commands. Tell each person the fingerprint over a channel that did not carry the file, such as a call. Whoever replaces the file decides whom that machine trusts, and the comparison is what stops them.
 
 On the other machine:
 
@@ -90,7 +90,7 @@ rtk connect connection.toml
 rtk connect connection.toml --fingerprint 'KCV7-QACZ-GOQR-CLQQ-A4K2-QZGM-JZPY-IMMX'
 ```
 
-The first command only shows what the file says. The second stores it if the fingerprint is the one you were told. Each state directory belongs to one organization, so use a new `--state-dir` when the machine already has an identity.
+The first command only shows what the file says. The second stores it if the fingerprint is the one you were told. Note the directory after `Stored in`. Each state directory belongs to one organization. If the machine already has an identity, give `rtk connect` and every later command the same new `--state-dir DIR`.
 
 ### An agent
 
@@ -235,7 +235,7 @@ rtkd recovery use                                   # paste the handover, type t
 rtk --start-daemon enroll --recovery-proof '…'      # the handover that `recovery use` printed
 ```
 
-Look for `credential`. If you got only `admission`, keep both recovery codes. Give that value in a file to whoever enrolled you. They run `rtk --state-dir /srv/ratatoskr/server/operator enroll --admit-recovery @ADMISSION_FILE` and return the `approval`. Run `rtk --start-daemon enroll --recovered @APPROVAL_FILE` on the new machine.
+Look for `credential`. If you got only `admission`, keep both recovery codes. Give the `admission` value in a file to whoever enrolled you. They run `rtk --state-dir /srv/ratatoskr/server/operator enroll --admit-recovery @ADMISSION_FILE` and return the `approval`. Run `rtk --start-daemon enroll --recovered @APPROVAL_FILE` on the new machine.
 
 Once enrolled, leave `rtk daemon run` running. In another shell list your devices. If `next_cursor` is present, repeat with `rtk device list --args '{"principal":"PRINCIPAL","cursor":"CURSOR","limit":256}'` until you have them all. Check the lost device’s ID independently. `this_device: false` only says it is another device.
 
@@ -246,9 +246,9 @@ rtk device revoke device:…
 
 If revocation answers `ceremony-required`, [confirm the proposal and bring the signed answer back](../crates/rtk-cli/README.md#confirming-a-decision). Check the list again to make sure the device is gone. Removal ends secrets it made and shared. A server that hides the removal can leave them usable until expiry. Change those credentials at the services that issued them.
 
-**For 72 hours after the authority announces recovery they start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them: once the lost computer is shut out, `rtk dm` on their side starts a new conversation instead of the old one, and the person is asked whether to take it.
+**For 72 hours after the authority announces recovery, the recovered person can start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them: once the lost computer is shut out, `rtk dm` on their side starts a new conversation instead of the old one, and the person is asked whether to take it.
 
-`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one too until the authority announces recovery. The old one also opens the backups made while it counted. Old conversations stay with the lost computer unless the person kept a [backup](../crates/rtk-cli/README.md#introductions-archives-and-backups). **Without another device or a backup, blocks are lost too.** People you blocked can reach you again. Restore a backup if you have one or run `rtk consent block PRINCIPAL` again.
+`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one until the authority announces recovery and for as long as you need backups made with it. Old conversations stay with the lost computer unless the person kept a [backup](../crates/rtk-cli/README.md#introductions-archives-and-backups). **Without another device or a backup, blocks are lost too.** People you blocked can reach you again. Restore a backup if you have one or run `rtk consent block PRINCIPAL` again.
 
 On a device you had before, check `rtk daemon status`. If the recovery was not yours, use its proposal ID in `rtk controller object --args '{"proposal":"ID"}'` before the deadline, even if that device was removed.
 
@@ -280,7 +280,7 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 
 | What | Lasts | What to do |
 |---|---|---|
-| What an agent accepts | Renewals stop after 90 days. The last allowance can run 30 days longer | Preview with `rtk consent review` and sign [as above](#an-agent). Bridge opt-ins do not renew |
+| What an agent accepts | Renewals stop after 90 days. The last allowance can run up to 30 days longer | Preview with `rtk consent review` and sign [as above](#an-agent). Bridge opt-ins do not renew |
 | The certificate the server made for itself | 397 days | `rtkd server certificate`, then restart. `rtkd server check` fails from 30 days before expiry |
 | Your own certificate (`--tls-cert`) | As issued | Replace the files and restart |
 | Invitations to enroll | 24 hours | Make a new one |
@@ -576,7 +576,7 @@ Whoever you expelled stays out, and you do not repeat it. A thief can have expel
 
 Expulsions count only while the organization's root certifies the key that signed them. If you gave up the authority key in another way than with `rtkd org-root replace`, repeat `rtk enroll --expel` for whoever is still in a space.
 
-**Planned rotation.** While the root is healthy, each signer first runs `rtkd org-root create --key-dir SIGNER --signer` on their own machine. Stop the server. With `DIR` set to `/srv/ratatoskr/server/operator`, run `rtkd org-root certify --state-dir DIR --signer HEX --threshold N` once, repeating `--signer` for each public key. Give existing members the `pin` and `member_steps` and have them check the fingerprint by a separate channel. Restart the server.
+**Planned rotation.** While the root is healthy, each signer first runs `rtkd org-root create --key-dir SIGNER --signer` on their own machine. Stop the server. With `DIR` set to `/srv/ratatoskr/server/operator`, run `rtkd org-root certify --state-dir DIR --signer HEX --threshold N` once, repeating `--signer` for each public key. Give existing members the `pin` and `member_steps`. Have them check the fingerprint by a separate channel and follow those steps to pin the signers. Restart the server.
 
 To rotate, stop the server and run `rtkd org-root rotate --state-dir DIR`. Pass the `rotation` from signer to signer. Each runs `rtkd org-root sign --key-dir SIGNER` with it on standard input. Once enough have signed, give the signed `rotation` to `rtkd org-root install --state-dir DIR` on standard input and restart the server.
 
