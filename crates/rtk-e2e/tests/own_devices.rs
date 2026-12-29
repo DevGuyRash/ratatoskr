@@ -15,6 +15,62 @@ use rtk_types::{Confidentiality, Discoverability};
 use serde_json::json;
 use support::Daemon;
 
+/// §12.9, §13.9. The local authority was already serving handle requests when the
+/// controllers moved. Adding the former public key cannot give it a private key again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_daemon_cannot_sign_with_a_controller_it_handed_over() {
+    use rtk_api::{dto::ControllerView, ops};
+    use rtk_proto::{ControllerSetChange, ControllerStatementBody};
+    use support::completed;
+
+    let daemon = Daemon::start().await;
+    done(&daemon, &["up"]).await;
+    let credential = daemon.public_bootstrap().identity.credential.statement;
+    let principal = credential.principal_id;
+    let working = credential.controller_set.unwrap().keys()[0].clone();
+    let original = "original@local.invalid";
+    let issue = json!({"principal": principal, "handle": original}).to_string();
+    let issued = done(&daemon, &["handle", "issue", "--args", &issue]).await;
+    assert_eq!(issued["canonical_handle"], original);
+
+    let place = tempfile::tempdir().unwrap();
+    let phone = phone_of(&daemon, &place.path().join("phone")).await;
+    let current = async || {
+        let view: ControllerView = completed(
+            daemon
+                .call::<ops::ControllerGet>(&rtk_api::dto::PrincipalRequest { principal })
+                .await,
+        );
+        view.controller_set.decode().unwrap()
+    };
+    let moved = current().await;
+    assert!(!moved.keys().contains(&working));
+    let again = reply(&daemon, &["handle", "issue", "--args", &issue]).await;
+    let change = ControllerStatementBody::ControllerChange {
+        base_version: moved.version(),
+        change: ControllerSetChange::AddKey(working.clone()),
+        proposed_at: rtk_env::Clock::now(&rtk_env::SystemClock),
+    };
+    let (_, signed) = phone.confirm(
+        daemon.executable(),
+        "sign",
+        &serde_json::to_string(&change).unwrap(),
+    );
+    let changed = reply(&daemon, &["controller", "change", "--args", &signed]).await;
+    assert_eq!(changed["outcome"], "durably-queued");
+    assert!(current().await.keys().contains(&working));
+
+    let rename = json!({"principal": principal, "from": original,
+        "to": "renamed@local.invalid", "forward_until": null})
+    .to_string();
+    let refused = reply(&daemon, &["handle", "rename", "--args", &rename]).await;
+    assert_eq!(refused["outcome"], "separation-required");
+    assert_eq!(again["outcome"], "separation-required");
+    let lookup = json!({"handle": original}).to_string();
+    let resolved = done(&daemon, &["handle", "resolve", "--args", &lookup]).await;
+    assert_eq!(resolved["principal"], json!(principal));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_with_two_daemons_views_a_view_once_message_once() {
     // Four daemons share one loopback address and poll the same key log. Give

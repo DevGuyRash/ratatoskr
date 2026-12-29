@@ -48,9 +48,6 @@ pub enum AdmissionRight {
     Admit,
     /// The space's declared auto-admit rule applies.
     AutoAdmit,
-    /// The committer stands in for the only holder of `invite`, whose restored device it
-    /// readmits ([`EndpointAdmissionPolicy::stands_in`]).
-    StandIn,
 }
 
 /// Device-signed committer context. Possession proves who made the claim, never the right:
@@ -137,24 +134,8 @@ impl EndpointAdmissionPolicy {
                 self.admit_holders.contains(&claim.committer_principal)
                     && self.approved_joins.contains(&candidate)
             }
-            AdmissionRight::StandIn => {
-                claim.committer_principal != claim.candidate_principal
-                    && self.stands_in(claim.candidate_principal)
-            }
             AdmissionRight::AutoAdmit => false,
         }
-    }
-
-    /// Whether any member may readmit a restored device of `returning`: nobody else in the space
-    /// could, because that principal is its only holder of `invite`.
-    ///
-    /// This is Ratatoskr's reading of PRD §4.6 step 4. Beside the `invite` holder it names a second
-    /// route, an external commit by a verified device of the same principal, and this build
-    /// carries no external commits. Another member's commit carries that route, for a device that
-    /// is already a member ([`validate_add_commit`] checks it), on that device's own signed
-    /// request. It adds no principal and no device, and ends as soon as another holder joins.
-    pub fn stands_in(&self, returning: PrincipalId) -> bool {
-        self.invite_holders.iter().eq([&returning])
     }
 }
 
@@ -410,8 +391,9 @@ pub fn validate_add_commit(
             request.key_package_ref,
             request.policy_generation,
         )
-        || (committer.right == AdmissionRight::StandIn
-            && policy.members.get(&certificate.device) != Some(&certificate.principal))
+        // A fresh leaf for an existing device requires an inviter (§4.6 step 4).
+        || (policy.members.contains_key(&certificate.device)
+            && committer.right != AdmissionRight::Invite)
     {
         return Err(IdentityError::AdmissionRejected {
             check: AdmissionCheck::CommitterRight,

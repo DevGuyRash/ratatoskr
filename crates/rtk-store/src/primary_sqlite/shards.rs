@@ -48,6 +48,12 @@ impl SqliteShardRouter {
             routes: Arc::default(),
         })
     }
+    /// Keep live object-journal hints on the deployment shard so that
+    /// relocating a space cannot lose its pending position.
+    pub fn object_journal_index(&self) -> Arc<dyn crate::ObjectJournalIndex> {
+        Arc::new(self.initial[0].clone())
+    }
+
     /// Apply `placements` as each space's sequencer lease is acquired: the lease is what fences
     /// every other writer while its state moves.
     pub fn with_placements(
@@ -387,6 +393,16 @@ impl JournalApplier for SqliteShardRouter {
     ) -> StoreResult<Self::ApplyTxn> {
         self.at(scope, |shard| async move {
             shard.begin_apply(kind, scope, lease).await
+        })
+        .await
+    }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        self.at(Scope::Deployment, |shard| async move {
+            shard.revocations(after, limit).await
         })
         .await
     }

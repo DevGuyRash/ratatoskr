@@ -67,6 +67,7 @@ enum ConflictingArtifacts {
         right: ComparisonArtifacts,
         left_device: Box<DeviceCertificate>,
         right_device: Box<DeviceCertificate>,
+        same_admission: bool,
     },
     Log {
         left: CheckpointNote,
@@ -95,6 +96,7 @@ impl ContradictionEvidence {
             ConflictingArtifacts::Members {
                 left_device,
                 right_device,
+                same_admission: true,
                 ..
             } if left_device.device == right_device.device => Some(Attribution::Device {
                 principal: left_device.principal,
@@ -175,6 +177,7 @@ pub fn compare_views(
     left_device: &DeviceCertificate,
     right: &ComparisonArtifacts,
     right_device: &DeviceCertificate,
+    sequencer: &VerifyingKey,
     policy: &WitnessPolicy,
     log_key: &TransparencyPublicKey,
     origin: &str,
@@ -189,6 +192,10 @@ pub fn compare_views(
     if a.space != b.space {
         return Err(KtError::Malformed("comparison space"));
     }
+    // A restored device may have lost its own signed history as well as the
+    // sequencer's. Different admissions still contradict, but do not by
+    // themselves prove that the member equivocated (§4.6, §7.7).
+    let same_admission = a.verify_readmission(sequencer)? == b.verify_readmission(sequencer)?;
     for note in [&left.kt_checkpoint, &right.kt_checkpoint] {
         if note.head().origin != origin {
             return Err(KtError::SignatureInvalid);
@@ -232,6 +239,7 @@ pub fn compare_views(
                     right: right.clone(),
                     left_device: Box::new(left_device.clone()),
                     right_device: Box::new(right_device.clone()),
+                    same_admission,
                 },
             }),
         });

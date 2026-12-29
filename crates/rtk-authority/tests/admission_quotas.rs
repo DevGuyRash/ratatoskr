@@ -63,6 +63,7 @@ fn recovery(
         principal,
         new_key: next.verifying_key(),
         rotated_at: f.clock.now(),
+        old_key: None,
     };
     let admission = rtk_identity::RecoveryAdmission {
         device_signature: key
@@ -513,7 +514,16 @@ async fn a_first_device_names_the_recovery_signer_once_and_it_recovers() {
         .unwrap_err();
     let binding = bind(&f, &code, &key);
     a.bind_recovery_signer(binding.clone()).await.unwrap();
-    a.bind_recovery_signer(binding).await.unwrap();
+    a.bind_recovery_signer(binding.clone()).await.unwrap();
+    f.clock.advance(DurationMs::from_millis(1));
+    a.bind_recovery_signer(bind(&f, &code, &stranger))
+        .await
+        .unwrap_err();
+    a.bind_recovery_signer(bind(&f, &code, &key)).await.unwrap();
+    assert_eq!(
+        a.principal(principal).await.unwrap().recovery_binding,
+        Some(binding)
+    );
     let thief = rtk_identity::RecoveryCode::generate(&mut f.rng);
     a.bind_recovery_signer(bind(&f, &thief, &key))
         .await

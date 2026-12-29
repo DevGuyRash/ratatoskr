@@ -748,8 +748,9 @@ pub(crate) fn accept(
     for facts in &handoff.departed {
         // What this device holds may end before the device or the key that signed. Facts that do not
         // extend it are older, and it keeps its own.
-        let recorded =
-            crate::facts::record_signer(ctx.tx, &ctx.inner.trust, ctx.now, facts.clone());
+        let recorded = crate::device_history::take_card(ctx, facts.clone(), |facts| {
+            crate::facts::record_signer(ctx.tx, &ctx.inner.trust, ctx.now, facts)
+        });
         match crate::receive::verdict(recorded)? {
             Ok(()) | Err(Outcome::PolicyInputStale) => {}
             Err(outcome) => return Err(outcome.into()),

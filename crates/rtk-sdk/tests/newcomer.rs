@@ -6,6 +6,9 @@
 //! are those of `docs/notes/newcomer-state.md`.
 
 mod common;
+use common as sdk;
+#[path = "common/bridge_case.rs"]
+mod bridge_case;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -2089,57 +2092,14 @@ impl Team {
             expires: self.pki.now().saturating_add(DurationMs::from_days(1)),
             approval_text: "Slack".into(),
         };
-        let attachment = rtk_sdk::attachment_of(&declaration, bridge.principal, 100).unwrap();
-        let bob = &self.bob.endpoint;
-        let request = bob
-            .bridge_attach_request(self.space, &attachment)
-            .await
-            .unwrap();
-        let until = bob.now().saturating_add(DurationMs::from_mins(10));
-        let asked = bob.approve(request, rtk_proto::ApprovalDecision::Approve, until);
-        let Err(SdkError::CeremonyRequired(proposal)) = asked.await else {
-            panic!("an attachment is a human decision");
-        };
-        let rendered = bob.proposal(proposal).await.unwrap();
-        bob.verify_client_release(
-            common::release::trust(),
-            common::release::update(3, bob.now(), &[1, 2]),
-            0,
-        )
-        .await
-        .unwrap();
-        let confirmed = bob
-            .confirm_proposal(
-                rendered.proposal,
-                rtk_proto::CeremonyDecision::Confirm,
-                rtk_proto::CeremonyChannel::SeparateDevice,
-            )
-            .await
-            .unwrap();
-        let sent = bob
-            .approve_with_ceremony(proposal, confirmed)
-            .await
-            .unwrap();
-        let b = self.b.as_ref().unwrap();
-        b.wait_accepted(sent, WAIT).await.unwrap();
-        let alice = &self.alice.endpoint;
-        eventually(alice, || async {
-            alice.bridge_approval(self.space, &attachment).await.is_ok()
-        })
-        .await;
-        let approval = alice
-            .bridge_approval(self.space, &attachment)
-            .await
-            .unwrap();
-        let announcement = rtk_sdk::BridgeAnnouncement {
+        let announcement = bridge_case::approve(
+            &self.alice.endpoint,
+            &self.bob.endpoint,
+            self.b.as_ref().unwrap(),
             declaration,
-            bridge: bridge.principal,
-            approved: Some(rtk_sdk::BridgeApproved {
-                reach_bound: 100,
-                approval,
-                relay_certificate: None,
-            }),
-        };
+            bridge.principal,
+        )
+        .await;
         (registration, rtk_codec::to_vec(&announcement).unwrap())
     }
 
@@ -2474,9 +2434,13 @@ async fn nobody_takes_an_attachment_no_human_approved() {
     certificate.device = t.alice.device;
     certificate.device_key = device_key(&t.alice).verifying_key();
     certificate.admitted_by = rtk_proto::Admitter::Device(t.bob.device);
-    slipped.devices.chain.push(rtk_sdk::ChainEntry {
-        certificate: Signed::sign(certificate, &device_key(&t.alice)).unwrap(),
-        signer: device_key(&t.alice).verifying_key(),
+    slipped.devices.chain.push({
+        let certificate = Signed::sign(certificate, &device_key(&t.alice)).unwrap();
+        rtk_sdk::ChainEntry {
+            proof: rtk_identity::DeviceProof::direct(&certificate, &device_key(&t.alice)).unwrap(),
+            certificate,
+            signer: device_key(&t.alice).verifying_key(),
+        }
     });
     let mut own = said.clone();
     own.device = t.alice.device;
@@ -2503,7 +2467,13 @@ async fn nobody_takes_an_attachment_no_human_approved() {
     by_itself.signed_approval = machine.approval.clone();
     machine.ceremony = Some(by_itself);
 
+    let mut missing = given.clone();
+    missing.ceremony = None;
+    let mut undeclared = given.clone();
+    undeclared.posture = None;
     for (forged, what) in [
+        (missing, "no confirmation"),
+        (undeclared, "no signed device posture"),
         (unsigned, "somebody else's signature"),
         (slipped, "a device nobody of Bob's admitted"),
         (machine.clone(), "an agent's own approval"),
@@ -2531,6 +2501,66 @@ async fn nobody_takes_an_attachment_no_human_approved() {
         assert_eq!(t.state(member).await, SpaceState::Active);
     }
     t.close(vec![m, g, d]).await;
+}
+
+/// Only the bridge has followed a rotation that recertified the same authority
+/// after the confirming device was named (§18.6). The name travels in the approval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attachment_keeps_its_device_name_across_a_root_rotation() {
+    let t = team(10_351).await;
+    let (bridge, m) = person(&t, 10_353, &[&t.alice, &t.bob]).await;
+    t.with_a_bridge(&bridge).await;
+    let (id, bytes) = t.approved_attachment(&bridge).await;
+    let announcement = named_attachment(&t, &bytes);
+    let decoded: Announced = rtk_codec::from_slice(&announcement).unwrap();
+    let given = &decoded.approved.as_ref().unwrap().approval.approvals[0];
+    let since = given
+        .posture
+        .as_ref()
+        .unwrap()
+        .statement
+        .at
+        .saturating_add(DurationMs::from_millis(1));
+
+    // The fixture's introductions carry the first root's posture. Meet Dave
+    // before the rotation but admit him only after the announcement.
+    let (dave, d) = person(&t, 10_356, &[&t.alice, &t.bob, &bridge]).await;
+    let (erin, e) = person(&t, 10_354, &[&bridge]).await;
+    let elsewhere = erin
+        .endpoint
+        .create_space(t.pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    join(&t.pki, &erin, &e, &bridge, elsewhere).await;
+    let (rotation, _, _) = rotated_root_since(&t.pki, 10_355, since);
+    erin.endpoint.relay_org_root(rotation).await.unwrap();
+    eventually(&bridge.endpoint, || async {
+        bridge
+            .endpoint
+            .org_root(t.pki.org)
+            .await
+            .unwrap()
+            .generation()
+            == 1
+    })
+    .await;
+    assert_eq!(
+        t.alice
+            .endpoint
+            .org_root(t.pki.org)
+            .await
+            .unwrap()
+            .generation(),
+        0
+    );
+    let sent = t.send_raw(&t.alice, ATTACHED, announcement).await;
+    t.a.wait_accepted(sent, WAIT).await.unwrap();
+    let members = [&t.alice, &t.bob, &bridge];
+    t.attached(&members, &[id]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    t.attached(&[&dave], &[id]).await;
+    t.close(vec![m, e, d]).await;
 }
 
 /// The host keeps the end of an attachment from Bob. He goes on believing in the bridge, and says
@@ -4692,6 +4722,147 @@ async fn deliver_altered(t: &Team, member: &Member, at: &[Seq], alter: fn(&mut V
     }
 }
 
+/// Dave is away while the bridge is attached, and hears first that Bob's phone was removed since.
+/// The bridge was approved before that, so he judges its announcement as everybody else did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_device_removal_leaves_an_earlier_attachment_standing() {
+    catch_up(10_401, true, false).await;
+}
+
+/// The control: Dave was away alike and heard nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn control_a_member_that_was_away_takes_the_attachment() {
+    catch_up(10_411, false, false).await;
+}
+
+/// The same with a declaration by the authority that names the confirming device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_device_removal_leaves_a_named_devices_attachment_standing() {
+    catch_up(10_421, true, true).await;
+}
+
+/// `announcement` with a declaration by the authority that names Bob's device.
+fn named_attachment(t: &Team, bytes: &[u8]) -> Vec<u8> {
+    let mut announcement: Announced = rtk_codec::from_slice(bytes).unwrap();
+    let given = &mut announcement.approved.as_mut().unwrap().approval.approvals[0];
+    let mut posture = given.posture.take().unwrap().statement;
+    let controllers = common::controllers(t.bob.principal);
+    let keys = rtk_sdk::DeviceKeys {
+        kind: PrincipalKind::Human,
+        key: device_key(&t.bob).verifying_key(),
+        controllers: controllers.keys().to_vec(),
+    };
+    posture.expires = posture.at.saturating_add(DurationMs::from_days(1));
+    posture.issued = Some(rtk_sdk::IssuedPosture {
+        authority: t.pki.authority_cert.clone(),
+        controller_set: controllers,
+        basis: vec![rtk_identity::CustodyBasis::OwnDevice; posture.controllers.len()],
+        stated: None,
+        custodian: None,
+        named: None,
+    });
+    posture.name(keys, &t.pki.authority).unwrap();
+    given.posture = Some(Signed::sign(posture, &t.pki.authority).unwrap());
+    rtk_codec::to_vec(&announcement).unwrap()
+}
+
+async fn catch_up(seed: u64, removed: bool, named: bool) {
+    let t = team(seed).await;
+    let (bridge, m) = person(&t, seed + 2, &[&t.alice, &t.bob]).await;
+    t.with_a_bridge(&bridge).await;
+    let (dave, d) = person(&t, seed + 3, &[&t.alice, &t.bob, &bridge]).await;
+    t.admit(&dave).await;
+    t.confirmed(&dave).await;
+    for member in [&t.alice, &t.bob] {
+        common::confirm_growth(member, t.space).await;
+    }
+    let (erin, e) = person(&t, seed + 4, &[&t.alice, &t.bob, &bridge, &dave]).await;
+    t.caught_up(&[&t.alice, &t.bob, &bridge, &dave]).await;
+    d.close().await;
+
+    let (id, mut announcement) = t.approved_attachment(&bridge).await;
+    if named {
+        announcement = named_attachment(&t, &announcement);
+    }
+    let said = t.send_raw(&t.alice, ATTACHED, announcement).await;
+    t.a.wait_accepted(said, WAIT).await.unwrap();
+    t.attached(&[&t.alice, &t.bob, &bridge], &[id]).await;
+
+    if removed {
+        let key = device_key(&t.bob);
+        let mut facts = t.bob.facts.clone();
+        facts.removals.push(rtk_sdk::DeviceRemoval {
+            after_certificates: facts.chain.len(),
+            signed_after: None,
+            removal: Signed::sign(
+                rtk_identity::DeviceSetRemoval {
+                    principal: t.bob.principal,
+                    device: t.bob.device,
+                    removed_at: t.pki.now(),
+                },
+                &key,
+            )
+            .unwrap(),
+            signer: key.verifying_key(),
+        });
+        dave.endpoint.record_principal(facts).await.unwrap();
+    }
+    let d = BrokerClient::start(dave.endpoint.clone(), t.broker.connector());
+    d.connected(WAIT).await.unwrap();
+    t.caught_up(&[&dave]).await;
+    t.attached(&[&dave], &[id]).await;
+    t.admit(&erin).await;
+    t.confirmed(&erin).await;
+    let everyone = [&t.alice, &t.bob, &bridge, &dave, &erin];
+    t.attached(&everyone, &[id]).await;
+    for member in everyone {
+        assert_eq!(t.state(member).await, SpaceState::Active);
+    }
+    t.close(vec![m, d, e]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_issued_posture_must_name_the_confirming_human_device() {
+    let t = team(10_431).await;
+    let (bridge, m) = person(&t, 10_433, &[&t.alice, &t.bob]).await;
+    t.with_a_bridge(&bridge).await;
+    let (id, bytes) = t.approved_attachment(&bridge).await;
+    let valid = named_attachment(&t, &bytes);
+    let members = [&t.alice, &t.bob, &bridge];
+    for fault in ["device", "key", "agent", "time", "missing"] {
+        let mut announcement: Announced = rtk_codec::from_slice(&valid).unwrap();
+        let given = &mut announcement.approved.as_mut().unwrap().approval.approvals[0];
+        let mut posture = given.posture.take().unwrap().statement;
+        let issued = posture.issued.as_mut().unwrap();
+        let mut name = issued.named.take().unwrap().statement;
+        match fault {
+            "device" => name.device = t.alice.device,
+            "key" => name.key = device_key(&t.alice).verifying_key(),
+            "agent" => name.kind = Some(PrincipalKind::Agent),
+            "time" => name.expires = name.expires.saturating_add(DurationMs::from_millis(1)),
+            "missing" => {}
+            _ => unreachable!(),
+        }
+        if fault != "missing" {
+            issued.named = Some(Signed::sign(name, &t.pki.authority).unwrap());
+        }
+        given.posture = Some(Signed::sign(posture, &t.pki.authority).unwrap());
+        let said = t
+            .send_raw(
+                &t.alice,
+                ATTACHED,
+                rtk_codec::to_vec(&announcement).unwrap(),
+            )
+            .await;
+        assert!(t.a.wait_accepted(said, WAIT).await.is_err(), "{fault}");
+        t.attached(&members, &[]).await;
+    }
+    let said = t.send_raw(&t.alice, ATTACHED, valid).await;
+    t.a.wait_accepted(said, WAIT).await.unwrap();
+    t.attached(&members, &[id]).await;
+    t.close(vec![m]).await;
+}
+
 /// Mallory holds the rights `names`, which not every member has. A control of its own opens for nobody.
 /// Alice and Bob go on without it.
 async fn unreadable_from_mallory(
@@ -6027,7 +6198,15 @@ async fn an_honest_admitter_is_not_accused_by_those_who_lack_a_control() {
     t.sees_what_is_current(&[&t.alice, &t.bob, &dave, &carol])
         .await;
     for member in [&t.bob, &dave] {
-        member.endpoint.request_state_confirmations().await.unwrap();
+        // Three of the four others answer the first question, drawn by a digest, and Alice alone holds
+        // what is missing. The next question reaches them all.
+        t.works_it_out(&clock, &[member], async || {
+            let asked = member.endpoint.rejoin_request(t.space, t.alice.principal);
+            asked.await.is_ok()
+        })
+        .await;
+        t.sees_what_is_current(&[&t.alice, &t.bob, &dave, &carol])
+            .await;
         t.may_return(member, &t.alice).await;
         let welcome = returning(&t, member, (&t.alice, &t.a)).await;
         member.endpoint.accept_welcome(welcome).await.unwrap();
