@@ -182,6 +182,7 @@ fn only_a_witnessed_package_under_the_reviewed_genesis_reaches_disk() {
     assert_eq!(selected.k, config.trust.witnesses.k);
     assert_eq!(selected.witnesses, config.trust.witnesses.witnesses);
     selected.validate_pins().unwrap();
+    pool_verifier(&program, &channel, config.clone());
 
     // A real list change, logged under the old quorum. The package that follows it
     // needs the newcomer to reach quorum. Only the signed review varies across attempts.
@@ -236,4 +237,91 @@ fn only_a_witnessed_package_under_the_reviewed_genesis_reaches_disk() {
         std::fs::read(path("verified")).unwrap(),
         b"after the change"
     );
+}
+
+/// §25 A3. A declaration alone qualifies only as a peer's, even when
+/// its independence facts match a reviewed operator word for word.
+fn pool_verifier(
+    program: &std::path::Path,
+    channel: &std::path::Path,
+    mut config: ReleaseConfiguration,
+) {
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let root = tempfile::tempdir().unwrap();
+    let run = |action: &str, state: &str, input: Value| {
+        let mut child = Command::new(program)
+            .args([action, "--state-dir"])
+            .arg(root.path().join(state))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&input).unwrap())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let review = &config.genesis.as_ref().unwrap().members[0];
+    let declaration = run(
+        "verifier-key",
+        "signer",
+        json!({
+            "independence":review.witness.independence, "availability_commitment":"every day"
+        }),
+    );
+    assert!(declaration.status.success());
+    let signed: Value = serde_json::from_slice(&declaration.stdout).unwrap();
+    let verifier = signed["statement"]["key"].clone();
+    assert!(
+        signed["statement"]["availability_commitment"]
+            .as_str()
+            .unwrap()
+            .contains("never values, policies or destinations")
+    );
+    let plan = json!({"generation":0,"urls":["https://v.example/v"],"pool_verifiers":[verifier],
+        "network":{"ca":[],"internal_destinations":[]},
+        "configuration":{"members":[signed],"quorum":1,"host":support::witness(41).independence,
+            "custodian":support::witness(42).independence,"trusted_clock":false,"bootstrap":false,
+            "witnesses":[],"release_witness_quorum":0,"release_log":null}});
+    assert!(
+        !run("verifier-init", "unlisted", plan.clone())
+            .status
+            .success()
+    );
+    let mut amended = serde_json::to_value(review).unwrap();
+    amended["verifier_key"] = verifier;
+    let mut reviewed: CuratedPoolMember = serde_json::from_value(amended).unwrap();
+    let mut statement = reviewed.operator_statement.statement.clone();
+    statement
+        .roles
+        .insert(serde_json::from_value(json!("verifier")).unwrap());
+    reviewed.operator_statement =
+        sign_operator_statement(statement, &key(11, KeyClass::Broker)).unwrap();
+    config.genesis.as_mut().unwrap().members[0] = reviewed.clone();
+    std::fs::write(channel, rtk_codec::to_vec(&config).unwrap()).unwrap();
+    assert!(
+        !run("verifier-init", "unsigned", plan.clone())
+            .status
+            .success()
+    );
+    reviewed.signatures = [7, 8]
+        .into_iter()
+        .map(|seed| sign_pool_curation(&key(seed, KeyClass::ReleaseSigner), &reviewed).unwrap())
+        .collect();
+    config.genesis.as_mut().unwrap().members[0] = reviewed;
+    std::fs::write(channel, rtk_codec::to_vec(&config).unwrap()).unwrap();
+    let installed = run("verifier-init", "reviewed", plan);
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let result: Value = serde_json::from_slice(&installed.stdout).unwrap();
+    assert_eq!(result["checked_pool_verifiers"], 1);
 }
