@@ -323,6 +323,8 @@ pub const BURN_SYNC_MAX_STALENESS: DurationMs = DurationMs::from_mins(15);
 pub const DEDUP_RETENTION: DurationMs = DurationMs::from_days(30);
 /// Floor of the dedup-retention bound (§3.9).
 pub const DEDUP_RETENTION_FLOOR: DurationMs = DurationMs::from_days(7);
+/// Minimum distinct controller signatures for immediate high-risk effect (§25 F1).
+pub const HIGH_RISK_CONTROLLER_KEYS: u8 = 2;
 /// Controller-set objection window (§3.9).
 pub const CONTROLLER_OBJECTION_WINDOW: DurationMs = DurationMs::from_hours(72);
 /// External-key role-binding lifetime (§3.9).

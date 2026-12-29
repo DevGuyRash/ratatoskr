@@ -363,7 +363,9 @@ fn authorization(
         crate::identity_journal::applied(ctx, approval.approver_principal, |candidate| {
             candidate == &body
         })?
-        .into_iter().find(|entry| matches!(entry.state,rtk_identity::StatementState::Applied{at:effective} if effective<=at)),
+        .into_iter().find(|entry| {
+            matches!(entry.state, rtk_identity::StatementState::Applied { at: effective } if effective <= at)
+        }),
     )
 }
 

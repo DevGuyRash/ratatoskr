@@ -95,7 +95,9 @@ pub fn evaluate_approval(
             return ApprovalDecision::CeremonyRequired { proposal };
         }
     }
-    if requirement.high_risk && profile.controller_keys < 2 {
+    if requirement.high_risk
+        && profile.controller_keys < rtk_types::defaults::HIGH_RISK_CONTROLLER_KEYS
+    {
         return ApprovalDecision::ObjectionWindow { proposal };
     }
     if context.distinct_approvers < requirement.threshold {

@@ -1869,7 +1869,12 @@ impl Endpoint {
             body if body.is_consent_change() => {
                 self.submit_consent(client, statement, digest).await
             }
-            _ => {
+            body => {
+                let answers = matches!(
+                    body,
+                    ControllerStatementBody::Approval { .. }
+                        | ControllerStatementBody::DispatchAllow { .. }
+                );
                 let state = self
                     .submit_identity(
                         client,
@@ -1878,6 +1883,10 @@ impl Endpoint {
                         None,
                     )
                     .await?;
+                if answers {
+                    // The receipt proves this position alone. Learn the prefix before answering.
+                    return write_of(&self.sync_identity(client).await?, digest);
+                }
                 write_of(&state, digest)
             }
         }
@@ -2279,6 +2288,7 @@ impl Endpoint {
         self.read_journal(client, principal, None).await?;
         self.run_changed(move |ctx| {
             let state = settle(ctx)?;
+            crate::consent_ask::settle(ctx)?;
             keep_in_force(ctx, principal, false)?;
             crate::declaration::catch_up(ctx, principal)?;
             relay_open(ctx, &state)?;

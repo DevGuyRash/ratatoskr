@@ -221,7 +221,11 @@ impl<C> World<C> {
             op: op.into(),
             args,
             capability: capability.await.unwrap(),
-            deadline: alice.now().saturating_add(hour),
+            deadline: alice.now().saturating_add(if op == common::NOTIFY_E3 {
+                DurationMs::from_days(4)
+            } else {
+                hour
+            }),
             parent: None,
             audience: only(to),
             wake: WakeLevel::None,
@@ -1242,7 +1246,15 @@ async fn managed_e3_approval_waits_for_controllers() {
     .await;
     let agent = &w.robot.endpoint;
     let question = agent.approval_request(w.space, id(8)).await.unwrap();
-    let proposal = propose(&w.robot, question.clone()).await.unwrap();
+    let until = agent.now().saturating_add(DurationMs::from_days(4));
+    let approve = async || {
+        agent
+            .approve(question.clone(), ApprovalDecision::Approve, until)
+            .await
+    };
+    let Err(SdkError::CeremonyRequired(proposal)) = approve().await else {
+        panic!("controller approval required")
+    };
     let shown = agent.proposal(proposal).await.unwrap();
     let rtk_sdk::TypedDecision::HumanApproval(value) =
         rtk_sdk::proposal_decision(&shown.proposal).unwrap()
@@ -1267,8 +1279,16 @@ async fn managed_e3_approval_waits_for_controllers() {
         rtk_sdk::ControllerWrite::Pending(_)
     ));
     agent.sync_identity(&w.r).await.unwrap();
-    assert_eq!(propose(&w.robot, question).await.unwrap(), proposal);
+    assert!(matches!(approve().await,Err(SdkError::CeremonyRequired(id)) if id==proposal));
     assert!(w.said(&w.robot).await.is_empty());
+    w.clock.advance(DurationMs::from_hours(73));
+    agent.apply_feeds(w.pki.feeds(2)).await.unwrap();
+    // Elapsed local time proves no negative. The signed terminal page does.
+    assert!(matches!(approve().await,Err(SdkError::CeremonyRequired(id)) if id==proposal));
+    agent.sync_identity(&w.r).await.unwrap();
+    let sent = approve().await.unwrap();
+    w.r.wait_accepted(sent, WAIT).await.unwrap();
+    assert_eq!(w.said(&w.robot).await.len(), 1);
     w.close().await;
 }
 
