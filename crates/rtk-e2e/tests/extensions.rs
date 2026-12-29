@@ -3398,6 +3398,23 @@ async fn interrupted_extension(
         let mut members = vec![owner.principal];
         members.extend(returning.iter().map(|(person, _, _)| *person));
         let appoint = json!({"step":"appoint","offer":offer["offer"],"reports":[report["result"]["handovers"][0]["text"]],"members":members});
+        let draft = recovery_step(daemon, appoint.clone()).await;
+        assert_eq!(draft["status"], "completed", "{draft}");
+        assert!(draft["result"]["proposal"].is_null(), "{draft}");
+        let agree = json!({"step":"agree","certificate":draft["result"]["handovers"][0]["text"]});
+        let ask = recovery_step(daemon, agree.clone()).await;
+        succession::separated(daemon, &key, owner.device, &ask["result"]["proposal"]).await;
+        let agreement = recovery_step(daemon, agree.clone()).await;
+        let mut signatures = vec![agreement["result"]["handovers"][0]["text"].clone()];
+        for (member, (_, device, signer)) in people.iter_mut().skip(1).zip(&returning) {
+            let ask = recovery_step(member, agree.clone()).await;
+            assert_eq!(ask["status"], "completed", "{ask}");
+            succession::separated(member, signer, *device, &ask["result"]["proposal"]).await;
+            let signed = recovery_step(member, agree.clone()).await;
+            signatures.push(signed["result"]["handovers"][0]["text"].clone());
+        }
+        let mut appoint = appoint;
+        appoint["agreements"] = json!(signatures);
         let pending = recovery_step(daemon, appoint.clone()).await;
         assert_eq!(pending["status"], "completed", "{pending}");
         succession::separated(daemon, &key, owner.device, &pending["result"]["proposal"]).await;
@@ -3453,18 +3470,6 @@ async fn interrupted_extension(
             // After activation only the settlement operation can use the
             // retired journal. A lost reply must not repeat even the lookup.
             let certificate = &cert["result"]["handovers"][0]["text"];
-            let agree = json!({"step":"agree","certificate":certificate});
-            let ask = recovery_step(daemon, agree.clone()).await;
-            succession::separated(daemon, &key, owner.device, &ask["result"]["proposal"]).await;
-            let agreement = recovery_step(daemon, agree.clone()).await;
-            let mut signatures = vec![agreement["result"]["handovers"][0]["text"].clone()];
-            for (member, (_, device, signer)) in people.iter_mut().skip(1).zip(&returning) {
-                let ask = recovery_step(member, agree.clone()).await;
-                assert_eq!(ask["status"], "completed", "{ask}");
-                succession::separated(member, signer, *device, &ask["result"]["proposal"]).await;
-                let signed = recovery_step(member, agree.clone()).await;
-                signatures.push(signed["result"]["handovers"][0]["text"].clone());
-            }
             let assemble =
                 json!({"step":"assemble","certificate":certificate,"agreements":signatures});
             let all = recovery_step(daemon, assemble.clone()).await;
