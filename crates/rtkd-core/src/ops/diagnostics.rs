@@ -1909,6 +1909,18 @@ fn evaluated_preflight(
         template_policy: None,
     })
 }
+fn reported_preview(
+    operation: OperationId,
+    outcome: Outcome,
+    result: rtk_api::dto::PreflightResult,
+    reason: &str,
+) -> Result<Value> {
+    let mut response = crate::api::reported(operation, outcome, None, Some(reason))?;
+    response["reply"]["result"] =
+        serde_json::to_value(result).map_err(|_| Error::malformed("preflight response"))?;
+    Ok(response)
+}
+
 fn local_preview(
     label: rtk_types::ConfidentialityLabel,
     snapshot: [u8; 32],
@@ -2038,6 +2050,8 @@ async fn preflight_other(
         .map_err(domain)?
         .rights;
     let mut registration = None;
+    let mut withheld_unknown = Vec::new();
+    let mut registration_error = None;
     let mut secrets = Vec::new();
     let mut use_effect = None;
     #[cfg(feature = "notify")]
@@ -2105,17 +2119,55 @@ async fn preflight_other(
             )
         }
         PreflightAction::Bridge(bridge) => {
-            let (authorization, relay_sealed) = super::bridge::preflight(context, bridge).await?;
+            let preview = super::bridge::preflight(context, bridge).await?;
+            let authorization = preview.authorization;
+            let relay_sealed = matches!(bridge.mode, rtk_proto::BridgeMode::RelaySealed);
+            let projections = endpoint
+                .consent_projections(space, info.members.iter().copied().collect())
+                .await
+                .map_err(domain)?;
+            let mut withheld_authors = Vec::new();
+            let now = endpoint.now();
+            for &author in &info.members {
+                if author == me {
+                    if !preview.own_consent {
+                        withheld_authors.push(author);
+                    }
+                    continue;
+                }
+                // Remote publications name attachments. A private platform rule could
+                // authorize a future attachment when the author next publishes.
+                let published = preview.registration.and_then(|id| {
+                    projections
+                        .fresh(author, space, now, rtk_types::defaults::CONSENT_FRESHNESS)
+                        .map(|projection| projection.bridge_attachments.contains(&id))
+                });
+                if published != Some(true) {
+                    withheld_authors.push(author);
+                }
+                if published.is_none() {
+                    withheld_unknown.push(format!("bridge opt-in for {author}"));
+                }
+            }
+            let forbidding_rule = if authorization.direct_space {
+                Some("bridge attachments require a group space".into())
+            } else if let Err(outcome) = &authorization.attachment {
+                Some(format!("bridge attachment checks: {outcome}"))
+            } else {
+                authorization
+                    .approval
+                    .as_ref()
+                    .err()
+                    .map(|outcome| format!("space approval: {outcome}"))
+            };
             registration = Some(RegistrationPrediction {
                 level: None,
                 kind: Some(RegistrationKind::Bridge),
                 mode: Some(RegistrationMode::Bridge(bridge.mode)),
                 readers: vec![bridge.principal],
                 disclosure: "the bridge member and its platform read what an opted-in author's message carries; attaching opts no author in".into(),
-                // Attaching approves the bridge; every author is withheld until their own
-                // manifest names it (PRD §12.9).
-                withheld_authors: info.members.iter().copied().collect(),
-                forbidding_rule: None,
+                withheld_authors,
+                forbidding_rule,
             });
             (
                 "bridge:attach".into(),
@@ -2127,7 +2179,31 @@ async fn preflight_other(
             )
         }
         PreflightAction::Webhook(webhook) => {
-            super::webhook::check_registration(webhook, &rights, endpoint).await?;
+            registration_error = super::webhook::check_registration(webhook, &rights, endpoint)
+                .await
+                .err();
+            let mut withheld_authors = Vec::new();
+            if webhook.kind == WebhookKind::Egress {
+                let projections = endpoint
+                    .consent_projections(space, info.members.iter().copied().collect())
+                    .await
+                    .map_err(domain)?;
+                let now = endpoint.now();
+                for &author in &info.members {
+                    let projection = projections.fresh(
+                        author,
+                        space,
+                        now,
+                        rtk_types::defaults::CONSENT_FRESHNESS,
+                    );
+                    if projection.is_none() {
+                        withheld_unknown.push(format!("webhook consent for {author}"));
+                    }
+                    if !projection.is_some_and(|p| p.value == rtk_proto::DerivativeValue::Allow) {
+                        withheld_authors.push(author);
+                    }
+                }
+            }
             registration = Some(RegistrationPrediction {
                 level: None,
                 kind: Some(RegistrationKind::Webhook(webhook.kind.clone())),
@@ -2139,12 +2215,13 @@ async fn preflight_other(
                     "the declared webhook recipient keeps what it receives"
                 }
                 .into(),
-                withheld_authors: if webhook.kind == WebhookKind::Egress {
-                    info.members.iter().copied().collect()
-                } else {
-                    vec![]
-                },
-                forbidding_rule: None,
+                withheld_authors,
+                forbidding_rule: registration_error.as_ref().map(|error| {
+                    error
+                        .context()
+                        .unwrap_or("webhook registration policy")
+                        .into()
+                }),
             });
             (
                 "webhook:register".into(),
@@ -2469,6 +2546,15 @@ async fn preflight_other(
         registration.forbidding_rule = link.forbidden_reason.map(|rule| format!("{rule:?}"));
     }
     result.registration = registration;
+    result.unknown.extend(withheld_unknown);
+    if let Some(error) = registration_error {
+        return reported_preview(
+            operation,
+            error.outcome(),
+            result,
+            error.context().unwrap_or("webhook registration policy"),
+        );
+    }
     #[cfg(feature = "notify")]
     if let Some((snapshot, maximum)) = provider_snapshot {
         result.snapshot.0 = rtk_proto::tagged_digest(

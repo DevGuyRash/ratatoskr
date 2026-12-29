@@ -585,6 +585,24 @@ impl Endpoint {
 }
 
 impl Endpoint {
+    /// Whether this author's current rules would name a proposed attachment (§12.9).
+    /// A new proposal has no ID yet, so only a platform and operator can match.
+    pub async fn preview_bridge_consent(
+        &self,
+        space: SpaceId,
+        candidate: BridgeCandidate,
+        existing: bool,
+    ) -> Result<bool> {
+        self.inspect(move |ctx| {
+            let permits = bridge_permission(ctx, space)?;
+            Ok(permits(
+                existing.then_some(candidate.registration),
+                Some(&candidate),
+            ))
+        })
+        .await
+    }
+
     /// Bring this author's published projection in line with their own consent manifest: name
     /// the bridge attachments the manifest opts into, and drop the ones it no longer does
     /// (PRD §12.9). The manifest is the controller-signed decision; this only materializes it
@@ -784,7 +802,7 @@ pub(crate) fn can_renew(
         let candidate = candidates
             .iter()
             .find(|candidate| candidate.registration == *id);
-        permits(*id, candidate)
+        permits(Some(*id), candidate)
     }))
 }
 
@@ -799,14 +817,14 @@ fn opted_in(
     let permits = bridge_permission(ctx, space)?;
     Ok(candidates
         .into_iter()
-        .filter(|c| permits(c.registration, Some(c)))
+        .filter(|c| permits(Some(c.registration), Some(c)))
         .collect())
 }
 
 fn bridge_permission(
     ctx: &crate::endpoint::Ctx<'_>,
     space: SpaceId,
-) -> Result<impl Fn(rtk_types::RegistrationId, Option<&BridgeCandidate>) -> bool> {
+) -> Result<impl Fn(Option<rtk_types::RegistrationId>, Option<&BridgeCandidate>) -> bool> {
     let decision = crate::consent::for_decision(ctx)?;
     let rules = decision
         .manifest
@@ -818,7 +836,7 @@ fn bridge_permission(
         if decision.withdrawn {
             return false;
         }
-        let mut allowed = accepted == Some(id);
+        let mut allowed = id.is_some() && accepted == id;
         for rule in &rules {
             use rtk_proto::{
                 BridgeTarget, ConsentAction, ConsentDecision, ConsentScope, ConsentSubject,
@@ -841,7 +859,7 @@ fn bridge_permission(
             // A projection alone gives the registration. Without platform metadata an exact
             // opt-in can still count, but a platform restriction cannot be ruled out.
             let matches = match rule.bridge() {
-                Some(BridgeTarget::Attachment(target)) => *target == id,
+                Some(BridgeTarget::Attachment(target)) => Some(*target) == id,
                 Some(BridgeTarget::Platform { platform, operator }) => candidate
                     .map_or(!grant, |c| {
                         *platform == c.platform && *operator == c.operator

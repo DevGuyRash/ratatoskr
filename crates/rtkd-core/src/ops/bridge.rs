@@ -48,12 +48,15 @@ pub(super) async fn diagnostic(
     }
 }
 
-/// What a preflight of an attachment decides: the delivery crate's authorization for it, and
-/// whether it would be relay-sealed.
+pub(super) struct Preview {
+    pub authorization: rtk_delivery::BridgeAuthorization,
+    pub registration: Option<rtk_types::RegistrationId>,
+    pub own_consent: bool,
+}
 pub(super) async fn preflight(
     context: &DispatchContext,
     input: &rtk_api::dto::BridgeAttachRequest,
-) -> Result<(rtk_delivery::BridgeAuthorization, bool)> {
+) -> Result<Preview> {
     #[cfg(not(feature = "notify"))]
     {
         let _ = (context, input);
@@ -334,7 +337,7 @@ pub(crate) mod enabled {
     pub(super) async fn preflight(
         context: &DispatchContext,
         input: &rtk_api::dto::BridgeAttachRequest,
-    ) -> Result<(rtk_delivery::BridgeAuthorization, bool)> {
+    ) -> Result<Preview> {
         let platform = super::super::notify::enabled::platform(input.platform);
         if !super::super::notify::bridge_milestone_present(platform) {
             return Err(Error::refused(
@@ -345,12 +348,13 @@ pub(crate) mod enabled {
         let runtime = context.endpoint()?;
         let endpoint = runtime.endpoint();
         let identity = endpoint.identity().await.map_err(domain)?;
-        let plan = match input.approval {
+        let held = match input.approval {
             // The plan the approval was asked for, which the space's approvers decide.
             Some(proposal) => plan_for(context, proposal).await?,
             None => None,
-        }
-        .unwrap_or_else(|| {
+        };
+        let registration = held.as_ref().map(|plan| plan.registration);
+        let plan = held.unwrap_or_else(|| {
             planned(
                 RegistrationId::from_bytes([0; 16]),
                 input,
@@ -362,11 +366,28 @@ pub(crate) mod enabled {
             endpoint.space_info(input.space).await.map_err(domain)?.kind,
             rtk_sdk::SpaceKind::Group
         );
-        Ok((
-            rtk_delivery::BridgeAuthorization {
-                attachment: attach::check(endpoint, &plan, runtime.kt_reader().await.ok().as_ref())
-                    .await
-                    .map_err(|error| error.0),
+        let candidate = rtk_sdk::BridgeCandidate::new(
+            plan.registration,
+            platform.name().into(),
+            &input.operator,
+        );
+        let own_consent = endpoint
+            .preview_bridge_consent(input.space, candidate, registration.is_some())
+            .await
+            .map_err(domain)?;
+        Ok(Preview {
+            registration,
+            own_consent,
+            authorization: rtk_delivery::BridgeAuthorization {
+                attachment: if input.approval.is_some() && registration.is_none() {
+                    Err(Outcome::NotFound)
+                } else if !matches_plan(&plan, input, platform) {
+                    Err(Outcome::PolicyDenied)
+                } else {
+                    attach::check(endpoint, &plan, None)
+                        .await
+                        .map_err(|error| error.0)
+                },
                 // The space's own approval, judged as the commit point would judge it.
                 approval: match input.approval {
                     Some(_) => attach::approval(endpoint, &plan)
@@ -386,8 +407,21 @@ pub(crate) mod enabled {
                 network: Ok(()),
                 relay_header_protection: true,
             },
-            matches!(input.mode, rtk_proto::BridgeMode::RelaySealed),
-        ))
+        })
+    }
+
+    fn matches_plan(
+        held: &AttachPlan,
+        input: &rtk_api::dto::BridgeAttachRequest,
+        platform: rtk_bridges::Platform,
+    ) -> bool {
+        held.space == input.space
+            && held.bridge == input.principal
+            && held.platform == platform
+            && held.mode == input.mode
+            && held.operator == input.operator
+            && held.infrastructure == input.infrastructure
+            && held.stance == input.stance
     }
 
     /// The attachment a request asks for, with the platform's own reach and lifetime.
@@ -578,14 +612,7 @@ pub(crate) mod enabled {
         let Some(held) = plan_for(context, proposal).await? else {
             return Err(Error::refused(Outcome::NotFound, "attachment approval"));
         };
-        if held.space != input.space
-            || held.bridge != input.principal
-            || held.platform != platform
-            || held.mode != input.mode
-            || held.operator != input.operator
-            || held.infrastructure != input.infrastructure
-            || held.stance != input.stance
-        {
+        if !matches_plan(&held, &input, platform) {
             return Err(Error::refused(
                 Outcome::PolicyDenied,
                 "the request is not the one approved",
