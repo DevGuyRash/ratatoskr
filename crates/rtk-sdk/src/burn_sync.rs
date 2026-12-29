@@ -257,6 +257,7 @@ impl BrokerClient {
                 for record in crate::space::all(ctx.tx)? {
                     if record.is_followed()
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
+                        && !crate::native_broker::is_unpublished(ctx.tx, record.space)?
                     {
                         spaces.push(record.space);
                     }

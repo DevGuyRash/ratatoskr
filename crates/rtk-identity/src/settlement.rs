@@ -11,17 +11,18 @@
 //!   used one in the same act ([`RecoverySettlement`]). Whoever stole a phone has no code, and whoever
 //!   stole the code has no such device.
 //! - A device that holds the controllers in force removes the recovered one. The code that recovery
-//!   brought is then void.
+//!   brought is then void, and so is one that whom it let in put in force. From there on the code
+//!   settles nothing, also not with a settlement that was journaled before and waited.
 //! - The identity authority re-establishes the controller set.
 
 use crate::core::{
     DEVICE_SET_RECOVERY_KEY_ROTATION, DeviceSet, DeviceSetRecoveryRemoval, DeviceSetRemoval,
-    JournalPoint, RecoveryKeyRotation,
+    RecoveryKeyRotation,
 };
 use crate::error::IdentityError;
 use crate::journal::DeviceSetChange;
 use rtk_crypto::{Signature, VerifyingKey};
-use rtk_proto::Signed;
+use rtk_proto::{Admitter, Signed};
 use rtk_types::{DeviceId, PrincipalId};
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +36,8 @@ pub struct SettlementRequest {
     pub device: DeviceId,
     /// The device to remove.
     pub removed: DeviceId,
-    /// No change of the code dated before this can follow what the principal's devices changed last.
+    /// The first date for it that is behind all that the device holds of the principal. A change of the
+    /// code dated no later than the last one never counts.
     pub not_before: rtk_types::Timestamp,
 }
 
@@ -78,23 +80,16 @@ impl RecoverySettlement {
     /// force: a device that is active and came in by no recovery signed it, the code agreed to
     /// exactly this removal, and both name the next code.
     pub fn check(&self, set: &DeviceSet, code: &VerifyingKey) -> Result<(), IdentityError> {
-        let by = set.active_devices().find(|device| {
-            set.device(*device)
-                .is_some_and(|held| held.current_key() == self.signer)
-        });
-        self.signed_by(by, set, code)
+        self.signed_by(set.active_with(&self.signer), set, code)
     }
 
-    /// The same where the journal holds it, at `point`.
-    pub(crate) fn check_at(
-        &self,
-        set: &DeviceSet,
-        point: JournalPoint,
-    ) -> Result<(), IdentityError> {
-        let code = set
-            .recovery_key_at(point)
-            .ok_or(IdentityError::NotAdmitted)?;
-        self.signed_by(set.member_with(&self.signer, point), set, &code)
+    /// The same where `by` signed for its device and `set` may have gone on since.
+    pub(crate) fn checks_with(&self, by: Admitter, set: &DeviceSet, code: &VerifyingKey) -> bool {
+        let by = match by {
+            Admitter::Device(by) => Some(by),
+            _ => None,
+        };
+        self.signed_by(by, set, code).is_ok()
     }
 
     fn signed_by(
@@ -117,17 +112,15 @@ impl RecoverySettlement {
         {
             return Err(IdentityError::PolicyDenied);
         }
-        let invalid = |_| IdentityError::SignatureInvalid;
-        self.removal.verify(&self.signer).map_err(invalid)?;
-        self.consent.verify(code).map_err(invalid)?;
-        self.rotation.verify(code).map_err(invalid)?;
-        self.signer
-            .verify(
-                DEVICE_SET_RECOVERY_KEY_ROTATION,
-                rotation,
-                &self.device_signature,
-            )
-            .map_err(|_| IdentityError::SignatureInvalid)
+        crate::known::verify(&self.removal, &self.signer)?;
+        crate::known::verify(&self.consent, code)?;
+        crate::known::verify(&self.rotation, code)?;
+        crate::known::signed(
+            &self.signer,
+            DEVICE_SET_RECOVERY_KEY_ROTATION,
+            rotation,
+            &self.device_signature,
+        )
     }
 
     /// What it changes in the device set, in this order.
