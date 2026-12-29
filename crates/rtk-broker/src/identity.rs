@@ -1694,14 +1694,14 @@ where
         }
         let permits = crate::identity_admission::permits;
         Ok(homes
-            .into_iter()
+            .iter()
             .filter_map(|(home, key)| {
                 let theirs: Vec<_> = evidence
                     .iter()
-                    .filter(|receipt| permits(receipt, &key, &sequencer, principal, space).is_ok())
+                    .filter(|receipt| permits(receipt, key, &sequencer, principal, space).is_ok())
                     .cloned()
                     .collect();
-                (!theirs.is_empty()).then_some((home, theirs))
+                (!theirs.is_empty()).then_some((*home, theirs))
             })
             .collect::<Vec<_>>())
     })
