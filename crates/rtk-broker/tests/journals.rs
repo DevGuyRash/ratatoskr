@@ -1957,6 +1957,21 @@ async fn embedded_restore(env: Env) {
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
     let open = request_and_claim(&mut bob, space, EffectClass::E3).await;
+    let (chunks, file) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"a file").unwrap();
+    let put = rtk_broker::blob::BlobPut {
+        cards: None,
+        space,
+        blob: file.ciphertext_hash,
+        index: 0,
+        chunk: chunks[0].clone(),
+    };
+    open_or_refusal::<rtk_broker::wire::Accepted>(&alice.call(&put).await).unwrap();
+    let seal = rtk_broker::blob::BlobSeal {
+        space,
+        blob: put.blob,
+        chunks: 1,
+    };
+    open_or_refusal::<rtk_broker::wire::Accepted>(&alice.call(&seal).await).unwrap();
     alice.close().await;
     bob.close().await;
     broker.stop().await;
@@ -1990,6 +2005,19 @@ async fn embedded_restore(env: Env) {
         got.last().and_then(Item::body),
         Some(b"messages flow".to_vec())
     );
+    // T-EMB-4. Files stay shut meanwhile, also to their uploader.
+    let get = rtk_broker::blob::BlobGet {
+        space,
+        blob: put.blob,
+        index: 0,
+    };
+    assert_eq!(refused(&alice.call(&get).await), gap);
+    assert_eq!(refused(&alice.call(&put).await), gap);
+    let delete = rtk_broker::blob::BlobDelete {
+        space,
+        blob: put.blob,
+    };
+    assert_eq!(refused(&alice.call(&delete).await), gap);
     alice.close().await;
     bob.close().await;
     broker.stop().await;
