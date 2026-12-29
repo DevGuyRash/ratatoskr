@@ -660,10 +660,23 @@ async fn a_late_envelope_changes_only_its_seal_and_missing_custody_is_final() {
 #[path = "../../rtk-secrets/tests/common/mod.rs"]
 mod policies;
 
-/// §7.7, §7.11. Two independent register views or a rolled-back slice. Both
+/// What the second record of a place in a budget is.
+#[derive(Clone, Copy, PartialEq)]
+enum Again {
+    /// Another custodian, shown another history, won the same slot of the register.
+    OtherWinner,
+    /// The same custodian, put back unnoticed, used its one reservation again.
+    OneWinnerTwice,
+    /// The same custodian used an ordinal of its slice again.
+    Ordinal,
+    /// The same in a slice that a relay moved to it and that the creator's policy does not name.
+    RelayedOrdinal,
+}
+
+/// §7.7, §7.11. Two independent register views or a rolled-back custodian. Both
 /// statements travel as ordinary sealed controls, with distinct journaled signers
 /// for the competing winners. No duplicate broker position or checkpoint.
-async fn conflicting_uses(partitioned: bool) {
+async fn conflicting_uses(again: Again) {
     use rtk_crypto::{KeyClass, SeededRng, SigningKey, X25519Secret};
     use rtk_custodian::{LedgerEvent, LedgerScope, PolicyBundle, UseLedgerEntry};
     use rtk_proto::{Audience, ControlPayload, Payload, Signed};
@@ -671,6 +684,7 @@ async fn conflicting_uses(partitioned: bool) {
     use rtk_secrets::{CustodianId, policy::Recipient};
     use rtk_types::{CustodianClass, Seq};
 
+    let partitioned = matches!(again, Again::Ordinal | Again::RelayedOrdinal);
     let world = Deployment::start().await;
     let creator = member(&world, 7471, PrincipalKind::Human).await;
     let first = member(&world, 7472, PrincipalKind::Human).await;
@@ -757,7 +771,12 @@ async fn conflicting_uses(partitioned: bool) {
         .collect::<std::collections::BTreeSet<_>>();
     let claim = |index: usize, seq: u64| {
         let recipient = &policy.recipients[index];
-        let stamp = if partitioned {
+        let stamp = if again == Again::RelayedOrdinal {
+            rtk_secrets::budget::SpendStamp::Partitioned {
+                slice: rtk_secrets::SliceId([0; 16]),
+                ordinal: 1,
+            }
+        } else if partitioned {
             CountBudget::new(&policy.budget, [one].into())
                 .unwrap()
                 .spend_partitioned(one, policy.budget.slices[0].id)
@@ -793,7 +812,10 @@ async fn conflicting_uses(partitioned: bool) {
                 use_name: policy.uses[0].name.clone(),
                 destination: "bound".into(),
                 stamp: Some(stamp),
-                at: world.pki.now(),
+                at: world
+                    .pki
+                    .now()
+                    .saturating_add(rtk_types::DurationMs::from_millis(seq)),
                 outcome: None,
                 reveal_equivalent: false,
                 echo_detected: false,
@@ -836,6 +858,11 @@ async fn conflicting_uses(partitioned: bool) {
         retry.outcome = outcome;
         publish(&first, &a, &Signed::sign(retry, &signers[0]).unwrap()).await;
     }
+    // A custodian put back from a copy reports once more how a use ended that was open in it.
+    let mut settled = left.statement.clone();
+    settled.seq = 9;
+    settled.outcome = Some(Outcome::OutcomeUnknown { reason: None });
+    publish(&first, &a, &Signed::sign(settled, &signers[0]).unwrap()).await;
     if !partitioned {
         // The creator raises the count on rotation. The second use arrives first,
         // and the original generation's last record arrives after both.
@@ -885,10 +912,10 @@ async fn conflicting_uses(partitioned: bool) {
         creator.endpoint.space_info(space).await.unwrap().state,
         rtk_sdk::SpaceState::Active
     );
-    if partitioned {
-        publish(&first, &a, &claim(0, 2)).await;
-    } else {
+    if again == Again::OtherWinner {
         publish(&other, &b, &claim(1, 2)).await;
+    } else {
+        publish(&first, &a, &claim(0, 2)).await;
     }
     let (fork, seen) = creator
         .endpoint
@@ -900,10 +927,10 @@ async fn conflicting_uses(partitioned: bool) {
     assert!(seen.is_none());
     assert_eq!(
         fork.kind,
-        if partitioned {
-            "duplicate-use-ordinal"
-        } else {
+        if again == Again::OtherWinner {
             "overlapping-winning-reservations"
+        } else {
+            "duplicate-use-ordinal"
         }
     );
     assert_eq!(
@@ -919,10 +946,20 @@ async fn conflicting_uses(partitioned: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn conflicting_last_use_winners_stop_the_space() {
-    conflicting_uses(false).await;
+    conflicting_uses(Again::OtherWinner).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_uses_of_one_reservation_stop_the_space() {
+    conflicting_uses(Again::OneWinnerTwice).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_uses_of_a_relayed_slice_stop_the_space() {
+    conflicting_uses(Again::RelayedOrdinal).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn conflicting_slice_uses_stop_the_space() {
-    conflicting_uses(true).await;
+    conflicting_uses(Again::Ordinal).await;
 }
