@@ -10099,8 +10099,9 @@ async fn a_revocation_ends_the_same_grants_in_whatever_order_they_come() {
 }
 
 /// What Bob may do is the same at every member, and so is what his claim did to a request. The agent
-/// missed that Alice gave him the right to claim back. She let him claim and finish her request after
-/// that. Once the agent gets the copy, it holds what the others do, and the next commit confirms it.
+/// missed that Alice gave him the right to claim back, and he claimed her request after that. Once the
+/// agent gets the copy, it holds what the others do. It follows him to the end of the request, and the
+/// next commit confirms it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_claim_counts_once_the_missed_right_to_it_is_known() {
     let (t, agent, c, _) = asked(12_801).await;
@@ -10129,11 +10130,6 @@ async fn a_claim_counts_once_the_missed_right_to_it_is_known() {
     let thread = bob.space_info(t.space).await.unwrap().main_thread;
     let claim = bob.claim(t.space, thread, request, Generation(1)).await;
     b.wait_accepted(claim.unwrap(), WAIT).await.unwrap();
-    let done = rtk_proto::ResultStatus::Completed;
-    let done = bob
-        .send_result(t.space, thread, request, done, vec![])
-        .await;
-    b.wait_accepted(done.unwrap(), WAIT).await.unwrap();
     t.caught_up(&[&t.alice, &t.bob]).await;
     let held = t.digest(&t.alice).await;
     assert_eq!(t.digest(&t.bob).await, held);
@@ -10146,6 +10142,12 @@ async fn a_claim_counts_once_the_missed_right_to_it_is_known() {
     t.agree(&[&t.alice, &agent]).await;
     assert_eq!(t.digest(&agent).await, t.digest(&t.alice).await);
 
+    // This burns what the request brought, and with it begins a new epoch.
+    let done = rtk_proto::ResultStatus::Completed;
+    let done = bob
+        .send_result(t.space, thread, request, done, vec![])
+        .await;
+    b.wait_accepted(done.unwrap(), WAIT).await.unwrap();
     let (carol, d) = person(&t, 12_804, &all).await;
     t.admit(&carol).await;
     t.caught_up(&all).await;

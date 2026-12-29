@@ -53,6 +53,8 @@ struct SpaceLog {
     senders: BTreeMap<Seq, DeviceId>,
     effects: BTreeMap<RequestId, EffectClass>,
     claims: BTreeMap<RequestId, ClaimCoordinator>,
+    /// The connected devices of those a request names that have not declined it (§6.6).
+    willing: BTreeMap<RequestId, BTreeSet<DeviceId>>,
     last_at: rtk_types::Timestamp,
 }
 
@@ -1592,6 +1594,7 @@ where
                 senders: BTreeMap::new(),
                 effects: BTreeMap::new(),
                 claims: BTreeMap::new(),
+                willing: BTreeMap::new(),
                 last_at: rtk_types::Timestamp::from_millis(0),
             },
         );
@@ -2743,6 +2746,15 @@ where
         if self.ensure_space(&mut state, header.space).await.is_err() {
             return refuse(Outcome::TargetUnavailable);
         }
+        let named: BTreeSet<_> = match &header.audience {
+            rtk_proto::Audience::Principals(named) if header.kind == rtk_types::Kind::Request => {
+                let of = state.sessions.values();
+                of.filter(|session| named.contains(&session.principal))
+                    .map(|session| session.device)
+                    .collect()
+            }
+            _ => BTreeSet::new(),
+        };
         let log = state.spaces.get_mut(&header.space).unwrap();
         let request = SendRequest {
             sender_device: header.sender_device,
@@ -2838,6 +2850,15 @@ where
         {
             log.effects.insert(header.request_id, class);
         }
+        if !named.is_empty() {
+            log.willing.insert(header.request_id, named);
+        }
+        // As the broker does: it alone says that whoever was asked has declined.
+        let claim_exhausted = header.claimed_state_change == Some(StateChange::Decline)
+            && log
+                .willing
+                .get_mut(&header.request_id)
+                .is_some_and(|willing| willing.remove(&device) && willing.is_empty());
         // As the broker does: no item is dated before the one it follows.
         let now = now.max(log.last_at);
         log.last_at = now;
@@ -2856,7 +2877,7 @@ where
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 readmitted,
-                claim_exhausted: false,
+                claim_exhausted,
                 space: header.space,
                 seq: acceptance.seq,
                 generation: acceptance.generation,
