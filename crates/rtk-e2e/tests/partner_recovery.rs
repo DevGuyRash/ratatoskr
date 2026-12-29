@@ -177,7 +177,7 @@ enum Return {
     Member(Marks),
 }
 
-#[derive(serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Head {
     head: rtk_proto::JournalHead,
     holder: rtk_proto::BrokerId,
@@ -730,7 +730,7 @@ async fn journey(case: Return) {
                     let entry: Vec<u8> = db
                         .query_row(
                             "SELECT sealed FROM entries WHERE stream=? AND pos=?",
-                            rusqlite::params![&stream, position],
+                            rusqlite::params![&stream, i64::try_from(position).unwrap()],
                             |row| row.get(0),
                         )
                         .unwrap();
