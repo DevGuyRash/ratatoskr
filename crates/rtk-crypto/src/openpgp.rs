@@ -212,6 +212,24 @@ impl OpenPgpCert {
         Ok(Self(cert))
     }
 
+    /// Verify the owner's bindings for mail (§17.6). rPGP treats every
+    /// attached certification as a self-signature. Exclude certifications
+    /// naming other issuers, then require rPGP to verify each remaining
+    /// binding, including a self-signature on each user ID and attribute.
+    pub fn verify_mail_bindings(mut self) -> Result<Self, CryptoError> {
+        let cert = &mut self.0;
+        let candidate = |sig: &Signature| possible_primary_issuer(&cert.primary_key, sig);
+        for user in &mut cert.details.users {
+            user.signatures.retain(candidate);
+        }
+        for attribute in &mut cert.details.user_attributes {
+            attribute.signatures.retain(candidate);
+        }
+        cert.verify_bindings()
+            .map_err(|_| CryptoError::VerificationFailed)?;
+        Ok(self)
+    }
+
     /// Transfer the checked packet structure to mail and revocation verifiers.
     pub fn into_public_key(self) -> SignedPublicKey {
         self.0
