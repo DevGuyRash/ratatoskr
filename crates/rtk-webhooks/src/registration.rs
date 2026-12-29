@@ -564,7 +564,11 @@ impl Registration {
             )
             .await;
         let now = clock.now();
-        if let Some(healthy) = crate::workers::sink_health(&response) {
+        // A missing challenge file says nothing about the health of other
+        // registrations that share this origin.
+        if !response.as_ref().is_ok_and(|r| r.status.is_client_error())
+            && let Some(healthy) = crate::workers::sink_health(&response)
+        {
             permit.complete(healthy, now);
         }
         let response = response?;

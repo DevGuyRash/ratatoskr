@@ -422,7 +422,13 @@ A ping tells an HTTPS sink that something happened in a space, never what. The b
 
 An egress webhook is the space's decision. Its registration names who runs the sink (`operator`) and on whose hardware or cloud (`infrastructure`). Approvers are shown both, every member finds them among the space's declared destinations, and the space's label follows from them. A sink that names neither counts as the host's, and is refused where the space lets its host read nothing. The first `webhook.register` returns `ceremony-required` with a proposal. Another member finds it with `approval.list`, runs `approval.propose` on its message and confirms it on an enrolled device. The registrant's own approval does not count. Repeat the call with `approval` set to the proposal. The selector is `all` or a combination of `thread:<id>`, `from:<principal>` and `kind:<kind>`. It covers whatever a member says: text, notices, requests and their results, register writes, secrets and the rest. Controls, receipts, reports and join requests never match. A message leaves only when its author's message policy and published decision both allow webhooks, and it is checked again after connecting. View-limited messages never leave, and a secret leaves as its handle.
 
-`webhook.get` lists what did not arrive. An `outcome-unknown` delivery is not sent again until `reconcile` settles the request it names, whichever connection was lost. A dead letter can be redriven for 7 days, and then its content is deleted. A burn deletes the content of every delivery of the message at once. What may already have happened stays listed until it is reconciled. `webhook.rotate` signs with the old and the new key together for at least 24 hours and asks the origin to prove itself again.
+When omitted, `scope` is `unknown`, `stance` is E3 at most once and `signing` is `ed25519`. Use HTTPS routes without credentials, queries or encoded segments for delivery and E2 lookup. The endpoint accepts up to 16 active or pending egress and ingest registrations per registrant. Revoking a device ends its registrations, including across restarts. Revoking the principal ends them on all devices.
+
+Each attempt journals the final payload digest and whether the destination needed an internal exception. Retries and manual redrives share one effect and webhook ID, even across requests. Missing or altered event bytes stop delivery. Both signing modes check removal, source authority, thread consent and burn again after TLS connects. A burn can still race transmission for up to the burn feed staleness bound plus transmission time. The sink decides how long it keeps a copy. A burn-by hint has no bound.
+
+A 2xx acknowledges delivery. A 4xx ends it except for 408, 425 and 429. Those three and other unclear answers after sending leave the outcome unknown. The default waits for `reconcile`. E2 checks the sink's lookup and the duplicate-tolerant option retries with backoff and jitter. Pre-send failures can retry within the original horizon, including a new DNS check after an address refusal. A forbidden address receives nothing.
+
+`webhook.get`, `webhook.list` and `explain webhook` report `possible_duplicates` by event ID for recent successes. A dead letter can be redriven for up to seven days from its first dead letter, bounded by the original retry horizon plus seven days. Redriving never extends that limit. A burn deletes the queued content. What may already have happened stays listed until reconciled. `webhook.rotate` signs with the old and the new key together for at least 24 hours and asks the origin to prove itself again.
 
 For a sink that cannot verify Ed25519, set `signing` to `compat-hmac`. Both sides can forge with a shared secret, and the approval says so. A ping's secret is made by the broker and returned once as `secret`. An egress webhook's secret is put in custody first:
 
@@ -449,8 +455,13 @@ rtk --json secret put --webhook-secret --metadata @webhook-secret.json
 
 The use names the sink's origin and exact path (`deliver_keyed_event` for an E2 sink). No adapter of a shipped custodian has an independent review on record, so the use is labeled reveal-equivalent, needs that acknowledgment and is confirmed on another device. The command prints `webhook_secret` once, for the sink, and the proposal to confirm. Then register with the handle as `signing_handle`. The custodian must run under its own service identity: a user install answers `unsupported-for-recipient` to a registration that names a shared secret in custody (PRD §7.11, §17.5), and can use `ed25519` or a ping instead. The custodian signs each whole event and sends it, so this endpoint never holds the secret. To rotate, give the sink the next secret beside the current one, call `webhook.rotate` with the new handle, then serve the new challenge: deliveries move to the new secret when the origin proves itself.
 
+The daemon and broker each take `allowed_origins`, `denied_origins` and `source_address` under `[webhooks]`. Use exact HTTPS origins. An empty allowlist permits any otherwise eligible origin. Denial wins. The source must be a local bind address on the sending machine. The endpoint's private destination grants remain separate and its custodian must also permit the destination. Registrations sharing an origin share its rate and failure limits within a worker pool.
+
 ```toml
 [webhooks]
+allowed_origins = ["https://hooks.example.internal"]
+denied_origins = []
+# source_address = "192.0.2.10"
 # Sinks inside the operator's network. No registration can add one.
 internal = [{ origin = "https://hooks.example.internal", addresses = ["10.0.0.7"] }]
 

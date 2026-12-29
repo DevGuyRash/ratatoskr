@@ -109,6 +109,12 @@ impl Endpoint {
                 &body,
                 rtk_policy::DerivativeKind::Webhook,
             )
+            .map_err(|error| match error {
+                SdkError::Outcome(Outcome::DeclinedByRecipientPolicy) => {
+                    SdkError::Outcome(Outcome::PolicyDenied)
+                }
+                other => other,
+            })
         })
         .await
     }

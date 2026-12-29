@@ -1600,6 +1600,13 @@ impl Round<'_> {
                 ) {
                     self.replace(&mut job).await?;
                 }
+                if refusal == Some(Outcome::Overloaded) {
+                    // A worker limit or open breaker prevented the attempt. No sink failure.
+                    job.at = now.saturating_add(DurationMs::from_secs(TICK.as_secs()));
+                    job.reason = refusal;
+                    hook.jobs[index] = job;
+                    return store(state, hook);
+                }
                 self.retry(hook, index, job, refusal.unwrap_or(outcome))
                     .await
             }
@@ -1850,7 +1857,7 @@ fn burn_by(burn: &BurnClass, created: Timestamp) -> Option<Timestamp> {
         .min()
         .or_else(|| Some(created.saturating_add(DurationMs::from_days(30))))
 }
-/// Whether the network policy lets this endpoint call `sink`. An address it refuses is final. A name
+/// Whether the network policy lets this endpoint call `sink`. A refused address may change. A name
 /// that does not resolve now says nothing about the sink: the attempt resolves it again and is
 /// repeated while nothing reached it (PRD §17.3 `rejected`, "retried automatically").
 async fn reachable(network: &rtk_net::Network, sink: &str) -> std::result::Result<(), Outcome> {
@@ -2286,6 +2293,7 @@ pub(crate) async fn redrive(
     // The same event, in a retry horizon of its own. What was tried before may have arrived.
     round.replace(&mut job).await?;
     job.state = JobState::Waiting;
+    job.reason = None;
     job.queued = now;
     job.at = now;
     job.failures = 0;
@@ -2300,9 +2308,9 @@ mod tests {
     use std::sync::Arc;
 
     /// A name that does not resolve is retried like anything else that kept an attempt from
-    /// leaving. An address the policy refuses never becomes a different one.
+    /// leaving. A disallowed DNS answer stops this attempt before any connection.
     #[tokio::test]
-    async fn only_a_refused_address_is_final() {
+    async fn a_refused_address_blocks_the_current_attempt() {
         let network = |answers: Vec<Vec<std::net::IpAddr>>| {
             rtk_net::Network::new(
                 rtk_net::NetworkPolicy::default(),

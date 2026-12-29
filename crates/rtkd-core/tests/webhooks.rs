@@ -4593,7 +4593,7 @@ async fn late_redrive() {
     r.base.pass_time(&r.clock, DurationMs::from_hours(25)).await;
     r.becomes(id, message, WebhookUndeliveredState::DeadLettered)
         .await;
-    r.base.pass_time(&r.clock, DurationMs::from_days(5)).await;
+    r.base.pass_time(&r.clock, DurationMs::from_days(4)).await;
     r.bob_allows().await;
     let request = WebhookRedriveRequest {
         registration: id,
@@ -4615,9 +4615,14 @@ async fn late_redrive() {
     r.base.pass_time(&r.clock, DurationMs::from_hours(25)).await;
     r.becomes(id, message, WebhookUndeliveredState::DeadLettered)
         .await;
-    r.base.pass_time(&r.clock, DurationMs::from_days(2)).await;
+    r.base.pass_time(&r.clock, DurationMs::from_days(3)).await;
     r.bob_allows().await;
     r.road.is(OPEN);
+    awaited("renewed challenge", || async {
+        r.view(id).await.challenge.is_some()
+    })
+    .await;
+    r.prove(&r.view(id).await).await;
     assert_eq!(
         outcome(r.alice.call::<ops::WebhookRedrive>(&request).await.reply),
         Outcome::PolicyDenied
