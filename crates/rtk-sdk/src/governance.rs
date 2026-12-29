@@ -2560,7 +2560,7 @@ impl Narrowing {
         self.rotation.as_ref().filter(|rotation| {
             rotation.device == self.device
                 && rotation.new_key == self.key
-                && rotation.verify(self.signed.statement.principal).is_ok()
+                && rotation.verify(self.author()).is_ok()
         })
     }
 
@@ -2591,8 +2591,12 @@ impl Narrowing {
         rtk_policy::validate_narrowing(old, &next).is_ok()
     }
 
+    pub(crate) fn author(&self) -> PrincipalId {
+        self.signed.statement.principal
+    }
+
     fn branch(&self, space: SpaceId) -> Vec<u8> {
-        branch(space, self.signed.statement.principal, self.device)
+        branch(space, self.author(), self.device)
     }
 
     fn position(&self, space: SpaceId) -> Vec<u8> {
@@ -2675,6 +2679,58 @@ fn save_branches(tx: &Tx<'_>, space: SpaceId, prefix: &[u8], active: &[Narrowing
 /// in bounded batches and retain at most four statements during replay.
 fn replay(tx: &Tx<'_>, space: SpaceId, prefix: &[u8]) -> Result<()> {
     let mut active = Vec::new();
+    history(tx, space, prefix, |held| {
+        held.consider(&mut active);
+        Ok(())
+    })?;
+    save_branches(tx, space, prefix, &active)
+}
+
+/// When a statement is missing, which branches fit after it is provisional.
+/// Hand over the state just before the gap and the subsequent publications,
+/// omitting the branches that are already on the main list.
+pub(crate) fn pending_replay(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    author: PrincipalId,
+    device: DeviceId,
+    first: Seq,
+    mut send: impl FnMut(Narrowing) -> Result<()>,
+) -> Result<()> {
+    let prefix = branch(space, author, device);
+    if tx
+        .last::<Seq>(POSITIONS, &prefix)?
+        .is_none_or(|(_, last)| last < first)
+    {
+        return Ok(());
+    }
+    let mut before = Vec::new();
+    let mut include = |held: Narrowing| -> Result<()> {
+        if !tx.exists(NARROWING_PROJECTION, &held.position(space))? {
+            send(held)?;
+        }
+        Ok(())
+    };
+    history(tx, space, &prefix, |held| {
+        if held.seq < first {
+            held.consider(&mut before);
+        } else {
+            include(held)?;
+        }
+        Ok(())
+    })?;
+    for held in before {
+        include(held)?;
+    }
+    Ok(())
+}
+
+fn history(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    prefix: &[u8],
+    mut visit: impl FnMut(Narrowing) -> Result<()>,
+) -> Result<()> {
     let mut after = None;
     loop {
         let batch = tx.scan_after::<Seq>(POSITIONS, prefix, after.as_deref(), 128)?;
@@ -2687,11 +2743,11 @@ fn replay(tx: &Tx<'_>, space: SpaceId, prefix: &[u8]) -> Result<()> {
             if held.position(space) != position || !held.verified(space)? {
                 return Err(damaged());
             }
-            held.consider(&mut active);
+            visit(held)?;
             after = Some(position);
         }
     }
-    save_branches(tx, space, prefix, &active)
+    Ok(())
 }
 
 /// The request ID of a narrowing commits to just the signed projection. A holder
@@ -2715,7 +2771,7 @@ impl Narrowing {
         gap: &crate::missed::MissingRestriction,
     ) -> Result<bool> {
         Ok(self.device == gap.device
-            && self.signed.statement.principal == gap.author
+            && self.author() == gap.author
             && narrowing_id(space, gap.nonce, &rtk_codec::to_vec(&self.signed)?)? == gap.request)
     }
 }

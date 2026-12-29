@@ -9816,8 +9816,17 @@ async fn an_altered_answer_keeps_nobody_from_coming_back() {
 /// first, also for a reader that gets the first position last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn four_branches_count_in_log_order_even_after_a_late_copy() {
-    let mut t = team(14_321).await;
-    let spare = t.alice_away(14_323).await;
+    late_branch(14_321, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn four_branches_count_when_the_first_is_missing_at_admission() {
+    late_branch(14_361, true).await;
+}
+
+async fn late_branch(seed: u64, inherited: bool) {
+    let mut t = team(seed).await;
+    let spare = t.alice_away(seed + 2).await;
     let bob = (&t.bob, t.b.as_ref().unwrap());
     let threads = thread_ids(6);
     let mut expected = Vec::new();
@@ -9852,10 +9861,31 @@ async fn four_branches_count_in_log_order_even_after_a_late_copy() {
     assert!(agrees(&t.bob).await);
     deliver_altered(&t, &t.alice, &[missing], withhold).await;
     t.alice_back(spare).await;
-    t.ask(&[(&t.alice, &t.a)]).await;
-    eventually(&t.alice.endpoint, || agrees(&t.alice)).await;
-    let (carol, c) = carol_of(&t, 14_324).await;
+    if !inherited {
+        t.ask(&[(&t.alice, &t.a)]).await;
+        eventually(&t.alice.endpoint, || agrees(&t.alice)).await;
+    }
+    let (carol, c) = carol_of(&t, seed + 3).await;
     t.admit(&carol).await;
+    if inherited {
+        let all = [&t.alice, &t.bob, &carol];
+        t.caught_up(&all).await;
+        for member in all {
+            common::confirm_growth(member, t.space).await;
+        }
+        let main = t
+            .alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .main_thread;
+        let said = says(&t, (&t.alice, &t.a), main).await;
+        t.caught_up(&all).await;
+        assert_eq!(quotes(&t, &carol, said).await, Ok(()));
+        t.ask(&[(&carol, &c)]).await;
+        eventually(&carol.endpoint, || agrees(&carol)).await;
+    }
     assert!(agrees(&carol).await);
     t.close(vec![c]).await;
 }

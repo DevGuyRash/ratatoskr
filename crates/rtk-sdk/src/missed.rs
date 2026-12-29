@@ -114,9 +114,17 @@ const MISSING_RESTRICTION: &str = "missing-derivative-restriction";
 /// This admission's committer can account for a departed author's control.
 const COPY_SOURCE: &str = "copy-policy-committer";
 const PAGE: &str = "derivative-restrictions-page";
+/// By space for the main list, or space and author for unsettled positions.
 const NEXT_PAGE: &str = "missing-derivative-page";
+fn author_page(space: SpaceId, author: PrincipalId) -> Vec<u8> {
+    [space.as_bytes().as_slice(), author.as_bytes()].concat()
+}
 const PAGE_BYTES: usize = 32 * 1024;
 type Digest = [u8; 32];
+
+fn next_page(tx: &Tx<'_>, space: SpaceId) -> Result<Option<(Vec<u8>, Digest)>> {
+    Ok(tx.scan_after(NEXT_PAGE, space.as_bytes(), None, 1)?.pop())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MissingRestriction {
@@ -142,6 +150,7 @@ impl MissingRestriction {
 enum Entry {
     Held(Box<crate::governance::Narrowing>),
     Missing(Seq, MissingRestriction),
+    Replay(PrincipalId, Digest),
 }
 
 /// A signed handoff commits to the whole list, including any tail fetched after
@@ -177,37 +186,74 @@ impl Page {
         })
     }
 
+    fn push(&mut self, tx: &Tx<'_>, space: SpaceId, used: &mut usize, entry: Entry) -> Result<()> {
+        let size = rtk_codec::to_vec(&entry)?.len();
+        if *used + size > PAGE_BYTES {
+            *self = self.reference(tx, space)?;
+            *used = 0;
+        }
+        *used += size;
+        self.entries.push(entry);
+        Ok(())
+    }
+
     /// Every holder at the Add can answer, including after the committer leaves.
     pub(crate) fn snapshot(tx: &Tx<'_>, space: SpaceId) -> Result<Self> {
-        let mut entries = crate::governance::narrowings(tx, space, space.as_bytes())?
-            .into_iter()
-            .map(Box::new)
-            .map(Entry::Held)
-            .collect::<Vec<_>>();
-        for (seq, missing) in missing_restrictions(tx, space)? {
-            entries.push(Entry::Missing(seq, missing));
-        }
-        let mut page = Self {
-            entries: Vec::new(),
-            next: tx.get(NEXT_PAGE, space.as_bytes())?,
-        };
+        let mut page = Self::default();
         let mut used = 0;
-        for entry in entries {
-            let size = rtk_codec::to_vec(&entry)?.len();
-            if used + size > PAGE_BYTES {
-                page = page.reference(tx, space)?;
-                used = 0;
+        let mut tails = BTreeMap::new();
+        for (key, digest) in tx.scan::<Digest>(NEXT_PAGE, space.as_bytes())? {
+            if key.as_slice() == space.as_bytes() {
+                page.next = Some(digest);
+            } else {
+                let author =
+                    PrincipalId::from_bytes(crate::store::exact(&key[16..], "copy page author")?);
+                tails.insert(author, digest);
             }
-            used += size;
-            page.entries.push(entry);
+        }
+        for held in crate::governance::narrowings(tx, space, space.as_bytes())? {
+            page.push(tx, space, &mut used, Entry::Held(Box::new(held)))?;
+        }
+        let mut seen = BTreeSet::new();
+        for (seq, missing) in missing_restrictions(tx, space)? {
+            let (author, device) = (missing.author, missing.device);
+            page.push(tx, space, &mut used, Entry::Missing(seq, missing))?;
+            if seen.insert((author, device)) {
+                // Recovery of this signer's first gap can change which later
+                // statements fit. Only this author's copies need those pages.
+                let mut tail = Self {
+                    entries: Vec::new(),
+                    next: tails.get(&author).copied(),
+                };
+                let mut size = 0;
+                crate::governance::pending_replay(tx, space, author, device, seq, |held| {
+                    tail.push(tx, space, &mut size, Entry::Held(Box::new(held)))
+                })?;
+                if !tail.entries.is_empty() {
+                    tails.insert(author, tail.cache(tx, space)?);
+                }
+            }
+        }
+        for (author, digest) in tails {
+            page.push(tx, space, &mut used, Entry::Replay(author, digest))?;
         }
         Ok(page)
     }
 
-    pub(crate) fn take(&self, tx: &Tx<'_>, space: SpaceId, through: Seq) -> Result<()> {
+    pub(crate) fn take(
+        &self,
+        tx: &Tx<'_>,
+        space: SpaceId,
+        through: Seq,
+        list: &[u8],
+    ) -> Result<()> {
+        let main = list == space.as_bytes();
         for entry in &self.entries {
             match entry {
-                Entry::Held(held) if held.seq < through => {
+                Entry::Held(held)
+                    if held.seq < through
+                        && (main || list == author_page(space, held.author()).as_slice()) =>
+                {
                     let key = seq_key(space, held.seq);
                     let header = match receive::message(tx, space, held.seq)? {
                         Some(message) => Some(MissingRestriction::at(&message)),
@@ -224,19 +270,22 @@ impl Page {
                         tx.delete(MISSING_RESTRICTION, &key)?;
                     }
                 }
-                Entry::Missing(seq, gap) if *seq < through => {
+                Entry::Missing(seq, gap) if main && *seq < through => {
                     if !crate::governance::said_anew(tx, space, gap.author, gap.device, *seq)?
                         && !crate::governance::has_narrowing(tx, space, *seq, gap)?
                     {
                         tx.put(MISSING_RESTRICTION, &seq_key(space, *seq), gap)?;
                     }
                 }
+                Entry::Replay(author, digest) if main => {
+                    tx.put(NEXT_PAGE, &author_page(space, *author), digest)?;
+                }
                 _ => {}
             }
         }
         match self.next {
-            Some(next) => tx.put(NEXT_PAGE, space.as_bytes(), &next),
-            None => tx.delete(NEXT_PAGE, space.as_bytes()),
+            Some(next) => tx.put(NEXT_PAGE, list, &next),
+            None => tx.delete(NEXT_PAGE, list),
         }
     }
 }
@@ -653,6 +702,7 @@ pub(crate) fn may_have_forbidden_copies(
     leaves: bool,
 ) -> Result<bool> {
     if tx.exists(NEXT_PAGE, space.as_bytes())?
+        || tx.exists(NEXT_PAGE, &author_page(space, author))?
         || inherited(tx, space)?
             .values()
             .any(|gap| gap.author == author)
@@ -899,7 +949,7 @@ pub(crate) fn replace(
         _ => true,
     };
     ctx.tx.put(COPY_SOURCE, space.as_bytes(), &committer)?;
-    for of in [MISSED, GIVEN, ASKERS, MISSING_RESTRICTION] {
+    for of in [MISSED, GIVEN, ASKERS, MISSING_RESTRICTION, NEXT_PAGE] {
         ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
     for of in [HOLE, BEFORE, SHARED, SEARCH, BACK] {
@@ -975,7 +1025,7 @@ pub(crate) fn due(
 ) -> Result<Option<crate::OutboxId>> {
     let space = record.space;
     let mut gaps = gaps(ctx.tx, space)?;
-    let page = ctx.tx.get::<Digest>(NEXT_PAGE, space.as_bytes())?;
+    let page = next_page(ctx.tx, space)?.map(|(_, digest)| digest);
     let mut policy_only: BTreeSet<_> = inherited(ctx.tx, space)?.into_keys().collect();
     if gaps.is_empty() && policy_only.is_empty() && page.is_none() {
         return Ok(None);
@@ -1295,12 +1345,14 @@ pub(crate) fn given(
     if seq == Seq(0) && record.is_operational() {
         match rtk_codec::from_slice(&body)? {
             PolicyReply::Page(page) => {
-                let next: Option<Digest> = ctx.tx.get(NEXT_PAGE, space.as_bytes())?;
-                if next != Some(page.digest(space)?) {
+                let Some((list, next)) = next_page(ctx.tx, space)? else {
+                    return Ok(());
+                };
+                if next != page.digest(space)? {
                     return Ok(());
                 }
                 page.cache(ctx.tx, space)?;
-                page.take(ctx.tx, space, record.cursor)?;
+                page.take(ctx.tx, space, record.cursor, &list)?;
             }
             PolicyReply::NoRestriction(at) => {
                 let key = seq_key(space, at);
