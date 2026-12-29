@@ -182,6 +182,8 @@ pub struct Receipt {
     /// name one: a signed or sealed receipt of that time is read and verified as it was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     tier: Option<WakeTier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_device: Option<DeviceId>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     expiry: Vec<(PrincipalId, Outcome)>,
 }
@@ -214,8 +216,27 @@ impl Receipt {
             issuer,
             observed_at,
             tier: None,
+            queue_device: None,
             expiry: Vec::new(),
         })
+    }
+
+    /// Scope a broker burn to one recipient queue, never the shared ciphertext (§8.2).
+    pub fn for_queue(mut self, device: DeviceId) -> Result<Self, ProtoError> {
+        if self.kind != ReceiptKind::Burned
+            || !matches!(self.issuer, Issuer::Broker(_))
+            || !matches!(self.subject, ReceiptSubject::Message(_))
+            || !self.expiry.is_empty()
+        {
+            return Err(ProtoError::WrongIssuer);
+        }
+        self.queue_device = Some(device);
+        Ok(self)
+    }
+
+    /// The single device whose queue entry was cleared, if this is a queue claim.
+    pub fn queue_device(&self) -> Option<DeviceId> {
+        self.queue_device
     }
 
     /// Bind the sender's per-recipient ceiling outcomes (§8.3) to a broker deletion claim.
@@ -223,6 +244,7 @@ impl Receipt {
         if self.kind != ReceiptKind::Burned
             || !matches!(self.issuer, Issuer::Broker(_))
             || !matches!(self.subject, ReceiptSubject::Message(_))
+            || self.queue_device.is_some()
             || !expiry.windows(2).all(|pair| pair[0].0 < pair[1].0)
             || !expiry.iter().all(|(_, outcome)| {
                 matches!(
@@ -307,6 +329,8 @@ impl<'de> Deserialize<'de> for Receipt {
             #[serde(default)]
             tier: crate::compat::Newer<Option<WakeTier>>,
             #[serde(default)]
+            queue_device: crate::compat::Newer<Option<DeviceId>>,
+            #[serde(default)]
             expiry: crate::compat::Newer<Vec<(PrincipalId, Outcome)>>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
@@ -316,6 +340,10 @@ impl<'de> Deserialize<'de> for Receipt {
             fields.issuer,
             fields.observed_at,
         )
+        .and_then(|receipt| match fields.queue_device.0 {
+            Some(device) => receipt.for_queue(device),
+            None => Ok(receipt),
+        })
         .and_then(|receipt| match fields.tier.0 {
             Some(tier) => receipt.delivered_by(tier),
             None => Ok(receipt),

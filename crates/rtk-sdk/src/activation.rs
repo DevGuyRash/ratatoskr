@@ -366,6 +366,9 @@ fn newer_receipt_key(
             .and_then(|index| u8::try_from(index).ok())
             .ok_or(SdkError::Outcome(Outcome::Malformed))?,
     );
+    if let Some(device) = receipt.queue_device() {
+        key.extend_from_slice(device.as_bytes());
+    }
     let held: Option<Signed<Receipt>> = tx.get(RECEIPT_SEEN, &key)?;
     Ok(held
         .is_none_or(|held| held.statement.observed_at() < receipt.observed_at())

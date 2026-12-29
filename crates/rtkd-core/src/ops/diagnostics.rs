@@ -1353,6 +1353,17 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                let queue_claims: Vec<_> = endpoint
+                    .signed_receipts(message)
+                    .await
+                    .map_err(domain)?
+                    .into_iter()
+                    .filter(|r| r.statement.queue_device().is_some())
+                    .collect();
+                if !queue_claims.is_empty() {
+                    detail["queue_deletions"] = serde_json::to_value(queue_claims)
+                        .map_err(|_| Error::malformed("queue deletions"))?;
+                }
                 if let Some(proof) = endpoint.view_tombstone(message).await.map_err(domain)? {
                     detail["view_tombstone"] = serde_json::to_value(proof)
                         .map_err(|_| Error::malformed("view tombstone"))?;

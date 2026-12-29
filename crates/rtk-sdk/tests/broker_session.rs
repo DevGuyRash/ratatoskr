@@ -983,6 +983,7 @@ async fn sender_can_export_both_signed_deletion_claims_after_a_live_burn() {
         let claims = alice.endpoint.signed_receipts(target).await.unwrap();
         claims.iter().any(|signed| {
             signed.statement.kind() == rtk_proto::ReceiptKind::Burned
+                && signed.statement.queue_device() == Some(bob.device)
                 && matches!(signed.statement.issuer(), rtk_proto::Issuer::Broker(_))
                 && signed.verify(&world.pki.broker.verifying_key()).is_ok()
         })
@@ -1009,7 +1010,8 @@ async fn sender_can_export_both_signed_deletion_claims_after_a_live_burn() {
             assert!(claim.statement.expiry().is_empty());
             match claim.statement.issuer() {
                 rtk_proto::Issuer::Broker(_) => {
-                    broker = claim.verify(&world.pki.broker.verifying_key()).is_ok()
+                    broker |= claim.statement.queue_device().is_none()
+                        && claim.verify(&world.pki.broker.verifying_key()).is_ok()
                 }
                 rtk_proto::Issuer::Device(id) if id == bob.device => {
                     recipient = claim.verify(&bob.endpoint.device_key()).is_ok()

@@ -309,6 +309,14 @@ async fn batch_delivery<P: PrimaryStore>(store: P) {
             .is_empty()
     );
     assert_eq!(tx.queue(replay).await.unwrap(), [Seq(2)]);
+    tx.clear_pointer(replay, Seq(2)).await.unwrap();
+    tx.clear_pointer(replay, Seq(2)).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = store.sequenced(space, lease).await.unwrap();
+    assert!(tx.queue(replay).await.unwrap().is_empty());
+    assert_eq!(tx.get_cursor(replay).await.unwrap(), None);
+    assert_eq!(tx.queue(first).await.unwrap(), [Seq(2)]);
+    assert_eq!(tx.ciphertext(Seq(2)).await.unwrap(), Some(vec![2]));
     assert!(
         tx.queue_recipients(Seq(3), vec![first, third], 128)
             .await
