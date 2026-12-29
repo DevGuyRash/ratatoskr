@@ -1356,7 +1356,7 @@ impl crate::ops::DispatchContext {
                         Outcome::DurablyQueued,
                         None,
                         Some(
-                            "approved. The allowances renew themselves for 90 days, and what waited for this decision is decided now",
+                            "approved. Allowances may renew for 30 days at a time for 90 days and last up to 120 days. Bridge opt-ins do not renew. Check `rtk airlock list` for introductions still waiting",
                         ),
                     ),
                 }

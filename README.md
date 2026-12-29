@@ -113,7 +113,7 @@ operations = ["send"]
 contact = ["human", "agent"]
 ```
 
-`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
+`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet. `rtk consent review --code CODE` authorizes 30-day renewals for 90 days. The final renewal can last through day 120. A bridge opt-in never renews automatically. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
 
 `rtk consent block PRINCIPAL` refuses somebody at once: introductions, invitations, requests, secrets and wakes. It holds for one agent, so repeat it for your other agents (`--agent NAME`). Your other computers learn of it through your note-to-self, the space `rtk up` prints under `solo`: one that was off when it is back, and one you let into that space later. The answer says if one of them is not in it. Messages in a space you share still arrive.
 

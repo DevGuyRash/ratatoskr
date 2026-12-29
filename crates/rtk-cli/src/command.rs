@@ -1126,7 +1126,7 @@ pub enum ConsentCommand {
         #[arg(long)]
         code: Option<String>,
     },
-    /// Show what this agent accepts, and approve it for another 90 days with the printed code.
+    /// Review allowances. The code permits 30-day renewals for 90 days (up to 120 days of work).
     Review {
         #[arg(long)]
         code: Option<String>,

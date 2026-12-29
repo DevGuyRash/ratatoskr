@@ -736,6 +736,7 @@ fn an_operator_reviews_what_their_agents_accept() {
         let (hints, decision) = version.split_once("Decision covered by the code:").unwrap();
         assert!(hints.contains("Local hints only"));
         assert!(hints.contains("another 89 days") || hints.contains("another 90 days"));
+        assert!(hints.contains("up to 30 days longer"), "{hints}");
         assert!(decision.contains("operations executed on request: send"));
         assert!(!decision.contains("days left"));
         let code = version.rsplit_once("Code: ").unwrap().1;

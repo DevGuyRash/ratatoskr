@@ -111,7 +111,7 @@ The machine makes its own keys, and the claim travels through the broker to your
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
-Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
+Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to authorize automatic 30-day renewals for 90 days. The last renewal can keep the agent accepting work through day 120. Bridge opt-ins do not renew. To stop an allowance sooner, withdraw it.
 
 ```sh
 rtk consent review
@@ -295,7 +295,7 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 
 | What | Lasts | What to do |
 |---|---|---|
-| What an agent accepts | 90 days after the last review | The person who controls it runs `rtk consent review` |
+| What an agent accepts | Automatic renewals stop after 90 days. The last allowance can last 30 days longer. | The person who controls it runs `rtk consent review` |
 | The certificate the server made for itself | 397 days | `rtkd server certificate`, then restart. `rtkd server check` warns 30 days before |
 | Your own certificate (`--tls-cert`) | As issued | Replace the files and restart |
 | Invitations to enroll | 24 hours | Make a new one |
