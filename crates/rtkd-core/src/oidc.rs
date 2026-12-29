@@ -410,16 +410,66 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn check(claims: &str, header: &[u8]) -> bool {
+        use rcgen::SigningKey;
+        static KEY: std::sync::OnceLock<rcgen::KeyPair> = std::sync::OnceLock::new();
+        let key = KEY.get_or_init(|| rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048).unwrap());
+        let input = format!("{}.{}", URL.encode(header), URL.encode(claims.as_bytes()));
+        let jwt = format!("{input}.{}", URL.encode(&key.sign(input.as_bytes()).unwrap()));
+        let provider = Provider {
+            issuer:"https://issuer.invalid".into(), authorization_endpoint:String::new(),
+            token_endpoint:String::new(),client_id:"members".into(),rs256:BASE64.encode(key.public_key_raw()),
+        };
+        let now = Timestamp::from_millis(100_000);
+        verify(&provider,jwt.as_bytes(),"nonce",now,now).is_ok()
+    }
+
+    const HEADER: &[u8] = br#"{"alg":"RS256"}"#;
+    const GOOD: &str = r#"{"iss":"https://issuer.invalid","sub":"member","aud":["members"],"azp":"members","nonce":"nonce","iat":100,"auth_time":100,"exp":200}"#;
+
+    #[test]
+    fn authentication_must_be_fresh_for_this_offer() {
+        assert!(check(GOOD,HEADER));
+        assert!(!check(&GOOD.replace(r#""auth_time":100,"#, ""),HEADER));
+        for time in [39,40,160,161] {
+            let claims = GOOD.replace(r#""auth_time":100"#, &format!(r#""auth_time":{time}"#));
+            assert_eq!(check(&claims,HEADER), (40..=160).contains(&time));
+        }
+    }
+
+    #[test]
+    fn escaped_claims_are_read_as_json_strings() {
+        assert!(check(&GOOD.replace('/',r"\/").replace("member",r"m\u0065mber").replace(r#":"nonce""#, r#":"n\u006fnce""#),HEADER));
+    }
+
+    #[test]
+    fn not_before_allows_one_minute_of_clock_skew() {
+        for start in [105,160,161] {
+            let claims = GOOD.replace('{', &format!(r#"{{"nbf":{start},"#));
+            assert_eq!(check(&claims,HEADER),start<=160);
+        }
+    }
+
+    #[tokio::test]
+    async fn unused_starts_leave_room_for_another_sign_in() {
+        let state = rtk_testkit::private_tempdir().unwrap();
+        let runtime = EndpointRuntime::open_as(state.path(),&crate::endpoint::EnrollAs::Person).await.unwrap();
+        let provider = serde_json::json!({"issuer":"https://issuer.invalid","authorization_endpoint":"https://issuer.invalid/authorize","token_endpoint":"https://issuer.invalid/token","client_id":"members","rs256":BASE64.encode(&[1])});
+        std::fs::write(state.path().join("oidc.json"),provider.to_string()).unwrap();
+        let mut pending = Pending::default();
+        for _ in 0..257 {
+            pending.handle(&runtime,Request::Start).await.unwrap();
+        }
+        let text = pending.handle(&runtime,Request::Start).await.unwrap();
+        let _: Signed<Offer> = decode(&text).unwrap();
+    }
+
     proptest! {
         #[test]
-        fn arbitrary_untrusted_headers_cannot_authorize(header in proptest::collection::vec(any::<u8>(),0..2048)) {
-            let jwt = format!("{}.e30.",URL.encode(&header));
-            let provider = Provider {
-                issuer:"https://issuer.invalid".into(),authorization_endpoint:String::new(),
-                token_endpoint:String::new(),client_id:"members".into(),rs256:String::new(),
-            };
-            let now = Timestamp::from_millis(1000);
-            prop_assert!(verify(&provider,jwt.as_bytes(),"nonce",now,now).is_err());
+        fn unrelated_algorithms_cannot_authorize(alg in "[a-zA-Z0-9]{0,16}") {
+            prop_assume!(alg != "RS256");
+            let header = serde_json::json!({"alg":alg}).to_string();
+            prop_assert!(!check(GOOD,header.as_bytes()));
         }
     }
 }

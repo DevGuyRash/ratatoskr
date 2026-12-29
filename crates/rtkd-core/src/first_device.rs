@@ -55,6 +55,15 @@ pub async fn org_sign_in(state: &Path, handover: Option<&Path>) -> Result<()> {
 }
 
 async fn first(state: &Path, invitation: Option<&Path>, handover: Option<&Path>) -> Result<()> {
+    #[cfg(feature = "test-support")]
+    let runtime = if std::env::var_os("RTK_E2E_LATE_ENROLLMENT").is_some() {
+        use rtk_env::{Clock, ManualClock, SystemClock};
+        let now = SystemClock.now().saturating_add(rtk_types::DurationMs::from_hours(1));
+        EndpointRuntime::open_at(state, &crate::endpoint::EnrollAs::Person, Arc::new(ManualClock::new(now))).await?
+    } else {
+        EndpointRuntime::open(state).await?
+    };
+    #[cfg(not(feature = "test-support"))]
     let runtime = EndpointRuntime::open(state).await?;
     let endpoint = runtime.endpoint();
     let keys = runtime.identity_keys()?;
@@ -292,6 +301,7 @@ impl Invited {
                 answered(endpoint, redeemed.map_err(domain)?, network).await?
             }
         };
+        rtk_env::failpoint!("first-device.before-install").map_err(domain)?;
         take_on(runtime, approval).await
     }
 
@@ -307,6 +317,7 @@ impl Invited {
             return Ok(false);
         };
         let approval = answered(endpoint, redeemed, network).await?;
+        rtk_env::failpoint!("first-device.before-install").map_err(domain)?;
         take_on(runtime, approval).await?;
         Ok(true)
     }

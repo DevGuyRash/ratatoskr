@@ -147,14 +147,14 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
         json!({"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}).to_string();
     let start = agent.done(&["--start-daemon", "enroll", "--args", &request]);
     assert!(start["credential"].is_null());
-    let person = new_device();
+    let person = new_device().for_partners();
     std::fs::write(
         person.disk.path().join("start"),
         start["handover"].as_str().unwrap(),
     )
     .unwrap();
     let mut cmd = command(&person);
-    cmd.stderr(Stdio::inherit());
+    cmd.env("RTK_FAILPOINTS","first-device.before-install=error");
     cmd.arg("--handover").arg("start");
     let page = std::fs::File::create(
         Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-device-page.lock"),
@@ -168,16 +168,32 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        json!({"iss":issuer,"sub":"opaque-member","aud":["members"],"nonce":nonce,"iat":now,"exp":now+300})
+        json!({"iss":issuer,"sub":"opaque-member","aud":["members"],"nonce":nonce,"iat":now,"auth_time":now,"exp":now+300})
     };
     let good = signed(&key, claims(&params["nonce"]));
     exchange(&listener, &tls, &params, &good);
     client.confirm();
-    let recovery = client.finish();
+    let output = client.client.wait_with_output().unwrap();
+    assert!(!output.status.success(), "the admission answer should have been dropped");
+    let saved = person.state.join("oidc-grant");
+    assert!(saved.exists());
+    std::fs::remove_file(person.disk.path().join("start")).unwrap();
+    let mut retry = command(&person);
+    retry.env("RTK_E2E_LATE_ENROLLMENT","1").args(["--handover","start"]).stderr(Stdio::inherit());
+    let mut resumed = Enrolling::start(retry);
+    resumed.line_with("Going on with what you confirmed earlier.");
+    let (_, principal_line) = resumed.line_with("You are enrolled as ");
+    let (_, first_code) = resumed.line_with("Recovery code");
+    drop(resumed.client.stdin.take());
+    assert!(!resumed.client.wait().unwrap().success());
+    assert!(saved.exists());
+    let recovery = Enrolling::start(command(&person)).finish();
+    assert_eq!(first_code,recovery);
+    assert!(!saved.exists());
     drop(page);
     assert_eq!(recovery.split('-').count(), 7);
     let (daemon, principal) = person.up();
-    assert!(!principal.is_empty());
+    assert_eq!(principal_line,format!("{principal}."));
     daemon.stop();
 
     let other = new_device();
@@ -193,7 +209,8 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
         "nonce",
         "expired",
         "signature",
-        "repeated",
+        "missing-auth-time",
+        "old-auth-time",
         "consumed",
         "slow",
         "gone",
@@ -219,14 +236,18 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
                     "issuer" => value["iss"] = json!("https://other.invalid"),
                     "audience" => value["aud"] = json!("another-client"),
                     "nonce" => value["nonce"] = json!("different"),
-                    "expired" => value["exp"] = json!(1),
+                    "expired" => {
+                        let now = value["iat"].as_u64().unwrap();
+                        value["iat"] = json!(now-10);
+                        value["auth_time"] = json!(now-10);
+                        value["exp"] = json!(now-1);
+                    }
+                    "missing-auth-time" => {value.as_object_mut().unwrap().remove("auth_time");}
+                    "old-auth-time" => value["auth_time"] = json!(1),
                     _ => {}
                 }
-                let token = match case {
-                    "signature" => format!("{}A", signed(&key, value)),
-                    "repeated" => good.clone(),
-                    _ => signed(&key, value),
-                };
+                let token = signed(&key, value);
+                let token = if case == "signature" { format!("{token}A") } else { token };
                 exchange(&listener, &tls, &query, &token);
                 "not-admitted"
             }
@@ -247,4 +268,39 @@ fn org_sign_in_vouches_once_and_still_needs_the_person_and_passkey() {
         "{disabled}"
     );
     running.stop();
+}
+
+#[test]
+fn org_sign_in_explains_disclosure_before_login_and_stops_on_decline() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let config = json!({"issuer":"https://issuer.invalid","authorization_endpoint":"https://issuer.invalid/authorize",
+        "token_endpoint":"https://issuer.invalid/token","client_id":"members","rs256":BASE64.encode(&[1])});
+    std::fs::write(server.machine.state.join("oidc.json"), config.to_string()).unwrap();
+    let running = server.run();
+    let agent = server.join();
+    let request = json!({"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}).to_string();
+    let start = agent.done(&["--start-daemon", "enroll", "--args", &request]);
+    let person = server.join();
+    let mut client = Enrolling::start(command(&person));
+    let (text, link) = client.line_with("Sign in here: ");
+    let url = Url::parse(&link).unwrap();
+    let params: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    let mut callback = Url::parse(&params["redirect_uri"]).unwrap();
+    callback.query_pairs_mut().append_pair("state",&params["state"]).append_pair("error","access_denied");
+    reqwest::blocking::get(callback).unwrap();
+    let until = Instant::now()+Duration::from_secs(5);
+    while client.client.try_wait().unwrap().is_none() && Instant::now()<until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let stopped = client.client.try_wait().unwrap().is_some();
+    if !stopped { client.client.kill().unwrap(); }
+    let output = client.client.wait_with_output().unwrap();
+    running.stop();
+    let notice = "Your organization can read all sign-in details the provider sends, which may include your name and email address. The provider learns when you enroll, and the server sees that an enrollment happens and when.";
+    assert!(text.split_once("Sign in here: ").unwrap().0.contains(notice));
+    assert!(start["note"].as_str().unwrap().contains(notice));
+    assert_eq!(params["prompt"],"login");
+    assert_eq!(params["max_age"],"0");
+    assert!(stopped && !output.status.success());
+    assert!(String::from_utf8(output.stderr).unwrap().contains("declined"));
 }
