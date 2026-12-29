@@ -50,7 +50,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::acknowledgment::Acknowledgments;
 use crate::closure::Closure;
-use crate::context::{Caller, Shared};
+use crate::context::{Caller, Shared, Standing};
 use crate::error::{BrokerError, BrokerResult};
 use crate::hub::{LiveItem, Subscriber};
 use crate::identity_admission::Vouched;
@@ -155,7 +155,7 @@ pub(crate) enum Command {
     },
     Commit {
         caller: Caller,
-        commit: MembershipCommit,
+        commit: Box<MembershipCommit>,
         envelope: Envelope,
         vouched: Vouched,
         reply: oneshot::Sender<BrokerResult<SendAccepted>>,
@@ -273,6 +273,8 @@ pub(crate) enum Command {
         event: rtk_proto::AuthorityEvent,
         reply: oneshot::Sender<BrokerResult<AuthorityAck>>,
     },
+    /// Recover an inherited journal suffix without a new client command.
+    Repair,
     /// The lease coordinator lost this space's lease: stop sequencing.
     LeaseLost,
 }
@@ -700,7 +702,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::BridgeHandoff { reply, .. } => drop(reply.send(Err(error))),
         Command::BridgeHandoffs { reply, .. } => drop(reply.send(Err(error))),
         Command::Evidence { reply, .. } => drop(reply.send(Err(error))),
-        Command::LeaseLost => {}
+        Command::Repair | Command::LeaseLost => {}
     }
 }
 
@@ -750,8 +752,8 @@ enum Accepting<'a> {
     Membership(&'a MembershipCommit, bool),
 }
 
-/// One entry per checked device, true when enrollment reports it inactive.
-type EnrollmentChecks = BTreeMap<(PrincipalId, DeviceId), bool>;
+/// One entry per checked device.
+type EnrollmentChecks = BTreeMap<(PrincipalId, DeviceId), Standing>;
 
 /// Inputs from the same acquisition of the fence used for acceptance.
 struct AcceptanceFence<T> {
@@ -1518,6 +1520,7 @@ where
             Command::Member { .. }
                 | Command::Subscribe { .. }
                 | Command::Exists { .. }
+                | Command::Repair
                 | Command::LeaseLost
         );
         if !reads && self.shared.journals.needs_repair(Scope::Space(self.space)) {
@@ -1729,7 +1732,7 @@ where
                 vouched,
                 reply,
             } => {
-                let result = self.commit(caller, commit, envelope, vouched).await;
+                let result = self.commit(caller, *commit, envelope, vouched).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -1938,6 +1941,20 @@ where
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
+            Command::Repair => {
+                let result = async {
+                    self.writable().await?;
+                    self.shared
+                        .journals
+                        .repair_evidence(self.space, true)
+                        .await?;
+                    self.refresh().await
+                }
+                .await;
+                if let Err(error) = self.fenced(result).await {
+                    tracing::warn!(%error, space = %self.space, "space journal repair will be retried");
+                }
+            }
             Command::LeaseLost => {
                 // A delayed notification can reach a replacement actor.
                 if self.shared.leases.held(Scope::Space(self.space)).is_none() {
@@ -2061,11 +2078,7 @@ where
     async fn member_write(&self, caller: &Caller) -> BrokerResult<()> {
         self.shared.journals.require_not_fail_closed()?;
         self.member(caller)?;
-        if self
-            .shared
-            .is_revoked(caller.principal, caller.device)
-            .await?
-        {
+        if self.shared.caller_revoked(caller).await? {
             // The broker denies a revoked party's sends until its Removes land (§4.7).
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
@@ -2587,16 +2600,36 @@ where
             // No earlier enrollment answer spans another repair wait.
             if self
                 .shared
-                .inactive(caller.principal, caller.device)
+                .inactive(caller.principal, caller.device, Some(caller.org))
                 .await?
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             enrollment.clear();
             for (principal, device) in devices {
+                let org = if principal == caller.principal {
+                    Some(caller.org)
+                } else {
+                    self.roster.members.get(&device).and_then(|member| {
+                        let crate::wire::JournalAdmission::Admitted(receipt) =
+                            member.journal_admission.as_ref()?
+                        else {
+                            return None;
+                        };
+                        Some(
+                            receipt
+                                .statement
+                                .validation
+                                .statement
+                                .permission
+                                .statement
+                                .org,
+                        )
+                    })
+                };
                 enrollment.insert(
                     (principal, device),
-                    self.shared.inactive(principal, device).await?,
+                    self.shared.standing(principal, device, org).await?,
                 );
             }
         };
@@ -2611,23 +2644,29 @@ where
 
     /// Enrollment was checked before this transaction. Re-read the monotonic
     /// revocation markers on the fenced connection even after a positive standing.
-    async fn revoked_at(
+    async fn standing_at(
         &self,
         tx: &mut P::Txn,
         enrollment: &EnrollmentChecks,
         principal: PrincipalId,
         device: DeviceId,
-    ) -> BrokerResult<bool> {
-        if self.shared.enrollment.is_some()
-            && *enrollment
+    ) -> BrokerResult<Standing> {
+        let standing = if self.shared.enrollment.is_some() {
+            *enrollment
                 .get(&(principal, device))
                 .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?
+        } else {
+            Standing::Eligible
+        };
+        if standing == Standing::Inactive
+            || self
+                .shared
+                .journal_revoked(Some(tx), principal, device)
+                .await?
         {
-            return Ok(true);
+            return Ok(Standing::Inactive);
         }
-        self.shared
-            .journal_revoked(Some(tx), principal, device)
-            .await
+        Ok(standing)
     }
 
     /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).
@@ -3041,8 +3080,12 @@ where
             // conservative, and cannot turn an accepted message into a refusal.
             let _ = self.observe_closure(lease, request).await;
         }
-        if let Some((sender, denial)) = exhaustion {
-            self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
+        if let Some((sender, denial)) = exhaustion
+            && let Some(owner) = self.roster.members.get(&sender)
+        {
+            self.shared
+                .hub
+                .send((owner.principal, sender), &Frame::wrap(0, &denial)?);
         }
         self.retention_next = retention_next;
         if closure.is_some() {
@@ -3341,7 +3384,7 @@ where
             && holds(&self.rights_of(entry.principal), rights::READ)
             && !self
                 .shared
-                .is_revoked(caller.principal, caller.device)
+                .caller_revoked(caller)
                 .await?
         {
             member = Some(entry);
@@ -3383,10 +3426,7 @@ where
         if !self.exists()
             || self.policy.confidentiality != rtk_types::Confidentiality::Transparent
             || !self.shared.moderators.contains(&caller.principal)
-            || self
-                .shared
-                .is_revoked(caller.principal, caller.device)
-                .await?
+            || self.shared.caller_revoked(caller).await?
         {
             return Err(BrokerError::not_found());
         }
@@ -3608,8 +3648,9 @@ where
             let lapsed = match holder {
                 None => true,
                 Some(principal) => {
-                    self.revoked_at(txn, enrollment, principal, claim.holder)
+                    self.standing_at(txn, enrollment, principal, claim.holder)
                         .await?
+                        == Standing::Inactive
                 }
             };
             if lapsed {
@@ -3637,9 +3678,10 @@ where
                     let active = match self.roster.members.get(device) {
                         Some(entry) => {
                             self.authorize_claim(entry.principal, now).is_ok()
-                                && !self
-                                    .revoked_at(txn, enrollment, entry.principal, *device)
+                                && self
+                                    .standing_at(txn, enrollment, entry.principal, *device)
                                     .await?
+                                    != Standing::Inactive
                         }
                         None => false,
                     };
@@ -4161,7 +4203,8 @@ where
             if *level == WakeLevel::None {
                 continue;
             }
-            for device in self.roster.devices_of(*principal) {
+            for id in self.roster.devices_of(*principal) {
+                let device = (*principal, id);
                 if self.shared.hub.is_online(device) {
                     continue;
                 }
@@ -4214,19 +4257,6 @@ where
         .await
     }
 
-    /// Whether any other member may readmit a device of `returning`: that principal is the only
-    /// member that holds `invite`, so nobody else could. It is the rule the endpoints apply
-    /// (`rtk_identity::EndpointAdmissionPolicy::stands_in`), over the rights enforced here.
-    fn stands_in(&self, returning: PrincipalId) -> bool {
-        let holders: BTreeSet<PrincipalId> = self
-            .roster
-            .principals()
-            .into_iter()
-            .filter(|principal| holds(&self.rights_of(*principal), rights::INVITE))
-            .collect();
-        holders.iter().eq([&returning])
-    }
-
     /// Keep the caller's request to be taken out of the space until a commit does it (§12.4). It has
     /// `read` the space so far.
     async fn leave(&mut self, caller: &Caller, read: Seq) -> BrokerResult<Accepted> {
@@ -4262,9 +4292,7 @@ where
         Ok(request.is_some_and(|leaving| leaving.joined_at == joined_at))
     }
 
-    /// Whom a restored member device asks for its readmission: the `invite` holders, its own
-    /// principal last; or, where that principal is the only one, its other devices and then
-    /// every other member.
+    /// Other devices whose principals hold `invite`, the caller's own principal last (§4.6).
     fn readmitters(&self, caller: &Caller) -> BrokerResult<crate::wire::Readmitters> {
         self.member(caller)?;
         let others: BTreeSet<PrincipalId> = self
@@ -4274,12 +4302,11 @@ where
             .filter(|(device, _)| **device != caller.device)
             .map(|(_, entry)| entry.principal)
             .collect();
-        let alone = self.stands_in(caller.principal);
         let mut principals: Vec<PrincipalId> = others
             .into_iter()
-            .filter(|principal| alone || holds(&self.rights_of(*principal), rights::INVITE))
+            .filter(|principal| holds(&self.rights_of(*principal), rights::INVITE))
             .collect();
-        principals.sort_by_key(|principal| (alone == (*principal != caller.principal), *principal));
+        principals.sort_by_key(|principal| *principal == caller.principal);
         Ok(crate::wire::Readmitters { principals })
     }
 
@@ -4437,10 +4464,7 @@ where
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
-        let revoked = self
-            .shared
-            .is_revoked(caller.principal, caller.device)
-            .await?;
+        let revoked = self.shared.caller_revoked(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let header = commit.header.statement.clone();
@@ -4500,8 +4524,7 @@ where
         let role_rights = self.rights_at(caller.principal, now);
         let registry = &shared.registry;
         let mut added = BTreeSet::new();
-        // Whether the commit takes `invite`: all but a readmission by a stand-in do.
-        let mut invited = false;
+        let mut readmission = false;
         let mut guests = BTreeMap::new();
         for cert in &commit.adds {
             let statement = &cert.statement;
@@ -4519,19 +4542,20 @@ where
                         .map(|bytes| decode::<Readmission>(&bytes))
                         .transpose()?
                         .is_some_and(|open| open.until > now)
-                        && !self
-                            .revoked_at(
+                        && self
+                            .standing_at(
                                 &mut txn,
                                 &enrollment,
                                 statement.principal,
                                 statement.device,
                             )
                             .await?
+                            == Standing::Eligible
                 }
                 Some(_) => false,
                 None => !replaces,
             };
-            invited |= !replaces || !self.stands_in(statement.principal);
+            readmission |= replaces;
             if !asked
                 || !added.insert(statement.device)
                 || !self.policy.lock_permits(statement.principal)
@@ -4568,8 +4592,8 @@ where
         if !commit.adds.is_empty() {
             // A holder of `admit` alone admits whom it approved: a requester whose offer waits
             // for its Welcome (§12.2, §13.9). Anybody else takes `invite`.
-            if invited
-                && !(holds(&role_rights, rights::ADMIT)
+            if readmission
+                || !(holds(&role_rights, rights::ADMIT)
                     && self.approved(&mut txn, &caller, &commit.adds).await?)
             {
                 authorize(
@@ -4611,7 +4635,7 @@ where
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
             rotation
-                .verify()
+                .verify(caller.principal)
                 .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
             rotated.certificate.verify(&rotation.new_key)?;
         }
@@ -5032,7 +5056,9 @@ where
                 if let Report::Receipt(receipt) = report {
                     let receipts = vec![receipt];
                     let frame = Frame::wrap(0, &Receipts { receipts })?;
-                    self.shared.hub.send(sender, &frame);
+                    if let Some(owner) = self.roster.members.get(&sender) {
+                        self.shared.hub.send((owner.principal, sender), &frame);
+                    }
                 }
             }
         }
@@ -5056,7 +5082,11 @@ where
             .ok_or_else(BrokerError::not_found)?;
         crate::reports::keep(&mut txn, sender, &[denial.clone().into()]).await?;
         txn.commit().await?;
-        self.shared.hub.send(sender, &Frame::wrap(0, &denial)?);
+        if let Some(owner) = self.roster.members.get(&sender) {
+            self.shared
+                .hub
+                .send((owner.principal, sender), &Frame::wrap(0, &denial)?);
+        }
         Ok(())
     }
 
@@ -5768,7 +5798,12 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let now = self.now();
-        request.verify(&caller.key)?;
+        if crate::identity_admission::Vouched::abroad(&shared, caller.org) {
+            // The authenticated home checked its own journal before forwarding.
+            request.verify(&caller.key)?;
+        } else {
+            crate::identity::check_burn_key(&shared, &caller, &request, now).await?;
+        }
         let target = request.statement.target;
         if request.statement.requester != caller.device || target.space != self.space {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
@@ -6313,11 +6348,7 @@ where
             return self.without_exchange(&caller, request, polls, now).await;
         }
         if polls {
-            if self
-                .shared
-                .is_revoked(caller.principal, caller.device)
-                .await?
-            {
+            if self.shared.caller_revoked(&caller).await? {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
             let Some(value) = open.filter(|open| self.exchange_open(open, now)) else {
@@ -6382,9 +6413,8 @@ where
                 JoinPhase::AwaitApproval => {
                     let held = self.rights_of(caller.principal);
                     if self.member(&caller).is_err()
-                        || !holds(&held, rights::ADMIT)
-                            && !holds(&held, rights::INVITE)
-                            && !(value.readmission && self.stands_in(value.requester))
+                        || !holds(&held, rights::INVITE)
+                            && (value.readmission || !holds(&held, rights::ADMIT))
                         || recipient != value.requester
                         || value
                             .approver
@@ -6676,11 +6706,7 @@ where
         if !self.exists() {
             return Err(BrokerError::not_found());
         }
-        if self
-            .shared
-            .is_revoked(caller.principal, caller.device)
-            .await?
-        {
+        if self.shared.caller_revoked(caller).await? {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         let now = self.now();

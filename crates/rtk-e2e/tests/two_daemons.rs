@@ -147,6 +147,7 @@ impl Pair {
             space: Some(self.space),
             link: None,
             note: "it is me".into(),
+            accept_disclosure: false,
             introduction: None,
         };
         // The space takes requests once Alice's daemon has published the key they are sealed to.

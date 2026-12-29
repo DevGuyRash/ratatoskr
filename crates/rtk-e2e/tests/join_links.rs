@@ -325,13 +325,20 @@ async fn a_link_made_by_one_short_command_admits_one_and_is_ended_by_its_id() {
         format!("@{}", file.display())
     };
     let redeem = |daemon: &Daemon| redeem_at(daemon, "url", &url);
-    let joining = rtk(&guest, &["join", &redeem(&guest)]).await;
+    // A person is asked nothing either about a link of their own server.
+    let (status, joining) = guest.cli_human(&["join", &redeem(&guest)]).await;
+    assert!(status.success(), "{joining}");
     let waiting = until("the redeemer reaches the creator", async || {
         let view = rtk(&host, &["link", "get", &link]).await;
         view["join"]["redeemers"].get(0).cloned()
     })
     .await;
-    assert_eq!(waiting["code"], joining["code"], "both sides show one code");
+    let code = waiting["code"].as_str().unwrap();
+    assert!(
+        joining.contains(code),
+        "both sides show one code: {joining}"
+    );
+    assert!(!joining.contains("partner link"), "{joining}");
     confirm(&host, &key, people[0], &waiting).await;
     until("the guest is in the space", async || {
         let found = guest

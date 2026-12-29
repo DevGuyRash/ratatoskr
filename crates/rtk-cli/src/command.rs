@@ -569,6 +569,10 @@ pub struct LinkCreateArgs {
 /// a request body.
 #[derive(Args, Debug)]
 pub struct JoinLinkArgs {
+    /// Agree to what a link of another organization's server tells both servers, without being asked.
+    /// With --json such a link needs this. A link of your own server never does.
+    #[arg(long)]
+    pub accept_disclosure: bool,
     /// The join link's whole URL, with its fragment; `@FILE` reads it.
     #[arg(conflicts_with = "args")]
     pub url: Option<String>,
@@ -1571,6 +1575,12 @@ pub enum BackupCommand {
         /// this device knows none, alone. The answer says which.
         #[arg(long)]
         passphrase_file: Option<PathBuf>,
+        /// Also replace the authority's backup (960 KiB via OPAQUE). The host can test guesses offline.
+        #[arg(long, requires = "passphrase_file")]
+        at_authority: bool,
+        /// Add a FIDO2 passkey with PIN and hmac-secret. Carry this new credential file with the backup.
+        #[arg(long)]
+        passkey: Option<PathBuf>,
         /// How long the backup stays readable.
         #[arg(long, default_value = "365d")]
         expire: String,
@@ -1580,8 +1590,14 @@ pub enum BackupCommand {
     },
     /// Restore a backup of this principal. Its spaces are rejoined, never restored.
     Restore {
-        #[arg(long)]
-        backup: PathBuf,
+        #[arg(long, required_unless_present = "at_authority")]
+        backup: Option<PathBuf>,
+        /// Fetch the backup from the organization's OPAQUE authority.
+        #[arg(long, conflicts_with = "backup", requires = "passphrase_file")]
+        at_authority: bool,
+        /// The credential file created with --passkey. Plug in the same security key.
+        #[arg(long, conflicts_with_all=["key_file","passphrase_file"])]
+        passkey: Option<PathBuf>,
         /// The file with the backup's key that `rtkd recovery open-backup` wrote.
         #[arg(long)]
         key_file: Option<PathBuf>,
@@ -1603,6 +1619,15 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
         read_secret_value_with_capacity(Some(path), None)
             .map(|bytes| stage(crate::transfer::Source::Bytes(bytes)))
     };
+    let authenticator = |path: &std::path::Path, create| {
+        use rtk_types::HasOutcome;
+        let key = rtkd_core::recovery_key::backup_passkey(path, create).map_err(|e| {
+            SurfaceError::BackupPasskey(e.outcome(), e.context().unwrap_or_default().to_owned())
+        })?;
+        Ok::<_, SurfaceError>(stage(crate::transfer::Source::Bytes(
+            zeroize::Zeroizing::new(key.expose_secret().to_vec()),
+        )))
+    };
     let encode = |operation, request: Value, uploads, output| {
         let mut invocation = Invocation::new(
             operation,
@@ -1618,6 +1643,8 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
             space,
             with_history,
             passphrase_file,
+            passkey,
+            at_authority,
             expire,
             output_dir,
         } => {
@@ -1627,7 +1654,12 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                 .map(|text| serde_json::from_value(Value::String(text.trim().to_owned())))
                 .transpose()
                 .map_err(|_| SurfaceError::Malformed)?;
+            let prf = passkey
+                .as_deref()
+                .map(|p| authenticator(p, true))
+                .transpose()?;
             let request = BackupCreateRequest {
+                at_authority,
                 space,
                 history: if with_history {
                     BackupHistory::Recent
@@ -1635,28 +1667,33 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     BackupHistory::None
                 },
                 recovery_key,
+                prf: prf.as_ref().map(|u| u.id),
                 passphrase: passphrase.as_ref().map(|upload| upload.id),
                 expires: rtk_env::SystemClock.now().saturating_add(lifetime),
             };
             encode(
                 OperationId::BackupCreate,
                 serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
-                passphrase.into_iter().collect(),
+                passphrase.into_iter().chain(prf).collect(),
                 Some(output_dir),
             )
         }
         BackupCommand::Restore {
             backup,
+            at_authority: _,
             key_file,
             passphrase_file,
+            passkey,
         } => {
             // `create` writes into a new directory, so that directory names its file too.
-            let backup = if backup.is_dir() {
-                backup.join("000001.rtk")
-            } else {
-                backup
-            };
-            let backup = stage(crate::transfer::Source::File(backup));
+            let backup = backup.map(|path| {
+                let file = if path.is_dir() {
+                    path.join("000001.rtk")
+                } else {
+                    path
+                };
+                stage(crate::transfer::Source::File(file))
+            });
             let (key, upload) = match (key_file, passphrase_file) {
                 (Some(path), None) => {
                     let upload = private(&path)?;
@@ -1666,17 +1703,21 @@ fn backup_invocation(command: BackupCommand) -> Result<Invocation, SurfaceError>
                     let upload = private(&path)?;
                     (BackupKey::Passphrase { upload: upload.id }, upload)
                 }
-                (None, None) => return Err(SurfaceError::NoBackupKey),
+                (None, None) => {
+                    let upload =
+                        authenticator(passkey.as_deref().ok_or(SurfaceError::NoBackupKey)?, false)?;
+                    (BackupKey::Passkey { upload: upload.id }, upload)
+                }
                 _ => return Err(SurfaceError::Malformed),
             };
             let request = BackupRestoreRequest {
-                backup: backup.id,
+                backup: backup.as_ref().map(|u| u.id),
                 key,
             };
             encode(
                 OperationId::BackupRestore,
                 serde_json::to_value(request).map_err(|_| SurfaceError::Malformed)?,
-                vec![backup, upload],
+                backup.into_iter().chain([upload]).collect(),
                 None,
             )
         }
@@ -2531,6 +2572,25 @@ fn redeemed_link(
     Ok((link, uploads))
 }
 
+/// Say in `invocation`, a `join`, that the caller agreed to the notice about a partner's link.
+fn accept_disclosure(invocation: &mut Invocation) -> bool {
+    let Ok(mut join) = serde_json::from_slice::<JoinRequest>(&invocation.arguments) else {
+        return false;
+    };
+    join.accept_disclosure = true;
+    serde_json::to_vec(&join)
+        .map(|arguments| invocation.arguments = arguments)
+        .is_ok()
+}
+
+fn confirm_join() -> bool {
+    use std::io::BufRead;
+    eprintln!("Send the join request? Type yes to continue.");
+    let mut answer = String::new();
+    io::stdin().lock().take(16).read_line(&mut answer).is_ok()
+        && answer.trim().eq_ignore_ascii_case("yes")
+}
+
 /// `rtk join <URL>` (§13.5).
 fn join_link_invocation(
     url: &str,
@@ -2541,6 +2601,7 @@ fn join_link_invocation(
         space: None,
         link: Some(link),
         note: String::new(),
+        accept_disclosure: false,
         introduction: None,
     };
     let mut invocation = Invocation::new(
@@ -3495,6 +3556,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
                 JoinLinkArgs {
                     url: Some(url),
                     passphrase_file,
+                    ..
                 },
             ..
         } => join_link_invocation(&url, passphrase_file.as_deref()).map(Some),
@@ -4246,6 +4308,12 @@ async fn warn_expiring(client: &SurfaceClient) {
             other.org, other.remedy
         );
     }
+    for waiting in result.unpublished {
+        eprintln!(
+            "The space {} ({}) is not published ({}), so what you write there stays on this device: {}.",
+            waiting.name, waiting.space, waiting.outcome, waiting.remedy
+        );
+    }
     if let Some(refused) = result.partners_refused {
         eprintln!(
             "The installed list of partner organizations does not count ({}), so nobody of another organization is trusted: {}.",
@@ -4258,7 +4326,8 @@ async fn warn_expiring(client: &SurfaceClient) {
         .filter(|partner| partner.contradicted)
     {
         eprintln!(
-            "The key-transparency log of the partner organization {} contradicted itself. Nobody of it is admitted any more: speak with its operator.",
+            "Partner {} ({}) signed conflicting key histories. Affected spaces have stopped. Keep working in your other spaces and contact your administrator to compare the signed checkpoints with the partner before trusting it again.",
+            partner.domain.as_deref().unwrap_or("no domain"),
             partner.org
         );
     }
@@ -4956,6 +5025,7 @@ where
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
     };
+    let agreed = matches!(&cli.command, Command::Join { link, .. } if link.accept_disclosure);
     let mut invocation = match invocation(cli.command) {
         Ok(Some(invocation)) => invocation,
         Ok(None) => return 0,
@@ -4970,6 +5040,11 @@ where
         }
     };
     let operation = invocation.operation;
+    if agreed && !accept_disclosure(&mut invocation) {
+        let value = reported(operation, Outcome::Malformed, Some("join arguments"));
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     let installed = match cli.service.as_deref().map(installed_service).transpose() {
         Ok(installed) => installed,
         Err(error) => {
@@ -5292,6 +5367,13 @@ where
         _ => 1,
     };
     let call_timeout = Duration::from_secs(cli.timeout_seconds.max(least));
+    if let Some(warning) = invocation
+        .invited
+        .as_ref()
+        .and_then(crate::invite_link::Told::warning)
+    {
+        eprintln!("{warning}");
+    }
     // A passphrase or pasted content reaches the daemon as a private transfer, never as a
     // command-line or JSON value, and is removed again once the call has been answered.
     for (index, upload) in invocation.uploads.iter().enumerate() {
@@ -5382,6 +5464,34 @@ where
                 invocation.arguments = encoded;
                 continue;
             }
+        }
+        // Only the daemon knows whose link it is. It has sent nothing yet (§18.7).
+        if operation == OperationId::Join
+            && let Ok(body) = &result
+            && let Ok(value) = serde_json::from_slice::<Value>(body)
+            && value["reply"]["reason"] == rtk_sdk::GUEST_ROUTE
+        {
+            if !cli.json {
+                eprintln!("{}", rtk_sdk::GUEST_ROUTE);
+                let answer = tokio::task::spawn_blocking(confirm_join);
+                match await_with_daemon_shutdown(&mut stop, &mut lease, answer).await {
+                    Ok(Ok(true)) if accept_disclosure(&mut invocation) => continue,
+                    Ok(_) => {}
+                    Err(()) => {
+                        for upload in &invocation.uploads {
+                            let wait = Duration::from_secs(1);
+                            crate::transfer::discard(&client, upload.id, wait).await;
+                        }
+                        return 130;
+                    }
+                }
+            }
+            let reason = format!(
+                "{} To agree, run rtk join again with --accept-disclosure.",
+                rtk_sdk::GUEST_ROUTE
+            );
+            let value = reported(operation, Outcome::CeremonyRequired, Some(&reason));
+            break Ok(vec![value.to_string().into_bytes()]);
         }
         break result.map(|body| vec![body]);
     };

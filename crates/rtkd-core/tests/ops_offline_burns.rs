@@ -173,7 +173,10 @@ impl Away {
     }
     /// The second member's daemon loses its connection for good.
     async fn leave(&self) {
-        self.f.members[1]
+        self.disconnect(1).await;
+    }
+    async fn disconnect(&self, member: usize) {
+        self.f.members[member]
             .sequencer()
             .await
             .unwrap()
@@ -468,6 +471,7 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
     let shown = api::completed(member.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
     let why = shown.agents_held.expect("its agents are held");
     assert!(why.contains("never read something"), "{why}");
+    assert!(why.contains("a member who may invite"), "{why}");
     member.close().await;
     // The ceiling is proof that a copy may no longer be handed over.
     let asked = away
@@ -486,6 +490,75 @@ async fn a_role_change_past_the_ceiling_is_missed_openly() {
         );
     }
     client.close().await;
+    owner.close().await;
+    away.f.close().await;
+}
+
+/// PRD §4.6 step 4: only a member with `invite` lets a device in again. Where the one person who may
+/// invite missed the change, nobody will come, so what they read says that and what helps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_only_inviter_reads_that_nobody_can_let_them_in_again() {
+    let away = Away::new().await;
+    let space = away.f.space;
+    let owner = api::Api::start(away.f.dirs[0].path(), away.f.members[0].clone()).await;
+    let member = api::Api::start(away.f.dirs[1].path(), away.f.members[1].clone()).await;
+    let principal = away.f.members[1].principal();
+    let role = |name: &str, right: &str| RoleWriteRequest {
+        space,
+        role: name.into(),
+        if_generation: rtk_types::Generation(0),
+        rights: vec![rtk_policy::Right::new(right).unwrap()],
+        constraints: Vec::new(),
+        holders: vec![principal],
+        parents: Vec::new(),
+        expires: None,
+        reason: "while the other is away".into(),
+        stop: Vec::new(),
+    };
+    owner
+        .call::<ops::RoleCreate>(&role("maker", "role:create"))
+        .await;
+    until(async || {
+        let held = away.endpoint(1).authority_view(space, principal).await;
+        held.is_ok_and(|held| held.rights.iter().any(|r| r.as_str() == "role:create"))
+    })
+    .await;
+    away.ceiling(&owner, 20, 0..2).await;
+    let alone = async |at: usize| {
+        let info = away.endpoint(at).space_info(space).await.unwrap();
+        info.only_inviter
+    };
+    assert!(alone(0).await && !alone(1).await);
+    away.disconnect(0).await;
+    member
+        .call::<ops::RoleCreate>(&role("unheard", "send"))
+        .await;
+    until(async || {
+        let read = RoleRequest {
+            space,
+            role: "unheard".into(),
+        };
+        let read = member.call::<ops::RoleGet>(&read).await;
+        matches!(read.reply, Reply::Completed { .. })
+    })
+    .await;
+    tokio::time::sleep(std::time::Duration::from_secs(25)).await;
+    let client = away.connect(0).await;
+    let held = async || {
+        let shown = owner.call::<ops::SpaceGet>(&SpaceRequest { space }).await;
+        api::completed(shown).agents_held
+    };
+    until(async || held().await.is_some()).await;
+    let why = held().await.unwrap();
+    for said in [
+        "nobody can let this device in again",
+        "`rtk space recover`",
+        "a second member `invite`",
+    ] {
+        assert!(why.contains(said), "{why}");
+    }
+    client.close().await;
+    member.close().await;
     owner.close().await;
     away.f.close().await;
 }

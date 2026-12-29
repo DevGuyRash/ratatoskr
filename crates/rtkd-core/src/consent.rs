@@ -415,12 +415,11 @@ async fn sign_shown(
     let set = endpoint.controller_set().await.map_err(domain)?;
     let reset = matches!(body, ControllerStatementBody::ConsentReset { .. });
     // Whoever calls an installed service holds the same credential as its agents (§17.5).
-    let mut keys = if runtime.is_installed() {
+    let keys = if runtime.is_installed() {
         Vec::new()
     } else {
-        crate::second_device::held(runtime)?
+        crate::second_device::held_in(runtime, &set)?
     };
-    keys.retain(|key| set.keys().contains(&crate::second_device::material(key)));
     let immediate = rtk_identity::effective_without_window(&set, &body, keys.len());
     let here = immediate
         || (keys.len() == 1

@@ -3530,6 +3530,7 @@ async fn delayed_acceptance_uses_the_device_set_at_its_sequenced_time() {
         )
         .unwrap(),
         signer: key.verifying_key(),
+        signed_after: None,
     });
     team.alice
         .endpoint
@@ -3983,6 +3984,7 @@ async fn what_a_former_member_did_counts_for_who_reads_it_late() {
         )
         .unwrap(),
         signer: key.verifying_key(),
+        signed_after: None,
     });
     let carol = &team.carol.endpoint;
     carol.record_principal(facts).await.unwrap();
