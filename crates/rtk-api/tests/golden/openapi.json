@@ -30825,6 +30825,13 @@
             "description": "The tool's stdout and stderr as one stream, with the value and its common encodings\nreplaced by the handle, decoded as UTF-8 with replacement characters.",
             "type": "string"
           },
+          "refusals": {
+            "description": "Why requests of the tool for the secret were refused before they became a use, each reason\nonce. The run completed because another request was admitted; empty when none was refused.",
+            "items": {
+              "$ref": "#/components/schemas/Outcome"
+            },
+            "type": "array"
+          },
           "request": {
             "$ref": "#/components/schemas/RequestId"
           }
@@ -69249,7 +69256,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.run/5"
+                          "const": "cli.json.run/6"
                         }
                       }
                     }
@@ -69274,7 +69281,7 @@
         },
         "summary": "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.run/5",
+        "x-rtk-json-capability": "cli.json.run/6",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",

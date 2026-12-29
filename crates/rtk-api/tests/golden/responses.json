@@ -9871,11 +9871,14 @@
         "enforcement": "X1",
         "exit": 0,
         "output": "",
+        "refusals": [
+          "secret-use-denied"
+        ],
         "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
       },
       "status": "completed"
     },
-    "schema": "cli.json.run/5"
+    "schema": "cli.json.run/6"
   },
   "secret.forward": {
     "operation": "secret.forward",

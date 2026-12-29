@@ -3656,7 +3656,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.run/5:request",
+      "$id": "urn:ratatoskr:cli.json.run/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Launch a scoped agent with per-process handle mounts; never inline credentials.",

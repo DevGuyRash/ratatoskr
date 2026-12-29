@@ -1291,9 +1291,9 @@
   },
   "run": {
     "outcomes": "d14d8abf0b3f5338e6240edbfd793428e1b11bf271dd3a60883f2badd31b5a2f",
-    "request": "4e8cb759141fb61940e91f7a73bc8f77186e2b8fc39166f4c5d3e3a34be53610",
-    "response": "e76cefe0e1936e3b06c59ed3750dff1656305bb0b54435178c6760c0821d67bf",
-    "schema": "cli.json.run/5"
+    "request": "3354596cf47caccd0ccd7f137dccfc266d8b84a2e48da60cc583db66e5352b54",
+    "response": "e0750a415f3fb3a7ed5ff8d635b32124a1f6eef49498ccc9babe3c54e3ff5a5e",
+    "schema": "cli.json.run/6"
   },
   "safety.apply": {
     "outcomes": "b31c89ba687921857cb141a99ac82407937e3a844326f2057e450ae283508814",
