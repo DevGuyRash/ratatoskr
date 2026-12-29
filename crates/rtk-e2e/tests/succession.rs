@@ -383,7 +383,12 @@ fn unanswered_removal_at_the_inspected_tip_survives_once() {
 
 #[test]
 fn old_anchors_and_renewed_agreements() {
-    run_journey(long_tail);
+    run_journey(|| long_tail(false));
+}
+
+#[test]
+fn a_subscription_comparison_and_erasure_update_may_follow_the_anchor() {
+    run_journey(|| long_tail(true));
 }
 
 #[test]
@@ -972,7 +977,7 @@ async fn agree_to_roster(
 
 /// The endpoint can check intact signed history on both sides of the
 /// in-memory sender-chain cache boundary (§§7.7, 9.1, 18.4).
-async fn long_tail() {
+async fn long_tail(controls: bool) {
     let world = World::new().await;
     let broker = world.start(world.env.seed, None).await.unwrap();
     let a = Seat::new(&world.env, &world.pki, &broker, 9290).await;
@@ -994,6 +999,74 @@ async fn long_tail() {
     let agreed = a.say(space, "last common message").await;
     b.sees(space, agreed, &["last common message"]).await;
     b.client.stop().await.unwrap();
+    if controls {
+        let before = owner.space_info(space).await.unwrap();
+        let subscription = owner
+            .set_subscription(space, before.main_thread, true)
+            .await
+            .unwrap();
+        a.client
+            .wait_accepted(subscription, sdk::WAIT)
+            .await
+            .unwrap();
+        owner
+            .apply_kt_checkpoint(a.member.facts.kt[0].checkpoint.clone(), Vec::new())
+            .await
+            .unwrap();
+        let comparison = owner.send_checkpoint(space).await.unwrap();
+        a.client.wait_accepted(comparison, sdk::WAIT).await.unwrap();
+        let discard = a.say(space, "temporary").await;
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().cursor == discard
+        })
+        .await;
+        let target = owner
+            .history(space)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.message.seq == discard)
+            .unwrap()
+            .message;
+        a.client
+            .burn(owner.request_burn(target).await.unwrap())
+            .await
+            .unwrap();
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().epoch == before.epoch + 1
+        })
+        .await;
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let offer = rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                checked_at: world.pki.now(),
+                epoch: before.epoch + 1,
+                generations: Default::default(),
+                proposal,
+            },
+            &signer(&SECOND),
+        )
+        .unwrap();
+        let reports = vec![
+            owner.succession_history(offer.clone()).await.unwrap(),
+            b.member
+                .endpoint
+                .succession_history(offer.clone())
+                .await
+                .unwrap(),
+        ];
+        for e in [owner, &b.member.endpoint] {
+            let (plan, review) = e
+                .appoint_fresh(offer.clone(), reports.clone(), None)
+                .await
+                .unwrap();
+            assert_eq!(plan.statement.anchor.seq, agreed);
+            assert!(review.is_err());
+        }
+        a.client.close().await;
+        broker.shutdown().await;
+        return;
+    }
     for count in 1..=256 {
         let seq = a.say(space, "after the checkpoint").await;
         if count < 255 {
