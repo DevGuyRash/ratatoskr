@@ -2260,6 +2260,18 @@ async fn egress() {
         r.explain(id).await.registration.unwrap().deliveries.len() == 1
     })
     .await;
+    awaited("the author sees where the message went", || async {
+        let read = completed(
+            r.bob
+                .call::<ops::MessageRead>(&MessageRequest { message: sent })
+                .await
+                .reply,
+        );
+        let disclosures = &serde_json::to_value(read).unwrap()["disclosures"];
+        disclosures.to_string().contains(&id.to_string())
+            && disclosures.to_string().contains("acknowledged")
+    })
+    .await;
     assert!(
         !r.explain(id)
             .await
