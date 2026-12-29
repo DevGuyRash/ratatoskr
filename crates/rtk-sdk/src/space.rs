@@ -2787,7 +2787,9 @@ pub(crate) fn plan_space(
     kind: SpaceKind,
     auditor: Option<PrincipalId>,
 ) -> Result<ProposedSpace> {
-    plan_edited_space(ctx, template, kind, auditor, None)
+    let plan = plan_edited_space(ctx, template, kind, auditor, None)?;
+    plan.policy.envelope()?.validate_audit_floor(auditor)?;
+    Ok(plan)
 }
 
 /// Verify the unedited document. All creator constraints and derived policy

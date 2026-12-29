@@ -179,6 +179,7 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         return Err(Outcome::Malformed.into());
     }
     let envelope = policy.envelope()?;
+    envelope.validate_audit_floor(policy.auditor)?;
     if let Some(options) = &policy.retention_options {
         let example = options.allowed_triggers.iter().map(|kind| match kind {
             TriggerKind::ViewOnce => BurnTrigger::ViewOnce,

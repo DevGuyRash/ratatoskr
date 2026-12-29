@@ -77,6 +77,15 @@ impl Envelope {
         })
     }
 
+    /// A prospective auditor can be named before joining, but the evidence
+    /// floor must already be in force when the space is created (§8.9).
+    pub fn validate_audit_floor(&self, auditor: Option<PrincipalId>) -> Result<(), Error> {
+        if auditor.is_some() && self.retention.floor() == DurationMs::ZERO {
+            return Err(Error::Invalid("content audit needs a retention floor"));
+        }
+        Ok(())
+    }
+
     /// Validate every trigger the policy permits, even when it is not the default.
     pub fn validate_allowed(&self, allowed: &BurnClass) -> Result<(), Error> {
         validate_triggers(allowed)?;
@@ -148,10 +157,7 @@ impl RetentionDisclosure {
         {
             return Err(Error::Invalid("auditor is not a space member"));
         }
-        if self.auditor.is_some() && self.envelope.retention.floor() == DurationMs::ZERO {
-            return Err(Error::Invalid("content audit needs a retention floor"));
-        }
-        Ok(())
+        self.envelope.validate_audit_floor(self.auditor)
     }
 }
 
