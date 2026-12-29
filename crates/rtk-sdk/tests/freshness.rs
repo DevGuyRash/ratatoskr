@@ -833,3 +833,122 @@ async fn a_shorter_feed_applied_directly_reports_the_loss_before_native_replay()
     );
     client.close().await;
 }
+
+/// A person's own space on `broker`, with the messages in it accepted.
+async fn written(
+    pki: &common::Pki,
+    broker: &common::SqliteBroker,
+    member: &Member,
+    texts: &[&str],
+) -> (
+    rtk_sdk::BrokerClient,
+    rtk_types::SpaceId,
+    rtk_types::ThreadId,
+    Vec<rtk_types::Seq>,
+) {
+    let endpoint = &member.endpoint;
+    let client = rtk_sdk::BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(common::WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let mut seqs = Vec::new();
+    for text in texts {
+        let id = endpoint
+            .send_text(space, thread, (*text).into())
+            .await
+            .unwrap();
+        seqs.push(client.wait_accepted(id, common::WAIT).await.unwrap());
+    }
+    (client, space, thread, seqs)
+}
+
+/// The person takes the loss of `space`; the text shown.
+async fn takes_loss(member: &Member, space: rtk_types::SpaceId) -> String {
+    let endpoint = &member.endpoint;
+    let proposal = endpoint
+        .propose_acknowledgment(rtk_sdk::Acknowledge::Regression(Some(space)))
+        .await
+        .unwrap();
+    let shown = endpoint.proposal(proposal).await.unwrap().text;
+    endpoint
+        .confirm_recovery(proposal, common::confirmed(member, proposal).await)
+        .await
+        .unwrap();
+    shown
+}
+
+/// §19: a device that knows only the signed length compares it before it sends anything, also when
+/// it has not read the burns again yet.
+#[tokio::test]
+async fn the_signed_length_holds_a_send_before_the_next_burn_sync() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3522, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let (client, space, thread, seqs) = written(&pki, &broker, &member, &["kept"]).await;
+    let held = rtk_types::Seq(seqs[0].0 + 1);
+    offer_head(&broker, space, held, pki.now(), Journal::Intact);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+    let id = endpoint
+        .send_text(space, thread, "waits".into())
+        .await
+        .unwrap();
+    let client = rtk_sdk::BrokerClient::start(endpoint.clone(), broker.connector());
+    common::eventually(endpoint, || async { client.regressed() }).await;
+    assert_eq!(
+        endpoint.outbox_status(id).await.unwrap(),
+        rtk_sdk::OutboxStatus::Queued
+    );
+    assert_eq!(
+        endpoint.trouble(space).await.unwrap().regressions,
+        [(
+            rtk_sdk::Regression {
+                space: Some(space),
+                held: held.0,
+                broker: seqs[0].0,
+            },
+            None
+        )]
+    );
+    client.close().await;
+}
+
+/// §19: the first report names everything the device knows of, so the shorter signed list that
+/// comes later says nothing new, and a loss the person took is not asked about again.
+#[tokio::test]
+async fn a_loss_the_person_took_is_not_asked_about_again() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3523, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let (client, space, _, seqs) = written(&pki, &broker, &member, &["one", "two"]).await;
+    let signed = rtk_types::Seq(seqs[1].0 + 1);
+    offer_head(&broker, space, signed, pki.now(), Journal::Intact);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+    broker.end_record(space, Some(seqs[0]));
+    let client = rtk_sdk::BrokerClient::start(endpoint.clone(), broker.connector());
+    common::eventually(endpoint, || async { client.regressed() }).await;
+    let shown = takes_loss(&member, space).await;
+    assert!(
+        shown.contains(&format!("up to sequence {}", signed.0)),
+        "{shown}"
+    );
+    // §19: what the acknowledgment means for reading, too.
+    assert!(
+        shown.contains("new messages of others are not shown there"),
+        "{shown}"
+    );
+    assert!(!endpoint.broker_regressed());
+    offer_head(&broker, space, seqs[0], pki.now(), Journal::Intact);
+    client.synchronize_burns().await.unwrap();
+    client.close().await;
+    let trouble = endpoint.trouble(space).await.unwrap();
+    assert!(!endpoint.broker_regressed(), "{trouble:?}");
+    assert!(trouble.regressions[0].1.is_some());
+}
+

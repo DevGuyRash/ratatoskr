@@ -242,6 +242,14 @@ pub(crate) fn settle(
     Ok(Ok(()))
 }
 
+/// How long the broker last signed the log of `space` to be, as far as this device keeps it.
+pub(crate) fn signed_length(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<Seq> {
+    Ok(tx
+        .get::<rtk_retention::feed::BurnFeed>(kind::BURN_FEED, space.as_bytes())?
+        .and_then(|feed| feed.confirmed_head().map(|head| head.through))
+        .unwrap_or_default())
+}
+
 /// Commit a verified authority replay even when the ordinary message log is
 /// shorter (§19). Save its loss in the same transaction as the feed cursor.
 pub(crate) fn finish(

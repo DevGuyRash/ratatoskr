@@ -2292,17 +2292,25 @@ async fn resume<T: FrameTransport>(
                 }
                 let lost = crate::contradiction::lost_from(ctx.tx, record.space)?;
                 let after = read_from(record.cursor, record.joined_at, lost);
+                let partner = crate::sequencer::partner(ctx.tx, record.space)?.is_some();
+                // A signed list of deletions can say how long the log is before the messages come.
+                // Every end this read finds has to reach as far, before anything is sent.
+                let held = match partner {
+                    true => record.cursor,
+                    false => record
+                        .cursor
+                        .max(crate::burn_sync::signed_length(ctx.tx, record.space)?),
+                };
                 // All that is asked together gets one answer, which would hide that a partner's broker
                 // refused its space (§18.1).
-                let alone = again.contains(&record.space)
-                    || crate::sequencer::partner(ctx.tx, record.space)?.is_some();
+                let alone = again.contains(&record.space) || partner;
                 cursors.push((
                     Cursor {
                         space: record.space,
                         after,
                     },
                     (
-                        record.cursor,
+                        held,
                         record.joined_at,
                         crate::transmission::generation(ctx.tx, record.space)?,
                     ),
