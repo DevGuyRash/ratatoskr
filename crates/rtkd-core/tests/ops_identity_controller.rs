@@ -4691,6 +4691,63 @@ async fn run_reissue(case: Reissue) {
     };
     let reissued = api::completed(a.call::<ops::Enroll>(&request).await);
     let proposal = reissued.proposal.unwrap();
+    if matches!(case, Reissue::Open) {
+        daemon.declare_separated().await;
+        let ack: EnrollRequest = serde_json::from_value(serde_json::json!({
+            "new_device": false, "display_name": "untrusted caller text",
+            "link": {"step": "acknowledge-reissue", "principal": previous, "event": proposal}
+        }))
+        .unwrap();
+        let decision = proposed(a.call::<ops::Enroll>(&ack).await, Outcome::CeremonyRequired);
+        assert_ne!(decision, proposal);
+        let endpoint = daemon.runtime.endpoint();
+        let rendered = endpoint.proposal(decision).await.unwrap();
+        assert_eq!(
+            rendered.proposal.class,
+            rtk_proto::CeremonyClass::AcknowledgeReissue
+        );
+        assert!(
+            rendered
+                .text
+                .contains("There is no cryptographic continuity.")
+        );
+        assert!(rendered.text.contains(&previous.to_string()));
+        assert!(!rendered.text.contains("untrusted caller text"));
+
+        let signed = confirmation(&a, endpoint, &daemon.device, decision).await;
+        let mut shell = signed.decode().unwrap().statement;
+        shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+        reported(
+            a.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(
+                    Rce::new(&Signed::sign(shell, &daemon.device).unwrap()).unwrap(),
+                ),
+                proposal: decision,
+            })
+            .await,
+            Outcome::SeparationRequired,
+        );
+        assert_eq!(
+            proposed(a.call::<ops::Enroll>(&ack).await, Outcome::CeremonyRequired),
+            decision
+        );
+        in_force(
+            a.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(signed),
+                proposal: decision,
+            })
+            .await,
+        );
+        assert!(endpoint.proposal(decision).await.is_err());
+        let seen = api::completed(a.call::<ops::Enroll>(&ack).await);
+        assert!(seen.note.unwrap().contains("acknowledged"));
+        assert!(matches!(
+            endpoint.identity_events(previous).await.unwrap().recoveries[0].state,
+            rtk_identity::RecoveryState::WindowOpen { .. }
+        ));
+    }
     let grant = reissued.ticket.unwrap().decode().unwrap();
     let principal = grant.ticket.principal.unwrap();
     let (reserved_for, signed) = daemon
