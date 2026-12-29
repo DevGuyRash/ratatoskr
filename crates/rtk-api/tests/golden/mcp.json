@@ -8023,6 +8023,17 @@
           "additionalProperties": false,
           "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
           "properties": {
+            "expires_after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DurationMs"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Instead of `expires_at`: how long the file lasts once the message is accepted (§7.9)."
+            },
             "expires_at": {
               "anyOf": [
                 {
@@ -8632,7 +8643,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.send/11:request",
+      "$id": "urn:ratatoskr:cli.json.message.send/13:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send prose with sealed references. The endpoint creates franking/effect keys, never the surface.",
@@ -15192,6 +15203,17 @@
           "additionalProperties": false,
           "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
           "properties": {
+            "expires_after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DurationMs"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Instead of `expires_at`: how long the file lasts once the message is accepted (§7.9)."
+            },
             "expires_at": {
               "anyOf": [
                 {
@@ -18217,7 +18239,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/18:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/20:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -23471,6 +23493,17 @@
           "additionalProperties": false,
           "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
           "properties": {
+            "expires_after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DurationMs"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Instead of `expires_at`: how long the file lasts once the message is accepted (§7.9)."
+            },
             "expires_at": {
               "anyOf": [
                 {
@@ -23565,6 +23598,12 @@
             }
           ]
         },
+        "DurationMs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "HeaderDigest": {
           "pattern": "^header:[a-z2-7]{51}[aq]$",
           "type": "string"
@@ -23656,7 +23695,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.paste/9:request",
+      "$id": "urn:ratatoskr:cli.json.paste/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "An authenticated paste built from a transient space and snapshot link.",
@@ -32709,7 +32748,7 @@
   },
   {
     "name": "report",
-    "description": "Create a franked report for the named moderator.",
+    "description": "Report to the named moderator. This reveals all file keys, even for expired files. Shared keys can open other copies.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {
@@ -33010,7 +33049,7 @@
   },
   {
     "name": "report_preserve",
-    "description": "Keep a copy of a message that only the space's moderator can open, so that it can be reported after it burns.",
+    "description": "Keep a copy of a message that only the space's moderator can open, so that it can be reported after it burns. Includes every file key, even for expired files.",
     "inputSchema": {
       "$defs": {
         "HeaderDigest": {

@@ -1069,7 +1069,7 @@
         "description": "Attachment metadata; content is read by message reference and index.",
         "properties": {
           "erased": {
-            "description": "This endpoint has erased the key. No assertion about any other copy.",
+            "description": "This use has ended. The authenticated body can still supply the key for a report.",
             "type": "boolean"
           },
           "expires_at": {
@@ -1113,6 +1113,17 @@
         "additionalProperties": false,
         "description": "Plaintext attachment for endpoint encryption. The caller reads files and uploads bytes.",
         "properties": {
+          "expires_after": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DurationMs"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Instead of `expires_at`: how long the file lasts once the message is accepted (§7.9)."
+          },
           "expires_at": {
             "anyOf": [
               {
@@ -61561,7 +61572,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.message.send/11"
+                          "const": "cli.json.message.send/13"
                         }
                       }
                     }
@@ -61586,7 +61597,7 @@
         },
         "summary": "Send prose. Save idempotency_key before sending and reuse it with identical arguments on retry. For reply_to supply the full message reference. Broker acceptance alone says nothing about receipt.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.message.send/11",
+        "x-rtk-json-capability": "cli.json.message.send/13",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -63232,7 +63243,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.paste/9"
+                          "const": "cli.json.paste/10"
                         }
                       }
                     }
@@ -63257,7 +63268,7 @@
         },
         "summary": "Create an authenticated transient-space paste; anonymous pastes do not exist.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.paste/9",
+        "x-rtk-json-capability": "cli.json.paste/10",
         "x-rtk-outcome-families": [
           "bound-violated",
           "burn-conflicts-retention-floor",
@@ -63384,7 +63395,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.preflight/18"
+                          "const": "cli.json.preflight/20"
                         }
                       }
                     }
@@ -63409,7 +63420,7 @@
         },
         "summary": "Evaluate a proposed action on a named snapshot without consuming state.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.preflight/18",
+        "x-rtk-json-capability": "cli.json.preflight/20",
         "x-rtk-outcome-families": [
           "bound-violated",
           "budget-denied",
@@ -65189,7 +65200,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Create a franked report for the named moderator.",
+        "summary": "Report to the named moderator. This reveals all file keys, even for expired files. Shared keys can open other copies.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.report/5",
         "x-rtk-outcome-families": [
@@ -65823,7 +65834,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Keep a copy of a message that only the space's moderator can open, so that it can be reported after it burns.",
+        "summary": "Keep a copy of a message that only the space's moderator can open, so that it can be reported after it burns. Includes every file key, even for expired files.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.report.preserve/1",
         "x-rtk-outcome-families": [
