@@ -610,6 +610,7 @@ impl Endpoint {
             if !record.policy.rights.contains_key(&principal) {
                 return Err(Outcome::NotFound.into());
             }
+            rtk_env::failpoint!("endpoint.authority_snapshot")?;
             let decision = match action {
                 Some(action) => {
                     let decision = decide(
