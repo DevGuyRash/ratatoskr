@@ -2071,7 +2071,12 @@ async fn still_a_member() {
     let daemon = Daemon::start(&base).await;
     let (space, bridge) = (base.space, base.member.principal);
     let id = attached(&base, &daemon).await;
-    base.bridge.adopt().await.unwrap();
+    let adopted = sdk_until(&base, || async {
+        let found = base.bridge.adopt().await.unwrap();
+        (!found.is_empty()).then_some(found)
+    })
+    .await;
+    assert_eq!(adopted, [Adoption::Adopted(id)]);
     assert!(names_the_bridge(&daemon, space).await);
     let admin = || rtk_policy::Right::new("space:admin").unwrap();
     base.grant(&base.carol, |rights| {
