@@ -144,6 +144,8 @@ A controller widening a rule must name the current manifest version, even after 
 
 A tighter rule applies before the next dispatch, even if the daemon has prepared the briefing. New permissions for requests, secrets and notifications take effect after the device sequences an empty marker in each space. A request that arrived at the server earlier still faces the earlier rules even if you were offline. The marker carries no rules.
 
+For agents, `operations` under `[consent]` in `daemon.toml` and the operations you provision for extensions set the maximum set of requests the agent can accept. A blanket controller approval cannot expand that set. To refuse one operation from one sender, use `"action":"dispatch"` and `"subject":{"operation":{"name":"send","principal":"PRINCIPAL"}}` in an `add-deny` change. Omit `principal` to cover every sender.
+
 ### Stop sending when a space changes
 
 Use `rtk consent ls` to check your rules. To refuse spaces that allow notices, use the current version in place of 1 in `rtk consent narrow --args '{"base_version":1,"changes":[{"kind":"add-deny","action":"space-posture","scope":"global","subject":"notify-allowed"}]}'`. Use `"peer-notify"` instead to refuse only when another member has a notice registration.

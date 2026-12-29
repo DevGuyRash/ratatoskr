@@ -88,6 +88,13 @@ pub enum ConsentSubject {
     PeerBelow(rtk_types::EnforcementClass),
     /// A space with less confidentiality than required.
     LabelBelow(rtk_types::ConfidentialityLabel),
+    /// An operation requested by a particular principal or by anyone.
+    Operation {
+        /// Registry name, matched exactly.
+        name: String,
+        /// Limit the rule to this sender.
+        principal: Option<PrincipalId>,
+    },
 }
 
 /// The ten consent-controlled actions (§12.9).
@@ -198,6 +205,13 @@ impl ConsentRule {
         {
             return Err(ProtoError::Invalid(
                 "consent rule: expected a space posture restriction",
+            ));
+        }
+        if let ConsentSubject::Operation { name, .. } = &subject
+            && (action != ConsentAction::Dispatch || name.trim().is_empty())
+        {
+            return Err(ProtoError::Invalid(
+                "consent rule: operation requires dispatch",
             ));
         }
         Ok(ConsentRule {

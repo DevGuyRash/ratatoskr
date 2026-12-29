@@ -510,6 +510,10 @@ impl Fixture {
                     }),
                     Some(rtk_policy::AgentConsentPolicy {
                         own_org: Some(anchor.org),
+                        operation_allow_list: rtk_policy::OperationRegistry::core()
+                            .descriptors()
+                            .map(|op| op.op_name.clone())
+                            .collect(),
                         ..Default::default()
                     }),
                 )

@@ -849,7 +849,10 @@ serde_enums!(rtk_proto::ConsentAction; rtk_proto::ConsentAction::Contact, rtk_pr
 #[serde(rename_all = "kebab-case")]
 enum ConsentSubjectSchema {
     Principal(Via<PrincipalId>),
-    Role { space: Via<SpaceId>, role: String },
+    Role {
+        space: Via<SpaceId>,
+        role: String,
+    },
     Org(Via<OrgId>),
     Anyone,
     ViaBridge,
@@ -859,6 +862,10 @@ enum ConsentSubjectSchema {
     DestinationOutside(std::collections::BTreeSet<String>),
     PeerBelow(Via<EnforcementClass>),
     LabelBelow(Via<ConfidentialityLabel>),
+    Operation {
+        name: String,
+        principal: Option<Via<PrincipalId>>,
+    },
 }
 impl WireSchema for rtk_proto::ConsentSubject {
     const NAME: &'static str = "ConsentSubject";

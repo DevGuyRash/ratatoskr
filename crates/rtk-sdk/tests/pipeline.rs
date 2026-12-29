@@ -1217,7 +1217,7 @@ async fn the_operators_operation_list_caps_a_blanket_dispatch_allow() {
         .unwrap();
     join(&pki, &sender, &a, &agent, space).await;
     common::confirm_growth(&sender, space).await;
-    let op = common::CHARGE_E2;
+    let op = common::NOTIFY_E3;
     let rejected = typed_request(&sender, &agent, &a, space, op, op).await;
     assert!(
         agent
@@ -1236,6 +1236,20 @@ async fn the_operators_operation_list_caps_a_blanket_dispatch_allow() {
             .unwrap()
             .is_some()
     );
+    let mut next = common::consent::manifest(&agent).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.push(common::consent::rule(
+        rtk_proto::ConsentSubject::Operation {
+            name: "send".into(),
+            principal: Some(sender.principal),
+        },
+        rtk_proto::ConsentAction::Dispatch,
+        rtk_proto::ConsentDecision::Deny,
+    ));
+    agent.endpoint.narrow_consent(next).await.unwrap();
+    let refused = typed_request(&sender, &agent, &a, space, "send", "send").await;
+    assert!(agent.endpoint.inbox_entry(refused).await.unwrap().is_none());
     a.close().await;
     b.close().await;
 }

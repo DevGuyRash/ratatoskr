@@ -615,6 +615,13 @@ pub fn ruled_consent(
         }
         if principal_kind == PrincipalKind::Agent
             && rule.decision() == ConsentDecision::Allow
+            && action == ConsentAction::Dispatch
+            && !default_consent(action, principal_kind, world, policy).is_allow()
+        {
+            continue;
+        }
+        if principal_kind == PrincipalKind::Agent
+            && rule.decision() == ConsentDecision::Allow
             && matches!(action, ConsentAction::Contact | ConsentAction::Admission)
             && !agent_allow_matches(action, world, policy)
         {
@@ -872,6 +879,10 @@ fn subject_matches(subject: &ConsentSubject, world: &ConsentWorld) -> bool {
         ConsentSubject::Anyone => true,
         ConsentSubject::ViaBridge => world.via_bridge,
         ConsentSubject::Unknown => world.unknown_sender || world.sender.is_none(),
+        ConsentSubject::Operation { name, principal } => {
+            world.operation.as_ref() == Some(name)
+                && principal.is_none_or(|p| world.sender == Some(p))
+        }
         ConsentSubject::NotifyAllowed => world.notify_allowed,
         ConsentSubject::PeerNotify => world.peer_notify,
         ConsentSubject::DestinationOutside(list) => world
@@ -895,6 +906,10 @@ pub fn format_subject(subject: &ConsentSubject) -> String {
         ConsentSubject::Anyone => "anyone".to_owned(),
         ConsentSubject::ViaBridge => "via-bridge".to_owned(),
         ConsentSubject::Unknown => "unknown".to_owned(),
+        ConsentSubject::Operation { name, principal } => format!(
+            "operation {name:?} from {}",
+            principal.map_or_else(|| "anyone".into(), |p| p.to_string())
+        ),
         ConsentSubject::NotifyAllowed => "spaces permitting notify".into(),
         ConsentSubject::PeerNotify => "peers with notify registrations".into(),
         ConsentSubject::DestinationOutside(list) => format!("destinations outside {list:?}"),
@@ -1623,6 +1638,9 @@ fn subject_narrows(old: &ConsentSubject, new: &ConsentSubject) -> bool {
     }
     match old {
         ConsentSubject::Anyone => true,
+        ConsentSubject::Principal(p) => {
+            matches!(new, ConsentSubject::Operation { principal: Some(sender), .. } if p == sender)
+        }
         ConsentSubject::Unknown => matches!(new, ConsentSubject::Unknown),
         _ => false,
     }
