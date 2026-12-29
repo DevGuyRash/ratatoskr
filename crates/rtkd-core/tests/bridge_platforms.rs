@@ -2305,7 +2305,37 @@ async fn start_talking() {
         &[],
         seconds(),
     );
-    assert_eq!(r.delivers(&ambiguous).await, 403);
+    assert_eq!(r.delivers(&ambiguous).await, 200);
+    const CHOOSE: &str = "Start your message with “to name@org” to choose a conversation.";
+    awaited("a private choice prompt", texted(caller, CHOOSE)).await;
+    assert!(
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.to == caller && post.text == CHOOSE)
+    );
+    let chosen = r.fake.text_message(
+        &r.url,
+        "TALK5",
+        caller,
+        &format!("to {robert} just for you"),
+        &[],
+        seconds(),
+    );
+    assert_eq!(r.delivers(&chosen).await, 200);
+    awaited("the named counterpart to hear the reply", || async {
+        for row in r.base.bob.endpoint.history(pair).await.unwrap() {
+            if let Ok(view) = r.base.bob.endpoint.visible_message(row.message).await
+                && let rtk_proto::Payload::External(data) = view.payload
+                && serde_json::from_slice::<serde_json::Value>(&data.content).unwrap()["text"]
+                    == "just for you"
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await;
     // She takes it back, and what she writes afterwards does not reach the phone.
     let version = completed(
         carols
@@ -2371,6 +2401,9 @@ async fn start_talking() {
                 if let rtk_proto::Payload::External(data) = view.payload {
                     assert!(
                         !String::from_utf8_lossy(&data.content).contains("which conversation?")
+                            && (space == pair
+                                || !String::from_utf8_lossy(&data.content)
+                                    .contains("just for you"))
                     );
                 }
             }

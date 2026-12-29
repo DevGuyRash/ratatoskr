@@ -36,7 +36,7 @@ fn dan() -> Account {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_called_direct() {
     let _serial = SERIAL.lock().await;
-    let s = Scenario::new().await;
+    let mut s = Scenario::new().await;
     let registration = s.adopted().await;
     let bridge = s.member.principal;
     let started = s
@@ -180,6 +180,48 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
         .find(|body| body["text"] == "hello Dan")
         .expect("the opted-in counterpart's message reaches the platform user");
     assert_eq!(to_dan["channel"], "U-dan");
+    let root = format!("post-{}", s.fake.count());
+    let second = s
+        .bridge
+        .start_talking(
+            &registration,
+            dan(),
+            s.carol.principal,
+            s.world.pki.template(SpaceTemplate::Team),
+            false,
+        )
+        .await
+        .unwrap()
+        .registration
+        .unwrap();
+    s.restart_bridge();
+    let reader = s.bridge.registration(second).await.unwrap();
+    let reply = s
+        .slack_delivery(
+            "after-restart",
+            serde_json::json!({
+                "user":"U-dan", "channel_type":"im", "channel":"D-42", "ts":"reply-ts",
+                "thread_ts":root, "text":"answer to Bob"
+            }),
+        )
+        .await;
+    assert!(
+        s.bridge
+            .ingest_event(&reader, Inbound::Event(reply), &NoFiles, &*s.m)
+            .await
+            .unwrap()
+    );
+    for (id, expected) in [(pair_registration.config().id, true), (second, false)] {
+        assert_eq!(
+            s.member
+                .endpoint
+                .ingest_receipt(id, "after-restart".into())
+                .await
+                .unwrap()
+                .is_some(),
+            expected
+        );
+    }
 }
 
 /// Neither the registration reading the connection nor the first pair gets priority.
