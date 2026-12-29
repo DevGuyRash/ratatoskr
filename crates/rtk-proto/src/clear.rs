@@ -21,10 +21,13 @@ use crate::sign::{Signed, Statement, classes};
 
 /// Whether a message of `kind` travels in the clear in a transparent space. `control` and
 /// `checkpoint` carry the space's state and keys, the locator key among them, and `secret` carries
-/// an envelope with its policy: they stay MLS ciphertext in every space. The kind is in the
-/// public header, so the sender, the broker and every member decide this alike.
+/// an envelope with its policy. Register names and values (`state`, §6.13) also stay sealed.
+/// The public kind lets the sender, broker and members decide this alike.
 pub fn travels_clear(kind: &Kind) -> bool {
-    !matches!(kind, Kind::Control | Kind::Checkpoint | Kind::Secret)
+    !matches!(
+        kind,
+        Kind::Control | Kind::Checkpoint | Kind::Secret | Kind::State
+    )
 }
 
 /// What the sending device signs over a clear message.
