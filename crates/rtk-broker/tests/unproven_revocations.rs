@@ -181,6 +181,23 @@ impl Partner {
         self.site.start(env, vec![self.pin.clone()], options).await
     }
 
+    async fn start_counting(
+        &self,
+        env: &Env,
+    ) -> (
+        TestBroker,
+        counting::Counting<rtk_store::SqlitePrimaryStore>,
+        counting::Counting<rtk_store::SqliteJournalStore>,
+    ) {
+        let settings = FederationSettings {
+            listen: self.site.address(),
+            identity: self.site.cert.identity(),
+            peers: vec![self.pin.clone()],
+        };
+        let options = self.options(env, self.org.anchor.clone());
+        counting::start_with(env, options, Some(settings)).await
+    }
+
     /// What the partner's journal has of a new person: one of their devices revoked, with a credential
     /// the known key signed, and then the person, with one the unknown key signed.
     fn unproven(&self) -> [Entry; 2] {
@@ -2364,13 +2381,7 @@ async fn peer_order_resume_with_many_principals() {
         return;
     };
     let partner = Partner::new(&env);
-    let settings = FederationSettings {
-        listen: partner.site.address(),
-        identity: partner.site.cert.identity(),
-        peers: vec![partner.pin.clone()],
-    };
-    let options = partner.options(&env, partner.org.anchor.clone());
-    let (broker, primary, _) = counting::start_with(&env, options, Some(settings)).await;
+    let (broker, primary, _) = partner.start_counting(&env).await;
     for _ in 0..12 {
         let (scope, _) = withdraw(&env, &broker).await;
         primary.delay_single_read(checkpoint_key(&partner, scope));
@@ -2389,6 +2400,41 @@ async fn peer_order_resume_with_many_principals() {
     broker.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_repeated_withdrawal_leaves_ordinary_traffic_open() {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let (broker, primary, _) = partner.start_counting(&env).await;
+    let entry = partner.proven();
+    let mut peer = partner.replay(&broker, &[]).await;
+    peer.send(&entry.message).await;
+    wait_revoked(&broker, &entry).await;
+    // Lose the checkpoint. The next link covers the first withdrawal in its snapshot.
+    drop(peer);
+    let mut peer = partner.replay(&broker, &[]).await;
+    let held = primary.hold_revocations().await;
+    peer.send(&entry.message).await;
+    let scope = Scope::Principal(entry.principal);
+    peer.send(&PeerMessage::AuthorityPosition {
+        positions: BTreeMap::from([(scope, (entry.position, EntryHash([1; 32])))]),
+    })
+    .await;
+    wait_kept(&primary, checkpoint_key(&partner, scope), true).await;
+    peer.send(&PeerMessage::Lookup {
+        id: 413,
+        identifier: rtk_kt::LookupIdentifier::Principal(partner.org.identity().principal),
+    })
+    .await;
+    assert!(matches!(
+        peer.recv(Duration::from_secs(3)).await,
+        Some(PeerMessage::Found { id: 413, .. })
+    ));
+    drop((held, peer));
+    broker.stop().await;
+}
+
 #[derive(Clone, Copy)]
 enum Stall {
     Checkpoint,
@@ -2396,6 +2442,7 @@ enum Stall {
     Snapshot,
     Resume,
     EarlyReady,
+    ReadyDuringReplay,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2423,18 +2470,17 @@ async fn peer_order_ready_before_resume() {
     replay_after(Stall::EarlyReady).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_ready_during_replay() {
+    replay_after(Stall::ReadyDuringReplay).await;
+}
+
 async fn replay_after(stall: Stall) {
     let Some(env) = Env::new(Backend::Sqlite).await else {
         return;
     };
     let partner = Partner::new(&env);
-    let settings = FederationSettings {
-        listen: partner.site.address(),
-        identity: partner.site.cert.identity(),
-        peers: vec![partner.pin.clone()],
-    };
-    let options = partner.options(&env, partner.org.anchor.clone());
-    let (broker, primary, journal) = counting::start_with(&env, options, Some(settings)).await;
+    let (broker, primary, journal) = partner.start_counting(&env).await;
     let (scope, device) = withdraw(&env, &broker).await;
     let mut gate = None;
     let blocked = match stall {
@@ -2445,7 +2491,7 @@ async fn replay_after(stall: Stall) {
             gate = Some(primary.hold_revocations().await);
             None
         }
-        Stall::Snapshot => Some(journal.hold_read(scope)),
+        Stall::Snapshot | Stall::ReadyDuringReplay => Some(journal.hold_read(scope)),
         Stall::Resume | Stall::EarlyReady => None,
     };
     let mut peer = FakePeer::before_resume(
@@ -2476,7 +2522,10 @@ async fn replay_after(stall: Stall) {
     } else {
         None
     };
-    let wait = if matches!(stall, Stall::EarlyReady) {
+    if matches!(stall, Stall::ReadyDuringReplay) {
+        peer.send(&PeerMessage::AuthorityReady).await;
+    }
+    let wait = if matches!(stall, Stall::EarlyReady | Stall::ReadyDuringReplay) {
         3
     } else {
         15
@@ -2503,13 +2552,7 @@ async fn peer_order_a_confirmation_cannot_wait_for_unlimited_slow_reads() {
         return;
     };
     let partner = Partner::new(&env);
-    let settings = FederationSettings {
-        listen: partner.site.address(),
-        identity: partner.site.cert.identity(),
-        peers: vec![partner.pin.clone()],
-    };
-    let options = partner.options(&env, partner.org.anchor.clone());
-    let (broker, primary, journal) = counting::start_with(&env, options, Some(settings)).await;
+    let (broker, primary, journal) = partner.start_counting(&env).await;
     let mut peer = partner.replay(&broker, &[]).await;
     let held = primary.hold_revocations().await;
     let mut rows = Vec::new();

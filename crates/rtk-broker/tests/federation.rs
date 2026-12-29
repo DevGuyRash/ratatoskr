@@ -46,6 +46,7 @@ on_both! {
     a_cross_broker_child_needs_its_parents_signed_receipt => cross_broker_ancestry;
     broker_processes_federate_from_their_configuration => configured_processes;
     the_peer_listener_bounds_its_connections => peer_listener_bound;
+    the_dialer_retries_when_the_peer_withholds_hello => dial_hello_deadline;
     a_peer_upgrade_timeout_releases_its_socket_and_admission => peer_upgrade_deadline;
     a_question_a_peer_leaves_unanswered_ends_with_its_link => unanswered_question;
     a_revocation_that_cannot_be_queued_resets_the_link_and_is_replayed => priority_lane_full;
@@ -3520,6 +3521,51 @@ async fn peer_listener_bound(env: Env) {
     assert!(a.running.peered(fake.id), "the live link is unaffected");
     drop(fake);
     a.stop().await;
+}
+
+async fn dial_hello_deadline(env: Env) {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let ca = PeerCa::new();
+    let foreign = Org::new(false);
+    let a = Site::main(&env, &ca, "a.peers.test", env.org.id, "a.example");
+    let b = Site::other(&env, &ca, "b.peers.test", foreign.id, "b.example").await;
+    let (dialer, peer) = if a.id() < b.id() { (a, b) } else { (b, a) };
+    let listener = tokio::net::TcpListener::bind(peer.address()).await.unwrap();
+    let tls = tokio_rustls::TlsAcceptor::from(
+        rtk_net::tls::server_config(
+            &peer.cert.identity(),
+            Some(rtk_net::tls::TrustRoots::Private(vec![ca.root()])),
+            std::sync::Arc::new(rtk_env::SystemClock),
+        )
+        .unwrap(),
+    );
+    let broker = dialer
+        .start(&env, vec![peer.as_peer(&ca)], Pair::options(&env, &foreign))
+        .await;
+    let socket = tokio::time::timeout(WAIT, async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let stream = tls.accept(stream).await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let Message::Binary(bytes) = ws.next().await.unwrap().unwrap() else {
+            panic!("expected the dialer's hello");
+        };
+        assert!(matches!(
+            PeerMessage::decode(&bytes).unwrap(),
+            PeerMessage::Hello(_)
+        ));
+        ws
+    })
+    .await
+    .expect("first hello");
+    // Hold the first connection open without answering the hello.
+    tokio::time::timeout(Duration::from_secs(15), listener.accept())
+        .await
+        .expect("dialer did not retry")
+        .unwrap();
+    drop(socket);
+    broker.stop().await;
 }
 
 /// A pinned peer that completes TLS but withholds the HTTP upgrade cannot outlive the
