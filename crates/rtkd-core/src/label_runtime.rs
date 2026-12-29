@@ -30,8 +30,9 @@ pub async fn wait_for_label_maintenance_tick<S: Future>(
 impl EndpointRuntime {
     pub async fn refresh_operator_labels(&self, space: SpaceId) -> Result<()> {
         self.endpoint().space_info(space).await.map_err(domain)?;
-        self.refresh_forwarders(space).await?;
-        self.refresh_broker_operator_labels().await
+        let route = self.refresh_forwarders(space).await;
+        self.refresh_broker_operator_labels().await?;
+        route
     }
     pub(crate) async fn refresh_forwarders(&self, space: SpaceId) -> Result<()> {
         let client = self.sequencer().await?;

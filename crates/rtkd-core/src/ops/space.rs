@@ -20,12 +20,7 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::SpaceGet, Request::SpaceGet(input)) => {
-            let observed = endpoint.refresh_forwarders(input.space).await;
             let mut view = held(&endpoint, input.space).await?;
-            if observed.is_err() {
-                view.label_text
-                    .push_str("\nCurrent forwarding brokers could not be checked.");
-            }
             let sdk = endpoint.endpoint();
             let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;
             view.introductions_held = holds.into_iter().map(introduction_hold).collect();
@@ -921,7 +916,12 @@ async fn held(
 ) -> Result<rtk_api::dto::SpaceView> {
     use rtk_api::dto::{RevokedMember, RevokedReason};
     let sdk = endpoint.endpoint();
+    let observed = endpoint.refresh_forwarders(space).await;
     let mut view = space_view(&sdk.space_info(space).await.map_err(domain)?);
+    if observed.is_err() {
+        view.label_text
+            .push_str("\nCurrent forwarding brokers could not be checked.");
+    }
     let leaving = sdk.departures(space).await.map_err(domain)?;
     view.leaving = leaving
         .into_iter()

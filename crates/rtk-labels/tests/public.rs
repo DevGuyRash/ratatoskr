@@ -234,6 +234,7 @@ fn host_trusting_members_are_named_as_open_paths() {
     }];
     let decision = labels::evaluate(&input, Timestamp::from_millis(1_000));
     assert_eq!(decision.label, ConfidentialityLabel::Sealed);
+    assert!(decision.render().contains("host-trusting device"));
     assert!(
         decision
             .open_paths

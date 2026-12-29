@@ -17,6 +17,20 @@ impl Endpoint {
         client: &crate::BrokerClient,
         space: SpaceId,
     ) -> Result<()> {
+        let federated = self
+            .run(move |ctx| {
+                let record = crate::space::load(ctx.tx, space)?;
+                Ok(record.is_operational()
+                    && (ctx
+                        .tx
+                        .any_with_prefix(crate::store::kind::PARTNER_ORG, &[])?
+                        || crate::sequencer::partner(ctx.tx, space)?.is_some()
+                        || crate::identity_journal::has_peers(ctx.tx)?))
+            })
+            .await?;
+        if !federated {
+            return Ok(());
+        }
         let observed: rtk_broker::wire::Forwarders = client
             .request(
                 &rtk_broker::wire::ForwardersRead { space },
@@ -31,14 +45,18 @@ impl Endpoint {
                 .unwrap_or_default();
             for operator in observed.operators {
                 operator.statement.verify(&operator.key)?;
-                let id = BrokerId::from_key(&operator.key);
+
                 if !known.operators.contains(&operator) {
                     if known.operators.len() >= 32 {
                         return Err(Outcome::PolicyInputStale.into());
                     }
                     // A different statement cannot retract a previously reported path.
-                    operator.statement.statement.digest()?;
-                    tracing::trace!(?id, "observed forwarding broker");
+                    describe(
+                        &operator.statement.statement,
+                        operator.key,
+                        false,
+                        &mut BTreeSet::new(),
+                    )?;
                     known.operators.push(operator);
                 }
             }

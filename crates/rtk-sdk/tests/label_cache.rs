@@ -145,7 +145,7 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
     .await;
     alice.close().await;
     let before = s.history().await;
-    let description = "host-operated cache regression proxy";
+    let description = "operator unknown, treated as host-operated cache regression proxy";
     assert!(
         !before
             .last()
