@@ -636,6 +636,20 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             text.push_str("Entering the new space abandons any unanswered membership change or key renewal in the old space.\n");
             text.push_str("The old server can never take the conversation back. The operator can close the old space and open the agreed destination. Each person needs a new admission. Keep the original journals. An outside action may already have happened. Never repeat it on the strength of this agreement. ");
             if matches!(decision, TypedDecision::FreshMembership(_)) {
+                let eligible = plan
+                    .eligible
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let needed = plan
+                    .statement
+                    .selection
+                    .as_ref()
+                    .ok_or(Outcome::PolicyDenied)?
+                    .voters
+                    .len();
+                text.push_str(&format!("The eligible voters are {eligible}. Appointment requires {needed} votes. Your agreement is separate from a vote. "));
                 text.push_str("Join with exactly these people at this checkpoint? Your approval lasts one hour. Old links and drop boxes do not move. Each item in the archive keeps its original access rules and burn duties.\n");
             } else {
                 text.push_str(&binding_vote(&plan.statement));

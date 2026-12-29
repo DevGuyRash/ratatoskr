@@ -83,6 +83,7 @@ async fn status(
     });
     let recovered_from = if let Some(a) = archive {
         Some(RecoveredFromView {
+            voters: voters(&a.plan.statement),
             source: original,
             excluded: Vec::new(),
             agreed: a.plan.statement.anchor.seq,
@@ -96,6 +97,7 @@ async fn status(
             .recovery
         {
             Some(recovery) => Some(RecoveredFromView {
+                voters: vec![],
                 source: recovery.source,
                 excluded: recovery.excluded.into_iter().collect(),
                 agreed: recovery.checkpoint,
@@ -254,6 +256,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: handovers(vec![(runtime.principal(), local)])?,
@@ -265,6 +268,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: handovers(vec![(runtime.principal(), request)])?,
@@ -283,6 +287,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: vec![],
@@ -301,6 +306,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: handovers(vec![(runtime.principal(), report)])?,
@@ -342,6 +348,7 @@ async fn recover(
                 return crate::api::completed(
                     operation,
                     SpaceRecoverResult {
+                        voters: vec![],
                         space: plan.destination,
                         proposal: None,
                         handovers: handovers(vec![(runtime.principal(), draft)])?,
@@ -363,6 +370,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space: plan.destination,
                     proposal,
                     handovers,
@@ -383,6 +391,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space: plan.destination,
                     proposal: None,
                     handovers: handovers(vec![(runtime.principal(), certificate)])?,
@@ -394,6 +403,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space: plan.destination,
                     proposal: None,
                     handovers: handovers(vec![(runtime.principal(), certificate)])?,
@@ -417,6 +427,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space: plan.destination,
                     proposal,
                     handovers,
@@ -474,6 +485,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers,
@@ -506,6 +518,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space: plan.destination,
                     proposal: None,
                     handovers: output,
@@ -522,6 +535,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: handovers(invitations)?,
@@ -554,6 +568,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: handovers(vec![(person, welcome)])?,
@@ -562,11 +577,13 @@ async fn recover(
         }
         SpaceRecoverRequest::Enter { receipt, welcome } => {
             runtime.require_succession_route()?;
-            let receipt = parse(&receipt, "Give the appointed server's receipt from --open.")?;
+            let receipt: rtk_proto::Signed<rtk_broker::succession::fresh::Receipt> =
+                parse(&receipt, "Give the appointed server's receipt from --open.")?;
             let welcome = parse(
                 &welcome,
                 "Give the Welcome for your device returned by admit.",
             )?;
+            let voters = voters(&receipt.statement.installed.statement.0);
             let space = endpoint
                 .enter_fresh(receipt, welcome)
                 .await
@@ -574,6 +591,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters,
                     space,
                     proposal: None,
                     handovers: Vec::new(),
@@ -582,10 +600,11 @@ async fn recover(
         }
         SpaceRecoverRequest::Activate { receipt } => {
             runtime.require_succession_route()?;
-            let receipt = parse(
+            let receipt: rtk_proto::Signed<rtk_broker::succession::fresh::Receipt> = parse(
                 &receipt,
                 "Give the receipt returned by the appointed server's --open step.",
             )?;
+            let voters = voters(&receipt.statement.installed.statement.0);
             let space = endpoint
                 .activate_fresh(receipt)
                 .await
@@ -593,6 +612,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters,
                     space,
                     proposal: None,
                     handovers: vec![],
@@ -614,6 +634,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: handovers(vec![(runtime.principal(), opening)])?,
@@ -637,6 +658,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: handovers(vec![(who, offer)])?,
@@ -703,6 +725,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space: proposed.plan.destination,
                     proposal: Some(proposed.proposal),
                     handovers: handovers(proposed.invitations)?,
@@ -722,6 +745,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: handovers(vec![(to, answer)])?,
@@ -741,6 +765,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: handovers(welcomes)?,
@@ -756,6 +781,7 @@ async fn recover(
             crate::api::completed(
                 operation,
                 SpaceRecoverResult {
+                    voters: vec![],
                     space,
                     proposal: None,
                     handovers: Vec::new(),
@@ -892,6 +918,14 @@ pub(super) async fn confirm(
         },
     )
     .map(Some)
+}
+
+fn voters(statement: &rtk_delivery::SuccessionStatement) -> Vec<rtk_types::PrincipalId> {
+    statement
+        .selection
+        .iter()
+        .flat_map(|s| s.voters.iter().copied())
+        .collect()
 }
 
 fn fresh_error(error: rtk_sdk::SdkError) -> Error {

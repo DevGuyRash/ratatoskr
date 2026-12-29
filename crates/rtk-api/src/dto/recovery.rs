@@ -110,6 +110,10 @@ pub struct EvidenceGapView {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RecoveredFromView {
+    /// The principals whose verified votes appointed this fresh group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub voters: Vec<PrincipalId>,
     #[schemars(with = "Via<SpaceId>")]
     pub source: SpaceId,
     /// Every member barred from admission by the recovery plan.
@@ -250,6 +254,10 @@ pub enum SpaceRecoverRequest {
 /// What a recovery step produced.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceRecoverResult {
+    /// The principals whose verified votes appointed this fresh group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Via<PrincipalId>>")]
+    pub voters: Vec<PrincipalId>,
     /// The destination for a move, the original space for reconciliation.
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
