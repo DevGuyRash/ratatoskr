@@ -148,6 +148,8 @@ For agents, `operations` under `[consent]` in `daemon.toml` and the operations y
 
 To decline relays from a principal while still receiving direct offers, use `"action":"secrets"` and `"subject":{"secret":{"principal":"PRINCIPAL","relay":true}}`. You can combine this with `"sealed":true` for S2 (`false` for S1), a use `name`, and a `class` such as `"MRA-3"` or `"veiled"`. Each use must pass. For agents, contained S2 uses require the operator to list the sender in `contained_secrets_from`. The recipient checks both creator and relayer before accepting a relay.
 
+With `rtk consent broker-filter`, the broker learns the rules you select. Contact rules and their rate limit apply to new introductions before delivery. Retrying an accepted introduction costs no extra slot. After one hour, your endpoint decides on its own again.
+
 ### Stop sending when a space changes
 
 Use `rtk consent ls` to check your rules. To refuse spaces that allow notices, use the current version in place of 1 in `rtk consent narrow --args '{"base_version":1,"changes":[{"kind":"add-deny","action":"space-posture","scope":"global","subject":"notify-allowed"}]}'`. Use `"peer-notify"` instead to refuse only when another member has a notice registration.

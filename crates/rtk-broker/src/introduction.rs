@@ -294,23 +294,19 @@ where
     if bytes.is_some_and(|b| b.is_empty() || b.len() > step_limit(shared.limits.max_frame_bytes)) {
         return Err(BrokerError::refused(Outcome::Malformed));
     }
-    if matches!(request.step, IntroductionStep::Introduce(_)) {
-        // A probationary identity introduces itself to nobody (§13.3).
-        if caller.probationary && request.recipient != caller.principal {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
-        }
-        if shared
-            .consent_filter(request.recipient)
-            .await?
-            .is_some_and(|filter| filter.closed_to_introductions)
-        {
-            return Err(BrokerError::refused(Outcome::DeclinedByRecipientPolicy));
-        }
+    let introducing = matches!(request.step, IntroductionStep::Introduce(_));
+    if introducing && caller.probationary && request.recipient != caller.principal {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
     }
-    let now = shared.now();
     let scope = Scope::Principal(request.recipient);
     let lock = shared.scope_lock(scope);
     let _guard = lock.lock().await;
+    let filter = if introducing {
+        shared.consent_filter(request.recipient).await?
+    } else {
+        None
+    };
+    let now = shared.now();
     let mut txn = shared
         .journals
         .primary
@@ -349,6 +345,23 @@ where
                 .is_none_or(|devices| devices.is_empty())
             {
                 return Err(BrokerError::not_found());
+            }
+            // Count only a new submission. Retrying an accepted step does not
+            // spend another slot, and answers to it are never introductions.
+            if let Some(filter) = filter {
+                let world = rtk_policy::ConsentWorld {
+                    sender: Some(caller.principal),
+                    sender_org: Some(caller.org),
+                    sender_kind: Some(caller.credential.statement.kind),
+                    ..Default::default()
+                };
+                if shared
+                    .consent_ceiling(filter, now, rtk_proto::ConsentAction::Contact, world)
+                    .await?
+                    .is_none()
+                {
+                    return Err(BrokerError::refused(Outcome::DeclinedByRecipientPolicy));
+                }
             }
             let org: Option<rtk_types::OrgId> = read(&mut txn, org_key()).await?;
             let (category, rate) = if org == Some(caller.org) {
