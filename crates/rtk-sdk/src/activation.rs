@@ -543,7 +543,7 @@ fn fail(ctx: &mut Ctx<'_>, message: MessageRef, reason: Outcome) -> Result<()> {
     if !ctx.tx.exists(UNREAD, &key)? && !crate::handling::in_handling(ctx, message)? {
         return crate::handling::activation_settled(ctx.tx, message);
     }
-    if limited(ctx.tx, message)? && dispatch::view_unconfirmed(ctx.tx, message)? {
+    if limited(ctx.tx, message)? && dispatch::view_unconfirmed(ctx, message)? {
         return Ok(());
     }
     entry.state = crate::handling::activation_failed(ctx, message, reason)?;
