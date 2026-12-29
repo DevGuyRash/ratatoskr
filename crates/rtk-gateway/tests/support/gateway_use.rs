@@ -624,7 +624,7 @@ pub async fn journey(
     );
     assert_eq!(
         uses[0].statement.readers,
-        [sender.principal, member.principal].into_iter().collect()
+        [sender.0.principal, member.principal].into_iter().collect()
     );
     assert_eq!(uses[0].statement.on_behalf_of, Some(a));
     assert!(uses[0].statement.attempt.is_some());
