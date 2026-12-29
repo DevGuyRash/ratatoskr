@@ -123,6 +123,7 @@
         {
           "timeout-minutes": 10,
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "env": { "RTK_SETUP_BTRFS": "${{ startsWith(matrix.part, 'tests-') }}" },
           "run": ".github/linux/setup.sh"
         },
         {
@@ -308,6 +309,7 @@
         {
           "timeout-minutes": 10,
           "name": "Prepare PostgreSQL 18, QEMU and the sandbox",
+          "env": { "RTK_SETUP_BTRFS": "${{ contains(matrix.tests, 'ops_agents') }}" },
           "run": "\"$RUNNER_TEMP/ci-setup/.github/linux/setup.sh\""
         },
         {

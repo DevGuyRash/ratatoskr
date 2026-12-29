@@ -718,6 +718,22 @@ async fn an_agent_is_confined_unless_the_operator_says_otherwise() {
     assert_eq!(w.status().await.enforcement, EnforcementClass::X2);
 }
 
+#[test]
+fn confined_workspace_with_btrfs_subvolumes() {
+    use rtkd_core::sandbox::{SandboxLauncher, SandboxRequest};
+    let Some(workspace) = std::env::var_os("RTK_BTRFS_WORKSPACE") else {
+        eprintln!("requires the Linux CI subvolume fixture");
+        return;
+    };
+    let launcher = SandboxLauncher::new(rtk_testkit::bin_path("rtkd", "rtkd"));
+    let mut request = SandboxRequest::new("/usr/bin/test");
+    request.workspace = Some(workspace.into());
+    request.args = vec!["-f".into(), "local/marker".into()];
+    let (_gate, inside) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut child = launcher.launch(request, inside).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 /// A real wake in a private mount namespace. The host still sees its own /usr/local.
 #[tokio::test]
 async fn a_confined_agent_sees_nested_mounts() {
@@ -898,6 +914,18 @@ async fn a_confined_agent_sees_nested_mounts() {
     for path in [&input, &output] {
         umount2(path, MntFlags::MNT_DETACH).unwrap();
     }
+    // Covering an ancestor leaves a mismatched ID at the tools path.
+    // Only a direct stack on the very same mount point can be skipped.
+    mount(Some("tmpfs"), local, Some("tmpfs"), flags, Some("size=1m")).unwrap();
+    fs::create_dir(&tools).unwrap();
+    let probe = launcher.probe().unwrap();
+    assert_eq!(probe.refusal, Some(Outcome::CapabilityAbsent));
+    assert!(
+        probe
+            .failed_layer
+            .unwrap()
+            .contains("/usr/local/more tools")
+    );
     fs::write(scratch.join("passed"), "").unwrap();
 }
 
