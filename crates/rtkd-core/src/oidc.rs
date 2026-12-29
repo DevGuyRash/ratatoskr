@@ -5,6 +5,7 @@
 //! What it issues is an ordinary human ticket, still requiring WebAuthn.
 use crate::{Error, Result, endpoint::EndpointRuntime, identity, ops::domain};
 use data_encoding::{BASE64, BASE64URL_NOPAD as URL};
+use rand_core::RngCore;
 use rtk_crypto::{KeyClass, OsRng, Signature, StatementClass, X25519Public, X25519Secret};
 use rtk_identity::TicketGrant;
 use rtk_types::{DurationMs, HasOutcome, Outcome, Timestamp};
@@ -86,6 +87,7 @@ impl Provider {
 #[derive(Serialize, Deserialize)]
 struct Offer {
     provider: Provider,
+    id: [u8; 32],
     key: X25519Public,
     issued: Timestamp,
 }
@@ -101,7 +103,8 @@ fn nonce(key: X25519Public, recipient: X25519Public) -> String {
 pub(crate) enum Request {
     Start,
     Finish {
-        key: X25519Public,
+        id: [u8; 32],
+        issued: Timestamp,
         recipient: X25519Public,
         sealed: String,
     },
@@ -139,21 +142,34 @@ fn decode<T: DeserializeOwned + Serialize>(text: &str) -> Result<T> {
         .map_err(|_| rejected())
 }
 
-struct Attempt {
-    issued: Timestamp,
-    secret: X25519Secret,
-    settings: [u8; 32],
-}
-
-/// Owned by the one enrollment poller. Losing the process invalidates every
-/// outstanding challenge, including any answer in transit.
-#[derive(Default)]
+/// One process secret for the enrollment poller. A start costs no entry.
+/// Only successfully verified offers need replay protection until expiry.
 pub(crate) struct Pending {
-    keys: BTreeMap<[u8; 32], Attempt>,
+    seed: Zeroizing<[u8; 32]>,
+    used: BTreeMap<[u8; 32], Timestamp>,
     pool: Option<rtk_crypto::ComputePool>,
 }
 
+impl Default for Pending {
+    fn default() -> Self {
+        let mut seed = Zeroizing::new([0; 32]);
+        OsRng.fill_bytes(seed.as_mut());
+        Self {
+            seed,
+            used: BTreeMap::new(),
+            pool: None,
+        }
+    }
+}
+
 impl Pending {
+    // Changing any offer input (including the configured provider) changes
+    // the key, so the sealed ID token cannot open under an altered offer.
+    fn secret(&self, provider: &Provider, id: [u8; 32], issued: Timestamp) -> Result<X25519Secret> {
+        let context = rtk_codec::to_vec(&(provider, id, issued)).map_err(domain)?;
+        X25519Secret::for_oidc_offer(&self.seed, &context).map_err(domain)
+    }
+
     pub(crate) async fn answer(
         &mut self,
         runtime: &EndpointRuntime,
@@ -168,41 +184,34 @@ impl Pending {
     async fn handle(&mut self, runtime: &EndpointRuntime, request: Request) -> Result<String> {
         let authority = identity::org_authority(runtime).await?;
         let provider = Provider::read(runtime)?;
-        let settings = rtk_crypto::sha256(&rtk_codec::to_vec(&provider).map_err(domain)?);
         let now = runtime.endpoint().now();
-        self.keys.retain(|_, attempt| {
-            attempt.settings == settings && attempt.issued.saturating_add(WINDOW) > now
-        });
+        self.used.retain(|_, expiry| *expiry > now);
         match request {
             Request::Start => {
-                if self.keys.len() >= 256 {
-                    return Err(unavailable());
-                }
-                let secret = X25519Secret::generate(&mut OsRng);
-                let key = secret.public_key();
+                let mut id = [0; 32];
+                OsRng.fill_bytes(&mut id);
+                let key = self.secret(&provider, id, now)?.public_key();
                 let value = Offer {
                     provider,
+                    id,
                     key,
                     issued: now,
                 };
                 let signature = authority.sign(OFFER, &value).map_err(domain)?;
-                self.keys.insert(
-                    key.to_bytes(),
-                    Attempt {
-                        issued: now,
-                        secret,
-                        settings,
-                    },
-                );
                 encode(&Signed { value, signature })
             }
             Request::Finish {
-                key,
+                id,
+                issued,
                 recipient,
                 sealed,
             } => {
-                let Attempt { issued, secret, .. } =
-                    self.keys.remove(&key.to_bytes()).ok_or_else(rejected)?;
+                let expiry = issued.saturating_add(WINDOW);
+                if issued > now || expiry <= now || self.used.contains_key(&id) {
+                    return Err(rejected());
+                }
+                let secret = self.secret(&provider, id, issued)?;
+                let key = secret.public_key();
                 if self.pool.is_none() {
                     self.pool = Some(
                         rtk_crypto::ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::MIN)
@@ -223,6 +232,7 @@ impl Pending {
                 .map_err(domain)?
                 .await
                 .map_err(domain)??;
+                self.used.insert(id, expiry);
                 let grant = runtime
                     .endpoint()
                     .issue_enrollment_ticket(
@@ -411,12 +421,18 @@ pub(crate) async fn sign_in(
         Some(path) => std::fs::read_to_string(path)?,
         None => ask(runtime, Request::Start).await?,
     };
-    let Offer { provider, key, .. } = offer(runtime, &text)?;
+    let Offer {
+        provider,
+        key,
+        id,
+        issued,
+    } = offer(runtime, &text)?;
     let sealed = browser::authenticate(runtime, &provider, key, recipient).await?;
     let text = ask(
         runtime,
         Request::Finish {
-            key,
+            id,
+            issued,
             recipient,
             sealed,
         },
@@ -439,18 +455,36 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn check(claims: &str, header: &[u8]) -> bool {
-        use rcgen::SigningKey;
+    fn signing_key() -> &'static rcgen::KeyPair {
         static KEY: std::sync::OnceLock<rcgen::KeyPair> = std::sync::OnceLock::new();
-        let key = KEY.get_or_init(|| rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048).unwrap());
+        KEY.get_or_init(|| {
+            rcgen::KeyPair::generate_rsa_for(&rcgen::PKCS_RSA_SHA256, rcgen::RsaKeySize::_2048)
+                .unwrap()
+        })
+    }
+
+    fn sign(claims: &str, header: &[u8]) -> String {
+        use rcgen::SigningKey;
+        let key = signing_key();
         let input = format!("{}.{}", URL.encode(header), URL.encode(claims.as_bytes()));
-        let jwt = format!("{input}.{}", URL.encode(&key.sign(input.as_bytes()).unwrap()));
+        format!(
+            "{input}.{}",
+            URL.encode(&key.sign(input.as_bytes()).unwrap())
+        )
+    }
+
+    fn check(claims: &str, header: &[u8]) -> bool {
+        let key = signing_key();
+        let jwt = sign(claims, header);
         let provider = Provider {
-            issuer:"https://issuer.invalid".into(), authorization_endpoint:String::new(),
-            token_endpoint:String::new(),client_id:"members".into(),rs256:BASE64.encode(key.public_key_raw()),
+            issuer: "https://issuer.invalid".into(),
+            authorization_endpoint: String::new(),
+            token_endpoint: String::new(),
+            client_id: "members".into(),
+            rs256: BASE64.encode(key.public_key_raw()),
         };
         let now = Timestamp::from_millis(100_000);
-        verify(&provider,jwt.as_bytes(),"nonce",now,now).is_ok()
+        verify(&provider, jwt.as_bytes(), "nonce", now, now).is_ok()
     }
 
     const HEADER: &[u8] = br#"{"alg":"RS256"}"#;
@@ -458,39 +492,86 @@ mod tests {
 
     #[test]
     fn authentication_must_be_fresh_for_this_offer() {
-        assert!(check(GOOD,HEADER));
-        assert!(!check(&GOOD.replace(r#""auth_time":100,"#, ""),HEADER));
-        for time in [39,40,160,161] {
+        assert!(check(GOOD, HEADER));
+        assert!(!check(&GOOD.replace(r#""auth_time":100,"#, ""), HEADER));
+        for time in [39, 40, 160, 161] {
             let claims = GOOD.replace(r#""auth_time":100"#, &format!(r#""auth_time":{time}"#));
-            assert_eq!(check(&claims,HEADER), (40..=160).contains(&time));
+            assert_eq!(check(&claims, HEADER), (40..=160).contains(&time));
         }
     }
 
     #[test]
     fn escaped_claims_are_read_as_json_strings() {
-        assert!(check(&GOOD.replace('/',r"\/").replace("member",r"m\u0065mber").replace(r#":"nonce""#, r#":"n\u006fnce""#),HEADER));
+        assert!(check(
+            &GOOD
+                .replace('/', r"\/")
+                .replace("member", r"m\u0065mber")
+                .replace(r#":"nonce""#, r#":"n\u006fnce""#),
+            HEADER
+        ));
     }
 
     #[test]
     fn not_before_allows_one_minute_of_clock_skew() {
-        for start in [105,160,161] {
+        for start in [105, 160, 161] {
             let claims = GOOD.replace('{', &format!(r#"{{"nbf":{start},"#));
-            assert_eq!(check(&claims,HEADER),start<=160);
+            assert_eq!(check(&claims, HEADER), start <= 160);
         }
     }
 
     #[tokio::test]
     async fn unused_starts_leave_room_for_another_sign_in() {
         let state = rtk_testkit::private_tempdir().unwrap();
-        let runtime = EndpointRuntime::open_as(state.path(),&crate::endpoint::EnrollAs::Person).await.unwrap();
-        let provider = serde_json::json!({"issuer":"https://issuer.invalid","authorization_endpoint":"https://issuer.invalid/authorize","token_endpoint":"https://issuer.invalid/token","client_id":"members","rs256":BASE64.encode(&[1])});
-        std::fs::write(state.path().join("oidc.json"),provider.to_string()).unwrap();
+        let runtime = EndpointRuntime::open_as(state.path(), &crate::endpoint::EnrollAs::Person)
+            .await
+            .unwrap();
+        let provider = serde_json::json!({"issuer":"https://issuer.invalid","authorization_endpoint":"https://issuer.invalid/authorize","token_endpoint":"https://issuer.invalid/token","client_id":"members","rs256":BASE64.encode(signing_key().public_key_raw())});
+        std::fs::write(state.path().join("oidc.json"), provider.to_string()).unwrap();
         let mut pending = Pending::default();
         for _ in 0..257 {
-            pending.handle(&runtime,Request::Start).await.unwrap();
+            pending.handle(&runtime, Request::Start).await.unwrap();
         }
-        let text = pending.handle(&runtime,Request::Start).await.unwrap();
-        let _: Signed<Offer> = decode(&text).unwrap();
+        let text = pending.handle(&runtime, Request::Start).await.unwrap();
+        let offer = decode::<Signed<Offer>>(&text).unwrap().value;
+        let recipient = X25519Secret::generate(&mut OsRng).public_key();
+        let now = offer.issued.as_millis() / 1000;
+        let claims = serde_json::json!({"iss":offer.provider.issuer, "sub":"member","aud":"members","nonce":nonce(offer.key,recipient),"iat":now,"auth_time":now,"exp":now+300});
+        let jwt = sign(&claims.to_string(), HEADER);
+        let envelope =
+            rtk_crypto::hpke_seal(&offer.key, TOKEN, &recipient.to_bytes(), jwt.as_bytes())
+                .unwrap();
+        let finish = |issued| Request::Finish {
+            id: offer.id,
+            issued,
+            recipient,
+            sealed: encode(&envelope).unwrap(),
+        };
+        assert!(
+            Pending::default()
+                .handle(&runtime, finish(offer.issued))
+                .await
+                .is_err()
+        );
+        assert!(
+            pending
+                .handle(
+                    &runtime,
+                    finish(Timestamp::from_millis(offer.issued.as_millis() - 1))
+                )
+                .await
+                .is_err()
+        );
+        let grant = pending
+            .handle(&runtime, finish(offer.issued))
+            .await
+            .unwrap();
+        assert_eq!(decode::<Grant>(&grant).unwrap().value.1, recipient);
+        assert!(
+            pending
+                .handle(&runtime, finish(offer.issued))
+                .await
+                .is_err()
+        );
     }
 
     proptest! {
