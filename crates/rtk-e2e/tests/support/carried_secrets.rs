@@ -186,6 +186,48 @@ async fn journey() {
     })
     .await;
 
+    // ---- A space that keeps messages longer than the gift lasts takes none (§8.4) ----
+    let strict = parties::team(&world, &b, &[&c]).await;
+    let base = b.endpoint().space_info(strict).await.unwrap();
+    let change = rtk_sdk::space_management::PolicyChange {
+        retention: rtk_types::RetentionClass::new(DurationMs::from_days(400), None),
+        ..Default::default()
+    };
+    let (change, _) = b
+        .endpoint()
+        .change_space_policy(strict, base.policy_generation, change)
+        .await
+        .unwrap();
+    b.client.wait_accepted(change, sdk::WAIT).await.unwrap();
+    eventually("the carrier to learn the floor", || async {
+        let now = c.endpoint().space_info(strict).await.unwrap();
+        now.policy_generation > base.policy_generation
+    })
+    .await;
+    let message = c
+        .endpoint()
+        .secret_given(handle)
+        .await
+        .unwrap()
+        .unwrap()
+        .message;
+    let request = SecretForwardRequest {
+        message,
+        space: strict,
+        thread: None,
+    };
+    let kept = c.daemon.call::<ops::SecretForward>(&request).await.reply;
+    assert!(
+        matches!(
+            &kept,
+            Reply::Reported {
+                outcome: Outcome::BurnConflictsRetentionFloor,
+                ..
+            }
+        ),
+        "{kept:?}"
+    );
+
     // ---- The giver is away when it is handed over: both say so, and nobody is kept awake ----
     a.reception.abort();
     let _ = (&mut a.reception).await;
