@@ -443,7 +443,10 @@ async fn explain(
                 .collect();
             if until.is_some() {
                 stops_at_expiry
-                    .push("other outstanding capability tokens by the upper bound".into());
+                    .push("high-risk capability tokens within one hour of revocation".into());
+                stops_at_expiry.push(
+                    "all other outstanding capability tokens within 24 hours of revocation".into(),
+                );
                 advice.push("The token deadline is an upper bound. Local disclosures cannot establish erasure.".into());
             }
             result.revocation = Some(rtk_api::dto::RevocationTrace {
@@ -1134,6 +1137,33 @@ async fn explain_endpoint(
             serde_json::to_value(report.detail())
                 .map_err(|_| Error::malformed("explain detail"))?,
         );
+        // The signed removal identifies the same revocation on every device
+        // of this principal, including one that only saw the broadcast.
+        if let Some(rtk_explain::explain::Item::Device(device)) = report.detail()
+            && device.revoked_at.is_some()
+            && device.principal
+                == endpoint
+                    .identity()
+                    .await
+                    .map_err(domain)?
+                    .credential
+                    .statement
+                    .principal_id
+            && let Some(entry) = endpoint
+                .identity_facts(device.principal)
+                .await
+                .map_err(domain)?
+                .removals
+                .iter()
+                .find(|entry| entry.removal.statement.device == device.id)
+            && let Some(detail) = result.detail.as_mut()
+        {
+            let id = endpoint
+                .device_revocation_request(&entry.removal)
+                .map_err(domain)?
+                .id;
+            detail["revocation"] = serde_json::json!(rtk_api::dto::RevocationId::from(id));
+        }
         if let Some(rtk_explain::explain::Item::Bound(bound)) = report.detail() {
             result.bounds = unavailable_guarantees(&bound.guarantees)?;
         }

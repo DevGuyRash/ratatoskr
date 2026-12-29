@@ -884,6 +884,12 @@ pub(super) async fn revocation_observations(
                     );
                 }
             }
+            held.extend(
+                endpoint
+                    .confirmed_deliveries(me, device)
+                    .await
+                    .map_err(domain)?,
+            );
             // A different device of the same principal can have a different
             // custodian. Never attribute this machine's inventory to that device.
             if device.is_none_or(|id| id == runtime.device())

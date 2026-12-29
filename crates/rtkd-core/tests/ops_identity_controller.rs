@@ -4071,6 +4071,42 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
     );
     assert!(!listed().await);
 
+    let detail = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Device(lost_device),
+            diagram: false,
+        })
+        .await,
+    )
+    .detail
+    .unwrap();
+    let id = serde_json::from_value(detail["revocation"].clone()).unwrap();
+    let exposure = a
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Revocation(id),
+            diagram: false,
+        })
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(result),
+        ..
+    } = exposure.reply
+    else {
+        panic!("the surviving endpoint can establish only local exposure");
+    };
+    let trace = result.revocation.unwrap();
+    assert!(
+        trace.readable_epochs.is_empty(),
+        "the lost device never joined the survivor's space"
+    );
+    assert!(
+        trace
+            .stops_at_expiry
+            .iter()
+            .any(|line| line.contains("one hour"))
+    );
+
     // The linked device's maintenance learns the removal from the principal's journal before it
     // publishes: the removed device never comes back.
     rtkd_core::identity::maintain(&d_runtime).await.unwrap();
