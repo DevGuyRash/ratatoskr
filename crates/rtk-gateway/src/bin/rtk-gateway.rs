@@ -114,6 +114,7 @@ async fn join(config: &str, space: &str, note: &str) -> Result<()> {
         space: Some(space.parse().map_err(|_| Error::from(Outcome::Malformed))?),
         link: None,
         note: note.to_owned(),
+        accept_disclosure: false,
         introduction: None,
     };
     let input = serde_json::to_string(&request).map_err(|_| Error::from(Outcome::Malformed))?;
