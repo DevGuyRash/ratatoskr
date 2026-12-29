@@ -4032,7 +4032,7 @@ pub(crate) fn join_offer(
         &invitation.statement.policy,
         ctx.now,
     )?;
-    crate::egress::check_host_operated(
+    crate::egress::check_local_admission(
         ctx,
         egress.as_ref(),
         invitation.statement.space,
@@ -4829,7 +4829,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         &record.policy,
         ctx.now,
     )?;
-    crate::egress::check_host_operated(ctx, offer.egress.as_ref(), space, &record.policy)?;
+    crate::egress::check_local_admission(ctx, offer.egress.as_ref(), space, &record.policy)?;
     if let Some(d) = &offer.egress {
         ctx.tx.put(
             "admission-egress",

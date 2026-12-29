@@ -709,12 +709,26 @@ pub(crate) fn check_join_declaration(
 /// a destination of a host party that the space's sequenced policy does not name but this
 /// endpoint knows, from the broker's operator statement above all (§3.4 path 4, §3.8). The other
 /// members judge an Add by the sequenced policy alone, so that they all judge it alike.
-pub(crate) fn check_host_operated(
+pub(crate) fn check_local_admission(
     ctx: &Ctx<'_>,
     declaration: Option<&Signed<EgressDeclaration>>,
     space: SpaceId,
     policy: &crate::SpacePolicy,
 ) -> Result<()> {
+    if let Some(list) = ctx
+        .tx
+        .get::<Signed<OrgDestinations>>(crate::store::kind::SINGLETON, ORG_LIST)?
+    {
+        verify_list(ctx, &list)?;
+        if !declaration.is_some_and(|d| {
+            d.statement
+                .destinations
+                .iter()
+                .all(|dest| list.statement.approved.contains(&dest.id))
+        }) {
+            return Err(Outcome::NotAdmitted.into());
+        }
+    }
     if policy.policy.min_label != rtk_types::ConfidentialityLabel::HostConfidential {
         return Ok(());
     }
@@ -862,4 +876,57 @@ pub(crate) fn end_link_path(ctx: &Ctx<'_>, space: SpaceId, link: rtk_types::Link
         ctx.tx.put("standing-plaintext-path", &storage, &path)?;
     }
     Ok(())
+}
+
+const ORG_LIST: &[u8] = b"org-approved-destinations";
+
+/// The org root's admission list (§7.5). An empty set permits only empty declarations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrgDestinations {
+    pub org: rtk_types::OrgId,
+    pub generation: rtk_types::Generation,
+    pub approved: BTreeSet<DestinationId>,
+}
+
+impl rtk_proto::Statement for OrgDestinations {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.org-approved-destinations",
+            rtk_crypto::KeyClass::OrgRoot,
+        )
+    }
+}
+
+fn verify_list(ctx: &Ctx<'_>, list: &Signed<OrgDestinations>) -> Result<()> {
+    let org = ctx.identity()?.credential.statement.org;
+    if list.statement.org != org
+        || list.statement.approved.len() > 4096
+        || list.statement.generation.0 == 0
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    list.verify(&crate::trust::root(ctx, org)?.key())?;
+    Ok(())
+}
+
+impl Endpoint {
+    /// Install the org's signed admission restriction on every space at this endpoint.
+    pub async fn install_org_destinations(&self, list: Signed<OrgDestinations>) -> Result<()> {
+        self.run_changed(move |ctx| {
+            verify_list(ctx, &list)?;
+            if let Some(old) = ctx
+                .tx
+                .get::<Signed<OrgDestinations>>(crate::store::kind::SINGLETON, ORG_LIST)?
+            {
+                if old == list {
+                    return Ok(());
+                }
+                if old.statement.generation >= list.statement.generation {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+            }
+            ctx.tx.put(crate::store::kind::SINGLETON, ORG_LIST, &list)
+        })
+        .await
+    }
 }

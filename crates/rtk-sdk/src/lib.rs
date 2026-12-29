@@ -152,7 +152,7 @@ mod error;
 mod evidence;
 mod extension;
 pub mod external;
-pub use egress::{EgressGrowth, StandingPath};
+pub use egress::{EgressGrowth, OrgDestinations, StandingPath};
 pub use join_link::{Guest, JoinLinks, MAX_JOIN_USES};
 pub use link_enroll::{EnrollSpec, LinkAnswer, LinkEnrollment};
 pub use link_join::{LinkParty, LinkRedemption, OpenedJoinTicket};

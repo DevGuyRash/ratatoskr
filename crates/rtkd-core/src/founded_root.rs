@@ -673,3 +673,9 @@ mod tests {
         assert!(own.contains(r#"among them (2): "bob", "a\nb"."#), "{own}");
     }
 }
+
+/// Sign the founder's org admission list (§7.5).
+pub async fn destinations(state: &Path, generation: u64, ids: &[String], out: &Path) -> Result<()> {
+    let (_runtime, root, anchor) = founder(state).await?;
+    org_root::sign_destinations(anchor.org, &root, generation, ids, out).await
+}

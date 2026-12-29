@@ -1062,6 +1062,50 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
     );
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     b.connected(WAIT).await.unwrap();
+    let list = |generation, approved| {
+        Signed::sign(
+            rtk_sdk::OrgDestinations {
+                org: pki.org,
+                generation: Generation(generation),
+                approved,
+            },
+            &pki.root,
+        )
+        .unwrap()
+    };
+    let deny = list(1, BTreeSet::new());
+    alice
+        .endpoint
+        .install_org_destinations(deny.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .admit(offer.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(alice.endpoint.space_info(space).await.unwrap().epoch, 0);
+    alice
+        .endpoint
+        .install_org_destinations(list(
+            2,
+            BTreeSet::from([destination("approved local model").id]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .install_org_destinations(deny)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
     let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     bob.endpoint

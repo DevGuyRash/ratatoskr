@@ -39,6 +39,14 @@ pub async fn apply(
     let Ok(identity) = endpoint.identity().await else {
         return Ok(());
     };
+    let path = founder.state_directory().join("approved-destinations.rce");
+    if let Some(bytes) = crate::partners::read(&path)? {
+        let signed = rtk_codec::from_slice(&bytes).map_err(domain)?;
+        endpoint
+            .install_org_destinations(signed)
+            .await
+            .map_err(domain)?;
+    }
     let credential = &identity.credential.statement;
     if credential.kind != PrincipalKind::Agent {
         return Ok(());
