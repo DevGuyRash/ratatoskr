@@ -1125,18 +1125,32 @@ async fn regression_window_edits_follow_the_limit_and_keep_current_charges() {
 impl Probe {
     async fn lend_urgent(&self, holder: &Member) {
         let right = Right::new("wake:urgent").unwrap();
-        let grant = self
-            .b
-            .issue_grant(
-                self.space,
-                holder.principal,
-                holder.endpoint.device_key(),
-                [right].into(),
-                self.clock.now().saturating_add(DurationMs::from_mins(20)),
-                None,
-            )
-            .await
-            .unwrap();
+        let expiry = self.clock.now().saturating_add(DurationMs::from_mins(20));
+        let deadline = tokio::time::Instant::now() + WAIT;
+        let grant = loop {
+            let result = self
+                .b
+                .issue_grant(
+                    self.space,
+                    holder.principal,
+                    holder.endpoint.device_key(),
+                    [right.clone()].into(),
+                    expiry,
+                    None,
+                )
+                .await;
+            // The lender may still be applying the broker's last policy notice.
+            // Retry only a stale fence refusal, never a grant with a reference.
+            match result {
+                Err(error)
+                    if error.outcome() == Outcome::PolicyInputStale
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                other => break other.unwrap(),
+            }
+        };
         for member in [holder, &self.bob] {
             eventually(&member.endpoint, || async {
                 member
