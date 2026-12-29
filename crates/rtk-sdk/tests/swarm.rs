@@ -619,3 +619,59 @@ async fn a_swarm_takes_secrets_by_the_class_a_member_declares_and_the_path_of_ea
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_member_cannot_queue_a_shared_reservation() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 6781, PrincipalKind::Agent).await;
+    let endpoint = &member.endpoint;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Swarm), SpaceKind::Group)
+        .await
+        .unwrap();
+    common::permit_spend(&member, &client, space).await;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(10))
+        .await
+        .unwrap();
+    let stop = endpoint
+        .andon(
+            space,
+            rtk_sdk::AndonScope::Principal(member.principal),
+            rtk_proto::AndonControl::StopExecution,
+            true,
+        )
+        .await
+        .unwrap();
+    let seq = client.wait_accepted(stop, WAIT).await.unwrap();
+    eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let result = endpoint
+        .request_with_budget(
+            RequestSpec {
+                space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability,
+                deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::None,
+                wake_targets: Default::default(),
+            },
+            Some(rtk_proto::BudgetClaim {
+                ledger: "compute".into(),
+                amount: 1,
+            }),
+        )
+        .await;
+    assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyDenied);
+    client.close().await;
+}
