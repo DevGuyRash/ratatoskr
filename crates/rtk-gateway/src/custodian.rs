@@ -257,7 +257,8 @@ impl CustodianClient {
                     return Err(Outcome::UnsupportedForRecipient.into());
                 }
                 let response = remote.exchange(call.clone(), digest).await;
-                if !matches!(&response, Ok((answer, seen, identity)) if *seen == digest && *identity == remote.standing().identity
+                if digest.is_some()
+                    && !matches!(&response, Ok((answer, seen, identity)) if *seen == digest && *identity == remote.standing().identity
                     && !matches!(answer, custodian::protocol::GateAnswer::Refused(Outcome::UnsupportedForRecipient)))
                 {
                     // It speaks for the evidence it was sent with, not for what a refresh
