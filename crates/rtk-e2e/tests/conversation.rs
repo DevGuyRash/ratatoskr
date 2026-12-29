@@ -256,7 +256,15 @@ async fn register_writer_follows_each_write_after_restart() {
     assert_eq!(won["status"], "completed");
     let loser = write("second", seq).await;
     assert_ne!(winner, loser);
-    let replacement = write("last", Value::Null).await;
+    let args = json!({"space":space,"write":{"register":"plan","value":"last","if_seq":null}});
+    let (_, shown) = daemon
+        .cli_human(&["state", "write", "--args", &args.to_string()])
+        .await;
+    let lookup = shown
+        .lines()
+        .find_map(|line| line.strip_prefix("rtk state result --args '"))
+        .unwrap();
+    let replacement: Value = serde_json::from_str(lookup.strip_suffix('\'').unwrap()).unwrap();
     assert_eq!(result(&daemon, &replacement).await["status"], "completed");
     daemon.restart().await;
     daemon.cli(&["up"], None).await;
