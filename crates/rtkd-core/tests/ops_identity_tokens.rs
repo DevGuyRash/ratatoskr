@@ -828,6 +828,15 @@ async fn leaving_stops_send_and_processing_and_a_peer_consumes_the_self_remove()
         Outcome::LeavePending,
     );
     let leave = b.request_space_leave(space).await.unwrap();
+    let view = complete(bob.call::<ops::SpaceGet>(&SpaceRequest { space }).await);
+    let pending = serde_json::to_value(&view).unwrap();
+    let pending = &pending["pending_leaves"][0];
+    assert_eq!(
+        pending["principal"],
+        serde_json::json!(bob.runtime.principal())
+    );
+    assert_eq!(pending["overdue"], false);
+    assert!(!pending["due_at"].is_null());
     refuse(
         bob.call::<ops::SpaceLeave>(&SpaceLeaveRequest {
             space,
