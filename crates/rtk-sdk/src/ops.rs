@@ -544,9 +544,6 @@ pub(crate) fn apply_sequenced(
     }
     crate::reshare::record(ctx, annotation, header, body)?;
     crate::attachment::record(ctx, message, body)?;
-    if !header.statement.burn_class.is_per_principal() {
-        crate::search::index(ctx.tx, message, body)?;
-    }
     crate::burn::track_quote(ctx.tx, message, body)?;
     if own && !history_only {
         crate::mention::record_sent(ctx, record, &header.statement, &body.mentions, message)?;
@@ -1258,6 +1255,9 @@ pub(crate) fn apply_sequenced(
             )?;
         }
         _ => {}
+    }
+    if !header.statement.burn_class.is_per_principal() {
+        crate::search::index(ctx.tx, message, body)?;
     }
     Ok(None)
 }
@@ -3291,7 +3291,6 @@ pub(crate) fn took_effect(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
 }
 
 /// Whether this message posted a notice its author had the right to post (§14.7).
-#[cfg(feature = "surface")]
 pub(crate) fn notice_posted(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
     Ok(tx
         .get::<NoticeRecord>(kind::NOTICE, &seq_key(message.space, message.seq))?
