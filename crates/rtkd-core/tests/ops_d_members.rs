@@ -330,18 +330,37 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     let (mut payload, _) = gifts::sealed(&team.alice, team.space, 64, 1, &[&team.alice]).await;
     payload.policy = policy_for_report(&team, &payload);
     let gift = gifts::post((&team.alice, &team.a), team.space, payload).await;
-    let sent = completed(a.call::<ops::Report>(&ReportRequest { messages: vec![gift], ..request }).await);
+    let sent = completed(
+        a.call::<ops::Report>(&ReportRequest {
+            messages: vec![gift],
+            ..request
+        })
+        .await,
+    );
     team.settle().await;
-    let read = completed(b.call::<ops::ReportRead>(&MessageRequest { message: sent.message }).await);
+    let read = completed(
+        b.call::<ops::ReportRead>(&MessageRequest {
+            message: sent.message,
+        })
+        .await,
+    );
     let detail = serde_json::to_value(read).unwrap();
-    let ordinary = serde_json::to_value(team.bob.endpoint.message_view(sent.message).await.unwrap()).unwrap();
+    let ordinary =
+        serde_json::to_value(team.bob.endpoint.message_view(sent.message).await.unwrap()).unwrap();
     for item in [&detail["messages"][0], &ordinary["content"]["reported"][0]] {
-        assert_eq!(item["use_policy"]["uses"][0]["name"], "http-header", "{item}");
+        assert_eq!(
+            item["use_policy"]["uses"][0]["name"], "http-header",
+            "{item}"
+        );
         assert!(item["use_policy"].get("token").is_none());
         assert!(!item.to_string().contains("envelopes"));
     }
     let original = team.alice.endpoint.message_view(gift).await.unwrap();
-    assert!(!serde_json::to_string(&original).unwrap().contains("http-header"));
+    assert!(
+        !serde_json::to_string(&original)
+            .unwrap()
+            .contains("http-header")
+    );
     a.close().await;
     b.close().await;
     close_broker_client(team.a).await;
@@ -3593,7 +3612,10 @@ fn policy_for_report(team: &Team, payload: &rtk_proto::SecretPayload) -> Vec<u8>
         budget::{BudgetMode, BudgetPolicy, Rate},
         custody::CapabilityEvidence,
         ledger::Charge,
-        policy::{Acknowledgments, ContainedForm, Destination, Recipient, Reveal, UseClause, UseForm, UsePolicy},
+        policy::{
+            Acknowledgments, ContainedForm, Destination, Recipient, Reveal, UseClause, UseForm,
+            UsePolicy,
+        },
     };
     use rtk_types::*;
     let principal = team.alice.principal;
@@ -3665,7 +3687,15 @@ fn policy_for_report(team: &Team, payload: &rtk_proto::SecretPayload) -> Vec<u8>
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     rtk_custodian::PolicyBundle {
-        pair: None, policy, root: None, relays: vec![], token: vec![42; 16], grant: None,
-        activation: None, grants: vec![],
-    }.encode().unwrap()
+        pair: None,
+        policy,
+        root: None,
+        relays: vec![],
+        token: vec![42; 16],
+        grant: None,
+        activation: None,
+        grants: vec![],
+    }
+    .encode()
+    .unwrap()
 }

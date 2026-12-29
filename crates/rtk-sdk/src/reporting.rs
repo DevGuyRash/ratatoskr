@@ -276,6 +276,9 @@ pub struct ReportedMessage {
 /// A reported message whose sender, header and content are proved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedMessage {
+    /// The reported policy as sent, without the capability token or any envelope.
+    #[cfg(feature = "surface")]
+    pub use_policy: Option<serde_json::Value>,
     pub sender_device: DeviceId,
     /// The sender's delegate that wrote it, where this endpoint knows of one (§12.5).
     pub on_behalf_of: Option<PrincipalId>,
@@ -607,7 +610,19 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
     // their length.
     let mut plaintext = zeroize::Zeroizing::new(Vec::new());
     rtk_codec::write_bytes(&mut plaintext, report.plaintext());
+    let decoded = rtk_proto::SealedBody::from_plaintext(&plaintext).ok();
     Ok(VerifiedMessage {
+        #[cfg(feature = "surface")]
+        use_policy: decoded.as_ref().and_then(|body| {
+            let Payload::Secret(secret) = &body.payload else {
+                return None;
+            };
+            let bundle = rtk_custodian::PolicyBundle::decode(&secret.policy).ok()?;
+            if bundle.policy.handle != secret.handle.id() {
+                return None;
+            }
+            serde_json::to_value(bundle.policy).ok()
+        }),
         sender_device: device,
         on_behalf_of: crate::delegate::writer(ctx, &header.statement)?,
         entry: HistoryEntry {
@@ -622,9 +637,9 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
                 &header.statement.kind,
             )?,
         },
-        body: rtk_proto::SealedBody::from_plaintext(&plaintext)
-            .ok()
-            .map(|body| SealedBodyView::of(&body, None, None)),
+        body: decoded
+            .as_ref()
+            .map(|body| SealedBodyView::of(body, None, None)),
     })
 }
 

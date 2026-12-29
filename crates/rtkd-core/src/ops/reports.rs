@@ -161,11 +161,13 @@ async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<Rep
                 verified: false,
                 sender_device: None,
                 content: None,
+                use_policy: None,
                 refused: None,
             };
             match item.verified {
                 Ok(proved) => {
                     view.verified = true;
+                    view.use_policy = proved.use_policy;
                     view.sender_device = Some(proved.sender_device);
                     view.content = proved
                         .body

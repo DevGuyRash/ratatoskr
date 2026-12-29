@@ -938,6 +938,7 @@ fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMe
         text: content.text,
         content: content.content.map(Box::new),
         secret: content.secret,
+        use_policy: proved.use_policy,
     })
 }
 

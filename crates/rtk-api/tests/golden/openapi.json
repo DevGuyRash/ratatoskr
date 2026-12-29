@@ -26992,6 +26992,9 @@
                   "string",
                   "null"
                 ]
+              },
+              "use_policy": {
+                "description": "The use policy as reported, without the capability token or envelopes."
               }
             },
             "required": [
@@ -27067,6 +27070,9 @@
               }
             ],
             "description": "The device that sent it, once verified."
+          },
+          "use_policy": {
+            "description": "The use policy as reported, without the capability token or envelopes."
           },
           "verified": {
             "description": "Whether its sender's signature, the broker's acceptance and its content were proved.",
