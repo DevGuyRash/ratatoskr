@@ -78,6 +78,13 @@ pub enum ConsentSubject {
     ViaBridge,
     /// An unknown party.
     Unknown,
+    /// A controller opts into direct introductions without a further ceremony.
+    DirectIntroduction {
+        /// Only members of this organization.
+        org: OrgId,
+        /// Optionally only this member.
+        principal: Option<PrincipalId>,
+    },
     /// A space whose policy permits notice registrations.
     NotifyAllowed,
     /// A current peer has registered a notice destination.
@@ -218,6 +225,13 @@ impl ConsentRule {
         {
             return Err(ProtoError::Invalid(
                 "consent rule: expected a space posture restriction",
+            ));
+        }
+        if matches!(subject, ConsentSubject::DirectIntroduction { .. })
+            && (action != ConsentAction::Contact || decision != ConsentDecision::Allow)
+        {
+            return Err(ProtoError::Invalid(
+                "direct introduction needs a contact allowance",
             ));
         }
         if matches!(subject, ConsentSubject::Secret { .. }) && action != ConsentAction::Secrets {

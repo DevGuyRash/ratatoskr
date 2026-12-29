@@ -118,7 +118,7 @@ rtk consent review
 rtk consent review --code CODE
 ```
 
-Until then an introduction waits in `rtk airlock list`.
+A stranger’s direct introduction waits in `rtk airlock list` even after a general review. To accept one sender in advance, sign a Contact allowance with subject `{"direct-introduction":{"org":"ORG","principal":"PRINCIPAL"}}` in a replacement manifest. To propose this for all listed members of your organization, set `initial_direct_introductions = true` under `[consent]` in `daemon.toml` **before enrollment**. The controller must sign the version containing it. The founding installation signs its first version itself. Changing the setting later does not change existing agents. To withdraw the opt-in, remove the rule. Your organization’s contact limits still apply. Introductions within a space always wait. This is how the prior consent in §4.3 and F3 fits the airlock in §12.9.
 
 Run these commands in the directory the agent works in. Enrollment binds that directory and everything below it to this agent, and `rtk` refuses to act as another one there.
 

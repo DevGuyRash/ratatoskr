@@ -85,7 +85,7 @@ pub(crate) async fn standing(runtime: &EndpointRuntime) -> Result<rtk_api::dto::
         ),
         None => (
             State::Unreviewed,
-            "Nobody has reviewed what this agent accepts: introductions wait in `rtk airlock list` until the person who controls it approves with `rtk consent review`. Without that, it declines them 30 days after it was enrolled.",
+            "Nobody has reviewed what this agent accepts: introductions wait in `rtk airlock list`. Without `rtk consent review`, its initial allowances lapse after 30 days.",
         ),
         Some(review) if review.due() < endpoint.now() => (
             State::Lapsed,
@@ -705,7 +705,6 @@ pub(crate) async fn review(
 
 fn render(shown: &ConsentUnderReview, events: &rtk_identity::IdentityState) -> String {
     use std::fmt::Write;
-    let signed = shown.review.is_some();
     let rule = |text: &mut String, rule: &rtk_proto::ConsentRule| {
         let mut limits = String::new();
         if let Some(ceiling) = rule.ceiling() {
@@ -717,11 +716,14 @@ fn render(shown: &ConsentUnderReview, events: &rtk_identity::IdentityState) -> S
         if let Some(derivative) = rule.derivative() {
             let _ = write!(limits, ", derivatives {derivative:?}");
         }
-        if !signed
-            && rule.action() == ConsentAction::Contact
+        if rule.action() == ConsentAction::Contact
             && rule.decision() == ConsentDecision::Allow
+            && !matches!(
+                rule.subject(),
+                rtk_proto::ConsentSubject::DirectIntroduction { .. }
+            )
         {
-            limits.push_str(", but introductions wait until you approve this version");
+            limits.push_str(", introductions still wait in the airlock");
         }
         let named = rtk_policy::RuleRef::from_rule(rule);
         let end = rule

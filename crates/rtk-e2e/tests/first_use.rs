@@ -24,8 +24,14 @@ struct Installation {
 
 impl Installation {
     fn new() -> Self {
+        let state = rtk_testkit::private_tempdir().unwrap();
+        // Direct conversations in these journeys are pre-approved at enrollment.
+        operator_edits(
+            state.path(),
+            "[consent]\ninitial_direct_introductions = true\n",
+        );
         Self {
-            state: rtk_testkit::private_tempdir().unwrap(),
+            state,
             work: rtk_testkit::private_tempdir().unwrap(),
             daemon: None,
         }

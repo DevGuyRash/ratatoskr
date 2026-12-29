@@ -470,8 +470,7 @@ fn review(ctx: &Ctx<'_>) -> Result<Option<ConsentReview>> {
     ctx.tx.get(kind::SINGLETON, REVIEW)
 }
 
-/// Whether a live rule this principal's controller signed allows `action` in `world`. An
-/// allowance from anywhere else, such as the unsigned reference manifest, does not count.
+/// Whether a live, reviewed rule explicitly accepts this direct introduction.
 pub(crate) fn controller_allows(
     ctx: &Ctx<'_>,
     action: rtk_proto::ConsentAction,
@@ -484,9 +483,13 @@ pub(crate) fn controller_allows(
     let Some(review) = review(ctx)? else {
         return Ok(false);
     };
-    manifest
-        .rules
-        .retain(|rule| rule.decision() != ConsentDecision::Allow || review.issued.contains(rule));
+    manifest.rules.retain(|rule| {
+        rule.decision() != ConsentDecision::Allow
+            || matches!(
+                rule.subject(),
+                rtk_proto::ConsentSubject::DirectIntroduction { .. }
+            ) && review.issued.contains(rule)
+    });
     Ok(rules.evaluate(ctx, action, world, false)?.is_allow())
 }
 
@@ -620,7 +623,7 @@ impl Endpoint {
             if crate::ops::consent_config(ctx.tx)?.0.is_some() {
                 return Ok(());
             }
-            match reference(ctx)? {
+            match initial(ctx)? {
                 Some(manifest) => issue(ctx, None, &manifest),
                 None => Ok(()),
             }
@@ -633,7 +636,7 @@ impl Endpoint {
     /// again. `None` when nothing is due.
     pub async fn consent_to_issue(&self) -> Result<Option<ConsentManifest>> {
         self.run(|ctx| {
-            let Some(reference) = reference(ctx)? else {
+            let Some(reference) = initial(ctx)? else {
                 return Ok(None);
             };
             let due = || match (crate::ops::consent_config(ctx.tx)?.0, review(ctx)?) {
@@ -773,6 +776,34 @@ impl Endpoint {
         })
         .await
     }
+}
+
+/// An operator can propose a standing opt-in only at enrollment. It remains visible
+/// as a loosening against the release reference and needs a controller signature.
+fn initial(ctx: &Ctx<'_>) -> Result<Option<ConsentManifest>> {
+    let Some(mut manifest) = reference(ctx)? else {
+        return Ok(None);
+    };
+    if crate::ops::consent_config(ctx.tx)?
+        .1
+        .is_some_and(|policy| policy.initial_direct_introductions)
+    {
+        manifest.rules.push(ConsentRule::new(
+            rtk_proto::ConsentSubject::DirectIntroduction {
+                org: ctx.identity()?.credential.statement.org,
+                principal: None,
+            },
+            rtk_proto::ConsentAction::Contact,
+            ConsentDecision::Allow,
+            None,
+            rtk_proto::ConsentScope::Global,
+            Some(ctx.now.saturating_add(ALLOWANCE)),
+            false,
+            None,
+            None,
+        )?);
+    }
+    Ok(Some(manifest))
 }
 
 /// The release's reference manifest for this principal (F3), if it has one.

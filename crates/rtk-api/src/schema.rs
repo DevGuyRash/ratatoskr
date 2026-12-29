@@ -857,6 +857,10 @@ enum ConsentSubjectSchema {
     Anyone,
     ViaBridge,
     Unknown,
+    DirectIntroduction {
+        org: Via<OrgId>,
+        principal: Option<Via<PrincipalId>>,
+    },
     NotifyAllowed,
     PeerNotify,
     DestinationOutside(std::collections::BTreeSet<String>),

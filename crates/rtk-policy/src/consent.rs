@@ -154,6 +154,9 @@ pub struct ConsentWorld {
 pub struct AgentConsentPolicy {
     /// Organization the agent belongs to.
     pub own_org: Option<OrgId>,
+    /// Include an explicit direct-introduction opt-in in the first version for review.
+    #[serde(default)]
+    pub initial_direct_introductions: bool,
     /// Roles in which another principal's membership is trusted for contact/admission: a role
     /// name in a space, or [`org_role`], the role an org gives a principal by its credential.
     pub allowed_org_roles: BTreeSet<(OrgId, String)>,
@@ -909,6 +912,14 @@ fn subject_matches(subject: &ConsentSubject, world: &ConsentWorld) -> bool {
             world.operation.as_ref() == Some(name)
                 && principal.is_none_or(|p| world.sender == Some(p))
         }
+        ConsentSubject::DirectIntroduction { org, principal } => {
+            !world.via_bridge
+                && !world.shared_space
+                && world.sender_org == Some(*org)
+                && world
+                    .sender
+                    .is_some_and(|sender| principal.is_none_or(|named| named == sender))
+        }
         ConsentSubject::NotifyAllowed => world.notify_allowed,
         ConsentSubject::PeerNotify => world.peer_notify,
         ConsentSubject::DestinationOutside(list) => world
@@ -961,6 +972,10 @@ pub fn format_subject(subject: &ConsentSubject) -> String {
             "operation {name:?} from {}",
             principal.map_or_else(|| "anyone".into(), |p| p.to_string())
         ),
+        ConsentSubject::DirectIntroduction { org, principal } => {
+            let who = principal.map_or_else(|| "listed members".to_owned(), |p| p.to_string());
+            format!("accept direct introductions from {who} of {org} without asking")
+        }
         ConsentSubject::NotifyAllowed => "spaces permitting notify".into(),
         ConsentSubject::PeerNotify => "peers with notify registrations".into(),
         ConsentSubject::DestinationOutside(list) => format!("destinations outside {list:?}"),
@@ -1688,7 +1703,7 @@ fn subject_narrows(old: &ConsentSubject, new: &ConsentSubject) -> bool {
         return true;
     }
     match old {
-        ConsentSubject::Anyone => true,
+        ConsentSubject::Anyone => !matches!(new, ConsentSubject::DirectIntroduction { .. }),
         ConsentSubject::Principal(p) => {
             matches!(new, ConsentSubject::Operation { principal: Some(sender), .. } | ConsentSubject::Secret { principal: Some(sender), .. } if p == sender)
         }

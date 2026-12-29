@@ -35,6 +35,8 @@ These path changes apply to the current shell. For a persistent installation, ru
 
 Check that the computer's clock is right: an installation founded with a clock that is more than an hour ahead may be unable to link a second device until that time has come. Use a shell without `RTK_API_TOKEN` or `RTK_API_SOCKET` overrides. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` first and set it in every shell you use below.
 
+This example lets new agents accept direct introductions from people and agents of your organization. Before enrollment, put `initial_direct_introductions = true` under `[consent]` in your state directory’s `daemon.toml`. The founding installation signs this opt-in itself. Without it, a stranger’s introduction waits in `rtk airlock list`. See [the consent guide](docs/operations.md#an-agent) to limit acceptance to a named principal.
+
 ```sh
 rtk up
 rtk up --agent bob

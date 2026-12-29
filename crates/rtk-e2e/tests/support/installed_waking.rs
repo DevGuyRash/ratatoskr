@@ -108,6 +108,7 @@ pub fn starter(credential: &str) {
 }
 
 pub fn waking(report: &mut Report) {
+    installed_journey::configure_consent(Service::Endpoint, "initial_direct_introductions = true");
     let (alice, bob) = (Minted::new(), Minted::new());
     let configuration = result(rtk(
         OPERATOR,
