@@ -628,10 +628,7 @@ fn attachment_deadline_and_key_are_both_authenticated() {
     let keys = keys();
     let mut body = declared_body();
     body.attachments[0].expires_at = Some(at(5000));
-    let mut timed_header = header(Kind::Text, OpClass::Inform);
-    timed_header.retention_class = timed_header
-        .retention_class
-        .with_attachment_deadline(body.attachment_deadline());
+    let timed_header = header(Kind::Text, OpClass::Inform);
     let mut sent = send(&keys, timed_header, &body, &[4096]);
     assert_eq!(
         open(&keys, &sent).unwrap().body().attachments[0].expires_at,

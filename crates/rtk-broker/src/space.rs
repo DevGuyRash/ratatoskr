@@ -2758,9 +2758,7 @@ where
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let accepted_at = now;
-        if has_files != message.file_instruction.is_some()
-            || header.retention_class.attachment_deadline().is_some()
-        {
+        if has_files != message.file_instruction.is_some() {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
         let closing = header.claimed_state_change == Some(StateChange::CloseSpace);

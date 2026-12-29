@@ -313,6 +313,7 @@ where
         Some(bob.principal)
     );
 
+    timed.file_opening = Some(rtk_crypto::FileOpening::from_bytes([53; 32]));
     // A timed opening with the right deadline can still prove a kind lie.
     // Quarantine stores the exact opening for the moderator.
     let request = RequestId::from_bytes([98; 16]);
@@ -320,9 +321,7 @@ where
         request_id: request,
         ancestry_digest: AncestryDigest::root(&space, &request),
         idempotency_key: IdempotencyKey([98; 16]),
-        retention_class: header_template
-            .retention_class
-            .with_attachment_deadline(timed.attachment_deadline()),
+        file_commitment: timed.file_commitment().unwrap(),
         ..header_template.clone()
     };
     let original = std::mem::replace(
@@ -499,13 +498,14 @@ where
         .unwrap();
     for (salt, retention) in [
         (45, RetentionClass::default()),
+        (47, RetentionClass::default()),
         (
             46,
             RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(1))).unwrap(),
         ),
     ] {
         let request = RequestId::from_bytes([salt; 16]);
-        let header = PublicHeader {
+        let mut header = PublicHeader {
             kind: Kind::Request,
             op_class: send_class,
             request_id: request,
@@ -516,7 +516,7 @@ where
             idempotency_key: IdempotencyKey([salt; 16]),
             ..header_template.clone()
         };
-        let body = SealedBody::new(
+        let mut body = SealedBody::new(
             Payload::Request(RequestPayload {
                 op: "send".into(),
                 args: args.clone(),
@@ -525,6 +525,11 @@ where
             }),
             raw.franking(),
         );
+        if salt == 47 {
+            body.attachments = std::mem::take(&mut timed.attachments);
+            body.file_opening = Some(rtk_crypto::FileOpening::from_bytes([54; 32]));
+            header.file_commitment = body.file_commitment().unwrap();
+        }
         let send = raw.seal(&pki, space, header, &body);
         let accepted: rtk_proto::SendAccepted =
             broker.sequence_raw(raw.device, send).await.open().unwrap();

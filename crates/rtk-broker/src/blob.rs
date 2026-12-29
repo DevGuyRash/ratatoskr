@@ -557,13 +557,13 @@ impl BlobStore {
             if end.is_some_and(|at| at <= sent) || self.sealed(space, blob).await?.is_none() {
                 return Err(denied());
             }
-            if !header.burn_class.hide_until_floor {
-                rtk_retention::policy::check_attachment_floor(
-                    class.with_attachment_deadline(end),
-                    sent,
-                )
-                .map_err(|e| BrokerError::from_outcome(&e))?;
-            }
+            rtk_retention::policy::check_attachment_floor(
+                class,
+                sent,
+                end,
+                header.burn_class.hide_until_floor,
+            )
+            .map_err(|e| BrokerError::from_outcome(&e))?;
             let dir = self.path(space, blob);
             let (original, introduction) = deadline(&dir).await?;
             if introduction {

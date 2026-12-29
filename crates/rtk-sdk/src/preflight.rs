@@ -193,7 +193,7 @@ impl Endpoint {
         mut compose: crate::Compose,
         copies: Vec<(MessageRef, usize)>,
         max_bytes: u64,
-        deadlines: Vec<rtk_types::Timestamp>,
+        mut deadlines: Vec<rtk_types::Timestamp>,
         key: rtk_types::RequestId,
         intent: [u8; 32],
     ) -> Result<Option<(SendPreview, EndpointPreview)>> {
@@ -202,8 +202,10 @@ impl Endpoint {
                 return Ok(None);
             }
             for (source, index) in copies {
-                crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
-                    .map_err(SdkError::Outcome)?;
+                let copy =
+                    crate::attachment::copy_source(ctx, source, index, compose.space, max_bytes)?
+                        .map_err(SdkError::Outcome)?;
+                deadlines.extend(copy.expires_at);
                 compose.derived_from.insert(source);
             }
             preview_in(ctx, compose, deadlines).map(Some)
@@ -324,9 +326,13 @@ fn send_in(
         if crate::transparent::travels(&record, &kind)? {
             return Err(Outcome::PolicyDenied.into());
         }
-        if let Err(error) =
-            crate::attachment::check_deadline(&record, envelope.retention, at, ctx.now)
-        {
+        if let Err(error) = crate::attachment::check_deadline(
+            &record,
+            envelope.retention,
+            at,
+            ctx.now,
+            class.hide_until_floor,
+        ) {
             let outcome = rtk_types::HasOutcome::outcome(&error);
             if !conflicts.contains(&outcome) {
                 conflicts.push(outcome);

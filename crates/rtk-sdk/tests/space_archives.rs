@@ -613,7 +613,7 @@ async fn timed_access_ends_on_both_devices_without_losing_text_or_sibling() {
             .await
             .unwrap();
         compose.attachments.push(if name == "first" {
-            file.expire_at(deadline, &a).await.unwrap()
+            file.expire_after(DurationMs::from_secs(5)).unwrap()
         } else {
             file
         });
@@ -649,7 +649,7 @@ async fn timed_access_ends_on_both_devices_without_losing_text_or_sibling() {
             b.as_ref(),
         )
         .await;
-    assert_eq!(copy.err().unwrap().outcome(), Outcome::PolicyDenied);
+    assert_eq!(copy.unwrap().info().expires_at, Some(deadline));
 
     clock.advance(DurationMs::from_millis(1));
     assert_eq!(

@@ -508,7 +508,8 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
             .ok()
             .map(|body| {
                 let mut view = SealedBodyView::of(&body, None, None);
-                for file in &mut view.attachments {
+                for (file, source) in view.attachments.iter_mut().zip(&body.attachments) {
+                    file.expires_at = source.deadline(statement.delivered_at);
                     file.erased = file.expires_at.is_some_and(|end| end <= ctx.clock);
                 }
                 view

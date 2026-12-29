@@ -34,9 +34,7 @@ pub fn live_retention(current: RetentionClass, sent: RetentionClass) -> Retentio
     let ceiling = earlier(current.ceiling(), held);
     let floor = current.floor().max(sent.floor());
     let floor = ceiling.map_or(floor, |end| floor.min(end));
-    RetentionClass::new(floor, ceiling)
-        .expect("floor capped at the effective ceiling")
-        .with_attachment_deadline(sent.attachment_deadline())
+    RetentionClass::new(floor, ceiling).expect("floor capped at the effective ceiling")
 }
 
 fn earlier(a: Option<DurationMs>, b: Option<DurationMs>) -> Option<DurationMs> {
@@ -318,13 +316,20 @@ impl AttachmentFloors {
     }
 }
 
-/// Check the signed attachment limit at the sequencer's timestamp (§8.3).
-/// A later read or retry uses the original stamp, never its local clock.
-pub fn check_attachment_floor(class: RetentionClass, sequenced_at: Timestamp) -> Result<(), Error> {
-    if let Some(at) = class.attachment_deadline()
-        && at < add(sequenced_at, class.floor())?
-    {
-        return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+/// Check a committed file end at the original sequencer timestamp (§8.3).
+pub fn check_attachment_floor(
+    class: RetentionClass,
+    sequenced_at: Timestamp,
+    end: Option<Timestamp>,
+    hide_until_floor: bool,
+) -> Result<(), Error> {
+    if let Some(at) = end {
+        if at <= sequenced_at {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
+        if !hide_until_floor && at < add(sequenced_at, class.floor())? {
+            return Err(Error::Refused(Outcome::BurnConflictsRetentionFloor));
+        }
     }
     Ok(())
 }
@@ -424,15 +429,23 @@ impl AcceptanceContract {
         class: &HeaderBurnClass,
         sequenced_at: Timestamp,
     ) -> Result<(), Error> {
+        self.check_evidence(envelope, class, sequenced_at, None)
+    }
+
+    /// Include the first sealed file end, resolved at acceptance (§8.4).
+    pub fn check_evidence(
+        &self,
+        envelope: &Envelope,
+        class: &HeaderBurnClass,
+        sequenced_at: Timestamp,
+        first_file_end: Option<Timestamp>,
+    ) -> Result<(), Error> {
         if !self.independently_reproducible {
             return Ok(());
         }
         let end = self.retain_until()?;
         let conflict = || Error::Refused(Outcome::BurnConflictsAcceptanceContract);
-        if envelope
-            .retention
-            .attachment_deadline()
-            .is_some_and(|at| at < end)
+        if first_file_end.is_some_and(|at| at < end)
             || envelope
                 .ceiling_at(sequenced_at)?
                 .is_some_and(|at| at < end)

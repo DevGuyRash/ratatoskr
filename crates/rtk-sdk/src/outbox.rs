@@ -1171,19 +1171,16 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if let Payload::Request(request) = &compose.payload
         && request.independently_reproducible_evidence
     {
-        // The signed class is built later, from these same prepared attachments.
-        let mut evidence = envelope.clone();
-        evidence.retention = envelope.retention.with_attachment_deadline(
-            compose
-                .attachments
-                .iter()
-                .filter_map(|a| a.attachment.deadline(ctx.now))
-                .min(),
-        );
-        rtk_retention::policy::AcceptanceContract::c1(request.deadline).check(
-            &evidence,
+        let end = compose
+            .attachments
+            .iter()
+            .filter_map(|a| a.attachment.deadline(ctx.now))
+            .min();
+        rtk_retention::policy::AcceptanceContract::c1(request.deadline).check_evidence(
+            &envelope,
             &burn_class,
             ctx.now,
+            end,
         )?;
     }
     // Protocol replies may be queued while a confirmation is pending; their content is
@@ -1257,7 +1254,13 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             if crate::transparent::travels(&record, &kind)? {
                 return Err(Outcome::PolicyDenied.into());
             }
-            crate::attachment::check_deadline(&record, envelope.retention, at, ctx.now)?;
+            crate::attachment::check_deadline(
+                &record,
+                envelope.retention,
+                at,
+                ctx.now,
+                burn_class.hide_until_floor,
+            )?;
         }
         body.attachments.push(prepared.attachment);
     }
@@ -2044,10 +2047,7 @@ fn prepare_in_order(
     }
     let plaintext = pending_body(ctx.tx, &entry)?;
     let mut body = crate::store::stored_body(&plaintext)?;
-    if body
-        .attachment_deadline()
-        .is_some_and(|end| end <= ctx.clock)
-    {
+    if body.absolute_file_end().is_some_and(|end| end <= ctx.clock) {
         entry.state = EntryState::Failed(Outcome::TargetBurned);
         store(ctx.tx, &entry)?;
         return Ok(true);

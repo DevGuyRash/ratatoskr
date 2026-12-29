@@ -656,9 +656,8 @@ fn a_signed_full_key_opening_cannot_be_relabelled_as_a_timed_digest_report() {
         media_type: "text/plain".into(),
     });
     let mut h = header([]);
-    h.retention_class = h
-        .retention_class
-        .with_attachment_deadline(body.attachment_deadline());
+    body.file_opening = Some(rtk_crypto::FileOpening::from_bytes([31; 32]));
+    h.file_commitment = body.file_commitment().unwrap();
     let input = h.commitment_input().unwrap();
     // The old header input was the bare RCE map, and the opening
     // included the live key. Even a fresh envelope must not validate it.

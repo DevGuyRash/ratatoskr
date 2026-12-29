@@ -494,16 +494,8 @@ fn judge_item(
     .map_err(at_step(4))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
-            check_request(
-                ctx,
-                record,
-                &header,
-                sender,
-                payload,
-                boundary,
-                opened.annotation().statement.delivered_at,
-            )
-            .map_err(at_step(4))?;
+            check_request(ctx, record, &header, sender, payload, boundary, &opened)
+                .map_err(at_step(4))?;
             RequestChecked::attest(&opened)
         }
         Payload::Result(payload) => {
@@ -708,8 +700,9 @@ fn check_request(
     sender: &DeviceCertificate,
     payload: &rtk_proto::RequestPayload,
     boundary: Boundary,
-    sequenced_at: rtk_types::Timestamp,
+    opened: &Opened,
 ) -> Result<()> {
+    let sequenced_at = opened.annotation().statement.delivered_at;
     if payload.deadline <= ctx.now {
         return Err(Outcome::TimedOut.into());
     }
@@ -747,10 +740,11 @@ fn check_request(
         // Admission uses the actual parent envelope and original sequencing time, before
         // validation receipts or request records can attest the contract (PRD §8.4).
         let envelope = crate::space_management::message_envelope(ctx.tx, record, header)?;
-        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check(
+        rtk_retention::policy::AcceptanceContract::c1(payload.deadline).check_evidence(
             &envelope,
             &header.burn_class,
             sequenced_at,
+            opened.body().first_file_end(sequenced_at),
         )?;
     }
     Ok(())
@@ -2387,10 +2381,6 @@ pub(crate) fn accept_entry(
     if statement.header_digest != header.digest()? || statement.space != entry.space {
         return Err(SdkError::Outcome(Outcome::HeaderMismatch));
     }
-    rtk_retention::policy::check_attachment_floor(
-        header.statement.retention_class,
-        statement.delivered_at,
-    )?;
     observe_generation(ctx.tx, statement.space, statement.generation)?;
     // The broker records it with everything it accepts (§4.6). A partner's does so for itself, and
     // the own one hears nothing of it (§18.1).
@@ -2434,6 +2424,18 @@ pub(crate) fn accept_entry(
                 Err(fault) => return Err(fault),
             };
             let record = space::load(ctx.tx, entry.space)?;
+            if let Some(bytes) = &body {
+                let original = crate::store::stored_body(bytes)?;
+                if original.file_commitment()? != header.statement.file_commitment {
+                    return Err(Outcome::HeaderMismatch.into());
+                }
+                rtk_retention::policy::check_attachment_floor(
+                    header.statement.retention_class,
+                    statement.delivered_at,
+                    original.first_file_end(statement.delivered_at),
+                    header.statement.burn_class.hide_until_floor,
+                )?;
+            }
             ctx.tx.put_with_secret(
                 kind::MESSAGE,
                 &seq_key(message.space, message.seq),
@@ -2976,8 +2978,14 @@ fn take_opened(
             if clear {
                 return Err(Rejection::Step(3, Outcome::PolicyDenied));
             }
-            crate::attachment::check_deadline(record, retention, deadline, at)
-                .map_err(at_step(3))?;
+            crate::attachment::check_deadline(
+                record,
+                retention,
+                deadline,
+                at,
+                header.statement.burn_class.hide_until_floor,
+            )
+            .map_err(at_step(3))?;
         }
         judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });

@@ -115,8 +115,16 @@ impl SealedBody {
         }
     }
 
-    /// Only the earliest deadline is needed to check every attachment against the floor.
-    pub fn attachment_deadline(&self) -> Option<rtk_types::Timestamp> {
+    /// Earliest evidence loss from file terms, relative to message acceptance.
+    pub fn first_file_end(&self, accepted: rtk_types::Timestamp) -> Option<rtk_types::Timestamp> {
+        self.attachments
+            .iter()
+            .filter_map(|file| file.deadline(accepted))
+            .min()
+    }
+
+    /// Before acceptance only absolute ends can already have elapsed.
+    pub fn absolute_file_end(&self) -> Option<rtk_types::Timestamp> {
         self.attachments.iter().filter_map(|a| a.expires_at).min()
     }
 

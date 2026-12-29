@@ -216,16 +216,14 @@ pub(crate) fn check_deadline(
     retention: rtk_types::RetentionClass,
     at: Timestamp,
     sent: Timestamp,
+    hide_until_floor: bool,
 ) -> Result<()> {
     let class = rtk_proto::HeaderBurnClass {
         triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime { at }]),
-        hide_until_floor: false,
+        hide_until_floor,
     };
     crate::space_management::check_send(record, &class)?;
-    rtk_retention::policy::check_attachment_floor(
-        retention.with_attachment_deadline(Some(at)),
-        sent,
-    )?;
+    rtk_retention::policy::check_attachment_floor(retention, sent, Some(at), hide_until_floor)?;
     Ok(())
 }
 
@@ -271,7 +269,7 @@ pub(crate) fn copy_source(
     index: usize,
     destination: SpaceId,
     max_bytes: u64,
-) -> Result<std::result::Result<(Attachment, bool), Outcome>> {
+) -> Result<std::result::Result<Attachment, Outcome>> {
     if source.space != destination {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -279,7 +277,7 @@ pub(crate) fn copy_source(
         Ok(original) => original,
         Err(outcome) => return Ok(Err(outcome)),
     };
-    if original.expires_at.is_some() {
+    if once {
         return Ok(Err(Outcome::PolicyDenied));
     }
     if original.size > max_bytes {
@@ -290,7 +288,7 @@ pub(crate) fn copy_source(
     let held = crate::receive::held(ctx.tx, source)?;
     let body = crate::receive::held_body(ctx.tx, &held)?;
     crate::derivation::quote_consent(ctx, source, held.sender, &body)?;
-    Ok(Ok((original, once)))
+    Ok(Ok(original))
 }
 
 fn attachment(
@@ -685,34 +683,22 @@ impl Endpoint {
         blobs: &B,
     ) -> Result<PreparedAttachment> {
         validate_metadata(&name, &media_type)?;
-        let (original, once, sealer, buckets) = self
+        let (original, sealer, buckets) = self
             .run_changed(move |ctx| {
-                let (original, once) =
-                    match copy_source(ctx, source, index, destination, max_bytes)? {
-                        Ok(original) => original,
-                        Err(outcome) => return Ok(Err(outcome)),
-                    };
+                let original = match copy_source(ctx, source, index, destination, max_bytes)? {
+                    Ok(original) => original,
+                    Err(outcome) => return Ok(Err(outcome)),
+                };
                 let record = crate::space::load(ctx.tx, destination)?;
                 crate::space::require_sendable(&record)?;
                 Ok(Ok((
                     original,
-                    once,
                     AttachmentSealer::new(&mut *ctx.rng),
                     record.policy.padding().to_vec(),
                 )))
             })
             .await?
             .map_err(SdkError::Outcome)?;
-        if once {
-            self.dispatch_part(
-                source,
-                u64::try_from(index)
-                    .ok()
-                    .and_then(|index| index.checked_add(1))
-                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
-            )
-            .await?;
-        }
         let hash = original.sealed.ciphertext_hash;
         let size = original.size;
         let chunks = u32::try_from(size.max(1).div_ceil(CHUNK_SIZE as u64))
@@ -769,7 +755,8 @@ impl Endpoint {
         let sealed = sealed.ok_or(SdkError::Outcome(Outcome::HeaderMismatch))?;
         // The source authenticated completely; it must still be readable before the copy is
         // uploaded where other members can fetch it.
-        self.run_changed(move |ctx| read_gate(ctx, source, None))
+        let deadline = original.expires_at;
+        self.run_changed(move |ctx| read_gate(ctx, source, deadline))
             .await?
             .map_err(SdkError::Outcome)?;
         self.upload(
@@ -786,7 +773,7 @@ impl Endpoint {
             space: destination,
             attachment: Attachment {
                 expires_after: None,
-                expires_at: None,
+                expires_at: deadline,
                 sealed,
                 size,
                 name,

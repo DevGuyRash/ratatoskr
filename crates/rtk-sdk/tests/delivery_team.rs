@@ -1054,8 +1054,22 @@ async fn both_acceptance_controls_enforce_the_reproducible_evidence_contract() {
             supersedes: None,
         }),
     );
-    short.retention =
-        rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1)));
+    short.attachments.push(
+        team.alice
+            .endpoint
+            .prepare_attachment(
+                team.space,
+                std::io::Cursor::new(b"evidence".to_vec()),
+                "item".into(),
+                "text/plain".into(),
+                100,
+                &team.a,
+            )
+            .await
+            .unwrap()
+            .expire_after(DurationMs::from_hours(1))
+            .unwrap(),
+    );
     let id = team.alice.endpoint.send(short).await.unwrap();
     team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
         .await;

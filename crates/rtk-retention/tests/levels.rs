@@ -67,11 +67,9 @@ fn cited_attachment_must_last_through_dispute_close_even_under_a_longer_live_pol
         (end.checked_sub(D::from_millis(1)).unwrap(), false),
         (end, true),
     ] {
-        let signed = RetentionClass::new(D::ZERO, Some(D::from_days(60)))
-            .unwrap()
-            .with_attachment_deadline(Some(at));
+        let signed = RetentionClass::new(D::ZERO, Some(D::from_days(60))).unwrap();
         envelope.retention = rtk_retention::policy::live_retention(current, signed);
-        let verdict = contract.check(&envelope, &Default::default(), sent);
+        let verdict = contract.check_evidence(&envelope, &Default::default(), sent, Some(at));
         if allowed {
             verdict.unwrap();
         } else {

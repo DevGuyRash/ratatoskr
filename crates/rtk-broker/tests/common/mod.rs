@@ -3335,7 +3335,6 @@ pub async fn attach(
         .collect::<Vec<_>>();
     let mut h = send.header.statement.clone();
     h.file_commitment = Some(rtk_proto::files::commitment(&opening, &uses).unwrap());
-    h.retention_class = h.retention_class.with_attachment_deadline(None);
     let header = Signed::sign(h, &client.id.key).unwrap();
     let epoch = u64::from_be_bytes(send.mls[21..29].try_into().unwrap());
     *send = message_with(header, space, epoch, &mls_payload(&send.mls));

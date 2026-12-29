@@ -137,7 +137,7 @@ impl PublicHeader {
         let header = HeaderForCommitment::of(self);
         // Bind the interpretation of the 32-byte key slots into the signed
         // commitment. The input for messages without timed files is unchanged.
-        if self.retention_class.attachment_deadline().is_some() {
+        if self.file_commitment.is_some() {
             Ok(rtk_codec::to_vec(&(FRANKING_VERSION, header))?)
         } else {
             Ok(rtk_codec::to_vec(&header)?)

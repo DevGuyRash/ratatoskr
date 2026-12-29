@@ -125,11 +125,16 @@ pub(crate) fn check_evidence(
             return Err(Outcome::BurnConflictsAcceptanceContract.into());
         }
         let envelope = crate::space_management::message_envelope(ctx.tx, &space, header)?;
-        contract.check(
-            &envelope,
-            &held.header.statement.burn_class,
-            held.annotation.statement.delivered_at,
-        )?;
+        let accepted = held.annotation.statement.delivered_at;
+        let first_file_end = if header.file_commitment.is_some() {
+            if !held.has_content() {
+                return Err(Outcome::BurnConflictsAcceptanceContract.into());
+            }
+            crate::receive::held_body(ctx.tx, &held)?.first_file_end(accepted)
+        } else {
+            None
+        };
+        contract.check_evidence(&envelope, &header.burn_class, accepted, first_file_end)?;
         if let Some(tombstone) = ctx.tx.get::<Signed<rtk_proto::Tombstone>>(
             "burn-tombstone",
             &crate::store::seq_key(target.space, target.seq),
@@ -371,14 +376,13 @@ impl Endpoint {
                         Ok(()) => {
                             let held = crate::receive::held(ctx.tx, target)?;
                             let end = if held.has_content() {
-                                crate::receive::held_body(ctx.tx, &held)?.attachment_deadline()
+                                crate::receive::held_body(ctx.tx, &held)?
+                                    .first_file_end(held.annotation.statement.delivered_at)
                             } else {
                                 None
                             };
-                            (
-                                held.has_content() && end.is_none_or(|at| ctx.clock < at),
-                                false,
-                            )
+                            let ended = end.is_some_and(|at| ctx.clock >= at);
+                            (held.has_content() && !ended, ended)
                         }
                         Err(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery) => (false, true),
                         Err(_) => (false, false),
