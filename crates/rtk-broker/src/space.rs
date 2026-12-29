@@ -2805,6 +2805,32 @@ where
                 now,
             )?;
         }
+        // A proxy is a member with send in its own right. Its signed endorsement of
+        // the delegate's Biscuit restricts that right, even on a delayed or relayed send.
+        // Do this after dedup, at the same fenced time as the other acceptance checks.
+        if header.kind == Kind::Text && let Some(proof) = header.capability_ref.clone() {
+            let operation = rtk_policy::OperationRequest {
+                space: Some(self.space),
+                thread: Some(header.thread),
+                wake_requested: header.wake_requested,
+                ..rtk_policy::OperationRequest::new("send", Vec::new())
+            };
+            let audience = format!("space:{}", self.space.to_bare_string());
+            run_compute(&shared, move || {
+                let denied = || BrokerError::refused(Outcome::PolicyDenied);
+                let (root, holder, capability): crate::wire::ProxySend =
+                    rtk_codec::from_slice(&proof.0).map_err(|_| denied())?;
+                let token = rtk_policy::CapabilityToken::from_bytes(capability.0).map_err(|_| denied())?;
+                let verified = rtk_policy::verify_capability(
+                    &crate::policy::registry(), &token, root, now, &operation, &audience,
+                    holder, &[], now,
+                ).map_err(|_| denied())?;
+                if verified.issued_at > now || verified.expires <= now {
+                    return Err(denied());
+                }
+                Ok(())
+            }).await?;
+        }
         if let Some(claim) = &header.budget_claim {
             authorize(
                 registry,
