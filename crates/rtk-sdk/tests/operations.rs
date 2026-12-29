@@ -763,20 +763,28 @@ async fn replies_resolve_at_the_recipient_with_checked_quotes_and_the_replied_to
         .await
         .unwrap();
     let quoting = p.delivered(&p.bob, id, &p.alice).await;
-    // Without a fresh burn-feed head reaching the reply, the excerpt stays hidden (§6.7).
+    p.broker.burn_sync_page(
+        p.space,
+        Ok(rtk_broker::burn_feed::Page {
+            query: rtk_broker::burn_feed::Query {
+                space: p.space,
+                after: 0,
+                nonce: [0; 32],
+            },
+            entries: vec![],
+            head: p.pki.burn_head(p.space, quoting.seq),
+        }),
+    );
+    // Reading the hidden excerpt schedules the replay without a manual refresh.
     assert_eq!(
         p.alice.endpoint.reply_state(quoting).await.unwrap(),
         ReplyState::Resolved(Some(Quoted::Hidden(Outcome::QuoteHiddenSyncRequired)))
     );
-    p.alice
-        .endpoint
-        .apply_burn_feed(p.space, Vec::new(), p.pki.burn_head(p.space, quoting.seq))
-        .await
-        .unwrap();
-    assert_eq!(
-        p.alice.endpoint.reply_state(quoting).await.unwrap(),
-        ReplyState::Resolved(Some(Quoted::Verified("quick brown".into())))
-    );
+    eventually(&p.alice.endpoint, || async {
+        p.alice.endpoint.reply_state(quoting).await.unwrap()
+            == ReplyState::Resolved(Some(Quoted::Verified("quick brown".into())))
+    })
+    .await;
     assert!(
         p.alice
             .endpoint
