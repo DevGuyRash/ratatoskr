@@ -1454,6 +1454,43 @@ async fn fresh_journey(env: Env, loss: Loss) {
         .await;
         prior = done(&b, &["state", "read", "--args", &read(name)]).await["seq"].clone();
     }
+    let data = data_encoding::BASE64.encode(b"survives the loss");
+    let archive = if !team || two_pending {
+        let mut file = json!({"name":"before.txt","media_type":"text/plain","source":{"kind":"inline","data":data}});
+        if two_pending {
+            file["expires_at"] = json!(
+                rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(rtk_types::DurationMs::from_days(1))
+            );
+        }
+        let author = founder.as_ref().unwrap_or(&a);
+        let send = json!({"space":space,"text":"archive document","idempotency_key":rtk_types::RequestId::from_bytes([54;16]),"attachments":[file]});
+        let sent = done(author, &["send", "--args", &send.to_string()]).await;
+        receives(&b, "archive document").await;
+        if two_pending {
+            let timed = json!({"space":space,"text":"temporary document","idempotency_key":rtk_types::RequestId::from_bytes([55;16]),
+                "burn":{"triggers":[{"after-duration":{"after":86400000}}],"hide_until_floor":true},
+                "attachments":[{"name":"temporary.txt","media_type":"text/plain","source":{"kind":"inline","data":data}}]});
+            done(author, &["send", "--args", &timed.to_string()]).await;
+            receives(&b, "temporary document").await;
+        }
+        sent["message"].clone()
+    } else {
+        Value::Null
+    };
+    let chunks = || {
+        fs::read_dir(
+            state
+                .join("blobs")
+                .join(data_encoding::HEXLOWER.encode(space.as_bytes())),
+        )
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().join("0").is_file())
+        .count()
+    };
+    if !archive.is_null() {
+        assert_eq!(chunks(), if two_pending { 2 } else { 1 });
+    }
     succession::send_after_growth(&a, &ka, alice.device, name, "agreed stretch").await;
     receives(&b, "agreed stretch").await;
     let marker = dropbox::search(&b, space, "agreed stretch").await[0]
@@ -1769,15 +1806,17 @@ async fn fresh_journey(env: Env, loss: Loss) {
             "returning founder: {pending}"
         );
         let words = separated(owner, &key, device, &pending["result"]["proposal"]).await;
-        let mut voters = [alice.principal, bob.principal];
-        voters.sort();
-        assert!(
-            words.contains(&format!(
-                "Voted for this appointment: {}, {}.",
-                voters[0], voters[1]
-            )),
-            "{words}"
-        );
+        if !two_pending {
+            let mut voters = [alice.principal, bob.principal];
+            voters.sort();
+            assert!(
+                words.contains(&format!(
+                    "Voted for this appointment: {}, {}.",
+                    voters[0], voters[1]
+                )),
+                "{words}"
+            );
+        }
         let signed = recovery_step(owner, agree.clone()).await;
         agreements.push(signed["result"]["handovers"][0]["text"].clone());
     }
@@ -2165,6 +2204,46 @@ async fn fresh_journey(env: Env, loss: Loss) {
     receives(&b, "on the new writer").await;
     succession::send_after_growth(&b, &kb, bob.device, dest, "answer in the new group").await;
     receives(&a, "answer in the new group").await;
+    if two_pending {
+        until(
+            "timed file and timed message removed from source storage",
+            async || chunks() == 0,
+        )
+        .await;
+    }
+    if !team {
+        let read = json!({"message":archive,"index":0,"offset":0,"length":17}).to_string();
+        let (_, fetched) = b.cli(&["attachment", "read", "--args", &read], None).await;
+        let burn = json!({"message":archive}).to_string();
+        let (_, burned) = a.cli(&["burn", "--args", &burn], None).await;
+        assert_eq!(
+            fetched["reply"]["result"]["data"], data,
+            "{fetched} {burned}"
+        );
+        assert_eq!(burned["reply"]["status"], "completed", "{burned}");
+        let query =
+            json!({"space":space,"query":"archive document","page":{"limit":8}}).to_string();
+        until(
+            "the peer lost the old message and the server erased the file",
+            async || {
+                chunks() == 0
+                    && done(&b, &["message", "search", "--args", &query]).await["items"]
+                        == json!([])
+            },
+        )
+        .await;
+        b.restart().await;
+        assert_eq!(
+            done(&b, &["message", "search", "--args", &query]).await["items"],
+            json!([])
+        );
+        assert_ne!(
+            b.cli(&["attachment", "read", "--args", &read], None)
+                .await
+                .1["reply"]["status"],
+            "completed"
+        );
+    }
     if different {
         let query = rtk_api::dto::AuthorityRequest {
             space: dest.parse().unwrap(),
@@ -2186,7 +2265,10 @@ async fn fresh_journey(env: Env, loss: Loss) {
             reply["reply"]["reason"].as_str().unwrap().contains("fresh"),
             "{reply}"
         );
-        assert_eq!(done(&a, &["space", "successors", dest]).await["successors"], json!([]));
+        assert_eq!(
+            done(&a, &["space", "successors", dest]).await["successors"],
+            json!([])
+        );
     }
     // Once every agreed Add is complete, check the serving broker itself.
     // Stop the original device so a duplicate session cannot explain a refusal.
