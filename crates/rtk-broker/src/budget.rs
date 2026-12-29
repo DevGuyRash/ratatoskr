@@ -155,6 +155,9 @@ pub(crate) async fn reserve<T: SequencedTxn>(
     let Some(claim) = &header.budget_claim else {
         return Ok(());
     };
+    if claim.amount == 0 {
+        return Err(BrokerError::refused(Outcome::BudgetDenied));
+    }
     let mut rows = rows(tx, &claim.ledger).await?;
     let id = AttemptId::from_bytes(*header.request_id.as_bytes());
     if rows.rows.len() >= 4096 && !rows.rows.iter().any(|row| row.id == id) {
