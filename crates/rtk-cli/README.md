@@ -249,6 +249,10 @@ For an ordinary proposal, use the same principal on both devices.
 2. Run `rtkd device confirm --state-dir DIR` on the second device and paste the line. Compare `rendered` and `comparison_code` with the decision and code on the first device. Stop on any difference. If you agree, type the fresh `code` from the second device there.
 3. Save the resulting signed JSON line alone in a file. Bring it back to the first device and run `rtk confirm --args @FILE`.
 
+## Auditing role changes
+
+The broker records `rtk role create`, `rtk role edit` and authority replacement as `RoleChanged` when it sequences the signed control. The record identifies the editor’s device, time and message. Role names, rights, holders and reasons stay sealed. Check `rtk role get` for the version members accepted, since simultaneous edits can conflict.
+
 ## Reporting a message
 
 A space has at most one moderator who receives reports (PRD §9.4), and `rtk space get` says who it is or that reporting is off.

@@ -1253,6 +1253,11 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     let effect_key = request.as_mut().and_then(|r| r.effect_key.take());
     let kind = compose.payload.kind();
     let default_class = default_op_class(&compose.payload);
+    if crate::state_control::role_change(&compose.payload) {
+        compose.state_change = Some((StateChange::RoleChange, Generation(0)));
+    } else if matches!(compose.state_change, Some((StateChange::RoleChange, _))) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let mut body = SealedBody::new(compose.payload, franking);
     body.lineage = lineage;
     if crate::transparent::travels(&record, &kind)? {

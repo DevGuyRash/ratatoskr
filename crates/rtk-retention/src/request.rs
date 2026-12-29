@@ -241,6 +241,7 @@ impl RequestParties {
             StateChange::AppointedAccept(_) | StateChange::AppointedResolve(_) => false,
             StateChange::FollowBurn { .. }
             | StateChange::Appoint(_)
+            | StateChange::RoleChange
             | StateChange::CloseSpace
             | StateChange::RaiseRetentionFloor(_) => false,
         }
