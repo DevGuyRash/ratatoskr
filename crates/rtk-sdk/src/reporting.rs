@@ -61,7 +61,7 @@ impl ReportRecipient {
         Ok(())
     }
 
-    pub(crate) fn destination(&self) -> Result<rtk_labels::inventory::Destination> {
+    fn destination(&self) -> Result<rtk_labels::inventory::Destination> {
         use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
         let mut route = Destination {
             id: DestinationId([0; 16]),
@@ -671,17 +671,10 @@ impl Endpoint {
         host_operated: bool,
         retention: DurationMs,
         expires: Timestamp,
+        onward_policy: String,
     ) -> Result<Signed<ReportRecipient>> {
-        self.run(move |ctx| {
-            recipient(
-                ctx,
-                host_operated,
-                retention,
-                expires,
-                "no onward disclosure".into(),
-            )
-        })
-        .await
+        self.run(move |ctx| recipient(ctx, host_operated, retention, expires, onward_policy))
+            .await
     }
     /// Offer this device to the members of `space` as the recipient of their reports.
     pub async fn offer_reports(

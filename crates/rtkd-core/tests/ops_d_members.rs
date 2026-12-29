@@ -89,6 +89,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
             false,
             DurationMs::from_days(1),
             team.pki.now().saturating_add(DurationMs::from_days(2)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();
@@ -202,6 +203,30 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         .open_report(packets[0].clone())
         .await
         .unwrap();
+    // Even a correctly signed annotation is insufficient when its MAC is wrong.
+    let mut annotation = report.annotation().statement.clone();
+    annotation.franking_tag.0[0] ^= 1;
+    let query = rtk_broker::report_tag::Query {
+        header: report.header().clone(),
+        annotation: rtk_proto::Signed::sign(annotation, &team.pki.broker).unwrap(),
+    };
+    let response = team
+        .b
+        .domain_request(
+            rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            rtk_broker::report_tag::CHECK.into(),
+            query,
+        )
+        .await
+        .unwrap();
+    let rejected: rtk_proto::Signed<rtk_broker::report_tag::Check> =
+        rtk_codec::from_slice(&response.body).unwrap();
+    assert!(
+        !rejected
+            .verify(&team.pki.broker.verifying_key())
+            .unwrap()
+            .valid
+    );
     let roster = [(
         team.bob.device,
         rtk_retention::integrity::DeviceAuthority {
@@ -342,7 +367,18 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     );
     let (mut payload, _) = gifts::sealed(&team.alice, team.space, 64, 1, &[&team.alice]).await;
     payload.policy = policy_for_report(&team, &payload);
-    let gift = gifts::post((&team.alice, &team.a), team.space, payload).await;
+    let id = team
+        .alice
+        .endpoint
+        .send(Compose::new(
+            team.space,
+            team.thread,
+            Payload::Secret(payload),
+        ))
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let gift = team.alice.endpoint.sent_ref(id).await.unwrap();
     let sent = completed(
         a.call::<ops::Report>(&ReportRequest {
             messages: vec![gift],

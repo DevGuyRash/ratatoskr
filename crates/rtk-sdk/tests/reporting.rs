@@ -37,6 +37,7 @@ where
             true,
             DurationMs::from_days(1),
             pki.now().saturating_add(DurationMs::from_days(2)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();
@@ -87,6 +88,7 @@ where
             true,
             DurationMs::from_days(1),
             pki.now().saturating_add(DurationMs::from_days(2)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();

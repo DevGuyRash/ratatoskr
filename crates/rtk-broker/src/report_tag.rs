@@ -41,28 +41,35 @@ where
 {
     let signed: Signed<Query> = crate::wire::decode(&frame.body)?;
     let query = signed.verify(&caller.key)?;
-    let a = query.annotation.verify(&shared.keys.verifying_key())?;
-    if a.space != query.header.statement.space
-        || a.header_digest != query.header.digest()?
-        || shared.caller_revoked(caller).await?
-        || !crate::endpoint_feeds::is_member(shared, a.space, caller).await?
+    if shared.caller_revoked(caller).await?
+        || !crate::endpoint_feeds::is_member(shared, query.annotation.statement.space, caller)
+            .await?
     {
         return Err(BrokerError::not_found());
     }
-    let checked = Signed::sign(
-        Check {
-            annotation_digest: rtk_crypto::sha256(&rtk_codec::to_vec(&query.annotation)?),
-            valid: rtk_retention::report::check_tag(
-                &query.header,
-                &query.annotation,
-                shared.keys.franking(),
-            )
-            .is_ok(),
-        },
-        shared.keys.signing(),
-    )?;
+    let checked = query.check(&shared.keys.verifying_key(), shared.keys.franking())?;
+    let checked = Signed::sign(checked, shared.keys.signing())?;
     Ok(Frame {
         body: rtk_codec::to_vec(&checked)?,
         ..frame.clone()
     })
+}
+
+impl Query {
+    /// Check only a previously authenticated delivery. Never issue a MAC on caller data.
+    pub fn check(
+        &self,
+        signing: &rtk_crypto::VerifyingKey,
+        franking: &rtk_crypto::BrokerFrankingKey,
+    ) -> BrokerResult<Check> {
+        let a = self.annotation.verify(signing)?;
+        if a.space != self.header.statement.space || a.header_digest != self.header.digest()? {
+            return Err(BrokerError::not_found());
+        }
+        Ok(Check {
+            annotation_digest: rtk_crypto::sha256(&rtk_codec::to_vec(&self.annotation)?),
+            valid: rtk_retention::report::check_tag(&self.header, &self.annotation, franking)
+                .is_ok(),
+        })
+    }
 }
