@@ -1923,7 +1923,10 @@ pub(crate) async fn replay_state(
     while state.gap.is_none() && state.next_seq < seq {
         match slots.map(|slots| slots.get(&state.next_seq)) {
             Some(Some(ReplaySlot::Burn(epoch, header))) if *epoch == state.epoch => {
-                replay_sender(tx, header).await?;
+                replay_sender(tx, header, &mut state, slots).await?;
+                if state.gap.is_some() {
+                    break;
+                }
             }
             Some(Some(ReplaySlot::Settlement)) => {}
             _ => {
@@ -1941,6 +1944,8 @@ pub(crate) async fn replay_state(
 pub(crate) async fn replay_sender(
     tx: &mut impl ApplyTxn,
     header: &rtk_proto::SignedHeader,
+    state: &mut SpaceState,
+    slots: Option<&ReplaySlots>,
 ) -> rtk_store::StoreResult<()> {
     use StateTable::Registers;
     if tx
@@ -1950,7 +1955,12 @@ pub(crate) async fn replay_sender(
     {
         let head = state_key("sender-head", header.statement.sender_device.as_bytes());
         let prior = tx.get_sequenced(Registers, head).await?;
-        let next = crate::space::next_sender(prior, header).map_err(store_invalid)?;
+        let next = match crate::space::next_sender(prior, header) {
+            Ok(next) => next,
+            // The restored sender history cannot account for this position.
+            Err(BrokerError::Refused(Outcome::HeaderMismatch)) => return state.missing(slots),
+            Err(error) => return Err(store_invalid(error)),
+        };
         tx.put_sequenced(Registers, head, next).await?;
     }
     Ok(())
@@ -2164,9 +2174,17 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                     match &data.burn_proof {
                         Some(proof) if proof.1.statement.epoch == state.epoch => {
                             check_burn(tx.head().scope, notice, proof)?;
-                            replay_sender(tx, &proof.0.statement.signed_header).await?;
-                            state.next_seq.0 =
-                                notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
+                            replay_sender(
+                                tx,
+                                &proof.0.statement.signed_header,
+                                &mut state,
+                                slots.as_deref(),
+                            )
+                            .await?;
+                            if state.gap.is_none() {
+                                state.next_seq.0 =
+                                    notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
+                            }
                         }
                         _ => state.missing(slots.as_deref())?,
                     }

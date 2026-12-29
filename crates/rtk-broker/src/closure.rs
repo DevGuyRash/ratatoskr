@@ -149,7 +149,20 @@ pub(crate) async fn apply(
         ));
     }
     let seq = send.item.seq;
-    let before = crate::journal::replay_state(tx, seq, slots).await?;
+    let mut before = crate::journal::replay_state(tx, seq, slots).await?;
+    if before.gap.is_none() {
+        if before.next_seq != seq {
+            return Err(rtk_store::StoreError::EvidenceGap);
+        }
+        let crate::wire::LogRecord::Message(message) =
+            crate::wire::LogRecord::decode(&send.item.ciphertext).map_err(store_invalid)?
+        else {
+            return Err(rtk_store::StoreError::Refused(
+                rtk_types::Outcome::Malformed,
+            ));
+        };
+        crate::journal::replay_sender(tx, &message.header, &mut before, slots).await?;
+    }
     if before.gap.is_some() {
         // The close still stands. Its record would lie behind the gap, where no reader gets.
         let state = crate::space::merge_replay_state(before, send.next, seq)?;
@@ -159,17 +172,6 @@ pub(crate) async fn apply(
             .put_sequenced(Registers, key(), store_encode(&send.closed)?)
             .await;
     }
-    if before.next_seq != seq {
-        return Err(rtk_store::StoreError::EvidenceGap);
-    }
-    let crate::wire::LogRecord::Message(message) =
-        crate::wire::LogRecord::decode(&send.item.ciphertext).map_err(store_invalid)?
-    else {
-        return Err(rtk_store::StoreError::Refused(
-            rtk_types::Outcome::Malformed,
-        ));
-    };
-    crate::journal::replay_sender(tx, &message.header).await?;
     tx.apply_sequenced(send.item, send.recipients, send.acknowledgement)
         .await?;
     let state = crate::space::merge_replay_state(before, send.next, seq)?;
