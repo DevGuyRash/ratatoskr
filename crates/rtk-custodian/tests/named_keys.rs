@@ -1520,3 +1520,83 @@ async fn remote_entry_requires_the_creators_deciding_device() {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[cfg(feature = "remote-custodian")]
+#[tokio::test]
+async fn ending_an_entry_invalidates_even_an_open_preview() {
+    use rtk_custodian::protocol::{EntryPreview, GateAnswer, GateCall, ValueSource};
+    let env = Env::new();
+    let mut config = env.config();
+    config.conformance.constructions = vec![rtk_custodian::REMOTE.into()];
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let own = custodian.identity().custodian_key;
+    let now = env.now();
+    let (client, stop, task) = remote_pair(&env, &custodian).await;
+    let published = Some(custodian.statement().unwrap().statement.digest().unwrap());
+    let tokens = rtk_ipc::TokenRegistry::new();
+    let credential = tokens.mint(&mut OsRng).unwrap();
+    let path = env.dir.path().join("entry.sock");
+    let listener =
+        rtk_ipc::IpcListener::bind(&path, rtk_ipc::PeerAuthorization::for_current_user(tokens))
+            .await
+            .unwrap();
+    let entries = tokio::spawn(rtk_custodian::remote::serve_entries(
+        custodian.clone(),
+        listener,
+    ));
+    let value = Zeroizing::new(token());
+    let plan = async |policy: &UsePolicy| {
+        let mut request = creator.request(policy, IngestOrigin::Import, own, value.len(), now);
+        request.recipients[0].principal = creator.principal;
+        client
+            .call(
+                GateCall::PlanEntry {
+                    creator: creator.context(),
+                    request,
+                    expires: now.saturating_add(DurationMs::from_mins(10)),
+                },
+                published,
+            )
+            .await
+            .unwrap()
+            .0
+    };
+    assert_eq!(
+        plan(&own_policy(&creator, own, now)).await,
+        GateAnswer::Refused(Outcome::CapabilityAbsent)
+    );
+    custodian.pin_keys(Org::new().pins());
+    for end in 0..4 {
+        let policy = own_policy(&creator, own, now);
+        let GateAnswer::Entry(id) = plan(&policy).await else {
+            panic!("missing entry")
+        };
+        let mut stream = rtk_ipc::connect_local(&path, &credential).await.unwrap();
+        stream
+            .send(&rtk_codec::to_vec(&(id, ValueSource::Stdin)).unwrap())
+            .await
+            .unwrap();
+        let preview: EntryPreview = rtk_codec::from_slice(&stream.recv().await.unwrap()).unwrap();
+        assert_eq!(preview.policy, policy);
+        let handle = policy.handle;
+        let generation = policy.generation;
+        let close = match end {
+            0 => GateCall::Revoke { handle },
+            1 => GateCall::Burn { handle },
+            2 => GateCall::Retire { handle, generation },
+            _ => GateCall::FinishImport { handle, generation },
+        };
+        assert_eq!(
+            client.call(close, published).await.unwrap().0,
+            GateAnswer::Done
+        );
+        stream.send(&value).await.unwrap();
+        let answer: IngestAnswer = rtk_codec::from_slice(&stream.recv().await.unwrap()).unwrap();
+        assert_eq!(answer, IngestAnswer::Refused(Outcome::NotFound));
+    }
+    entries.abort();
+    assert!(entries.await.unwrap_err().is_cancelled());
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
