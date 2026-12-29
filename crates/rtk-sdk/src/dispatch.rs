@@ -74,8 +74,8 @@ pub struct InboxEntry {
     /// Bundle transport cannot wake, including after a hold or an explicit read (§5.1).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bundled: bool,
-    /// The first admission decision. A positive level is paid, an explicit
-    /// `Some(None)` is settled without a charge. Neither is a fresh wake on read.
+    /// A positive admission stays paid. Only a due handling retry can
+    /// reconsider an unpaid decision (`Some(None)`), never an ordinary read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_wake: Option<WakeLevel>,
     /// A grant awaiting its first decision keeps this interval alive (§11.3).
@@ -1022,23 +1022,33 @@ pub(crate) fn register_window(
     let Some((start, duration)) = interval else {
         return Ok(());
     };
-    let tx = ctx.tx;
-    let prior = tx.last::<Charges>(ROLE_CHARGES, &sender_key(entry.message.space, entry.sender))?;
-    let signed = crate::authority::wake_limits(&record.policy, entry.sender, at).window();
-    // Check the broker's statement, then hold it to at least the signed
-    // role duration, including before the new policy reaches the sequencer.
+    // Even on a retry, a grant must have been valid at delivery.
     if at < start || at >= start.saturating_add(duration) {
         return Ok(());
     }
+    let tx = ctx.tx;
+    let prior = tx.last::<Charges>(ROLE_CHARGES, &sender_key(entry.message.space, entry.sender))?;
     let previous = prior.as_ref().map(|(_, c)| c.window);
-    // Anchor the signed minimum once. Starting it afresh on every shorter
-    // broker interval would turn a fixed limit into a sliding one.
-    let duration = if previous.is_some_and(|w| start < w.end()) {
-        duration
+    let retry = entry.paid_wake == Some(WakeLevel::None);
+    let at = if retry { ctx.now } else { at };
+    let signed = crate::authority::wake_limits(&record.policy, entry.sender, at).window();
+    let selected = if retry {
+        // A due request has no reservation left. Spend in the active interval
+        // without extending it, or start a new one at this attempt.
+        previous
+            .filter(|w| w.start() <= at && at < w.end())
+            .or_else(|| rtk_wake::DispatchWindow::select(at, at, signed, None))
     } else {
-        duration.max(signed)
+        // Anchor the signed minimum once. Starting it afresh on every shorter
+        // broker interval would turn a fixed limit into a sliding one.
+        let duration = if previous.is_some_and(|w| start < w.end()) {
+            duration
+        } else {
+            duration.max(signed)
+        };
+        rtk_wake::DispatchWindow::select(at, start, duration, previous)
     };
-    let Some(window) = rtk_wake::DispatchWindow::select(at, start, duration, previous) else {
+    let Some(window) = selected else {
         return Ok(());
     };
     let mut pending = 0;
@@ -1147,8 +1157,7 @@ fn gate(
             ));
         }
     }
-    let handling_retry =
-        entry.paid_wake.is_some() || crate::handling::retrying(ctx, entry.message)?;
+    let handling_retry = !explicit && crate::handling::retrying(ctx, entry.message)?;
     match crate::coordination::wait_gate(ctx, entry.message) {
         Ok(true) => {}
         Ok(false) => return Ok(Gate::Settled(InboxState::Pending)),
@@ -1307,7 +1316,7 @@ fn gate(
     let joined = if explicit || header.wake_requested == WakeLevel::Interrupt {
         None
     } else {
-        crate::activation::joined(ctx.tx, message, handling_retry)?
+        crate::activation::joined(ctx.tx, message, handling_retry || entry.paid_wake.is_some())?
     };
     let (ceiling, limits) = {
         let wake = ctx
@@ -1317,9 +1326,18 @@ fn gate(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (wake.ceiling, wake.limits)
     };
-    let reuse = entry.paid_wake.is_some();
+    let first_decision = entry.paid_wake.is_none();
+    let reconsider =
+        handling_retry && entry.kind == Kind::Request && entry.paid_wake == Some(WakeLevel::None);
+    if reconsider && entry.pending_window.is_none() {
+        let interval = joined
+            .as_ref()
+            .map_or(annotation.wake_window, |join| join.statement.wake_window);
+        register_window(ctx, &record, entry, annotation.delivered_at, interval)?;
+    }
+    let reuse = !first_decision && !reconsider;
     local_ceiling = local_ceiling.min(ceiling);
-    if let Some(paid) = entry.paid_wake {
+    if let Some(paid) = entry.paid_wake.filter(|_| reuse) {
         // Only a pending retry may start work again. Opening the same content
         // (including another part of a view) must not restart an interrupt.
         local_ceiling = if explicit && matches!(entry.state, InboxState::Dispatched(_)) {
@@ -1354,7 +1372,7 @@ fn gate(
     let mut cycles = device_cycles(ctx, message.space, me)?;
     // A fresh attempt between the stopped participants breaks the silence.
     // A read, retry or wake from somebody else cannot keep this pair stopped.
-    if !reuse
+    if first_decision
         && asked != WakeLevel::None
         && granted != WakeLevel::None
         && cycles.is_quarantined(entry.sender)
@@ -1405,7 +1423,7 @@ fn gate(
     };
     let mut looped = false;
     if level != WakeLevel::None && !reuse {
-        // Retrying the same logical message is not a new wake or a new cycle edge (§10.1).
+        // Only the first positive admission can spend a token or add a cycle edge (§10.1).
         // Each sender and this recipient have a wake budget (§11.5): past it the message is
         // delivered without a wake (`wake-downgraded: rate-limit`).
         let mut ledger = budgets(ctx.tx, limits)?;
@@ -1433,7 +1451,7 @@ fn gate(
             }
         }
     }
-    if !reuse && asked != WakeLevel::None && granted != WakeLevel::None {
+    if first_decision && asked != WakeLevel::None && granted != WakeLevel::None {
         let receipt = rtk_proto::Receipt::new(
             ReceiptKind::Validated,
             rtk_proto::ReceiptSubject::Message(message),
