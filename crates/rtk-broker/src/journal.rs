@@ -1199,7 +1199,7 @@ where
                 recovery
                     .note
                     .iter()
-                    .flat_map(|note| crate::mirror::streams(note))
+                    .flat_map(crate::mirror::streams)
                     .filter(|(evidence, _)| *evidence == (kind == JournalKind::Evidence))
                     .map(|(_, head)| head),
             );
