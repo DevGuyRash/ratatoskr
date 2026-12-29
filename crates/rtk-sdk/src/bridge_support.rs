@@ -63,30 +63,45 @@ fn outbound_gate(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
     }
 }
 
+fn message_facts(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<MessageFacts> {
+    let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+        .filter(|held| held.reference() == message)
+        .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+    let commit = held.status == crate::receive::MessageStatus::Commit;
+    if !commit {
+        outbound_gate(ctx, message)?;
+    }
+    Ok(MessageFacts {
+        message,
+        author: held.sender,
+        thread: held.header.statement.thread,
+        kind: held.header.statement.kind.clone(),
+        view_limited: held.header.statement.burn_class.is_per_principal(),
+        burn: held.header.statement.burn_class.triggers.clone(),
+        commit,
+        at: held.annotation.statement.delivered_at,
+    })
+}
+
 impl Endpoint {
+    /// Authorize every contribution to a notice against one retention snapshot (§17.6).
+    /// Even a message which supplies only part of a count needs to pass.
+    pub async fn check_notice_sources(&self, messages: &BTreeSet<MessageRef>) -> Result<()> {
+        let messages = messages.clone();
+        self.run_changed(move |ctx| {
+            for message in messages {
+                message_facts(ctx, message)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Facts about a message this endpoint holds, after the retention gate: a burned or hidden
     /// message returns the gate's typed outcome and no notice or post may follow it.
     pub async fn message_facts(&self, message: MessageRef) -> Result<MessageFacts> {
-        self.run_changed(move |ctx| {
-            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
-                .filter(|held| held.reference() == message)
-                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let commit = held.status == crate::receive::MessageStatus::Commit;
-            if !commit {
-                outbound_gate(ctx, message)?;
-            }
-            Ok(MessageFacts {
-                message,
-                author: held.sender,
-                thread: held.header.statement.thread,
-                kind: held.header.statement.kind.clone(),
-                view_limited: held.header.statement.burn_class.is_per_principal(),
-                burn: held.header.statement.burn_class.triggers.clone(),
-                commit,
-                at: held.annotation.statement.delivered_at,
-            })
-        })
-        .await
+        self.run_changed(move |ctx| message_facts(ctx, message))
+            .await
     }
 
     /// The content a bridge may export, after the retention gate. A view-limited message is

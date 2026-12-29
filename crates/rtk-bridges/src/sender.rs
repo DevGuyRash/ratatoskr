@@ -65,7 +65,6 @@ impl BoundaryChecks for NoticeBoundary {
             .check_notify_registration(config.space, config.platform.name().into())
             .await
             .map_err(mapped)?;
-        self.endpoint.message_facts(message).await.map_err(mapped)?;
         let status: rtk_broker::wire::NotifyStatus = self
             .client
             .request(
@@ -80,7 +79,15 @@ impl BoundaryChecks for NoticeBoundary {
         if status.removed {
             return Err(Outcome::PolicyDenied.into());
         }
-        Ok(())
+        let flight = registration
+            .flight()
+            .await?
+            .filter(|f| f.source == message)
+            .ok_or(Error(Outcome::TargetMismatch))?;
+        self.endpoint
+            .check_notice_sources(flight.ids())
+            .await
+            .map_err(mapped)
     }
 }
 
@@ -192,7 +199,7 @@ impl<T: PlatformTransport> Sender<T> {
     async fn authorization(
         &self,
         registration: &Registration,
-        message: MessageRef,
+        messages: &BTreeSet<MessageRef>,
         event: Event,
         opt_ins: crate::notice::OptIns,
     ) -> NotifyAuthorization {
@@ -207,9 +214,8 @@ impl<T: PlatformTransport> Sender<T> {
             event_opted_in: opt_ins.allows(event),
             burn: self
                 .endpoint
-                .message_facts(message)
+                .check_notice_sources(messages)
                 .await
-                .map(|_| ())
                 .map_err(|e| rtk_types::HasOutcome::outcome(&e)),
         }
     }
@@ -336,7 +342,7 @@ impl<T: PlatformTransport> Sender<T> {
             return Ok(Accumulation::Unchanged);
         };
         let authorization = self
-            .authorization(registration, message, event, opt_ins)
+            .authorization(registration, &BTreeSet::from([message]), event, opt_ins)
             .await;
         let activity = Activity {
             message,
@@ -408,7 +414,7 @@ impl<T: PlatformTransport> Sender<T> {
         let Mode::Notify { opt_ins, .. } = registration.config().mode else {
             unreachable!("checked by pass")
         };
-        self.authorization(registration, batch.source, batch.notice.event(), opt_ins)
+        self.authorization(registration, batch.ids(), batch.notice.event(), opt_ins)
             .await
     }
 
