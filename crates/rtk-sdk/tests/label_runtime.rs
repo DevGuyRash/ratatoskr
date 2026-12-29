@@ -1687,7 +1687,7 @@ async fn enabling_burns_uses_the_configured_ceiling() {
             BTreeSet::from([trigger])
         );
 
-        // A floor above the configured ceiling leaves only ViewOnce eligible without one.
+        // No allowed trigger can silently turn the default ceiling into infinity.
         let floor = DurationMs::from_days(13);
         let change = |ceiling| PolicyChange {
             retention: Some(rtk_types::RetentionClass::new(floor, ceiling).unwrap()),
@@ -1697,22 +1697,15 @@ async fn enabling_burns_uses_the_configured_ceiling() {
             .endpoint
             .change_space_policy(space, generation, change(None))
             .await;
-        let (id, expected) = if trigger == TriggerKind::ViewOnce {
-            (raised.unwrap().0, None)
-        } else {
-            assert_eq!(
-                raised.unwrap_err().outcome().to_string(),
-                "prohibited-combination:PC-11",
-                "{trigger:?}"
-            );
-            let explicit = Some(DurationMs::from_days(14));
-            let (id, _) = alice
-                .endpoint
-                .change_space_policy(space, generation, change(explicit))
-                .await
-                .unwrap();
-            (id, explicit)
-        };
+        let refused = raised.unwrap_err();
+        assert_eq!(refused.outcome(), Outcome::BurnConflictsRetentionFloor);
+        assert!(refused.explanation().unwrap().contains("ceiling"));
+        let expected = Some(DurationMs::from_days(14));
+        let (id, _) = alice
+            .endpoint
+            .change_space_policy(space, generation, change(expected))
+            .await
+            .unwrap();
         a.wait_accepted(id, WAIT).await.unwrap();
         let policy = alice.endpoint.managed_policy(space).await.unwrap();
         assert_eq!(policy.retention_floor, floor);
