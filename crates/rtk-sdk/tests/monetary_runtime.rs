@@ -140,3 +140,79 @@ async fn agent_cannot_sign_a_generation_stop_even_through_the_sdk() {
         Outcome::PolicyDenied
     );
 }
+
+#[path = "common/world.rs"]
+mod world;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_slice_is_debited_before_publication_and_cannot_also_be_spent_locally() {
+    use rtk_types::{HasOutcome, Outcome};
+    let w = world::world().await;
+    let endpoint = &w.alice.endpoint;
+    let first = world::bare_space(&w).await;
+    let second = world::bare_space(&w).await;
+    for space in [first, second] {
+        common::eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor.0 > 0
+        })
+        .await;
+    }
+    let [parent, a, b] = [80, 81, 82].map(|id| BudgetId([id; 16]));
+    endpoint
+        .monetary_budget(BudgetCommand::Create {
+            ledger: parent,
+            mode: BudgetMode::Strict,
+            control: CredentialControl::Controlled,
+            ceiling: 1000,
+            concurrency: 2,
+        })
+        .await
+        .unwrap();
+    let allocate = async |space, child, amount| {
+        endpoint
+            .allocate_space_budget(&w.client, parent, child, space, amount, 1)
+            .await
+    };
+    let (left, right) = tokio::join!(allocate(first, a, 400), allocate(second, b, 400));
+    left.unwrap();
+    right.unwrap();
+    assert_eq!(
+        endpoint
+            .monetary_budget_view(parent)
+            .await
+            .unwrap()
+            .headroom,
+        200
+    );
+    assert_eq!(
+        endpoint
+            .monetary_budget(BudgetCommand::Create {
+                ledger: a,
+                mode: BudgetMode::Strict,
+                control: CredentialControl::Controlled,
+                ceiling: 400,
+                concurrency: 1,
+            })
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::CasConflict
+    );
+    for (space, child) in [(first, a), (second, b)] {
+        common::eventually(endpoint, || async {
+            endpoint
+                .space_budget(space, child)
+                .await
+                .unwrap()
+                .is_some_and(|s| s.ceiling == 400)
+        })
+        .await;
+    }
+    assert_eq!(
+        allocate(second, b, 601).await.unwrap_err().outcome(),
+        Outcome::BudgetDenied
+    );
+    assert_eq!(allocate(first, a, 300).await.unwrap().headroom, 300);
+    assert_eq!(allocate(second, b, 500).await.unwrap().headroom, 200);
+    world::shutdown(w).await;
+}

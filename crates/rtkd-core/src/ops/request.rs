@@ -396,11 +396,23 @@ pub(super) async fn dispatch(
                     ));
                 }
             }
-            let view = endpoint
-                .endpoint()
-                .monetary_budget(command)
-                .await
-                .map_err(domain)?;
+            let view = match command {
+                rtk_delivery::BudgetCommand::AllocateSpace {
+                    parent,
+                    child,
+                    space,
+                    amount,
+                    concurrency,
+                } => {
+                    let client = endpoint.sequencer().await?;
+                    endpoint
+                        .endpoint()
+                        .allocate_space_budget(&client, parent, child, space, amount, concurrency)
+                        .await
+                }
+                command => endpoint.endpoint().monetary_budget(command).await,
+            }
+            .map_err(domain)?;
             crate::api::completed(
                 operation,
                 rtk_api::dto::Rce::new(&view).map_err(|_| Error::malformed("budget view"))?,

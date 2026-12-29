@@ -573,6 +573,12 @@ Three things concern whoever runs the installation:
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
 - An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.
 
+## Share a budget between spaces
+
+Create a strict controlled parent with `budget.apply`. The space administrator on the endpoint holding that ledger submits `AllocateSpace { parent, child, space, amount, concurrency }` for each space. Give each slice a fresh child ID. The parent sets aside both the money and the concurrent slots before the sequencer can accept a claim. Use that child ID as 32 lowercase hexadecimal digits for the ledger in a request and in `spend:<ledger>` grants. The slice cannot also be used as a local provider ledger. Each space reserves from its own slice without contacting the allocator.
+
+To move funds, submit the same allocation with a lower total first. The sequencer checks outstanding and settled costs before any money returns to the parent. Then increase the other allocation. Keep the original concurrency and space. If an acknowledgement is lost, retry the allocation after the next policy notice. Money and slots stay committed during uncertainty. The SDK's `space_budget` reads the ceiling and concurrency from that notice. A stop blocks local admission immediately and removes the affected spend rights at the broker on the next policy alignment.
+
 ## Authorize paid work
 
 The member paying for a provider call needs `spend` or `spend:<ledger>` in the request space. Write a monetary ledger ID as 32 lowercase hexadecimal digits in this right. Note-to-self grants its sole member `spend` by default. In a shared space grant the right explicitly, even when the payer submitted the request. The current minimum class and restrictions apply both when reserving and when starting generation. Cancelling an unused reservation still works after a right is withdrawn.

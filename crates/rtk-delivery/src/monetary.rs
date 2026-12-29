@@ -20,6 +20,14 @@ pub enum BudgetCommand {
         ceiling: u64,
         concurrency: u32,
     },
+    /// Allocate or resize a sequencer-owned slice. The child ID names the ledger in headers.
+    AllocateSpace {
+        parent: BudgetId,
+        child: BudgetId,
+        space: SpaceId,
+        amount: u64,
+        concurrency: u32,
+    },
     Delegate {
         parent: BudgetId,
         child: BudgetId,

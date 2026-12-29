@@ -23,6 +23,15 @@ const BY_REQUEST: &str = "monetary-by-request";
 const CANCELLED: &str = "monetary-provider-cancelled";
 const STARTED: &str = "monetary-provider-started";
 const ENDED: &str = "monetary-generation-ended";
+const EXPORTED: &str = "monetary-space-slice";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Allocation {
+    space: rtk_types::SpaceId,
+    slice: BudgetLedger,
+    generation: rtk_types::Generation,
+}
+
 const IN_FLIGHT: &str = "monetary-subtree-in-flight";
 
 // Older ledgers have no counter. Reconstruct it on first admission from the durable
@@ -34,6 +43,12 @@ fn outstanding(ctx: &Ctx<'_>, root: BudgetId) -> Result<u64> {
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             return Err(crate::store::corrupt("monetary slice cycle"));
+        }
+        if let Some(allocation) = ctx.tx.get::<Allocation>(EXPORTED, &id.0)? {
+            count = count
+                .checked_add(u64::from(allocation.slice.concurrency_cap()))
+                .ok_or(Outcome::BudgetDenied)?;
+            continue;
         }
         let ledger = load(ctx, id)?;
         pending.extend(ledger.children());
@@ -284,7 +299,7 @@ impl Endpoint {
                     if concurrency == 0 || concurrency > 4096 {
                         return Err(Outcome::BudgetDenied.into());
                     }
-                    if ctx.tx.exists(LEDGER, &ledger.0)? {
+                    if ctx.tx.exists(LEDGER, &ledger.0)? || ctx.tx.exists(EXPORTED, &ledger.0)? {
                         return Err(Outcome::CasConflict.into());
                     }
                     ctx.tx.put(
@@ -295,13 +310,18 @@ impl Endpoint {
                     ctx.tx.put(IN_FLIGHT, &ledger.0, &0_u64)?;
                     ledger
                 }
+                Command::AllocateSpace { .. } => return Err(Outcome::TargetUnavailable.into()),
                 Command::Delegate {
                     parent,
                     child,
                     amount,
                     concurrency,
                 } => {
-                    if concurrency == 0 || concurrency > 4096 || ctx.tx.exists(LEDGER, &child.0)? {
+                    if concurrency == 0
+                        || concurrency > 4096
+                        || ctx.tx.exists(LEDGER, &child.0)?
+                        || ctx.tx.exists(EXPORTED, &child.0)?
+                    {
                         return Err(Outcome::BudgetDenied.into());
                     }
                     let mut ledger = load(ctx, parent)?;
@@ -625,13 +645,18 @@ impl Endpoint {
                 } => {
                     let mut ledger = match load(ctx, id) {
                         Ok(ledger) => ledger,
-                        Err(error) if error.outcome() == Outcome::NotFound => BudgetLedger::new(
-                            id,
-                            rtk_delivery::BudgetMode::Advisory,
-                            rtk_delivery::CredentialControl::Uncontrolled,
-                            0,
-                            1,
-                        ),
+                        Err(error)
+                            if error.outcome() == Outcome::NotFound
+                                && !ctx.tx.exists(EXPORTED, &id.0)? =>
+                        {
+                            BudgetLedger::new(
+                                id,
+                                rtk_delivery::BudgetMode::Advisory,
+                                rtk_delivery::CredentialControl::Uncontrolled,
+                                0,
+                                1,
+                            )
+                        }
                         Err(error) => return Err(error),
                     };
                     let key = [
@@ -826,4 +851,143 @@ fn settle_usage(
     }
     store(ctx, &mut ledger_state)?;
     view(&ledger_state)
+}
+
+impl Endpoint {
+    /// Read a published space slice from the sequencer's signed policy.
+    pub async fn space_budget(
+        &self,
+        space: rtk_types::SpaceId,
+        child: BudgetId,
+    ) -> Result<Option<rtk_broker::budget::BudgetSlice>> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+                return Err(Outcome::NotVisible.into());
+            }
+            let policy = ctx
+                .tx
+                .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?;
+            Ok(policy.and_then(|p| {
+                p.budgets
+                    .get(&data_encoding::HEXLOWER.encode(&child.0))
+                    .cloned()
+            }))
+        })
+        .await
+    }
+
+    /// Delegate money and slots once to a space sequencer (§14.3). That sequencer owns
+    /// all reservations against this slice. A lost acknowledgment never returns money:
+    /// retry against the latest policy. A later generation fences an older reply.
+    pub async fn allocate_space_budget(
+        &self,
+        client: &crate::BrokerClient,
+        parent: BudgetId,
+        child: BudgetId,
+        space: rtk_types::SpaceId,
+        amount: u64,
+        concurrency: u32,
+    ) -> Result<BudgetView> {
+        let change = self
+            .run_changed(move |ctx| {
+                crate::facts::require_fresh_in(ctx, space)?;
+                crate::identity_journal::require_high_risk(ctx)?;
+                let record = crate::space::load(ctx.tx, space)?;
+                if ctx.delegate.is_some()
+                    || !record
+                        .policy
+                        .holds_at(ctx.principal()?, "space:admin", ctx.now)
+                    || !record.is_operational()
+                    || uncertain_history(ctx)?
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let mut policy = ctx
+                    .tx
+                    .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, space.as_bytes())?
+                    .ok_or(Outcome::PolicyInputStale)?;
+                let generation = policy.generation.next().ok_or(Outcome::PolicyDenied)?;
+                let name = data_encoding::HEXLOWER.encode(&child.0);
+                let mut ledger = load(ctx, parent)?;
+                if ledger.advisory()
+                    || concurrency == 0
+                    || concurrency > 4096
+                    || ctx.tx.exists(LEDGER, &child.0)?
+                {
+                    return Err(Outcome::BudgetDenied.into());
+                }
+                let mut allocation =
+                    if let Some(held) = ctx.tx.get::<Allocation>(EXPORTED, &child.0)? {
+                        if held.space != space
+                            || held.slice.parent() != Some(parent)
+                            || held.slice.concurrency_cap() != concurrency
+                            || held.generation > generation
+                        {
+                            return Err(Outcome::CasConflict.into());
+                        }
+                        held
+                    } else {
+                        if policy.budgets.contains_key(&name) {
+                            return Err(Outcome::CasConflict.into());
+                        }
+                        for slot in slots(ctx, parent)? {
+                            let used = slot
+                                .used
+                                .checked_add(u64::from(concurrency))
+                                .ok_or(Outcome::BudgetDenied)?;
+                            if used > u64::from(slot.cap) {
+                                return Err(Outcome::BudgetDenied.into());
+                            }
+                            ctx.tx.put(IN_FLIGHT, &slot.ledger.0, &used)?;
+                        }
+                        Allocation {
+                            space,
+                            slice: ledger.delegate_slice(child, amount, concurrency)?,
+                            generation,
+                        }
+                    };
+                // An exported child has no local debits. Its headroom equals its full allocation.
+                if amount > allocation.slice.headroom() {
+                    ledger.rebalance(&mut allocation.slice, amount)?;
+                }
+                policy.budgets.insert(
+                    name,
+                    rtk_broker::budget::BudgetSlice {
+                        ceiling: amount,
+                        concurrency,
+                    },
+                );
+                policy = crate::local_broker::project_rights(ctx, &record, &policy)?;
+                policy.generation = generation;
+                policy
+                    .validate(space)
+                    .map_err(|e| SdkError::Outcome(e.outcome()))?;
+                allocation.generation = generation;
+                ctx.tx.put(EXPORTED, &child.0, &allocation)?;
+                store(ctx, &mut ledger)?;
+                Ok(rtk_broker::wire::PolicyChange { space, policy })
+            })
+            .await?;
+        let _: rtk_broker::wire::AuthorityAck = client
+            .request(&change, std::time::Duration::from_secs(10))
+            .await?;
+        self.run_changed(move |ctx| {
+            let mut allocation = ctx
+                .tx
+                .get::<Allocation>(EXPORTED, &child.0)?
+                .ok_or(Outcome::NotFound)?;
+            let mut ledger = load(ctx, parent)?;
+            if allocation.generation == change.policy.generation {
+                ledger.rebalance(&mut allocation.slice, amount)?;
+                // No other proposal at this generation can now commit.
+                allocation.generation =
+                    allocation.generation.next().ok_or(Outcome::PolicyDenied)?;
+                store(ctx, &mut ledger)?;
+                ctx.tx.put(EXPORTED, &child.0, &allocation)?;
+            }
+            view(&ledger)
+        })
+        .await
+    }
 }
