@@ -370,6 +370,23 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     assert_eq!(entry.event, LedgerEvent::Use);
     assert_eq!(entry.use_class, Some(UseClass::Mediated(MraClass::Mra3)));
     assert_eq!(entry.use_name, "bound:acme-http:create_order");
+    let encoded = serde_json::to_value(entry).unwrap();
+    let signed: rtk_proto::Signed<rtk_proto::Receipt> =
+        serde_json::from_value(encoded["receipt"].clone()).expect("secret-used receipt");
+    let receipt = signed
+        .verify(&world.custodian.identity().statement_key)
+        .unwrap();
+    assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::SecretUsed);
+    assert!(receipt.kind().is_claim());
+    assert_eq!(receipt.observed_at(), entry.at);
+    assert_eq!(
+        receipt.subject(),
+        &rtk_proto::ReceiptSubject::SecretUse {
+            handle: policy.handle,
+            use_name: "bound:acme-http:create_order".into(),
+            destination: world.fake.origin.clone(),
+        }
+    );
     assert_eq!(entry.destination, world.fake.origin);
     assert_eq!(entry.attempt, Some(attempt_id));
     assert_eq!(entry.outcome, None);
