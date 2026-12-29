@@ -848,16 +848,16 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     let source = Reader(staging);
     match config.journal.targets()? {
         JournalTargets::ObjectStore(store) => {
-            let journals =
+            let [a, e] =
                 crate::object_store::journals(config, store, true, Arc::new(SystemClock)).await?;
-            restore(&keys, &heads, source, journals).await?;
+            restore(&keys, &heads, source, [a?, e?]).await?;
         }
         JournalTargets::Separate {
             authority: JournalTarget::Sqlite { path: a },
             evidence: JournalTarget::Sqlite { path: e },
         } => {
-            let journals = crate::launch::sqlite_journals(config, a, e).await?;
-            restore(&keys, &heads, source, journals).await?;
+            let [a, e] = crate::launch::sqlite_journals(config, a, e).await;
+            restore(&keys, &heads, source, [a?, e?]).await?;
         }
         #[cfg(feature = "postgres")]
         JournalTargets::Separate {
@@ -869,8 +869,8 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             };
             let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
-            let (a, e) = crate::launch::pg_journals(config, [a, e], &primary).await?;
-            restore(&keys, &heads, source, [a, e]).await?;
+            let [a, e] = crate::launch::pg_journals(config, [a, e], &primary).await?;
+            restore(&keys, &heads, source, [a?, e?]).await?;
         }
         _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
     }

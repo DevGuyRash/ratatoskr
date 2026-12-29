@@ -388,7 +388,7 @@ Every feature in these sections has an owner. Rows where the choice was a judgme
 | WAK-11.9-NOTIFY-LEVELS | Notification levels and flags | rtk-wake | rtk-sdk | E2E: Delivered, Flag and Wake levels set the inbox flags as specified. |
 | TST-21.3-CANONICAL | Canonical effect crash/restore scenario | rtk-harness | rtk-e2e, rtk-broker, rtk-store, rtk-store-pg | Harness and E2E: the canonical acceptance scenario under every fault class on both backends. |
 | GATE-E1-ASYNC | E1 unavailable on async replication | rtk-store-pg | rtk-store, rtk-broker, rtk-types, rtk-labels | The broker serves ordinary messages, labels the failover risk, omits `store.e1` from signed offers and refuses E1 work with `capability-absent`. |
-| GATE-EVIDENCE-FAILCLOSED | Fail-closed on journal unavailability | rtk-broker | rtk-store, rtk-sdk | E2E: with the journal store down the broker refuses to start, and a running broker refuses E2/E3 with `journal-unavailable`. |
+| GATE-EVIDENCE-FAILCLOSED | Fail-closed on journal unavailability | rtk-broker | rtk-store, rtk-sdk | E2E: with a journal store down the broker starts fail-closed and serves cursor reads, and a running broker refuses E2/E3 with `journal-unavailable`. |
 | BOUND-DEDUP-RETENTION | Dedup retention bound | rtk-types | rtk-delivery, rtk-store | Integration: dedup retention below the bound is rejected; duplicates inside the window are deduplicated. |
 | DIAG-EXPLAIN-EFFECTS | rtk explain for effects and wakes | rtk-explain | rtk-delivery, rtk-wake, rtk-sdk, rtk-cli | E2E: `rtk explain request` shows effect class and stance, journal entries, and wake requested vs granted. |
 

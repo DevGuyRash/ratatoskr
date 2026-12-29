@@ -82,6 +82,7 @@ mod keys;
 mod kt;
 mod lanes;
 mod launch;
+mod launch_store;
 mod lease;
 mod limits;
 #[cfg(feature = "gateway-links")]

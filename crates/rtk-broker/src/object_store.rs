@@ -192,11 +192,11 @@ pub(crate) async fn serving_journals(
     index: Arc<dyn rtk_store::ObjectJournalIndex>,
     restored: bool,
     clock: Arc<dyn Clock>,
-) -> BrokerResult<[impl JournalStore + Clone + 'static; 2]> {
+) -> BrokerResult<[BrokerResult<impl JournalStore + Clone + 'static>; 2]> {
     let [authority, evidence] = journals(config, store, restored, clock).await?;
     Ok([
-        authority.with_index(JournalKind::Authority, index.clone()),
-        evidence.with_index(JournalKind::Evidence, index),
+        authority.map(|store| store.with_index(JournalKind::Authority, index.clone())),
+        evidence.map(|store| store.with_index(JournalKind::Evidence, index)),
     ])
 }
 
@@ -209,7 +209,9 @@ pub(crate) async fn journals(
     restored: bool,
     clock: Arc<dyn Clock>,
 ) -> BrokerResult<
-    [ObjectJournalStore<impl Fn(Request<Vec<u8>>) -> Reply + Clone + Send + Sync + use<>>; 2],
+    [BrokerResult<
+        ObjectJournalStore<impl Fn(Request<Vec<u8>>) -> Reply + Clone + Send + Sync + use<>>,
+    >; 2],
 > {
     let ca = match &store.ca {
         Some(path) => crate::launch::certificates(
@@ -292,7 +294,7 @@ pub(crate) async fn journals(
         }
     };
     Ok([
-        open(JournalKind::Authority.name()).await?,
-        open(JournalKind::Evidence.name()).await?,
+        open(JournalKind::Authority.name()).await,
+        open(JournalKind::Evidence.name()).await,
     ])
 }
