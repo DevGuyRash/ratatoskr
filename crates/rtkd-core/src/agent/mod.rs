@@ -937,10 +937,17 @@ async fn launch_and_wait(
     };
     drop(token);
     rtk_env::failpoint!("agent.prepared").map_err(domain)?;
-    endpoint
-        .start_activation(run, shown)
-        .await
-        .map_err(domain)?;
+    if let Err(error) = endpoint.start_activation(run, shown).await {
+        if error.outcome() == Outcome::DeclinedByExecutor {
+            return Ok(Ended {
+                settlement: ActivationEnd::NotStarted,
+                run: None,
+                class: None,
+                fault: false,
+            });
+        }
+        return Err(domain(error));
+    }
     rtk_env::failpoint!("agent.authorized").map_err(domain)?;
     let mut process = match ready.launch().await? {
         Ok(process) => process,

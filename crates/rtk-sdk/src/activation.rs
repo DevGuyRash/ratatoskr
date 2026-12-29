@@ -293,10 +293,30 @@ fn reclaim(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn unread_at(tx: &Tx<'_>, key: &[u8]) -> Result<Option<Unread>> {
+fn current_consent(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(false);
+    };
+    if held.header.statement.kind != rtk_types::Kind::Request {
+        return Ok(true);
+    }
+    let Some(request) =
+        crate::request::load(ctx.tx, message.space, held.header.statement.request_id)?
+    else {
+        return Ok(false);
+    };
+    let record = space::load(ctx.tx, message.space)?;
+    request.dispatch_allowed(ctx, &record)
+}
+
+fn unread_at(ctx: &Ctx<'_>, key: &[u8]) -> Result<Option<Unread>> {
+    let tx = ctx.tx;
     let Some(entry) = tx.get::<InboxEntry>(kind::INBOX, key)? else {
         return Ok(None);
     };
+    if entry.kind == rtk_types::Kind::Request && !current_consent(ctx, entry.message)? {
+        return Ok(None);
+    }
     Ok(
         receive::message(tx, entry.message.space, entry.message.seq)?.map(|held| Unread {
             at: held.annotation.statement.delivered_at,
@@ -619,6 +639,13 @@ impl Endpoint {
             if run.started {
                 return Err(Outcome::CasConflict.into());
             }
+            // The briefing was assembled outside this transaction. A denial
+            // intervening before launch also covers its otherwise quiet mail.
+            for &message in run.messages.iter().chain(&shown) {
+                if !current_consent(ctx, message)? {
+                    return Err(Outcome::DeclinedByExecutor.into());
+                }
+            }
             run.started = true;
             run.shown = shown;
             ctx.tx.put(kind::SINGLETON, RUN, &run)?;
@@ -829,7 +856,7 @@ impl Endpoint {
                         page.presented += 1;
                         continue;
                     }
-                    let Some(unread) = unread_at(ctx.tx, &key)? else {
+                    let Some(unread) = unread_at(ctx, &key)? else {
                         continue;
                     };
                     let message = unread.entry.message;
@@ -861,7 +888,7 @@ impl Endpoint {
                     if unread.len() >= limit {
                         return Ok(unread);
                     }
-                    if let Some(message) = unread_at(ctx.tx, &key)? {
+                    if let Some(message) = unread_at(ctx, &key)? {
                         unread.push(message);
                     }
                 }
@@ -900,6 +927,7 @@ impl Endpoint {
                 };
                 if held_off(ctx, &record)?
                     || held.requester == me
+                    || !held.dispatch_allowed(ctx, &record)?
                     || held.result.is_some()
                     || held.deadline <= ctx.now
                     || crate::safety::asked_before(ctx, held.message())?

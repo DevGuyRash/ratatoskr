@@ -359,16 +359,10 @@ fn checks(ctx: &mut Ctx<'_>, held: &crate::request::RequestRecord) -> Result<Del
             &record,
             &held.header.statement,
         ))?,
-        consent: crate::receive::dispatch_consent(
-            ctx,
-            &record,
-            held.requester,
-            &held.header.statement,
-            &held.op,
-        )?
-        .is_allow()
-        .then_some(())
-        .ok_or(Outcome::DeclinedByExecutor),
+        consent: held
+            .dispatch_allowed(ctx, &record)?
+            .then_some(())
+            .ok_or(Outcome::DeclinedByExecutor),
     })
 }
 pub(crate) fn enqueue(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<()> {

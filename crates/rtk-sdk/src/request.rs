@@ -71,6 +71,21 @@ impl RequestRecord {
         }
     }
 
+    pub(crate) fn dispatch_allowed(
+        &self,
+        ctx: &Ctx<'_>,
+        record: &crate::space::SpaceRecord,
+    ) -> Result<bool> {
+        Ok(crate::receive::dispatch_consent(
+            ctx,
+            record,
+            self.requester,
+            &self.header.statement,
+            &self.op,
+        )?
+        .is_allow())
+    }
+
     pub fn message(&self) -> MessageRef {
         self.annotation.statement.message_ref()
     }
@@ -234,7 +249,7 @@ pub(crate) fn record(
 /// A sequenced claim-related state change on a request (`claim`, `renew`, `decline`): the
 /// broker fenced it, so the sequence order decides which claim is current.
 pub(crate) fn apply_claim(
-    ctx: &crate::endpoint::Ctx<'_>,
+    ctx: &Ctx<'_>,
     header: &PublicHeader,
     principal: PrincipalId,
     at: Timestamp,
@@ -306,7 +321,7 @@ pub(crate) fn apply_claim(
 /// The last eligible holder declined (§6.6). This header can arrive after the broker
 /// erased the progress body, so release the fence here even on header-only catch-up.
 pub(crate) fn exhausted(
-    ctx: &crate::endpoint::Ctx<'_>,
+    ctx: &Ctx<'_>,
     header: &PublicHeader,
     at: Timestamp,
 ) -> Result<()> {
