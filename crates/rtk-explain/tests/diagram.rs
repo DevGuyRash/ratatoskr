@@ -10,6 +10,7 @@ fn report(text: String) -> ExplainReport {
         .inventory
         .destinations
         .push(rtk_labels::inventory::DestinationCount {
+            stale: false,
             destination: text,
             members: 1,
         });

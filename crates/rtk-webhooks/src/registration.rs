@@ -80,7 +80,7 @@ pub struct Config {
     pub expires: Timestamp,
     pub signing_mode: SigningMode,
     /// Who runs an egress sink, and on whose infrastructure, as its registrant declares. A sink
-    /// that declares neither counts as the host's (§3.4).
+    /// without a named operator counts as the host’s (§3.4, §23.3).
     pub operator: Option<OperatingParty>,
     pub infrastructure: Option<OperatingParty>,
 }
@@ -96,7 +96,7 @@ impl Config {
     /// Who receives what the sink is sent, in the words every member is shown.
     fn recipient(&self) -> String {
         match (&self.operator, &self.infrastructure) {
-            (None, None) => "an undeclared operator, counted as the host".into(),
+            (None, _) => "an undeclared operator, counted as the host".into(),
             (operator, infrastructure) => {
                 let party = |party: &Option<OperatingParty>| {
                     party.as_ref().map_or_else(

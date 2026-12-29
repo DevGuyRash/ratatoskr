@@ -102,8 +102,14 @@ fn cached_inputs(
         &generations,
         ctx.now,
     );
-    let facts =
-        crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        record.space,
+        &declarations,
+        &record.policy,
+        &input,
+        &inventory,
+    )?;
     #[cfg(feature = "calls")]
     let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
@@ -200,10 +206,8 @@ pub(crate) fn provenance(
     epoch: u64,
     path: &str,
 ) -> Result<AdmissionProvenance> {
-    let enrollment_host = matches!(
-        certificate.admitted_by,
-        rtk_proto::Admitter::OrgEnrollment(_)
-    );
+    // An org ID authenticates who enrolled this device. It does not identify
+    // that service's operator. Keep the signed operator statement separate.
     let guest = policy.guest(certificate.principal);
     let independent = crate::auto_admit::admission(policy, &host_parties(ctx, space, policy)?)
         == AdmissionPolicy::HostIndependent;
@@ -211,7 +215,7 @@ pub(crate) fn provenance(
         rtk_labels::Epoch(epoch),
         guest.map_or_else(|| path.into(), |guest| format!("join link {}", guest.link)),
         independent && guest.is_none_or(|guest| guest.approved),
-        enrollment_host,
+        false,
     ))
 }
 pub(crate) fn record_creator(

@@ -298,13 +298,10 @@ async fn a_member_removal_starts_history_at_the_remove_item_and_new_epoch() {
     assert_eq!(current.from.seq, seq);
     assert!(current.from.epoch > before.last().unwrap().from.epoch);
     assert!(!current.weakening_devices.contains(&s.bob.device));
-    assert!(
-        !current
-            .decision
-            .open_paths
-            .iter()
-            .any(|p| p.description.contains("enrollment (same party as host)"))
-    );
+    assert!(!current.decision.open_paths.iter().any(|p| {
+        p.description
+            .contains("enrollment (independence from host unknown)")
+    }));
     s.sender.close().await;
 }
 

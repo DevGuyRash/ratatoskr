@@ -15,6 +15,7 @@ use rtk_types::{ClientClass, ConfidentialityLabel, KeyCustody};
 
 pub(crate) fn facts(
     ctx: &Ctx<'_>,
+    space: rtk_types::SpaceId,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
     policy: &SpacePolicy,
     input: &LabelInputs,
@@ -31,6 +32,7 @@ pub(crate) fn facts(
     let set = set
         .as_ref()
         .or(identity.credential.statement.controller_set.as_ref());
+    let record = crate::space::find(ctx.tx, space)?;
     let mut facts = ConfigFacts {
         host_confidential: decision.label == ConfidentialityLabel::HostConfidential,
         admission_host_independent: input.admission == rtk_labels::labels::AdmissionPolicy::HostIndependent,
@@ -43,7 +45,7 @@ pub(crate) fn facts(
         kt_stale: !input.kt.fresh(ctx.now),
         release_signer_host: input.operator.declares_release_signer,
         enrollment_service_host: input.operator.declares_enrollment_service || input.roster.iter().any(|m|m.admission.enrollment_host_operated),
-        escrow_key_host: input.roster.iter().any(|m|matches!(&m.certificate.key_custody,KeyCustody::OperatedBy(p) if input.host_parties.contains(p))),
+        escrow_key_host: record.as_ref().is_some_and(|r| matches!(&r.group.history, rtk_mls::HistoryPolicy::Archive { custodians, .. } if input.roster.iter().any(|m| custodians.contains(&m.certificate.principal) && matches!(&m.certificate.key_custody,KeyCustody::OperatedBy(p) if input.host_parties.contains(p))))),
         member_declaration_missing: inventory.members.iter().any(|m|m.freshness != rtk_labels::inventory::DeclarationFreshness::Current),
         live_join_link_without_approval: input.join_links.iter().any(|p|ctx.now < p.expires_at && !p.approve_on_redeem),
         embedded_sequencer_without_witnesses: input.member_embedded_sequencer && input.kt.independent_witnesses == 0,
@@ -85,13 +87,29 @@ pub(crate) fn facts(
         }
     }
     facts.gateway_custodian = declarations.iter().any(|d| {
-        let destinations = &d.declaration().destinations;
-        destinations
-            .iter()
-            .any(|v| matches!(v.kind, DestinationKind::Gateway))
-            && destinations
-                .iter()
-                .any(|v| matches!(v.kind, DestinationKind::SecretCustodian { .. }))
+        let declaration = d.declaration();
+        let destinations = &declaration.destinations;
+        input.roster.iter().any(|member| {
+            member.certificate.device == declaration.device
+                && member.certificate.principal == declaration.member
+        }) && destinations.iter().any(|gateway| {
+            matches!(gateway.kind, DestinationKind::Gateway)
+                && matches!(
+                    gateway.placement,
+                    rtk_labels::inventory::Placement::Service {
+                        operator: Some(_),
+                        ..
+                    }
+                )
+                && destinations.iter().any(|v| {
+                    matches!(v.kind, DestinationKind::SecretCustodian { .. })
+                        && v.placement == gateway.placement
+                })
+                && destinations.iter().any(|v| {
+                    matches!(v.kind, DestinationKind::Delegate { .. })
+                        && v.placement == gateway.placement
+                })
+        })
     });
     Ok(facts)
 }
@@ -102,7 +120,14 @@ pub(crate) fn report(
     inventory: &PlaintextInventory,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
 ) -> Result<rtk_labels::CombinationReport> {
-    let facts = facts(ctx, declarations, &record.policy, input, inventory)?;
+    let facts = facts(
+        ctx,
+        record.space,
+        declarations,
+        &record.policy,
+        input,
+        inventory,
+    )?;
     #[cfg(feature = "calls")]
     let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     Ok(rtk_labels::combinations::validate(&facts))

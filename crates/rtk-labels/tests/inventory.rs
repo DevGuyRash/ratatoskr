@@ -204,6 +204,13 @@ fn locally_enforced_declarations_require_org_binding_and_show_stale_and_missing_
             .contains("1 member has no current declaration")
     );
     assert!(inventory.render().contains("Slack workspace"));
+    assert!(inventory.render().contains("no declared destinations"));
+    assert!(inventory.render().contains("Last reported (stale)"));
+    assert!(
+        inventory
+            .render()
+            .contains("Hosted models process the plaintext")
+    );
     let input = LabelInputs {
         broker_readable: false,
         admission: AdmissionPolicy::HostIndependent,
