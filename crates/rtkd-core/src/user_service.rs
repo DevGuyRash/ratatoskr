@@ -35,13 +35,15 @@ pub struct UserService {
 
 impl UserService {
     pub fn new(state: &Path) -> Result<Self> {
-        // Canonical Windows paths are verbatim ones, which other programs do not take.
+        // Derive the registration from the same directory through any alias.
+        let canonical = state.canonicalize()?;
+        let digest = rtk_crypto::sha256(canonical.as_os_str().as_encoded_bytes());
+        // Keep verbatim Windows paths out of commands passed to other programs.
         let state = if cfg!(windows) {
             std::path::absolute(state)?
         } else {
-            state.canonicalize()?
+            canonical
         };
-        let digest = rtk_crypto::sha256(state.as_os_str().as_encoded_bytes());
         Ok(Self {
             name: format!("ratatoskr-{}", data_encoding::HEXLOWER.encode(&digest[..4])),
             state,
