@@ -1619,19 +1619,96 @@ async fn fresh_journey(env: Env, loss: Loss) {
         split["members"] = json!([alice.principal]);
         assert_eq!(recovery_step(&a, split).await["outcome"], "policy-denied");
     }
+    if different {
+        // The founder does not answer. Even a signed agreement from
+        // one participant leaves the voters free to change this list.
+        let mut wider = ask(json!([first, second]));
+        wider["members"] = json!([alice.principal, bob.principal, logical_creator]);
+        let draft = recovery_step(&a, wider.clone()).await;
+        assert!(draft["result"]["proposal"].is_null(), "{draft}");
+        let agree = json!({"step":"agree","certificate":draft["result"]["handovers"][0]["text"]});
+        let review = recovery_step(&a, agree.clone()).await;
+        separated(&a, &ka, alice.device, &review["result"]["proposal"]).await;
+        let agreed = recovery_step(&a, agree).await;
+        wider["agreements"] = json!([agreed["result"]["handovers"][0]["text"]]);
+        assert_eq!(recovery_step(&a, wider).await["outcome"], "policy-denied");
+    }
+    let draft = recovery_step(&a, ask(json!([first, second]))).await;
+    assert_eq!(draft["status"], "completed", "{draft}");
+    assert!(
+        draft["result"]["proposal"].is_null(),
+        "binding vote before agreements: {draft}"
+    );
+    let next = draft["result"]["space"].clone();
+    let agree = json!({"step":"agree","certificate":draft["result"]["handovers"][0]["text"]});
+    let mut agreements = Vec::new();
+    for (person, key, device) in [(&mut a, &ka, alice.device), (&mut b, &kb, bob.device)] {
+        let pending = recovery_step(person, agree.clone()).await;
+        assert_eq!(pending["result"]["space"], next, "{pending}");
+        person.restart().await;
+        let words = separated(person, key, device, &pending["result"]["proposal"]).await;
+        for member in [alice.principal, bob.principal] {
+            assert!(words.contains(&member.to_string()), "{words}");
+        }
+        assert!(words.contains("Join"), "{words}");
+        if offline && device == alice.device {
+            assert!(
+                words.contains("1 pending send") && words.contains("not sent"),
+                "{words}"
+            );
+        }
+        for phrase in [
+            "invitation only",
+            "role limits",
+            "old grants",
+            "exactly once",
+            "approval threshold",
+        ] {
+            assert!(words.contains(phrase), "{phrase}: {words}");
+        }
+        person.restart().await;
+        let signed = recovery_step(person, agree.clone()).await;
+        assert!(signed["result"]["proposal"].is_null(), "{signed}");
+        agreements.push(signed["result"]["handovers"][0]["text"].clone());
+    }
+    if let Some(owner) = &mut founder {
+        // A partial set cannot be used for a binding vote.
+        let mut incomplete = ask(json!([first, second]));
+        incomplete["agreements"] = json!(agreements);
+        let insufficient = recovery_step(&a, incomplete).await;
+        assert_eq!(insufficient["outcome"], "policy-denied", "{insufficient}");
+        owner.restart().await;
+        let (key, device) = later.unwrap();
+        let pending = recovery_step(owner, agree.clone()).await;
+        assert_eq!(
+            pending["result"]["space"], next,
+            "returning founder: {pending}"
+        );
+        let words = separated(owner, &key, device, &pending["result"]["proposal"]).await;
+        assert!(
+            words.contains("2 votes") && words.contains("eligible"),
+            "{words}"
+        );
+        for principal in [
+            json!(alice.principal),
+            json!(bob.principal),
+            logical_creator.clone(),
+        ] {
+            assert!(words.contains(principal.as_str().unwrap()), "{words}");
+        }
+        let signed = recovery_step(owner, agree.clone()).await;
+        agreements.push(signed["result"]["handovers"][0]["text"].clone());
+    }
     let mut votes = Vec::new();
-    let mut next = Value::Null;
     for (person, key, device, reports) in [
         (&mut a, &ka, alice.device, json!([first, second])),
         (&mut b, &kb, bob.device, json!([second, first])),
     ] {
-        let args = ask(reports);
+        let mut args = ask(reports);
+        args["agreements"] = json!(agreements);
         let pending = recovery_step(person, args.clone()).await;
         assert_eq!(pending["status"], "completed", "{pending}");
         let decision = &pending["result"];
-        if next.is_null() {
-            next = decision["space"].clone();
-        }
         assert_ne!(next, name);
         assert_eq!(decision["space"], next);
         person.restart().await;
@@ -1775,63 +1852,6 @@ async fn fresh_journey(env: Env, loss: Loss) {
     // Even all the appointment signatures cannot admit a single principal.
     let missing = recovery_step(&a, assemble(json!([]))).await;
     assert_eq!(missing["outcome"], "policy-denied", "{missing}");
-    let mut agreements = Vec::new();
-    for (person, key, device) in [(&mut a, &ka, alice.device), (&mut b, &kb, bob.device)] {
-        let pending = recovery_step(person, agree.clone()).await;
-        assert_eq!(pending["result"]["space"], next, "{pending}");
-        person.restart().await;
-        let words = separated(person, key, device, &pending["result"]["proposal"]).await;
-        for member in [alice.principal, bob.principal] {
-            assert!(words.contains(&member.to_string()), "{words}");
-        }
-        assert!(words.contains("Join"), "{words}");
-        if offline && device == alice.device {
-            assert!(
-                words.contains("1 pending send") && words.contains("not sent"),
-                "{words}"
-            );
-        }
-        for phrase in [
-            "invitation only",
-            "role limits",
-            "old grants",
-            "exactly once",
-            "approval threshold",
-        ] {
-            assert!(words.contains(phrase), "{phrase}: {words}");
-        }
-        person.restart().await;
-        let signed = recovery_step(person, agree.clone()).await;
-        assert!(signed["result"]["proposal"].is_null(), "{signed}");
-        agreements.push(signed["result"]["handovers"][0]["text"].clone());
-    }
-    if let Some(owner) = &mut founder {
-        // The entire appointment took place without the founder. The
-        // founder still decides whether to join, after reopening.
-        let insufficient = recovery_step(&a, assemble(json!(agreements))).await;
-        assert_eq!(insufficient["outcome"], "policy-denied", "{insufficient}");
-        owner.restart().await;
-        let (key, device) = later.unwrap();
-        let pending = recovery_step(owner, agree.clone()).await;
-        assert_eq!(
-            pending["result"]["space"], next,
-            "returning founder: {pending}"
-        );
-        let words = separated(owner, &key, device, &pending["result"]["proposal"]).await;
-        if !two_pending {
-            let mut voters = [alice.principal, bob.principal];
-            voters.sort();
-            assert!(
-                words.contains(&format!(
-                    "Voted for this appointment: {}, {}.",
-                    voters[0], voters[1]
-                )),
-                "{words}"
-            );
-        }
-        let signed = recovery_step(owner, agree.clone()).await;
-        agreements.push(signed["result"]["handovers"][0]["text"].clone());
-    }
     let repeated = recovery_step(&a, assemble(json!([agreements[0], agreements[0]]))).await;
     assert_eq!(repeated["outcome"], "policy-denied", "{repeated}");
     for person in [&mut a, &mut b].into_iter().chain(founder.iter_mut()) {
@@ -2203,6 +2223,11 @@ async fn fresh_journey(env: Env, loss: Loss) {
         let enter = json!({"step":"enter","welcome":welcome,"receipt":ready["receipt"]});
         let joined = recovery_step(who, enter.clone()).await;
         assert_eq!(joined["result"]["space"], next, "{joined}");
+        let mut voters = [alice.principal, bob.principal];
+        voters.sort();
+        assert_eq!(joined["result"]["voters"], json!(voters));
+        let inspected = done(who, &["space", "recovery", dest]).await;
+        assert_eq!(inspected["recovered_from"]["voters"], json!(voters));
         if delayed {
             succession::no_admin(who, dest, principal).await;
         }
