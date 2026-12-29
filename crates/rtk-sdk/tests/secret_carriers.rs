@@ -69,7 +69,7 @@ async fn onward(
     user: &Member,
     nonce: u16,
 ) -> MessageRef {
-    let payload = outside(creator.0, space, user, nonce, DAY).await;
+    let payload = outside(creator.0, space, user, nonce, 1, DAY).await;
     gifts::post(creator, space, payload).await
 }
 
@@ -79,6 +79,7 @@ async fn outside(
     space: SpaceId,
     user: &Member,
     nonce: u16,
+    generation: u64,
     lasts: DurationMs,
 ) -> SecretPayload {
     let custodian = key(7204);
@@ -88,7 +89,7 @@ async fn outside(
         .endpoint
         .sign_onward_authority(
             unique,
-            rtk_types::Generation(1),
+            rtk_types::Generation(generation),
             space,
             rtk_proto::IngestOrigin::Import,
             [11; 32],
@@ -252,7 +253,7 @@ impl Parties {
         let source = self.creator.endpoint.space_info(self.source).await.unwrap();
         let mut posted = Vec::new();
         for (nonce, lasts) in gifts {
-            let payload = outside(&self.creator, self.source, &self.user, nonce, lasts).await;
+            let payload = outside(&self.creator, self.source, &self.user, nonce, 1, lasts).await;
             let secret = Payload::Secret(payload);
             let compose = rtk_sdk::Compose::new(self.source, source.main_thread, secret);
             posted.push(self.creator.endpoint.send(compose).await.unwrap());
@@ -577,6 +578,24 @@ async fn a_gift_that_is_over_by_its_makers_word_is_not_forwarded() {
             .await
             .unwrap_err();
         assert_eq!(refused.outcome(), Outcome::SecretUseDenied { reason: None });
+        // The recipient is absent here. A known end must win even over that refusal.
+        let here = carrier.endpoint.space_info(p.source).await.unwrap();
+        let local = carrier
+            .endpoint
+            .forward_sealed_secret(root, p.source, here.main_thread)
+            .await;
+        #[cfg(feature = "secret-driver")]
+        {
+            let policy = carrier.endpoint.forward_policy(root).await;
+            assert_eq!(
+                (
+                    policy.err().map(|e| e.outcome()),
+                    local.as_ref().err().map(|e| e.outcome())
+                ),
+                (Some(refused.outcome()), Some(refused.outcome()))
+            );
+        }
+        assert_eq!(local.unwrap_err().outcome(), refused.outcome());
         p.world.held.send_replace(deployment::Held::default());
         gifts::vouched((carrier, client)).await;
         gifts::read(p.user(), carrier, p.delivery).await;
@@ -640,17 +659,19 @@ async fn a_carried_end_goes_before_a_renewal_of_the_carriers_own_gift() {
 }
 
 /// One device keeps up 256 gifts of a giver. It refuses one more before anything leaves it, and
-/// takes that one once another has expired.
+/// takes another after an end and then again after an expiry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_carrier_without_a_place_refuses_until_one_comes_free() {
     let _alone = MANY.lock().await;
     let p = Parties::meet(1, 1, false).await;
     let (carrier, client) = p.carrier(0);
     let soon = DurationMs::from_mins(30);
-    let all = (0..257).map(|nonce| (nonce, if nonce == 0 { soon } else { DAY }));
+    let all = (0..258).map(|nonce| (nonce, if nonce == 0 { soon } else { DAY }));
     let mut roots = p.give_all(all).await;
 
     let last = roots.pop().unwrap();
+    let next = roots.pop().unwrap();
+    let revoked = handle(&p, roots[1]).await;
     let there = carrier.endpoint.space_info(p.delivery).await.unwrap();
     let mut forwarded = Vec::new();
     for root in roots {
@@ -671,11 +692,26 @@ async fn a_carrier_without_a_place_refuses_until_one_comes_free() {
     p.round(0).await;
     assert_eq!(p.secrets_arrived().await, 256, "one was refused");
 
+    p.creator
+        .endpoint
+        .withdraw_secret(p.source, revoked, None)
+        .await
+        .unwrap();
+    p.round(0).await;
+    let (_, gift) = forward((carrier, client), next, p.delivery, &p.user).await;
+    p.confirmed(0, gift).await;
+    assert_eq!(p.secrets_arrived().await, 257);
+    let full = carrier
+        .endpoint
+        .forward_sealed_secret(last, p.delivery, there.main_thread)
+        .await;
+    assert_eq!(full.unwrap_err().outcome(), Outcome::Overloaded);
+
     p.clock.advance(DurationMs::from_mins(31));
     p.round(0).await;
     let (_, gift) = forward((carrier, client), last, p.delivery, &p.user).await;
     p.confirmed(0, gift).await;
-    assert_eq!(p.secrets_arrived().await, 257);
+    assert_eq!(p.secrets_arrived().await, 258);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -697,6 +733,114 @@ async fn an_end_goes_out_while_a_renewal_waits_for_the_giver_to_read() {
     })
     .await;
     assert_eq!(p.as_of(second).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_last_proof_does_not_hold_back_another_end() {
+    let (p, [(_, first), (_, second)]) = two_due(90).await;
+    let carrier = p.carrier(0);
+    let subject = p
+        .user
+        .endpoint
+        .carried_proof(first)
+        .await
+        .unwrap()
+        .statement
+        .subject;
+    let damaged = damage::DamagedBody::record_changed(
+        carrier.0,
+        "secret-proof-last",
+        subject.to_vec(),
+        |bytes| *bytes = vec![0xff, 0xff],
+    );
+    p.creator
+        .endpoint
+        .withdraw_secret(p.source, second.handle, None)
+        .await
+        .unwrap();
+    eventually(&p.user.endpoint, || async {
+        carrier.0.endpoint.vouch_for_secrets().await.unwrap();
+        gifts::standing(&p.user, second).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+    })
+    .await;
+    damaged.lift();
+    p.confirmed(0, first).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_end_passes_a_pending_membership_confirmation() {
+    let (p, [(_, first), (_, second)]) = two_due(92).await;
+    let (carrier, client) = p.carrier(0);
+    let before = p.as_of(second).await;
+    p.world
+        .join(&p.user, &p.users, &p.creator, p.delivery)
+        .await;
+    eventually(&carrier.endpoint, || async {
+        carrier
+            .endpoint
+            .membership_changes(p.delivery)
+            .await
+            .unwrap()
+            .proposal
+            .is_some()
+    })
+    .await;
+
+    // Queue the renewals first, then end one of the two gifts.
+    gifts::vouched(p.maker()).await;
+    gifts::read((carrier, client), &p.creator, p.source).await;
+    let renewals = carrier.endpoint.vouch_for_secrets().await.unwrap();
+    assert_eq!(renewals.len(), 2);
+    p.creator
+        .endpoint
+        .withdraw_secret(p.source, first.handle, None)
+        .await
+        .unwrap();
+    eventually(&p.user.endpoint, || async {
+        carrier.endpoint.vouch_for_secrets().await.unwrap();
+        gifts::standing(&p.user, first).await
+            == SecretStanding::Ended(SecretEnd::Revoked { burned: false })
+    })
+    .await;
+    assert_eq!(p.as_of(second).await, before);
+    sdk::confirm_growth(carrier, p.delivery).await;
+    for id in renewals {
+        let said = proofs((carrier, client), id).await;
+        assert_eq!(said.len(), 1);
+        assert!(!said[0].1);
+    }
+    eventually(&p.user.endpoint, || async {
+        p.as_of(second).await > before
+    })
+    .await;
+    assert!(!stands(&p.user, first).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_generation_arrives_after_the_first_one_ended() {
+    let p = Parties::meet(1, 1, false).await;
+    let root = p.give(94).await;
+    let (_, first) = forward(p.carrier(0), root, p.delivery, &p.user).await;
+    p.confirmed(0, first).await;
+    p.creators
+        .revoke_secret(p.source, first.handle, Some(first.generation))
+        .await
+        .unwrap();
+    p.round(0).await;
+    assert_eq!(
+        gifts::standing(&p.user, first).await,
+        SecretStanding::Ended(SecretEnd::Replaced)
+    );
+
+    let payload = outside(&p.creator, p.source, &p.user, 94, 2, DAY).await;
+    let next = gifts::post(p.maker(), p.source, payload).await;
+    gifts::read(p.carrier(0), &p.creator, p.source).await;
+    let (_, second) = forward(p.carrier(0), next, p.delivery, &p.user).await;
+    assert_eq!(second.handle, first.handle);
+    assert_eq!(second.generation, rtk_types::Generation(2));
+    p.confirmed(0, second).await;
+    assert!(!stands(&p.user, first).await);
 }
 
 /// What this device cannot read about one gift keeps back neither the end of another nor the word
