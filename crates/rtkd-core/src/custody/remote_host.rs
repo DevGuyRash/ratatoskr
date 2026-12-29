@@ -654,7 +654,7 @@ pub async fn serve(state: &Path, stop: impl Future<Output = ()>) -> Result<()> {
     let Opened {
         custodian, info, ..
     } = open(state, &host.key_source, cancellation.clone()).await?;
-    if info.identity != host.identity {
+    if info.identity.statement_key != host.identity.statement_key {
         return Err(Error::denied(
             "the store does not belong to this remote custodian",
         ));
