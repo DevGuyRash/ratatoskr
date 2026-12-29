@@ -110,6 +110,7 @@ pub(crate) fn takes_away(payload: &Payload) -> bool {
         .contains(&name.as_str())
         || name == crate::derivation::WIDENING_CONTROL
             && crate::derivation::widening_takes_away(body)
+        || name == crate::coordination::CONTROL && crate::coordination::takes_away(body)
         || is_call_control(name) && call_takes_away(body)
 }
 /// Whether whoever never read `payload` may be behind the members: it is of the space's state, or takes

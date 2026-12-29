@@ -489,6 +489,36 @@ fn void(error: SdkError) -> Result<Outcome> {
     }
 }
 
+/// Apply a control that is no part of the space's state and by which somebody takes back an approval,
+/// allows fewer copies, restricts or cancels a request, or orders the steps of a workflow.
+fn settle_work(
+    ctx: &mut Ctx<'_>,
+    (message, at): (MessageRef, Timestamp),
+    (sender, device): (PrincipalId, DeviceId),
+    name: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    let space = message.space;
+    match name {
+        crate::approval::REVOKE_CONTROL => {
+            crate::approval::record_revocation(ctx, space, sender, device, bytes)
+        }
+        crate::governance::NARROWING_CONTROL => {
+            crate::governance::apply_narrowing(ctx, message, sender, device, bytes)?;
+            let said = crate::governance::Said::Narrowing;
+            crate::governance::consent_said(ctx.tx, message, sender, device, said)
+        }
+        crate::safety::CONTROL => crate::safety::receive(ctx, space, sender, device, bytes, at),
+        crate::safety::CONSTRAINT_CONTROL => {
+            crate::safety::receive_constraints(ctx, space, sender, bytes)
+        }
+        crate::coordination::CONTROL => {
+            crate::coordination::receive(ctx, message, sender, device, bytes, at)
+        }
+        _ => Err(Outcome::Malformed.into()),
+    }
+}
+
 /// Apply the local effects of a sequenced message that passed validation (or this device's own
 /// accepted message). Returns a typed outcome for the sender's own entry when the effect was
 /// void (a lost conditional register write is `cas-conflict`).
@@ -498,7 +528,8 @@ fn void(error: SdkError) -> Result<Outcome> {
 /// reactions, locator keys, admission data), but nothing executable or authority-bearing comes
 /// of it: its request is never runnable, and no approval, claim, result, reconciliation or
 /// ceremony evidence in it counts. The space's own state is order-dependent state like the rest:
-/// it applies.
+/// it applies. So does what takes something away ([`crate::state_control::takes_away`]): nobody sends
+/// it again, and what it restricts may be live here.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_sequenced(
     ctx: &mut Ctx<'_>,
@@ -643,14 +674,28 @@ pub(crate) fn apply_sequenced(
             crate::consent::PUBLISHED_CONTROL if !history_only => {
                 crate::consent::apply_published(ctx, record.space, sender, bytes)?;
             }
-            crate::approval::REVOKE_CONTROL if !history_only => {
-                crate::approval::record_revocation(
-                    ctx,
-                    record.space,
-                    sender,
-                    header.statement.sender_device,
-                    bytes,
-                )?;
+            crate::approval::REVOKE_CONTROL
+            | crate::governance::NARROWING_CONTROL
+            | crate::safety::CONTROL
+            | crate::safety::CONSTRAINT_CONTROL
+            | crate::coordination::CONTROL => {
+                let from = (sender, header.statement.sender_device);
+                if !history_only {
+                    if let Err(error) = settle_work(ctx, (message, at), from, name, bytes) {
+                        return Ok(Some(void(error)?));
+                    }
+                } else if crate::state_control::takes_away(&body.payload) {
+                    ctx.tx.raw().execute_batch("SAVEPOINT old_control")?;
+                    let settled = settle_work(ctx, (message, at), from, name, bytes);
+                    if settled.is_err() {
+                        ctx.tx.raw().execute_batch("ROLLBACK TO old_control")?;
+                    }
+                    ctx.tx.raw().execute_batch("RELEASE old_control")?;
+                    // What it names may be history here as well. Nobody is told that it was refused.
+                    if let Err(outcome) = receive::verdict(settled)? {
+                        tracing::info!(target: "rtk_sdk", %outcome, "nothing here for an old control to take away");
+                    }
+                }
             }
             crate::reputation::REPUTATION_RESPONSE_CONTROL if !history_only => {
                 if let Err(error) = crate::reputation::apply_response(
@@ -774,7 +819,8 @@ pub(crate) fn apply_sequenced(
             crate::effect::DISCLOSURE_CONTROL => {
                 crate::effect::receive_disclosure(ctx, record.space, sender, bytes)?;
             }
-            crate::departure::CONTROL if !history_only && !own => {
+            // Also from a stale bundle: it proves itself, and a commit behind it is judged by it.
+            crate::departure::CONTROL if !own => {
                 if let Err(error) = crate::departure::receive(
                     ctx,
                     record,
@@ -806,16 +852,6 @@ pub(crate) fn apply_sequenced(
                 ) {
                     return Ok(Some(void(error)?));
                 }
-            }
-            crate::governance::NARROWING_CONTROL if !history_only => {
-                let device = header.statement.sender_device;
-                if let Err(error) =
-                    crate::governance::apply_narrowing(ctx, message, sender, device, bytes)
-                {
-                    return Ok(Some(void(error)?));
-                }
-                let said = crate::governance::Said::Narrowing;
-                crate::governance::consent_said(ctx.tx, message, sender, device, said)?;
             }
             crate::identity_journal::IDENTITY_CONTROL if !history_only && !own => {
                 if let Err(error) =
@@ -896,37 +932,6 @@ pub(crate) fn apply_sequenced(
                 let first = current_locator_key(ctx.tx, record.space)?.is_none();
                 let rotation = record.policy.holds_at(sender, "space:admin", at);
                 record_locator_key(ctx.tx, record.space, bytes, first || rotation)?;
-            }
-            crate::safety::CONTROL if !history_only => {
-                if let Err(error) = crate::safety::receive(
-                    ctx,
-                    record.space,
-                    sender,
-                    header.statement.sender_device,
-                    bytes,
-                    annotation.statement.delivered_at,
-                ) {
-                    return Ok(Some(void(error)?));
-                }
-            }
-            crate::safety::CONSTRAINT_CONTROL if !history_only => {
-                if let Err(error) =
-                    crate::safety::receive_constraints(ctx, record.space, sender, bytes)
-                {
-                    return Ok(Some(void(error)?));
-                }
-            }
-            crate::coordination::CONTROL if !history_only => {
-                if let Err(error) = crate::coordination::receive(
-                    ctx,
-                    record.space,
-                    sender,
-                    header.statement.sender_device,
-                    bytes,
-                    annotation.statement.delivered_at,
-                ) {
-                    return Ok(Some(void(error)?));
-                }
             }
             crate::request_lifecycle::CONTROL if !history_only => {
                 if let Err(error) = crate::request_lifecycle::receive(

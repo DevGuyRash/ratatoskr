@@ -101,6 +101,7 @@ pub(crate) fn apply(
     device: DeviceId,
     command: Command,
     at: Timestamp,
+    late: bool,
 ) -> Result<()> {
     let record = crate::space::load(ctx.tx, space)?;
     if !record.policy.holds_at(sender, "send", ctx.now) {
@@ -184,13 +185,19 @@ pub(crate) fn apply(
             for step in &steps {
                 let request = crate::request::require(ctx.tx, space, step.request)?;
                 if request.requester != sender
-                    || request.history_only
                     || request.header.statement.effect_class != Some(step.effect_class)
-                    || request.claim.is_some()
-                    || request.result.is_some()
-                    || crate::request_lifecycle::load(ctx, &request)?.state()
-                        != rtk_delivery::RequestState::Submitted
-                    || !crate::effect::unresolved_attempts(ctx, space, step.request)?.is_empty()
+                {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                // What became of the request since says nothing about whether it was open then. A
+                // device that cannot tell holds it back.
+                if !late
+                    && (request.claim.is_some()
+                        || request.result.is_some()
+                        || crate::request_lifecycle::load(ctx, &request)?.state()
+                            != rtk_delivery::RequestState::Submitted
+                        || !crate::effect::unresolved_attempts(ctx, space, step.request)?
+                            .is_empty())
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
@@ -315,22 +322,37 @@ pub(crate) fn apply(
     Ok(())
 }
 
+/// Whether the command in `body` takes work from somebody that was theirs to do: one that cancels steps,
+/// and one that binds requests to a workflow, after which nobody carries one out before its turn.
+pub(crate) fn takes_away(body: &[u8]) -> bool {
+    rtk_codec::from_slice(body).is_ok_and(|command: Command| {
+        matches!(
+            command,
+            Command::CreateWorkflow { .. } | Command::CancelWorkflow { .. }
+        )
+    })
+}
 pub(crate) fn receive(
     ctx: &mut Ctx<'_>,
-    space: SpaceId,
+    message: MessageRef,
     sender: PrincipalId,
     device: DeviceId,
     bytes: &[u8],
     at: Timestamp,
 ) -> Result<()> {
-    apply(
-        ctx,
-        space,
-        sender,
-        device,
-        rtk_codec::from_slice(bytes)?,
-        at,
-    )
+    let space = message.space;
+    let command = rtk_codec::from_slice(bytes)?;
+    // It may cancel a workflow whose beginning this device went on without. Then it cannot say yet what
+    // that takes away.
+    if let Command::CancelWorkflow { workflow, .. } = &command
+        && !ctx.tx.exists(WORKFLOW, &key(space, *workflow))?
+        && crate::missed::lacks_a_withdrawal_before(ctx.tx, message, sender)?
+    {
+        ctx.unjudged.set(true);
+    }
+    // A copy of what this device went on without.
+    let late = message.seq <= crate::space::load(ctx.tx, space)?.cursor;
+    apply(ctx, space, sender, device, command, at, late)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -412,6 +434,7 @@ impl Endpoint {
                 ctx.inner.device,
                 command.clone(),
                 ctx.now,
+                false,
             );
             ctx.tx
                 .raw()
