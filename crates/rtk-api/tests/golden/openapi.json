@@ -9303,7 +9303,7 @@
             "type": "object"
           },
           {
-            "description": "A custodian signed two uses of one slice ordinal.",
+            "description": "A custodian signed two uses of one place in a secret's budget.",
             "properties": {
               "creator": {
                 "$ref": "#/components/schemas/PrincipalId"

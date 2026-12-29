@@ -93,8 +93,13 @@ async fn status(
         contradiction: trouble.contradiction.map(|(fork, acknowledged_at)| {
             let behind = fork.kind == "missing-control";
             let details = match &fork.response {
-                Some(rtk_sdk::ForkResponse::CustodianRevoked {custodian,..}) => format!(" Revoked key {}.",data_encoding::HEXLOWER.encode(&custodian.to_bytes())),
-                Some(rtk_sdk::ForkResponse::ConflictingReservations {creator,handle}) => format!(" Creator {creator}, secret {handle}."),
+                Some(rtk_sdk::ForkResponse::CustodianRevoked { custodian, .. }) => format!(
+                    " The key: {}.",
+                    data_encoding::HEXLOWER.encode(&custodian.to_bytes())
+                ),
+                Some(rtk_sdk::ForkResponse::ConflictingReservations { creator, handle }) => {
+                    format!(" The secret: {handle}, of {creator}.")
+                }
                 _ => String::new(),
             };
             let (fault, mut guidance) = respond(fork.response);
@@ -174,11 +179,11 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str)
             creator, handle, ..
         }) => (
             ForkFault::Custodian { creator, handle },
-            "This device revoked the custodian key that signed two uses of the same ordinal. The creator must rotate the credential at its source before sharing a replacement. Install a fresh custodian. To continue, agree on members over another channel and name them in `rtk space recover` with step `propose`.",
+            "PRD §7.7: one custodian signed two uses of the same place in this secret's budget, so its state was rolled back or runs twice, and nobody can say how often the secret was used. Its key does not count any more on this device. Whoever created the secret has to rotate the credential at its source, that is at the service that issued it, before sharing it again. Whoever runs that custodian has to set up a new one. Then agree over another channel who goes on: one of you runs `rtk space recover` with the step `propose` and names them in `members`.",
         ),
         Some(rtk_sdk::ForkResponse::ConflictingReservations { .. }) => (
             ForkFault::Unattributed,
-            "Two winning reservations overlap. Compare sequencing evidence over another channel before choosing who goes on. The creator should rotate the credential at its source. Name the members in `rtk space recover` with step `propose`.",
+            "PRD §7.7: two custodians each say that they won the same use of this secret. That does not show who is wrong: the server may have shown them different histories. Whoever created the secret should rotate the credential at its source, that is at the service that issued it, because it was used more often than allowed. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
         ),
         None => (
             ForkFault::Unattributed,

@@ -144,6 +144,18 @@ async fn a_duplicate_ordinal_revokes_the_key_and_tells_the_creator_to_rotate() {
         certify().await.unwrap_err().outcome(),
         Outcome::PolicyDenied
     );
+    // One with keys of its own takes its place.
+    let fresh = SigningKey::generate(&mut rng, KeyClass::Device);
+    endpoint
+        .certify_custodian(
+            X25519Secret::generate(&mut rng).public_key(),
+            fresh.verifying_key(),
+            vec![],
+            CustodianClass::Sc2,
+            [5; 32],
+        )
+        .await
+        .unwrap();
     assert_eq!(
         endpoint
             .secret_gate_state(space, "secret:use".into())

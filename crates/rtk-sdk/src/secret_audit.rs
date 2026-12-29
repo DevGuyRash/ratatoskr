@@ -1,6 +1,8 @@
 //! Compare custodian-signed debits at the creator and recipients (§7.7, §7.11).
 //! A reservation proposal is never evidence of a win. The custodian stamps
 //! the debit, even if the subsequent call failed, and does not stamp retries.
+//! So two stamped records that name one place are two uses, unless they report
+//! the same one ([`same_use`]).
 use crate::endpoint::Ctx;
 use crate::store::{Tx, seq_key};
 use crate::{Result, SecretGift, receive::verdict};
@@ -35,6 +37,14 @@ fn budget(space: SpaceId, handle: SecretHandleId, generation: Generation) -> Vec
         &generation.0.to_be_bytes(),
     ]
     .concat()
+}
+
+/// The places of one count: a slice's ordinals, or the slots of the register. A slice's name is
+/// chosen by whoever relays, so it must not reach among the slots.
+fn places(mut budget: Vec<u8>, slice: Option<SliceId>) -> Vec<u8> {
+    budget.push(u8::from(slice.is_some()));
+    budget.extend(slice.iter().flat_map(|slice| slice.0));
+    budget
 }
 
 /// Called for a creator's own authenticated gift, never a forwarded copy.
@@ -104,6 +114,18 @@ struct Debit {
     record: Signed<UseLedgerEntry>,
 }
 
+/// Whether both report one use. A custodian that goes on from a copy settles a use that was open
+/// in it once more, and signs again how it ended. That spends nothing.
+fn same_use(first: &Debit, second: &Debit) -> bool {
+    let plain = |debit: &Debit| UseLedgerEntry {
+        seq: 0,
+        outcome: None,
+        echo_detected: false,
+        ..debit.record.statement.clone()
+    };
+    first.custodian == second.custodian && plain(first) == plain(second)
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Conflict {
     creator: PrincipalId,
@@ -113,23 +135,24 @@ pub(crate) struct Conflict {
 
 impl Conflict {
     pub(crate) fn kind(&self) -> &'static str {
-        if matches!(
-            self.response(),
-            crate::ForkResponse::CustodianRevoked { .. }
-        ) {
+        if self.one_custodian() {
             "duplicate-use-ordinal"
         } else {
             "overlapping-winning-reservations"
         }
     }
 
+    /// One custodian that signed two uses of one place was put back from a copy or runs twice,
+    /// also where it won that place at the register once. Two that each claim to have won it can
+    /// have been shown different histories, which convicts neither.
+    fn one_custodian(&self) -> bool {
+        self.first.custodian == self.second.custodian
+    }
+
     pub(crate) fn response(&self) -> crate::ForkResponse {
         let creator = self.creator;
         let handle = self.first.record.statement.handle;
-        if matches!(
-            self.first.record.statement.stamp,
-            Some(SpendStamp::Partitioned { .. })
-        ) {
+        if self.one_custodian() {
             crate::ForkResponse::CustodianRevoked {
                 creator,
                 handle,
@@ -230,11 +253,29 @@ pub(crate) fn receive(
         .iter()
         .filter(|h| h.principal == sender && h.slice == slice && end <= h.limit)
         .peekable();
-    if candidates.peek().is_none() {
+    // A relay moves uses into a slice that only the relayed policy names (§7.11). Whoever signs two
+    // uses of one of its places convicts itself, so its signature is all that counts there.
+    let relayed = slice.is_some() && holders.iter().all(|h| h.slice != slice);
+    if candidates.peek().is_none() && !relayed {
         return Ok(());
     }
     let records = verdict(crate::identity_journal::custody(ctx, sender))?.ok();
-    let mut unknown = false;
+    if relayed
+        && let Some(stated) = records.as_ref().and_then(|(records, _)| {
+            let mut stated = records.custodians.values();
+            stated.find(|stated| signed.verify(&stated.statement_key).is_ok())
+        })
+    {
+        let debit = Debit {
+            custodian: stated.certificate.statement.custodian_key.into(),
+            signer: stated.statement_key,
+            record: signed,
+        };
+        let mut prefix = places(id, slice);
+        prefix.extend_from_slice(&debit.signer.to_bytes());
+        return compare(ctx, message.space, creator, &prefix, (start, end), debit);
+    }
+    let mut unknown = relayed;
     for holder in candidates {
         let Some(stated) = records
             .as_ref()
@@ -255,10 +296,7 @@ pub(crate) fn receive(
                 signer: stated.statement_key,
                 record: signed,
             };
-            let mut prefix = id;
-            if let Some(slice) = slice {
-                prefix.extend_from_slice(&slice.0);
-            }
+            let prefix = places(id, slice);
             return compare(ctx, message.space, creator, &prefix, (start, end), debit);
         }
     }
@@ -318,11 +356,7 @@ fn compare(
             .map(|(_, debit)| debit)
     };
     if let Some(first) = first {
-        if first.record == second.record
-            || (start != end
-                && first.custodian == second.custodian
-                && first.record.statement.stamp == second.record.statement.stamp)
-        {
+        if same_use(&first, &second) {
             return Ok(());
         }
         let mut audit = SpendAudit::default();
