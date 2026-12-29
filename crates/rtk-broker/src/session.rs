@@ -49,6 +49,7 @@ use crate::wire::{self, AUTHORITY_CAP, LogRecord, Recipient, ViewClass, classify
 /// Whether `(cap, op)` is one of the broker's own operations.
 pub(crate) fn is_core(cap: &str, op: &str) -> bool {
     match cap {
+        rtk_types::capabilities::FILE_USE => op == "sequencer.key",
         caps::SIGNATURE_BINDING => matches!(
             op,
             core_ops::SESSION_HELLO
@@ -201,6 +202,9 @@ pub(crate) fn broker_offer(
         .map(|def| def.capability_id())
         .chain(services)
         .collect();
+    if let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::FILE_USE) {
+        ids.push(def.capability_id());
+    }
     if let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::WAKE_JOIN) {
         ids.push(def.capability_id());
     }
@@ -2727,6 +2731,23 @@ where
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
     match (cap.as_str(), op.as_str()) {
+        (rtk_types::capabilities::FILE_USE, "sequencer.key") => {
+            if !session.selection.contains(&frame.cap) {
+                return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+            }
+            let request: crate::sequencer_key::KeyRequest = frame.open()?;
+            let key = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::FileKey { caller, reply }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: Some(wire::encode(&key)?),
+                },
+            )?])
+        }
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             let change: crate::request_control::ForceClose = frame.open()?;
             let space = handle(shared, change.space);
@@ -4327,6 +4348,9 @@ where
 /// The spaces a request is about.
 pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
+        (rtk_types::capabilities::FILE_USE, "sequencer.key") => {
+            frame.open::<crate::sequencer_key::KeyRequest>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             frame
                 .open::<crate::request_control::ForceClose>()

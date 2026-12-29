@@ -348,7 +348,7 @@ pub(crate) fn has_seed(state: &Path) -> bool {
     state.join(SEED_FILE).exists()
 }
 
-fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
+pub(crate) fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
     let config = |what: &str| BrokerError::Config(format!("{what}: {}", path.display()));
     match read_seed(path) {
         Ok(seed) => Ok(seed),

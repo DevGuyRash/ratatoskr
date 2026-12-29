@@ -9,6 +9,8 @@ pub const SPACE_TRANSPARENT: &str = "space.transparent";
 
 /// Negotiated delivery of a recipient's signed wake coalescing decision (§11.5).
 pub const WAKE_JOIN: &str = "wake.join";
+/// Protected file submissions and deliveries (§7.9).
+pub const FILE_USE: &str = "rtk.cap.file-use/1";
 
 /// A group locked to a bridge and its recorded parties (§6.11).
 pub const SPACE_BRIDGED_PAIR: &str = "space.bridged-pair";
@@ -18,6 +20,13 @@ pub const SPACE_BRIDGED_PAIR: &str = "space.bridged-pair";
 pub const SPACE_CONTROLS: &str = "space.controls/2";
 
 pub(super) const ENTRIES: &[CapabilityDef] = &[
+    CapabilityDef {
+        id: FILE_USE,
+        kind: Optional,
+        semantics: "Ordered commitments, signed padded HPKE instructions for up to 64 files and message-scoped reads (§7.9).",
+        bounds: &[],
+        withdrawn: false,
+    },
     CapabilityDef {
         id: "space.controls/1",
         kind: SpaceRequired,

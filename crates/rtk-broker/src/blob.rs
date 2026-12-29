@@ -121,7 +121,7 @@ frame_body!(BlobExpire, ops::BLOB_EXPIRE);
 
 /// Chunk files under a directory.
 pub(crate) struct BlobStore {
-    dir: PathBuf,
+    pub(crate) dir: PathBuf,
     deadlines: Mutex<HashMap<SpaceId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
@@ -279,6 +279,16 @@ where
             biased;
             () = shared.cancel.cancelled() => return,
             _ = interval.tick() => {}
+        }
+        let dir = shared.blobs.dir.clone();
+        let broker = shared.broker_id();
+        let now = shared.now();
+        if let Err(error) = crate::space::run_compute(&shared, move || {
+            crate::sequencer_key::rotate(&dir, broker, now).map(drop)
+        })
+        .await
+        {
+            tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "sequencer key rotation failed");
         }
         if let Err(error) = shared.blobs.sweep(&shared, shared.now()).await {
             tracing::warn!(outcome = %rtk_types::HasOutcome::outcome(&error), "ended blobs not deleted");

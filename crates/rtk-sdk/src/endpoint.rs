@@ -377,6 +377,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         rtk_types::capabilities::SPACE_CONTROLS,
         "space.direct",
         rtk_types::capabilities::SPACE_BRIDGED_PAIR,
+        rtk_types::capabilities::FILE_USE,
         rtk_types::capabilities::WAKE_JOIN,
         rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",

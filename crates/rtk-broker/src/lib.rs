@@ -109,6 +109,7 @@ pub mod read_claim;
 pub mod registration;
 mod reports;
 mod router;
+pub mod sequencer_key;
 mod server;
 mod session;
 mod sink;

@@ -246,6 +246,7 @@ pub(crate) fn joined(
     // no extra wake authority, even when it arrived before withdrawal.
     if crate::receive::verdict(crate::withdrawal::require_named(
         tx,
+        rtk_types::capabilities::FILE_USE,
         rtk_types::capabilities::WAKE_JOIN,
     ))?
     .is_err()

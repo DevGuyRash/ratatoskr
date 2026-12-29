@@ -15,6 +15,7 @@ use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed}
 use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
 
 on_both! {
+    scoped_sequencer_key_is_published_to_members => key_publication;
     ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
     a_floor_in_force_before_publication_survives_restart => pending_floor;
     sender_heads_recover_after_upgrade => sender_upgrade;
@@ -5664,4 +5665,32 @@ async fn file_repair_sweep_passes_a_busy_postgres_fence() {
     let broker = env.start(start()).await;
     wait_for_sweep(&paths[0].1).await;
     broker.stop().await;
+}
+
+async fn key_publication(env: Env) {
+    use rtk_broker::sequencer_key::KeyRequest;
+    use rtk_proto::files::SequencerKey;
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let cap = rtk_types::capabilities::FILE_USE.parse().unwrap();
+    let mut client = Client::connect_offering(broker.addr, &env.ca, &owner, &[cap]).await;
+    let space = create_space(&mut client).await;
+    let request = KeyRequest { space };
+    let mut previous = None;
+    for _ in 0..2 {
+        let response = open_or_refusal::<Accepted>(&client.call(&request).await).unwrap();
+        let signed: Signed<SequencerKey> = rtk_codec::from_slice(&response.data.unwrap()).unwrap();
+        let key = signed.verify(&broker.key).unwrap();
+        assert_eq!(key.space, space);
+        assert_eq!(key.broker, broker.id);
+        assert!(key.starts <= now() && now() < key.expires);
+        assert_eq!(
+            key.retirement(),
+            key.expires.saturating_add(DurationMs::from_days(7))
+        );
+        if let Some(old) = previous {
+            assert_eq!(old, *key);
+        }
+        previous = Some(*key);
+    }
 }

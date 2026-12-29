@@ -194,6 +194,10 @@ pub(crate) enum Command {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<BTreeSet<rtk_policy::Right>>>,
     },
+    FileKey {
+        caller: Caller,
+        reply: oneshot::Sender<BrokerResult<Signed<rtk_proto::files::SequencerKey>>>,
+    },
     CurrentPolicy {
         caller: Caller,
         reply: oneshot::Sender<BrokerResult<crate::retention_policy::Current>>,
@@ -689,6 +693,7 @@ fn refuse(command: Command, error: BrokerError) {
         Command::Member { reply, .. } => drop(reply.send(Err(error))),
         Command::GrantFence { reply, .. } => drop(reply.send(Err(error))),
         Command::CurrentPolicy { reply, .. } => drop(reply.send(Err(error))),
+        Command::FileKey { reply, .. } => drop(reply.send(Err(error))),
         Command::Rights { reply, .. } => drop(reply.send(Err(error))),
         Command::Receipts { reply, .. } | Command::Denied { reply, .. } => {
             drop(reply.send(Err(error)));
@@ -1381,6 +1386,25 @@ where
         DurationMs::from_millis(self.shared.limits.retry_after_ms)
     }
 
+    async fn file_key(
+        &mut self,
+        caller: &Caller,
+    ) -> BrokerResult<Signed<rtk_proto::files::SequencerKey>> {
+        self.member(caller)?;
+        let lease = self.writable().await?;
+        let space = self.space;
+        let tx = self.shared.journals.primary.sequenced(space, lease).await?;
+        let dir = self.shared.blobs.dir.clone();
+        let keys = self.shared.keys.clone();
+        let now = self.shared.now();
+        let signed = run_compute(&self.shared, move || {
+            crate::sequencer_key::publish(&dir, &keys, space, lease.generation, now)
+        })
+        .await?;
+        tx.commit().await?;
+        Ok(signed)
+    }
+
     /// The lease, acquiring it (and advancing every store's fence) on first write.
     async fn writable(&mut self) -> BrokerResult<SequencerLease> {
         if let Some(lease) = self.lease.as_ref().map(|owned| owned.lease) {
@@ -1491,6 +1515,7 @@ where
             | Command::Member { caller, .. }
             | Command::GrantFence { caller, .. }
             | Command::CurrentPolicy { caller, .. }
+            | Command::FileKey { caller, .. }
             | Command::Rights { caller, .. }
             | Command::Receipts { caller, .. }
             | Command::Denied { caller, .. }
@@ -1776,6 +1801,10 @@ where
                             .map(|(_, class)| class),
                     });
                 let _ = reply.send(current);
+            }
+            Command::FileKey { caller, reply } => {
+                let result = self.file_key(&caller).await;
+                let _ = reply.send(self.fenced(result).await);
             }
             Command::Rights { caller, reply } => {
                 // In a closed space what is there can be read and burned, and what was under way
