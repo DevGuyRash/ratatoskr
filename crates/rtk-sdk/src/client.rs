@@ -470,7 +470,6 @@ impl BrokerClient {
         let stop = Arc::new(tokio::sync::Notify::new());
         let flush = Arc::new(tokio::sync::Notify::new());
         let (status_tx, status) = watch::channel(ClientStatus::Connecting);
-        let mut tasks = JoinSet::new();
         let driver = drive(
             endpoint.clone(),
             connector,
@@ -483,20 +482,27 @@ impl BrokerClient {
             sending,
             native,
         );
-        tasks.spawn(async move {
-            driver.await;
-            // Whoever waits for the driver's end may open the endpoint anew: all of it is gone now.
+        let handle = || BrokerClient {
+            commands: commands.clone(),
+            stop: stop.clone(),
+            flush: flush.clone(),
+            status: status.clone(),
+            endpoint: endpoint.clone(),
+            native,
+            tasks: JoinSet::new(),
+        };
+        let mut owner = handle();
+        let reader = handle();
+        owner.tasks.spawn(async move {
+            // The reader uses this session and ends with it, even during replay.
+            tokio::select! {
+                () = driver => {}
+                () = reader.refresh_quotes() => {}
+            }
+            drop(reader);
             drop(status_tx);
         });
-        BrokerClient {
-            commands,
-            stop,
-            flush,
-            status,
-            endpoint,
-            native,
-            tasks,
-        }
+        owner
     }
 
     /// End the current session and authenticate a new one with the endpoint's identity as it

@@ -223,6 +223,8 @@ rtk send --space space:… --text 'Hello'
 
 Use `rtk send --reply-to` for a message you received in that space. A header alone returns `not-visible`, even for a reply without a quote.
 
+If a quote says `quote-hidden: sync-required`, the endpoint schedules a burn feed refresh. Read the reply again after synchronization. An excerpt whose target burned stays hidden.
+
 Edits keep their original target in history. When two corrections name the same draft, the latest in sequence wins. Open a link to either earlier draft to find the latest available correction.
 
 With `rtk reaction send`, only your latest token counts. Reactions inherit the target’s burn rules and remaining retention time. Burning the latest reaction removes your token on that endpoint.

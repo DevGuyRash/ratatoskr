@@ -3698,6 +3698,9 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
             ReplyState::TargetUnavailable(None)
         }
         Ok(rtk_retention::derivatives::QuoteRendering::Hidden(outcome)) => {
+            if outcome == Outcome::QuoteHiddenSyncRequired {
+                crate::burn_sync::schedule(ctx, reply.space)?;
+            }
             if target_held.is_some() {
                 ReplyState::Resolved(Some(Quoted::Hidden(outcome)))
             } else {
