@@ -70,6 +70,9 @@ pub struct InboxEntry {
     pub state: InboxState,
     /// A verified mention of this principal (§6.8).
     pub mentioned: bool,
+    /// A mention can only lower the separate wake, including after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mention_ceiling: Option<WakeLevel>,
     /// A verified reply to this principal's message (§6.7).
     pub replied_to: bool,
     /// Bundle transport cannot wake, including after a hold or an explicit read (§5.1).
@@ -307,7 +310,11 @@ pub(crate) fn enqueue(
     let me = ctx.principal()?;
     let message = validated.annotation().statement.message_ref();
     let body = validated.body();
-    let mentioned = !history_only && mention_flag(ctx, record, sender, validated)?;
+    let (mentioned, mention_ceiling) = if history_only {
+        (false, None)
+    } else {
+        mention_flag(ctx, record, sender, validated)?
+    };
     let replied_to = match body.reply_to {
         Some(target) if target.space == record.space && !history_only => {
             // A tombstone still identifies the author for this reply's notification
@@ -387,6 +394,7 @@ pub(crate) fn enqueue(
             kind: header.kind.clone(),
             state,
             mentioned,
+            mention_ceiling,
             replied_to,
             bundled,
         },
@@ -417,7 +425,7 @@ fn mention_flag(
     record: &SpaceRecord,
     sender: PrincipalId,
     validated: &ValidatedMessage,
-) -> Result<bool> {
+) -> Result<(bool, Option<WakeLevel>)> {
     let message = validated.annotation().statement.message_ref();
     let header = &validated.header().statement;
     let mentions = &validated.body().mentions;
@@ -429,7 +437,7 @@ fn mention_flag(
         }
     }
     if mine.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let consent = notification_consent(
         ctx,
@@ -458,6 +466,7 @@ fn mention_flag(
     };
     let wake = WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
     let mut notified = false;
+    let mut ceiling = header.wake_requested;
     for target in mine {
         let target = match target {
             rtk_proto::MentionTarget::Principal(p) => rtk_wake::MentionTarget::Principal(*p),
@@ -486,12 +495,19 @@ fn mention_flag(
                     mention_all_right: record.policy.holds_at(sender, "mention:all", ctx.now),
                     multicast_right: record.policy.holds_at(sender, "wake:multicast", ctx.now),
                     wake: &wake,
-                    claimant: None,
+                    claimant: (header.wake_targets.len() == 1).then_some(me),
                 },
                 &mut limiter.mentions,
                 1,
             )
         };
+        ceiling = ceiling.min(
+            resolution
+                .as_ref()
+                .ok()
+                .and_then(|resolved| resolved.wake_targets.get(&me).copied())
+                .unwrap_or(WakeLevel::None),
+        );
         let status = resolution
             .ok()
             .as_ref()
@@ -509,7 +525,7 @@ fn mention_flag(
         }
         notified |= status == rtk_wake::MentionStatus::Notified;
     }
-    Ok(notified)
+    Ok((notified, Some(ceiling)))
 }
 
 pub(crate) fn replied_to(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
@@ -560,6 +576,7 @@ pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
             entry.state = InboxState::BurnedBeforeDelivery;
         }
         entry.mentioned = false;
+        entry.mention_ceiling = None;
         entry.replied_to = false;
         store_entry(ctx.tx, &entry)?;
     }
@@ -1340,6 +1357,19 @@ fn gate(
         || !crate::ops::addressed(ctx.tx, &record, &header, me)?
     {
         local_ceiling = local_ceiling.min(WakeLevel::Urgent);
+    }
+    if let Some(ceiling) = entry.mention_ceiling {
+        let current = match notification_consent(
+            ctx,
+            &record,
+            entry.sender,
+            &validated,
+            rtk_proto::ConsentAction::Mention,
+        )? {
+            rtk_policy::ConsentResult::Allow { ceiling } => ceiling.unwrap_or(WakeLevel::Normal),
+            _ => WakeLevel::None,
+        };
+        consent_ceiling = consent_ceiling.min(ceiling).min(current);
     }
     if crate::mention::has_group(&validated.body().mentions)
         && (!rights.multicast || !record.policy.holds_at(entry.sender, "mention:all", ctx.now))
