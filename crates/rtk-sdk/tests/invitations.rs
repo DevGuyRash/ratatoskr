@@ -2755,6 +2755,40 @@ async fn a_link_invites_only_the_new_computer_to_the_note_to_self() {
     team.close().await;
 }
 
+/// A second link can finish while the first device is offline. The phone is not a target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_links_wait_for_their_own_computers() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7521, 1).await;
+    let phone = team.link(ALICE, 7522).await;
+    let first = team.link_unseen(ALICE, 7523).await;
+    team.consult_log().await;
+    let notes = team.note_to_self(ALICE).await;
+    let owner = team.members[ALICE].endpoint.clone();
+    owner
+        .invite_linked_computer(notes, team.members[first].device)
+        .await
+        .unwrap();
+    let second = team.link(ALICE, 7524).await;
+    team.consult_log().await;
+    owner
+        .invite_linked_computer(notes, team.members[second].device)
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        let _ = team.pass(ALICE).await;
+        let _ = team.pass(second).await;
+        let _ = team.pass(phone).await;
+        if team.is_in(second).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(team.is_in(second).await);
+    assert!(!team.is_in(phone).await && !team.is_asked(phone).await);
+    team.close().await;
+}
+
 /// The first computer waits for a link that was given up. An invitation by hand still has to
 /// reach the person's other computer (§4.3, §6.11).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2778,7 +2812,10 @@ async fn an_invitation_by_hand_reaches_another_computer_than_the_linked_one() {
         let _ = team.pass(laptop).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(team.is_in(laptop).await, "the invitation by hand did nothing");
+    assert!(
+        team.is_in(laptop).await,
+        "the invitation by hand did nothing"
+    );
     team.close().await;
 }
 

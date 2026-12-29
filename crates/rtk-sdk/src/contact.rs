@@ -141,10 +141,10 @@ struct Sent {
     id: IntroductionId,
     space: SpaceId,
     recipient: PrincipalId,
-    /// A note-to-self invitation for one newly linked computer must never fan out
-    /// to a different device, even if it is the first to publish a card.
+    /// An automatic invitation covers only the computers explicitly linked.
+    /// A manual invitation has no device filter.
     #[serde(default)]
-    only: Option<DeviceId>,
+    linked: Option<BTreeSet<DeviceId>>,
     until: Timestamp,
     /// The invitation the recipient's answer has to be to.
     invitation: InvitationDigest,
@@ -247,7 +247,7 @@ impl Sent {
             id: IntroductionId::from_bytes(ctx.random()),
             space: statement.space,
             recipient: statement.invitee,
-            only: None,
+            linked: None,
             until: statement.expires,
             invitation: space::invitation_digest(&invitation)?,
             note: statement.note.clone(),
@@ -863,7 +863,7 @@ fn invited_anew(ctx: &mut Ctx<'_>, sent: Sent, note: Option<String>) -> Result<S
     };
     Ok(Sent {
         id: sent.id,
-        only: None,
+        linked: None,
         space,
         recipient,
         until: invitation.statement.expires,
@@ -1008,7 +1008,7 @@ impl Endpoint {
         .await
     }
 
-    /// Ask only the newly linked computer to join this person's note-to-self (§6.11).
+    /// Include this newly linked computer in the note-to-self invitation (§6.11).
     /// Never replace an exchange already carrying another device's Welcome.
     pub async fn invite_linked_computer(&self, space: SpaceId, device: DeviceId) -> Result<()> {
         self.run_changed(move |ctx| {
@@ -1016,15 +1016,35 @@ impl Endpoint {
             if space::load(ctx.tx, space)?.policy.kind != crate::SpaceKind::Solo {
                 return Err(Outcome::PolicyDenied.into());
             }
+            if members_of(ctx, space, me)?.contains(&device) {
+                return Ok(());
+            }
             if let Some((_, sent)) = kept_sent(ctx, &sent_key(space, me))?.pop()
-                && !matches!(sent.phase, Phase::Done(_))
+                && sent.open()
             {
-                return Err(Outcome::CasConflict.into());
+                let mut targets = sent.linked.clone();
+                if permission::is_open(ctx, space, me, &sent.invitation)? {
+                    if let Some(devices) = &mut targets
+                        && !devices.insert(device)
+                    {
+                        return Ok(());
+                    }
+                    permission::end(
+                        ctx,
+                        space,
+                        permission::Which::Invitation(me, &sent.invitation),
+                    )?;
+                } else {
+                    targets = Some(BTreeSet::from([device]));
+                }
+                let mut anew = invited_anew(ctx, sent, None)?;
+                anew.linked = targets;
+                return put_sent(ctx, &anew);
             }
             let invitation = space::invite(ctx, space, me, None)?;
             room_to_send(ctx)?;
             let mut sent = Sent::new(ctx, invitation, false)?;
-            sent.only = Some(device);
+            sent.linked = Some(BTreeSet::from([device]));
             put_sent(ctx, &sent)
         })
         .await
@@ -1032,9 +1052,8 @@ impl Endpoint {
 
     /// Invite `invitee` to the group `space` (§4.3). From here
     /// [`drive_introductions`](Self::drive_introductions) carries the invitation to its devices,
-    /// waits for its consent, and admits what it answers. An invitation that is still open is not
-    /// sent twice, and inviting a member brings in its devices that are not in the space yet: this
-    /// principal's own as well.
+    /// waits for its consent, and admits what it answers. An open invitation to another member is not sent twice.
+    /// Inviting oneself asks all eligible devices again, including ones linked since.
     pub async fn invite_member(
         &self,
         space: SpaceId,
@@ -1053,7 +1072,10 @@ impl Endpoint {
                 {
                     let record = space::load(ctx.tx, space)?;
                     let removal = space::removal_under_way(ctx, &record, invitee)?;
-                    if removal.is_none() || removal == ordered {
+                    if invitee != ctx.principal()?
+                        && sent.linked.is_none()
+                        && (removal.is_none() || removal == ordered)
+                    {
                         return Ok(());
                     }
                     permission::end(
@@ -1706,8 +1728,16 @@ impl Endpoint {
         // Another member brought the recipient in meanwhile.
         let brought_in = match sent.phase {
             _ if sent.joined => false,
-            Phase::Submit(_) | Phase::Answer if own => {
-                !self.own_device_outside(space, recipient, sent.only).await?
+            Phase::Seal(_) | Phase::Submit(_) | Phase::Answer if own => {
+                if let Some(targets) = sent.linked.clone() {
+                    self.run(move |ctx| {
+                        let members = members_of(ctx, space, recipient)?;
+                        Ok(targets.iter().all(|target| members.contains(target)))
+                    })
+                    .await?
+                } else {
+                    !sealing && !self.own_device_outside(space, recipient, None).await?
+                }
             }
             Phase::Seal(_) | Phase::Submit(_) | Phase::Answer if !own => {
                 self.run(move |ctx| has_member(ctx, space, recipient))
@@ -1740,7 +1770,7 @@ impl Endpoint {
             Phase::Done(_) | Phase::Unheard(_) | Phase::Remove(..) => return Ok(None),
             Phase::Seal(invitation) => {
                 let keys = self
-                    .introduction_keys(client, kt, space, recipient, sent.only)
+                    .introduction_keys(client, kt, space, recipient, sent.linked.clone())
                     .await?;
                 match keys {
                     Some(keys) => {
@@ -1760,8 +1790,14 @@ impl Endpoint {
                         Phase::Submit(sealed)
                     }
                     // This person's new device has shown no card yet: it was just linked, or is off.
-                    None if self.own_device_outside(space, recipient, sent.only).await? => {
+                    None if self
+                        .own_device_outside(space, recipient, sent.linked.clone())
+                        .await? =>
+                    {
                         return Ok(None);
+                    }
+                    None if sent.linked.is_some() && !sent.joined => {
+                        return Err(Outcome::NotAdmitted.into());
                     }
                     // One that refused is still being taken out, and is asked after that.
                     None if self.refused_inside(space, recipient).await? => return Ok(None),
@@ -1992,7 +2028,7 @@ impl Endpoint {
             };
             let next = match verdict(space::invite_again(ctx, space, recipient, note, &asked))? {
                 Ok(invitation) => Sent {
-                    only: held.only,
+                    linked: held.linked,
                     ..Sent::new(ctx, invitation, joined)?
                 },
                 Err(outcome) => {
@@ -2024,7 +2060,10 @@ impl Endpoint {
         let JoinHandoff::Offer(offer) = handoff else {
             return Err(Outcome::Malformed.into());
         };
-        if sent.only.is_some_and(|only| only != device)
+        if sent
+            .linked
+            .as_ref()
+            .is_some_and(|targets| !targets.contains(&device))
             || space::invitation_digest(&offer.invitation)? != sent.invitation
             || offer.certificate.statement.device != device
             || offer.certificate.statement.principal != recipient
@@ -2195,7 +2234,7 @@ impl Endpoint {
         kt: Option<&crate::KtSource>,
         space: SpaceId,
         recipient: PrincipalId,
-        only: Option<DeviceId>,
+        linked: Option<BTreeSet<DeviceId>>,
     ) -> Result<Option<BTreeMap<DeviceId, X25519Public>>> {
         let known = self
             .run(move |ctx| Ok(facts::load(ctx.tx, recipient)?.is_some()))
@@ -2224,7 +2263,9 @@ impl Endpoint {
                 let members = members_of(ctx, space, recipient)?;
                 let mut outside = Vec::new();
                 for (device, card) in cards.cards {
-                    if only.is_none_or(|target| target == device)
+                    if linked
+                        .as_ref()
+                        .is_none_or(|targets| targets.contains(&device))
                         && !members.contains(&device)
                         && may_enter(ctx, space, recipient, device)?
                     {
@@ -2309,7 +2350,7 @@ impl Endpoint {
         &self,
         space: SpaceId,
         recipient: PrincipalId,
-        only: Option<DeviceId>,
+        linked: Option<BTreeSet<DeviceId>>,
     ) -> Result<bool> {
         self.run(move |ctx| {
             if recipient != ctx.principal()? {
@@ -2320,7 +2361,9 @@ impl Endpoint {
             for entry in facts.iter().flat_map(|facts| &facts.chain) {
                 let device = entry.certificate.statement.device;
                 let key = facts::device_key(ctx.tx, ctx.now, &ctx.inner.trust, recipient, device);
-                if only.is_none_or(|target| target == device)
+                if linked
+                    .as_ref()
+                    .is_none_or(|targets| targets.contains(&device))
                     && !members.contains(&device)
                     && verdict(key)?.is_ok()
                 {
