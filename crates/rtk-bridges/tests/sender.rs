@@ -681,6 +681,8 @@ async fn removal_after_backup_stops_a_sender_with_a_live_local_copy() {
         )
         .await
         .unwrap();
+    sdk::stopped(&s.a).await;
+    sdk::stopped(&s.b).await;
     s.world.restart_on(&backup).await;
     s.b = s.world.client(&s.bob).await;
     assert!(s.registration.is_live(s.world.pki.now()).await);

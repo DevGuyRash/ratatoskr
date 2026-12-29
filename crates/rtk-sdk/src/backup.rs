@@ -151,9 +151,9 @@ type Described = (
 /// What a backup may carry of one space's history: its plan travels in the request that journals
 /// the backup.
 pub const MAX_BACKUP_HISTORY: usize = 1024;
-/// What it may name over all spaces; its content is bounded to 16 MiB besides.
 const MAX_CIPHERTEXT: usize = 16 * 1024 * 1024;
 const MAX_PLAINTEXT: usize = MAX_CIPHERTEXT - rtk_crypto::AEAD_TAG_LEN;
+/// What a backup may name over all spaces, subject to the encrypted size limit.
 const MAX_BACKUP_MESSAGES: usize = 1 << 16;
 
 /// What [`Endpoint::restore_backup`] took from a backup.

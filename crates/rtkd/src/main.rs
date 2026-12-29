@@ -17,8 +17,7 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
-/// Every step but `enroll` reads what the other machine printed on its input, and prints what to
-/// carry back.
+/// Device enrollment, approval and local retirement (§4.3, §4.6).
 #[cfg(any(unix, windows))]
 #[derive(Subcommand)]
 enum DeviceStep {
