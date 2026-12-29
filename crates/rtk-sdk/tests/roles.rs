@@ -1522,3 +1522,42 @@ async fn a_nonmember_can_send_through_a_proxy_without_joining() {
     client.close().await;
     world::shutdown(world).await;
 }
+
+/// §4.10 T-CAP-8. Reconnecting changes only the holder session. Its original
+/// request is still verifiable by the recipient, but it cannot authorize new work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_online_request_capability_stops_at_the_session_that_minted_it() {
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let (bob, client) = world::second_member(&world, space, 9844).await;
+    let alice = &world.alice.endpoint;
+    let thread = alice.space_info(space).await.unwrap().main_thread;
+    let lifetime = DurationMs::from_mins(5);
+    let cap = alice.request_capability(space, "send".into(), lifetime).await.unwrap();
+    let submit = async |capability| {
+        let (id,_) = alice.request(RequestSpec {
+            space, thread, capability, op:"send".into(), args:Vec::new(),
+            deadline: alice.now().saturating_add(lifetime),
+            parent:None, audience: Audience::ThreadSubscribers, wake:WakeLevel::None, wake_targets:Default::default(),
+        }).await.unwrap();
+        world.client.wait_accepted(id, WAIT).await?;
+        alice.sent_ref(id).await
+    };
+    let accepted = submit(cap.clone()).await.unwrap();
+    let mut status = world.client.status();
+    let previous = *match &*status.borrow() {
+        rtk_sdk::ClientStatus::Connected { session } => session,
+        _ => panic!("expected a live session"),
+    };
+    world.client.reconnect();
+    tokio::time::timeout(WAIT, status.wait_for(|state| matches!(state, rtk_sdk::ClientStatus::Connected {session} if *session != previous))).await.unwrap().unwrap();
+    assert_eq!(submit(cap).await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(accepted).await.unwrap().is_some()
+    }).await;
+    bob.endpoint.dispatch(accepted).await.unwrap();
+    let fresh = alice.request_capability(space, "send".into(), lifetime).await.unwrap();
+    submit(fresh).await.unwrap();
+    client.close().await;
+    world::shutdown(world).await;
+}
