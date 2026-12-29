@@ -1521,9 +1521,12 @@ fn content_hold(
         return Ok(Some((outcome, None)));
     }
     let proposal = match crate::outbox::send_gate(ctx, space)? {
-        SendGate::Refused => return Ok(Some((Outcome::PolicyDenied, None))),
+        SendGate::Waiting(Some(text)) => return Err(SdkError::AudienceChanged(space, text)),
+        SendGate::Waiting(None) | SendGate::Refused => {
+            return Ok(Some((Outcome::PolicyDenied, None)));
+        }
         SendGate::Paused(proposal) => Some(proposal),
-        SendGate::Open => crate::egress::hold(ctx, space)?,
+        SendGate::Open => None,
     };
     Ok(proposal.map(|proposal| (Outcome::CeremonyRequired, Some(proposal))))
 }
