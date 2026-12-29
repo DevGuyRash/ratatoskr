@@ -640,6 +640,22 @@ async fn a_stopped_member_cannot_queue_a_shared_reservation() {
         .request_capability(space, "send".into(), DurationMs::from_mins(10))
         .await
         .unwrap();
+    let work = RequestSpec {
+        space,
+        thread,
+        op: "send".into(),
+        args: Vec::new(),
+        capability,
+        deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+        parent: None,
+        audience: Audience::ThreadSubscribers,
+        wake: WakeLevel::None,
+        wake_targets: Default::default(),
+    };
+    assert_eq!(
+        endpoint.request(work.clone()).await.unwrap_err().outcome(),
+        Outcome::BudgetDenied
+    );
     let stop = endpoint
         .andon(
             space,
@@ -656,18 +672,7 @@ async fn a_stopped_member_cannot_queue_a_shared_reservation() {
     .await;
     let result = endpoint
         .request_with_budget(
-            RequestSpec {
-                space,
-                thread,
-                op: "send".into(),
-                args: Vec::new(),
-                capability,
-                deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
-                parent: None,
-                audience: Audience::ThreadSubscribers,
-                wake: WakeLevel::None,
-                wake_targets: Default::default(),
-            },
+            work,
             Some(rtk_proto::BudgetClaim {
                 ledger: "compute".into(),
                 amount: 1,
