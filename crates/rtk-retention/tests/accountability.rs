@@ -7,7 +7,7 @@ use rtk_types::{EvidenceStatus, Generation, HasOutcome, Outcome, Seq};
 use zeroize::Zeroizing;
 
 #[test]
-fn fifteen_receipts_are_issuer_labeled_and_never_imply_later_observations() {
+fn receipts_are_issuer_labeled_and_never_imply_later_observations() {
     let f = Fixture::new([]);
     let roles = [
         IssuerRole::Broker,
@@ -47,6 +47,7 @@ fn fifteen_receipts_are_issuer_labeled_and_never_imply_later_observations() {
                 | ReceiptKind::Validated
                 | ReceiptKind::DispatchAttempted
                 | ReceiptKind::InjectedIntoContext
+                | ReceiptKind::AcknowledgedByEndpoint
                 | ReceiptKind::NoticeSent => role == IssuerRole::Endpoint,
                 ReceiptKind::WrittenToPty => role == IssuerRole::TierCWrapper,
                 ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon => {

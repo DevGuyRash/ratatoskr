@@ -449,6 +449,23 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
     Ok(())
 }
 
+pub(crate) fn authorized_report(
+    ctx: &Ctx<'_>,
+    principal: rtk_types::PrincipalId,
+    kind: ReceiptKind,
+) -> Result<bool> {
+    let identity = if kind.acknowledges() || kind == ReceiptKind::ActedUpon {
+        if principal == ctx.principal()? {
+            Some(ctx.identity()?.credential.statement.kind)
+        } else {
+            crate::facts::load(ctx.tx, principal)?.map(|facts| facts.credential.statement.kind)
+        }
+    } else {
+        None
+    };
+    Ok(rtk_retention::receipts::member_report(kind, identity))
+}
+
 /// Whether `device` signed `receipt` as a member who could receive `message`; `member` is what the
 /// space has of it now. One that has left since still answers for what was sent before that, and
 /// one that changed its key since for what it signed with the earlier one.
@@ -463,13 +480,18 @@ fn issued_by_member(
         return Ok(false);
     }
     let principal = match member {
-        Some(member) if receipt.verify(&member.device_key).is_ok() => return Ok(true),
-        Some(member) => Some(member.principal),
-        None => crate::facts::principal_of(ctx.tx, device)?,
+        Some(member) => member.principal,
+        None => match crate::facts::principal_of(ctx.tx, device)? {
+            Some(principal) => principal,
+            None => return Ok(false),
+        },
     };
-    let Some(principal) = principal else {
+    if !authorized_report(ctx, principal, receipt.statement.kind())? {
         return Ok(false);
-    };
+    }
+    if member.is_some_and(|member| receipt.verify(&member.device_key).is_ok()) {
+        return Ok(true);
+    }
     let (at, trust) = (receipt.statement.observed_at(), &ctx.inner.trust);
     let keys = crate::facts::device_keys_at(ctx.tx, at, trust, principal, device);
     let signed = keys.and_then(|keys| crate::facts::verify_with_one(receipt, &keys));

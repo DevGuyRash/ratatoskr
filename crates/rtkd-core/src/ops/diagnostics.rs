@@ -1251,7 +1251,10 @@ async fn explain_endpoint(
             rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
             rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
             rtk_proto::ReceiptKind::InjectedIntoContext => rtk_api::dto::TraceStage::Injected,
-            rtk_proto::ReceiptKind::AcknowledgedByAgent => rtk_api::dto::TraceStage::Acknowledged,
+            rtk_proto::ReceiptKind::AcknowledgedByAgent
+            | rtk_proto::ReceiptKind::AcknowledgedByEndpoint => {
+                rtk_api::dto::TraceStage::Acknowledged
+            }
             _ => continue,
         };
         lifecycle.push(rtk_api::dto::TraceStep {

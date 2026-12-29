@@ -37,7 +37,7 @@ fn every_receipt_kind_is_built_only_by_its_issuer_role() {
     }
     let claims: Vec<_> = ReceiptKind::ALL.iter().filter(|k| k.is_claim()).collect();
     assert_eq!(claims.len(), 4);
-    assert_eq!(ReceiptKind::ALL.len(), 15);
+    assert_eq!(ReceiptKind::ALL.len(), 16);
 }
 
 #[test]

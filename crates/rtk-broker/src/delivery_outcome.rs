@@ -199,7 +199,9 @@ pub(crate) async fn observe<T: rtk_store::SequencedTxn>(
     }
     let times = match kind {
         ReceiptKind::DeliveredToEndpoint => &mut history.received,
-        ReceiptKind::AcknowledgedByAgent => &mut history.acknowledged,
+        ReceiptKind::AcknowledgedByAgent | ReceiptKind::AcknowledgedByEndpoint => {
+            &mut history.acknowledged
+        }
         _ => return Ok(()),
     };
     if times.insert(principal, now).is_none() {

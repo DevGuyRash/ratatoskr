@@ -13,7 +13,7 @@ use crate::ProtoError;
 use crate::ids::BrokerId;
 use crate::sign::{Statement, classes};
 
-/// The fifteen receipt kinds of §9.2.
+/// The §9.2 receipts and §8.4's non-agent endpoint acknowledgment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReceiptKind {
@@ -47,6 +47,8 @@ pub enum ReceiptKind {
     SecretUsed,
     /// The broker saw a redemption request for the link.
     LinkRedeemed,
+    /// A non-agent recipient acknowledged the message (§8.4).
+    AcknowledgedByEndpoint,
 }
 
 /// Who may issue a receipt kind.
@@ -61,8 +63,8 @@ pub enum ReceiptIssuer {
 }
 
 impl ReceiptKind {
-    /// Every kind, in §9.2's order.
-    pub const ALL: [ReceiptKind; 15] = [
+    /// Every kind, with the §8.4 acknowledgment appended.
+    pub const ALL: [ReceiptKind; 16] = [
         ReceiptKind::AcceptedByBroker,
         ReceiptKind::DeliveredToEndpoint,
         ReceiptKind::Validated,
@@ -78,6 +80,7 @@ impl ReceiptKind {
         ReceiptKind::NoticeSent,
         ReceiptKind::SecretUsed,
         ReceiptKind::LinkRedeemed,
+        ReceiptKind::AcknowledgedByEndpoint,
     ];
 
     /// Who may issue it.
@@ -90,6 +93,7 @@ impl ReceiptKind {
             | ReceiptKind::DispatchAttempted
             | ReceiptKind::InjectedIntoContext
             | ReceiptKind::WrittenToPty
+            | ReceiptKind::AcknowledgedByEndpoint
             | ReceiptKind::AcknowledgedByAgent
             | ReceiptKind::ActedUpon
             | ReceiptKind::OutcomeUnknown
@@ -97,6 +101,14 @@ impl ReceiptKind {
             | ReceiptKind::NoticeSent
             | ReceiptKind::SecretUsed => ReceiptIssuer::Device,
         }
+    }
+
+    /// Both recipient acknowledgments settle delivery and read obligations (§8.4).
+    pub fn acknowledges(self) -> bool {
+        matches!(
+            self,
+            Self::AcknowledgedByAgent | Self::AcknowledgedByEndpoint
+        )
     }
 
     /// Whether §9.2 marks the receipt "(a claim)".

@@ -923,7 +923,7 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     let key = key.unwrap().unwrap();
     let signed = |message| {
         let receipt = Receipt::new(
-            ReceiptKind::ActedUpon,
+            ReceiptKind::AcknowledgedByEndpoint,
             ReceiptSubject::Message(message),
             Issuer::Device(t.bob.device),
             t.clock.now(),
@@ -933,16 +933,16 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     // Send the valid one last so its arrival proves that both refusals were processed.
     let receipts = vec![signed(early), signed(after), signed(again), signed(before)];
     t.broker.hand_receipts(t.alice.device, receipts).await;
-    let acted = async |message| {
+    let acknowledged = async |message| {
         let receipts = alice.receipts(message).await.unwrap();
         receipts
             .iter()
-            .any(|receipt| receipt.kind() == ReceiptKind::ActedUpon)
+            .any(|receipt| receipt.kind() == ReceiptKind::AcknowledgedByEndpoint)
     };
-    eventually(alice, || async { acted(before).await }).await;
-    assert!(!acted(after).await);
-    assert!(!acted(early).await);
-    assert!(acted(again).await);
+    eventually(alice, || async { acknowledged(before).await }).await;
+    assert!(!acknowledged(after).await);
+    assert!(!acknowledged(early).await);
+    assert!(acknowledged(again).await);
     t.close().await;
 }
 

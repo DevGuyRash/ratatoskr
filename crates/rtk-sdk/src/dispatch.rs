@@ -1479,7 +1479,7 @@ fn gate(
     // Ask the retention machine to verify this device owns an unacknowledged attempt.
     // The clone is discarded: reading a component does not actually acknowledge it.
     let active = if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
-        let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
+        let receipt = acknowledgment(ctx, message)?;
         matches!(entry.state, InboxState::Dispatched(_))
             && claims
                 .acknowledge(&receipt, &roster(ctx.tx, ctx.now, &ctx.inner.trust)?)
@@ -2037,7 +2037,7 @@ impl Endpoint {
     /// recorded attempt; once the read limit is reached the local copy burns (§8.4).
     pub async fn acknowledge(&self, message: MessageRef) -> Result<()> {
         self.run_changed(move |ctx| {
-            let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
+            let receipt = acknowledgment(ctx, message)?;
             let key = seq_key(message.space, message.seq);
             if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
                 let roster = roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
@@ -2063,6 +2063,9 @@ impl Endpoint {
     pub async fn acted_upon(&self, message: MessageRef) -> Result<()> {
         self.run_changed(move |ctx| {
             inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent {
+                return Err(Outcome::PolicyDenied.into());
+            }
             let receipt = receive::device_receipt(ctx, ReceiptKind::ActedUpon, message)?;
             queue_receipt(ctx, receipt)
         })
@@ -2329,4 +2332,16 @@ fn queued<T: serde::Serialize + serde::de::DeserializeOwned>(
             return Ok(found);
         }
     }
+}
+
+fn acknowledgment(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<rtk_proto::Signed<rtk_proto::Receipt>> {
+    let kind = if ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent {
+        ReceiptKind::AcknowledgedByAgent
+    } else {
+        ReceiptKind::AcknowledgedByEndpoint
+    };
+    receive::device_receipt(ctx, kind, message)
 }

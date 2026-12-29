@@ -5057,6 +5057,14 @@ where
         self.member(&caller)?;
         let now = self.now();
         let key = caller.key;
+        if receipts.iter().any(|signed| {
+            !rtk_retention::receipts::member_report(
+                signed.statement.kind(),
+                Some(caller.credential.statement.kind),
+            )
+        }) {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         let checked = receipts.clone();
         let space = self.space;
         let device = caller.device;
@@ -5067,7 +5075,6 @@ where
                 checked.iter().all(|signed| {
                     signed.verify(&key).is_ok()
                         && signed.statement.issuer() == Issuer::Device(device)
-                        && signed.statement.kind() != ReceiptKind::AcceptedByBroker
                         && matches!(signed.statement.subject(), ReceiptSubject::Message(r) if r.space == space)
                 })
             })?
@@ -5089,7 +5096,9 @@ where
             {
                 if matches!(
                     signed.statement.kind(),
-                    ReceiptKind::DeliveredToEndpoint | ReceiptKind::AcknowledgedByAgent
+                    ReceiptKind::DeliveredToEndpoint
+                        | ReceiptKind::AcknowledgedByAgent
+                        | ReceiptKind::AcknowledgedByEndpoint
                 ) {
                     crate::delivery_outcome::observe(
                         &mut txn,
@@ -5125,7 +5134,7 @@ where
                 encode(signed)?,
             )
             .await?;
-            if signed.statement.kind() == ReceiptKind::AcknowledgedByAgent
+            if signed.statement.kind().acknowledges()
                 && let ReceiptSubject::Message(reference) = signed.statement.subject()
                 && let Some(ciphertext) = txn.ciphertext(reference.seq).await?
             {

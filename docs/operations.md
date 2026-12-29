@@ -628,3 +628,7 @@ A PostgreSQL snapshot may take as long as needed while rows keep arriving. Five 
 The custodian proposes an hourly epoch. Each installed verifier refuses to sign an advance beyond its own current hour and journals its signed step with the head. Keep the clocks of the custodian and verifiers synchronized. A fast custodian alone cannot move the quorum into the future. A fast quorum together with a fast custodian, or a fast local bootstrap clock, can still defer the next allowance until time catches up. Rolling back the counter would renew spent allowance.
 
 During a custodian key rotation the daemon hands over unopened local envelopes, including those awaiting a confined first use. The custodian seals them to the new key along with any completed exchange answers that still await installation. The same policy and first-use checks still apply. If the unopened envelopes exceed the rotation request limit, use or retire some secrets before rotating.
+
+## Checking a message receipt
+
+Use `rtk explain` on the message or wake. A recipient's device can report delivery, validation, dispatch, injection or deletion. Only an agent principal can report `acknowledged-by-agent` or `acted-upon`. Other recipients return `acknowledged-by-endpoint`, which counts for retention and closes a limited view. It does not count as an agent vote. A member signature alone cannot establish a wrapper, bridge, executor or custodian observation. The broker and the sender reject those reports on the message channel.

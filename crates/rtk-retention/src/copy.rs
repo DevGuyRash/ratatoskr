@@ -489,7 +489,7 @@ fn recipient_receipt(
         .ok_or(Error::Unverifiable("receipt device unavailable"))?;
     let receipt = signed.verify(&authority.key)?;
     if authority.principal != principal
-        || receipt.kind() != kind
+        || (receipt.kind() != kind && !(kind.acknowledges() && receipt.kind().acknowledges()))
         || receipt.subject() != &rtk_proto::ReceiptSubject::Message(target)
     {
         return Err(Error::Refused(Outcome::PolicyDenied));
