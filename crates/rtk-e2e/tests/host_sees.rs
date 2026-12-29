@@ -1,6 +1,6 @@
-//! PRD §3.3: what the host never sees of a sealed space. Two endpoints use every sealed field
-//! against the broker program. The test keeps each frame that leaves them for the broker, and reads
-//! afterwards what the broker stored.
+//! PRD §3.3. Inspect attempted SDK submissions, logical stores and surviving files and output.
+#[path = "support/broker_rows.rs"]
+mod broker_rows;
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[path = "support/broker_pki.rs"]
@@ -28,14 +28,16 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// What the broker got: every frame, and the messages in them.
+/// SDK submissions before transport, including retries.
 #[derive(Default)]
 struct Received {
     frames: Vec<Vec<u8>>,
-    messages: Vec<SendMessage>,
+    messages: Vec<(usize, SendMessage)>,
+    chunks: Vec<Vec<u8>>,
+    attempts: Vec<rtk_proto::AttemptAppend>,
 }
 
-/// A connection to the broker that keeps what is sent over it, as the broker has it after TLS.
+/// A connection to the broker that keeps what is sent over it, before WSS processing.
 struct Recorded<T>(T, Arc<Mutex<Received>>);
 
 impl Connector for Recorded<WssConnector> {
@@ -56,8 +58,18 @@ impl FrameTransport for Recorded<WssTransport> {
             received.frames.push(rtk_codec::to_vec(&frame).unwrap());
             if SessionBatch::is(&frame) {
                 let batch = SessionBatch::open(&frame).unwrap().statement;
-                let sent = batch.frames.iter().filter_map(|frame| frame.open().ok());
-                received.messages.extend(sent);
+                let index = received.frames.len() - 1;
+                for inner in batch.frames {
+                    if inner.is::<SendMessage>() {
+                        received.messages.push((index, inner.open().unwrap()));
+                    } else if inner.is::<rtk_broker::blob::BlobPut>() {
+                        received
+                            .chunks
+                            .push(inner.open::<rtk_broker::blob::BlobPut>().unwrap().chunk);
+                    } else if inner.is::<rtk_proto::AttemptAppend>() {
+                        received.attempts.push(inner.open().unwrap());
+                    }
+                }
             }
         }
         self.0.send(frame).await
@@ -140,19 +152,22 @@ fn names(bytes: &[u8], id: &impl serde::Serialize) -> bool {
 }
 
 async fn the_host_never_sees_sealed_fields(backend: Backend) {
-    let env = Env::new(backend).await.expect("PostgreSQL is required");
+    let mut env = Env::new(backend).await.expect("PostgreSQL is required");
     let (pki, anchor) = pki::broker_pki(&env);
     let mut planted = Planted::default();
 
-    // A rule of Alice's consent manifest names somebody she blocks.
-    let blocked = PrincipalId::from_bytes(common::random16());
+    // A rule of Alice's consent manifest names a contact whose requests need approval.
+    let contact = PrincipalId::from_bytes(common::random16());
     planted
         .0
-        .push(("a consent rule", blocked.to_string().into_bytes()));
+        .push(("a consent rule", contact.to_string().into_bytes()));
+    planted
+        .0
+        .push(("binary contact", contact.as_bytes().to_vec()));
     let rule = ConsentRule::new(
-        ConsentSubject::Principal(blocked),
+        ConsentSubject::Principal(contact),
         ConsentAction::Contact,
-        ConsentDecision::Deny,
+        ConsentDecision::Ask,
         None,
         ConsentScope::Global,
         None,
@@ -181,7 +196,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         std::fs::write(path, rtk_codec::to_vec(&entry).unwrap()).unwrap();
     }
     let config = write_config_for(&env, &state, &Stores::main(&env), &[&anchor], "");
-    let (server, address, mode) =
+    let (mut server, address, mode) =
         support::Process::broker(&config, &env.path("captures"), None, false).await;
     assert_eq!(mode, "Serving");
     let network = sdk::loopback_network(&env.ca, pki.clock.clone(), &[address.port()]);
@@ -221,6 +236,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
 
     // A message with an attachment.
     let body = planted.text("a message body");
+    let quote = planted.text("a managed excerpt");
     let name = planted.text("an attachment's name");
     let file = planted.text("an attachment's content");
     let prepared = alice
@@ -239,7 +255,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         space,
         main,
         Payload::Text(TextPayload {
-            text: format!("quoted words {body}"),
+            text: format!("{quote} {body}"),
             supersedes: None,
         }),
     );
@@ -258,15 +274,18 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     let answer = planted.text("a reply's body");
     let id = bob
         .endpoint
-        .reply(first, main, answer, Some(body.clone()))
+        .reply(first, main, answer.clone(), Some(quote.clone()))
         .await
         .unwrap();
     b.wait_accepted(id, WAIT).await.unwrap();
     let reply = bob.endpoint.sent_ref(id).await.unwrap();
     arrived(&alice, reply).await;
+    let response = alice.endpoint.visible_message(reply).await.unwrap();
+    assert_eq!(response.reply_to, Some(first));
+    assert!(matches!(response.payload, Payload::Text(text) if text.text == answer));
     assert!(matches!(
         alice.endpoint.reply_state(reply).await.unwrap(),
-        ReplyState::Resolved(Some(_))
+        ReplyState::Resolved(Some(rtk_sdk::Quoted::Verified(text))) if text == quote
     ));
     let (id, _) = alice
         .endpoint
@@ -307,6 +326,13 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     a.wait_accepted(id, WAIT).await.unwrap();
     let id = alice.endpoint.publish_contact_consent(space).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
+    let consent = alice.endpoint.sent_ref(id).await.unwrap();
+    arrived(&bob, consent).await;
+    let control = bob.endpoint.visible_message(consent).await.unwrap();
+    assert!(
+        matches!(control.payload, Payload::Control(rtk_proto::ControlPayload::Domain {name,body})
+        if name == "rtk-sdk.contact-consent" && names(&body, &contact))
+    );
     let mut destination = Destination {
         id: DestinationId([0; 16]),
         name: planted.text("a destination a member declared"),
@@ -325,7 +351,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         policy_generation: info.policy_generation,
         issued_at: alice.endpoint.now(),
         refresh_interval: DurationMs::from_days(1),
-        destinations: vec![destination],
+        destinations: vec![destination.clone()],
         persists_plaintext_to_disk: true,
         user_backup: false,
         backup_includes_custodian_keys: false,
@@ -340,6 +366,19 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     a.wait_accepted(id, WAIT).await.unwrap();
     let declared = alice.endpoint.sent_ref(id).await.unwrap();
     arrived(&bob, declared).await;
+    assert!(
+        bob.endpoint
+            .gateway_inventories(space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.declaration.statement.member == alice.principal
+                && item
+                    .declaration
+                    .statement
+                    .destinations
+                    .contains(&destination))
+    );
     let titled = bob.endpoint.thread_title(space, thread).await.unwrap();
     assert_eq!(titled, Some(title));
     let held = bob.endpoint.register(space, register).await.unwrap();
@@ -394,8 +433,32 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     assert!(holds(&billing.asked.lock().unwrap(), args.as_bytes()));
     arrived(&alice, result).await;
 
+    let outcome = alice.endpoint.visible_message(result).await.unwrap();
+    assert!(
+        matches!(outcome.payload, Payload::Result(value) if value.request == request && value.output == billing.answer.as_bytes())
+    );
+
     // A locator said where the host reads along (§6.12).
     let locator = alice.endpoint.create_locator(first).await.unwrap();
+    use rtk_sdk::LocatorResolution;
+    let thread_link = alice
+        .endpoint
+        .create_thread_locator(space, thread)
+        .await
+        .unwrap();
+    let space_link = alice.endpoint.create_space_locator(space).await.unwrap();
+    let links = [locator, thread_link, space_link];
+    for (link, expected) in links.iter().zip([
+        LocatorResolution::Resolved(first),
+        LocatorResolution::Thread { space, thread },
+        LocatorResolution::Space(space),
+    ]) {
+        assert_eq!(
+            bob.endpoint.resolve_locator(link.clone()).await.unwrap(),
+            expected
+        );
+    }
+    let locator = links.join(" ");
     let forum = alice
         .endpoint
         .create_space(
@@ -418,61 +481,141 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     a.close().await;
     b.close().await;
 
-    // What the broker got. The space ID shows that both looks would find something.
+    server.signal(nix::sys::signal::Signal::SIGINT);
+    assert!(server.wait().await.success());
+    let received = std::mem::take(&mut *received.lock().unwrap());
     let scanner = planted.scanner();
-    let visible = CanaryScanner::new([Canary::new(space.to_string()).unwrap()]).unwrap();
-    let received = received.lock().unwrap();
-    let mut control = 0;
-    let mut leaked = BTreeSet::new();
-    for frame in &received.frames {
-        leaked.extend(planted.fields(scanner.scan(frame)));
-        control += visible.scan(frame).len();
-    }
-    assert!(control > 0, "the recorder saw the public header");
-    assert!(leaked.is_empty(), "the host receives {leaked:?}");
-    // A reply's target and a mention would be seen as such only in the message that carries them.
-    let sent = |message: MessageRef| {
-        let mut sent = received
-            .messages
-            .iter()
-            .filter(|sent| sent.header.digest().unwrap() == message.header_digest);
-        rtk_codec::to_vec(sent.next().expect("the recorder saw this message")).unwrap()
+    let inspect = |sink: &str, bytes: &[u8]| {
+        let leaked = planted.fields(scanner.scan(bytes));
+        assert!(leaked.is_empty(), "{sink} contains {leaked:?}");
     };
-    assert!(names(&sent(reply), &space) && names(&sent(mention), &space));
+    for frame in &received.frames {
+        inspect("SDK batch", frame);
+    }
+    let attempt = received
+        .attempts
+        .iter()
+        .find_map(|append| match &append.event {
+            rtk_proto::EvidenceEvent::Attempt(event)
+                if append.space == space && event.record().statement.request_id == request =>
+            {
+                Some(event.record())
+            }
+            _ => None,
+        })
+        .expect("submitted billing attempt");
+    assert_eq!(attempt.statement.executor, bob.device);
+    let attempt_bytes = rtk_codec::to_vec(attempt).unwrap();
+    inspect("attempt", &attempt_bytes);
+    let checks = [
+        first, reply, mention, consent, declared, asked, result, post,
+    ];
+    let mut headers = Vec::new();
+    for message in checks {
+        let mut header = None;
+        for (index, sent) in &received.messages {
+            if sent.header.digest().unwrap() == message.header_digest {
+                let bytes = rtk_codec::to_vec(&sent.header).unwrap();
+                assert!(holds(&received.frames[*index], &bytes));
+                header = Some(bytes);
+            }
+        }
+        headers.push(header.expect("submitted message"));
+    }
+    let associations = |bytes: &[u8]| {
+        let identifies = |index: usize| {
+            holds(bytes, &headers[index]) || names(bytes, &checks[index].header_digest)
+        };
+        if identifies(1) {
+            assert!(
+                !names(bytes, &first.header_digest),
+                "reply names its target"
+            );
+        }
+        if identifies(2) {
+            assert!(!names(bytes, &bob.principal), "mention names its recipient");
+        }
+        if identifies(7) || holds(bytes, locator.as_bytes()) {
+            assert!(
+                !names(bytes, &space)
+                    && !names(bytes, &thread)
+                    && !names(bytes, &first.header_digest),
+                "post names a locator target"
+            );
+        }
+    };
+    for frame in &received.frames {
+        associations(frame);
+    }
     assert!(
-        !names(&sent(reply), &first.header_digest),
-        "the host sees what a reply answers"
+        received
+            .frames
+            .iter()
+            .any(|frame| holds(frame, locator.as_bytes()))
     );
-    assert!(
-        !names(&sent(mention), &bob.principal),
-        "the host sees whom a message mentions"
-    );
-    // The host reads the locator, and neither it nor the post around it says where it leads.
-    let post = sent(post);
-    assert!(holds(&post, locator.as_bytes()), "the host reads the post");
-    let sealed = rtk_links::locator::parse(&locator).unwrap().sealed;
-    for bytes in [&post, &sealed] {
+    for link in links {
+        let sealed = rtk_links::locator::parse(&link).unwrap().sealed;
         assert!(
-            !names(bytes, &space) && !names(bytes, &first.header_digest),
-            "the host sees where a locator leads"
+            !names(&sealed, &space)
+                && !names(&sealed, &thread)
+                && !names(&sealed, &first.header_digest)
         );
     }
 
-    // What it keeps: its databases, its state and what it printed, once it has stopped.
-    drop(server);
+    let mut stored = BTreeSet::new();
+    let mut evidence = false;
+    broker_rows::inspect(&env, space, |store, table, row| {
+        for value in row {
+            inspect(table, value);
+            if table == "space_log" {
+                for (i, header) in headers.iter().enumerate() {
+                    if holds(value, header) {
+                        stored.insert(i);
+                    }
+                }
+            }
+            if table == "journal_entries"
+                && store == Stores::main(&env).evidence
+                && holds(value, &attempt_bytes)
+            {
+                evidence = true;
+            }
+        }
+        associations(&row.concat());
+    })
+    .await;
+    assert_eq!(stored.len(), checks.len(), "stored headers {stored:?}");
+    assert!(evidence, "the evidence journal has the submitted attempt");
+    let stdout = server.stdout();
+    assert!(holds(&stdout, b"rtk-broker listening on "));
+    for (stream, capture) in [("stdout", stdout), ("stderr", server.stderr())] {
+        inspect(stream, &capture);
+        for line in capture.split(|byte| *byte == b'\n') {
+            associations(line);
+        }
+    }
+    assert!(!received.chunks.is_empty());
+    for chunk in &received.chunks {
+        let mut seen = false;
+        files(&state.join("blobs"), &mut |file| {
+            let bytes = std::fs::read(file).unwrap();
+            inspect("blob", &bytes);
+            seen |= &bytes == chunk;
+        });
+        assert!(seen, "stored the uploaded ciphertext");
+    }
     let mut roots = vec![env.dir.path().to_path_buf()];
-    if let Some(pg) = &env.pg {
+    if let Some(pg) = &mut env.pg {
+        pg.cluster.stop("primary").await;
         roots.push(pg.cluster.primary().data_dir().to_path_buf());
     }
-    let mut control = 0;
     for root in roots {
         files(&root, &mut |file| {
-            leaked.extend(planted.fields(scanner.scan_file(file).unwrap()));
-            control += visible.scan_file(file).unwrap().len();
+            inspect("path", file.as_os_str().as_encoded_bytes());
+            let hits = planted.fields(scanner.scan_file(file).unwrap());
+            assert!(hits.is_empty(), "{file:?} contains {hits:?}");
         });
     }
-    assert!(control > 0, "the scan read the broker's stores");
-    assert!(leaked.is_empty(), "the host keeps {leaked:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

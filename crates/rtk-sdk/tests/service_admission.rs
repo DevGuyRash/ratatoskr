@@ -372,10 +372,20 @@ async fn a_host_confidential_space_refuses_a_device_whose_code_the_host_serves()
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 12_511, PrincipalKind::Human).await;
+    let native = Member::enroll(&pki, 12_513, PrincipalKind::Human).await;
+    common::introduce(&alice, &native).await;
     let serves = &pki.host_serves_code;
     serves.store(true, std::sync::atomic::Ordering::Relaxed);
     let browser = Member::enroll(&pki, 12_512, PrincipalKind::Human).await;
     common::introduce(&alice, &browser).await;
+    assert_eq!(
+        native.facts.chain[0].certificate.statement.client_class,
+        rtk_types::ClientClass::Native
+    );
+    assert_eq!(
+        browser.facts.chain[0].certificate.statement.client_class,
+        rtk_types::ClientClass::HostTrusting
+    );
     let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
     let template = pki.template(SpaceTemplate::Team);
@@ -388,6 +398,20 @@ async fn a_host_confidential_space_refuses_a_device_whose_code_the_host_serves()
         .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
+    // The requested floor and the label actually earned are distinct.
+    let effective = alice.endpoint.space_info(space).await.unwrap().label;
+    let control = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice.endpoint.space_info(control).await.unwrap().label,
+        effective
+    );
+    let comparable = offer(&alice, &native, control).await.unwrap();
+    alice.endpoint.admit(comparable).await.unwrap();
+    assert_eq!(effective, rtk_types::ConfidentialityLabel::HostConfidential);
     let offer = offer(&alice, &browser, space).await.unwrap();
     let admitted = alice.endpoint.admit(offer).await;
     assert_eq!(

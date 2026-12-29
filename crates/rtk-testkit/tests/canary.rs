@@ -51,7 +51,10 @@ fn scans_stored_bytes_logs_and_outputs_without_disclosing_the_canary() {
 fn small_and_expanded_integers_in_one_byte_sequence() {
     let scanner = CanaryScanner::new([Canary::new(vec![0, 23, 24, 255, 1]).unwrap()]).unwrap();
     let hits = scanner.scan(&[0x85, 0, 23, 0x18, 24, 0x18, 255, 1]);
-    assert!(hits.iter().any(|hit| hit.encoding == Encoding::Numbers && hit.offset == 1));
+    assert!(
+        hits.iter()
+            .any(|hit| hit.encoding == Encoding::Numbers && hit.offset == 1)
+    );
 }
 
 /// Draws the bytes it was given, one after another.
