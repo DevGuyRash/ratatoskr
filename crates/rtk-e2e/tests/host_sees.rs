@@ -539,7 +539,10 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         }
         headers.push(header.expect("submitted message"));
     }
-    let associations = |bytes: &[u8]| {
+    // Delivery records may identify a subscriber alongside a digest even for an
+    // unmentioned post. Require the same observation for the ordinary first post.
+    let mut recipients = [BTreeSet::new(), BTreeSet::new()];
+    let mut associations = |sink: &str, bytes: &[u8]| {
         let identifies = |index: usize| {
             holds(bytes, &headers[index])
                 || names(bytes, &checks[index].header_digest)
@@ -552,11 +555,16 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
                 "reply names its target"
             );
         }
-        if identifies(2) {
-            assert!(
-                !names(bytes, &bob.principal) && !holds(bytes, bob.principal.as_bytes()),
-                "mention names its recipient"
-            );
+        if names(bytes, &bob.principal) || holds(bytes, bob.principal.as_bytes()) {
+            for (slot, index) in [0, 2].into_iter().enumerate() {
+                if identifies(index) {
+                    assert!(
+                        !holds(bytes, &headers[index]) && !holds(bytes, b"mention"),
+                        "{sink} names a mention recipient beside a message"
+                    );
+                    recipients[slot].insert(sink.to_owned());
+                }
+            }
         }
         if identifies(7) || holds(bytes, locator.as_bytes()) {
             assert!(
@@ -569,7 +577,7 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
         }
     };
     for frame in &received.frames {
-        associations(frame);
+        associations("batch", frame);
     }
     assert!(
         received
@@ -592,19 +600,24 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     broker_rows::inspect(&env, space, |store, table, row| {
         for value in row {
             inspect(table, value);
-            if table == "space_log" {
-                for (i, header) in headers.iter().enumerate() {
-                    if holds(value, header) {
-                        stored.insert(i);
-                    }
-                }
-            }
             if table == "journal_entries" && store == evidence_store && holds(value, &attempt_bytes)
             {
                 evidence = true;
             }
         }
-        associations(&row.concat());
+        if table == "space_log"
+            && let rtk_broker::wire::LogRecord::Message(record) =
+                rtk_broker::wire::LogRecord::decode(&row[4]).unwrap()
+        {
+            for (i, message) in checks.iter().enumerate() {
+                if record.header.digest().unwrap() == message.header_digest {
+                    assert!(received.messages.iter().any(|(_, sent)|
+                        sent.header == record.header && sent.mls == record.mls));
+                    stored.insert(i);
+                }
+            }
+        }
+        associations(table, &row.concat());
     })
     .await;
     assert_eq!(stored.len(), checks.len(), "stored headers {stored:?}");
@@ -614,9 +627,10 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     for (stream, capture) in [("stdout", stdout), ("stderr", server.stderr())] {
         inspect(stream, &capture);
         for line in capture.split(|byte| *byte == b'\n') {
-            associations(line);
+            associations(stream, line);
         }
     }
+    assert_eq!(recipients[0], recipients[1], "subscriber beside digest");
     assert!(!received.chunks.is_empty());
     for chunk in &received.chunks {
         let mut seen = false;
