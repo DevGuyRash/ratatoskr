@@ -4523,6 +4523,18 @@ mod shortener {
             created.summary.declaration.shortener.as_deref(),
             Some(shop.fake.url().as_str())
         );
+        let inventory = alice
+            .space_inventories(created.summary.declaration.space)
+            .await
+            .unwrap();
+        let reduction = inventory
+            .combinations
+            .reductions
+            .iter()
+            .find(|r| r.id.as_str() == "LR-15")
+            .unwrap();
+        assert!(reduction.description.contains("shortener"));
+        assert!(!reduction.description.contains("consent"));
         let line = created.summary.declaration.shortener_disclosure().unwrap();
         assert!(
             line.contains(&shop.fake.url()) && line.contains("click metadata"),
