@@ -68,7 +68,7 @@ async fn pair_and(more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
 /// `introduced` they know each other by the broker's own log alone, which `rtk connect` gives a
 /// person as well and whoever posts into a link's box needs.
 async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemon, PrincipalId)>) {
-    transport_pair(calls, more, introduced, None).await
+    transport_pair(calls, more, introduced, None, Confidentiality::Sealed).await
 }
 
 async fn transport_pair(
@@ -76,6 +76,7 @@ async fn transport_pair(
     more: usize,
     introduced: bool,
     faults: Option<&str>,
+    confidentiality: Confidentiality,
 ) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
@@ -104,10 +105,11 @@ async fn transport_pair(
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     // A host-confidential space takes a request only once both sides compared a code.
     policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
+    policy.set_axes(confidentiality, Discoverability::Unlisted);
     let space = SpaceCreateRequest {
         name: "team".into(),
         template: "template.community".parse().unwrap(),
-        confidentiality: Confidentiality::Sealed,
+        confidentiality,
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec!["call.sframe".parse().unwrap()],
         required_proven: Vec::new(),
@@ -1114,7 +1116,7 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
         "broker.block_upgrade=error",
         "broker.block_upgrade=error,broker.block_poll=error",
     ] {
-        let (pair, _) = transport_pair("", 0, true, Some(faults)).await;
+        let (pair, _) = transport_pair("", 0, true, Some(faults), Confidentiality::Sealed).await;
         pair.bob_joins().await;
         assert_eq!(
             pair.alice_says("a question", 71).await,
@@ -1339,9 +1341,25 @@ enum Export {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
+    cli_bundle_round_trip(Confidentiality::Sealed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_bundle_transparent_files_and_scanned_codes_hide_request_arguments() {
+    cli_bundle_round_trip(Confidentiality::Transparent).await;
+}
+
+async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
     use std::os::unix::fs::PermissionsExt;
     support::binary("rtk-cli", "rtk").await;
-    let (mut pair, _) = paired("\n[operational]\nbundle-max-items=1\n", 0, true).await;
+    let (mut pair, _) = transport_pair(
+        "\n[operational]\nbundle-max-items=1\n",
+        0,
+        true,
+        None,
+        confidentiality,
+    )
+    .await;
     let (road, near) = Road::to(&pair.remote).await;
     let provision = pair.bob.state.path().join("remote-broker.rce");
     let mut provision: rtkd_core::endpoint::RemoteBrokerProvision =
@@ -1454,6 +1472,21 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
             }
             (paths, sequences.len())
         };
+        let mut carried = Vec::new();
+        for path in &paths {
+            let bytes = std::fs::read(path).unwrap();
+            if form == Export::Files {
+                carried.extend(bytes);
+            } else {
+                let scan = bytes.trim_ascii_end().strip_prefix(b"RTK1:").unwrap();
+                let part = data_encoding::BASE64URL_NOPAD.decode(scan).unwrap();
+                carried.extend_from_slice(rtk_proto::QrPart::decode(&part).unwrap().data());
+            }
+        }
+        for input in &requests {
+            let words = input.args["text"].as_str().unwrap().as_bytes();
+            assert!(!carried.windows(words.len()).any(|window| window == words));
+        }
         receive_export(&pair.bob, &requests, &paths, sequences).await;
         let last = RequestRef {
             space: pair.space,

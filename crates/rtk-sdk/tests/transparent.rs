@@ -1172,3 +1172,106 @@ async fn a_file_prepared_before_a_burn_is_not_handed_over() {
     b.close().await;
     pair.a.close().await;
 }
+
+#[tokio::test]
+async fn transparent_bundle_history_stays_private_across_an_admission() {
+    let mut pair = pair(SpaceTemplate::Forum, 7811).await;
+    let after = pair.set_listed(false).await;
+    pair.reaches(&pair.bob, after).await;
+    pair.offline().await;
+    let words = "minutes before the new member joined";
+    let post = pair.say(&pair.alice, &pair.a, words).await;
+    assert!(holds(&pair.raw(post).await.mls, words));
+
+    // Move the exporter on to another epoch while the recipient is offline.
+    let carol = Member::enroll(&pair.pki, 7813, PrincipalKind::Human).await;
+    introduce(&pair.alice, &carol).await;
+    introduce(&pair.bob, &carol).await;
+    let c = BrokerClient::start(carol.endpoint.clone(), pair.broker.connector());
+    c.connected(WAIT).await.unwrap();
+    join(&pair.pki, &pair.alice, &pair.a, &carol, pair.space).await;
+    let files = pair
+        .alice
+        .endpoint
+        .export_bundle(pair.space, after, rtk_proto::MAX_BUNDLE_LEN, 1)
+        .await
+        .unwrap();
+    assert!(files.len() > 1);
+    for file in files {
+        assert!(!holds(&file, words));
+        pair.bob.endpoint.import_bundle(file).await.unwrap();
+    }
+    assert_eq!(
+        pair.bob.endpoint.body(post).await.unwrap().payload,
+        text(words)
+    );
+    let forwarded = pair
+        .bob
+        .endpoint
+        .export_bundle(pair.space, after, rtk_proto::MAX_BUNDLE_LEN, 128)
+        .await
+        .unwrap();
+    for file in forwarded {
+        assert!(!holds(&file, words));
+        carol.endpoint.import_bundle(file).await.unwrap();
+    }
+    assert!(carol.endpoint.body(post).await.is_err());
+    c.close().await;
+    pair.a.close().await;
+}
+
+#[tokio::test]
+async fn transparent_bundle_qr_keeps_the_broker_frame_private() {
+    let mut pair = pair(SpaceTemplate::Forum, 7821).await;
+    let after = pair.set_listed(false).await;
+    pair.reaches(&pair.bob, after).await;
+    pair.offline().await;
+    let words = "read from a scanned message";
+    let post = pair.say(&pair.alice, &pair.a, words).await;
+    let mut scanner = rtk_sdk::QrReceiver::new(pair.bob.endpoint.clone());
+    for sequence in pair
+        .alice
+        .endpoint
+        .export_qr(pair.space, after)
+        .await
+        .unwrap()
+    {
+        let mut file = Vec::new();
+        for part in sequence {
+            file.extend_from_slice(rtk_proto::QrPart::decode(&part).unwrap().data());
+            scanner.scan(&part).await.unwrap();
+        }
+        assert!(!holds(&file, words));
+    }
+    assert_eq!(
+        pair.bob.endpoint.body(post).await.unwrap().payload,
+        text(words)
+    );
+    pair.a.close().await;
+}
+
+#[tokio::test]
+async fn transparent_bundle_outbox_reaches_the_broker_through_a_member() {
+    let mut pair = pair(SpaceTemplate::Forum, 7831).await;
+    let after = pair.set_listed(false).await;
+    pair.reaches(&pair.bob, after).await;
+    pair.offline().await;
+    let words = "a letter from the road";
+    pair.bob
+        .endpoint
+        .send_text(pair.space, pair.thread, words.into())
+        .await
+        .unwrap();
+    let files = pair
+        .bob
+        .endpoint
+        .export_bundle(pair.space, after, rtk_proto::MAX_BUNDLE_LEN, 128)
+        .await
+        .unwrap();
+    for file in files {
+        assert!(!holds(&file, words));
+        pair.a.import_bundle(file).await.unwrap();
+    }
+    eventually(&pair.alice.endpoint, || pair.public(words)).await;
+    pair.a.close().await;
+}
