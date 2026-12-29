@@ -64,7 +64,9 @@ Appendix E5 requires an author-only key per principal. The creator fixes `hostin
 Publish the canonical HTTPS origin and pin. Issue a distinct author-only key to each principal with `shlink api-key:generate --author-only`. Never distribute administrator keys or share keys. Configure all clauses for that instance consistently. Hosting is a signed declaration by the creator. The program cannot detect a shared service declared personal, a misissued key, a modified server reporting a listed version or a server swap after health was read. Keep upstreams consistent across replicas and during upgrades.
 
 Before each shared use the custodian checks public `/rest/health` without a credential at the pinned origin. An unavailable or unlisted version yields `secret-use-denied: unlisted shlink version` before spending or calling the requested operation. Personal instances have no version requirement. Revocation takes effect at the broker regardless of Shlink. The daemon retries pending cleanup with exponential backoff up to one hour and tries again on restart. See [release qualification](../rtk-links/README.md#shared-shlink-releases).
- 
+
+Keep the TLS key on certificate renewal and upgrade only to listed versions. A changed key also gives the unlisted version refusal under the existing pin. A failed health check at creation leaves the original link usable without a short URL. Only a new link gets a new attempt. If the credential expires or is withdrawn, automatic cleanup stops. See [operator guidance](../../docs/operations.md#run-a-shared-shlink-server).
+
 ## Paired bearer reads (§7.11 and §25 D3)
 
 No production read is accepted yet. A twin request returns `capability-absent` until the build includes both the release trust set and log in `src/adapter/twin-signers.json` and a matching threshold-signed independent review in `twin-reviews.json`. The signatures cover the tagged review, including the adapter build, operation, HTTPS destination and exact token URL. Keep them outside the source digest they attest to. An adapter setting cannot supply them. The Appendix G loopback fixture uses test signers only for its reference operation.
