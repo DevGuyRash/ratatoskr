@@ -6839,16 +6839,17 @@ async fn admit_at_peer(
 ) {
     let mut adding = commit(&alice.id, space, epoch, Generation(1), members, &[]);
     permit(&mut adding, members, space, sequencer);
-    let frame = alice.corr_frame(Frame::wrap(0, &adding).unwrap());
-    let sent = alice.send_frames(vec![frame]).await;
-    for _ in members {
-        let question = tokio::time::timeout(WAIT, asked_about_an_addition(fake))
-            .await
-            .unwrap();
-        let validation = vouched(&fake.key, question);
-        fake.send(&validation).await;
-    }
-    open_or_refusal::<SendAccepted>(&alice.response(sent[0]).await.unwrap()).unwrap();
+    // Client::call advances the sender chain for the next group of admissions.
+    let (reply, ()) = tokio::join!(alice.call(&adding), async {
+        for _ in members {
+            let question = tokio::time::timeout(WAIT, asked_about_an_addition(fake))
+                .await
+                .unwrap();
+            let validation = vouched(&fake.key, question);
+            fake.send(&validation).await;
+        }
+    });
+    open_or_refusal::<SendAccepted>(&reply).unwrap();
 }
 
 /// A member's read of another member's journal goes on while the partner that keeps it takes longer
