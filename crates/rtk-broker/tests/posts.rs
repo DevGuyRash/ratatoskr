@@ -669,6 +669,13 @@ async fn single_thread(env: Env) {
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
+    // A membership update has a public thread ID too.
+    let mut change = commit(&id, space, 0, rtk_types::Generation(1), &[], &[]);
+    let mut header = change.header.statement;
+    header.thread = rtk_types::ThreadId::from_bytes([4; 16]);
+    change.header = Signed::sign(header, &id.key).unwrap();
+    change.mls = mls_private(space, 0, 3, &change.header.aad().unwrap(), b"commit");
+    assert_eq!(refused(&alice.call(&change).await), Outcome::PolicyDenied);
     let body = b"test";
     let changed = altered_header(&id, space, &Spec::text(), body, |header| {
         header.thread = rtk_types::ThreadId::from_bytes([4; 16]);
