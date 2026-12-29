@@ -1320,13 +1320,16 @@ async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
     let env = Env::new();
     let c = env.open().await;
     let creator = Creator::new(1);
+    // The receipt counts between two servers only for a person whose ID names the home (§18.1).
+    let org = OrgId::from_bytes([2; 16]);
+    let nonce = [7; 16];
+    let recipient = rtk_proto::PrincipalCredential::id_for_home(org, nonce);
     let mut policy = own_policy(&creator, c.identity().custodian_key, env.now());
-    policy.recipients[0].principal = principal(AGENT);
+    policy.recipients[0].principal = recipient;
     let handle = policy.handle;
     let payload = import_payload(&c, &creator, &policy, &token(), env.now()).await;
     let home = key(KeyClass::Broker);
     let peer = key(KeyClass::Broker);
-    let org = OrgId::from_bytes([2; 16]);
     c.pin_feed(home.verifying_key()).unwrap();
     c.pin_partners(org, vec![(peer.verifying_key(), Org::new().pins())])
         .unwrap();
@@ -1338,7 +1341,7 @@ async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
     };
     let proof = |space, device, validator: &SigningKey, sequencer: &SigningKey| {
         let signer = device_key();
-        let principal = principal(AGENT);
+        let principal = recipient;
         let certificate = Signed::sign(
             DeviceCertificate {
                 device,
@@ -1367,6 +1370,7 @@ async fn only_the_admitted_sequencer_can_refresh_a_partner_gift() {
         .unwrap();
         let validation = Signed::sign(
             ValidatedAdmission {
+                home_nonce: Some(nonce),
                 certificate,
                 permission,
             },
