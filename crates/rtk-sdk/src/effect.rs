@@ -354,7 +354,7 @@ impl ExternalSystem for HttpSystem {
 /// How an effect ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectOutcome {
-    /// An effect the authenticated journal shows as ended, in a space where this endpoint can send
+    /// An effect the authenticated journal shows as done, in a space where this endpoint can send
     /// nothing, so its request has no result from here. No external call is repeated.
     Recovered {
         /// The authenticated original outcome, including its details sequence reference.
@@ -373,14 +373,14 @@ pub enum EffectOutcome {
         /// The sequenced result message.
         result: MessageRef,
     },
-    /// The last attempt definitely failed, recorded; the request's result is sequenced.
+    /// The last attempt was definitely refused, either live or in the authenticated journal.
     FailedDefinite {
-        /// The external response.
+        /// The external response, empty when only the journal record survived.
         response: ExternalResponse,
-        /// The sequenced result message.
-        result: MessageRef,
+        /// The sequenced result, absent when recovery cannot post in this space.
+        result: Option<MessageRef>,
         /// An earlier attempt may have acted (§10.2), so the effect as a whole did not certainly
-        /// fail. The request's result says that its outcome is unknown.
+        /// fail. Any posted result says that its outcome is unknown.
         earlier_open: bool,
     },
     /// The outcome cannot be determined: `outcome-unknown` (or `outcome-unknown: evidence-gap`),
@@ -1208,6 +1208,33 @@ impl EffectRunner {
             .await
     }
 
+    /// Whether the journal shows that an attempt before the current one acted, though a person had
+    /// closed it as not done. A refusal of the current one is then no failure of the effect.
+    async fn acted_before(&self, log: &AttemptLog) -> Result<bool> {
+        let (space, effect) = (log.space, log.effect);
+        let current = log.record.as_ref().map(|r| r.statement.attempt_id);
+        self.endpoint
+            .run(move |ctx| {
+                for (_, record) in ctx
+                    .tx
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
+                {
+                    let attempt = record.statement.attempt_id;
+                    let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+                        crate::evidence::OUTCOME,
+                        &crate::evidence::outcome_key(space, attempt),
+                    )?;
+                    if current != Some(attempt)
+                        && outcome.is_some_and(|o| o.statement.status == OutcomeStatus::Done)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+    }
+
     /// A machine for this effect with every committed reconciliation's epoch replayed.
     async fn machine(
         &self,
@@ -1368,13 +1395,27 @@ impl EffectRunner {
                         log.record_acked = true;
                         log.outcome = Some(outcome.clone());
                         log.outcome_acked = true;
-                        self.save(&mut log).await?;
                         let operational = self
                             .endpoint
                             .run(move |ctx| Ok(space::load(ctx.tx, space)?.is_operational()))
                             .await?;
+                        if !operational
+                            && outcome.statement.status == OutcomeStatus::FailedDefinite
+                            && self.acted_before(&log).await?
+                        {
+                            log.duplicates = log.duplicates.max(1);
+                        }
+                        self.save(&mut log).await?;
                         if !operational {
-                            return Ok(EffectOutcome::Recovered { record: outcome });
+                            return Ok(match outcome.statement.status {
+                                OutcomeStatus::Done => EffectOutcome::Recovered { record: outcome },
+                                OutcomeStatus::FailedDefinite => EffectOutcome::FailedDefinite {
+                                    response: log.response.unwrap_or_else(ExternalResponse::none),
+                                    result: None,
+                                    earlier_open: log.duplicates > 0,
+                                },
+                                OutcomeStatus::Unknown => EffectOutcome::unknown(false),
+                            });
                         }
                         break;
                     }
@@ -4000,7 +4041,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             let answer = self.answer_elsewhere(&log).await?;
             log.show_answer(answer);
         }
-        if self.acted_before(&log).await? {
+        if self.runner.acted_before(&log).await? {
             log.duplicates = log.duplicates.max(1);
         }
         let status = match status {
@@ -4052,37 +4093,10 @@ impl<S: ExternalSystem> Run<'_, S> {
             ResultStatus::Completed => EffectOutcome::Done { response, result },
             ResultStatus::Failed(_) => EffectOutcome::FailedDefinite {
                 response,
-                result,
+                result: Some(result),
                 earlier_open,
             },
         }))
-    }
-
-    /// Whether the journal shows that an attempt before the current one acted, though a person had
-    /// closed it as not done. A refusal of the current one is then no failure of the effect.
-    async fn acted_before(&self, log: &AttemptLog) -> Result<bool> {
-        let (space, effect) = (log.space, log.effect);
-        let current = log.record.as_ref().map(|r| r.statement.attempt_id);
-        self.endpoint()
-            .run(move |ctx| {
-                for (_, record) in ctx
-                    .tx
-                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
-                {
-                    let attempt = record.statement.attempt_id;
-                    let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
-                        crate::evidence::OUTCOME,
-                        &crate::evidence::outcome_key(space, attempt),
-                    )?;
-                    if current != Some(attempt)
-                        && outcome.is_some_and(|o| o.statement.status == OutcomeStatus::Done)
-                    {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            })
-            .await
     }
 
     /// What an effect that happened returned, where this log does not hold it: from the details

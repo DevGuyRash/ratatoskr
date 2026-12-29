@@ -1018,11 +1018,6 @@ async fn cross_post_endpoint(
             };
             crate::api::reported(operation, outcome, None, None)
         }
-        Ok(rtk_sdk::EffectOutcome::Recovered { record })
-            if record.statement.status == rtk_proto::OutcomeStatus::FailedDefinite =>
-        {
-            crate::api::reported(operation, Outcome::Failed, None, None)
-        }
         Ok(
             rtk_sdk::EffectOutcome::DoneWithoutAnswer { .. }
             | rtk_sdk::EffectOutcome::Recovered { .. },

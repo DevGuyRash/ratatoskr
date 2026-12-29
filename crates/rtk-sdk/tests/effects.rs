@@ -2548,6 +2548,7 @@ async fn a_recovered_refusal_follows_the_live_refusal_path() {
     assert!(matches!(
         live,
         EffectOutcome::FailedDefinite {
+            result: Some(_),
             earlier_open: false,
             ..
         }
@@ -2565,6 +2566,7 @@ async fn a_recovered_refusal_follows_the_live_refusal_path() {
         matches!(
             recovered,
             EffectOutcome::FailedDefinite {
+                result: None,
                 earlier_open: false,
                 ..
             }
@@ -7800,7 +7802,7 @@ async fn a_returning_holder_counts_what_others_sent_after_its_reservation() {
         let (result, status) = match outcome {
             EffectOutcome::Done { result, .. } if !refused => (result, ResultStatus::Completed),
             EffectOutcome::FailedDefinite {
-                result,
+                result: Some(result),
                 earlier_open: true,
                 ..
             } if refused => (
@@ -8276,7 +8278,7 @@ async fn a_late_success_of_an_earlier_attempt_is_not_reported_as_a_failure() {
         .unwrap();
     let outcome = carol.run(&t.c, space, request, &system).await.unwrap();
     let EffectOutcome::FailedDefinite {
-        result,
+        result: Some(result),
         earlier_open: true,
         ..
     } = outcome

@@ -676,7 +676,11 @@ async fn exchange(
             .sealed
             .into_inner()
             .ok_or_else(|| Error::malformed("missing exchange answer")),
-        EffectOutcome::FailedDefinite { response, .. } => match read_answer(&response)? {
+        EffectOutcome::FailedDefinite {
+            response,
+            result: Some(_),
+            ..
+        } => match read_answer(&response)? {
             IngestAnswer::Refused(outcome) => Err(Error::refused(
                 outcome,
                 "the custodian's exchange was refused",
@@ -691,7 +695,9 @@ async fn exchange(
             Outcome::OutcomeUnknown { reason: None },
             "the issuer answered the exchange, and its answer is not available here",
         )),
-        EffectOutcome::Recovered { .. } | EffectOutcome::Abandoned => Err(Error::refused(
+        EffectOutcome::FailedDefinite { result: None, .. }
+        | EffectOutcome::Recovered { .. }
+        | EffectOutcome::Abandoned => Err(Error::refused(
             Outcome::OutcomeUnknown { reason: None },
             "the exchange ended without this activation's call",
         )),

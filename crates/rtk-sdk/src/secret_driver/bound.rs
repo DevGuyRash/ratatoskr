@@ -213,15 +213,10 @@ pub fn released_projection(
         // It was performed, or an earlier attempt may have been, and nothing here says what came of it.
         EffectOutcome::Done { .. }
         | EffectOutcome::DoneWithoutAnswer { .. }
+        | EffectOutcome::Recovered { .. }
         | EffectOutcome::FailedDefinite {
             earlier_open: true, ..
         } => Err(Outcome::OutcomeUnknown { reason: None }),
-        EffectOutcome::Recovered { record } => match record.statement.status {
-            rtk_proto::OutcomeStatus::FailedDefinite => Err(Outcome::Failed),
-            rtk_proto::OutcomeStatus::Done | rtk_proto::OutcomeStatus::Unknown => {
-                Err(Outcome::OutcomeUnknown { reason: None })
-            }
-        },
         EffectOutcome::FailedDefinite { response, .. } => Err(std::str::from_utf8(&response.body)
             .ok()
             .and_then(|s| s.parse::<Outcome>().ok())
