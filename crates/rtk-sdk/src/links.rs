@@ -883,8 +883,9 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
         let bytes = crate::receive::message_body(ctx.tx, input.space, reference.seq)?
             .ok_or(Outcome::TargetBurned)?;
         let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
-        if body.has_timed_attachments() {
-            return Err(Outcome::PolicyDenied.into());
+        let file_end = body.first_file_end(held.annotation.statement.delivered_at);
+        if file_end.is_some_and(|end| end <= ctx.clock) {
+            return Err(Outcome::TargetBurned.into());
         }
         let allowed = match source_consent(ctx, *reference, held.sender, &body) {
             Ok(()) => true,
@@ -900,7 +901,7 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             }
             Err(error) => return Err(error),
         };
-        let mut burn_at = None;
+        let mut burn_at = file_end;
         for trigger in held.header.statement.burn_class.triggers.triggers() {
             let at = match trigger {
                 BurnTrigger::AtTime { at } => Some(*at),

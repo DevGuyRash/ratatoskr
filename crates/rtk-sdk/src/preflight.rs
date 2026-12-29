@@ -89,8 +89,12 @@ impl Endpoint {
                     continue;
                 }
                 let body = crate::receive::held_body(ctx.tx, &held)?;
-                if body.has_timed_attachments() {
-                    return Err(Outcome::PolicyDenied.into());
+                if let Some(at) = body.first_file_end(held.annotation.statement.delivered_at) {
+                    if at <= ctx.clock {
+                        return Err(Outcome::TargetBurned.into());
+                    }
+                    input.earliest_trigger =
+                        Some(input.earliest_trigger.map_or(at, |old| old.min(at)));
                 }
                 // The author's consent is a verdict; a fault of this endpoint's own storage in
                 // reading it is not the author's refusal.

@@ -1097,7 +1097,7 @@ where
             .await
             .unwrap_err()
             .outcome(),
-        Outcome::BurnConflictsRetentionFloor
+        Outcome::PolicyDenied
     );
     let ordinary = bob
         .endpoint

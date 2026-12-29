@@ -1822,14 +1822,27 @@ fn prepare(
             return Err(Outcome::PolicyDenied.into());
         }
         // Blob adapters re-key attachments before composition; never copy their space keys.
-        if body.has_timed_attachments() || (!with_attachments && !body.attachments.is_empty()) {
+        if body
+            .first_file_end(held.annotation.statement.delivered_at)
+            .is_some_and(|end| end <= ctx.clock)
+        {
+            return Err(Outcome::TargetBurned.into());
+        }
+        if !body.attachments.is_empty() && held.header.statement.burn_class.is_per_principal() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !with_attachments && !body.attachments.is_empty() {
             return Err(Outcome::CapabilityAbsent.into());
         }
         attachment_count += body.attachments.len();
         if attachment_count > 64 {
             return Err(Outcome::Malformed.into());
         }
-        attachments.extend(body.attachments.iter().map(crate::AttachmentInfo::of));
+        attachments.extend(body.attachments.iter().map(|a| {
+            let mut info = crate::AttachmentInfo::of(a);
+            info.expires_at = a.deadline(held.annotation.statement.delivered_at);
+            info
+        }));
         author_consent(
             ctx,
             *reference,
@@ -2378,6 +2391,8 @@ impl Endpoint {
             let event = value.event_id.clone();
             *value = carry(ctx, manifest, content.payloads, source, event)?;
             body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
+            body.file_opening = (!body.attachments.is_empty())
+                .then(|| rtk_crypto::FileOpening::generate(&mut *ctx.rng));
             let (_, bytes) = body.to_plaintext(&[])?;
             crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
             ctx.tx.delete("fork-copy-retry", &id.0)?;
@@ -2399,8 +2414,8 @@ impl Endpoint {
                 let bytes = self
                     .read_attachment(*source, index, max_attachment_bytes, blobs)
                     .await?;
-                attachments.push(
-                    self.prepare_attachment(
+                let mut fresh = self
+                    .prepare_attachment(
                         selection.destination,
                         std::io::Cursor::new(bytes),
                         info.name,
@@ -2408,8 +2423,9 @@ impl Endpoint {
                         max_attachment_bytes,
                         blobs,
                     )
-                    .await?,
-                );
+                    .await?;
+                fresh.attachment.expires_at = info.expires_at;
+                attachments.push(fresh);
             }
         }
         Ok(attachments)

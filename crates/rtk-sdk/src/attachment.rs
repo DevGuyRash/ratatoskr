@@ -182,8 +182,16 @@ fn unpad(mut plain: Zeroizing<Vec<u8>>, size: u64) -> Result<Zeroizing<Vec<u8>>>
 }
 
 const KEY: &str = "file-sequencer-key";
+const REFRESH: &str = "refresh-file-key";
+
+pub(crate) fn stale(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
+    tx.put(REFRESH, space.as_bytes(), &true)
+}
 
 pub(crate) fn sealing_key(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<SequencerKey>> {
+    if ctx.tx.exists(REFRESH, space.as_bytes())? {
+        return Ok(None);
+    }
     let key: Option<SequencerKey> = ctx.tx.get(KEY, space.as_bytes())?;
     let current = crate::facts::sequencer_generation(ctx.tx, space)?;
     let broker = crate::sequencer::id(ctx, space)?;
@@ -609,6 +617,14 @@ impl Endpoint {
         blobs: &B,
     ) -> Result<()> {
         let signed = blobs.publication(space).await?;
+        self.install_file_key(space, signed).await
+    }
+
+    pub(crate) async fn install_file_key(
+        &self,
+        space: SpaceId,
+        signed: Signed<SequencerKey>,
+    ) -> Result<()> {
         self.run(move |ctx| {
             let last: Option<SequencerKey> = ctx.tx.get(KEY, space.as_bytes())?;
             let generation = signed.statement.generation;
@@ -625,6 +641,7 @@ impl Endpoint {
                 last.as_ref(),
                 ctx.clock,
             )?;
+            ctx.tx.delete(REFRESH, space.as_bytes())?;
             ctx.tx.put(KEY, space.as_bytes(), &key)
         })
         .await

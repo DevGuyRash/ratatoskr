@@ -409,6 +409,13 @@ pub(crate) fn settle_answer(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<bool> {
     {
         return Ok(false);
     }
+    if outcome == Outcome::PolicyInputStale
+        && matches!(&entry.state, outbox::EntryState::Prepared{header,..} if header.statement.file_commitment.is_some())
+        && refusals(ctx.tx, id)? <= 1
+    {
+        crate::attachment::stale(ctx.tx, entry.space)?;
+        return Ok(false);
+    }
     outbox::fail_refused(ctx, entry, outcome)?;
     Ok(true)
 }

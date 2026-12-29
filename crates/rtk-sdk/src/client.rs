@@ -1725,6 +1725,7 @@ impl ReportPause {
 struct Inflight {
     reader: Arc<()>,
     sends: BTreeMap<u64, Admission>,
+    file_keys: Window<SpaceId>,
     sent_through: Option<SpaceId>,
     ids: BTreeSet<OutboxId>,
     evidence: BTreeMap<u64, oneshot::Sender<Result<AttemptAck>>>,
@@ -2410,6 +2411,21 @@ async fn flush<T: FrameTransport>(
         inflight.retry.remove(&id);
     }
     let mut frames = Vec::new();
+    inflight.file_keys.expired(endpoint.now());
+    for space in retired.keys {
+        if inflight.file_keys.values().count() >= SEND_WINDOW {
+            break;
+        }
+        if inflight.file_keys.values().any(|s| *s == space) {
+            continue;
+        }
+        let corr = session.corr();
+        inflight.file_keys.insert(corr, space, endpoint.now());
+        frames.push(Frame::wrap(
+            corr,
+            &rtk_broker::sequencer_key::KeyRequest { space },
+        )?);
+    }
     let admitted: Vec<_> = ready.iter().map(|(id, _)| *id).collect();
     for (admission, message) in ready {
         let id = admission.id;
@@ -2611,6 +2627,17 @@ async fn handle_frame(
     frame: Frame,
     opening: Option<crate::opening::Opening>,
 ) -> Result<Option<SessionEnd>> {
+    if let Some(space) = inflight.file_keys.remove(&frame.corr) {
+        if frame.is::<rtk_broker::wire::Accepted>() {
+            let reply = frame.open::<rtk_broker::wire::Accepted>()?;
+            let signed = rtk_codec::from_slice(&reply.data.ok_or(Outcome::PolicyInputStale)?)?;
+            endpoint.install_file_key(space, signed).await?;
+        } else {
+            // Keep the send queued and throttle retries until the window expires.
+            inflight.file_keys.insert(frame.corr, space, endpoint.now());
+        }
+        return Ok(None);
+    }
     // The broker correlates every item of a cursor page. Apply the
     // deliveries here and return only the final answer to the requester.
     let delivery = frame.is::<Deliver>() || frame.is::<rtk_proto::JoinedDelivery>();

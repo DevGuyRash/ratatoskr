@@ -494,7 +494,12 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
         let Ok((bytes, body)) = receive::verdict(receive::held_opened(ctx.tx, &held))? else {
             continue;
         };
-        if !archive::eligible(header, &body, retention) {
+        if !archive::eligible(
+            header,
+            &body,
+            retention,
+            held.annotation.statement.delivered_at,
+        ) {
             continue;
         }
         archive::keep(
@@ -1040,6 +1045,7 @@ fn import(
             header,
             &SealedBody::from_plaintext(&message.body)?,
             retention,
+            message.annotation.statement.delivered_at,
         )
     {
         return Err(Outcome::PolicyDenied.into());

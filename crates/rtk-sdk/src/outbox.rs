@@ -2652,6 +2652,7 @@ pub(crate) struct PreparationFault {
 pub(crate) struct Retired {
     pub ids: Vec<OutboxId>,
     pub reread: Vec<(SpaceId, Seq)>,
+    pub keys: Vec<SpaceId>,
 }
 
 /// What the session has read and applied. A fresh read may reconcile an
@@ -2679,6 +2680,7 @@ fn sendable(
     limit: usize,
     working: &Working,
     session: Option<&Reading>,
+    keys: &mut Vec<SpaceId>,
     mut select: impl FnMut(&mut Ctx<'_>, SpaceId, OutboxId) -> Result<bool>,
 ) -> Result<Vec<(OutboxId, SendMessage)>> {
     if crate::recovery_evidence::require_ready(ctx).is_err()
@@ -2828,6 +2830,12 @@ fn sendable(
         }
         if let Some(entry) = next {
             let id = entry.id;
+            if matches!(&entry.state,EntryState::Prepared{header,..} if header.statement.file_commitment.is_some())
+                && crate::attachment::sealing_key(ctx, entry.space)?.is_none()
+            {
+                keys.push(entry.space);
+                continue;
+            }
             let Some(message) = for_release(ctx, entry)? else {
                 continue;
             };
@@ -3035,7 +3043,14 @@ impl Endpoint {
             return Err(Outcome::Overloaded.into());
         }
         self.run(move |ctx| {
-            let batch = sendable(ctx, limit, &Working::default(), None, |_, _, _| Ok(true))?;
+            let batch = sendable(
+                ctx,
+                limit,
+                &Working::default(),
+                None,
+                &mut Vec::new(),
+                |_, _, _| Ok(true),
+            )?;
             for (id, _) in &batch {
                 crate::transmission::exported(ctx.tx, *id)?;
             }
@@ -3070,6 +3085,7 @@ impl Endpoint {
                 let mut retired = Retired {
                     ids: crate::transmission::take_redrives(ctx)?,
                     reread: Vec::new(),
+                    keys: Vec::new(),
                 };
                 let mut slots = window;
                 for admission in &pending {
@@ -3104,30 +3120,37 @@ impl Endpoint {
                     }
                 }
                 let mut admissions = Vec::new();
-                let ready = sendable(ctx, slots, &at, Some(&reading), |ctx, space, id| {
-                    if reading.reserved.contains(&id) && !retired.ids.contains(&id) {
-                        return Ok(false);
-                    }
-                    let count = crate::sequencer::partner(ctx.tx, space)?.map(|peer| {
-                        used.entry(rtk_proto::BrokerId::from_key(&peer.key))
-                            .or_default()
-                    });
-                    if count
-                        .as_deref()
-                        .is_some_and(|n| *n >= window / 2 || away >= window - 1)
-                    {
-                        return Ok(false);
-                    }
-                    let Some(admission) = crate::transmission::admit(ctx, id)? else {
-                        return Ok(false);
-                    };
-                    admissions.push(admission);
-                    if let Some(count) = count {
-                        *count += 1;
-                        away += 1;
-                    }
-                    Ok(true)
-                })?;
+                let ready = sendable(
+                    ctx,
+                    slots,
+                    &at,
+                    Some(&reading),
+                    &mut retired.keys,
+                    |ctx, space, id| {
+                        if reading.reserved.contains(&id) && !retired.ids.contains(&id) {
+                            return Ok(false);
+                        }
+                        let count = crate::sequencer::partner(ctx.tx, space)?.map(|peer| {
+                            used.entry(rtk_proto::BrokerId::from_key(&peer.key))
+                                .or_default()
+                        });
+                        if count
+                            .as_deref()
+                            .is_some_and(|n| *n >= window / 2 || away >= window - 1)
+                        {
+                            return Ok(false);
+                        }
+                        let Some(admission) = crate::transmission::admit(ctx, id)? else {
+                            return Ok(false);
+                        };
+                        admissions.push(admission);
+                        if let Some(count) = count {
+                            *count += 1;
+                            away += 1;
+                        }
+                        Ok(true)
+                    },
+                )?;
                 let ready = admissions
                     .into_iter()
                     .zip(ready.into_iter().map(|(_, m)| m))

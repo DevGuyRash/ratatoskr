@@ -193,7 +193,12 @@ fn source_bytes(
     // The source is this endpoint's own record of a message it validated: its body is read, and
     // opened against the commitment it was validated under, as the storage returns it.
     let (bytes, body) = crate::receive::held_opened(ctx.tx, &held)?;
-    if !eligible(&held.header.statement, &body, plan.retention) {
+    if !eligible(
+        &held.header.statement,
+        &body,
+        plan.retention,
+        held.annotation.statement.delivered_at,
+    ) {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok((held, bytes))
@@ -207,12 +212,15 @@ pub(crate) fn eligible(
     header: &rtk_proto::PublicHeader,
     body: &rtk_proto::SealedBody,
     retention: DurationMs,
+    accepted: rtk_types::Timestamp,
 ) -> bool {
     let history = rtk_mls::HistoryPolicy::Archive {
         custodians: Default::default(),
         retention,
     };
-    !body.has_timed_attachments()
+    body.first_file_end(accepted)
+        .is_none_or(|end| end >= accepted.saturating_add(retention))
+        && body.file_commitment().ok() == Some(header.file_commitment)
         && history.archive_allowed(header)
         && body.derivative_policy.snapshot != rtk_proto::DerivativeValue::Deny
 }
@@ -416,7 +424,12 @@ impl Endpoint {
                 )?;
                 verify_copy(ctx, &entry.header, &entry.annotation, &bytes)?;
                 let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
-                if !eligible(&entry.header.statement, &body, package.plan.retention) {
+                if !eligible(
+                    &entry.header.statement,
+                    &body,
+                    package.plan.retention,
+                    entry.annotation.statement.delivered_at,
+                ) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 ctx.tx.put(ENTRY, &at, entry)?;
