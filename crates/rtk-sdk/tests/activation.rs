@@ -637,6 +637,8 @@ async fn restart_erases_only_the_last_view_and_its_report_opening() {
         t.alice.endpoint.denial(message).await.unwrap() == Some(Outcome::ViewConsumedUnconfirmed)
     })
     .await;
+    // A second attempt must sign a distinct receipt, even on the manual clock.
+    t.clock.advance(DurationMs::from_secs(1));
     let last = t.bob.endpoint.take_view(message).await.unwrap();
     assert_eq!(last.text.as_deref(), Some("two attempts"));
     let t = t.restart().await;

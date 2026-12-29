@@ -876,6 +876,11 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
     let inbox = bob.endpoint.inbox().await.unwrap();
     let (one, two) = (inbox[0].message, inbox[1].message);
 
+    // Establish the broker's confirmed generation before working offline.
+    // Recovery of the second view will itself advance the local generation.
+    b.close().await;
+    bob.reopen(&pki).await;
+
     // The first is dispatched once and acknowledged: its copy burns.
     let dispatched = bob.endpoint.dispatch(one).await.unwrap();
     assert!(dispatched.message_value.requires_dispatch_record());
@@ -884,7 +889,6 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
 
     // The second is dispatched, and the endpoint dies before the agent confirms it.
     let _lost = bob.endpoint.dispatch(two).await.unwrap();
-    b.close().await;
     bob.reopen(&pki).await;
     let entry = bob.endpoint.inbox_entry(two).await.unwrap().unwrap();
     assert_eq!(entry.state, InboxState::ViewConsumedUnconfirmed);
