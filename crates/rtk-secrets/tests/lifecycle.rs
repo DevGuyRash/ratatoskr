@@ -458,6 +458,7 @@ fn handle_panel_shows_issuance_and_death_residuals_and_mra4_words() {
 fn handle_budget_is_for_selected_custodian_and_rates_count_unique_custodians() {
     let mut p = policy();
     p.recipients.push(rtk_secrets::policy::Recipient {
+        device: None,
         principal: principal(3),
         agent: true,
         custodian: CustodianId([2; 32]),

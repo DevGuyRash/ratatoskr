@@ -499,6 +499,8 @@ pub enum Command {
         #[command(subcommand)]
         command: Option<ReportCommand>,
     },
+    /// Check daemon health, including unavailable secret custody.
+    Doctor(JsonArgs),
     /// Run, stop and inspect the daemon.
     Daemon {
         #[command(subcommand)]
@@ -842,6 +844,7 @@ pub struct SendArgs {
 #[derive(Args, Debug)]
 pub struct ExplainArgs {
     pub target: Option<String>,
+    /// For secret history, use HANDLE@SEQUENCE with detail.observed.ledger_next.
     pub id: Option<String>,
     #[arg(long)]
     pub diagram: bool,
@@ -1113,6 +1116,12 @@ simple_group!(AuthorityCommand { Get => AuthorityGet, Set => AuthoritySet });
 simple_group!(CapabilityCommand { Withdraw => CapabilityWithdraw });
 #[derive(Subcommand, Debug)]
 pub enum ConsentCommand {
+    /// Start consent anew without standing allowances. Read the proposed rules,
+    /// then repeat with the displayed code to sign them.
+    Reset {
+        #[arg(long)]
+        code: Option<String>,
+    },
     /// Show what this agent accepts, and approve it for another 90 days with the printed code.
     Review {
         #[arg(long)]
@@ -1160,7 +1169,7 @@ impl From<WidenTo> for rtk_proto::DerivativeValue {
 impl ConsentCommand {
     fn operation(&self) -> OperationId {
         match self {
-            Self::Review { .. } => OperationId::ConsentReplace,
+            Self::Review { .. } | Self::Reset { .. } => OperationId::ConsentReplace,
             Self::Block { .. } => OperationId::ConsentNarrow,
             Self::Widen { .. } | Self::AllowPull { .. } => OperationId::ConsentLoosen,
             Self::Operation(command) => command.request().0,
@@ -1169,7 +1178,7 @@ impl ConsentCommand {
 }
 simple_group!(ConsentOperation { BrokerFilter => ConsentBrokerFilter, List ("ls") => ConsentList, Narrow => ConsentNarrow, Loosen => ConsentLoosen, Replace => ConsentReplace, Publish => ConsentPublish, BridgeOptIn => ConsentBridgeOptIn, Withdraw => ConsentWithdraw, Answer => ConsentAnswer, DerivativeRelax => ConsentDerivativeRelax, PublishDerivatives => DerivativeConsentPublish });
 simple_group!(ControllerCommand { Get => ControllerGet, Change => ControllerChange, Veto => ControllerVeto, Revert => ControllerRevert, Object => IdentityVeto });
-simple_group!(StateCommand { Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
+simple_group!(StateCommand { List => StateList, Read => StateRead, Write => StateWrite, Writers => StateWriters, History => StateHistory, Watch => StateWatch });
 simple_group!(WebhookCommand { Register => WebhookRegister, Get => WebhookGet, List => WebhookList, Remove => WebhookRemove, Challenge => WebhookVerify, Verify => WebhookVerify, Rotate => WebhookRotate, Redrive => WebhookRedrive });
 simple_group!(ClaimCommand { Renew => ClaimRenew, Release => ClaimRelease });
 #[derive(Subcommand, Debug)]
@@ -2105,7 +2114,13 @@ fn explain_target(kind: &str, id: &str) -> Result<ExplainTarget, SurfaceError> {
         "webhook" => Ok(ExplainTarget::Webhook(parse_id(id)?)),
         "bridge" => Ok(ExplainTarget::Bridge(parse_id(id)?)),
         "notify" => Ok(ExplainTarget::Notify(parse_id(id)?)),
-        "secret" => Ok(ExplainTarget::Secret(parse_id(id)?)),
+        "secret" => match id.split_once('@') {
+            Some((handle, cursor)) => Ok(ExplainTarget::SecretLedger {
+                handle: parse_id(handle)?,
+                after: cursor.parse().map_err(|_| SurfaceError::Malformed)?,
+            }),
+            None => Ok(ExplainTarget::Secret(parse_id(id)?)),
+        },
         "locator" => Ok(ExplainTarget::Locator(parse_value(id)?)),
         "join-request" => Ok(ExplainTarget::JoinRequest(parse_id(id)?)),
         "consent" => Ok(ExplainTarget::Consent(parse_id(id)?)),
@@ -3567,6 +3582,10 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Authority { command } => generic(operation, command.request().1).map(Some),
         Command::Capability { command } => generic(operation, command.request().1).map(Some),
         Command::Consent { command } => match command {
+            ConsentCommand::Reset { code } => Ok(Some(consent_step(
+                operation,
+                rtkd_core::consent::Step::Reset { code },
+            ))),
             ConsentCommand::Review { code } => Ok(Some(consent_step(
                 operation,
                 rtkd_core::consent::Step::Review { code },
@@ -3698,6 +3717,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Report { args, command } => {
             generic(operation, command.as_ref().map_or(&args, |c| c.request().1)).map(Some)
         }
+        Command::Doctor(args) => generic(OperationId::DaemonStatus, &args).map(Some),
         Command::Daemon { command } => match command {
             DaemonCommand::Run => return Ok(None),
             DaemonCommand::Start(a) => daemon_invocation(OperationId::DaemonStart, &a),
@@ -3884,6 +3904,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Report { command, .. } => command
             .as_ref()
             .map_or(OperationId::Report, |c| c.request().0),
+        Command::Doctor(_) => OperationId::DaemonStatus,
         Command::Daemon { command } => match command {
             DaemonCommand::Run | DaemonCommand::Start(_) => OperationId::DaemonStart,
             DaemonCommand::Stop(_) => OperationId::DaemonStop,
@@ -4093,7 +4114,7 @@ fn rehearse(args: &RehearseArgs, json_mode: bool) -> i32 {
         Some(value) => {
             emit_line(render(&value, json_mode));
             // Keep stdout a single schema-checked response for JSON consumers.
-            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. See rtk-e2e for separate process tests.";
+            let scope = "This result covers only the selected catalogue checks. The catalogue samples five SQLite fault schedules per seed. It omits the full takeover and restore matrix, PostgreSQL, live federation, native platform launches, R0/R1/R2 journeys through shipped services and confirmation through a pseudo-terminal. Separate runtime trace tests sample sequencing, claims, ledger reservations, burn, wake, private consent, claim authorization, cost bounds, register resolution, retries and activation recovery. H-LNK-7 checks bridge expiry. Coverage excludes controller objection windows, secret use policy, secret spend registers, reconciliation and remaining authorization, adapter and bridge transitions. See rtk-e2e for separate process tests.";
             if json_mode {
                 eprintln!("{scope}");
             } else {
@@ -4249,6 +4270,14 @@ async fn warn_expiring(client: &SurfaceClient) {
 fn emit_line(value: impl AsRef<str>) {
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{}", value.as_ref());
+}
+
+fn malformed_arguments(operation: OperationId, bytes: &[u8]) -> String {
+    let help = expected_arguments(operation);
+    match operation.spec().invalid_argument_path(bytes) {
+        Some(path) => format!("Check the argument at {path:?} (JSON Pointer). {help}"),
+        None => help,
+    }
 }
 
 /// What `--args` of an operation takes, for somebody whose arguments the daemon refused.
@@ -4496,7 +4525,15 @@ fn apply_ingest_answer(
 ) -> Result<(), SurfaceError> {
     match answer {
         IngestAnswer::Refused(outcome) => {
-            *value = reported(operation, outcome, Some("custodian ingestion"));
+            let message = match outcome {
+                Outcome::BoundViolated {
+                    parameter: rtk_types::Param::QL,
+                } => {
+                    "The value is too weak for the requested q_l or its existing ceiling is lower. Choose a stronger value or lower q_l."
+                }
+                _ => "custodian ingestion",
+            };
+            *value = reported(operation, outcome, Some(message));
         }
         IngestAnswer::Restored { custodian } => {
             let result = value
@@ -5215,7 +5252,7 @@ where
         if let Err(error) = result {
             let error = crate::session::unanswered(&client, &mut lease, error).await;
             let reason = match error {
-                SurfaceError::Malformed => expected_arguments(operation),
+                SurfaceError::Malformed => malformed_arguments(operation, &invocation.arguments),
                 _ => error.to_string(),
             };
             let value = reported(operation, error.outcome(), Some(&reason));
@@ -5341,7 +5378,9 @@ where
                     format!("The paste was not confirmed in time. {PASTE_UNFINISHED}")
                 }
                 _ if paste => format!("{error}. {PASTE_UNFINISHED}"),
-                (SurfaceError::Malformed, _) => expected_arguments(operation),
+                (SurfaceError::Malformed, _) => {
+                    malformed_arguments(operation, &invocation.arguments)
+                }
                 (SurfaceError::DaemonDied, _) => error.to_string(),
                 (_, OperationId::Up) => format!(
                     "{error}. The installation is not finished: `rtk up` goes on where it stopped"
@@ -5878,6 +5917,15 @@ mod tests {
     }
 
     #[test]
+    fn explain_secret_continues_at_the_requested_sequence() {
+        let id = rtk_types::SecretHandleId::from_bytes([8; 16]);
+        assert!(
+            matches!(explain_target("secret",&format!("{id}@17")).unwrap(), ExplainTarget::SecretLedger {handle,after:17} if handle==id)
+        );
+        assert!(explain_target("secret", &format!("{id}@-1")).is_err());
+    }
+
+    #[test]
     fn typed_explain_supports_bound_and_link() {
         let bound = explain_invocation(&ExplainArgs {
             target: Some("bound".to_owned()),
@@ -5992,6 +6040,15 @@ mod tests {
         .unwrap();
         assert_eq!(value["reply"]["outcome"], "policy-denied");
         assert_eq!(response_exit_code(&value), 3);
+        apply_ingest_answer(
+            OperationId::SecretPut,
+            &mut value,
+            IngestAnswer::Refused(Outcome::BoundViolated {
+                parameter: rtk_types::Param::QL,
+            }),
+        )
+        .unwrap();
+        assert!(value.to_string().contains("too weak"));
     }
 
     #[test]

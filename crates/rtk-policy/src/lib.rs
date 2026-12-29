@@ -46,7 +46,8 @@ pub use consent::{
     evaluate_derivative_export, evaluate_derivative_export_kind, evaluate_private_consent,
     evaluate_published_consent, evaluate_within_space_derivative, loosenings, merge_narrowings,
     org_role, reference_agent_manifest, renew_allow_rule, restrictions_of, revert_consent_to_floor,
-    ruled_consent, validate_agent_bridge_opt_in, validate_narrowing, withdraws,
+    rule_live as consent_rule_live, ruled_consent, validate_agent_bridge_opt_in,
+    validate_narrowing, withdraws,
 };
 pub use enforcement::{
     Assurance, EnforcementMapRow, EnforcementReport, EnforcementStatus, SENDER_PRIVACY_STATEMENT,
@@ -64,7 +65,7 @@ pub use roles::{
     InFlightAuthority, MAX_ROLE_REASON, ReplacementAuthority, RoleChangeEffect, RoleEditKind,
     RoleEditRecord, RoleState, apply_role_edit_verified, replace_authority, role_edit_record,
 };
-pub use statement::{files_after_burn, render_key, render_statement};
+pub use statement::{files_after_burn, render_key, render_statement, render_statement_body};
 pub use templates::{
     ControllerProfile, ORG_TEMPLATE, RELEASE_TEMPLATE, SpaceTemplate, TemplateDocument,
     TemplateFloor, TemplatePolicy, TemplatePreview, TemplatePublisher, validate_template_floor,

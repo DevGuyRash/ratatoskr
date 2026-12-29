@@ -112,6 +112,7 @@ fn private_space(creator: &Identity) -> SpaceCreate {
         space: SpaceId::from_bytes(random16()),
         epoch: 0,
         policy: rtk_broker::SpacePolicy::new_private(creator.principal),
+        retention: None,
     }
 }
 

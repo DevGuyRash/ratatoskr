@@ -252,3 +252,18 @@ async fn a_pending_import_is_not_an_activated_secret() {
     )
     .await;
 }
+
+/// The terminal needs the bound even when a successful revoke has only
+/// a journal position, or a handle is encoded for an agent (§7.11).
+#[test]
+fn secret_state_and_revoke_show_the_limit_of_the_servers_word() {
+    for op in ["secret.get", "secret.list", "secret.revoke"] {
+        let value = serde_json::json!({"operation":op,"reply":{"status":"completed","result":{"generation":1,"seq":2}}});
+        let shown = rtk_cli::render(&value, false);
+        assert!(shown.contains("72 hours") && shown.contains("until expiry"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&rtk_cli::render(&value, true)).unwrap(),
+            value
+        );
+    }
+}

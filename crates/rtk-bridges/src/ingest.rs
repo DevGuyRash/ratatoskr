@@ -560,7 +560,9 @@ impl Ingest {
         blobs: &B,
     ) -> Result<rtk_sdk::OutboxId> {
         let registration =
-            crate::registration::Registration::open(self.store.clone(), self.registration).await?;
+            crate::registration::Registration::open(self.store.clone(), self.registration)
+                .await?
+                .for_endpoint(endpoint);
         let _admit = registration.admit_ingest(now).await?;
         if self
             .store
@@ -697,7 +699,9 @@ impl Ingest {
         now: Timestamp,
     ) -> Result<rtk_sdk::OutboxId> {
         let registration =
-            crate::registration::Registration::open(self.store.clone(), self.registration).await?;
+            crate::registration::Registration::open(self.store.clone(), self.registration)
+                .await?
+                .for_endpoint(endpoint);
         let _admit = registration.admit_ingest(now).await?;
         if self
             .store
@@ -1337,7 +1341,9 @@ impl Ingest {
             return Err(Outcome::PolicyDenied.into());
         }
         let registration =
-            crate::registration::Registration::open(self.store.clone(), self.registration).await?;
+            crate::registration::Registration::open(self.store.clone(), self.registration)
+                .await?
+                .for_endpoint(endpoint);
         if event.namespace != registration.config().namespace {
             return Err(Outcome::TargetMismatch.into());
         }

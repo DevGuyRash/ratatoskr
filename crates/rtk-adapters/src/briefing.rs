@@ -21,7 +21,7 @@ pub const RUN_LIMIT: usize = 64 * 1024;
 /// 10,000 characters with a preview, and Codex limits it to about 2,500 tokens.
 pub const HOOK_LIMIT: usize = 8 * 1024;
 /// Room kept for the titles of the parts and for the counts of what is left out.
-const FRAME: usize = 768;
+const FRAME: usize = 1100;
 /// What every line of somebody else's text begins with.
 const QUOTE: &str = "  | ";
 
@@ -423,6 +423,19 @@ impl Briefing {
 
     /// Include notices beyond the endpoint's assembly limit in the section's omission count.
     pub fn render_with_more_notices(&self, limit: usize, more_notices: usize) -> Rendered {
+        self.render_with_omissions(limit, 0, more_notices, 0, 0, 0)
+    }
+
+    /// Combine assembly omissions with items that exceed the final byte budget.
+    pub fn render_with_omissions(
+        &self,
+        limit: usize,
+        requests: usize,
+        more_notices: usize,
+        registers: usize,
+        handles: usize,
+        omitted_constraints: usize,
+    ) -> Rendered {
         // A long text leaves room for the ones after it.
         let share = limit / 5;
         let mut page = Page {
@@ -451,6 +464,7 @@ impl Briefing {
             "more; `rtk request constraints-get` lists those of a request",
         );
 
+        page.count(omitted_constraints, "inherited restrictions on omitted requests (counted per request); rtk request constraints-get");
         let mut shown = Vec::new();
         let mut named = Vec::new();
         let mut unlisted = self.more_unread;
@@ -487,18 +501,38 @@ impl Briefing {
             .iter()
             .map(SecretHandleInfo::item)
             .collect();
-        for (title, items, extra) in [
-            ("Open requests:\n", &self.open_requests, 0),
-            ("Active notices:\n", &self.active_notices, more_notices),
-            ("Followed registers:\n", &self.followed_registers, 0),
-            ("Secret handles:\n", &secrets, 0),
+        for (title, items, extra, route) in [
+            (
+                "Open requests:\n",
+                &self.open_requests,
+                requests,
+                "more, not shown for length; page rtk inbox for content.request and message.space, then rtk request constraints-get before acting",
+            ),
+            (
+                "Active notices:\n",
+                &self.active_notices,
+                more_notices,
+                "more, not shown for length; rtk notice list",
+            ),
+            (
+                "Followed registers:\n",
+                &self.followed_registers,
+                registers,
+                "more, not shown for length; page rtk state list for space and register, then rtk state read",
+            ),
+            (
+                "Secret handles:\n",
+                &secrets,
+                handles,
+                "more, not shown for length; rtk secret list",
+            ),
         ] {
             page.text.push_str(title);
             let omitted = items
                 .iter()
                 .filter(|item| !page.add(&item.render(share), 0))
                 .count();
-            page.count(omitted.saturating_add(extra), "more, not shown for length");
+            page.count(omitted.saturating_add(extra), route);
             if title.starts_with("Open requests") {
                 page.count(
                     self.unreadable_requests,

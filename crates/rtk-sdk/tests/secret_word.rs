@@ -431,3 +431,51 @@ async fn an_end_from_another_device_of_the_creator_wins_over_the_makers_word() {
         client.close().await;
     }
 }
+
+/// §7.11. The server still signs a fresh, empty feed for the same person's
+/// other device. It cannot renew the word of the device that made the gift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_makers_other_device_also_waits_after_three_days_of_silence() {
+    let world = World::start();
+    let owner = Member::enroll(&world.pki, 7450, PrincipalKind::Human).await;
+    let mut maker = Member::enroll(&world.pki, 7451, PrincipalKind::Human).await;
+    let phone = maker.link_device(&world.pki, 7452).await;
+    introduce(&owner, &maker).await;
+    introduce(&owner, &phone).await;
+    let owners = world.client(&owner).await;
+    let makers = world.client(&maker).await;
+    let phones = world.client(&phone).await;
+    let space = world
+        .team((&owner, &owners), &[(&maker, &makers), (&phone, &phones)])
+        .await;
+    let gift = world
+        .given((&maker, &makers), space, 1, (&phone, &phones))
+        .await;
+    for client in [owners, makers, phones] {
+        client.close().await;
+    }
+    world.clock.advance(DurationMs::from_hours(72));
+    let phones = world.client(&phone).await;
+    phones.refresh_use_authority().await.unwrap();
+    assert!(stands(&phone, gift).await);
+    phones.close().await;
+    world.clock.advance(DurationMs::from_millis(1));
+    let phones = world.client(&phone).await;
+    phones.refresh_use_authority().await.unwrap();
+    assert_eq!(standing(&phone, gift).await, SecretStanding::Unknown);
+    assert!(phone.endpoint.require_secret_standing(gift).await.is_err());
+    let makers = world.client(&maker).await;
+    makers.refresh_use_authority().await.unwrap();
+    assert!(stands(&maker, gift).await);
+    assert_eq!(vouched((&maker, &makers)).await, 1);
+    read(
+        (&phone, &phones),
+        world.last_word(&maker, space).await,
+        space,
+    )
+    .await;
+    goes_on(&phone, gift).await;
+    for client in [makers, phones] {
+        client.close().await;
+    }
+}
