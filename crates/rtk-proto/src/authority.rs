@@ -322,7 +322,9 @@ impl AuthorityEvent {
         match self {
             AuthorityEvent::RequestForceClose { .. } => AuthorityCategory::RequestForceClose,
             AuthorityEvent::Revocation { .. } => AuthorityCategory::Revocation,
-            AuthorityEvent::RoleDowngrade { .. } | AuthorityEvent::SealedAuthority { .. } => AuthorityCategory::RoleDowngrade,
+            AuthorityEvent::RoleDowngrade { .. } | AuthorityEvent::SealedAuthority { .. } => {
+                AuthorityCategory::RoleDowngrade
+            }
             AuthorityEvent::ControllerSetChange(_)
             | AuthorityEvent::ControllerVeto(_)
             | AuthorityEvent::IdentityRecord { .. } => AuthorityCategory::ControllerSet,

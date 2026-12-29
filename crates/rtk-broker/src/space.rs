@@ -2539,7 +2539,10 @@ where
                         principals.extend(header.wake_targets.intersection(&members).copied());
                     }
                     if let Some(change) = header.claimed_state_change
-                        && !matches!(change, StateChange::CloseSpace | StateChange::AuthorityChange)
+                        && !matches!(
+                            change,
+                            StateChange::CloseSpace | StateChange::AuthorityChange
+                        )
                     {
                         let request = header.subject_request();
                         let record: ClaimRecord = tx
@@ -2744,10 +2747,12 @@ where
         }
         let closing = header.claimed_state_change == Some(StateChange::CloseSpace);
         let authority_change = header.claimed_state_change == Some(StateChange::AuthorityChange);
-        if authority_change && (header.op_class != OpClass::Control
-            || header.wake_requested != WakeLevel::None
-            || !header.wake_targets.is_empty()
-            || header.retention_class.ceiling().is_some()) {
+        if authority_change
+            && (header.op_class != OpClass::Control
+                || header.wake_requested != WakeLevel::None
+                || !header.wake_targets.is_empty()
+                || header.retention_class.ceiling().is_some())
+        {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
         if header.kind != Kind::Reaction
@@ -2814,7 +2819,9 @@ where
         // A proxy is a member with send in its own right. Its signed endorsement of
         // the delegate's Biscuit restricts that right, even on a delayed or relayed send.
         // Do this after dedup, at the same fenced time as the other acceptance checks.
-        if header.kind == Kind::Text && let Some(proof) = header.capability_ref.clone() {
+        if header.kind == Kind::Text
+            && let Some(proof) = header.capability_ref.clone()
+        {
             let operation = rtk_policy::OperationRequest {
                 space: Some(self.space),
                 thread: Some(header.thread),
@@ -2826,16 +2833,26 @@ where
                 let denied = || BrokerError::refused(Outcome::PolicyDenied);
                 let (root, holder, capability): crate::wire::ProxySend =
                     rtk_codec::from_slice(&proof.0).map_err(|_| denied())?;
-                let token = rtk_policy::CapabilityToken::from_bytes(capability.0).map_err(|_| denied())?;
+                let token =
+                    rtk_policy::CapabilityToken::from_bytes(capability.0).map_err(|_| denied())?;
                 let verified = rtk_policy::verify_capability(
-                    &crate::policy::registry(), &token, root, now, &operation, &audience,
-                    holder, &[], now,
-                ).map_err(|_| denied())?;
+                    &crate::policy::registry(),
+                    &token,
+                    root,
+                    now,
+                    &operation,
+                    &audience,
+                    holder,
+                    &[],
+                    now,
+                )
+                .map_err(|_| denied())?;
                 if verified.issued_at > now || verified.expires <= now {
                     return Err(denied());
                 }
                 Ok(())
-            }).await?;
+            })
+            .await?;
         }
         if let Some(claim) = &header.budget_claim {
             authorize(
@@ -2871,8 +2888,10 @@ where
             closed_external,
         } = if let Some(change) = header.claimed_state_change
             && !closing
-            && !matches!(change, StateChange::RaiseRetentionFloor(_) | StateChange::AuthorityChange)
-        {
+            && !matches!(
+                change,
+                StateChange::RaiseRetentionFloor(_) | StateChange::AuthorityChange
+            ) {
             self.apply_claim(&mut txn, &caller, &header, change, now, &enrollment)
                 .await?
         } else {

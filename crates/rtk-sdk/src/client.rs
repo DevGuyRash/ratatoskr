@@ -1946,8 +1946,11 @@ async fn run_session<T: FrameTransport>(
     if rotated {
         endpoint.switch_device_key().await?;
     }
-    *endpoint.inner.session_key.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Arc::downgrade(&session.key);
+    *endpoint
+        .inner
+        .session_key
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&session.key);
     // Whatever was acknowledged or claimed between two sessions was not announced here.
     endpoint
         .run(|ctx| {

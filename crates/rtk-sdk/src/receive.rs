@@ -927,7 +927,8 @@ pub(crate) fn operation_authority_constraints(
         holder.to_bytes(),
         &revoked,
         revocation_as_of,
-    ).map_err(|error| error.outcome())?;
+    )
+    .map_err(|error| error.outcome())?;
     crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let rules = record.policy.rules(sender.principal).unwrap_or_default();

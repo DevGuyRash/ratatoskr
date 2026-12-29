@@ -2721,14 +2721,18 @@ async fn sequence<T>(
 /// The home broker authenticates the presenting session, including before a
 /// forward. A peer's internal session stands for that home, not the end device.
 async fn presenting_session<P, J>(
-    shared: &Shared<P,J>,
+    shared: &Shared<P, J>,
     session: &Session,
     header: &rtk_proto::PublicHeader,
 ) -> BrokerResult<()> {
     if session.origin.is_some() || header.kind != rtk_types::Kind::Request {
         return Ok(());
     }
-    let Some(reference) = header.capability_ref.as_ref().filter(|r| r.has_presentation()) else {
+    let Some(reference) = header
+        .capability_ref
+        .as_ref()
+        .filter(|r| r.has_presentation())
+    else {
         return Ok(());
     };
     let reference = reference.clone();
@@ -2740,7 +2744,8 @@ async fn presenting_session<P, J>(
         } else {
             Err(BrokerError::refused(Outcome::PolicyDenied))
         }
-    }).await
+    })
+    .await
 }
 
 /// A guest must never block its space actor. Other subscriptions may
@@ -2763,8 +2768,14 @@ where
         // A reply can have been lost before reconnecting. A fresh session may
         // recover an identical acceptance, but the preview never commits a send.
         return sequence(session, retry, space, |reply| Command::Send {
-            caller, message, parent, decision: None, reply,
-        }).await?.ok_or(error);
+            caller,
+            message,
+            parent,
+            decision: None,
+            reply,
+        })
+        .await?
+        .ok_or(error);
     }
     let _evaluation;
     let decision = if let Some(policy) = shared.metadata.as_ref().filter(|p| p.covers(header.space))

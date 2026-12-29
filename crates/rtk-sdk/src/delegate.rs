@@ -965,13 +965,17 @@ pub(crate) fn recheck_queued(
         // The entry was queued with the capability its attribution was recorded for: a record
         // that has the one and not the other was damaged in storage, and is not a refusal of the
         // entry's authority.
-        &presented(ctx, record, &entry.meta.kind,
-        entry
-            .meta
-            .capability_ref
-            .as_ref()
-            .ok_or_else(|| crate::store::corrupt("queued delegate entry"))?,
-            a.holder)?,
+        &presented(
+            ctx,
+            record,
+            &entry.meta.kind,
+            entry
+                .meta
+                .capability_ref
+                .as_ref()
+                .ok_or_else(|| crate::store::corrupt("queued delegate entry"))?,
+            a.holder,
+        )?,
         a.holder,
         Boundary::ToolCall,
         true,

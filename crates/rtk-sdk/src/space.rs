@@ -2387,7 +2387,10 @@ impl Endpoint {
             let record = load(ctx.tx, space)?;
             let rights = ctx.inner.registry.resolve(&operation).required_rights;
             let session = ctx.inner.live_key();
-            let holder = session.as_ref().map_or_else(|| ctx.inner.keys().verifying_key(), |key| key.verifying_key());
+            let holder = session.as_ref().map_or_else(
+                || ctx.inner.keys().verifying_key(),
+                |key| key.verifying_key(),
+            );
             let token = own_capability_for(ctx, &record, holder, rights, lifetime)?;
             match session {
                 Some(key) => Ok(token.present(ctx.inner.device, &key)?),
@@ -2405,12 +2408,21 @@ pub(crate) fn own_capability(
     rights: BTreeSet<Right>,
     lifetime: DurationMs,
 ) -> Result<rtk_proto::CapabilityRef> {
-    own_capability_for(ctx, record, ctx.inner.keys().verifying_key(), rights, lifetime)
+    own_capability_for(
+        ctx,
+        record,
+        ctx.inner.keys().verifying_key(),
+        rights,
+        lifetime,
+    )
 }
 
 fn own_capability_for(
-    ctx: &mut Ctx<'_>, record: &SpaceRecord, holder: rtk_crypto::VerifyingKey,
-    rights: BTreeSet<Right>, lifetime: DurationMs,
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    holder: rtk_crypto::VerifyingKey,
+    rights: BTreeSet<Right>,
+    lifetime: DurationMs,
 ) -> Result<rtk_proto::CapabilityRef> {
     let principal = ctx.principal()?;
     for right in &rights {

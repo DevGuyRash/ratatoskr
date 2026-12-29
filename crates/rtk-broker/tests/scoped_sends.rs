@@ -1,5 +1,6 @@
 //! PRD §12.3. The member proxy has space-wide send. The broker must still check the
 //! delegate's narrower capability at acceptance, including time spent waiting in an outbox.
+#![cfg(feature = "postgres")]
 mod common;
 use common::*;
 use rtk_policy::{CapabilityClaims, CapabilityIssuer, OperationRegistry, Right};

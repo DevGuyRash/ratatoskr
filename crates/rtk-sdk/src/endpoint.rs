@@ -202,7 +202,10 @@ impl Inner {
     }
 
     pub(crate) fn live_key(&self) -> Option<Arc<rtk_crypto::SigningKey>> {
-        self.session_key.lock().unwrap_or_else(PoisonError::into_inner).upgrade()
+        self.session_key
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
     }
 
     /// The device keys in use now.

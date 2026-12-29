@@ -185,12 +185,14 @@ pub(crate) async fn apply(
     tx.put_sequenced(Registers, space_state_key(), state)
         .await?;
     if let Some(closed) = send.closed {
-        tx.put_sequenced(Registers, key(), store_encode(&closed)?).await?;
+        tx.put_sequenced(Registers, key(), store_encode(&closed)?)
+            .await?;
         tx.put_sequenced(
             Registers,
             crate::retention_policy::deadline_key(),
             store_encode(&Some(closed.at))?,
-        ).await?;
+        )
+        .await?;
     }
     tx.put_sequenced(
         Registers,

@@ -77,7 +77,10 @@ pub(crate) fn request_token(
     capability: &rtk_proto::CapabilityRef,
     device: DeviceId,
 ) -> Result<(Option<VerifyingKey>, CapabilityToken)> {
-    let (holder, bytes) = match capability.presentation(device).map_err(|_| Outcome::PolicyDenied)? {
+    let (holder, bytes) = match capability
+        .presentation(device)
+        .map_err(|_| Outcome::PolicyDenied)?
+    {
         Some((key, token)) => (Some(key), token.0),
         None => (None, capability.0.clone()),
     };

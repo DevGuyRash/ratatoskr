@@ -473,7 +473,8 @@ async fn a_tool_whose_clock_goes_wrong_after_a_use_ends_as_what_it_did_last() {
 async fn revoking_a_device_stops_use_of_its_existing_envelope() {
     let canary = Canary::generate(&mut rand_core::OsRng);
     let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &canary).await;
-    let mut laptop = Daemon::resume_binary_with_failpoints(laptop_state(&desk), desk.binary.clone(), None).await;
+    let mut laptop =
+        Daemon::resume_binary_with_failpoints(laptop_state(&desk), desk.binary.clone(), None).await;
     joins(&desk, &mut laptop).await;
     let up = ["up", "--broker", &desk.remote];
     let device = own_devices::done(&laptop, &up).await["device"].clone();
@@ -500,7 +501,11 @@ async fn revoking_a_device_stops_use_of_its_existing_envelope() {
         let denied = uses(&laptop, handle, &origin).await;
         assert!(denied["outcome"].is_string(), "{denied}");
         assert_ne!(denied["result"]["exit"], 0, "{denied}");
-        assert_eq!(desk.api.authorized(), 1, "no authorized call after device removal");
+        assert_eq!(
+            desk.api.authorized(),
+            1,
+            "no authorized call after device removal"
+        );
     }
     drop(laptop);
     desk.stop().await;

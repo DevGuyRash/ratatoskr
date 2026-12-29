@@ -308,7 +308,10 @@ struct Presentation {
 
 impl Statement for Presentation {
     fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new("ratatoskr.request.presentation/1", rtk_crypto::KeyClass::Session)
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.request.presentation/1",
+            rtk_crypto::KeyClass::Session,
+        )
     }
 }
 
@@ -317,8 +320,19 @@ impl CapabilityRef {
     // device credentials distinct from an explicitly session-bound presentation.
     const PRESENTATION: &[u8] = b"\0session/1";
 
-    pub fn present(self, device: DeviceId, key: &rtk_crypto::SigningKey) -> Result<Self, ProtoError> {
-        let proof = Signed::sign(Presentation {device, key:key.verifying_key(), token:self}, key)?;
+    pub fn present(
+        self,
+        device: DeviceId,
+        key: &rtk_crypto::SigningKey,
+    ) -> Result<Self, ProtoError> {
+        let proof = Signed::sign(
+            Presentation {
+                device,
+                key: key.verifying_key(),
+                token: self,
+            },
+            key,
+        )?;
         let mut bytes = Self::PRESENTATION.to_vec();
         bytes.extend(rtk_codec::to_vec(&proof)?);
         Ok(Self(bytes))
@@ -326,7 +340,10 @@ impl CapabilityRef {
 
     /// The authenticated holder and token. A malformed proof never falls back to
     /// the device key. The broker also compares the key with its actual session.
-    pub fn presentation(&self, device: DeviceId) -> Result<Option<(rtk_crypto::VerifyingKey, Self)>, ProtoError> {
+    pub fn presentation(
+        &self,
+        device: DeviceId,
+    ) -> Result<Option<(rtk_crypto::VerifyingKey, Self)>, ProtoError> {
         let Some(bytes) = self.0.strip_prefix(Self::PRESENTATION) else {
             return Ok(None);
         };

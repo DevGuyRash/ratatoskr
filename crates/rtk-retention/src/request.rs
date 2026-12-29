@@ -128,7 +128,9 @@ impl RequestParties {
                 self.requester.1 == author.principal
             }
             StateChange::Dispute => true,
-            StateChange::CloseSpace | StateChange::AuthorityChange | StateChange::RaiseRetentionFloor(_) => false,
+            StateChange::CloseSpace
+            | StateChange::AuthorityChange
+            | StateChange::RaiseRetentionFloor(_) => false,
         }
     }
 }

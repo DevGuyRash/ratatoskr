@@ -63,9 +63,16 @@ pub(super) fn run(
     let editor = SigningKey::generate(rng, KeyClass::Controller);
     let role = |version, rights| {
         rtk_policy::RoleDocument::unsigned(
-            "writer", version, rights, BTreeSet::new(), Some(space()), Generation(1),
-            Some(p(3)), "change posting rights",
-        )?.sign(&editor)
+            "writer",
+            version,
+            rights,
+            BTreeSet::new(),
+            Some(space()),
+            Generation(1),
+            Some(p(3)),
+            "change posting rights",
+        )?
+        .sign(&editor)
     };
     let initial = role(1, [Right::new("send")?].into())?;
     let tightened = role(2, BTreeSet::new())?;
@@ -77,12 +84,19 @@ pub(super) fn run(
         for edit in [edit_first, !edit_first] {
             if edit {
                 let change = rtk_policy::apply_role_edit_verified(
-                    &current, tightened.clone(), p(3), &editors, &editor.verifying_key(),
-                    "change posting rights", now,
+                    &current,
+                    tightened.clone(),
+                    p(3),
+                    &editors,
+                    &editor.verifying_key(),
+                    "change posting rights",
+                    now,
                 )?;
                 passed &= change.tightens_existing;
                 current = change.role;
-                restrictions.denied_rights.extend(change.tightening_denied_rights);
+                restrictions
+                    .denied_rights
+                    .extend(change.tightening_denied_rights);
             } else {
                 for token in [None, Some(&snapshot)] {
                     let decision = effective_authority(&AuthorityInput {
@@ -95,11 +109,14 @@ pub(super) fn run(
                 }
             }
         }
-        race.push(check(if edit_first {
-            "role tightening before dispatch stops queued work"
-        } else {
-            "dispatch before role tightening uses the earlier version"
-        }, passed));
+        race.push(check(
+            if edit_first {
+                "role tightening before dispatch stops queued work"
+            } else {
+                "dispatch before role tightening uses the earlier version"
+            },
+            passed,
+        ));
     }
     race.push(check(
         "revocation feed invalidates a previously admitted token",

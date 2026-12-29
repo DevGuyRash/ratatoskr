@@ -514,7 +514,9 @@ fn evaluate_in(
             ctx.now,
             &operation,
             &format!("space:{}", space.to_bare_string()),
-            session.unwrap_or_else(|| ctx.inner.keys().verifying_key()).to_bytes(),
+            session
+                .unwrap_or_else(|| ctx.inner.keys().verifying_key())
+                .to_bytes(),
             &marks.revoked.iter().cloned().collect::<Vec<_>>(),
             marks
                 .revocation

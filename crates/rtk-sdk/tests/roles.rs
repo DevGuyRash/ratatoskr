@@ -1031,11 +1031,18 @@ async fn a_roles_restrictions_bind_its_holders_and_what_they_issue() {
     let mut trainee = write("trainee", 0, &["call:join"], &[t.alice.principal]);
     trainee.constraints = BTreeSet::from([rtk_policy::Constraint::NoExternalEffects]);
     t.role(RoleMutation::Create, trainee.clone()).await;
-    let denied = t.bob.endpoint.dispatch(queued).await.err().expect("role tightened");
+    let denied = t
+        .bob
+        .endpoint
+        .dispatch(queued)
+        .await
+        .err()
+        .expect("role tightened");
     assert_eq!(denied.outcome(), Outcome::PolicyDenied);
     eventually(&t.alice.endpoint, || async {
         t.alice.endpoint.denial(queued).await.unwrap() == Some(Outcome::PolicyDenied)
-    }).await;
+    })
+    .await;
     let held = t
         .bob
         .endpoint
@@ -1542,13 +1549,26 @@ async fn an_online_request_capability_stops_at_the_session_that_minted_it() {
     let alice = &world.alice.endpoint;
     let thread = alice.space_info(space).await.unwrap().main_thread;
     let lifetime = DurationMs::from_mins(5);
-    let cap = alice.request_capability(space, "send".into(), lifetime).await.unwrap();
+    let cap = alice
+        .request_capability(space, "send".into(), lifetime)
+        .await
+        .unwrap();
     let submit = async |capability| {
-        let (id,_) = alice.request(RequestSpec {
-            space, thread, capability, op:"send".into(), args:Vec::new(),
-            deadline: alice.now().saturating_add(lifetime),
-            parent:None, audience: Audience::ThreadSubscribers, wake:WakeLevel::None, wake_targets:Default::default(),
-        }).await.unwrap();
+        let (id, _) = alice
+            .request(RequestSpec {
+                space,
+                thread,
+                capability,
+                op: "send".into(),
+                args: Vec::new(),
+                deadline: alice.now().saturating_add(lifetime),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::None,
+                wake_targets: Default::default(),
+            })
+            .await
+            .unwrap();
         world.client.wait_accepted(id, WAIT).await?;
         alice.sent_ref(id).await
     };
@@ -1560,12 +1580,19 @@ async fn an_online_request_capability_stops_at_the_session_that_minted_it() {
     };
     world.client.reconnect();
     tokio::time::timeout(WAIT, status.wait_for(|state| matches!(state, rtk_sdk::ClientStatus::Connected {session} if *session != previous))).await.unwrap().unwrap();
-    assert_eq!(submit(cap).await.unwrap_err().outcome(), Outcome::PolicyDenied);
+    assert_eq!(
+        submit(cap).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
     eventually(&bob.endpoint, || async {
         bob.endpoint.inbox_entry(accepted).await.unwrap().is_some()
-    }).await;
+    })
+    .await;
     bob.endpoint.dispatch(accepted).await.unwrap();
-    let fresh = alice.request_capability(space, "send".into(), lifetime).await.unwrap();
+    let fresh = alice
+        .request_capability(space, "send".into(), lifetime)
+        .await
+        .unwrap();
     submit(fresh).await.unwrap();
     client.close().await;
     world::shutdown(world).await;

@@ -477,7 +477,9 @@ pub(crate) fn grants_for(
         .unwrap_or_default();
     for issuance in record.policy.live_issuances(principal, ctx.now) {
         // A principal's inventory is shared. Local action and preflight must use this device.
-        if principal == ctx.principal()? && !issuance.held_by(record, ctx.inner.keys().verifying_key())? {
+        if principal == ctx.principal()?
+            && !issuance.held_by(record, ctx.inner.keys().verifying_key())?
+        {
             continue;
         }
         if issuer_permits(
