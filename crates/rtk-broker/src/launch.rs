@@ -317,7 +317,7 @@ impl BrokerConfig {
                 }
             }
             #[cfg(feature = "postgres")]
-            StoreConfig::Postgres { conninfo, ca } => {
+            StoreConfig::Postgres { conninfo, ca, .. } => {
                 let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
                 rtk_store_pg::PostgresPrimaryStore::check_layout(&pool).await?;
             }
@@ -432,9 +432,20 @@ async fn launch_stores(
             }
         }
         #[cfg(feature = "postgres")]
-        (StoreConfig::Postgres { conninfo, ca }, targets) => {
+        (
+            StoreConfig::Postgres {
+                conninfo,
+                ca,
+                spaces,
+            },
+            targets,
+        ) => {
             let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
-            let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
+            let weights = spaces
+                .iter()
+                .map(|entry| (entry.space, entry.weight))
+                .collect();
+            let primary = rtk_store_pg::PostgresPrimaryStore::with_weights(pool, weights).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
                     let [authority, evidence] = crate::object_store::serving_journals(

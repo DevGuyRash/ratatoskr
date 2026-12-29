@@ -95,3 +95,59 @@ async fn waiting_for_one_space_keeps_the_other_writer_free() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_busy_pool_serves_backlogged_spaces_in_weighted_order() {
+    use rtk_store::{PrimaryStore, SequencedTxn, SequencerLease};
+    use rtk_types::{Generation, SpaceId};
+    use std::{future::poll_fn, num::NonZeroU16, task::Poll};
+
+    let mut cluster = match rtk_testkit::PgCluster::start().await {
+        Ok(c) => c,
+        Err(skip) => return skip.report(),
+    };
+    let tls = support::TlsPools::configure(&mut cluster).await;
+    let db = cluster.create_database().await;
+    let [gate, a, b] = [1, 2, 3].map(|id| SpaceId::from_bytes([id; 16]));
+    let primary = rtk_store_pg::PostgresPrimaryStore::with_weights(
+        tls.pool(cluster.config(&db), 1),
+        [(b, NonZeroU16::new(2).unwrap())].into(),
+    )
+    .await
+    .unwrap();
+    let lease = SequencerLease::new(Generation(1), rtk_proto::BrokerId::from_bytes([5; 32]));
+    for space in [gate, a, b] {
+        primary
+            .advance_generation(space, lease.generation, lease.holder)
+            .await
+            .unwrap();
+    }
+    let held = primary.sequenced(gate, lease).await.unwrap();
+    let mut writes: Vec<_> = [a, a, a, b, b, b, b, b, b]
+        .into_iter()
+        .map(|space| (space, Box::pin(primary.sequenced(space, lease))))
+        .collect();
+    poll_fn(|cx| {
+        for (_, write) in &mut writes {
+            assert!(write.as_mut().poll(cx).is_pending());
+        }
+        Poll::Ready(())
+    })
+    .await;
+    held.commit().await.unwrap();
+    let mut order = Vec::new();
+    while !writes.is_empty() {
+        let (index, txn) = poll_fn(|cx| {
+            for (index, (_, write)) in writes.iter_mut().enumerate() {
+                if let Poll::Ready(result) = write.as_mut().poll(cx) {
+                    return Poll::Ready((index, result.unwrap()));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        order.push(writes.remove(index).0);
+        txn.commit().await.unwrap();
+    }
+    assert_eq!(order, [b, a, b, b, a, b, b, a, b]);
+}
