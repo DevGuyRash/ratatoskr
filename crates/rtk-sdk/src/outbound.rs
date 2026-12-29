@@ -51,9 +51,8 @@ impl OutboundEvent {
 
 impl crate::Endpoint {
     /// Author, accept and claim the request of one outbound effect in `carrier`, a space this
-    /// endpoint created, under this endpoint's own authority (PRD §10.6). The operation's right is
-    /// added to the carrier's broker owner role first, so no other member's space carries a
-    /// request this executor could not authorize. The request is addressed to `executor`.
+    /// endpoint created, under this endpoint's own authority (PRD §10.6). The broker receives only
+    /// header-level permissions. The operation is authorized by the sealed capability. The request is addressed to `executor`.
     #[allow(clippy::too_many_arguments)]
     pub async fn submit_outbound(
         &self,
