@@ -1599,6 +1599,16 @@ async fn handshake<T: FrameTransport>(
     let challenge: Signed<BrokerChallenge> = frame.open()?;
     let statement = challenge.verify(&endpoint.inner.trust.broker)?.clone();
     statement.check(&hello)?;
+    // The broker builds its signed store.e1 offer from primary durability.
+    // Selection alone could reflect a client-side withdrawal.
+    endpoint.inner.async_only.store(
+        !statement
+            .offer
+            .ids
+            .iter()
+            .any(|id| id.as_str() == rtk_types::capabilities::STORE_E1),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     // Check the authenticated selection before signing it or sending credentials.
     if !proof.required.is_empty()
         && let Err(error) = endpoint.require_mechanisms(proof.required.to_vec()).await

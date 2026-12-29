@@ -34,6 +34,12 @@ pub struct BrokerConsentDisclosure {
     pub rate_limit: Option<(u64, DurationMs)>,
 }
 
+pub(crate) fn disclosed(tx: &crate::store::Tx<'_>) -> Result<bool> {
+    Ok(tx
+        .get::<BrokerConsentDisclosure>(kind::SINGLETON, DISCLOSED)?
+        .is_some_and(|filter| !filter.rules.is_empty() || filter.rate_limit.is_some()))
+}
+
 impl Endpoint {
     /// The rules of the latest subset this device gave its broker, sent or about to be, with the
     /// version of that subset: what the host was told last.

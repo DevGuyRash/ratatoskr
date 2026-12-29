@@ -586,6 +586,7 @@ fn evaluate_in(
         .map_err(|_| SdkError::Outcome(Outcome::TargetUnavailable))?;
     let combinations = crate::runtime_facts::facts(
         ctx,
+        space,
         &declarations,
         &record.policy,
         &labels,

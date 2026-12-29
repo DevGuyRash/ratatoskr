@@ -3091,7 +3091,7 @@ pub(crate) fn earned_label(
         &generations,
         ctx.now,
     );
-    let facts = crate::runtime_facts::facts(ctx, &declarations, policy, &input, &inventory)?;
+    let facts = crate::runtime_facts::facts(ctx, space, &declarations, policy, &input, &inventory)?;
     let mut decision = rtk_labels::labels::evaluate(&input, ctx.now);
     rtk_labels::combinations::apply_reductions(&mut decision, &facts);
     crate::label_state::history(ctx.tx, space)?.qualify_current(

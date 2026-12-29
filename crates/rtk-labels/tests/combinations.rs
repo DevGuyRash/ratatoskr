@@ -219,7 +219,7 @@ fn every_label_reduction_is_named_and_never_raises_a_label() {
         "LR-09" => gateway_custodian: true, "LR-10" => mirror_or_relay_bridge: true,
         "LR-11" => bridged_pair: true, "LR-12" => notify_registration: true,
         "LR-13" => contained_secret_use: true, "LR-14" => host_terminated_ingest: true,
-        "LR-15" => shortener_or_broker_consent: true, "LR-16" => opaque_backup: true,
+        "LR-15" => shortener_attached: true, "LR-16" => opaque_backup: true,
         "LR-17" => speaking_visible: true, "LR-18" => embedded_sequencer_without_witnesses: true,
         "LR-19" => s2_recipient_unsupported: true, "LR-20" => one_key_controller: true,
         "LR-21" => external_role_stale: true, "LR-22" => async_replication_only: true,

@@ -587,6 +587,8 @@ The host-readable disclosure count includes enlisting a host-operated credential
 
 A definite refusal or a reconciler’s confirmation of non-delivery leaves an audit record. Neither counts as an exposure.
 
+The inventory and preflight also report conditions that weaken a guarantee. LR-13 identifies grants of contained secret use, which can reveal the secret to an agent. LR-15 distinguishes a shortener seeing clicks from a consent filter disclosed to the broker. LR-16 identifies OPAQUE backup retrieval and LR-17 visible speaking activity. LR-21 warns that an active external role lacks a recent status check. LR-22 follows the home broker’s signed storage offer at connection time. Reconnect after changing replication to refresh it.
+
 A gateway waits for the broker to journal each delegate or L3 read before returning content. The same rule applies to starting an archive, making a backup, copying into a weaker space, carrying a sealed gift across spaces and preparing a call forwarder. These disclosures need a broker connection even though the operation is repeatable (§7.10 and §19). If you see `journal-unavailable`, restore that connection and check the ledger before trying again.
 
 ## Cancel a paid generation

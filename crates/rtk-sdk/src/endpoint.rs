@@ -130,6 +130,7 @@ pub(crate) struct Inner {
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
+    pub async_only: std::sync::atomic::AtomicBool,
     /// Last measured offset from the home broker in milliseconds, for diagnostics only.
     clock_ahead: std::sync::atomic::AtomicI64,
     /// Completed source reads belong to live sessions and one membership.
@@ -741,6 +742,7 @@ impl Endpoint {
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
                 regressed: std::sync::atomic::AtomicBool::new(false),
+                async_only: Default::default(),
                 clock_ahead: std::sync::atomic::AtomicI64::new(0),
                 read_to_end: Default::default(),
                 duplicate: std::sync::atomic::AtomicBool::new(false),

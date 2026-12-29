@@ -67,7 +67,7 @@ fn cached_inputs(
     members: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<CachedInputs> {
-    if let Some(cached) = ctx
+    if let Some(mut cached) = ctx
         .tx
         .get::<CachedInputs>(crate::store::LABEL_INPUT_CACHE, record.space.as_bytes())?
         && cached.generation == record.policy.generation
@@ -75,6 +75,7 @@ fn cached_inputs(
         && cached.from <= ctx.now
         && cached.until.is_none_or(|until| ctx.now < until)
     {
+        crate::runtime_facts::refresh(ctx, record.space, &mut cached.facts)?;
         return Ok(cached);
     }
     tracing::trace!(target: "rtk_sdk::label_inputs", "recompute label inputs");
@@ -104,10 +105,14 @@ fn cached_inputs(
         &generations,
         ctx.now,
     );
-    let facts =
-        crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
-    #[cfg(feature = "calls")]
-    let facts = crate::calls::label_facts(ctx, record.space, facts)?;
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        record.space,
+        &declarations,
+        &record.policy,
+        &input,
+        &inventory,
+    )?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
     let mut until = None;
     let mut boundary = |at: rtk_types::Timestamp| {
@@ -475,9 +480,9 @@ pub(crate) fn snapshot(
             .scan::<crate::StandingPath>("standing-plaintext-path", space.as_bytes())?
             .into_iter()
             .map(|(_, path)| path)
-            // Only gateway destinations feed the plaintext label. Thousands of inert
+            // Gateways and shorteners feed the label. Thousands of inert
             // link placeholders must not crowd the actual label inputs out of a Welcome.
-            .filter(|path| path.destination.is_some())
+            .filter(|path| path.destination.is_some() || path.shortened)
             .collect(),
         declarations: ctx
             .tx

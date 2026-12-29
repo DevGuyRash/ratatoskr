@@ -32,6 +32,7 @@ pub struct StandingPath {
     pub join: Option<rtk_labels::labels::JoinPath>,
     pub expires: rtk_types::Timestamp,
     pub revoked: bool,
+    pub shortened: bool,
     pub description: String,
 }
 fn error(e: rtk_labels::Error) -> SdkError {
@@ -717,6 +718,7 @@ pub(crate) fn record_link_declaration(
         join: None,
         expires: declaration.expiry,
         revoked: false,
+        shortened: declaration.shortener.is_some(),
         description: format!("link {} reaches a host-operated gateway", declaration.link),
     };
     let object = rtk_codec::to_vec(&path.id)?;
