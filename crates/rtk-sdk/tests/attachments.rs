@@ -369,6 +369,12 @@ async fn a_failed_overlapping_download_clears_the_verified_cache_marker() {
         release: Notify,
     }
     impl BlobTransport for RacingBlobHost<'_> {
+        async fn publication(
+            &self,
+            space: SpaceId,
+        ) -> rtk_sdk::Result<rtk_proto::Signed<rtk_proto::files::SequencerKey>> {
+            self.inner.publication(space).await
+        }
         async fn put(
             &self,
             space: SpaceId,
@@ -494,6 +500,12 @@ async fn attachment_sizes_are_padded_and_read_back_exactly() {
         stored: std::sync::Mutex<usize>,
     }
     impl BlobTransport for Measured<'_> {
+        async fn publication(
+            &self,
+            space: SpaceId,
+        ) -> rtk_sdk::Result<rtk_proto::Signed<rtk_proto::files::SequencerKey>> {
+            self.inner.publication(space).await
+        }
         async fn put(
             &self,
             space: SpaceId,

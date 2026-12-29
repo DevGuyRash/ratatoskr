@@ -138,8 +138,7 @@ fn remade(
         .encode()
         .unwrap();
     SendMessage {
-        ordinary_blobs: Vec::new(),
-        timed_blobs: Vec::new(),
+        file_instruction: None,
         header,
         mls,
         device_generation: message.device_generation,

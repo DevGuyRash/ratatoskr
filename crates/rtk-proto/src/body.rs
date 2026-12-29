@@ -67,6 +67,8 @@ pub struct SealedBody {
     pub attachments: Vec<Attachment>,
     /// The franking opening key `k_f` (§9.4).
     pub franking_key: FrankingKey,
+    /// Opens the signed commitment to attachments, independently of franking.
+    pub file_opening: Option<rtk_crypto::FileOpening>,
     /// The author's per-message derivative restriction (§12.9).
     pub derivative_policy: DerivativePolicy,
     /// A named bridge is the only exception to the cross-post refusal (§12.9).
@@ -78,7 +80,39 @@ pub struct SealedBody {
 impl SealedBody {
     /// Whole-body copies cannot independently erase an embedded attachment key (§7.9).
     pub fn has_timed_attachments(&self) -> bool {
-        self.attachment_deadline().is_some()
+        self.attachments
+            .iter()
+            .any(|file| file.expires_at.is_some() || file.expires_after.is_some())
+    }
+
+    /// Build the declaration from the actual attachment slots, never a second list.
+    pub fn file_uses(&self) -> Result<Vec<crate::files::FileUse>, ProtoError> {
+        use crate::files::{FileEnd, FileUse};
+        self.attachments
+            .iter()
+            .map(|file| {
+                let end = match (file.expires_at, file.expires_after) {
+                    (Some(at), None) => FileEnd::At(at),
+                    (None, Some(span)) => FileEnd::After(span),
+                    (None, None) => FileEnd::Message,
+                    _ => return Err(ProtoError::HeaderMismatch("file_commitment")),
+                };
+                Ok(FileUse {
+                    ciphertext_hash: file.sealed.ciphertext_hash,
+                    end,
+                })
+            })
+            .collect()
+    }
+
+    pub fn file_commitment(&self) -> Result<Option<[u8; 32]>, ProtoError> {
+        match (&self.file_opening, self.attachments.is_empty()) {
+            (None, true) => Ok(None),
+            (Some(opening), false) => {
+                crate::files::commitment(opening, &self.file_uses()?).map(Some)
+            }
+            _ => Err(ProtoError::HeaderMismatch("file_commitment")),
+        }
     }
 
     /// Only the earliest deadline is needed to check every attachment against the floor.
@@ -106,6 +140,7 @@ impl SealedBody {
             refs: Vec::new(),
             attachments: Vec::new(),
             franking_key,
+            file_opening: None,
             derivative_policy: DerivativePolicy::default(),
             bridge_only: false,
             effect_key: None,
@@ -741,10 +776,19 @@ pub struct Locator {
     pub sealed: Vec<u8>,
 }
 
+impl Attachment {
+    pub fn deadline(&self, accepted: rtk_types::Timestamp) -> Option<rtk_types::Timestamp> {
+        self.expires_at
+            .or_else(|| self.expires_after.map(|d| accepted.saturating_add(d)))
+    }
+}
+
 /// An attachment (§7.9): its key and ciphertext hash, and the sealed metadata to show it.
 pub struct Attachment {
     /// Optional earlier at-time burn (§8.2), covered by the body commitment.
     pub expires_at: Option<rtk_types::Timestamp>,
+    /// Relative to acceptance, mutually exclusive with expires_at.
+    pub expires_after: Option<rtk_types::DurationMs>,
     /// The per-attachment key and the SHA-256 of its ciphertext chunks.
     pub sealed: SealedAttachment,
     /// Plaintext size in bytes.
@@ -793,6 +837,8 @@ impl<'de> Deserialize<'de> for KeyBytes {
 struct WireAttachmentRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     expires_at: Option<rtk_types::Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_after: Option<rtk_types::DurationMs>,
     key: KeyRef<'a>,
     ciphertext_hash: &'a [u8; 32],
     size: u64,
@@ -804,6 +850,8 @@ struct WireAttachmentRef<'a> {
 struct WireAttachment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<rtk_types::Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_after: Option<rtk_types::DurationMs>,
     key: KeyBytes,
     ciphertext_hash: [u8; 32],
     size: u64,
@@ -822,6 +870,7 @@ struct WireBodyRef<'a> {
     refs: &'a [Locator],
     attachments: Vec<WireAttachmentRef<'a>>,
     franking_key: KeyRef<'a>,
+    file_opening: Option<KeyRef<'a>>,
     derivative_policy: &'a DerivativePolicy,
     bridge_only: bool,
     effect_key: Option<KeyRef<'a>>,
@@ -835,7 +884,7 @@ impl Serialize for WireBodyRef<'_> {
             if self.legacy {
                 10
             } else {
-                11 + usize::from(self.bridge_only)
+                11 + usize::from(self.bridge_only) + usize::from(self.file_opening.is_some())
             },
         )?;
         if !self.legacy {
@@ -849,6 +898,9 @@ impl Serialize for WireBodyRef<'_> {
         fields.serialize_field("refs", self.refs)?;
         fields.serialize_field("attachments", &self.attachments)?;
         fields.serialize_field("franking_key", &self.franking_key)?;
+        if self.file_opening.is_some() {
+            fields.serialize_field("file_opening", &self.file_opening)?;
+        }
         fields.serialize_field("derivative_policy", self.derivative_policy)?;
         if self.bridge_only {
             fields.serialize_field("bridge_only", &true)?;
@@ -862,6 +914,7 @@ impl<'a> WireBodyRef<'a> {
     fn of(body: &'a SealedBody) -> Self {
         WireBodyRef {
             legacy: body.legacy_encoding
+                && body.file_opening.is_none()
                 && !body.bridge_only
                 && body.lineage.derived_from.is_empty()
                 && body.lineage.trust_floor
@@ -882,6 +935,7 @@ impl<'a> WireBodyRef<'a> {
                 .iter()
                 .map(|a| WireAttachmentRef {
                     expires_at: a.expires_at,
+                    expires_after: a.expires_after,
                     key: KeyRef(a.sealed.key.expose_secret()),
                     ciphertext_hash: &a.sealed.ciphertext_hash,
                     size: a.size,
@@ -890,6 +944,10 @@ impl<'a> WireBodyRef<'a> {
                 })
                 .collect(),
             franking_key: KeyRef(body.franking_key.expose_secret()),
+            file_opening: body
+                .file_opening
+                .as_ref()
+                .map(|o| KeyRef(o.expose_secret())),
             derivative_policy: &body.derivative_policy,
             bridge_only: body.bridge_only,
             effect_key: body.effect_key.as_ref().map(|k| KeyRef(k.expose_secret())),
@@ -899,6 +957,8 @@ impl<'a> WireBodyRef<'a> {
 
 #[derive(Serialize, Deserialize)]
 struct WireBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file_opening: Option<KeyBytes>,
     lineage: MessageLineage,
     payload: Payload,
     reply_to: Option<MessageRef>,
@@ -938,6 +998,7 @@ impl WireBodyV1 {
             TrustFloor::MemberVerified
         };
         let mut body = WireBody {
+            file_opening: None,
             lineage: MessageLineage {
                 derived_from: Default::default(),
                 trust_floor,
@@ -976,6 +1037,7 @@ impl WireBody {
                 .into_iter()
                 .map(|a| Attachment {
                     expires_at: a.expires_at,
+                    expires_after: a.expires_after,
                     sealed: SealedAttachment {
                         key: AttachmentKey::from_bytes(a.key.take()),
                         ciphertext_hash: a.ciphertext_hash,
@@ -986,6 +1048,9 @@ impl WireBody {
                 })
                 .collect(),
             franking_key: FrankingKey::from_bytes(self.franking_key.take()),
+            file_opening: self
+                .file_opening
+                .map(|key| rtk_crypto::FileOpening::from_bytes(key.take())),
             derivative_policy: self.derivative_policy,
             bridge_only: self.bridge_only,
             effect_key: self.effect_key.map(|k| EffectKey::from_bytes(k.take())),

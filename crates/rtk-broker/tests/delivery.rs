@@ -2303,7 +2303,7 @@ async fn attachments(env: Env) {
 
     assert_eq!(refused(&bob.call(&get).await), Outcome::NotFound);
     let mut send = message(&alice_id, space, 1, &Spec::text(), b"files");
-    send.ordinary_blobs.push(blob);
+    attach(&mut alice, &mut send, &[(blob, None)], now()).await;
     open_or_refusal::<SendAccepted>(&alice.call(&send).await).unwrap();
     // Bob downloads over HTTPS request/response.
     bob.close().await;
@@ -4465,7 +4465,7 @@ async fn timed_blob_holds(env: Env) {
             h.retention_class = h.retention_class.with_attachment_deadline(Some(until));
         });
         let mut send = message_with(header, space, 1, b"note");
-        send.timed_blobs = vec![uploads[0]];
+        attach(&mut a, &mut send, &[(uploads[0], Some(until))], clock.now()).await;
         let accepted = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
         let floor = DurationMs::from_secs(60);
         let held_until = accepted
@@ -4543,6 +4543,49 @@ async fn timed_blob_holds(env: Env) {
     broker.stop().await;
 }
 
+async fn attach(
+    client: &mut Client,
+    send: &mut rtk_proto::SendMessage,
+    files: &[([u8; 32], Option<rtk_types::Timestamp>)],
+    at: rtk_types::Timestamp,
+) {
+    use rtk_proto::files::{FileEnd, FileInstruction, FileUse, SequencerKey};
+    let space = send.header.statement.space;
+    let published = open_or_refusal::<Accepted>(
+        &client
+            .call(&rtk_broker::sequencer_key::KeyRequest { space })
+            .await,
+    )
+    .unwrap();
+    let key: Signed<SequencerKey> = rtk_codec::from_slice(&published.data.unwrap()).unwrap();
+    let opening = rtk_crypto::FileOpening::generate(&mut rtk_crypto::OsRng);
+    let uses = files
+        .iter()
+        .map(|&(ciphertext_hash, end)| FileUse {
+            ciphertext_hash,
+            end: end.map_or(FileEnd::Message, FileEnd::At),
+        })
+        .collect::<Vec<_>>();
+    let mut h = send.header.statement.clone();
+    h.file_commitment = Some(rtk_proto::files::commitment(&opening, &uses).unwrap());
+    h.retention_class = h.retention_class.with_attachment_deadline(None);
+    let header = Signed::sign(h, &client.id.key).unwrap();
+    let epoch = u64::from_be_bytes(send.mls[21..29].try_into().unwrap());
+    *send = message_with(header, space, epoch, &mls_payload(&send.mls));
+    send.file_instruction = Some(
+        FileInstruction::seal(
+            &key.statement,
+            &send.header,
+            &send.mls,
+            &opening,
+            &uses,
+            at,
+            &client.id.key,
+        )
+        .unwrap(),
+    );
+}
+
 async fn upload_timed(
     a: &mut Client,
     space: rtk_types::SpaceId,
@@ -4607,7 +4650,13 @@ async fn durable_timers(env: Env) {
         h.retention_class = h.retention_class.with_attachment_deadline(Some(first));
     });
     let mut send = message_with(header, space, 0, b"two timers");
-    send.timed_blobs = vec![early, late];
+    attach(
+        &mut a,
+        &mut send,
+        &[(early, Some(first)), (late, Some(second))],
+        clock.now(),
+    )
+    .await;
     open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     a.close().await;
     broker.stop().await;
@@ -4654,7 +4703,7 @@ async fn kept_uses(env: Env) {
     let short = upload_file(&mut a, space).await;
     let start_at = clock.now();
     let mut first = message(&owner, space, 1, &Spec::text(), b"first");
-    first.ordinary_blobs.push(blob);
+    attach(&mut a, &mut first, &[(blob, None)], clock.now()).await;
     open_or_refusal::<SendAccepted>(&a.call(&first).await).unwrap();
     let timer = clock.now().saturating_add(DurationMs::from_secs(5));
     let timed = upload_timed(&mut a, space, timer).await;
@@ -4665,8 +4714,13 @@ async fn kept_uses(env: Env) {
                 .with_attachment_deadline(Some(timer));
     });
     let mut send = message_with(header, space, 1, b"short");
-    send.ordinary_blobs.push(short);
-    send.timed_blobs.push(timed);
+    attach(
+        &mut a,
+        &mut send,
+        &[(short, None), (timed, Some(timer))],
+        clock.now(),
+    )
+    .await;
     open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     let expire = BlobExpire {
         introduction: false,
@@ -4677,7 +4731,7 @@ async fn kept_uses(env: Env) {
     open_or_refusal::<Accepted>(&a.call(&expire).await).unwrap();
     clock.advance(DurationMs::from_secs(2));
     let mut revival = message(&owner, space, 1, &Spec::text(), b"revival");
-    revival.ordinary_blobs.push(short);
+    attach(&mut a, &mut revival, &[(short, None)], clock.now()).await;
     assert_eq!(refused(&a.call(&revival).await), Outcome::TargetBurned);
     for ended in [short, timed] {
         assert_eq!(
@@ -4696,14 +4750,14 @@ async fn kept_uses(env: Env) {
     let later = clock.now();
     clock.set(start_at);
     let mut again = message(&b.id, space, 1, &Spec::text(), b"share");
-    again.ordinary_blobs.push(blob);
+    attach(&mut b, &mut again, &[(blob, None)], clock.now()).await;
     for _ in 0..2 {
         let accepted = open_or_refusal::<SendAccepted>(&b.call(&again).await).unwrap();
         assert_eq!(accepted.annotation.statement.delivered_at, later);
     }
     let mut outside = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let mut unauthorized = message(&outside.id, space, 1, &Spec::text(), b"outside");
-    unauthorized.ordinary_blobs.push(blob);
+    unauthorized.file_instruction = again.file_instruction.clone();
     assert_eq!(
         refused(&outside.call(&unauthorized).await),
         Outcome::NotFound
@@ -4736,7 +4790,7 @@ async fn kept_uses(env: Env) {
         ..Spec::text()
     };
     let mut denied = message(&b.id, space, 1, &current, b"read only");
-    denied.ordinary_blobs.push(blob);
+    attach(&mut b, &mut denied, &[(blob, None)], clock.now()).await;
     assert_eq!(refused(&b.call(&denied).await), Outcome::PolicyDenied);
     b.close().await;
     a.close().await;
@@ -4760,7 +4814,7 @@ async fn kept_uses(env: Env) {
     .unwrap();
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let mut after = message(&owner, space, 1, &current, b"after sweep");
-    after.ordinary_blobs.push(short);
+    attach(&mut a, &mut after, &[(short, None)], clock.now()).await;
     assert_eq!(refused(&a.call(&after).await), Outcome::NotFound);
     let read = BlobGet {
         space,
@@ -4793,7 +4847,7 @@ async fn same_tick(env: Env) {
         clock.advance(DurationMs::from_secs(offset));
         let blob = upload_file(&mut a, space).await;
         let mut send = message(&owner, space, 0, &Spec::text(), b"file");
-        send.ordinary_blobs.push(blob);
+        attach(&mut a, &mut send, &[(blob, None)], clock.now()).await;
         open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
         reads.push(BlobGet {
             space,
@@ -4848,7 +4902,13 @@ async fn upload_floor(env: Env) {
         ..Spec::text()
     };
     let mut refused_send = message(&owner, space, 1, &spec, b"missing sibling");
-    refused_send.ordinary_blobs = vec![refused_blob, [0; 32]];
+    attach(
+        &mut a,
+        &mut refused_send,
+        &[(refused_blob, None), ([0; 32], None)],
+        clock.now(),
+    )
+    .await;
     assert_eq!(refused(&a.call(&refused_send).await), Outcome::NotFound);
     a.close().await;
     broker.stop().await;
@@ -4959,7 +5019,7 @@ async fn stalled_hold<S>(env: &Env, broker: TestBroker, primary: counting::Count
             h.retention_class = h.retention_class.with_attachment_deadline(Some(until));
         });
         let mut send = message_with(header, space, 0, b"note");
-        send.timed_blobs.push(blob);
+        attach(&mut b, &mut send, &[(blob, Some(until))], now()).await;
         open_or_refusal::<SendAccepted>(&b.call(&send).await).unwrap();
         open_or_refusal::<Accepted>(&b.call(&BlobDelete { space, blob }).await).unwrap();
         assert_eq!(
@@ -5011,7 +5071,7 @@ async fn replaced_file(env: Env) {
                 .unwrap();
     });
     let mut send = message_with(header, space, 0, b"short");
-    send.ordinary_blobs.push(blob);
+    attach(&mut a, &mut send, &[(blob, None)], clock.now()).await;
     open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     open_or_refusal::<Accepted>(&a.call(&BlobDelete { space, blob }).await).unwrap();
     open_or_refusal::<Accepted>(
@@ -5044,9 +5104,39 @@ async fn message_limit(env: Env) {
     let owner = env.org.identity();
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut a).await;
-    let mut send = message(&owner, space, 0, &Spec::text(), b"too many");
-    send.ordinary_blobs = vec![[0; 32]; 65];
-    assert_eq!(refused(&a.call(&send).await), Outcome::Malformed);
+    let blob = upload_file(&mut a, space).await;
+    let mut send = message(&owner, space, 0, &Spec::text(), b"protected");
+    attach(&mut a, &mut send, &[(blob, None)], now()).await;
+    let instruction = send.file_instruction.take();
+    assert_eq!(refused(&a.call(&send).await), Outcome::HeaderMismatch);
+    let mut other = message(&owner, space, 0, &Spec::text(), b"other");
+    other.file_instruction = instruction.clone();
+    assert_eq!(refused(&a.call(&other).await), Outcome::HeaderMismatch);
+    attach(&mut a, &mut other, &[(blob, None)], now()).await;
+    other.file_instruction = instruction.clone();
+    assert_eq!(refused(&a.call(&other).await), Outcome::HeaderMismatch);
+    send.file_instruction = instruction;
+    assert!(
+        !rtk_codec::to_vec(&send)
+            .unwrap()
+            .windows(32)
+            .any(|w| w == blob)
+    );
+    let accepted = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+    assert!(!accepted.deduplicated);
+    let too_many: Vec<_> = (0..65)
+        .map(|n| rtk_proto::files::FileUse {
+            ciphertext_hash: [n; 32],
+            end: rtk_proto::files::FileEnd::Message,
+        })
+        .collect();
+    assert!(matches!(
+        rtk_proto::files::commitment(
+            &rtk_crypto::FileOpening::generate(&mut rtk_crypto::OsRng),
+            &too_many
+        ),
+        Err(rtk_proto::ProtoError::Refused(Outcome::PolicyDenied))
+    ));
     a.close().await;
     broker.stop().await;
 }
@@ -5070,7 +5160,7 @@ async fn interrupted_hold<S>(env: &Env, broker: TestBroker, journal: counting::C
     let space = create_space(&mut a).await;
     let blob = upload_file(&mut a, space).await;
     let mut send = message(&owner, space, 0, &Spec::text(), b"held");
-    send.ordinary_blobs.push(blob);
+    attach(&mut a, &mut send, &[(blob, None)], now()).await;
     open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     let scope = rtk_proto::Scope::Space(space);
     let before = env.journal_head(Db::Authority, scope).await;
@@ -5134,7 +5224,7 @@ async fn unbound_sweep(env: Env, timer: DurationMs, floor: DurationMs) {
             },
             b"not a message file",
         );
-        send.ordinary_blobs.push(blob);
+        attach(&mut a, &mut send, &[(blob, None)], clock.now()).await;
         assert_eq!(refused(&a.call(&send).await), Outcome::PolicyDenied);
     }
     a.close().await;
@@ -5333,7 +5423,7 @@ async fn file_repair_sending_during_good_and_repeated_bad_seals() {
                 let path = chunk.clone();
                 let mut writer = pipe_writer(path).await;
                 let mut send = message(&b.id, space, 1, &Spec::text(), b"concurrent");
-                send.ordinary_blobs.push(other);
+                attach(&mut b, &mut send, &[(other, None)], now()).await;
                 open_or_refusal::<SendAccepted>(&b.call(&send).await).unwrap();
                 writer.write_all(b"actual").unwrap();
             };
@@ -5431,11 +5521,13 @@ async fn restored_upload(env: Env) {
             .with_attachment_deadline((file == short).then_some(timer));
         });
         let mut send = message_with(header, space, 1, b"later");
-        if file == short {
-            send.timed_blobs.push(file);
-        } else {
-            send.ordinary_blobs.push(file);
-        }
+        attach(
+            &mut a,
+            &mut send,
+            &[(file, (file == short).then_some(timer))],
+            clock.now(),
+        )
+        .await;
         open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     }
     let relabel = rtk_broker::blob::BlobExpire {

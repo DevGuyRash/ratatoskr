@@ -220,6 +220,7 @@ pub fn full_body() -> SealedBody {
         sealed: vec![21; 40],
     }];
     body.attachments = vec![Attachment {
+        expires_after: None,
         expires_at: None,
         sealed: SealedAttachment {
             key: AttachmentKey::from_bytes([22; 32]),
@@ -405,6 +406,9 @@ pub struct Sent {
 pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &[u32]) -> Sent {
     let (bucket, plaintext) = body.to_plaintext(buckets).unwrap();
     header.size_bucket = bucket;
+    if body.file_opening.is_some() {
+        header.file_commitment = body.file_commitment().unwrap();
+    }
     let commitment = commit(
         &body.franking_key,
         &header.commitment_input().unwrap(),
@@ -1123,8 +1127,7 @@ pub fn bundle_items(keys: &Keys) -> Vec<BundleItem> {
         },
         BundleItem::Secret(secret_payload()),
         BundleItem::Outbound(SendMessage {
-            ordinary_blobs: Vec::new(),
-            timed_blobs: Vec::new(),
+            file_instruction: None,
             header: sent.deliver.header,
             mls: vec![56; 16],
             device_generation: 12,

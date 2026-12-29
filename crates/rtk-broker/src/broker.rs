@@ -418,7 +418,8 @@ where
             self.keys.kt_vrf(),
             self.restored,
         )?;
-        let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
+        let blobs =
+            crate::blob::BlobStore::new(self.state_dir.join("blobs"), self.keys.file_state.clone());
         let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
             self.witnessing.as_ref(),
             &self.state_dir,

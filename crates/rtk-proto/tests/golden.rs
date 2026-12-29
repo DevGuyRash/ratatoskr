@@ -68,23 +68,6 @@ fn all_vectors() -> Vectors {
     );
     v.add("header", &sent.deliver.header.statement);
     v.add("signed-header", &sent.deliver.header);
-    let mut timed = full_body();
-    timed.attachments[0].expires_at = Some(at(5_000));
-    let mut timed_header = header(Kind::Text, OpClass::Inform);
-    timed_header.retention_class = timed_header
-        .retention_class
-        .with_attachment_deadline(timed.attachment_deadline());
-    let timed_send = send(&keys, timed_header, &timed, &[4096]);
-    v.add(
-        "timed-send-v2",
-        &SendMessage {
-            ordinary_blobs: Vec::new(),
-            timed_blobs: vec![timed.attachments[0].sealed.ciphertext_hash],
-            header: timed_send.deliver.header,
-            mls: vec![0xee; 8],
-            device_generation: 12,
-        },
-    );
     v.add("signed-annotation", &sent.deliver.annotation);
     v.bytes("sealed-body-plaintext", sent.plaintext.to_vec());
     let reopened = SealedBody::from_plaintext(&sent.plaintext).unwrap();
@@ -356,8 +339,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 2,
                 &SendMessage {
-                    ordinary_blobs: Vec::new(),
-                    timed_blobs: Vec::new(),
+                    file_instruction: None,
                     header: sent.deliver.header.clone(),
                     mls: vec![0xee; 8],
                     device_generation: 12,

@@ -2666,14 +2666,6 @@ where
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
-        if message
-            .ordinary_blobs
-            .len()
-            .saturating_add(message.timed_blobs.len())
-            > rtk_proto::MAX_ATTACHMENTS
-        {
-            return Err(BrokerError::refused(Outcome::Malformed));
-        }
         let header = message.header.statement.clone();
         let digest = message.header.digest()?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
@@ -2686,7 +2678,7 @@ where
         let dedup = send_dedup_key(&key)?;
         // Serialize the cut with physical deletion, including the interval
         // between assigning the sequencing time and committing the change.
-        let has_files = !message.ordinary_blobs.is_empty() || !message.timed_blobs.is_empty();
+        let has_files = header.file_commitment.is_some();
         let blob_guard = if decision.is_some()
             && (has_files
                 || matches!(
@@ -2751,16 +2743,8 @@ where
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let accepted_at = now;
-        if let Some(deadline) = header.retention_class.attachment_deadline() {
-            let envelope =
-                retention::retention_envelope(&header, self.retention_policy, state.pending_floor);
-            rtk_retention::policy::check_attachment_floor(
-                envelope.retention.with_attachment_deadline(Some(deadline)),
-                accepted_at,
-            )
-            .map_err(|error| BrokerError::from_outcome(&error))?;
-        }
-        if message.timed_blobs.is_empty() != header.retention_class.attachment_deadline().is_none()
+        if has_files != message.file_instruction.is_some()
+            || header.retention_class.attachment_deadline().is_some()
         {
             return Err(BrokerError::refused(Outcome::HeaderMismatch));
         }
@@ -2921,7 +2905,34 @@ where
             if closing {
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
-            shared.blobs.bind(&mut txn, &message, accepted_at).await?;
+            let dir = shared.blobs.dir.clone();
+            let broker = shared.broker_id();
+            let attempt = message.clone();
+            let sender = caller.key;
+            let uses = run_compute(&shared, move || {
+                crate::sequencer_key::open(
+                    &dir,
+                    broker,
+                    lease.generation,
+                    &attempt,
+                    &sender,
+                    accepted_at,
+                )
+            })
+            .await?;
+            let envelope =
+                retention::retention_envelope(&header, self.retention_policy, state.pending_floor);
+            shared
+                .blobs
+                .bind(
+                    &mut txn,
+                    &message,
+                    accepted_at,
+                    acceptance.seq,
+                    envelope.retention,
+                    &uses,
+                )
+                .await?;
         }
         if let Some(StateChange::RaiseRetentionFloor(floor)) = header.claimed_state_change {
             let key = crate::blob::floors_key();

@@ -2094,6 +2094,15 @@ pub(crate) fn sealed_view(
         }
         None => SealedBodyView::of(body, reply, reply_meta),
     };
+    if !view.attachments.is_empty() {
+        let accepted = receive::held(ctx.tx, message)?
+            .annotation
+            .statement
+            .delivered_at;
+        for (file, source) in view.attachments.iter_mut().zip(&body.attachments) {
+            file.expires_at = source.deadline(accepted);
+        }
+    }
     for file in &mut view.attachments {
         file.erased = file.expires_at.is_some_and(|end| end <= ctx.clock);
     }

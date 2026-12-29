@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 
 type Chunks = Arc<Mutex<BTreeMap<(SpaceId, [u8; 32], u32), Vec<u8>>>>;
 pub struct Blobs {
+    broker: rtk_crypto::SigningKey,
     network: Network,
     url: String,
     chunks: Chunks,
@@ -84,6 +85,7 @@ impl Blobs {
             }
         });
         Self {
+            broker: pki.broker.clone(),
             network: super::loopback_network(&ca, pki.clock.clone(), &[port]),
             url: format!("https://127.0.0.1:{port}"),
             chunks,
@@ -148,6 +150,21 @@ impl Blobs {
     }
 }
 impl BlobTransport for Blobs {
+    async fn publication(
+        &self,
+        space: SpaceId,
+    ) -> Result<rtk_proto::Signed<rtk_proto::files::SequencerKey>> {
+        let key = rtk_proto::files::SequencerKey {
+            space,
+            generation: rtk_types::Generation(1),
+            broker: rtk_proto::BrokerId::from_key(&self.broker.verifying_key()),
+            public: rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(88))
+                .public_key(),
+            starts: rtk_types::Timestamp::UNIX_EPOCH,
+            expires: rtk_types::Timestamp::from_millis(u64::MAX),
+        };
+        Ok(rtk_proto::Signed::sign(key, &self.broker)?)
+    }
     async fn seal(&self, space: SpaceId, hash: [u8; 32], count: u32) -> Result<()> {
         let chunks = self.chunks.lock().unwrap();
         let mut digest = rtk_crypto::Sha256Stream::new();

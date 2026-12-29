@@ -274,6 +274,7 @@ where
     );
     let (_, sealed) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"brief").unwrap();
     timed.attachments.push(rtk_proto::Attachment {
+        expires_after: None,
         expires_at: Some(pki.now().saturating_add(DurationMs::from_mins(1))),
         sealed,
         size: 5,

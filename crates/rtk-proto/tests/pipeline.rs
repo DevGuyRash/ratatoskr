@@ -11,6 +11,12 @@ use rtk_types::{
     SecretHandleId, SecretKind, WakeLevel,
 };
 
+fn declared_body() -> SealedBody {
+    let mut body = full_body();
+    body.file_opening = Some(rtk_crypto::FileOpening::from_bytes([42; 32]));
+    body
+}
+
 /// Run step 1 for a sent message with the fixture keys.
 fn open(keys: &Keys, sent: &Sent) -> Result<Opened, ProtoError> {
     UnvalidatedMessage::from(sent.deliver.clone()).open(
@@ -36,7 +42,7 @@ fn a_valid_message_passes_every_step_in_order() {
     let sent = send(
         &keys,
         header(Kind::Text, OpClass::Inform),
-        &full_body(),
+        &declared_body(),
         &[1024],
     );
     let opened = open(&keys, &sent).unwrap();
@@ -329,7 +335,7 @@ fn header_honesty_checks_kind_size_op_class_and_effect_key() {
     let sent = send(
         &keys,
         header(Kind::Text, OpClass::Inform),
-        &full_body(),
+        &declared_body(),
         &[],
     );
     let opened = open(&keys, &sent).unwrap();
@@ -594,7 +600,7 @@ fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
     let mut sent = send(
         &keys,
         header(Kind::Text, OpClass::Inform),
-        &full_body(),
+        &declared_body(),
         &[1024],
     );
     let open_redacted = |sent: &Sent| {
@@ -606,7 +612,7 @@ fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
         )
     };
     assert!(open_redacted(&sent).is_err(), "it still quotes");
-    let mut body = full_body();
+    let mut body = declared_body();
     assert!(body.quote.take().is_some());
     sent.plaintext = body.to_plaintext(&[1024]).unwrap().1;
     let error = open(&keys, &sent).unwrap_err();
@@ -620,7 +626,7 @@ fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
 #[test]
 fn attachment_deadline_and_key_are_both_authenticated() {
     let keys = keys();
-    let mut body = full_body();
+    let mut body = declared_body();
     body.attachments[0].expires_at = Some(at(5000));
     let mut timed_header = header(Kind::Text, OpClass::Inform);
     timed_header.retention_class = timed_header

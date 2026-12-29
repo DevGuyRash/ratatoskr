@@ -1177,7 +1177,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             compose
                 .attachments
                 .iter()
-                .filter_map(|a| a.attachment.expires_at)
+                .filter_map(|a| a.attachment.deadline(ctx.now))
                 .min(),
         );
         rtk_retention::policy::AcceptanceContract::c1(request.deadline).check(
@@ -1246,11 +1246,14 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
             .derived_from
             .retain(|source| source.space == compose.space);
     }
+    if !compose.attachments.is_empty() {
+        body.file_opening = Some(rtk_crypto::FileOpening::generate(&mut *ctx.rng));
+    }
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());
         }
-        if let Some(at) = prepared.attachment.expires_at {
+        if let Some(at) = prepared.attachment.deadline(ctx.now) {
             if crate::transparent::travels(&record, &kind)? {
                 return Err(Outcome::PolicyDenied.into());
             }
@@ -1258,6 +1261,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         }
         body.attachments.push(prepared.attachment);
     }
+    body.file_commitment()?;
     body.reply_to = compose.reply_to;
     body.quote = compose.quote;
     body.reply_depth = reply_depth;
@@ -2107,10 +2111,10 @@ fn prepare_in_order(
         wake_targets: meta.wake_targets.clone(),
         budget_claim: meta.budget_claim.clone(),
         burn_class: meta.burn_class.clone(),
-        retention_class: retention.with_attachment_deadline(body.attachment_deadline()),
+        retention_class: retention,
         effect_class: meta.effect_class,
         idempotency_key: entry.id.key(),
-        file_commitment: None,
+        file_commitment: body.file_commitment()?,
         content_commitment: ContentCommitment([0; 32]),
         policy_generation: space::header_generation(ctx.tx, record)?,
         capability_ref: meta.capability_ref.clone(),
@@ -2397,8 +2401,7 @@ pub(crate) fn for_release(
     {
         return Ok(None);
     }
-    let mut ordinary_blobs = Vec::new();
-    let mut timed_blobs = Vec::new();
+    let mut declaration = None;
     let mut refusal = match burn_refusal(ctx.tx, &entry)? {
         Some(outcome) => Some(outcome),
         None if excerpt_burned(ctx.tx, &entry)? => {
@@ -2430,18 +2433,9 @@ pub(crate) fn for_release(
             }
             return Ok(None);
         }
-        // The broker needs the set, not the order of files in the body.
-        for file in &body.attachments {
-            let uploads = if file.expires_at.is_some() {
-                &mut timed_blobs
-            } else {
-                &mut ordinary_blobs
-            };
-            uploads.push(file.sealed.ciphertext_hash);
+        if let Some(opening) = body.file_opening.take() {
+            declaration = Some((opening, body.file_uses()?));
         }
-        ordinary_blobs.sort_unstable();
-        ordinary_blobs.dedup();
-        timed_blobs.sort_unstable();
         let record = space::load(ctx.tx, entry.space)?;
         for source in crate::derivation::source_spaces(ctx, &body)? {
             if crate::receive::waiting_at_cursor(ctx.tx, source)? {
@@ -2494,9 +2488,27 @@ pub(crate) fn for_release(
         let record = space::load(ctx.tx, entry.space)?;
         crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
     }
+    let file_instruction = if let Some((opening, uses)) = declaration {
+        let Some(key) = crate::attachment::sealing_key(ctx, entry.space)? else {
+            return Ok(None);
+        };
+        Some(rtk_proto::files::FileInstruction::seal(
+            &key,
+            &header,
+            &mls,
+            &opening,
+            &uses,
+            ctx.clock,
+            ctx.inner.keys().signing(),
+        )?)
+    } else {
+        if header.statement.file_commitment.is_some() {
+            return Ok(None);
+        }
+        None
+    };
     Ok(Some(SendMessage {
-        ordinary_blobs,
-        timed_blobs,
+        file_instruction,
         header,
         mls,
         device_generation: generation,

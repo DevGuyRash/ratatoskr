@@ -34,6 +34,7 @@ const SALT: &[u8] = b"ratatoskr.broker.keys/1";
 pub struct BrokerKeys {
     signing: Arc<SigningKey>,
     franking: BrokerFrankingKey,
+    pub(crate) file_state: Arc<rtk_crypto::AeadKey>,
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
     kt_journal: Zeroizing<[u8; 32]>,
@@ -73,6 +74,10 @@ impl BrokerKeys {
         Ok(Self {
             signing: Arc::new(signing),
             franking,
+            file_state: Arc::new(rtk_crypto::AeadKey::from_bytes(derive(
+                seed,
+                b"file-state/1",
+            )?)),
             member_journal: derive(seed, b"member-journal-anchor")?,
             kt_vrf,
             kt_journal: derive(seed, b"kt-journal")?,

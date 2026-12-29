@@ -2964,10 +2964,15 @@ fn take_opened(
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
         let retention = header.statement.retention_class;
-        if opened.body().attachment_deadline() != retention.attachment_deadline() {
+        if opened.body().file_commitment().ok() != Some(header.statement.file_commitment) {
             return Err(Rejection::Step(3, Outcome::HeaderMismatch));
         }
-        if let Some(deadline) = retention.attachment_deadline() {
+        for deadline in opened
+            .body()
+            .attachments
+            .iter()
+            .filter_map(|file| file.deadline(at))
+        {
             if clear {
                 return Err(Rejection::Step(3, Outcome::PolicyDenied));
             }

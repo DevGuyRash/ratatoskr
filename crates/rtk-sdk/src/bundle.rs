@@ -312,7 +312,11 @@ pub struct BundleHandoff {
 
 impl BundleHandoff {
     fn digest(send: &rtk_proto::SendMessage) -> Result<[u8; 32]> {
-        Ok(rtk_proto::tagged_digest("rtk-sdk.bundle.send", send)?)
+        // A fresh HPKE attempt does not change the staged signed message.
+        Ok(rtk_proto::tagged_digest(
+            "rtk-sdk.bundle.send",
+            &(&send.header, &send.mls, send.device_generation),
+        )?)
     }
 
     fn record(&mut self, items: &[BundleItem]) -> Result<()> {

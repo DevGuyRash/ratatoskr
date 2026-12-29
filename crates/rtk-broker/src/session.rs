@@ -2841,6 +2841,15 @@ where
             } else {
                 (caller, frame.open::<SendMessage>()?)
             };
+            if message.header.statement.file_commitment.is_some()
+                && !session
+                    .selection
+                    .ids
+                    .iter()
+                    .any(|id| id.as_str() == rtk_types::capabilities::FILE_USE)
+            {
+                return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+            }
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let accepted = send_message(shared, session, caller, message, None).await?;
@@ -2849,6 +2858,15 @@ where
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
             let child: wire::ChildSend = frame.open()?;
             let message = child.message;
+            if message.header.statement.file_commitment.is_some()
+                && !session
+                    .selection
+                    .ids
+                    .iter()
+                    .any(|id| id.as_str() == rtk_types::capabilities::FILE_USE)
+            {
+                return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+            }
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;

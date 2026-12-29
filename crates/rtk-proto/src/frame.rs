@@ -162,14 +162,9 @@ pub const MAX_ATTACHMENTS: usize = 64;
 /// state generation rides along, signed with the frame batch (§4.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessage {
-    /// Ordinary ciphertext uploads protected by this send (§7.9, §8.3).
-    /// Authenticated by the session and omitted on delivery.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ordinary_blobs: Vec<[u8; 32]>,
-    /// Session-authenticated association of timed ciphertext uploads with
-    /// this send (§7.9, §8.3). Omitted for ordinary messages and on delivery.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub timed_blobs: Vec<[u8; 32]>,
+    /// Submission only. Never copied into delivery or deduplication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_instruction: Option<crate::Signed<crate::files::FileInstruction>>,
     /// The signed header; its `idempotency_key` deduplicates retries of this send.
     pub header: SignedHeader,
     /// The MLS message, its AAD the signed header. In a transparent space, for a kind that travels

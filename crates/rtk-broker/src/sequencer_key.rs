@@ -115,3 +115,48 @@ pub(crate) fn publish(
         keys.signing(),
     )?)
 }
+
+/// Look up only keys belonging to this broker and valid for the current
+/// generation. The previous rotation remains usable for delayed submissions.
+pub(crate) fn open(
+    dir: &Path,
+    broker: BrokerId,
+    generation: Generation,
+    message: &rtk_proto::SendMessage,
+    device: &rtk_crypto::VerifyingKey,
+    now: Timestamp,
+) -> BrokerResult<Vec<rtk_proto::files::FileUse>> {
+    let instruction = message
+        .file_instruction
+        .as_ref()
+        .ok_or(BrokerError::refused(Outcome::HeaderMismatch))?;
+    let current = slot(now);
+    let root = root(dir, broker);
+    for period in (current.saturating_sub(1)..=current).rev() {
+        if now >= start(period).saturating_add(VALID).saturating_add(TRANSIT) {
+            continue;
+        }
+        let Ok(secret) = secret(&root, period, false) else {
+            continue;
+        };
+        if secret.public_key() == instruction.statement.key {
+            let key = record(
+                broker,
+                message.header.statement.space,
+                generation,
+                period,
+                &secret,
+            );
+            return Ok(rtk_proto::files::FileInstruction::open(
+                Some(instruction),
+                &key,
+                &secret,
+                &message.header,
+                &message.mls,
+                device,
+                now,
+            )?);
+        }
+    }
+    Err(BrokerError::refused(Outcome::PolicyInputStale))
+}

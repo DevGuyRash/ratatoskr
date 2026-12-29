@@ -218,6 +218,13 @@ impl HeaderHonest {
     ) -> Result<Self, ProtoError> {
         let header = &opened.header().statement;
         let body = &opened.body;
+        if body
+            .file_commitment()
+            .map_err(|_| ProtoError::HeaderMismatch("file_commitment"))?
+            != header.file_commitment
+        {
+            return Err(ProtoError::HeaderMismatch("file_commitment"));
+        }
         if body.payload.kind() != header.kind {
             return Err(ProtoError::HeaderMismatch("kind"));
         }

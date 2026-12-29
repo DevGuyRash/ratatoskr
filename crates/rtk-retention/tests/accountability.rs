@@ -648,6 +648,7 @@ fn a_signed_full_key_opening_cannot_be_relabelled_as_a_timed_digest_report() {
     );
     let (_, sealed) = rtk_crypto::seal_attachment(&mut SeededRng::from_u64(8), b"brief").unwrap();
     body.attachments.push(Attachment {
+        expires_after: None,
         expires_at: Some(time(5000)),
         sealed,
         size: 5,

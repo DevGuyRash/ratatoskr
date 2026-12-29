@@ -4,7 +4,7 @@ use crate::endpoint::{Ctx, Endpoint};
 use crate::store::Tx;
 use crate::{Result, SdkError};
 use rtk_crypto::{AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE};
-use rtk_proto::Attachment;
+use rtk_proto::{Attachment, Signed, files::SequencerKey};
 use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -14,6 +14,13 @@ use zeroize::Zeroizing;
 /// acknowledges durable ciphertext storage. Partial uploads contain no key and are reclaimable
 /// by the broker. A delete is requested only after a verified global burn.
 pub trait BlobTransport: Send + Sync {
+    /// The authority's publication, checked by the endpoint, even through a relay.
+    fn publication(
+        &self,
+        _space: SpaceId,
+    ) -> impl Future<Output = Result<Signed<SequencerKey>>> + Send {
+        async { Err(Outcome::CapabilityAbsent.into()) }
+    }
     fn put(
         &self,
         space: SpaceId,
@@ -54,6 +61,7 @@ impl PreparedAttachment {
             source: Some(source),
             space: source.space,
             attachment: Attachment {
+                expires_after: attachment.expires_after,
                 expires_at: attachment.expires_at,
                 name: attachment.name.clone(),
                 media_type: attachment.media_type.clone(),
@@ -67,24 +75,24 @@ impl PreparedAttachment {
             },
         })
     }
-    /// Require the owning broker to retire the ciphertext even if this device goes offline.
-    /// The endpoint also checks the sealed deadline, including on a cache hit (§7.9, §8.2).
-    pub async fn expire_at(mut self, at: Timestamp, broker: &crate::BrokerClient) -> Result<Self> {
-        if self.attachment.expires_at.is_some() {
+    /// The deadline goes only to members and the sequencer at submission.
+    pub async fn expire_at(mut self, at: Timestamp, _broker: &crate::BrokerClient) -> Result<Self> {
+        if self.attachment.expires_at.is_some() || self.attachment.expires_after.is_some() {
             return Err(Outcome::PolicyDenied.into());
         }
-        let _: rtk_broker::wire::Accepted = broker
-            .request(
-                &rtk_broker::blob::BlobExpire {
-                    introduction: false,
-                    space: self.space,
-                    blob: self.attachment.sealed.ciphertext_hash,
-                    until: at,
-                },
-                std::time::Duration::from_secs(10),
-            )
-            .await?;
         self.attachment.expires_at = Some(at);
+        Ok(self)
+    }
+
+    /// Measure the file's own end from message acceptance.
+    pub fn expire_after(mut self, duration: rtk_types::DurationMs) -> Result<Self> {
+        if duration == rtk_types::DurationMs::ZERO
+            || self.attachment.expires_at.is_some()
+            || self.attachment.expires_after.is_some()
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        self.attachment.expires_after = Some(duration);
         Ok(self)
     }
 
@@ -155,6 +163,21 @@ fn unpad(mut plain: Zeroizing<Vec<u8>>, size: u64) -> Result<Zeroizing<Vec<u8>>>
     }
     plain.truncate(tail(size));
     Ok(plain)
+}
+
+const KEY: &str = "file-sequencer-key";
+
+pub(crate) fn sealing_key(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<SequencerKey>> {
+    let key: Option<SequencerKey> = ctx.tx.get(KEY, space.as_bytes())?;
+    let current = crate::facts::sequencer_generation(ctx.tx, space)?;
+    let broker = crate::sequencer::id(ctx, space)?;
+    Ok(key.filter(|k| {
+        k.space == space
+            && k.broker == broker
+            && current.is_none_or(|high| high <= k.generation)
+            && k.starts <= ctx.clock
+            && ctx.clock < k.expires
+    }))
 }
 
 const CACHE: &str = "attachment-ciphertext-cache";
@@ -269,7 +292,9 @@ fn attachment(
     if index >= body.attachments.len() {
         return Err(Outcome::NotFound.into());
     }
-    let selected = body.attachments.swap_remove(index);
+    let mut selected = body.attachments.swap_remove(index);
+    selected.expires_at = selected.deadline(held.annotation.statement.delivered_at);
+    selected.expires_after = None;
     if selected.expires_at.is_some_and(|at| at <= ctx.clock) {
         return Ok(Err(Outcome::TargetBurned));
     }
@@ -498,6 +523,7 @@ impl Endpoint {
                         return Ok((
                             file,
                             Attachment {
+                                expires_after: None,
                                 expires_at: None,
                                 sealed,
                                 size,
@@ -540,6 +566,34 @@ impl Endpoint {
         })
     }
 
+    /// Refresh the key used for live submissions and outgoing bundles.
+    pub async fn refresh_file_key<B: BlobTransport>(
+        &self,
+        space: SpaceId,
+        blobs: &B,
+    ) -> Result<()> {
+        let signed = blobs.publication(space).await?;
+        self.run(move |ctx| {
+            let last: Option<SequencerKey> = ctx.tx.get(KEY, space.as_bytes())?;
+            let generation = signed.statement.generation;
+            if crate::facts::sequencer_generation(ctx.tx, space)?
+                .is_some_and(|high| high > generation)
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let key = SequencerKey::verify_for_sealing(
+                &signed,
+                &crate::sequencer::key(ctx, space)?,
+                space,
+                generation,
+                last.as_ref(),
+                ctx.clock,
+            )?;
+            ctx.tx.put(KEY, space.as_bytes(), &key)
+        })
+        .await
+    }
+
     async fn upload<B: BlobTransport>(
         &self,
         space: SpaceId,
@@ -562,7 +616,7 @@ impl Endpoint {
             blobs.put(space, hash, index, bytes).await?;
         }
         blobs.seal(space, hash, chunks).await?;
-        Ok(())
+        self.refresh_file_key(space, blobs).await
     }
 
     /// Copy a stored attachment into a new message of the same space (§7.9): the original's
@@ -676,6 +730,7 @@ impl Endpoint {
             source: Some(source),
             space: destination,
             attachment: Attachment {
+                expires_after: None,
                 expires_at: None,
                 sealed,
                 size,
@@ -871,8 +926,15 @@ pub(crate) fn record(
     body: &rtk_proto::SealedBody,
 ) -> Result<()> {
     let tx = ctx.tx;
+    if body.attachments.is_empty() {
+        return Ok(());
+    }
+    let accepted = crate::receive::held(tx, message)?
+        .annotation
+        .statement
+        .delivered_at;
     for (index, file) in body.attachments.iter().enumerate() {
-        if let Some(at) = file.expires_at {
+        if let Some(at) = file.deadline(accepted) {
             let cache = cache_key(message, index)?;
             let mut key = at.as_millis().to_be_bytes().to_vec();
             key.extend_from_slice(&cache);
@@ -920,6 +982,7 @@ pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
         source: value.source,
         space: value.space,
         attachment: Attachment {
+            expires_after: a.expires_after,
             expires_at: a.expires_at,
             name: a.name.clone(),
             media_type: a.media_type.clone(),
@@ -933,6 +996,17 @@ pub(crate) fn copy_prepared(value: &PreparedAttachment) -> PreparedAttachment {
 }
 
 impl BlobTransport for crate::BrokerClient {
+    async fn publication(&self, space: SpaceId) -> Result<Signed<SequencerKey>> {
+        let reply: rtk_broker::wire::Accepted = self
+            .request(
+                &rtk_broker::sequencer_key::KeyRequest { space },
+                std::time::Duration::from_secs(10),
+            )
+            .await?;
+        Ok(rtk_codec::from_slice(
+            &reply.data.ok_or(Outcome::PolicyInputStale)?,
+        )?)
+    }
     async fn seal(
         &self,
         space: rtk_types::SpaceId,
