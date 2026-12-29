@@ -287,7 +287,7 @@ async fn binary_opens_a_members_locator_against_the_real_daemon() {
                         .await,
                 );
                 if let Some(message) = found.items.first() {
-                    break serde_json::to_value(message).unwrap()["refs"][0]
+                    break serde_json::to_value(message).unwrap()["links"][0]
                         .as_str()
                         .unwrap()
                         .to_owned();
