@@ -258,6 +258,57 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
             .unwrap()
             .contains("franked source text")
     );
+    let id = team
+        .bob
+        .endpoint
+        .send_text(team.space, team.thread, "preserve this".into())
+        .await
+        .unwrap();
+    let seq = team.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&team.alice.endpoint, || async {
+        team.alice.endpoint.space_info(team.space).await.unwrap().cursor >= seq
+    }).await;
+    let kept = team.bob.endpoint.sent_ref(id).await.unwrap();
+    assert_eq!(kept.seq, seq);
+    completed(
+        a.call::<ops::ReportPreserve>(&MessageRequest { message: kept })
+            .await,
+    );
+    team.alice.endpoint.burn_local(kept).await.unwrap();
+    for reason in ["first report", "another report"] {
+        let late = ReportRequest {
+            messages: vec![kept],
+            reason: reason.into(),
+            ..request.clone()
+        };
+        let sent = completed(a.call::<ops::Report>(&late).await);
+        let retry = completed(a.call::<ops::Report>(&late).await);
+        assert_eq!(sent.message, retry.message);
+        team.settle().await;
+        let read = team.bob.endpoint.read_report(sent.message).await.unwrap();
+        assert_eq!(read.reason, reason);
+        assert_eq!(read.items[0].verified.as_ref().unwrap().entry.message, kept);
+    }
+    let entries = team
+        .alice
+        .endpoint
+        .disclosures(team.space, None, 20)
+        .await
+        .unwrap();
+    let mut paths: Vec<_> = entries
+        .iter()
+        .map(|row| &row.intent.statement)
+        .filter(|intent| intent.object == rtk_proto::DisclosedObject::Message(kept))
+        .map(|intent| {
+            serde_json::to_value(&intent.path)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["report", "report", "report-preserve"]);
     team.alice.endpoint.burn_local(source).await.unwrap();
     refused(
         a.call::<ops::Report>(&request).await,
