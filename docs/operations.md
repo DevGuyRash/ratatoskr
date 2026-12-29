@@ -140,6 +140,14 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**. Write it down with the principal and keep them apart from the computer. Type `CONFIRM` and the short prompt code to finish. Until you confirm, run the same command again after an interruption. The first display needs the server to record the code. After that, you can repeat the display and confirm offline even if you already deleted the invitation. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
+### Stop sending when a space changes
+
+Use `rtk consent ls` to check your rules. To refuse spaces that allow notices, use the current version in place of 1 in `rtk consent narrow --args '{"base_version":1,"changes":[{"kind":"add-deny","action":"space-posture","scope":"global","subject":"notify-allowed"}]}'`. Use `"peer-notify"` instead to refuse only when another member has a notice registration.
+
+Other subjects include `{"peer-below":"X1"}` (a peer with no current enforcement declaration counts as X0), `{"label-below":"sealed"}`, `"via-bridge"` and `{"destination-outside":["email"]}`. Use the names in the space inventory, or the platform for notices and bridges. An agent also needs its operator's approval for destinations under `[consent]` in `daemon.toml`.
+
+Your endpoint checks the invitation policy first and the current members and destinations when it receives the Welcome. It checks again before sending, including when releasing queued drafts. A failed check pauses sends. Acknowledging a change to the audience does not lift a personal restriction.
+
 ### When the consent rules are lost
 
 If `rtk consent review` reports a change this device cannot read, bring another device online in the same note-to-self or give this one the original signed statement. The controller report and diagnostics list the affected changes under `unread_consent`.

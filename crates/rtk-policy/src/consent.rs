@@ -131,6 +131,14 @@ pub struct ConsentWorld {
     pub space_confidentiality: Option<Confidentiality>,
     /// Destination named by a space-posture request.
     pub destination: Option<String>,
+    /// Whether the space permits notice registrations.
+    pub notify_allowed: bool,
+    /// Whether the destination is a peer's notice registration.
+    pub peer_notify: bool,
+    /// Effective enforcement of a peer device, absent for a space-wide fact.
+    pub peer_enforcement: Option<rtk_types::EnforcementClass>,
+    /// Current earned label when available.
+    pub space_label: Option<rtk_types::ConfidentialityLabel>,
     /// Window and prior-request count from the broker's atomic rate-limit counter.
     pub rate_usage: Option<(rtk_types::DurationMs, u64)>,
     /// Effect class supplied by the operation registry for dispatch.
@@ -569,6 +577,15 @@ pub fn evaluate_consent(
     let Some(published) = published else {
         return ConsentResult::Unknown;
     };
+    // F3 is a ceiling on agent egress, including an explicit blanket allowance.
+    if action == ConsentAction::SpacePosture
+        && principal_kind == PrincipalKind::Agent
+        && !approved_destination(world, policy)
+    {
+        return ConsentResult::Deny {
+            revealed_rule: None,
+        };
+    }
     published
         .0
         .and_then(|manifest| ruled_consent(now, manifest, action, world, principal_kind, policy))
@@ -656,6 +673,13 @@ pub fn evaluate_private_consent(
         principal_kind,
         policy,
     )
+}
+
+fn approved_destination(world: &ConsentWorld, policy: Option<&AgentConsentPolicy>) -> bool {
+    world
+        .destination
+        .as_ref()
+        .is_none_or(|name| policy.is_some_and(|p| p.approved_destinations.contains(name)))
 }
 
 // F3 operator policy gates live allowances; it must not itself grant an expired allowance.
@@ -786,11 +810,12 @@ pub fn default_consent(
             ceiling: Some(WakeLevel::None),
         },
         ConsentAction::SpacePosture => {
-            let label_ok = world.space_confidentiality == Some(Confidentiality::Sealed);
-            let destination_ok = world.destination.as_ref().is_none_or(|destination| {
-                policy.is_some_and(|p| p.approved_destinations.contains(destination))
-            });
-            if label_ok && destination_ok {
+            if !agent
+                || world.space_label.map_or(
+                    world.space_confidentiality == Some(Confidentiality::Sealed),
+                    |label| label <= rtk_types::ConfidentialityLabel::Sealed,
+                ) && approved_destination(world, policy)
+            {
                 ConsentResult::Allow { ceiling: None }
             } else {
                 ConsentResult::Deny {
@@ -847,10 +872,22 @@ fn subject_matches(subject: &ConsentSubject, world: &ConsentWorld) -> bool {
         ConsentSubject::Anyone => true,
         ConsentSubject::ViaBridge => world.via_bridge,
         ConsentSubject::Unknown => world.unknown_sender || world.sender.is_none(),
+        ConsentSubject::NotifyAllowed => world.notify_allowed,
+        ConsentSubject::PeerNotify => world.peer_notify,
+        ConsentSubject::DestinationOutside(list) => world
+            .destination
+            .as_ref()
+            .is_some_and(|name| !list.contains(name)),
+        ConsentSubject::PeerBelow(floor) => {
+            world.peer_enforcement.is_some_and(|class| class < *floor)
+        }
+        // Confidentiality labels are ordered strongest first.
+        ConsentSubject::LabelBelow(floor) => world.space_label.is_some_and(|label| label > *floor),
     }
 }
 
-fn format_subject(subject: &ConsentSubject) -> String {
+/// Text identifying a rule subject, including the limits of a posture restriction.
+pub fn format_subject(subject: &ConsentSubject) -> String {
     match subject {
         ConsentSubject::Principal(principal) => principal.to_string(),
         ConsentSubject::Role { space, role } => format!("role:{space}:{role}"),
@@ -858,6 +895,11 @@ fn format_subject(subject: &ConsentSubject) -> String {
         ConsentSubject::Anyone => "anyone".to_owned(),
         ConsentSubject::ViaBridge => "via-bridge".to_owned(),
         ConsentSubject::Unknown => "unknown".to_owned(),
+        ConsentSubject::NotifyAllowed => "spaces permitting notify".into(),
+        ConsentSubject::PeerNotify => "peers with notify registrations".into(),
+        ConsentSubject::DestinationOutside(list) => format!("destinations outside {list:?}"),
+        ConsentSubject::PeerBelow(class) => format!("peers below {class}"),
+        ConsentSubject::LabelBelow(label) => format!("spaces below {label}"),
     }
 }
 

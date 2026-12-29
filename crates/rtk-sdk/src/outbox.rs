@@ -1200,7 +1200,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     // Protocol replies may be queued while a confirmation is pending; their content is
     // still held by the same preparation/transmission gate as an ordinary message.
     if compose.payload.kind() != Kind::Control {
-        pre_send(ctx, compose.space)?;
+        pre_send(ctx, compose.space, compose.thread)?;
         tell_agent(ctx, compose.space, &compose.payload.kind())?;
     }
     if compose.wake == WakeLevel::None && !compose.wake_targets.is_empty() {
@@ -1411,21 +1411,22 @@ pub(crate) enum SendGate {
 ///
 /// Becoming public is the same to a transparent space (§6.2), whatever its policy says of
 /// expansion: a human confirms it before they send again.
-pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
+pub(crate) fn send_gate(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    thread: Option<ThreadId>,
+) -> Result<SendGate> {
     let mut record = space::load(ctx.tx, space)?;
     let grew = record.membership_generation > record.acknowledged_generation;
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
+    if !crate::egress::posture_allows(ctx, &record, thread)? {
+        return Ok(SendGate::Waiting(None));
+    }
     if !human {
-        if !crate::egress::agent_allows(ctx, &record)? {
-            return Ok(SendGate::Waiting(None));
-        }
         // What an agent wrote before its space became public is refused by itself (`entry_gate`),
         // and it is told before it writes there again (`tell_agent`).
         if !grew {
             return Ok(SendGate::Open);
-        }
-        if !space::agent_policy_validates(ctx, &record)? {
-            return Ok(SendGate::Refused);
         }
         space::acknowledge(ctx, &mut record)?;
         return Ok(SendGate::Open);
@@ -1477,8 +1478,8 @@ fn tell_agent(ctx: &mut Ctx<'_>, space: SpaceId, kind: &Kind) -> Result<()> {
     crate::transparent::publish_decided(ctx, space)
 }
 
-fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    match send_gate(ctx, space)? {
+fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId, thread: ThreadId) -> Result<()> {
+    match send_gate(ctx, space, Some(thread))? {
         SendGate::Open => Ok(()),
         SendGate::Paused(proposal) => Err(SdkError::CeremonyRequired(proposal)),
         SendGate::Waiting(Some(text)) => Err(SdkError::AudienceChanged(space, text)),
@@ -1600,7 +1601,7 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     {
         return Ok(SendGate::Refused);
     }
-    send_gate(ctx, entry.space)
+    send_gate(ctx, entry.space, Some(entry.meta.thread))
 }
 
 /// The op class a non-request message carries in its header. A control that takes something away says
@@ -1847,7 +1848,7 @@ fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
     let space = first.space;
     if !held_by_pre_send(ctx, first)?
         || !matches!(
-            send_gate(ctx, space)?,
+            send_gate(ctx, space, Some(first.meta.thread))?,
             SendGate::Paused(_) | SendGate::Waiting(_)
         )
     {
@@ -1969,15 +1970,13 @@ pub(crate) fn prepare_membership(
 }
 
 fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    if !matches!(
-        send_gate(ctx, space)?,
-        SendGate::Paused(_) | SendGate::Waiting(_)
-    ) {
-        return Ok(());
-    }
     if let Some(entry) = first_open(ctx, space)?
         && held_by_pre_send(ctx, &entry)?
         && matches!(entry.state, EntryState::Prepared { .. })
+        && matches!(
+            send_gate(ctx, space, Some(entry.meta.thread))?,
+            SendGate::Paused(_) | SendGate::Waiting(_)
+        )
     {
         // The received growth commit advanced the MLS epoch past this unaccepted send.
         // Its old ciphertext can no longer be accepted; any earlier accepted send was

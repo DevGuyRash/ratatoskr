@@ -854,6 +854,11 @@ enum ConsentSubjectSchema {
     Anyone,
     ViaBridge,
     Unknown,
+    NotifyAllowed,
+    PeerNotify,
+    DestinationOutside(std::collections::BTreeSet<String>),
+    PeerBelow(Via<EnforcementClass>),
+    LabelBelow(Via<ConfidentialityLabel>),
 }
 impl WireSchema for rtk_proto::ConsentSubject {
     const NAME: &'static str = "ConsentSubject";

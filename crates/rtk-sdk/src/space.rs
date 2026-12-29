@@ -2306,7 +2306,7 @@ impl Endpoint {
                     ctx.tx.delete(kind::PROPOSAL, proposal.id.as_bytes())?;
                     label = Some(completed);
                 }
-            } else if !agent_policy_validates(ctx, &record)? {
+            } else if !crate::egress::posture_allows(ctx, &record, None)? {
                 return Ok(Err(SdkError::Outcome(Outcome::PolicyDenied)));
             }
             acknowledge(ctx, &mut record)?;
@@ -2606,34 +2606,6 @@ pub(crate) fn separation_for(policy: &SpacePolicy) -> crate::ceremony::Separatio
     } else {
         crate::ceremony::Separation::Labeled
     }
-}
-
-/// An agent's endpoint applies its policy to a membership growth (§4.3 rule 49): every newly
-/// added principal must be one it accepts sending into a space with (its `space-posture`
-/// consent, with its operator's F3 allowances). Anything else is refused.
-pub(crate) fn agent_policy_validates(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
-    let (added, _) = growth(ctx, record)?;
-    let me = ctx.principal()?;
-    for principal in added
-        .iter()
-        .map(|cert| cert.principal)
-        .collect::<BTreeSet<_>>()
-    {
-        if principal == me {
-            continue;
-        }
-        let result = crate::consent::decide(
-            ctx,
-            rtk_proto::ConsentAction::SpacePosture,
-            record,
-            principal,
-            None,
-        )?;
-        if !result.is_allow() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// Record that this device acknowledged the space's current membership.
@@ -3700,6 +3672,19 @@ fn admission_consent_at(
     asked: Asked,
 ) -> Result<(rtk_proto::ConsentDecision, bool)> {
     let identity = ctx.identity()?;
+    // The complete roster and its declarations arrive with the Welcome.
+    let (action, mut world) = admission_world(
+        ctx,
+        invitation.space,
+        invitation.inviter,
+        &invitation.policy,
+        &invitation.group,
+        at,
+    )?;
+    world.notify_allowed = invitation.policy.policy.notify_allowed;
+    if !crate::consent::evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
+        return Ok((rtk_proto::ConsentDecision::Deny, false));
+    }
     // A device returns to the space it was in under the consent given when it joined.
     if let Some(record) = find(ctx.tx, invitation.space)?
         && returns(ctx.tx, &record)?
@@ -3730,14 +3715,6 @@ fn admission_consent_at(
         }
     }
     let direct = matches!(invitation.group.membership, MembershipLock::Pair(..));
-    let (action, mut world) = admission_world(
-        ctx,
-        invitation.space,
-        invitation.inviter,
-        &invitation.policy,
-        &invitation.group,
-        at,
-    )?;
     world.shared_space = shares_a_space;
     // A link's invitation names no member's rights (§13.9). It answers this device's own redemption
     // and comes from who made the link, which takes `invite` (§13.8, `verify_invitation`).
@@ -5530,6 +5507,9 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         admission_path(statement.join_intent.is_some()),
     )?;
     crate::label_state::advance(ctx, space)?;
+    if !crate::egress::posture_allows(ctx, &record, None)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
     // The newcomer passes on the withdrawals it holds, which may not have reached the space.
     crate::withdrawal::republish(ctx, space)?;
     crate::blocks::pass_on(ctx, space)?;

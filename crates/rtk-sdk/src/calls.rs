@@ -1520,7 +1520,7 @@ fn content_hold(
     if let Some(outcome) = crate::verification::hold(ctx, &record)? {
         return Ok(Some((outcome, None)));
     }
-    let proposal = match crate::outbox::send_gate(ctx, space)? {
+    let proposal = match crate::outbox::send_gate(ctx, space, None)? {
         SendGate::Waiting(Some(text)) => return Err(SdkError::AudienceChanged(space, text)),
         SendGate::Waiting(None) | SendGate::Refused => {
             return Ok(Some((Outcome::PolicyDenied, None)));

@@ -78,6 +78,16 @@ pub enum ConsentSubject {
     ViaBridge,
     /// An unknown party.
     Unknown,
+    /// A space whose policy permits notice registrations.
+    NotifyAllowed,
+    /// A current peer has registered a notice destination.
+    PeerNotify,
+    /// An egress destination outside the listed names or platforms.
+    DestinationOutside(BTreeSet<String>),
+    /// A peer with less enforcement than required.
+    PeerBelow(rtk_types::EnforcementClass),
+    /// A space with less confidentiality than required.
+    LabelBelow(rtk_types::ConfidentialityLabel),
 }
 
 /// The ten consent-controlled actions (§12.9).
@@ -176,6 +186,19 @@ impl ConsentRule {
     ) -> Result<Self, ProtoError> {
         if decision == ConsentDecision::Allow && expiry.is_none() {
             return Err(ProtoError::Invalid("consent rule: allow without expiry"));
+        }
+        if matches!(
+            subject,
+            ConsentSubject::NotifyAllowed
+                | ConsentSubject::PeerNotify
+                | ConsentSubject::DestinationOutside(_)
+                | ConsentSubject::PeerBelow(_)
+                | ConsentSubject::LabelBelow(_)
+        ) && (action != ConsentAction::SpacePosture || decision == ConsentDecision::Allow)
+        {
+            return Err(ProtoError::Invalid(
+                "consent rule: expected a space posture restriction",
+            ));
         }
         Ok(ConsentRule {
             subject,

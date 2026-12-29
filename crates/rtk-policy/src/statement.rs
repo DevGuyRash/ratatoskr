@@ -105,6 +105,7 @@ fn rule(rule: &ConsentRule) -> String {
         ConsentSubject::Anyone => "anyone".into(),
         ConsentSubject::ViaBridge => "anyone through a bridge".into(),
         ConsentSubject::Unknown => "an unknown party".into(),
+        other => crate::format_consent_subject(other),
     };
     let scope = match rule.scope() {
         ConsentScope::Global => "everywhere".into(),
