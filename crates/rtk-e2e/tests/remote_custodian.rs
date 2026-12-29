@@ -234,6 +234,13 @@ async fn journey(driver: &str) {
         }
     })
     .await;
+    if driver == "machine" {
+        let rotated = rtk(&laptop, &["custodian", "rotate"]).await;
+        assert_eq!(rotated["status"], "completed", "{rotated}");
+        let key = &rotated["result"]["key"];
+        assert_ne!(key, &machine.status["custodian_key"]);
+        tokio::task::block_in_place(|| machine.restart_after_rotation(key));
+    }
     drop(laptop.process.take());
     let found = scanner.scan_dir(laptop.state.path()).unwrap();
     assert!(found.is_empty(), "in the laptop's files: {found:?}");

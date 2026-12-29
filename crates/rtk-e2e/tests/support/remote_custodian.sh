@@ -63,6 +63,10 @@ case "$driver" in
   machine) ;;
   *) exit 1 ;;
 esac
+if [[ -e backup ]]; then
+  install -m600 seed /root/seed
+  bin/rtkd remote-custodian restore --state-dir "$state" --backup backup --key-file /root/seed
+fi
 bin/rtkd remote-custodian init --state-dir "$state" "${options[@]}" < "$pin" --url "$(cat url)" --address 127.0.0.1 \
   --listen 0.0.0.0:8443 --release-trust records/release-trust.rce \
   --conformance records/conformance.rce > status.part
@@ -100,7 +104,20 @@ case "$driver" in
     secret-tool store --label=custody ratatoskr-custodian signing < /root/original
     ;;
 esac
+host="$state/remote-custodian/host.rce"
+cp "$host" /root/original-host
 "${serve[@]}" < "$pin" &
+if [[ $driver == machine ]]; then
+  until [ -e restart ]; do kill -0 $!; keep_time; sleep 0.2; done
+  kill $!
+  wait $!
+  cmp -s "$host" /root/original-host && exit 1
+  cp /root/original-host "$host"
+  "${serve[@]}" < "$pin" &
+  while cmp -s "$host" /root/original-host; do kill -0 $!; sleep 0.2; done
+  bin/rtkd remote-custodian status --state-dir "$state" > restarted.part
+  mv restarted.part restarted
+fi
 until [ -e stop ]; do kill -0 $!; keep_time; sleep 0.2; done
 kill $!
 wait $!

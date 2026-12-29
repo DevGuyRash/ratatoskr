@@ -158,6 +158,66 @@ pub struct Machine {
     /// What the custodian's operator reads on its screen.
     pub status: Value,
 }
+/// A real sealed backup for the guest to restore before pairing (§7.11).
+async fn snapshot(directory: &Path) -> String {
+    use rtk_crypto::OsRng;
+    use rtk_custodian::{CellBackend, ConformanceInput, Custodian, CustodianConfig, StoreConfig};
+    use rtk_secrets::custody::Conformance;
+    use rtk_types::CustodianClass;
+    use std::{num::NonZeroUsize, sync::Arc};
+    let clock = Arc::new(rtk_env::SystemClock);
+    let custodian = Custodian::open(CustodianConfig {
+        deployment_keys: None,
+        verifier: None,
+        store: StoreConfig::Sqlite(directory.join("custodian.db")),
+        key_store: Arc::new(rtk_crypto::MemoryKeyStore::new()),
+        clock: clock.clone(),
+        network: None,
+        compute: Arc::new(
+            rtk_crypto::ComputePool::new(NonZeroUsize::MIN, NonZeroUsize::new(16).unwrap())
+                .unwrap(),
+        ),
+        conformance: ConformanceInput {
+            issued_at: rtk_env::Clock::now(&*clock),
+            facts: Conformance {
+                claimed: CustodianClass::Sc1,
+                signed_build_statement: true,
+                kt_digest_bound: true,
+                every_construction_listed: true,
+                reproducible_harness_pass: true,
+                pinned_vendor_attestation: false,
+                key_build_binding: false,
+                attested_until: None,
+            },
+            build_digest: [7; 32],
+            constructions: vec![rtkd_core::custody::REMOTE.into()],
+        },
+        cells: CellBackend::Unavailable,
+        rng: Box::new(OsRng),
+        gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        reviewed_adapters: Default::default(),
+    })
+    .await
+    .unwrap();
+
+    let recovery = rtk_crypto::X25519Secret::generate(&mut OsRng);
+    let (backup, _) = custodian
+        .backup_custody(
+            recovery.public_key(),
+            rtk_custodian::keys::BACKUP_DECLARATION,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+    let seed = rtk_custodian::backup::unwrap_key(&backup, &recovery).unwrap();
+    std::fs::write(
+        directory.join("backup"),
+        data_encoding::BASE64.encode(&rtk_codec::to_vec(&backup).unwrap()),
+    )
+    .unwrap();
+    support::private(&directory.join("seed"), seed.as_slice());
+    data_encoding::HEXLOWER.encode(&custodian.identity().custodian_key.to_bytes())
+}
 impl Machine {
     /// Start it with its clock `ahead` milliseconds ahead of this machine's.
     pub fn start(rtkd: &Path, ahead: i64, driver: &str) -> Self {
@@ -174,6 +234,8 @@ impl Machine {
         std::fs::set_permissions(bin.join("program"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         records(share.path(), rtkd);
+        let restored = (driver != "machine")
+            .then(|| tokio::runtime::Handle::current().block_on(snapshot(share.path())));
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -200,7 +262,16 @@ impl Machine {
             status: Value::Null,
         };
         machine.status = serde_json::from_slice(&machine.wait("status")).unwrap();
+        if let Some(key) = restored {
+            assert_eq!(machine.status["custodian_key"], key);
+        }
         machine
+    }
+    pub fn restart_after_rotation(&self, key: &Value) {
+        std::fs::write(self.path("restart"), b"").unwrap();
+        let current: Value = serde_json::from_slice(&self.wait("restarted")).unwrap();
+        assert_eq!(&current["custodian_key"], key);
+        assert_eq!(current["statement_key"], self.status["statement_key"]);
     }
     fn path(&self, name: &str) -> PathBuf {
         self.share.path().join(name)
