@@ -2249,7 +2249,12 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
     let latest = tx
         .get(state_key("latest-attempt", record.request_id.as_bytes()))
         .await?;
-    if original.is_some() && latest.is_some_and(|latest| latest != attempt) {
+    // A decision naming no attempt is stale as soon as the first one lands.
+    // A named attempt may itself be missing after a restore (§19).
+    if latest.is_some_and(|latest| {
+        record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
+            || (original.is_some() && latest != attempt)
+    }) {
         return Err(StoreError::Refused(Outcome::PolicyInputStale));
     }
     if let Some(proof) = &record.ceremony {
