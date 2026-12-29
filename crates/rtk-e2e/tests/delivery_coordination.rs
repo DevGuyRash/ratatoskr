@@ -923,6 +923,7 @@ async fn local_budget_slices_survive_restart_and_uncontrolled_spend_has_no_finit
         (true, Some(0), false),
     ] {
         let command = C::BindProvider {
+            report_key: None,
             ledger: child,
             model: rtk_delivery::ProviderModel {
                 adapter: "openai".into(),

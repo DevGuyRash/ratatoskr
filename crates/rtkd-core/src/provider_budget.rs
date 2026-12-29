@@ -15,6 +15,7 @@ use rtk_types::{HasOutcome, Outcome, RequestId, SpaceId};
 pub(crate) struct ProviderBudget {
     pub ledger: BudgetId,
     reservation: Reservation,
+    usage_reference: Option<[u8; 32]>,
 }
 
 /// Whether `operation` calls a provider that charges for it.
@@ -59,15 +60,23 @@ impl ProviderBudget {
             )
             .await
             .map_err(|error| Error::refused(error.outcome(), "provider budget reservation"))?;
-        let reservation = endpoint
+        let binding = endpoint
             .model_cost_binding(ledger, request)
             .await
-            .map_err(domain)?
+            .map_err(domain)?;
+        let usage_reference = binding
+            .report_key
+            .as_ref()
+            .map(|_| binding.usage_reference())
+            .transpose()
+            .map_err(domain)?;
+        let reservation = binding
             .reservation
             .ok_or_else(|| Error::refused(Outcome::BudgetUnboundable, "provider call maximum"))?;
         Ok(Self {
             ledger,
             reservation,
+            usage_reference,
         })
     }
 
@@ -80,7 +89,11 @@ impl ProviderBudget {
     ) -> Result<ModelReservation> {
         let digest = conversation
             .ok_or_else(|| Error::malformed("a provider call names its conversation"))?;
-        ModelReservation::from_reserved(&self.reservation, permit.ext_key, digest).map_err(domain)
+        Ok(
+            ModelReservation::from_reserved(&self.reservation, permit.ext_key, digest)
+                .map_err(domain)?
+                .with_usage_reference(self.usage_reference),
+        )
     }
 }
 

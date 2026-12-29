@@ -4182,6 +4182,7 @@ async fn provider_call() {
             concurrency: 4,
         },
         BudgetCommand::BindProvider {
+            report_key: None,
             model: rtk_delivery::ProviderModel {
                 adapter: "openai".into(),
                 model: "gpt-test".into(),

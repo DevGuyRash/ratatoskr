@@ -587,6 +587,10 @@ The supplied adapters send non-streaming Chat Completions and Messages. Neither 
 
 For a cancelled request, `safety.get` reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
 
+### Reconcile a lost provider reply
+
+For a provider or billing proxy that supplies signed final usage, pin its billing device verification key as `report_key` in `BindProvider`. The custodian sends an opaque `x-rtk-usage-reference` header (32 bytes in lowercase hex). The billing service signs `rtk_delivery::ProviderUsage` with the decoded reference and the final input and output token counts. Use `rtk_proto::Signed::sign` with its device key. Submit the signed record through `budget.apply` as `ReconcileProvider { ledger, request, report }`. The reference can also be read from the original `ModelCostBinding::usage_reference()`. Repeating the identical report is safe. The original key and prices apply even if a later binding changed them. Without a verified report, the disputed maximum stays charged. Leave `report_key` unset for providers without this facility.
+
 ## Paired exchange
 
 A reviewed twin read requires two different authorization codes for the same subject and scope. Upload both directly to the custodian in one message, each as a code optionally followed by LF and its PKCE verifier. Separate the two entries with two LF bytes. Leave off the trailing newline. The ordinary single-code format stays unchanged. No production operation currently has the required signed release review.

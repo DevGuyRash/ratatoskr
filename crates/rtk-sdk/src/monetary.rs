@@ -8,6 +8,12 @@ use rtk_delivery::{
 };
 use rtk_types::{AttemptId, HasOutcome, Outcome, RequestId};
 const LEDGER: &str = "monetary-ledger";
+type Tariff = (
+    CostInput,
+    Option<PriceTable>,
+    Option<rtk_crypto::VerifyingKey>,
+);
+const REPORT: &str = "monetary-usage-report";
 const PROVIDER: &str = "monetary-provider";
 const PRICES: &str = "monetary-prices";
 const BINDING: &str = "monetary-binding";
@@ -329,6 +335,7 @@ impl Endpoint {
                     ledger,
                     model,
                     limits,
+                    report_key,
                     prices,
                 } => {
                     let state = load(ctx, ledger)?;
@@ -345,14 +352,12 @@ impl Endpoint {
                     };
                     rtk_labels::combinations::reject(&facts)
                         .map_err(|e| SdkError::Outcome(e.outcome))?;
-                    if let Some((_, Some(old))) = ctx
-                        .tx
-                        .get::<(CostInput, Option<PriceTable>)>(PROVIDER, &key)?
+                    if let Some((_, Some(old), _)) = ctx.tx.get::<Tariff>(PROVIDER, &key)?
                         && prices.is_none_or(|p| p.version <= old.version)
                     {
                         return Err(Outcome::PolicyInputStale.into());
                     }
-                    ctx.tx.put(PROVIDER, &key, &(limits, prices))?;
+                    ctx.tx.put(PROVIDER, &key, &(limits, prices, report_key))?;
                     ledger
                 }
                 Command::Prices { ledger, prices } => {
@@ -389,11 +394,11 @@ impl Endpoint {
                         }
                         return view(&ledger);
                     }
-                    let prices = if let Some(provider) = &model {
+                    let (prices, report_key) = if let Some(provider) = &model {
                         let key = tariff_key(id, provider)?;
-                        let (limits, prices) = ctx
+                        let (limits, prices, report_key) = ctx
                             .tx
-                            .get::<(CostInput, Option<PriceTable>)>(PROVIDER, &key)?
+                            .get::<Tariff>(PROVIDER, &key)?
                             .ok_or(Outcome::BudgetUnboundable)?;
                         if input.max_input > limits.max_input
                             || input.max_output > limits.max_output
@@ -402,9 +407,9 @@ impl Endpoint {
                         {
                             return Err(Outcome::BudgetUnboundable.into());
                         }
-                        prices
+                        (prices, report_key)
                     } else {
-                        ctx.tx.get::<PriceTable>(PRICES, &id.0)?
+                        (ctx.tx.get::<PriceTable>(PRICES, &id.0)?, None)
                     };
                     let mode = if ledger.advisory() {
                         rtk_delivery::BudgetMode::Advisory
@@ -474,6 +479,7 @@ impl Endpoint {
                             request,
                             content,
                             model,
+                            report_key,
                             input,
                             prices,
                             reservation,
@@ -481,6 +487,44 @@ impl Endpoint {
                     )?;
                     store(ctx, &mut ledger)?;
                     id
+                }
+                Command::ReconcileProvider {
+                    ledger,
+                    request,
+                    report,
+                } => {
+                    let key = binding_key(ledger, request);
+                    let binding: ModelCostBinding =
+                        ctx.tx.get(BINDING, &key)?.ok_or(Outcome::NotFound)?;
+                    let signer = binding.report_key.as_ref().ok_or(Outcome::PolicyDenied)?;
+                    let usage = report
+                        .verify(signer)
+                        .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;
+                    if usage.reference != binding.usage_reference()?
+                        || !ctx.tx.exists(STARTED, &key)?
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    if let Some(old) = ctx
+                        .tx
+                        .get::<rtk_proto::Signed<rtk_delivery::ProviderUsage>>(REPORT, &key)?
+                    {
+                        if old != report {
+                            return Err(Outcome::CasConflict.into());
+                        }
+                        return view(&load(ctx, ledger)?);
+                    }
+                    let attempt = AttemptId::from_bytes(*request.as_bytes());
+                    if load(ctx, ledger)?
+                        .reservation(attempt)
+                        .is_none_or(|r| r.state != rtk_delivery::ReservationState::Disputed)
+                    {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    let result =
+                        settle_usage(ctx, &binding, usage.input_tokens, usage.output_tokens)?;
+                    ctx.tx.put(REPORT, &key, &report)?;
+                    return Ok(result);
                 }
                 Command::Ambiguous {
                     ledger: id,
@@ -647,62 +691,7 @@ impl Endpoint {
                 .tx
                 .get(BINDING, &binding_key(ledger, request))?
                 .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            let prices = binding
-                .prices
-                .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?;
-            if binding.input.max_input.is_none_or(|max| input_tokens > max)
-                || binding
-                    .input
-                    .max_output
-                    .is_none_or(|max| output_tokens > max)
-            {
-                return Err(Outcome::BudgetDenied.into());
-            }
-            // Price finite authenticated usage with the same cost model used for reservation.
-            let actual = rtk_delivery::defensible_maximum(
-                rtk_delivery::CostInput {
-                    max_input: Some(input_tokens),
-                    max_output: Some(output_tokens),
-                    provider_output_cap: true,
-                    tool_cost: binding.input.tool_cost,
-                },
-                Some(prices),
-                rtk_delivery::BudgetMode::Strict,
-            )?
-            .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?
-            .amount();
-            let mut ledger_state = load(ctx, ledger)?;
-            let attempt = AttemptId::from_bytes(*request.as_bytes());
-            if let Some(previous) = ctx
-                .tx
-                .get::<rtk_delivery::Reservation>(RETIRED, &reservation_key(ledger, attempt))?
-            {
-                return if previous.settled == actual {
-                    view(&ledger_state)
-                } else {
-                    Err(Outcome::CasConflict.into())
-                };
-            }
-            let reservation = ledger_state
-                .reservation(attempt)
-                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            match reservation.state {
-                rtk_delivery::ReservationState::Reserved => {
-                    ledger_state.settle(attempt, actual)?;
-                }
-                rtk_delivery::ReservationState::Disputed => {
-                    ledger_state.reconcile(attempt, actual)?;
-                }
-                rtk_delivery::ReservationState::Settled if reservation.settled == actual => {
-                    return view(&ledger_state);
-                }
-                _ => return Err(Outcome::CasConflict.into()),
-            }
-            if !ctx.tx.exists(ENDED, &binding_key(ledger, request))? {
-                release_slot(ctx, ledger)?;
-            }
-            store(ctx, &mut ledger_state)?;
-            view(&ledger_state)
+            settle_usage(ctx, &binding, input_tokens, output_tokens)
         })
         .await
     }
@@ -776,4 +765,70 @@ impl Endpoint {
         })
         .await
     }
+}
+
+fn settle_usage(
+    ctx: &Ctx<'_>,
+    binding: &ModelCostBinding,
+    input_tokens: u64,
+    output_tokens: u64,
+) -> Result<BudgetView> {
+    let ledger = binding.ledger;
+    let request = binding.request;
+    let prices = binding
+        .prices
+        .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?;
+    if binding.input.max_input.is_none_or(|max| input_tokens > max)
+        || binding
+            .input
+            .max_output
+            .is_none_or(|max| output_tokens > max)
+    {
+        return Err(Outcome::BudgetDenied.into());
+    }
+    // Price finite authenticated usage with the same cost model used for reservation.
+    let actual = rtk_delivery::defensible_maximum(
+        rtk_delivery::CostInput {
+            max_input: Some(input_tokens),
+            max_output: Some(output_tokens),
+            provider_output_cap: true,
+            tool_cost: binding.input.tool_cost,
+        },
+        Some(prices),
+        rtk_delivery::BudgetMode::Strict,
+    )?
+    .ok_or(SdkError::Outcome(Outcome::BudgetUnboundable))?
+    .amount();
+    let mut ledger_state = load(ctx, ledger)?;
+    let attempt = AttemptId::from_bytes(*request.as_bytes());
+    if let Some(previous) = ctx
+        .tx
+        .get::<rtk_delivery::Reservation>(RETIRED, &reservation_key(ledger, attempt))?
+    {
+        return if previous.settled == actual {
+            view(&ledger_state)
+        } else {
+            Err(Outcome::CasConflict.into())
+        };
+    }
+    let reservation = ledger_state
+        .reservation(attempt)
+        .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+    match reservation.state {
+        rtk_delivery::ReservationState::Reserved => {
+            ledger_state.settle(attempt, actual)?;
+        }
+        rtk_delivery::ReservationState::Disputed => {
+            ledger_state.reconcile(attempt, actual)?;
+        }
+        rtk_delivery::ReservationState::Settled if reservation.settled == actual => {
+            return view(&ledger_state);
+        }
+        _ => return Err(Outcome::CasConflict.into()),
+    }
+    if !ctx.tx.exists(ENDED, &binding_key(ledger, request))? {
+        release_slot(ctx, ledger)?;
+    }
+    store(ctx, &mut ledger_state)?;
+    view(&ledger_state)
 }

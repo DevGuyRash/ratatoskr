@@ -81,6 +81,13 @@ impl BoundAdapter for Adapter {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         )];
+        if let Some(reference) = reservation.usage_reference {
+            headers.push((
+                http::HeaderName::from_static("x-rtk-usage-reference"),
+                http::HeaderValue::from_str(&data_encoding::HEXLOWER.encode(&reference))
+                    .map_err(|_| outside())?,
+            ));
+        }
         if self.0.id == "anthropic" {
             headers.push((
                 http::HeaderName::from_static("anthropic-version"),

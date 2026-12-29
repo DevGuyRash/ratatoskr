@@ -16,6 +16,8 @@ pub struct ModelReservation {
     output_limit: u64,
     maximum_cost: u64,
     price_version: rtk_types::Generation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage_reference: Option<[u8; 32]>,
 }
 impl ModelReservation {
     pub const fn output_limit(&self) -> u64 {
@@ -30,6 +32,7 @@ impl ModelReservation {
             return Err(Outcome::BudgetDenied.into());
         }
         Ok(Self {
+            usage_reference: None,
             attempt: reservation.id,
             external_key,
             content_hash,
@@ -37,6 +40,11 @@ impl ModelReservation {
             maximum_cost: reservation.maximum.amount(),
             price_version: reservation.maximum.price_version(),
         })
+    }
+    /// Bind the provider-visible correlation value to the same passport as the limit.
+    pub fn with_usage_reference(mut self, reference: Option<[u8; 32]>) -> Self {
+        self.usage_reference = reference;
+        self
     }
     pub fn digest(&self) -> Result<String> {
         Ok(data_encoding::HEXLOWER.encode(&rtk_proto::tagged_digest(

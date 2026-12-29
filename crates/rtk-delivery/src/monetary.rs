@@ -36,6 +36,8 @@ pub enum BudgetCommand {
         ledger: BudgetId,
         model: ProviderModel,
         limits: CostInput,
+        /// Optional pinned public key of the provider's billing device.
+        report_key: Option<rtk_crypto::VerifyingKey>,
         prices: Option<PriceTable>,
     },
     /// Prices for standalone reservations, never a fallback for provider calls.
@@ -48,6 +50,12 @@ pub enum BudgetCommand {
         space: SpaceId,
         request: RequestId,
         input: CostInput,
+    },
+    /// A late signed report can only reconcile the matching disputed generation.
+    ReconcileProvider {
+        ledger: BudgetId,
+        request: RequestId,
+        report: rtk_proto::Signed<ProviderUsage>,
     },
     Ambiguous {
         ledger: BudgetId,
@@ -117,7 +125,30 @@ pub struct ModelCostBinding {
     pub content: [u8; 32],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ProviderModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_key: Option<rtk_crypto::VerifyingKey>,
     pub input: CostInput,
     pub prices: Option<PriceTable>,
     pub reservation: Option<Reservation>,
+}
+
+/// Final token counts from a billing device. The provider only sees an opaque reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderUsage {
+    pub reference: [u8; 32],
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+impl rtk_proto::Statement for ProviderUsage {
+    fn statement_class(&self) -> rtk_crypto::StatementClass {
+        rtk_crypto::StatementClass::new(
+            "ratatoskr.budget.provider-usage",
+            rtk_crypto::KeyClass::Device,
+        )
+    }
+}
+impl ModelCostBinding {
+    pub fn usage_reference(&self) -> Result<[u8; 32], rtk_proto::ProtoError> {
+        rtk_proto::tagged_digest("ratatoskr.budget.usage-reference", self)
+    }
 }

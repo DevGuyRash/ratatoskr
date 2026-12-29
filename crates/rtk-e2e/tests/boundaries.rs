@@ -3114,6 +3114,7 @@ const TYPED_FEATURES: &[&str] = &["adapter-crypto", "adapter-reference", "adapte
 /// and the typed provider call a tool makes through `rtk run` (§14.3).
 #[cfg(target_os = "linux")]
 struct Provider {
+    billing: rtk_crypto::SigningKey,
     fixture: secret::Fixture,
     ledger: rtk_delivery::BudgetId,
     handle: rtk_types::SecretHandleId,
@@ -3177,6 +3178,8 @@ impl Provider {
                 .call::<ops::Confirm>(&fixture.confirm(&proposal).await)
                 .await,
         );
+        let billing =
+            rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
         let ledger = rtk_delivery::BudgetId([7; 16]);
         for command in [
             rtk_delivery::BudgetCommand::Create {
@@ -3187,6 +3190,7 @@ impl Provider {
                 concurrency: 4,
             },
             rtk_delivery::BudgetCommand::BindProvider {
+                report_key: Some(billing.verifying_key()),
                 model: rtk_delivery::ProviderModel {
                     adapter: "openai".into(),
                     model: "gpt-test".into(),
@@ -3228,6 +3232,7 @@ impl Provider {
         })
         .to_string();
         Self {
+            billing,
             fixture,
             ledger,
             handle,
@@ -3478,6 +3483,62 @@ async fn a_provider_call_whose_custodian_answer_is_lost_holds_its_maximum_disput
     );
     assert_eq!(provider.fixture.api.completions(), vec![64]);
     drop(run);
+    let daemon = &provider.fixture.daemon;
+    let ledger = provider.ledger;
+    let held = completed(
+        daemon
+            .call::<ops::BudgetGet>(&BudgetGetRequest {
+                ledger: Rce::new(&ledger).unwrap(),
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    let request = rtk_types::RequestId::from_bytes(*held.reservations[0].id.as_bytes());
+    let report = rtk_proto::Signed::sign(
+        rtk_delivery::ProviderUsage {
+            reference: provider
+                .fixture
+                .api
+                .usage_reference()
+                .expect("reference arrived with the provider call"),
+            input_tokens: 12,
+            output_tokens: 5,
+        },
+        &provider.billing,
+    )
+    .unwrap();
+    let reconcile = async |report| {
+        daemon
+            .call::<ops::BudgetApply>(&BudgetRequest {
+                command: Rce::new(&rtk_delivery::BudgetCommand::ReconcileProvider {
+                    ledger,
+                    request,
+                    report,
+                })
+                .unwrap(),
+            })
+            .await
+    };
+    let mut forged = report.clone();
+    forged.statement.input_tokens = 0;
+    assert!(matches!(
+        reconcile(forged).await.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    assert_eq!(provider.amounts().await, Some((0, maximum, maximum)));
+    for _ in 0..2 {
+        let charged = completed(reconcile(report.clone()).await).decode().unwrap();
+        assert_eq!(
+            (charged.settled, charged.disputed, charged.headroom),
+            (62, 0, 10_000_000 - 62)
+        );
+    }
+    assert_eq!(provider.amounts().await, Some((0, 62, 0)));
+    assert_eq!(provider.fixture.api.completions(), vec![64]);
     provider.fixture.stop().await;
 }
 

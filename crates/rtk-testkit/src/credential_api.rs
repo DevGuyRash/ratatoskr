@@ -1,5 +1,5 @@
 //! A pinned credential destination for the real §7.11 routing scenario. It records only
-//! authorization counts, never request credentials, bodies, headers or log captures.
+//! authorization counts, limits and opaque usage references, never request credentials, bodies or log captures.
 use crate::{TestCa, https::HttpsServer};
 use axum::{
     Router,
@@ -26,6 +26,7 @@ struct ApiState {
     revoked: AtomicUsize,
     /// The `max_tokens` of every chat completion asked for, in order.
     completions: std::sync::Mutex<Vec<u64>>,
+    usage_reference: std::sync::Mutex<Option<[u8; 32]>>,
     /// While set, an accepted chat completion's answer waits until the test releases it.
     hold: std::sync::atomic::AtomicBool,
     accepted: tokio::sync::Notify,
@@ -61,6 +62,7 @@ impl CredentialApi {
             issued_under: std::sync::Mutex::new(None),
             revoked: AtomicUsize::new(0),
             completions: std::sync::Mutex::new(Vec::new()),
+            usage_reference: std::sync::Mutex::new(None),
             hold: std::sync::atomic::AtomicBool::new(false),
             accepted: tokio::sync::Notify::new(),
             disconnected: tokio::sync::Notify::new(),
@@ -111,6 +113,14 @@ impl CredentialApi {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+    /// The opaque billing reference sent with the last completion.
+    pub fn usage_reference(&self) -> Option<[u8; 32]> {
+        *self
+            .state
+            .usage_reference
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
     /// Hold the answer of the next accepted chat completion: the provider has done the work,
     /// and the caller hears of it only after [`Self::release_completion`].
     pub fn hold_completion(&self) {
@@ -159,6 +169,13 @@ async fn chat_completion(
         let Some(limit) = request["max_tokens"].as_u64() else {
             return (StatusCode::BAD_REQUEST, "{}".into());
         };
+        *state
+            .usage_reference
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = headers
+            .get("x-rtk-usage-reference")
+            .and_then(|v| data_encoding::HEXLOWER.decode(v.as_bytes()).ok())
+            .and_then(|v| v.try_into().ok());
         state
             .completions
             .lock()
