@@ -701,8 +701,20 @@ pub(crate) enum Used {
     /// It may have happened.
     Unknown,
 }
+pub(crate) struct WebhookCheck<'a> {
+    pub internal: bool,
+    pub source: Option<std::net::IpAddr>,
+    pub check: std::pin::Pin<Box<dyn Future<Output = rtk_webhooks::Result<()>> + Send + 'a>>,
+}
 /// A custodian's gate for a caller that need not know which one it is.
 pub(crate) trait Custody: Send + Sync {
+    fn webhook<'a>(
+        &'a self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: &'a rtk_sdk::EffectPermit,
+        check: WebhookCheck<'a>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>>;
     fn run<'a>(
         &'a self,
         handle: SecretHandleId,
@@ -711,6 +723,19 @@ pub(crate) trait Custody: Send + Sync {
     ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>>;
 }
 impl<G: Gate> Custody for SecretUse<G> {
+    fn webhook<'a>(
+        &'a self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: &'a rtk_sdk::EffectPermit,
+        check: WebhookCheck<'a>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Used> + Send + 'a>> {
+        Box::pin(async move {
+            self.perform_checked(handle, wanted, Some(permit), Some(check))
+                .await
+                .used
+        })
+    }
     fn run<'a>(
         &'a self,
         handle: SecretHandleId,
@@ -742,6 +767,15 @@ impl<G: Gate> SecretUse<G> {
         wanted: BoundUse,
         permit: Option<&rtk_sdk::EffectPermit>,
     ) -> Performed {
+        self.perform_checked(handle, wanted, permit, None).await
+    }
+    async fn perform_checked(
+        &self,
+        handle: SecretHandleId,
+        wanted: BoundUse,
+        permit: Option<&rtk_sdk::EffectPermit>,
+        check: Option<WebhookCheck<'_>>,
+    ) -> Performed {
         let verdict = verifies(&wanted.name);
         let (call, sequenced) = match self.authorized(handle, &wanted, permit).await {
             Ok(authorized) => authorized,
@@ -760,14 +794,35 @@ impl<G: Gate> SecretUse<G> {
         let answer = match refused {
             Some(answer) => answer,
             None => {
-                let answer = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    self.gate.call(GateCall::Use(Box::new(call))),
-                )
+                let answer = tokio::time::timeout(Duration::from_secs(30), async {
+                    let Some(check) = check else {
+                        return self.gate.call(GateCall::Use(Box::new(call))).await;
+                    };
+                    let nonce = call.passport.statement.nonce;
+                    let ready = self
+                        .gate
+                        .call(GateCall::ConnectWebhook {
+                            call: Box::new(call),
+                            internal: check.internal,
+                            source: check.source,
+                        })
+                        .await?;
+                    if ready != GateAnswer::Done {
+                        return Ok(ready);
+                    }
+                    let allowed = check.check.await.is_ok();
+                    self.gate
+                        .call(GateCall::ReleaseWebhook { nonce, allowed })
+                        .await
+                })
                 .await;
                 match answer {
                     Ok(Ok(GateAnswer::Use(answer))) => answer,
-                    Ok(Ok(GateAnswer::Refused(outcome))) => return Performed::refused(outcome),
+                    Ok(Ok(GateAnswer::Refused(outcome)))
+                        if !matches!(outcome, Outcome::OutcomeUnknown { .. }) =>
+                    {
+                        return Performed::refused(outcome);
+                    }
                     _ => {
                         return Performed {
                             used: Used::Unknown,

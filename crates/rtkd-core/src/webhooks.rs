@@ -1964,15 +1964,6 @@ impl Sink<'_> {
             self.stopped(Outcome::CapabilityAbsent);
             return CallResult::NotSent;
         };
-        if let Err(error) = recheck.await {
-            self.stopped(error.outcome());
-            return not_sent(
-                withheld
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone(),
-            );
-        }
         let Ok(sink) = rtk_net::Destination::parse(&config.sink_url) else {
             self.stopped(Outcome::Malformed);
             return CallResult::NotSent;
@@ -1987,7 +1978,29 @@ impl Sink<'_> {
             parameters.push(("repeat", Parameter::Boolean(repeat)));
         }
         let wanted = BoundUse::new("webhook-v1", operation, parameters, event.bytes().to_vec());
-        let used = custody.run(handle, wanted, Some(permit)).await;
+        let Ok(policy) = round.context.config.webhooks() else {
+            return CallResult::NotSent;
+        };
+        let used = custody
+            .webhook(
+                handle,
+                wanted,
+                permit,
+                crate::notify_worker::WebhookCheck {
+                    internal: self.hook.registration.internal_exception().is_some(),
+                    source: policy.source_address,
+                    check: Box::pin(recheck),
+                },
+            )
+            .await;
+        if let Some(reason) = withheld
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            self.stopped(reason.clone());
+            return not_sent(Some(reason));
+        }
         let unknown = || {
             CallResult::Ambiguous(ExternalResponse {
                 status: None,

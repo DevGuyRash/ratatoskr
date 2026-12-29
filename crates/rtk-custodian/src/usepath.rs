@@ -321,7 +321,7 @@ impl Custodian {
             .unwrap_or_else(|_| refused(Outcome::OutcomeUnknown { reason: None }, None))
     }
 
-    async fn use_owned(&self, call: UseCall) -> UseAnswer {
+    pub(crate) async fn use_owned(&self, call: UseCall) -> UseAnswer {
         match Box::pin(self.use_inner(&call, false)).await {
             Ok(Some(answer)) => answer,
             Ok(None) => refused(Outcome::Malformed, None),

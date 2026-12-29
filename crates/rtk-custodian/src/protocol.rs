@@ -617,6 +617,14 @@ pub enum RelayLookup {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)] // one call per frame; boxing would buy nothing
 pub enum GateCall {
+    /// §17.3. Begin the bound use, pausing after TLS until the endpoint checks the source.
+    ConnectWebhook {
+        call: Box<UseCall>,
+        internal: bool,
+        source: Option<std::net::IpAddr>,
+    },
+    /// Release only the connected attempt that asked, once.
+    ReleaseWebhook { nonce: [u8; 32], allowed: bool },
     /// §7.11 Only a locally approved recovery key, and never a partitioned slice.
     BackupCustody {
         recovery: X25519Public,

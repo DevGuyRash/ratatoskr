@@ -350,6 +350,14 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .destroy_cell(cell)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::ConnectWebhook {
+            call,
+            internal,
+            source,
+        } => custodian.connect_webhook(*call, internal, source).await,
+        GateCall::ReleaseWebhook { nonce, allowed } => {
+            custodian.release_webhook(nonce, allowed).await
+        }
         GateCall::Use(call) => GateAnswer::Use(custodian.use_secret(*call).await),
         GateCall::ActivatedGrants {
             space,
