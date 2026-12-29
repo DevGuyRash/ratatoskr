@@ -652,7 +652,7 @@ pub struct AttachmentInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expires_at: Option<Timestamp>,
-    /// This endpoint has erased the key. No assertion about any other copy.
+    /// This use has ended. The authenticated body can still supply the key for a report.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub erased: bool,
     pub index: u32,

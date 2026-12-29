@@ -618,7 +618,7 @@ fn a_copy_without_its_burned_excerpt_opens_only_as_a_redacted_one() {
 }
 
 #[test]
-fn attachment_deadline_is_committed_and_key_erasure_is_local_only() {
+fn attachment_deadline_and_key_are_both_authenticated() {
     let keys = keys();
     let mut body = full_body();
     body.attachments[0].expires_at = Some(at(5000));
@@ -627,19 +627,10 @@ fn attachment_deadline_is_committed_and_key_erasure_is_local_only() {
         .retention_class
         .with_attachment_deadline(body.attachment_deadline());
     let mut sent = send(&keys, timed_header, &body, &[4096]);
-    let local = |sent: &Sent| {
-        UnvalidatedMessage::from(sent.deliver.clone()).open_after_attachment_erasure(
-            &keys.broker.verifying_key(),
-            &keys.device.verifying_key(),
-            &sent.aad,
-            &sent.plaintext,
-        )
-    };
     assert_eq!(
         open(&keys, &sent).unwrap().body().attachments[0].expires_at,
         Some(at(5000))
     );
-    assert!(local(&sent).is_err());
     body.attachments[0].expires_at = Some(at(6000));
     sent.plaintext = body.to_plaintext(&[4096]).unwrap().1;
     assert_eq!(
@@ -653,8 +644,4 @@ fn attachment_deadline_is_committed_and_key_erasure_is_local_only() {
         open(&keys, &sent).unwrap_err(),
         ProtoError::HeaderMismatch("content_commitment")
     );
-    let opened = local(&sent).unwrap();
-    assert!(opened.body().attachments[0].erased());
-    assert!(opened.body().quote.is_some());
-    assert_eq!(opened.body().payload, body.payload);
 }

@@ -1,11 +1,10 @@
 //! STREAM attachments and bounded ciphertext transfer (§7.9). Blob adapters authenticate the
 //! endpoint to the broker; they never receive an attachment key or plaintext.
 use crate::endpoint::{Ctx, Endpoint};
-use crate::store::{Tx, kind, seq_key};
+use crate::store::Tx;
 use crate::{Result, SdkError};
 use rtk_crypto::{AttachmentOpener, AttachmentSealer, CHUNK_SIZE, SEALED_CHUNK_SIZE};
 use rtk_proto::Attachment;
-use rtk_retention::policy::AttachmentFloors;
 use rtk_types::{HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
 use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -192,181 +191,22 @@ pub(crate) fn check_deadline(
 }
 
 const EXPIRY: &str = "attachment-expiry";
-pub(crate) const ERASED: &str = "attachment-erased";
-
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub(crate) enum CopyOf {
-    Draft(crate::OutboxId),
-    History(MessageRef),
-}
-
-const FLOORS: &str = "attachment-floors";
-
-/// Called only after the policy signature, generation, claimed change and
-/// administrator's authority have been checked at the sequencing time.
-pub(crate) fn floor_changed(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    old: rtk_types::DurationMs,
-    new: rtk_types::DurationMs,
-) -> Result<()> {
-    if old == new {
-        return Ok(());
-    }
-    let mut changes = ctx
-        .tx
-        .get::<AttachmentFloors>(FLOORS, space.as_bytes())?
-        .unwrap_or_default();
-    changes.record(ctx.now, new);
-    ctx.tx.put(FLOORS, space.as_bytes(), &changes)?;
-    // Raising can wait for the old wake-up. A release can bring one forward.
-    if new < old {
-        let mut after = None;
-        loop {
-            let page =
-                ctx.tx
-                    .scan_after::<(Timestamp, CopyOf)>(EXPIRY, &[], after.as_deref(), 64)?;
-            if page.is_empty() {
-                break;
-            }
-            for (key, (_, copy)) in page {
-                if let CopyOf::History(message) = copy
-                    && message.space == space
-                {
-                    ctx.tx.delete(EXPIRY, &key)?;
-                    if let Some(bytes) = ctx
-                        .tx
-                        .get_secret(kind::MESSAGE, &seq_key(space, message.seq))?
-                    {
-                        schedule(ctx.tx, copy, &crate::store::stored_body(&bytes)?)?;
-                    }
-                }
-                after = Some(key);
-            }
-        }
-        expire(ctx.tx, ctx.clock)?;
-    }
-    Ok(())
-}
-
-/// A draft's expiry is absolute. A live history copy is governed by the
-/// changes sequenced before its end, measured from the original acceptance.
-pub(crate) fn effective(
-    tx: &Tx<'_>,
-    message: MessageRef,
-    original: Timestamp,
-) -> Result<Timestamp> {
-    let Some(changes) = tx.get::<AttachmentFloors>(FLOORS, message.space.as_bytes())? else {
-        return Ok(original);
-    };
-    let held = crate::receive::held(tx, message)?;
-    Ok(changes
-        .lifetime(
-            held.annotation.statement.delivered_at,
-            original,
-            held.header.statement.retention_class.floor(),
-        )
-        .0)
-}
-
-// One ordered wake-up per copy. Drafts move in the queue, so follow their stable ID.
-pub(crate) fn schedule(tx: &Tx<'_>, copy: CopyOf, body: &rtk_proto::SealedBody) -> Result<()> {
-    if let Some(at) = body
-        .attachments
-        .iter()
-        .filter(|a| !a.erased())
-        .filter_map(|a| a.expires_at)
-        .min()
-    {
-        let at = match copy {
-            CopyOf::History(message) => effective(tx, message, at)?,
-            CopyOf::Draft(_) => at,
-        };
-        let mut key = at.as_millis().to_be_bytes().to_vec();
-        key.extend_from_slice(&rtk_codec::to_vec(&copy)?);
-        tx.put(EXPIRY, &key, &(at, copy))?;
-    }
-    Ok(())
-}
-
+// A file end removes cached ciphertext and resumable transfer state.
+// Keep the exact authenticated body for §9.4 until the message burns.
 pub(crate) fn expire(tx: &Tx<'_>, now: Timestamp) -> Result<()> {
-    while let Some((key, (at, copy))) = tx
-        .scan_after::<(Timestamp, CopyOf)>(EXPIRY, &[], None, 1)?
+    while let Some((key, (at, cache))) = tx
+        .scan_after::<(Timestamp, Vec<u8>)>(EXPIRY, &[], None, 1)?
         .pop()
     {
         if at > now {
             break;
         }
         tx.delete(EXPIRY, &key)?;
-        match copy {
-            CopyOf::History(message) => {
-                let key = seq_key(message.space, message.seq);
-                if let Some(bytes) = tx.get_secret(kind::MESSAGE, &key)? {
-                    let held = crate::receive::held(tx, message)?;
-                    if held.reference() == message {
-                        let revised = effective(tx, message, at)?;
-                        if revised > now {
-                            // Recompute from the original signed deadlines, including
-                            // any siblings that expire independently.
-                            schedule(tx, copy, &crate::store::stored_body(&bytes)?)?;
-                            continue;
-                        }
-                        let bytes = erase(tx, copy, &bytes, now)?;
-                        tx.put_with_secret(kind::MESSAGE, &key, &held, Some(&bytes))?;
-                    }
-                }
-            }
-            CopyOf::Draft(id) => {
-                if let Some(entry) = crate::outbox::load(tx, id)?
-                    && let Some(bytes) = crate::outbox::body(tx, &entry)?
-                {
-                    let bytes = erase(tx, copy, &bytes, now)?;
-                    tx.put_with_secret(
-                        kind::OUTBOX,
-                        &crate::outbox::entry_key(entry.space, entry.order),
-                        &entry,
-                        Some(&bytes),
-                    )?;
-                }
-            }
-        }
+        tx.delete_prefix(CACHE, &cache)?;
+        tx.delete(VERIFIED, &cache)?;
+        tx.delete(RANGE, &cache)?;
     }
     Ok(())
-}
-
-fn erase(tx: &Tx<'_>, copy: CopyOf, bytes: &[u8], now: Timestamp) -> Result<Zeroizing<Vec<u8>>> {
-    let mut body = crate::store::stored_body(bytes)?;
-    if let CopyOf::History(message) = copy {
-        let key = seq_key(message.space, message.seq);
-        if !tx.exists(ERASED, &key)? {
-            tx.put(ERASED, &key, &body.timed_key_hashes())?;
-        }
-    }
-    for (index, a) in body.attachments.iter_mut().enumerate() {
-        let Some(original) = a.expires_at else {
-            continue;
-        };
-        let at = match copy {
-            CopyOf::Draft(_) => original,
-            CopyOf::History(message) => effective(tx, message, original)?,
-        };
-        if at <= now && !a.erased() {
-            a.sealed.key = rtk_crypto::AttachmentKey::from_bytes([0; 32]);
-            if let CopyOf::History(message) = copy {
-                let key = cache_key(message, index)?;
-                tx.delete_prefix(CACHE, &key)?;
-                tx.delete(VERIFIED, &key)?;
-                tx.delete(RANGE, &key)?;
-            }
-        }
-    }
-    schedule(tx, copy, &body)?;
-    let (_, mut result) = body.to_plaintext(&[])?;
-    if result.len() > bytes.len() {
-        return Err(SdkError::Invalid("attachment redaction grew the body"));
-    }
-    result.resize(bytes.len(), 0);
-    Ok(result)
 }
 
 fn read_gate(
@@ -375,7 +215,7 @@ fn read_gate(
     deadline: Option<Timestamp>,
 ) -> Result<std::result::Result<(), Outcome>> {
     if let Some(at) = deadline
-        && effective(ctx.tx, message, at)? <= ctx.clock
+        && at <= ctx.clock
     {
         return Ok(Err(Outcome::TargetBurned));
     }
@@ -430,13 +270,7 @@ fn attachment(
         return Err(Outcome::NotFound.into());
     }
     let selected = body.attachments.swap_remove(index);
-    if selected.erased()
-        || selected
-            .expires_at
-            .map(|at| effective(ctx.tx, message, at))
-            .transpose()?
-            .is_some_and(|at| at <= ctx.clock)
-    {
+    if selected.expires_at.is_some_and(|at| at <= ctx.clock) {
         return Ok(Err(Outcome::TargetBurned));
     }
     Ok(Ok((
@@ -587,7 +421,7 @@ impl Endpoint {
             let bytes: Vec<u8> = self
                 .run(move |ctx| {
                     if let Some(at) = deadline
-                        && effective(ctx.tx, message, at)? <= ctx.clock
+                        && at <= ctx.clock
                     {
                         return Ok(Err(Outcome::TargetBurned));
                     }
@@ -1037,24 +871,15 @@ pub(crate) fn record(
     body: &rtk_proto::SealedBody,
 ) -> Result<()> {
     let tx = ctx.tx;
-    // A prepared draft can lose its local key while its immutable ciphertext awaits
-    // acceptance. Its history copy is already redacted when it gets a sequence number.
-    if body.attachments.iter().any(|a| a.erased()) {
-        tx.put(
-            ERASED,
-            &seq_key(message.space, message.seq),
-            &Vec::<[u8; 32]>::new(),
-        )?;
+    for (index, file) in body.attachments.iter().enumerate() {
+        if let Some(at) = file.expires_at {
+            let cache = cache_key(message, index)?;
+            let mut key = at.as_millis().to_be_bytes().to_vec();
+            key.extend_from_slice(&cache);
+            tx.put(EXPIRY, &key, &(at, cache))?;
+        }
     }
-    schedule(tx, CopyOf::History(message), body)?;
-    // Late arrivals must lose the key in the transaction that receives them.
-    if body
-        .attachments
-        .iter()
-        .any(|a| a.expires_at.is_some_and(|at| at <= ctx.clock))
-    {
-        expire(tx, ctx.clock)?;
-    }
+    expire(tx, ctx.clock)?;
     // A message shared again carries its original's attachments, which burn with the original.
     let shared = matches!(&body.payload, rtk_proto::Payload::External(value)
         if value.source == rtk_delivery::RESHARE_SOURCE);

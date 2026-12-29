@@ -257,8 +257,7 @@ where
         alice.endpoint.preservable(class_lie).await.unwrap(),
         Some(bob.principal)
     );
-    // A mismatched header omitting the timed key must not leave the opening in
-    // quarantine. The ordinary mismatch above remains reportable.
+    // A missing declaration is reportable even for an individually timed file.
     let request = RequestId::from_bytes([97; 16]);
     let timed_header = PublicHeader {
         request_id: request,
@@ -304,14 +303,17 @@ where
             .status,
         HistoryStatus::Denied(Outcome::HeaderMismatch)
     );
-    assert_eq!(alice.endpoint.preservable(rejected).await.unwrap(), None);
+    assert_eq!(
+        alice.endpoint.preservable(rejected).await.unwrap(),
+        Some(bob.principal)
+    );
     assert_eq!(
         alice.endpoint.preservable(lie).await.unwrap(),
         Some(bob.principal)
     );
 
     // A timed opening with the right deadline can still prove a kind lie.
-    // The quarantined opening must have no retrievable timed file key.
+    // Quarantine stores the exact opening for the moderator.
     let request = RequestId::from_bytes([98; 16]);
     let header = PublicHeader {
         request_id: request,
@@ -361,12 +363,7 @@ where
             .unwrap(),
     );
     let file_key = timed.attachments[0].sealed.key.expose_secret();
-    assert!(!proof.windows(32).any(|bytes| bytes == file_key));
-    assert!(
-        proof
-            .windows(32)
-            .any(|bytes| bytes == rtk_crypto::sha256(file_key))
-    );
+    assert!(proof.windows(32).any(|bytes| bytes == file_key));
 
     // Sender-authenticated source lineage may lower trust or tighten read limits,
     // never erase inherited sources or raise their provenance (§14.8, §8.8).
@@ -808,8 +805,7 @@ where
     a.close().await;
     b.close().await;
 
-    // Recreate the old database layout. The original ordinary mismatch must survive
-    // while reopening removes the timed opening, even before its deadline.
+    // The file end does not destroy report evidence, even across a restart.
     let key = [space.as_bytes().as_slice(), &rejected.seq.0.to_be_bytes()].concat();
     let evidence = |member: &Member, key: &[u8]| -> bool {
         rusqlite::Connection::open(&member.db).unwrap().query_row(
@@ -817,20 +813,9 @@ where
             [key], |row| row.get(0),
         ).unwrap()
     };
-    assert!(!evidence(&alice, &key));
-    {
-        let db = rusqlite::Connection::open(&alice.db).unwrap();
-        db.execute(
-            "DELETE FROM sdk_records WHERE kind='singleton' AND key=?1",
-            [b"timed-evidence-removed".as_slice()],
-        )
-        .unwrap();
-        db.execute("INSERT INTO sdk_records(kind,key,value,secret) VALUES('header-mismatch-evidence',?1,?2,?3)",
-            rusqlite::params![&key, rtk_codec::to_vec(&timed.reply_to).unwrap(), timed.to_plaintext(&[]).unwrap().1.as_slice()]).unwrap();
-    }
     assert!(evidence(&alice, &key));
     alice.reopen(&pki).await;
-    assert!(!evidence(&alice, &key));
+    assert!(evidence(&alice, &key));
     let original = [space.as_bytes().as_slice(), &lie.seq.0.to_be_bytes()].concat();
     assert!(evidence(&alice, &original));
 }

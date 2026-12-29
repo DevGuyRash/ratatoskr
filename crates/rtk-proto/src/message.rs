@@ -40,11 +40,6 @@ pub struct UnvalidatedMessage {
     mls: Vec<u8>,
 }
 
-enum Redaction {
-    Quote,
-    Attachment,
-}
-
 impl UnvalidatedMessage {
     /// Wrap a delivered message.
     pub fn new(annotation: SignedAnnotation, header: SignedHeader, mls: Vec<u8>) -> Self {
@@ -84,7 +79,7 @@ impl UnvalidatedMessage {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Opened, ProtoError> {
-        self.opened(sequencer_key, sender_key, aad, plaintext, None)
+        self.opened(sequencer_key, sender_key, aad, plaintext, false)
     }
 
     /// [`Self::open`] for a copy whose holder took the quoted excerpt out because the quoted
@@ -98,31 +93,7 @@ impl UnvalidatedMessage {
         aad: &[u8],
         plaintext: &[u8],
     ) -> Result<Opened, ProtoError> {
-        self.opened(
-            sequencer_key,
-            sender_key,
-            aad,
-            plaintext,
-            Some(Redaction::Quote),
-        )
-    }
-
-    /// Reopen an already verified local copy after deleting an attachment key (§7.9).
-    /// Requires a durable local erasure record. Never use on an incoming message.
-    pub fn open_after_attachment_erasure(
-        self,
-        sequencer_key: &VerifyingKey,
-        sender_key: &VerifyingKey,
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<Opened, ProtoError> {
-        self.opened(
-            sequencer_key,
-            sender_key,
-            aad,
-            plaintext,
-            Some(Redaction::Attachment),
-        )
+        self.opened(sequencer_key, sender_key, aad, plaintext, true)
     }
 
     fn opened(
@@ -131,7 +102,7 @@ impl UnvalidatedMessage {
         sender_key: &VerifyingKey,
         aad: &[u8],
         plaintext: &[u8],
-        redacted: Option<Redaction>,
+        redacted: bool,
     ) -> Result<Opened, ProtoError> {
         let annotation = self.annotation.verify(sequencer_key)?;
         let header = self.header.verify(sender_key)?;
@@ -144,34 +115,19 @@ impl UnvalidatedMessage {
             return Err(ProtoError::Invalid("header is not bound to the ciphertext"));
         }
         let body = SealedBody::from_plaintext(plaintext)?;
-        match redacted {
-            Some(Redaction::Quote) if body.quote.is_some() => {
+        if redacted {
+            if body.quote.is_some() {
                 return Err(ProtoError::Invalid("a redacted copy that still quotes"));
             }
-            Some(Redaction::Attachment) if !body.attachments.iter().any(|a| a.erased()) => {
-                return Err(ProtoError::Invalid("missing attachment erasure"));
-            }
-            Some(_) => {}
-            None => {
-                // A header omitting the deadline still has to reach the
-                // honesty check. It cannot authorize a timed disclosure.
-                let projected;
-                let input = if header.retention_class.attachment_deadline().is_some() {
-                    projected = body
-                        .franking_bytes()
-                        .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
-                    projected.as_slice()
-                } else {
-                    rtk_codec::read_bytes(&mut &plaintext[..])?
-                };
-                rtk_crypto::verify_opening(
-                    &header.content_commitment,
-                    &body.franking_key,
-                    &header.commitment_input()?,
-                    input,
-                )
-                .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
-            }
+        } else {
+            let input = rtk_codec::read_bytes(&mut &plaintext[..])?;
+            rtk_crypto::verify_opening(
+                &header.content_commitment,
+                &body.franking_key,
+                &header.commitment_input()?,
+                input,
+            )
+            .map_err(|_| ProtoError::HeaderMismatch("content_commitment"))?;
         }
         Ok(Opened {
             message: self,

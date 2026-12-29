@@ -552,7 +552,7 @@ async fn an_archived_message_names_the_delegate_that_wrote_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn timed_key_disappears_on_both_devices_without_losing_text_or_sibling() {
+async fn timed_access_ends_on_both_devices_without_losing_text_or_sibling() {
     use rtk_sdk::BlobTransport;
     use rtk_types::{HasOutcome, Outcome};
 
@@ -896,7 +896,7 @@ async fn reproducible_request_rejects_short_lived_attachment() {
     );
 }
 
-/// PRD §8.3. A hold protects both device keys and the broker's ciphertext.
+/// PRD §8.3. A hold protects bytes without extending access.
 /// Use two independent deadlines so an already gone file cannot return.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hold_between_two_file_deadlines_protects_only_the_live_file() {
@@ -1154,19 +1154,18 @@ where
                 .endpoint
                 .read_attachment(message, 1, 5, client)
                 .await
-                .unwrap()
-                .as_slice(),
-            b"brief"
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
         );
         assert_eq!(
             member
                 .endpoint
                 .read_attachment_range(message, 1, 0, 5, client)
                 .await
-                .unwrap()
-                .0
-                .as_slice(),
-            b"brief"
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetBurned
         );
     }
     world.clock.advance(DurationMs::from_millis(4999));

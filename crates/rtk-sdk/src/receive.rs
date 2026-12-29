@@ -200,17 +200,12 @@ pub(crate) fn held_opened(
     held: &MessageRecord,
 ) -> Result<(Zeroizing<Vec<u8>>, SealedBody)> {
     let bytes = held_plaintext(tx, held)?;
-    if crate::burn::redacted(tx, held.reference())?
-        || tx.exists(
-            crate::attachment::ERASED,
-            &seq_key(held.reference().space, held.reference().seq),
-        )?
-    {
+    if crate::burn::redacted(tx, held.reference())? {
         return Err(Outcome::TargetBurned.into());
     }
     let body = crate::store::stored_body(&bytes)?;
     let opening = body
-        .franking_bytes()
+        .encode()
         .map_err(|_| crate::store::corrupt("message body"))?;
     verify_held(held, &body, &opening)?;
     Ok((bytes, body))
@@ -2966,13 +2961,6 @@ fn take_opened(
             receipts,
         )?));
     }
-    // Only a header announcing timed files selected the key-free franking form.
-    let reportable = !opened.body().has_timed_attachments()
-        || header
-            .statement
-            .retention_class
-            .attachment_deadline()
-            .is_some();
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
         let retention = header.statement.retention_class;
@@ -3030,7 +3018,6 @@ fn take_opened(
             // Step 1 already verified the opening. Keep evidence away from all normal
             // body readers, including those that read the raw message column.
             if step == 3
-                && reportable
                 && matches!(
                     outcome,
                     Outcome::HeaderMismatch
@@ -3042,7 +3029,7 @@ fn take_opened(
             {
                 let body = crate::store::stored_body(plaintext)?;
                 let mut evidence = Zeroizing::new(Vec::with_capacity(plaintext.len()));
-                rtk_codec::write_bytes(&mut evidence, &body.franking_bytes()?);
+                rtk_codec::write_bytes(&mut evidence, &body.encode()?);
                 ctx.tx.put_with_secret(
                     crate::reporting::EVIDENCE,
                     &seq_key(message.space, message.seq),

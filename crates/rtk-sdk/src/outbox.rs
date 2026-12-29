@@ -1275,7 +1275,6 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     body.effect_key = effect_key;
     crate::derivation::track_summary_draft(ctx, id, &body)?;
     crate::burn::track_pending(ctx.tx, id, &mut body)?;
-    crate::attachment::schedule(ctx.tx, crate::attachment::CopyOf::Draft(id), &body)?;
     let (_, plaintext) = body.to_plaintext(&[])?;
     let (
         request_id,
@@ -2041,9 +2040,10 @@ fn prepare_in_order(
     }
     let plaintext = pending_body(ctx.tx, &entry)?;
     let mut body = crate::store::stored_body(&plaintext)?;
-    // An unsent draft whose key has been erased cannot be newly franked.
-    // Resolve the entry so it cannot hold up the sender chain.
-    if body.attachments.iter().any(rtk_proto::Attachment::erased) {
+    if body
+        .attachment_deadline()
+        .is_some_and(|end| end <= ctx.clock)
+    {
         entry.state = EntryState::Failed(Outcome::TargetBurned);
         store(ctx.tx, &entry)?;
         return Ok(true);
@@ -2087,7 +2087,7 @@ fn prepare_in_order(
     }
     entry.meta.burn_class = burn_class;
     let (bucket, padded) = body.to_plaintext(record.policy.padding())?;
-    let encoded = body.franking_bytes()?;
+    let encoded = body.encode()?;
     let meta = &entry.meta;
     let mut header = PublicHeader {
         space,

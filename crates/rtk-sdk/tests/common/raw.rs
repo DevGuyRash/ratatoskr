@@ -220,11 +220,7 @@ impl RawDevice {
         let (bucket, padded) = body.to_plaintext(&[]).unwrap();
         header.size_bucket = bucket;
         header.prev_link = self.chain_link;
-        let opening = if header.retention_class.attachment_deadline().is_some() {
-            body.franking_bytes().unwrap()
-        } else {
-            body.encode().unwrap()
-        };
+        let opening = body.encode().unwrap();
         header.content_commitment = rtk_crypto::commit(
             &body.franking_key,
             &header.commitment_input().unwrap(),

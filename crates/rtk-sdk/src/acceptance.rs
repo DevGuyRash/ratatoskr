@@ -370,20 +370,13 @@ impl Endpoint {
                     Some(target) => match crate::dispatch::retention_gate(ctx, target)? {
                         Ok(()) => {
                             let held = crate::receive::held(ctx.tx, target)?;
-                            let end = held
-                                .header
-                                .statement
-                                .retention_class
-                                .attachment_deadline()
-                                .map(|at| crate::attachment::effective(ctx.tx, target, at))
-                                .transpose()?;
+                            let end = if held.has_content() {
+                                crate::receive::held_body(ctx.tx, &held)?.attachment_deadline()
+                            } else {
+                                None
+                            };
                             (
-                                held.has_content()
-                                    && end.is_none_or(|at| ctx.clock < at)
-                                    && !ctx.tx.exists(
-                                        crate::attachment::ERASED,
-                                        &crate::store::seq_key(target.space, target.seq),
-                                    )?,
+                                held.has_content() && end.is_none_or(|at| ctx.clock < at),
                                 false,
                             )
                         }

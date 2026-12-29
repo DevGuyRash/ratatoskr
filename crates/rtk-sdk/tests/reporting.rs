@@ -489,7 +489,7 @@ async fn reporting<P, J>(
     let report = bob.endpoint.open_report(packet).await.unwrap();
     if let Some(key) = file_key {
         assert!(
-            !report
+            report
                 .encode()
                 .unwrap()
                 .windows(32)
@@ -498,10 +498,7 @@ async fn reporting<P, J>(
         let mut frame = zeroize::Zeroizing::new(Vec::new());
         rtk_codec::write_bytes(&mut frame, report.plaintext());
         let projected = rtk_proto::SealedBody::from_plaintext(&frame).unwrap();
-        assert!(
-            projected.attachments[0].sealed.key.expose_secret()
-                == &rtk_crypto::sha256(key.as_slice())
-        );
+        assert!(projected.attachments[0].sealed.key.expose_secret() == key.as_slice());
     }
     let roster = [(
         bob.device,
@@ -549,7 +546,7 @@ async fn reporting_on_postgresql() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn timed_file_never_enters_the_report_before_or_after_erasure() {
+async fn report_discloses_the_exact_key_before_and_after_file_expiry() {
     use rtk_env::Clock;
     for expire_first in [false, true] {
         let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));
@@ -559,7 +556,7 @@ async fn timed_file_never_enters_the_report_before_or_after_erasure() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn timed_file_never_enters_the_report_on_postgresql() {
+async fn report_discloses_the_exact_key_on_postgresql() {
     use rtk_env::Clock;
     for expire_first in [false, true] {
         let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::SystemClock.now()));

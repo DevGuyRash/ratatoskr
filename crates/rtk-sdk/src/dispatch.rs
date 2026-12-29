@@ -780,11 +780,6 @@ fn revalidate_at(
     // Where the message it quotes burned, this endpoint took the excerpt out of its own copy.
     let open = if crate::burn::redacted(ctx.tx, message)? {
         UnvalidatedMessage::open_redacted
-    } else if ctx.tx.exists(
-        crate::attachment::ERASED,
-        &crate::store::seq_key(message.space, message.seq),
-    )? {
-        UnvalidatedMessage::open_after_attachment_erasure
     } else {
         UnvalidatedMessage::open
     };
@@ -2100,11 +2095,7 @@ pub(crate) fn sealed_view(
         None => SealedBodyView::of(body, reply, reply_meta),
     };
     for file in &mut view.attachments {
-        if let Some(at) = file.expires_at
-            && !file.erased
-        {
-            file.expires_at = Some(crate::attachment::effective(ctx.tx, message, at)?);
-        }
+        file.erased = file.expires_at.is_some_and(|end| end <= ctx.clock);
     }
     if let Payload::Result(result) = &mut view.payload {
         result.status = crate::request::told(ctx, message.space, result)?;
