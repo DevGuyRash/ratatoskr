@@ -159,7 +159,7 @@ async fn journey() {
     parties::confer(&b, &b, delivery, &["secret:use"]).await;
 
     let to = b.member.principal;
-    let mut metadata = parties::credential(source, value.value().len(), &[(to, 8)], &[to]);
+    let mut metadata = parties::credential(source, value.value().len(), &[(to, 1)], &[to]);
     metadata["policy"]["contained_uses"] = json!([]);
     metadata["policy"]["bound_uses"] = json!([{
         "adapter": "github-actions", "operation": "cancel_run", "charged": false, "twin": null,
@@ -264,7 +264,7 @@ async fn journey() {
     assert_eq!(b.remaining(handle).await, None);
     a.reception = tokio::spawn(a.daemon.context.clone().run_secret_reception());
     eventually("custody once the giver is back", || async {
-        b.remaining(handle).await == Some(8)
+        b.remaining(handle).await == Some(1)
     })
     .await;
 
@@ -296,6 +296,29 @@ async fn journey() {
         args: json!({"parameters": {"owner": "acme", "repo": "widgets", "run_id": 42}}),
         deadline: b.endpoint().now().saturating_add(DurationMs::from_mins(3)),
     };
+    let preview = async |call: &SecretUseRequest| {
+        let reply = b
+            .daemon
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::SecretUse(call.clone()),
+                cached_only: true,
+            })
+            .await
+            .reply;
+        let Reply::Completed { result } = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(result.secrets.len(), 1);
+        result.secrets[0].outcome.clone()
+    };
+    let before = custody.explain(handle).await.unwrap();
+    for _ in 0..100 {
+        assert_eq!(preview(&request).await, None);
+    }
+    assert_eq!(b.remaining(handle).await, Some(1));
+    let after = custody.explain(handle).await.unwrap();
+    assert_eq!(after.ledger, before.ledger);
+    assert_eq!(after.remaining_bits, before.remaining_bits);
     let used = b.daemon.call::<ops::SecretUse>(&request).await.reply;
     assert!(matches!(used, Reply::Completed { .. }), "{used:?}");
     tokio::time::timeout(sdk::WAIT, server)
@@ -303,6 +326,12 @@ async fn journey() {
         .unwrap()
         .unwrap();
     assert!(!custody.explain(handle).await.unwrap().burned);
+    assert_eq!(b.remaining(handle).await, Some(0));
+    let next = SecretUseRequest {
+        request: RequestId::from_bytes([2; 16]),
+        ..request
+    };
+    assert_eq!(preview(&next).await, Some(Outcome::SecretBudgetExhausted));
 
     // ---- A carrier that lost its right still brings the burn, which deletes the envelope ----
     unshare(&a, &c, source).await;
