@@ -2541,7 +2541,8 @@ async fn fresh_journey(env: Env, loss: Loss) {
         );
     }
     if two_pending {
-        let query = json!({"space":space,"query":"temporary document","page":{"limit":8}}).to_string();
+        let query =
+            json!({"space":space,"query":"temporary document","page":{"limit":8}}).to_string();
         until(
             "timed file and timed message removed from source storage",
             async || {

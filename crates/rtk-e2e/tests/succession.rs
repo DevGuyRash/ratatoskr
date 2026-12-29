@@ -1389,6 +1389,44 @@ async fn temporary_administrator(expire_before_transfer: bool) {
     );
     first.shutdown().await;
     let proposal = world.propose(space, SECOND).await.unwrap();
+    if expire_before_transfer {
+        // Even a second administrator attesting to the same current rules
+        // cannot justify discarding the role change that established them.
+        let offer = rtk_proto::Signed::sign(
+            rtk_broker::succession::Offer {
+                checked_at: world.pki.now(),
+                epoch: owner.space_info(space).await.unwrap().epoch,
+                generations: Default::default(),
+                proposal: proposal.clone(),
+            },
+            &signer(&SECOND),
+        )
+        .unwrap();
+        let full = owner.succession_history(offer.clone()).await.unwrap();
+        let mut shorter = b
+            .member
+            .endpoint
+            .succession_history(offer.clone())
+            .await
+            .unwrap()
+            .statement;
+        shorter.records.retain(|row| row.statement.seq < seq);
+        let key = b
+            .member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap();
+        let draft = rtk_sdk::FreshDraft {
+            offer,
+            reports: vec![full, rtk_proto::Signed::sign(shorter, &key).unwrap()],
+            members: None,
+        };
+        assert!(matches!(
+            owner.draft_fresh(draft).await,
+            Err(SdkError::SuccessionHistory(rtk_broker::succession::HistoryGap::Governance { position })) if position == seq.0
+        ));
+    }
     let votes = vec![a.vote(&proposal).await, b.vote(&proposal).await];
     let decision = Appointment {
         continuity: None,
