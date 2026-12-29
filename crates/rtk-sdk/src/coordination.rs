@@ -220,13 +220,16 @@ pub(crate) fn apply(
             }
             let mut graph = workflow(ctx, space, id)?;
             let held = crate::request::require(ctx.tx, space, request)?;
-            let authority = if resume {
-                crate::dispatch::revalidate_work(ctx, &record, held.message())
-            } else {
-                crate::dispatch::revalidated(ctx, &record, held.message())
-            }?
-            .map(|_| ());
-            crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
+            // Whether whoever does the work may, that device asked before it said so, and asks again before
+            // each effect. Here counts only what every member holds: not what this one waits for, burned
+            // or consents to.
+            crate::safety::boundary(ctx, space, request)?;
+            let thread = held.header.statement.thread;
+            let kind = rtk_types::Kind::Request;
+            let authority = (record.policy)
+                .posts(held.requester, &kind, thread, at)
+                .then_some(())
+                .ok_or(Outcome::PolicyDenied);
             let claim = claimed(ctx, space, request, device, generation, at)?;
             if resume {
                 graph.resume(request, authority, &claim, device, generation, at)?;
@@ -373,7 +376,8 @@ impl Endpoint {
     /// Sequence a durable coordination transition. Its result becomes visible only after broker acceptance.
     pub async fn coordinate(&self, space: SpaceId, command: Command) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            let thread = crate::space::load(ctx.tx, space)?.main_thread;
+            let record = crate::space::load(ctx.tx, space)?;
+            let thread = record.main_thread;
             // `apply` judges a step as every member does. What holds only this device's work, it asks
             // itself.
             if let Command::BeginStep {
@@ -385,12 +389,17 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let held = crate::request::require(ctx.tx, space, request)?;
-                if crate::safety::asked_before(ctx, held.message())? {
-                    return Err(Outcome::EpochStale.into());
-                }
-                if resume && crate::safety::may_be_constrained(ctx, held.message())? {
-                    return Err(Outcome::PolicyInputStale.into());
-                }
+                let work = if resume {
+                    crate::dispatch::revalidate_execution(ctx, &record, held.message())?
+                } else if crate::safety::asked_before(ctx, held.message())? {
+                    Err(Outcome::EpochStale)
+                } else if !wait_gate(ctx, held.message())? {
+                    Err(Outcome::DependencyMissing)
+                } else {
+                    crate::dispatch::revalidated(ctx, &record, held.message())?
+                };
+                work.map_err(SdkError::Outcome)?;
+                crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
             }
             // Validate in a savepoint, then discard the preview: only sequence order mutates machines.
             ctx.tx

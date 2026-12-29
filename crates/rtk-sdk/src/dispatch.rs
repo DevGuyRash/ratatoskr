@@ -608,15 +608,6 @@ pub(crate) fn revalidate_execution(
     if crate::safety::may_be_constrained(ctx, message)? {
         return Ok(Err(Outcome::PolicyInputStale));
     }
-    revalidate_work(ctx, record, message)
-}
-/// The same of work that may be another device's. What this device itself may have missed holds only
-/// what it begins itself, so it says nothing here: every member judges what stands in the log alike.
-pub(crate) fn revalidate_work(
-    ctx: &mut Ctx<'_>,
-    record: &SpaceRecord,
-    message: MessageRef,
-) -> Result<std::result::Result<ValidatedMessage, Outcome>> {
     if let Err(outcome) = receive::verdict(crate::withdrawal::require_mandatory(ctx.tx))? {
         return Ok(Err(outcome));
     }

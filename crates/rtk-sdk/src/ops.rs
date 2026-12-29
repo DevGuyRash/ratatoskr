@@ -594,27 +594,21 @@ pub(crate) fn apply_sequenced(
                 ctx.tx.raw().execute_batch("RELEASE state_control")?;
                 // A projection that is not newer than the one held, or wider without its author's
                 // controllers, is refused alike at every member, the author's own devices included:
-                // a void effect, not a fault. Another
-                // projection of the author's took this generation first. A tightening is carried
-                // to the next generation by every device of its author, and its decision stands
-                // (§12.9). The device that sent it may not know that it lost: one linked just now
-                // held nothing, and took it for the first. A loosening fails with `cas-conflict`, as
-                // a lost conditional register write does.
-                if let Err(SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) = applied
+                // a void effect, not a fault. Refused under a generation of its own, it takes away as
+                // it is. Where another projection of the author's took its generation first, a
+                // tightening is carried to the next generation by every device of its author, and its
+                // decision stands (§12.9). The device that sent it may not know that it lost: one
+                // linked just now held nothing, and took it for the first. A loosening fails with
+                // `cas-conflict`, as a lost conditional register write does, also where what it took
+                // back is carried.
+                if let Err(error @ SdkError::Policy(rtk_policy::PolicyError::ProjectionRegressed)) =
+                    &applied
                 {
-                    if sender == ctx.principal()?
-                        && name == crate::derivation::CONSENT_CONTROL
-                        && !history_only
-                    {
-                        let thread = header.statement.thread;
-                        let carried = crate::derivation::carry_lost_tightening(ctx, thread, bytes);
-                        match receive::verdict(carried)? {
-                            Ok(true) => return Ok(None),
-                            Ok(false) => {}
-                            Err(outcome) => {
-                                tracing::warn!(target: "rtk_sdk", %outcome, "a lost withdrawal of consent was not published again");
-                            }
-                        }
+                    let carried = !history_only
+                        && crate::derivation::refused(ctx, sender, (name, bytes), error)?;
+                    // Elsewhere the refusal would undo what was carried.
+                    if carried && (!own || name == crate::derivation::CONSENT_CONTROL) {
+                        return Ok(None);
                     }
                     return Ok(Some(Outcome::CasConflict));
                 }

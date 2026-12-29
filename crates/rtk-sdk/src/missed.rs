@@ -464,6 +464,14 @@ pub(crate) fn may_have_taken_back(
 pub(crate) fn lacks_a_withdrawal(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(gaps(tx, space)?.values().any(|gap| gap.takes_away))
 }
+/// Whether `author` may have sent something in `space` that this device went on without, by what it can
+/// tell of the senders. What a holder that lacks nothing has settled made no difference.
+pub(crate) fn lacks_some_of(tx: &Tx<'_>, space: SpaceId, author: PrincipalId) -> Result<bool> {
+    let of_author = |gap: &Gap| gap.sender.is_none_or(|sender| sender == author);
+    let known = gaps(tx, space)?;
+    Ok(known.values().any(|gap| !gap.agreed && of_author(gap))
+        || tx.exists(MORE, space.as_bytes())?)
+}
 /// Whether `author` may have forbidden copies of its messages in `space` without this device having
 /// read it, and has not said since what counts ([`crate::governance::said_anew`]). Whose a header is
 /// that nobody signed, no member can tell, and no later word of anybody ends that. So it holds back
@@ -665,6 +673,21 @@ impl Missed {
     /// hold one state: it follows from the log, and they read the same part of it.
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         self == other && !self.more
+    }
+    /// Whether it names something of `author` in `space` that this device has read.
+    pub(crate) fn names_read(
+        &self,
+        tx: &Tx<'_>,
+        space: SpaceId,
+        author: PrincipalId,
+    ) -> Result<bool> {
+        for &seq in &self.named {
+            let held = receive::message(tx, space, seq)?;
+            if held.is_some_and(|held| held.sender == author) && !lacks(tx, space, seq)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     /// Whether it does not name all.
     pub(crate) fn has_more(&self) -> bool {
@@ -1022,19 +1045,21 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
             (gap.overtaken, gap.differs) = (true, true);
             return ctx.tx.put(MISSED, &key, &gap);
         };
-        crate::newcomer::restore(ctx, space, &cut)?;
-        shared_from(ctx.tx, space, from)?;
-        judge_again(ctx, space, from.0..seq.0)?;
-        if !receive::take_copy(ctx, copy)? {
-            // This device cannot judge it now either. What was there stays.
-            return Err(Outcome::PolicyInputStale.into());
-        }
-        // What follows no longer waits for it.
-        close(ctx.tx, space, seq)?;
-        let last = space::load(ctx.tx, space)?.cursor;
-        let rest = seq.0.saturating_add(1)..last.0.saturating_add(1);
-        judge_again(ctx, space, rest)?;
-        return settle(ctx.tx, space);
+        return crate::derivation::repairing(ctx, space, |ctx| {
+            crate::newcomer::restore(ctx, space, &cut)?;
+            shared_from(ctx.tx, space, from)?;
+            judge_again(ctx, space, from.0..seq.0)?;
+            if !receive::take_copy(ctx, copy)? {
+                // This device cannot judge it now either. What was there stays.
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            // What follows no longer waits for it.
+            close(ctx.tx, space, seq)?;
+            let last = space::load(ctx.tx, space)?.cursor;
+            let rest = seq.0.saturating_add(1)..last.0.saturating_add(1);
+            judge_again(ctx, space, rest)?;
+            settle(ctx.tx, space)
+        });
     }
     if !receive::take_copy(ctx, copy)? {
         return Err(Outcome::PolicyInputStale.into());
