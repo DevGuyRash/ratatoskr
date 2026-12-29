@@ -69,11 +69,12 @@ impl Waits {
             .get(&request)
             .is_none_or(|wait| Instant::now() >= wait.next)
     }
+    fn asked(&self, request: RequestId) -> u32 {
+        self.0.get(&request).map_or(0, |wait| wait.asked)
+    }
     /// Whether an outside system may be asked about it once more.
     fn may_ask(&self, request: RequestId) -> bool {
-        self.0
-            .get(&request)
-            .is_none_or(|wait| wait.asked < MOST_QUESTIONS)
+        self.asked(request) < MOST_QUESTIONS
     }
     fn again(&mut self, request: RequestId, asked: bool) {
         let wait = self.0.entry(request).or_insert(Wait {
@@ -333,7 +334,10 @@ async fn extension_calls(
                     .settle_shown(&client, &permit, shown)
                     .await
                     .map_err(domain)?,
-                Looked::Unanswered if waits.may_ask(effect.request) => {
+                // note() records this lookup only after the pass.
+                Looked::Unanswered
+                    if waits.asked(effect.request).saturating_add(1) < MOST_QUESTIONS =>
+                {
                     return Ok(Pass::Unanswered);
                 }
                 Looked::Missing | Looked::Unanswered => false,
