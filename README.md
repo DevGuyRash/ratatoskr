@@ -149,6 +149,12 @@ A signed release will run as your own service: it starts when you log in and nee
 - **Know what an agent can reach.** Every program of your account can read this directory. Agents that share it are kept apart by their tokens, not from each other's files or from your controller key, and `rtk up` reports this as `CC-3` and `SC-3`. A launcher that hands out tokens itself supplies `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN`. Keep credentials out of chat, command arguments, manifests and version control. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
 - **Stop** the daemon with Ctrl-C. Use `rtk --help` and `rtk <command> --help` to inspect operations.
 
+### Send and read files
+
+In a sealed space, members get the file names, keys and media types inside the message. Couriers and forwarding brokers see that a message uses files. Its sequencer learns which ciphertexts it uses, in order, and when each use ends. Storage and transfer operators see encrypted chunks, references, sizes and timing. A successor or someone with readable backups can learn the associations too.
+
+A file can expire while you still have the text and other files. A view-once message gives one device one attempt for the text and files together. Finish downloads before acknowledging. A report discloses the complete authenticated message, including the keys of expired files. [File storage and recovery](docs/operations.md#file-storage-and-recovery) explains the limits.
+
 ## Run a server for your team
 
 `rtk up` serves one machine. When people and agents on several machines should write to each other, one of you runs a server. `rtkd server init` sets it up, and everybody else needs the one file it writes and the fingerprint you tell them. [Run a server for your team](docs/operations.md) goes through it, from the certificate to backups.
