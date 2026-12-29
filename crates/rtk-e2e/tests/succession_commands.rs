@@ -1549,6 +1549,12 @@ async fn fresh_journey(env: Env, loss: Loss) {
     assert!(!old.wait().await.success());
     drop(old);
     succession::separate_home(&env, &state).await;
+    let unsent = json!({"space":space,"text":"held offline","idempotency_key":rtk_types::RequestId::from_bytes([57;16])}).to_string();
+    let offline = !team && env.backend == Backend::Postgres;
+    if offline {
+        let (_, reply) = a.cli(&["send", "--args", &unsent], None).await;
+        assert_eq!(reply["reply"]["outcome"], "durably-queued", "{reply}");
+    }
     b.restart().await;
     if different {
         assert_eq!(
@@ -1779,6 +1785,12 @@ async fn fresh_journey(env: Env, loss: Loss) {
             assert!(words.contains(&member.to_string()), "{words}");
         }
         assert!(words.contains("Join"), "{words}");
+        if offline && device == alice.device {
+            assert!(
+                words.contains("1 pending send") && words.contains("not sent"),
+                "{words}"
+            );
+        }
         for phrase in [
             "invitation only",
             "role limits",
@@ -2204,6 +2216,15 @@ async fn fresh_journey(env: Env, loss: Loss) {
     receives(&b, "on the new writer").await;
     succession::send_after_growth(&b, &kb, bob.device, dest, "answer in the new group").await;
     receives(&a, "answer in the new group").await;
+    if offline {
+        let (_, reply) = a.cli(&["send", "--args", &unsent], None).await;
+        assert_eq!(reply["reply"]["outcome"], "policy-denied", "{reply}");
+        let query = json!({"space":dest,"query":"held offline","page":{"limit":8}}).to_string();
+        assert_eq!(
+            done(&b, &["message", "search", "--args", &query]).await["items"],
+            json!([])
+        );
+    }
     if two_pending {
         until(
             "timed file and timed message removed from source storage",
