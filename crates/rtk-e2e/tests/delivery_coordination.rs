@@ -1093,6 +1093,36 @@ async fn a_workflow_step_waits_for_the_one_before_it_across_a_restart() {
     assert_eq!(state.state(first), Some(WorkflowStepState::Executing));
     assert_eq!(state.state(second), Some(WorkflowStepState::Pending));
     assert!(!state.ready(second));
+
+    // No parent_request edge connects these two independently submitted steps.
+    completed(
+        daemon
+            .call::<ops::RequestCancel>(&CancelRequest {
+                space: solo.space,
+                request: first,
+                reason: "withdraw the work".into(),
+            })
+            .await,
+    );
+    let view: rtk_delivery::SafetyView = completed(
+        daemon
+            .call::<ops::SafetyGet>(&SafetyGetRequest {
+                space: solo.space,
+                request: Some(second),
+                interrupt: None,
+            })
+            .await,
+    )
+    .decode()
+    .unwrap();
+    let rtk_delivery::SafetyView::Cancellation(cancel) = view else {
+        panic!("dependent step must receive cancellation")
+    };
+    assert_eq!(cancel.state(), rtk_delivery::CancellationState::Requested);
+    outcome(
+        daemon.call::<ops::CoordinationApply>(&begin(second)).await,
+        Outcome::PolicyDenied,
+    );
 }
 
 /// A real sequenced request in a solo space for the CLI transport cases (§5.1, §14.2).
