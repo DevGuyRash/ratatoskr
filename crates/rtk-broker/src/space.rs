@@ -1133,6 +1133,9 @@ struct Actor<P, J> {
     burns: Arc<crate::hub::Burns>,
     /// Retry an unsequenced authority notice even without a deletion deadline.
     notices_pending: bool,
+    /// The lease is new here: the broker before may have journaled a decision and stopped
+    /// before its notice was sequenced.
+    taken_over: bool,
     /// Decisions with a notice, committed since the last publication. The notices take the next positions.
     unpublished: u64,
     retention_next: Option<Timestamp>,
@@ -1260,6 +1263,7 @@ where
             deposed: false,
             burns: Arc::default(),
             notices_pending: false,
+            taken_over: false,
             unpublished: 0,
             retention_next,
             retention_policy,
@@ -1444,6 +1448,7 @@ where
 
     async fn observe(&mut self, at: Timestamp) -> BrokerResult<Observed> {
         let lease = self.fence().await?;
+        self.settle_takeover().await?;
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
         let at = state.stamp(at);
@@ -1470,6 +1475,7 @@ where
     async fn writable(&mut self) -> BrokerResult<SequencerLease> {
         self.require_whole()?;
         let lease = self.fence().await?;
+        self.settle_takeover().await?;
         self.require_whole()?;
         Ok(lease)
     }
@@ -1506,6 +1512,13 @@ where
             return Err(BrokerError::refused(Outcome::Fenced));
         }
         // Another broker may have restored the space since this one read it.
+        self.read_gap().await?;
+        self.lease = Some(owned);
+        self.taken_over = true;
+        Ok(lease)
+    }
+
+    async fn read_gap(&mut self) -> BrokerResult<()> {
         if let Some(bytes) = self
             .shared
             .journals
@@ -1515,8 +1528,7 @@ where
         {
             self.state.gap = decode::<SpaceState>(&bytes)?.gap;
         }
-        self.lease = Some(owned);
-        Ok(lease)
+        Ok(())
     }
 
     /// The cancellation boundary is acquisition of the fence used to write.
@@ -7109,10 +7121,30 @@ where
         Ok(())
     }
 
+    /// Under a new lease, publish what the broker before still owed: its journal entries already
+    /// name the positions that would be given out next.
+    async fn settle_takeover(&mut self) -> BrokerResult<()> {
+        // Taken first, because publishing asks for the lease as well.
+        if !std::mem::take(&mut self.taken_over) || !self.exists() {
+            return Ok(());
+        }
+        // Stays set if a step below fails, so that the next command publishes first.
+        self.notices_pending = true;
+        // The broker before may have stopped even before it applied its decision.
+        self.shared
+            .journals
+            .repair(Scope::Space(self.space))
+            .await?;
+        // What was applied now can have closed the space.
+        self.read_gap().await?;
+        Box::pin(self.settle_notices()).await
+    }
+
     /// Taking the lease or repairing a settlement can advance the log.
     /// Read under that fence, keeping the session check for the actual append.
     async fn notice_fence(&mut self) -> BrokerResult<SequencerLease> {
         let lease = self.fence().await?;
+        self.settle_takeover().await?;
         let mut tx = self
             .shared
             .journals
