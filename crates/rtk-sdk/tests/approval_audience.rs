@@ -1325,5 +1325,12 @@ async fn managed_decide_sends_the_exact_two_key_decision() {
     assert!(
         matches!(answer.payload, Payload::Approval(signed) if signed.statement == value.approval)
     );
+    let trace=agent.explain_metadata(rtk_explain::explain::Target::Controller(w.robot.principal)).await.unwrap();
+    let detail=serde_json::to_value(trace.detail()).unwrap();
+    let actions=detail["controller"]["actions"].as_array().unwrap();
+    assert_eq!(actions.len(),1);
+    assert_eq!(actions[0]["signers"].as_array().unwrap().len(),2);
+    assert_eq!(actions[0]["action"]["approval"]["request"],serde_json::json!(value.approval.request_id));
+    assert_eq!(actions[0]["sequence"],serde_json::json!(seq));
     w.close().await;
 }
