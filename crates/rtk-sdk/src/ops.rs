@@ -815,7 +815,7 @@ pub(crate) fn apply_sequenced(
             crate::governance::NARROWING_CONTROL if !history_only => {
                 let device = header.statement.sender_device;
                 if let Err(error) =
-                    crate::governance::apply_narrowing(ctx, message, sender, device, bytes)
+                    crate::governance::apply_narrowing(ctx, message, sender, &header.statement, bytes)
                 {
                     return Ok(Some(void(error)?));
                 }
