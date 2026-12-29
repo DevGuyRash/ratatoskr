@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 
 /// The control name a notify registration's sequenced declaration carries.
-pub const DECLARATION: &str = "rtk-bridges.registration";
+pub use rtk_sdk::NOTIFY_CONTROL as DECLARATION;
 /// The control name a mirror or relay-sealed attachment's sequenced declaration carries.
 // Every member's endpoint renders an attachment's approval and reads its announcement, so both are
 // the SDK's.

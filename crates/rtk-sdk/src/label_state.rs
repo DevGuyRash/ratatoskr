@@ -32,6 +32,7 @@ pub struct LabelStateSnapshot {
     pub host_parties: BTreeMap<DeviceId, BTreeSet<rtk_types::OperatingParty>>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
     pub paths: Vec<crate::StandingPath>,
+    pub registrations: Vec<crate::ExportRegistration>,
     /// Independently authenticated broker statements, separate from member assertions.
     pub operator_statements: Vec<rtk_kt::SignedOperatorStatement>,
 }
@@ -464,6 +465,7 @@ pub(crate) fn snapshot(
         .collect::<Result<_>>()?;
     Ok(LabelStateSnapshot {
         history: ledger(ctx.tx, space)?.1,
+        registrations: crate::registrations::rows(ctx, space)?,
         admissions,
         host_parties: member_host_parties(ctx, space)?,
         operator_statements: crate::operator_labels::observations(ctx, space)?,
@@ -498,6 +500,7 @@ pub(crate) fn check_snapshot(
         || snapshot.host_parties.len() > 4096
         || snapshot.history.ranges().len() > 100_000
         || snapshot.declarations.len() > 4096
+        || snapshot.registrations.len() > 4096
         || snapshot.paths.len() > 4096
         || snapshot.operator_statements.len() > 4096
         || snapshot
@@ -586,6 +589,9 @@ pub(crate) fn accept_snapshot(
         }
         ctx.tx
             .put(MEMBER_HOST_PARTIES, &admission_key(space, *device), known)?;
+    }
+    for row in &snapshot.registrations {
+        row.save(ctx, space)?;
     }
     for path in &snapshot.paths {
         let object = rtk_codec::to_vec(&path.id)?;
@@ -877,7 +883,7 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         crate::runtime_facts::report(ctx, &record, &input, &plaintext, &declarations)?;
     let (ledger, history) = ledger(ctx.tx, space)?;
     let present: BTreeSet<_> = input.roster.iter().map(|m| m.certificate.device).collect();
-    let signed_declarations = declarations
+    let signed_declarations: Vec<_> = declarations
         .iter()
         .filter(|d| present.contains(&d.declaration().device))
         .map(|d| (d.sequence(), d.signed_declaration().clone()))
@@ -890,6 +896,8 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         .collect();
     let mut operator_statements = input.operator.statements.clone();
     operator_statements.extend(crate::operator_labels::storage_facts(ctx, space)?);
+    let mut exported = ledger.exports_without_registrations(ctx.now);
+    crate::registrations::count(ctx, space, &signed_declarations, &mut exported)?;
     Ok(SpaceInventories {
         operator_statements,
         declarations: signed_declarations,
@@ -897,7 +905,7 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         roster: CryptographicMembershipInventory::new(rtk_labels::Epoch(epoch), input.roster),
         plaintext,
         history,
-        exported: ledger.exported_objects(ctx.now),
+        exported,
         combinations,
     })
 }

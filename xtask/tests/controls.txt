@@ -10,6 +10,7 @@ link-created
 link-revoked
 rtk-bridges.attachment
 rtk-bridges.detached
+rtk-bridges.registration
 rtk-sdk.acceptance
 rtk-sdk.admission
 rtk-sdk.admission-key

@@ -577,6 +577,8 @@ Three things concern whoever runs the installation:
 
 Run `rtk security disclosures "$MESSAGE"` with the JSON message reference. A possible exposure means the endpoint prepared to release the content. A crash or a lost acknowledgment can leave that record even if nobody received it.
 
+Check the exported objects line in the space inventory for live egress webhooks, bridges and notify registrations. An idle registration counts once. Two schedules for one destination count twice. A delivery or digest adds evidence about what left without adding another registration. The count follows the declarations, withdrawals and expirations your device knows.
+
 The host-readable disclosure count includes enlisting a host-operated credential proxy, custodian, gateway or summarizer. An I-2 webhook records the host enrollment before the host starts serving it and a separate mark for each distinct inbound event the member accepts. A refresh or retry adds no second mark. These space-wide records do not imply that the host received all earlier messages.
 
 A gateway waits for the broker to journal each delegate or L3 read before returning content. The same rule applies to starting an archive, making a backup, copying into a weaker space, carrying a sealed gift across spaces and preparing a call forwarder. These disclosures need a broker connection even though the operation is repeatable (§7.10 and §19). If you see `journal-unavailable`, restore that connection and check the ledger before trying again.

@@ -868,18 +868,38 @@ impl DisclosureLedger {
     }
 
     pub fn exported_objects(&self, now: Timestamp) -> ExportedObjects {
+        self.count_objects(now, false)
+    }
+
+    /// The endpoint adds the space's registered destinations, including idle ones.
+    /// Keep delivery evidence in the ledger and count its host marks only once.
+    pub fn exports_without_registrations(&self, now: Timestamp) -> ExportedObjects {
+        self.count_objects(now, true)
+    }
+
+    fn count_objects(&self, now: Timestamp, separate_registrations: bool) -> ExportedObjects {
         let mut live = BTreeMap::new();
         let mut historical = BTreeMap::new();
         let mut revoked = BTreeMap::new();
         let mut host_readable = 0;
         let mut objects = BTreeMap::<_, (&str, bool, bool)>::new();
         for e in self.entries.values().filter(|e| e.counts_as_exposure()) {
+            if e.intent.host_operated {
+                host_readable += 1;
+            }
+            if separate_registrations
+                && matches!(
+                    e.intent.path,
+                    DisclosurePath::Webhook | DisclosurePath::Notify(_) | DisclosurePath::Bridge(_)
+                )
+            {
+                continue;
+            }
             let name = match (&e.intent.path, e.exported_object) {
                 (DisclosurePath::Link(_), None) => "link disclosure",
                 // A historical host mark is permanent. It is no assertion that
                 // the registration is still active or the service still enlisted.
                 (DisclosurePath::HostEnlistment(_) | DisclosurePath::HostIngest, _) => {
-                    host_readable += usize::from(e.intent.host_operated);
                     continue;
                 }
                 (DisclosurePath::Webhook, None) => "webhook delivery",
@@ -917,9 +937,6 @@ impl DisclosureLedger {
             state.2 |= e
                 .revoked_at
                 .is_some_and(|at| e.intent.expiry.is_none_or(|expiry| at < expiry));
-            if e.intent.host_operated {
-                host_readable += 1;
-            }
         }
         for (name, is_live, is_revoked) in objects.into_values() {
             if is_live {

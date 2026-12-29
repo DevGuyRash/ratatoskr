@@ -432,6 +432,26 @@ pub(crate) mod enabled {
                     if record.removed {
                         continue;
                     }
+                    let info = endpoint
+                        .space_info(destination.space)
+                        .await
+                        .map_err(domain)?;
+                    let ended = endpoint
+                        .send(rtk_sdk::Compose::new(
+                            destination.space,
+                            info.main_thread,
+                            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                                name: rtk_sdk::NOTIFY_CONTROL.into(),
+                                body: rtk_codec::to_vec(&input.registration)
+                                    .map_err(|_| Error::malformed("notify removal"))?,
+                            }),
+                        ))
+                        .await
+                        .map_err(domain)?;
+                    client
+                        .wait_accepted(ended, std::time::Duration::from_secs(30))
+                        .await
+                        .map_err(domain)?;
                     if still_declared(
                         &records,
                         &registration,

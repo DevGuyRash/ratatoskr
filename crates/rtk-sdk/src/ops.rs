@@ -700,7 +700,22 @@ pub(crate) fn apply_sequenced(
                 )?;
             }
             crate::external::INGEST_DECLARED_CONTROL => {
-                crate::external::record_ingest(ctx, record, sender, bytes)?;
+                crate::external::record_ingest(
+                    ctx,
+                    record,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
+            }
+            crate::registrations::NOTIFY_CONTROL => {
+                crate::registrations::notify(
+                    ctx,
+                    record.space,
+                    sender,
+                    header.statement.sender_device,
+                    bytes,
+                )?;
             }
             crate::links::REVOKED_CONTROL => {
                 if let Err(error) =
