@@ -17,6 +17,7 @@ on_both! {
     a_conflicting_sender_closes_only_one_space => conflicting_sender;
     a_deletion_cannot_erase_another_message_at_its_position => conflicting_burn;
     a_policy_cannot_take_another_messages_position => conflicting_policy;
+    a_conflicting_close_closes_only_one_space => conflicting_close;
     a_backup_between_commit_and_publication_accounts_for_both_notices => pending_notice;
     a_deferred_secret_end_keeps_its_signed_time => deferred_end;
     two_decisions_for_one_position_close_only_one_space => claimed_twice;
@@ -1422,6 +1423,7 @@ enum Conflict {
     Sender,
     Burn,
     Policy,
+    Close,
 }
 async fn conflicting_sender(env: Env) {
     divergent(env, Conflict::Sender).await;
@@ -1431,6 +1433,10 @@ async fn conflicting_burn(env: Env) {
 }
 async fn conflicting_policy(env: Env) {
     divergent(env, Conflict::Policy).await;
+}
+
+async fn conflicting_close(env: Env) {
+    divergent(env, Conflict::Close).await;
 }
 
 /// Two members continue independently from the same backup. Only the second
@@ -1469,6 +1475,13 @@ async fn divergent(env: Env, conflict: Conflict) {
                     .await,
             )
             .unwrap();
+            first
+        }
+        Conflict::Close => {
+            let closed = post(&mut owner, space, 1, &close_statement(), |_| {})
+                .await
+                .unwrap();
+            assert_eq!(sequenced(&closed).0.seq, first);
             first
         }
         Conflict::Sender | Conflict::Burn => {
