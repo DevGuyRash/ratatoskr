@@ -8829,7 +8829,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/11"
+    "schema": "cli.json.message.send/13"
   },
   "notice.cancel": {
     "operation": "notice.cancel",
@@ -9036,7 +9036,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.paste/9"
+    "schema": "cli.json.paste/10"
   },
   "preflight": {
     "operation": "preflight",
@@ -9163,7 +9163,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/18"
+    "schema": "cli.json.preflight/20"
   },
   "progress.send": {
     "operation": "progress.send",
