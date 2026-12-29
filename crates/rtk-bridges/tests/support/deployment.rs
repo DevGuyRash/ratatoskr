@@ -141,9 +141,45 @@ impl Deployment {
         assert_eq!(pki.broker.verifying_key(), keys.verifying_key());
         let dir = tempfile::tempdir().unwrap();
         let ca = TestCa::new();
-        let leases = Leases::single(keys.broker_id());
         let hook_port = rtk_testkit::free_port();
-        let broker = BrokerBuilder::new(
+        let broker = Self::serve(&pki, &dir, &ca, hook_port, 0, keys).await;
+        let port = broker.local_addr().port();
+        Self {
+            pki,
+            broker,
+            ca,
+            port,
+            hook_port,
+            dir,
+            held: tokio::sync::watch::channel(Held::default()).0,
+        }
+    }
+
+    /// Reopen the same primary and journals on the address that the clients already know.
+    pub async fn restart(&mut self) {
+        self.broker.shutdown().await;
+        let keys = BrokerKeys::from_seed(&SEED, "bridges-test").unwrap();
+        self.broker = Self::serve(
+            &self.pki,
+            &self.dir,
+            &self.ca,
+            self.hook_port,
+            self.port,
+            keys,
+        )
+        .await;
+    }
+
+    async fn serve(
+        pki: &sdk::Pki,
+        dir: &tempfile::TempDir,
+        ca: &TestCa,
+        hook_port: u16,
+        port: u16,
+        keys: BrokerKeys,
+    ) -> rtk_broker::Broker<SqlitePrimaryStore, SqliteJournalStore> {
+        let leases = Leases::single(keys.broker_id());
+        BrokerBuilder::new(
             SqlitePrimaryStore::open(dir.path().join("primary.db")).unwrap(),
             SqliteJournalStore::open(dir.path().join("authority.db")).unwrap(),
             SqliteJournalStore::open(dir.path().join("evidence.db")).unwrap(),
@@ -151,7 +187,7 @@ impl Deployment {
             leases,
             pki.clock.clone(),
             Arc::new(ca.issue_localhost().server_config()),
-            "127.0.0.1:0".parse().unwrap(),
+            format!("127.0.0.1:{port}").parse().unwrap(),
             rtk_broker::operator_statement(&rtk_broker::config::OperatorConfig {
                 independence: Default::default(),
                 gateway_configs: Vec::new(),
@@ -184,20 +220,10 @@ impl Deployment {
             generation: 0,
             signers: None,
         }])
-        .member_network(sdk::loopback_network(&ca, pki.clock.clone(), &[hook_port]))
+        .member_network(sdk::loopback_network(ca, pki.clock.clone(), &[hook_port]))
         .start()
         .await
-        .unwrap();
-        let port = broker.local_addr().port();
-        Self {
-            pki,
-            broker,
-            ca,
-            port,
-            hook_port,
-            dir,
-            held: tokio::sync::watch::channel(Held::default()).0,
-        }
+        .unwrap()
     }
     /// Enroll a member and publish its identity in the broker's key-transparency log.
     pub async fn member(&self, seed: u64, kind: PrincipalKind, custody: KeyCustody) -> sdk::Member {

@@ -1412,3 +1412,113 @@ async fn a_role_from_another_org_reaches_no_further_than_its_issuers_rights() {
         t.b.wait_accepted(held, WAIT).await.unwrap();
     }
 }
+
+#[path = "common/world.rs"]
+mod world;
+
+/// The authority journal alone must carry the sealed downgrade, even before publication of a
+/// derived broker policy. A policy generation or a hash of the role cannot restore the message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_tightening_is_journaled_before_its_acceptance() {
+    use rtk_store::{JournalStore, PrimaryStore, SqliteJournalStore};
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let (bob, client) = world::second_member(&world, space, 9842).await;
+    let alice = &world.alice.endpoint;
+    world::give_role(&world, space, &bob, &["burn"]).await;
+    eventually(alice, || async {
+        alice.role_record(space, "helpers".into()).await.is_ok()
+    })
+    .await;
+    let journal = SqliteJournalStore::open(world._dir.path().join("authority.db")).unwrap();
+    let scope = rtk_proto::Scope::Space(space);
+    let before = journal.head(scope).await.unwrap().position;
+    let id = alice
+        .write_role(
+            space,
+            write("helpers", 1, &["burn"], &[]),
+            RoleMutation::Edit,
+        )
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(id, WAIT).await.unwrap();
+    let log = world.primary.read_space_from(space, seq, 1).await.unwrap();
+    let sealed = &log[0].ciphertext;
+    let entries = journal.read_from(scope, before + 1, 64).await.unwrap();
+    assert!(
+        entries.iter().any(|entry| entry
+            .body()
+            .windows(sealed.len())
+            .any(|window| window == sealed.as_slice())),
+        "missing sealed edit at {seq:?}"
+    );
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .role_record(space, "helpers".into())
+            .await
+            .is_ok_and(|role| role.version == Generation(2) && role.holders.is_empty())
+    })
+    .await;
+    client.close().await;
+    world::shutdown(world).await;
+}
+
+/// A delegate has no MLS leaf. Its member proxy submits the encrypted reply, and the other member
+/// sees who wrote it. The public capability is verifiable by the sequencer too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nonmember_can_send_through_a_proxy_without_joining() {
+    use rtk_store::PrimaryStore;
+    let world = world::world().await;
+    let space = world::bare_space(&world).await;
+    let (bob, client) = world::second_member(&world, space, 9843).await;
+    let alice = &world.alice.endpoint;
+    let thread = alice.space_info(space).await.unwrap().main_thread;
+    let principal = common::local_delegate(alice, space, thread, alice.now()).await;
+    let delegate = alice
+        .as_local_delegate(principal, RequestId::from_bytes([41; 16]))
+        .await
+        .unwrap();
+    let id = delegate
+        .send_text(space, thread, "in scope".into())
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(id, WAIT).await.unwrap();
+    let sent = alice.sent_ref(id).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint.inbox_entry(sent).await.unwrap().is_some()
+    })
+    .await;
+    assert!(
+        !bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&principal)
+    );
+    let attribution = bob
+        .endpoint
+        .delegate_attribution(sent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(attribution.principal, principal);
+    bob.endpoint.dispatch(sent).await.unwrap();
+    let log = world.primary.read_space_from(space, seq, 1).await.unwrap();
+    let rtk_broker::wire::LogRecord::Message(message) =
+        rtk_broker::wire::LogRecord::decode(&log[0].ciphertext).unwrap()
+    else {
+        panic!("expected a message")
+    };
+    let proof = message.header.statement.capability_ref.unwrap();
+    let (root, holder, token): (rtk_policy::CapabilityRoot, [u8; 32], CapabilityRef) =
+        rtk_codec::from_slice(&proof.0).unwrap();
+    assert_eq!(holder, attribution.holder.to_bytes());
+    let claims = rtk_policy::CapabilityToken::from_bytes(token.0)
+        .unwrap()
+        .claims(root)
+        .unwrap();
+    assert!(claims.scopes.contains(&format!("thread:{thread}")));
+    client.close().await;
+    world::shutdown(world).await;
+}
