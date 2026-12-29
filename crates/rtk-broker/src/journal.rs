@@ -1439,11 +1439,9 @@ where
                         let (_, data) = authority_record(entry.body()).map_err(store_invalid)?;
                         if let Some(slot) = data.notice
                             && slot.seq >= state.next_seq
-                            && slots
-                                .insert(slot.seq, ReplaySlot::Notice(Box::new(entry.clone())))
-                                .is_some()
                         {
-                            return Err(StoreError::EvidenceGap);
+                            let notice = ReplaySlot::Notice(Box::new(entry.clone()));
+                            claim(&mut slots, slot.seq, notice);
                         }
                         continue;
                     }
@@ -1476,9 +1474,7 @@ where
                             (record.e1.item.seq, ReplaySlot::Settlement)
                         }
                     };
-                    if slots.insert(seq, slot).is_some() {
-                        return Err(StoreError::EvidenceGap);
-                    }
+                    claim(&mut slots, seq, slot);
                 }
                 if cursor.position == before {
                     return Err(StoreError::EvidenceGap);
@@ -1934,9 +1930,18 @@ pub(crate) enum ReplaySlot {
     Burn(u64, Box<rtk_proto::SignedHeader>),
     Notice(Box<JournalEntry>),
     Settlement,
+    /// Two entries name the position for different items, so neither accounts for it.
+    Contested,
 }
 
 pub(crate) type ReplaySlots = BTreeMap<rtk_types::Seq, ReplaySlot>;
+
+fn claim(slots: &mut ReplaySlots, seq: rtk_types::Seq, slot: ReplaySlot) {
+    slots
+        .entry(seq)
+        .and_modify(|held| *held = ReplaySlot::Contested)
+        .or_insert(slot);
+}
 
 fn check_burn(
     scope: Scope,
@@ -2000,6 +2005,13 @@ pub(crate) async fn replay_state(
             }
         }
         state.next_seq.0 += 1;
+    }
+    // Nor may the entry itself take a position that another one claims.
+    if state.gap.is_none()
+        && state.next_seq == seq
+        && let Some(ReplaySlot::Contested) = slots.and_then(|slots| slots.get(&seq))
+    {
+        state.missing(slots)?;
     }
     Ok(state)
 }
