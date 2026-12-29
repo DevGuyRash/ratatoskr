@@ -2282,6 +2282,58 @@ async fn a_preflight_answers_from_the_consent_a_member_published() {
             .flagged,
         Prediction::Yes
     );
+    // Only the recipient's publication names this role.
+    let alice = f.members[0].principal();
+    reported(
+        a.call::<ops::RoleCreate>(&RoleWriteRequest {
+            holders: vec![alice],
+            ..role(f.space, 0, "send")
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    until(async || {
+        f.members[0]
+            .endpoint()
+            .role_record(f.space, "worker".into())
+            .await
+            .is_ok()
+    })
+    .await;
+    let version = f.members[1]
+        .endpoint()
+        .consent_manifest(bob)
+        .await
+        .unwrap()
+        .map_or(0, |signed| signed.statement.version);
+    reported(
+        b.call::<ops::ConsentNarrow>(&ConsentNarrowRequest {
+            base_version: version,
+            changes: vec![ConsentNarrowChange::AddDeny {
+                subject: rtk_proto::ConsentSubject::Role {
+                    space: f.space,
+                    role: "worker".into(),
+                },
+                action: rtk_proto::ConsentAction::Mention,
+                scope: rtk_proto::ConsentScope::Global,
+                bridge: None,
+            }],
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    api::completed(
+        b.call::<ops::ConsentPublish>(&SpaceRequest { space: f.space })
+            .await,
+    );
+    let narrowed = preflight_mention(&a, f.space, Some(bob), false).await;
+    let recipient = narrowed
+        .recipients
+        .iter()
+        .find(|r| r.principal == bob)
+        .unwrap();
+    assert_eq!(recipient.reached, Prediction::Yes);
+    assert_eq!(recipient.flagged, Prediction::No);
     // The publisher learns nothing about the other member from its own publication.
     let other = preflight_send(&b, f.space)
         .await
