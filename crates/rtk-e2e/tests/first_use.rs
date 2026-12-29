@@ -1039,10 +1039,14 @@ space=$(printf '%s' "$ref" | sed 's/.*"space":"\([^"]*\)".*/\1/')
             .iter()
             .map(|receipt| (text(receipt, "kind").to_owned(), receipt["tier"].clone()))
             .collect();
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| kind == "acknowledged-by-agent")
+        );
         [
             ("dispatch-attempted", json!("D")),
             ("injected-into-context", json!("D")),
-            ("acknowledged-by-agent", Value::Null),
             ("acted-upon", Value::Null),
         ]
         .into_iter()

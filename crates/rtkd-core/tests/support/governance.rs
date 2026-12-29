@@ -478,6 +478,7 @@ impl Fixture {
                 ConsentAction::ReplyNotification,
                 ConsentAction::SpacePosture,
                 ConsentAction::Derivatives,
+                ConsentAction::Observation,
             ]
             .into_iter()
             .map(|action| {

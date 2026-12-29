@@ -87,6 +87,7 @@ impl crate::Endpoint {
             crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
             let (mut manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
             if let Some(policy) = &mut policy {
+                policy.initial_direct_introductions = false;
                 policy.contained_secret_principals.clear();
                 policy.approved_destinations.clear();
             }
@@ -374,6 +375,7 @@ pub(crate) fn sequence_change(ctx: &mut Ctx<'_>) -> Result<()> {
                         | ConsentAction::Wake
                         | ConsentAction::Mention
                         | ConsentAction::ReplyNotification
+                        | ConsentAction::Observation
                 )
             })
             .cloned()

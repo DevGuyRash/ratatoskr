@@ -2040,7 +2040,21 @@ impl Endpoint {
     /// The agent acknowledged a dispatched message. For a per-principal trigger this closes the
     /// recorded attempt; once the read limit is reached the local copy burns (§8.4).
     pub async fn acknowledge(&self, message: MessageRef) -> Result<()> {
+        self.acknowledge_read(message).await.map(|_| ())
+    }
+
+    /// A local-only acknowledgment returns the generation of the message. Otherwise
+    /// the signed acknowledgment has been queued for the sender.
+    pub async fn acknowledge_read(
+        &self,
+        message: MessageRef,
+    ) -> Result<Option<rtk_types::Generation>> {
         self.run_changed(move |ctx| {
+            let held = crate::diagnostics::readable_message(ctx, message)?;
+            if !crate::acknowledgment::report_read(ctx, &held)? {
+                crate::activation::clear_unread(ctx.tx, message.space, message.seq)?;
+                return Ok(Some(held.annotation.statement.generation));
+            }
             let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
             let key = seq_key(message.space, message.seq);
             if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
@@ -2057,7 +2071,8 @@ impl Endpoint {
                 }
             }
             crate::activation::clear_unread(ctx.tx, message.space, message.seq)?;
-            queue_receipt(ctx, receipt)
+            queue_receipt(ctx, receipt)?;
+            Ok(None)
         })
         .await
     }
