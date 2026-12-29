@@ -220,6 +220,10 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
     .await
     .unwrap();
     let payload = sealed(answer);
+    let declared = |handle: &rtk_types::SecretHandle| {
+        assert!(handle.labels().iter().any(|l| l == "kind: creator-declared"), "{:?}", handle.labels());
+    };
+    declared(&payload.handle);
     assert_eq!(payload.envelopes.len(), 1);
     assert_eq!(payload.envelopes[0].custodian_key, key);
     let encoded = rtk_codec::to_vec(&payload).unwrap();
@@ -247,6 +251,7 @@ async fn put_streams_the_value_to_the_ingest_socket_and_the_message_carries_only
         panic!("accepted: {answer:?}");
     };
     assert_eq!(handle.id(), policy.handle);
+    declared(&handle);
     assert!(
         handle
             .labels()
@@ -1720,6 +1725,31 @@ async fn generation_refuses_a_declared_kind_that_contradicts_the_generator() {
         custodian.explain(policy.handle).await.unwrap_err().outcome,
         Outcome::NotFound
     );
+}
+
+/// The custodian applies the organization's own classifications to an ordinary bearer.
+/// The gate cannot omit the signed floor, even if this custodian itself earns SC-1.
+#[tokio::test]
+async fn origin_designations_must_travel_in_the_signed_policy() {
+    for designation in ["minting", "production"] {
+        let env = Env::new();
+        std::fs::write(
+            env.dir.path().join("custody-policy.json"),
+            serde_json::json!({(designation): ["https://api.acme.test"]}).to_string(),
+        ).unwrap();
+        let home = env.open().await;
+        let key = home.identity().custodian_key;
+        let creator = Creator::new(1);
+        let mut p = policy(&creator,key,SecretKind::Token,vec![token_clause(api())],None,env.now());
+        let put = async |p: &rtk_secrets::policy::UsePolicy| {
+            let value = bearer();
+            home.put(&creator.context(),creator.request(p, IngestOrigin::Import,key,value.len(),env.now()), Zeroizing::new(value)).await
+        };
+        assert_eq!(put(&p).await, IngestAnswer::Refused(Outcome::PolicyDenied));
+        p.evidence.destination_mints = designation == "minting";
+        p.evidence.production = designation == "production";
+        assert!(matches!(put(&p).await,IngestAnswer::PendingActivation { .. }));
+    }
 }
 
 /// F2 applies when an envelope arrives, before this receiver can use or register its value.
