@@ -46,3 +46,52 @@ async fn a_read_given_up_does_not_hold_up_the_next_one() {
     assert_eq!(read.expect("another table is free").unwrap(), None);
     lock.rollback().await.unwrap();
 }
+
+/// §15.2. A second writer queued on the same row must not take the
+/// only remaining connection from another space.
+#[tokio::test]
+async fn waiting_for_one_space_keeps_the_other_writer_free() {
+    use rtk_store::{PrimaryStore, SequencedTxn, SequencerLease};
+    use rtk_types::{Generation, SpaceId};
+    use std::time::Duration;
+
+    let mut cluster = match rtk_testkit::PgCluster::start().await {
+        Ok(c) => c,
+        Err(skip) => return skip.report(),
+    };
+    let tls = support::TlsPools::configure(&mut cluster).await;
+    let db = cluster.create_database().await;
+    let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(tls.pool(cluster.config(&db), 2))
+        .await
+        .unwrap();
+    let lease = SequencerLease::new(Generation(1), rtk_proto::BrokerId::from_bytes([5; 32]));
+    let hot = SpaceId::from_bytes([1; 16]);
+    let cold = SpaceId::from_bytes([2; 16]);
+    for space in [hot, cold] {
+        primary
+            .advance_generation(space, lease.generation, lease.holder)
+            .await
+            .unwrap();
+    }
+    let held = primary.sequenced(hot, lease).await.unwrap();
+    let mut queued = Box::pin(primary.sequenced(hot, lease));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut queued)
+            .await
+            .is_err()
+    );
+    let free = tokio::time::timeout(Duration::from_secs(3), primary.sequenced(cold, lease))
+        .await
+        .expect("a free row can use the second connection")
+        .unwrap();
+    free.commit().await.unwrap();
+    drop(queued);
+    held.commit().await.unwrap();
+    primary
+        .sequenced(hot, lease)
+        .await
+        .unwrap()
+        .commit()
+        .await
+        .unwrap();
+}

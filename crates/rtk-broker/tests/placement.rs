@@ -100,3 +100,20 @@ async fn an_operator_moves_a_hot_space_to_its_own_database_through_interruptions
     assert!(!status.success());
     assert!(reason.contains("a database of its own"), "{reason}");
 }
+
+#[tokio::test]
+async fn postgres_accepts_writer_shares_but_no_sqlite_files() {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let config = write_config(&env, &env.path("broker"), "");
+    let text = std::fs::read_to_string(config).unwrap();
+    let space = SpaceId::from_bytes(random16());
+    let entry = format!("\n[[store.spaces]]\nspace = \"{space}\"\nweight = 4\n");
+    let weighted = format!("{text}{entry}");
+    rtk_broker::BrokerConfig::parse(&weighted).unwrap();
+    assert!(rtk_broker::BrokerConfig::parse(&format!("{weighted}{entry}")).is_err());
+    assert!(
+        rtk_broker::BrokerConfig::parse(&format!("{weighted}database = \"space.db\"")).is_err()
+    );
+}
