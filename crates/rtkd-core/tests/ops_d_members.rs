@@ -2,6 +2,8 @@
 //! Member-sensitive service operations exercised through the public Unix-socket API.
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-sdk/tests/common/gifts.rs"]
+mod gifts;
 
 use common::{Member, Pki, WAIT, close_broker_client, eventually, introduce, join};
 use rtk_api::{Operation, Request, dto::*, ops};
@@ -65,6 +67,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         .unwrap()
         .rights;
     rights.insert(Right::new("report").unwrap());
+    rights.insert(Right::new("secret:create").unwrap());
     let id = team
         .alice
         .endpoint
@@ -324,6 +327,21 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         a.call::<ops::Report>(&request).await,
         Outcome::BurnedBeforeDelivery,
     );
+    let (mut payload, _) = gifts::sealed(&team.alice, team.space, 64, 1, &[&team.alice]).await;
+    payload.policy = policy_for_report(&team, &payload);
+    let gift = gifts::post((&team.alice, &team.a), team.space, payload).await;
+    let sent = completed(a.call::<ops::Report>(&ReportRequest { messages: vec![gift], ..request }).await);
+    team.settle().await;
+    let read = completed(b.call::<ops::ReportRead>(&MessageRequest { message: sent.message }).await);
+    let detail = serde_json::to_value(read).unwrap();
+    let ordinary = serde_json::to_value(team.bob.endpoint.message_view(sent.message).await.unwrap()).unwrap();
+    for item in [&detail["messages"][0], &ordinary["content"]["reported"][0]] {
+        assert_eq!(item["use_policy"]["uses"][0]["name"], "http-header", "{item}");
+        assert!(item["use_policy"].get("token").is_none());
+        assert!(!item.to_string().contains("envelopes"));
+    }
+    let original = team.alice.endpoint.message_view(gift).await.unwrap();
+    assert!(!serde_json::to_string(&original).unwrap().contains("http-header"));
     a.close().await;
     b.close().await;
     close_broker_client(team.a).await;
@@ -3568,4 +3586,86 @@ async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
     if let ServiceBroker::Native { broker, .. } = team._broker {
         broker.shutdown().await;
     }
+}
+
+fn policy_for_report(team: &Team, payload: &rtk_proto::SecretPayload) -> Vec<u8> {
+    use rtk_secrets::{
+        budget::{BudgetMode, BudgetPolicy, Rate},
+        custody::CapabilityEvidence,
+        ledger::Charge,
+        policy::{Acknowledgments, ContainedForm, Destination, Recipient, Reveal, UseClause, UseForm, UsePolicy},
+    };
+    use rtk_types::*;
+    let principal = team.alice.principal;
+    let handle = payload.handle.id();
+    let expires = team.pki.now().saturating_add(DurationMs::from_hours(1));
+    let policy = UsePolicy {
+        handle,
+        lineage: LineageId::from_bytes([64; 16]),
+        creator: principal,
+        generation: Generation(1),
+        evidence: CapabilityEvidence {
+            kind: SecretKind::Token,
+            recognized_kind: None,
+            policy_decrypts: false,
+            policy_mints: false,
+            destination_mints: false,
+            issuer_scope_mints: false,
+            creator_declares_minting: false,
+            production: false,
+        },
+        recipients: vec![Recipient {
+            device: None,
+            principal,
+            agent: false,
+            custodian: payload.envelopes[0].custodian_key.into(),
+        }],
+        uses: vec![UseClause {
+            name: "http-header".into(),
+            form: UseForm::Contained {
+                form: ContainedForm::HttpHeader,
+                position: "authorization".into(),
+                method: Some("GET".into()),
+                path_prefix: Some("/resource".into()),
+            },
+            destination: Destination::Origin {
+                origin: "https://example.org".into(),
+                identity_pin: [3; 32],
+            },
+            class: UseClass::Mediated(MraClass::Mra4),
+            parameters: Default::default(),
+            effect: EffectClass::E1,
+            charged: false,
+            response_alphabet: Charge::bits(1).unwrap(),
+            rate: Some(Rate {
+                count: 1,
+                per: DurationMs::from_mins(1),
+            }),
+            twin: None,
+        }],
+        relay: None,
+        depth: 0,
+        budget: BudgetPolicy {
+            carry: None,
+            mode: BudgetMode::None,
+            count: None,
+            slices: Vec::new(),
+        },
+        expires,
+        reveal: Reveal::Never,
+        acknowledgments: Acknowledgments {
+            reviewed_not_tested: true,
+            ..Default::default()
+        },
+        high_value: false,
+        require_charged: false,
+        require_attested: false,
+        q_l: None,
+        carry_key: None,
+        revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
+    };
+    rtk_custodian::PolicyBundle {
+        pair: None, policy, root: None, relays: vec![], token: vec![42; 16], grant: None,
+        activation: None, grants: vec![],
+    }.encode().unwrap()
 }
