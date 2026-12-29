@@ -1626,7 +1626,13 @@ async fn a_lower_ceiling_caps_a_threads_old_floor_offline() {
     client.close().await;
     clock.advance(seconds(59));
     assert!(endpoint.body(target).await.is_ok());
+    assert_eq!(
+        endpoint.request_burn(target).await.unwrap_err().outcome(),
+        Outcome::BurnConflictsRetentionFloor,
+        "the floor lasts as long as the ceiling lets it"
+    );
     clock.advance(seconds(1));
+    endpoint.request_burn(target).await.unwrap();
     assert_eq!(
         endpoint.body(target).await.unwrap_err().outcome(),
         Outcome::TargetBurned

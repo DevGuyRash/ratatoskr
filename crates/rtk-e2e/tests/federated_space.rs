@@ -2669,6 +2669,7 @@ async fn a_secret_end_crosses_the_link_live_and_on_member_resume() {
         epoch: 1,
         franking_tag: rtk_crypto::FrankingTag([0; 32]),
         readmitted: None,
+        claim_exhausted: false,
     };
     for (key, body) in [
         (&world.b_pki.broker, notice),

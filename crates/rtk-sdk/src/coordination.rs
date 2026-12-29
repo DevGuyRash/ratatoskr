@@ -448,8 +448,8 @@ impl Endpoint {
                 compose.request = Some(outbox::RequestHeader {
                     request_id: request,
                     parent: None,
-                    // It takes nothing from anybody: a member that misses it lacks no stop.
-                    op_class: rtk_types::OpClass::Inform,
+                    // It ends an earlier appointment, and nobody may burn it.
+                    op_class: rtk_types::OpClass::Control,
                     effect_class: None,
                     capability: None,
                     effect_key: None,

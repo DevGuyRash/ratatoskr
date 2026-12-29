@@ -1902,17 +1902,11 @@ async fn a_member_that_was_away_learns_the_closure(closure: Closure) {
             .unwrap();
         let cancellation = life.accepted(0, id).await;
         if matches!(closure, Closure::Child) {
-            // Safety controls do not inherit the space default. Erase the parent's
-            // control explicitly before reconnecting the holder of the child.
+            // Whoever was away has to learn of a stop, so nobody can burn it.
             let burn = owner.request_burn(cancellation).await.unwrap();
-            life.f.members[0]
-                .sequencer()
-                .await
-                .unwrap()
-                .burn(burn)
-                .await
-                .unwrap();
-            until(async || life.host(cancellation).await.is_none()).await;
+            let refused = life.f.members[0].sequencer().await.unwrap().burn(burn);
+            assert_eq!(refused.await.unwrap_err().outcome(), Outcome::PolicyDenied);
+            assert!(life.host(cancellation).await.is_some());
         }
     } else {
         life.answer(request, b"finished").await;
@@ -1966,7 +1960,7 @@ async fn a_member_that_was_away_learns_the_closure(closure: Closure) {
     if matches!(closure, Closure::Child) {
         assert!(
             endpoint.cancellation(space, root).await.unwrap().is_some(),
-            "a burned cancellation must still stop local work"
+            "the cancellation of the parent must stop local work"
         );
     }
     for holder in [endpoint, owner] {

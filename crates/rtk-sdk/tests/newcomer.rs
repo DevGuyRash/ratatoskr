@@ -10097,3 +10097,90 @@ async fn a_revocation_ends_the_same_grants_in_whatever_order_they_come() {
     }
     t.close(vec![d, e]).await;
 }
+
+/// What Bob may do is the same at every member, and so is what his claim did to a request. The agent
+/// missed that Alice gave him the right to claim back. She let him claim and finish her request after
+/// that. Once the agent gets the copy, it holds what the others do, and the next commit confirms it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_counts_once_the_missed_right_to_it_is_known() {
+    let (t, agent, c, _) = asked(12_801).await;
+    let b = t.b.as_ref().unwrap();
+    let all = [&t.alice, &t.bob, &agent];
+    let (_, request) = request_of(&t, &t.alice, &t.a).await;
+    let rules = async |denied: &[&str]| {
+        let rules = AuthorityRules {
+            restrictions: rtk_policy::MandatoryRestrictions {
+                denied_rights: rights(denied),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let set = (t.alice.endpoint).publish_authority(t.space, t.bob.principal, rules);
+        t.a.wait_accepted(set.await.unwrap(), WAIT).await.unwrap()
+    };
+    rules(&["claim"]).await;
+    t.caught_up(&all).await;
+    c.close().await;
+
+    let missing = rules(&[]).await;
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    let bob = &t.bob.endpoint;
+    let thread = bob.space_info(t.space).await.unwrap().main_thread;
+    let claim = bob.claim(t.space, thread, request, Generation(1)).await;
+    b.wait_accepted(claim.unwrap(), WAIT).await.unwrap();
+    let done = rtk_proto::ResultStatus::Completed;
+    let done = bob
+        .send_result(t.space, thread, request, done, vec![])
+        .await;
+    b.wait_accepted(done.unwrap(), WAIT).await.unwrap();
+    t.caught_up(&[&t.alice, &t.bob]).await;
+    let held = t.digest(&t.alice).await;
+    assert_eq!(t.digest(&t.bob).await, held);
+
+    deliver_altered(&t, &agent, &[missing], withhold).await;
+    assert_ne!(t.digest(&agent).await, held);
+    let c = t.connect(&agent).await;
+    t.ask(&[(&agent, &c)]).await;
+    eventually(&agent.endpoint, || async {
+        t.digest(&agent).await == t.digest(&t.alice).await
+    })
+    .await;
+    t.released(&agent).await;
+
+    let (carol, d) = person(&t, 12_804, &all).await;
+    t.admit(&carol).await;
+    t.caught_up(&all).await;
+    for member in [&t.alice, &t.bob, &agent, &carol] {
+        t.confirmed(member).await;
+    }
+    t.close(vec![c, d]).await;
+}
+
+/// The host withheld the cancellation of a request from the agent. Its signed header says enough to
+/// stop what belongs to that request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_withheld_cancellation_still_stops_the_parts_of_a_request() {
+    let (t, agent, c, _) = asked(12_811).await;
+    let (_, parent) = request_of(&t, &t.alice, &t.a).await;
+    let (_, child) = child_of(&t, (&t.alice, &t.a), Some(parent)).await;
+    t.caught_up(&[&agent]).await;
+    c.close().await;
+    let cancel = rtk_delivery::SafetyCommand::Cancel {
+        request: parent,
+        cleanup: vec![],
+        reason: "not any more".into(),
+    };
+    let id = t.alice.endpoint.safety_control(t.space, cancel).await;
+    let missing = t.a.wait_accepted(id.unwrap(), WAIT).await.unwrap();
+    deliver_altered(&t, &agent, &[missing], withhold).await;
+    for request in [parent, child] {
+        let stopped = agent.endpoint.cancellation(t.space, request).await;
+        assert!(stopped.unwrap().is_some());
+        let known = agent.endpoint.request_snapshot(t.space, request).await;
+        assert_eq!(
+            known.unwrap().unwrap().state,
+            rtk_delivery::RequestState::OperationallyClosed
+        );
+    }
+    t.close(vec![]).await;
+}
