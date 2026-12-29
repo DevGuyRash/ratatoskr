@@ -178,6 +178,10 @@ impl Destination {
 
 const USE: &str = "bound:github-actions:cancel_run";
 
+/// How long the custodian lets a carried gift rest on one word of its maker's. The gateway itself
+/// lets the same word count for longer.
+const WORD: DurationMs = DurationMs::from_secs(60);
+
 async fn give(
     remote: &Remote,
     destination: &Destination,
@@ -187,6 +191,31 @@ async fn give(
     id: u8,
     uses: u64,
 ) -> SecretHandleId {
+    let made = seal(
+        remote,
+        destination,
+        recipient,
+        from,
+        (space, false),
+        id,
+        uses,
+    )
+    .await;
+    let handle = made.handle.id();
+    gifts::post(from, space, made).await;
+    handle
+}
+
+/// A gift made in `space`. The recipient is not there where it goes `onward`.
+async fn seal(
+    remote: &Remote,
+    destination: &Destination,
+    recipient: &Member,
+    from: (&Member, &BrokerClient),
+    (space, onward): (SpaceId, bool),
+    id: u8,
+    uses: u64,
+) -> rtk_proto::SecretPayload {
     let now = from.0.endpoint.now();
     let creator = from.0.principal;
     let key = remote.peer.identity().custodian_key;
@@ -239,7 +268,10 @@ async fn give(
             custodian: key.into(),
         }],
         uses: vec![clause],
-        relay: None,
+        relay: onward.then(|| secrets::policy::RelayPolicy {
+            targets: vec![rtk_proto::RelayTarget::Principal(recipient.principal)],
+            maximum_depth: 1,
+        }),
         depth: 0,
         budget: BudgetPolicy {
             carry: None,
@@ -261,8 +293,12 @@ async fn give(
         require_charged: false,
         require_attested: false,
         q_l: None,
-        carry_key: None,
-        revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+        carry_key: onward.then(|| Box::new(from.0.endpoint.device_key())),
+        revocation_freshness: if onward {
+            WORD
+        } else {
+            rtk_types::defaults::REVOCATION_FEED_FRESHNESS
+        },
     };
     let mut seed = Zeroizing::new([0; 32]);
     OsRng.fill_bytes(&mut *seed);
@@ -344,18 +380,18 @@ async fn give(
     payload.authority = Some(
         from.0
             .endpoint
-            .sign_secret_authority(
+            .sign_onward_authority(
                 nonce,
                 Generation(1),
                 space,
                 IngestOrigin::Generate,
                 *context.root.as_bytes(),
+                onward.then(|| vec![recipient.device]),
             )
             .await
             .unwrap(),
     );
-    gifts::post(from, space, payload).await;
-    handle
+    payload
 }
 
 async fn curl(
@@ -467,18 +503,41 @@ async fn delegate(
     lifetime: DurationMs,
     answers: &mut Vec<Value>,
 ) -> Zeroizing<String> {
-    let request = Request::DelegateCreate(dto::DelegateCreateRequest {
+    registered(
+        config,
+        asked(space, principal, vec![handle], lifetime),
+        answers,
+    )
+    .await
+}
+
+fn asked(
+    space: SpaceId,
+    principal: PrincipalId,
+    secrets: Vec<SecretHandleId>,
+    lifetime: DurationMs,
+) -> dto::DelegateCreateRequest {
+    dto::DelegateCreateRequest {
         principal: Some(principal),
         class: Some(rtk_types::DelegateClass::Gd),
         space,
         threads: vec![],
-        secrets: vec![handle],
+        secrets,
         program: None,
         services: vec![],
         assistant: None,
         rights: vec![rtk_policy::Right::new("read").unwrap()],
         expiry: rtk_env::Clock::now(&rtk_env::SystemClock).saturating_add(lifetime),
-    });
+    }
+}
+
+async fn registered(
+    config: &GatewayConfig,
+    request: dto::DelegateCreateRequest,
+    answers: &mut Vec<Value>,
+) -> Zeroizing<String> {
+    let secrets = request.secrets.clone();
+    let request = Request::DelegateCreate(request);
     let end = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let reply = rtk_gateway::control::call(&config.state, &request)
@@ -487,7 +546,7 @@ async fn delegate(
         answers.push(reply.clone());
         if reply["reply"]["status"] == "completed" {
             let result = &reply["reply"]["result"];
-            assert_eq!(result["secrets"], json!([handle]));
+            assert_eq!(result["secrets"], json!(secrets));
             let path = config
                 .state
                 .join("delegate-handoffs")
@@ -517,16 +576,110 @@ async fn withdraw(config: &GatewayConfig, principal: PrincipalId) -> Value {
     result
 }
 
+/// PRD §7.11 S1 carry. The gateway is not in the space where the gift was made. Its delegate uses
+/// it in the space that somebody carried it into, and goes on after the word it came with ran out.
+pub async fn carried(
+    config: &GatewayConfig,
+    (remote, destination): (&Remote, &Destination),
+    pki: &sdk::Pki,
+    member: &Member,
+    sender: (&Member, &BrokerClient),
+    space: SpaceId,
+    elsewhere: SpaceId,
+) -> (Vec<Canary>, Vec<Value>) {
+    let mut answers = Vec::new();
+    let (maker, client) = sender;
+    let template = pki.template(rtk_policy::SpaceTemplate::Team);
+    let source = maker
+        .endpoint
+        .create_space(template, rtk_sdk::SpaceKind::Group);
+    let source = source.await.unwrap();
+    maker.endpoint.publish_space(client, source).await.unwrap();
+    for right in ["secret:create", "secret:share"] {
+        super::group::allow(sender, source, maker.principal, right).await;
+    }
+    let thread = maker.endpoint.space_info(space).await.unwrap().main_thread;
+    let carry = async |id| {
+        let made = seal(remote, destination, member, sender, (source, true), id, 2).await;
+        let handle = made.handle.id();
+        let root = gifts::post(sender, source, made).await;
+        client.refresh_use_authority().await.unwrap();
+        let forwarded = maker.endpoint.forward_sealed_secret(root, space, thread);
+        let (sent, _) = forwarded.await.unwrap();
+        client.wait_accepted(sent, WAIT).await.unwrap();
+        // Whatever it carries is confirmed anew when that grows.
+        gifts::vouched(sender).await;
+        handle
+    };
+    let handle = carry(41).await;
+    let lifetime = DurationMs::from_mins(10);
+    let agent = PrincipalId::from_bytes([161; 16]);
+    let own = delegate(config, space, agent, handle, lifetime, &mut answers).await;
+    let used = curl(config, &own, space, handle, 1).await;
+    let first = tokio::time::Instant::now();
+    assert_eq!(used["reply"]["status"], "completed", "{used}");
+    let mut canaries = std::mem::take(&mut *destination.seen.lock().unwrap());
+    assert_eq!(canaries.len(), 1);
+    answers.push(used);
+
+    // Nobody finds it anywhere else: not in the space it was made in, not under the name that stands
+    // for that space, and not in another space that the gateway serves.
+    let alias = rtk_proto::secret_scope(handle, Generation(1)).unwrap();
+    let other = PrincipalId::from_bytes([162; 16]);
+    let request = Request::DelegateCreate(asked(elsewhere, other, vec![handle], lifetime));
+    let refused = rtk_gateway::control::call(&config.state, &request).await;
+    let refused = refused.unwrap();
+    assert_eq!(refused["reply"]["outcome"], "not-found", "{refused}");
+    let stranger = asked(elsewhere, other, vec![], lifetime);
+    let stranger = registered(config, stranger, &mut answers).await;
+    for (header, asked) in [
+        (&own, elsewhere),
+        (&own, source),
+        (&own, alias),
+        (&stranger, space),
+        (&stranger, elsewhere),
+        (&stranger, alias),
+    ] {
+        let refused = curl(config, header, asked, handle, 2).await;
+        assert_eq!(refused["reply"]["outcome"], "not-found", "{refused}");
+        answers.push(refused);
+    }
+    assert!(destination.seen.lock().unwrap().is_empty());
+
+    // The custodian took the gift with a word of its maker's that no longer counts there.
+    tokio::time::sleep_until(first + Duration::from_millis(WORD.as_millis())).await;
+    carry(42).await;
+    let end = tokio::time::Instant::now() + WAIT;
+    loop {
+        let again = curl(config, &own, space, handle, 3).await;
+        let done = again["reply"]["status"] == "completed";
+        assert!(
+            done || tokio::time::Instant::now() < end,
+            "a later word did not reach the custodian: {again}"
+        );
+        answers.push(again);
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    canaries.append(&mut destination.seen.lock().unwrap());
+    assert_eq!(canaries.len(), 2);
+    for principal in [agent, other] {
+        answers.push(withdraw(config, principal).await);
+    }
+    (canaries, answers)
+}
+
 pub async fn journey(
     config: &GatewayConfig,
-    remote: &Remote,
-    destination: &Destination,
+    (remote, destination): (&Remote, &Destination),
     member: &Member,
     sender: (&Member, &BrokerClient),
     space: SpaceId,
     gateway: &mut tokio::process::Child,
+    (carried, mut answers): (Vec<Canary>, Vec<Value>),
 ) -> CanaryScanner {
-    let mut answers = Vec::new();
     let first = give(remote, destination, member, sender, space, 21, 3).await;
     let second = give(remote, destination, member, sender, space, 22, 2).await;
     let a = PrincipalId::from_bytes([151; 16]);
@@ -800,9 +953,10 @@ pub async fn journey(
     assert_eq!(fresh["reply"]["outcome"], "unsupported-for-recipient");
     answers.extend([lost, fresh]);
     answers.push(withdraw(config, a).await);
-    let canaries = std::mem::take(&mut *destination.seen.lock().unwrap());
+    let mut canaries = std::mem::take(&mut *destination.seen.lock().unwrap());
     assert_eq!(canaries.len(), 5);
     assert!(canaries[0].value() != canaries[1].value());
+    canaries.extend(carried);
     let scanner = CanaryScanner::new(canaries).unwrap();
     assert!(
         scanner

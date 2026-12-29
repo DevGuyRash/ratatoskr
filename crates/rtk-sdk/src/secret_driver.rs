@@ -21,6 +21,14 @@ pub struct Delivery {
     pub grants: Vec<GrantFacts>,
 }
 
+impl Delivery {
+    /// The space it is used in: the one it was carried into, where it came from outside, whose own
+    /// name here is only an alias, and the one it was made in otherwise.
+    pub fn space(&self) -> rtk_types::SpaceId {
+        self.facts.space
+    }
+}
+
 pub async fn verify(
     sdk: &Endpoint,
     identity: CustodianIdentity,
@@ -353,6 +361,21 @@ pub mod installed;
 #[cfg(feature = "gateway")]
 mod reception;
 pub mod register;
+
+/// Hand the custodian the maker's latest word on a gift that was carried here. Any other gift needs none.
+#[cfg(feature = "gateway")]
+async fn carry_standing(endpoint: &Endpoint, gate: &impl Gate, gift: SecretGift) -> Result<()> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    if !crate::is_carried_gift(&gift) {
+        return Ok(());
+    }
+    let word = Box::new(endpoint.carried_proof(gift).await?);
+    match gate.ask(GateCall::Standing(word)).await? {
+        GateAnswer::Done => Ok(()),
+        GateAnswer::Refused(outcome) => Err(outcome.into()),
+        _ => Err(Outcome::Malformed.into()),
+    }
+}
 
 /// Carry the custodian's challenge verbatim. Neither carrier supplies its cursors or time.
 pub async fn carry_feed<F, Fut>(

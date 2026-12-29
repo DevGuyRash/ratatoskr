@@ -45,7 +45,7 @@ impl Endpoint {
             let delivery = ctx
                 .tx
                 .get::<Delivery>(HELD, handle.as_bytes())?
-                .filter(|d| d.gift.space == space)
+                .filter(|d| d.space() == space)
                 .ok_or(Outcome::NotFound)?;
             crate::secret_standing::require(ctx, &delivery.gift)?;
             Ok(delivery)

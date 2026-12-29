@@ -707,6 +707,7 @@ async fn scenario(mut env: Env) {
         );
     }
     group::allow_gifts(&member, &client, space, &sender).await;
+    let elsewhere = group::space(&pki, &member, &client).await;
     client.close().await;
     let (destination, network_config) = gateway_use::Destination::start(&pki).await;
     let remote = Box::pin(remote::Remote::start(
@@ -2214,14 +2215,24 @@ async fn scenario(mut env: Env) {
             && text.contains("secret_use")
             && text.contains("outcome-unknown")
     );
+    let carried = Box::pin(gateway_use::carried(
+        &config,
+        (&remote, &destination),
+        &pki,
+        &member,
+        (&sender, &sender_client),
+        space,
+        elsewhere,
+    ))
+    .await;
     let scan = Box::pin(gateway_use::journey(
         &config,
-        &remote,
-        &destination,
+        (&remote, &destination),
         &member,
         (&sender, &sender_client),
         space,
         &mut qualified,
+        carried,
     ))
     .await;
     stop_standalone(state.path(), qualified).await;

@@ -66,8 +66,28 @@ pub async fn start(env: &mut Env) -> Group {
         KeyCustody::OperatedBy(operator),
     )
     .await;
+    let client =
+        BrokerClient::start_bootstrap(member.endpoint.clone(), connector(env, &broker, &pki));
+    assert_eq!(pki.broker.verifying_key(), broker.key);
+    client
+        .connected(WAIT)
+        .await
+        .unwrap_or_else(|e| panic!("broker session {e}; {:?}", *client.status().borrow()));
+    let space = space(&pki, &member, &client).await;
+
+    Group {
+        broker,
+        pki,
+        member,
+        client,
+        space,
+    }
+}
+
+/// A space of `member`'s in which its gateway can serve.
+pub async fn space(pki: &sdk::Pki, member: &sdk::Member, client: &BrokerClient) -> SpaceId {
     let mut template = pki.template(rtk_policy::SpaceTemplate::Team);
-    // Delegate-owned fetch services below have unknown placement. This ordinary private
+    // The delegates' own fetch services have unknown placement. This ordinary private
     // sealed group explicitly permits host exports; it does not claim host confidentiality.
     template.policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
     let template = template.sign(&pki.release).unwrap();
@@ -76,14 +96,7 @@ pub async fn start(env: &mut Env) -> Group {
         .create_space(template, SpaceKind::Group)
         .await
         .unwrap();
-    let client =
-        BrokerClient::start_bootstrap(member.endpoint.clone(), connector(env, &broker, &pki));
-    assert_eq!(pki.broker.verifying_key(), broker.key);
-    client
-        .connected(WAIT)
-        .await
-        .unwrap_or_else(|e| panic!("broker session {e}; {:?}", *client.status().borrow()));
-    member.endpoint.publish_space(&client, space).await.unwrap();
+    member.endpoint.publish_space(client, space).await.unwrap();
     client.flush();
     let export = member
         .endpoint
@@ -98,14 +111,7 @@ pub async fn start(env: &mut Env) -> Group {
         .await
         .unwrap();
     client.wait_accepted(export, WAIT).await.unwrap();
-
-    Group {
-        broker,
-        pki,
-        member,
-        client,
-        space,
-    }
+    space
 }
 
 pub async fn enroll(
@@ -131,37 +137,35 @@ pub async fn enroll(
     connection
 }
 
+/// Give `principal` one more right in `space`.
+pub async fn allow(
+    by: (&sdk::Member, &BrokerClient),
+    space: SpaceId,
+    principal: rtk_types::PrincipalId,
+    right: &str,
+) {
+    let view = by.0.endpoint.authority_view(space, principal).await;
+    let view = view.unwrap();
+    let mut held = view.rights;
+    held.insert(rtk_policy::Right::new(right).unwrap());
+    let rules = rtk_sdk::AuthorityRules {
+        rights: Some(held),
+        ..view.rules
+    };
+    let write = by.0.endpoint.publish_authority(space, principal, rules);
+    by.1.wait_accepted(write.await.unwrap(), WAIT)
+        .await
+        .unwrap();
+}
+
 pub async fn allow_gifts(
     member: &sdk::Member,
     client: &BrokerClient,
     space: SpaceId,
     sender: &sdk::Member,
 ) {
-    for (principal, right) in [
-        (member.principal, "secret:use"),
-        (sender.principal, "secret:create"),
-    ] {
-        let view = member
-            .endpoint
-            .authority_view(space, principal)
-            .await
-            .unwrap();
-        let mut held = view.rights;
-        held.insert(rtk_policy::Right::new(right).unwrap());
-        let write = member
-            .endpoint
-            .publish_authority(
-                space,
-                principal,
-                rtk_sdk::AuthorityRules {
-                    rights: Some(held),
-                    ..view.rules
-                },
-            )
-            .await
-            .unwrap();
-        client.wait_accepted(write, WAIT).await.unwrap();
-    }
+    allow((member, client), space, member.principal, "secret:use").await;
+    allow((member, client), space, sender.principal, "secret:create").await;
     member
         .endpoint
         .publish_managed_policy(client, space)

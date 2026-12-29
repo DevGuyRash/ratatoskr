@@ -812,13 +812,15 @@ impl AuthStore {
         let key = credential_key(&token);
         let private = self.private.clone();
         let clock = self.endpoint.clock();
-        let principal = auth.registration.principal;
+        let (principal, space) = (auth.registration.principal, auth.registration.space);
         self.compute
             .submit(move || {
                 private.with_txn(|tx| {
+                    // A gift names the space it was made in, or an alias where it was carried in.
+                    // Registration checked that it is held in the delegate's own.
                     let current = active_record(tx, &key, clock.now())?.registration;
                     if current.principal != principal
-                        || current.space != gift.space
+                        || current.space != space
                         || !current.gifts.contains(&gift)
                     {
                         return Err(StoreError::Refused(Outcome::NotFound));
@@ -835,7 +837,7 @@ impl AuthStore {
             for op in [rtk_sdk::GATEWAY_READ, "send", "claim", "secret.use"] {
                 if delegated
                     .authorize(OperationRequest {
-                        space: Some(gift.space),
+                        space: Some(space),
                         thread: Some(*thread),
                         ..OperationRequest::new(op, Vec::new())
                     })

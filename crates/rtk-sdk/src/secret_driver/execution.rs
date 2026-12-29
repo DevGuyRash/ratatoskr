@@ -70,11 +70,7 @@ impl Endpoint {
     ) -> Result<SecretUseResult> {
         let space = input.space;
         let handle = input.handle;
-        if space != scope.space
-            || gift.space != space
-            || gift.handle != handle
-            || !scope.secrets.contains(&handle)
-        {
+        if space != scope.space || gift.handle != handle || !scope.secrets.contains(&handle) {
             return Err(Outcome::NotFound.into());
         }
         let intent = bound::gateway_intent(&input)?;
@@ -252,11 +248,12 @@ impl Endpoint {
 
 impl<G: Gate + Send> Use<'_, G> {
     async fn perform(&self, effect: UseEffect) -> Result<UseAnswer> {
-        super::carry_feed(self.gate, self.delivery.gift.handle, |query| {
+        let gift = self.delivery.gift;
+        super::carry_standing(self.endpoint, self.gate, gift).await?;
+        super::carry_feed(self.gate, gift.handle, |query| {
             self.broker.custodian_feed(query)
         })
         .await?;
-        let gift = self.delivery.gift;
         let now = self.endpoint.now();
         if self.deadline <= now {
             return Err(Outcome::TimedOut.into());
@@ -283,7 +280,7 @@ impl<G: Gate + Send> Use<'_, G> {
         let _ = self.gate.ask(GateCall::DestroyCell { cell }).await;
         let answer = answer?;
         if let Some(ledger) = &answer.ledger {
-            let id = queue_ledger(self.endpoint, gift.space, ledger)
+            let id = queue_ledger(self.endpoint, self.delivery.space(), ledger)
                 .await
                 .map_err(|_| unknown())?;
             self.broker
@@ -312,7 +309,7 @@ impl<G: Gate + Send> Use<'_, G> {
             handle: gift.handle,
             use_name: self.name.clone(),
             parameters: self.parameters.clone(),
-            space: gift.space,
+            space: self.delivery.space(),
             request_id: self.request,
             effect,
             clause: self.name.clone(),
@@ -362,7 +359,7 @@ impl<G: Gate + Send> Use<'_, G> {
                         self.endpoint,
                         self.broker,
                         self.gate,
-                        gift.space,
+                        self.delivery.space(),
                         &call.passport,
                     )
                     .await?

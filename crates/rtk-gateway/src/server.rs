@@ -380,7 +380,7 @@ impl Gateway {
         let gift = registration
             .gifts
             .iter()
-            .find(|gift| gift.space == args.space && gift.handle == args.handle)
+            .find(|gift| args.space == registration.space && gift.handle == args.handle)
             .copied()
             .ok_or_else(|| {
                 Error::new(Outcome::NotFound, "no such handle in this delegate's grant")
