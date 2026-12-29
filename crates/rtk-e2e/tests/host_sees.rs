@@ -286,6 +286,11 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     b.wait_accepted(id, WAIT).await.unwrap();
     let reply = bob.endpoint.sent_ref(id).await.unwrap();
     arrived(&alice, reply).await;
+    alice
+        .endpoint
+        .apply_burn_feed(space, Vec::new(), pki.burn_head(space, reply.seq))
+        .await
+        .unwrap();
     let response = alice.endpoint.visible_message(reply).await.unwrap();
     assert_eq!(response.reply_to, Some(first));
     assert!(matches!(response.payload, Payload::Text(text) if text.text == answer));
