@@ -1706,6 +1706,22 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
         .certificate
         .statement;
     assert!(kt_devices(&f, principal).await.contains(&linked));
+    // The approval was never carried over, and the person starts both commands again.
+    let invitation = api::completed(d.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = api::completed(
+        e.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
+            invitation: invitation.clone(),
+        }))
+        .await,
+    )
+    .offer
+    .unwrap();
+    let again = d
+        .call::<ops::Enroll>(&enroll(EnrollLink::Approve { invitation, offer }))
+        .await;
+    assert!(api::completed(again).approval.is_some());
 
     // The principal binds an external key to the controller role, changes its controller set
     // with it, renews it and revokes it as compromised. Each reaches KT through the authority,

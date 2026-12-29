@@ -450,6 +450,8 @@ async fn guided_computer_link_reaches_the_same_notes_after_restart() {
             .await
             .unwrap();
         let approval = from_first.next_line().await.unwrap().expect("approval");
+        // What a terminal on Linux hands to a program as one line.
+        assert!(approval.len() < 4096, "{}", approval.len());
         assert!(first.wait().await.unwrap().success());
         there
             .write_all(format!("{approval}\n").as_bytes())
