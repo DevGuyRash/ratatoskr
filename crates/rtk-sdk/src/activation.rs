@@ -1058,6 +1058,18 @@ impl Endpoint {
                 .map(|(_, receipt)| receipt)
                 .filter(|receipt| *receipt.statement.subject() == ReceiptSubject::Message(message))
                 .collect();
+            if let Some(claims) = ctx.tx.get::<rtk_retention::copy::ReadClaims>(
+                crate::store::kind::CLAIM,
+                &seq_key(message.space, message.seq),
+            )? && claims.target() == message
+                && claims.consumed()
+            {
+                for view in claims.views() {
+                    if !receipts.contains(view) {
+                        receipts.push(view.clone());
+                    }
+                }
+            }
             receipts
                 .sort_by_key(|receipt| (receipt.statement.observed_at(), receipt.statement.kind()));
             Ok(receipts)

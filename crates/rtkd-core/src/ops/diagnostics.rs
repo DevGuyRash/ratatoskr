@@ -1353,6 +1353,10 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                if let Some(proof) = endpoint.view_tombstone(message).await.map_err(domain)? {
+                    detail["view_tombstone"] = serde_json::to_value(proof)
+                        .map_err(|_| Error::malformed("view tombstone"))?;
+                }
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }

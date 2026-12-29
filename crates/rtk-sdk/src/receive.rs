@@ -3335,6 +3335,13 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
         if original.has_content() && original.header.statement.sender_device != ctx.inner.device {
             let claim = device_receipt(ctx, ReceiptKind::Burned, record.reference())?;
+            if let Some(views) = ctx
+                .tx
+                .get::<rtk_retention::copy::ReadClaims>(kind::CLAIM, &key)?
+                && views.consumed()
+            {
+                ctx.tx.put(crate::read_claim::DELETION, &key, &claim)?;
+            }
             crate::dispatch::queue_receipt(ctx, claim)?;
         }
         // A burn is rollback-sensitive: a snapshot from before it is detected at startup.

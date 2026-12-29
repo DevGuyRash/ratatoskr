@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 /// The operation on `caps::SIGNATURE_BINDING`.
 pub const READ_CLAIM: &str = "read.claim";
+/// Also return the last grant as evidence of exhaustion to another device of the same principal.
+pub const CLAIM_WITH_EVIDENCE: &str = "read.claim-with-evidence";
 
 /// A recipient device's signed `dispatch-attempted` receipt, to be recorded before it shows the
 /// message. Sending the same receipt again asks for the same grant again; it never takes a second
@@ -177,7 +179,11 @@ where
         .map(crate::wire::decode::<Row>)
         .transpose()?;
     if let Some(row) = &previous
-        && row.granted.receipt == request.receipt
+        && (row.granted.receipt == request.receipt || {
+            let mut claims = row.claims.clone();
+            claims.recover_unconfirmed();
+            claims.consumed()
+        })
     {
         return Ok(row.granted.clone());
     }
@@ -234,6 +240,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     let (message, request) = verify(caller, frame)?;
+    let asked = request.receipt.clone();
     let granted = crate::session::ask(
         rtk_types::DurationMs::from_millis(shared.limits.retry_after_ms),
         crate::space::handle(shared, message.space),
@@ -245,6 +252,9 @@ where
         },
     )
     .await?;
+    if frame.op == READ_CLAIM && granted.receipt != asked {
+        return Err(BrokerError::refused(Outcome::TargetBurned));
+    }
     let grant = Signed::sign(granted, shared.keys.signing())?;
     Ok(Frame {
         body: rtk_codec::to_vec(&grant)?,
