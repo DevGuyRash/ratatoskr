@@ -327,10 +327,22 @@ async fn losing_the_witnesses_does_not_lift_the_requirement() {
     let mut t = Team::new(10_111, true).await;
     t.verified(&t.alice).await;
     t.verified(&t.bob).await;
-    t.clock.advance(DurationMs::from_mins(61));
     for member in [&t.alice, &t.bob] {
         member.endpoint.monitoring_unavailable().await.unwrap();
     }
+    for member in [&t.alice, &t.bob] {
+        let info = t.info(member).await;
+        assert!(matches!(
+            info.verification,
+            VerificationState::Stale {
+                last_verified: Some(_)
+            }
+        ));
+        assert!(!info.content_held);
+    }
+    let early = t.say(&t.alice, "still within the window").await;
+    t.a.wait_accepted(early, WAIT).await.unwrap();
+    t.clock.advance(DurationMs::from_mins(61));
     let waiting = t.say(&t.alice, "in the dark").await;
     t.held(waiting).await;
     assert_eq!(t.info(&t.alice).await.verified_within, Some(HOUR));
