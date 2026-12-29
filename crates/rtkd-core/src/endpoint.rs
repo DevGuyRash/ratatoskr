@@ -121,6 +121,7 @@ const REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60)
 /// The attached standalone broker, and how this session reaches it.
 #[derive(Clone)]
 struct RemoteRoute {
+    discovery: Option<Arc<Discovery>>,
     endpoint: String,
     /// The authority of its certificate. Empty: the public web roots.
     ca: Vec<u8>,
@@ -129,7 +130,21 @@ struct RemoteRoute {
     addresses: Vec<IpAddr>,
     identity: Option<Arc<rtk_net::tls::TlsIdentity>>,
 }
+struct Discovery {
+    lan: crate::lan::Lan,
+    destination: rtk_net::Destination,
+    fallback: Vec<IpAddr>,
+    current: tokio::sync::watch::Sender<Vec<IpAddr>>,
+}
+
 impl RemoteRoute {
+    fn snapshot(mut self) -> Self {
+        if let Some(discovery) = &self.discovery {
+            self.addresses = discovery.current.borrow().clone();
+        }
+        self
+    }
+
     /// Whether a network made for this route serves `other`.
     fn same(&self, other: &Self) -> bool {
         let identity = |route: &Self| route.identity.as_ref().map(Arc::as_ptr);
@@ -162,6 +177,7 @@ async fn provisioned_route(
 ) -> Result<RemoteRoute> {
     let destination = rtk_net::Destination::parse(&provision.endpoint).map_err(domain)?;
     let mut route = RemoteRoute {
+        discovery: None,
         endpoint: provision.endpoint,
         ca: provision.ca,
         addresses: provision.addresses,
@@ -169,8 +185,10 @@ async fn provisioned_route(
     };
     // One found on the LAN is known by the operator's own authority alone.
     if let Some(lan) = lan
+        && lan.discovers()
         && !route.ca.is_empty()
     {
+        let fallback = route.addresses.clone();
         match lan.find(&destination, &route.ca).await {
             Ok(Some(addresses)) => route.addresses = addresses,
             Ok(None) => {}
@@ -178,6 +196,12 @@ async fn provisioned_route(
                 tracing::warn!(outcome = %error.outcome(), "LAN discovery failed; using the provisioned addresses");
             }
         }
+        route.discovery = Some(Arc::new(Discovery {
+            lan: lan.clone(),
+            destination,
+            fallback,
+            current: tokio::sync::watch::Sender::new(route.addresses.clone()),
+        }));
     }
     Ok(route)
 }
@@ -732,6 +756,7 @@ impl EndpointRuntime {
         };
         // A client of a standalone broker reaches it as its provisioning says.
         let remote = load_remote_provision(&state_dir)?.map(|provision| RemoteRoute {
+            discovery: None,
             endpoint: provision.endpoint,
             ca: provision.ca,
             addresses: provision.addresses,
@@ -1217,6 +1242,7 @@ impl EndpointRuntime {
             return Ok((
                 local.origin(),
                 RemoteRoute {
+                    discovery: None,
                     endpoint: local.origin(),
                     ca: tokio::fs::read(local.directory.join("tls.der")).await?,
                     addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
@@ -1228,7 +1254,7 @@ impl EndpointRuntime {
             .remote
             .clone()
             .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "remote broker trust"))?;
-        Ok((route.origin()?, route))
+        Ok((route.origin()?, route.snapshot()))
     }
 
     /// Keep what this principal decided about derivatives of their messages in force: others count
@@ -1728,7 +1754,10 @@ impl EndpointRuntime {
             let session = session.as_ref().ok_or_else(|| {
                 Error::refused(Outcome::TargetUnavailable, "sequencer is not running")
             })?;
-            (session.local.clone(), session.remote.clone())
+            (
+                session.local.clone(),
+                session.remote.clone().map(RemoteRoute::snapshot),
+            )
         };
         let port = |local: &Option<LocalBroker>| local.as_ref().map(|local| local.port);
         let place = |remote: &Option<RemoteRoute>| {
@@ -1762,7 +1791,10 @@ impl EndpointRuntime {
         };
         let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             self.endpoint.clone(),
-            connector,
+            Reconnecting {
+                inner: connector,
+                route: remote.clone(),
+            },
         ));
         if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
             // Why it was refused is asked of the broker too, which takes this lock.
@@ -1846,7 +1878,10 @@ impl EndpointRuntime {
         let connector = routed_connector(&route)?;
         let client = Arc::new(rtk_sdk::BrokerClient::start_bootstrap(
             self.endpoint.clone(),
-            connector,
+            Reconnecting {
+                inner: connector,
+                route: Some(route.clone()),
+            },
         ));
         if let Err(error) = client.connected(std::time::Duration::from_secs(15)).await {
             let context = crate::renewal::unanswered(&client);
@@ -2141,6 +2176,7 @@ pub fn remote_connector(
     addresses: Vec<IpAddr>,
 ) -> Result<rtk_sdk::WssConnector> {
     routed_connector(&RemoteRoute {
+        discovery: None,
         endpoint: endpoint.to_owned(),
         ca,
         addresses,
@@ -2160,16 +2196,7 @@ fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
     {
         return Err(Error::malformed("remote broker endpoint"));
     }
-    let https = rtk_sdk::WssConnector::https_destination(&destination).map_err(domain)?;
-    let roots = trust_roots(route.ca.clone());
-    let network = provisioned_network(
-        &[
-            (destination.clone(), route.addresses.clone()),
-            (https, route.addresses.clone()),
-        ],
-        roots,
-        route.identity.as_deref(),
-    )?;
+    let network = dial_network(route, &destination)?;
     Ok(rtk_sdk::WssConnector::new(
         network,
         destination,
@@ -2179,6 +2206,67 @@ fn routed_connector(route: &RemoteRoute) -> Result<rtk_sdk::WssConnector> {
             ..Default::default()
         },
     ))
+}
+
+fn dial_network(
+    route: &RemoteRoute,
+    destination: &rtk_net::Destination,
+) -> Result<rtk_net::Network> {
+    let https = rtk_sdk::WssConnector::https_destination(destination).map_err(domain)?;
+    let roots = trust_roots(route.ca.clone());
+    provisioned_network(
+        &[
+            (destination.clone(), route.addresses.clone()),
+            (https, route.addresses.clone()),
+        ],
+        roots,
+        route.identity.as_deref(),
+    )
+}
+
+// Keep the SDK driver, queue and session cleanup across a change of network.
+struct Reconnecting {
+    inner: rtk_sdk::WssConnector,
+    route: Option<RemoteRoute>,
+}
+
+impl rtk_sdk::Connector for Reconnecting {
+    type Transport = rtk_sdk::WssTransport;
+
+    fn required_proven(&self) -> &[rtk_types::CapabilityId] {
+        self.inner.required_proven()
+    }
+
+    async fn connect(&mut self) -> rtk_sdk::Result<(Self::Transport, Option<[u8; 32]>)> {
+        let first = self.inner.connect().await;
+        let Some(route) = &mut self.route else {
+            return first;
+        };
+        let Some(discovery) = &route.discovery else {
+            return first;
+        };
+        if first.is_ok() {
+            return first;
+        }
+        let addresses = discovery
+            .lan
+            .find(&discovery.destination, &route.ca)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(outcome = %error.outcome(), "LAN rediscovery failed");
+                None
+            })
+            .unwrap_or_else(|| discovery.fallback.clone());
+        if addresses == route.addresses {
+            return first;
+        }
+        route.addresses = addresses;
+        let network = dial_network(route, &discovery.destination)
+            .map_err(|_| rtk_sdk::SdkError::Invalid("LAN route"))?;
+        self.inner.replace_network(network);
+        discovery.current.send_replace(route.addresses.clone());
+        self.inner.connect().await
+    }
 }
 
 /// The network for one operator-provisioned origin.
@@ -2253,7 +2341,7 @@ pub(crate) fn own_org(state: &Path) -> Result<Option<OrgId>> {
     load_org(&founded).map(Some)
 }
 
-fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
+pub(crate) fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {
     let path = state_dir.join("remote-broker.rce");
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -2416,7 +2504,7 @@ async fn open_endpoint(
     })
 }
 
-fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<SigningKey> {
+pub(crate) fn signing_key(store: &dyn KeyStore, name: &str, class: KeyClass) -> Result<SigningKey> {
     if let Some(key) = store.signing_key(name).map_err(opening(KEY_STORE))? {
         return Ok(key);
     }

@@ -46,6 +46,7 @@ pub(crate) fn check_notify(
     record: &SpaceRecord,
     platform: String,
 ) -> Result<()> {
+    crate::withdrawal::require_named(ctx.tx, "bridge.notify.fixed")?;
     if !record.policy.policy.notify_allowed {
         return Err(SdkError::NotifyRefused(NotifyRefused::Space));
     }
@@ -54,7 +55,11 @@ pub(crate) fn check_notify(
     }
     let mut world = world(ctx, record, ctx.principal()?, None)?;
     let accepted = evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow();
-    world.destination = Some(platform.clone());
+    // Choosing one's own notice destination is explicit consent (§17.6).
+    // Keep label and manifest restrictions. Only agents need an operator list.
+    if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Human {
+        world.destination = Some(platform.clone());
+    }
     if !evaluate(ctx, ConsentAction::SpacePosture, &world)?.is_allow() {
         let agent = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent;
         return Err(SdkError::NotifyRefused(match (accepted, agent) {
@@ -77,15 +82,22 @@ impl crate::Endpoint {
         .await
     }
     /// Deliberately publish into `space` the caller's rules about reaching it there, and its
-    /// operator policy, replacing what it published before. Rules of any other action, and rules
-    /// that name another space, remain local (§12.9).
+    /// contact policy, replacing what it published before. Rules of any other action, and rules
+    /// that name another space or block a principal, remain local (§12.9).
     pub async fn publish_contact_consent(&self, space: SpaceId) -> Result<crate::OutboxId> {
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
-            let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+            crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
+            let (mut manifest, mut policy) = crate::ops::consent_config(ctx.tx)?;
+            if let Some(policy) = &mut policy {
+                policy.contained_secret_principals.clear();
+                policy.approved_destinations.clear();
+            }
             if let Some(manifest) = &mut manifest {
                 manifest.rules.retain(|rule| {
-                    PUBLISHED_ACTIONS.contains(&rule.action()) && concerns(rule.scope(), space)
+                    PUBLISHED_ACTIONS.contains(&rule.action())
+                        && concerns(rule.scope(), space)
+                        && !crate::blocks::is_block(rule)
                 });
             }
             let principal = ctx.principal()?;
@@ -124,6 +136,7 @@ impl crate::Endpoint {
             if principal != ctx.principal()? {
                 return Err(SdkError::Outcome(rtk_types::Outcome::NotVisible));
             }
+            crate::withdrawal::require_named(ctx.tx, "consent.manifest")?;
             let Some(manifest) = ctx
                 .tx
                 .get::<ConsentManifest>(kind::SINGLETON, b"consent-manifest")?
@@ -141,6 +154,9 @@ impl crate::Endpoint {
         &self,
     ) -> Result<Vec<rtk_explain::consent::StandingAllowance>> {
         self.run(|ctx| {
+            if !usable(ctx)? {
+                return Ok(Vec::new());
+            }
             let Some(manifest) = crate::ops::consent_config(ctx.tx)?.0 else {
                 return Ok(Vec::new());
             };
@@ -190,7 +206,7 @@ pub(crate) fn published(
         .tx
         .get(PUBLISHED, &rtk_codec::to_vec(&(space, principal))?)?;
     let facts = facts::load(ctx.tx, principal)?.ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    Ok(rtk_policy::evaluate_published_consent(
+    let decision = rtk_policy::evaluate_published_consent(
         ctx.now,
         projection
             .as_ref()
@@ -201,7 +217,12 @@ pub(crate) fn published(
         projection
             .as_ref()
             .and_then(|projection| projection.policy.as_ref()),
-    ))
+    );
+    // The introduction gate must still honor a published refusal.
+    if decision.is_allow() && !usable(ctx)? {
+        return Ok(ConsentResult::Unknown);
+    }
+    Ok(decision)
 }
 
 pub(crate) fn published_rules(
@@ -209,6 +230,9 @@ pub(crate) fn published_rules(
     space: SpaceId,
     principal: PrincipalId,
 ) -> Result<Option<rtk_explain::consent::PublishedRules>> {
+    if !usable(ctx)? {
+        return Ok(None);
+    }
     Ok(ctx
         .tx
         .get::<ContactProjection>(PUBLISHED, &rtk_codec::to_vec(&(space, principal))?)?
@@ -278,14 +302,85 @@ pub(crate) fn evaluate(
     action: ConsentAction,
     world: &rtk_policy::ConsentWorld,
 ) -> Result<ConsentResult> {
-    let identity = ctx.identity()?;
-    let (manifest, policy) = crate::ops::consent_config(ctx.tx)?;
-    Ok(rtk_policy::evaluate_private_consent(
-        ctx.now,
-        manifest.as_ref(),
-        action,
-        world,
-        identity.credential.statement.kind,
-        policy.as_ref(),
-    ))
+    // A new member is evidence for our own send posture, not a grantee.
+    // Derivative publication checks the author's restrictions here. The
+    // permission granted to other members is checked on the projection.
+    let own = action == ConsentAction::SpacePosture
+        || action == ConsentAction::Derivatives && world.sender == Some(ctx.principal()?);
+    for_decision(ctx)?.evaluate(ctx, action, world, own)
+}
+
+pub(crate) fn usable(ctx: &Ctx<'_>) -> Result<bool> {
+    match crate::withdrawal::require_named(ctx.tx, "consent.manifest") {
+        Ok(()) => Ok(true),
+        Err(SdkError::Outcome(Outcome::CapabilityWithdrawn { .. })) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Only decisions use this filtered copy. Storage, review and replication need the original
+/// version, including all its rules, for signatures and for comparison with the next version.
+pub(crate) struct DecisionRules {
+    pub manifest: Option<ConsentManifest>,
+    pub policy: Option<rtk_policy::AgentConsentPolicy>,
+    pub withdrawn: bool,
+}
+
+pub(crate) fn for_decision(ctx: &Ctx<'_>) -> Result<DecisionRules> {
+    let (mut manifest, policy) = crate::ops::consent_config(ctx.tx)?;
+    let withdrawn = !usable(ctx)?;
+    if withdrawn && let Some(held) = &mut manifest {
+        // Posture governs our own sends and destinations. A lapsed allowance
+        // with a ceiling still asks (§12.9).
+        held.rules.retain(|rule| {
+            rule.action() == ConsentAction::SpacePosture
+                || rule.decision() != rtk_proto::ConsentDecision::Allow
+                || rule.ceiling().is_some() && !rtk_policy::consent_rule_live(rule, ctx.now)
+        });
+    }
+    Ok(DecisionRules {
+        manifest,
+        policy,
+        withdrawn,
+    })
+}
+
+impl DecisionRules {
+    pub fn evaluate(
+        &self,
+        ctx: &Ctx<'_>,
+        action: ConsentAction,
+        world: &rtk_policy::ConsentWorld,
+        own: bool,
+    ) -> Result<ConsentResult> {
+        let kind = ctx.identity()?.credential.statement.kind;
+        let result = rtk_policy::evaluate_private_consent(
+            ctx.now,
+            self.manifest.as_ref(),
+            action,
+            world,
+            kind,
+            self.policy.as_ref(),
+        )
+        .after_withdrawal(self.withdrawn, own);
+        if let Some(sink) = ctx.inner.consent_trace.get() {
+            use rtk_env::TraceSink;
+            let input = (
+                &self.manifest,
+                action,
+                world,
+                kind,
+                &self.policy,
+                self.withdrawn,
+                own,
+            );
+            sink.record(rtk_env::TraceRecord::new(
+                "runtime.consent.private",
+                rtk_codec::to_vec(&input).unwrap_or_default(),
+                rtk_codec::to_vec(&result).unwrap_or_default(),
+                ctx.now,
+            ));
+        }
+        Ok(result)
+    }
 }

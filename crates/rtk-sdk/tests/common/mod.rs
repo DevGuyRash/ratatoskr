@@ -5,12 +5,14 @@
 
 pub mod blobs;
 pub mod broker;
+pub mod consent;
 pub mod kt;
 pub mod pg;
 pub mod process;
 pub mod raw;
 pub mod recovery;
 pub mod release;
+pub mod withheld;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -52,6 +54,7 @@ pub const HANDLE_DOMAIN: &str = "test.example";
 
 /// The trust roots of one test deployment.
 pub struct Pki {
+    pub kt_trust: rtk_sdk::KtTrust,
     kt_log: Arc<std::sync::Mutex<kt::Log>>,
     /// Roots of other orgs this deployment's endpoints pin (§18.1).
     pub peers: Vec<OrgRoot>,
@@ -170,7 +173,7 @@ impl Pki {
                 },
                 addresses: vec![address.ip()],
             },
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             witness_routes: Default::default(),
         }
     }
@@ -223,6 +226,7 @@ impl Pki {
             .unwrap(),
         );
         Pki {
+            kt_trust: kt::trust(),
             kt_log: Arc::new(std::sync::Mutex::new(kt::Log::new())),
             peers: Vec::new(),
             org,
@@ -266,7 +270,7 @@ impl Pki {
         )
         .unwrap();
         TrustAnchors {
-            kt: kt::trust(),
+            kt: self.kt_trust.clone(),
             org_roots: std::iter::once(org).chain(self.peers.clone()).collect(),
             broker: self.broker.verifying_key(),
             release_signers: vec![self.release.verifying_key()],
@@ -727,13 +731,39 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
+        let mut member =
+            Self::enroll_unpublished(pki, seed, kind, custody, org_managed, None).await;
+        let endpoint = &member.endpoint;
+        let certificate = endpoint.identity().await.unwrap().certificate.statement;
+        member.facts.kt.push(pki.kt(certificate));
+        endpoint
+            .record_principal(member.facts.clone())
+            .await
+            .unwrap();
+        pki.install_posture(endpoint).await;
+        endpoint.apply_feeds(feeds).await.unwrap();
+        member
+    }
+
+    /// Stop before publishing the first device, so a test with a running log can pin it
+    /// at creation and obtain the first proof from that log.
+    pub async fn enroll_unpublished(
+        pki: &Pki,
+        seed: u64,
+        kind: PrincipalKind,
+        custody: KeyCustody,
+        org_managed: bool,
+        kt: Option<rtk_sdk::KtTrust>,
+    ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
         let db = dir.path().join("endpoint.db");
         let store = EndpointStore::open(&db).unwrap();
-        let endpoint = Endpoint::create(store, pki.config(keystore.clone(), seed))
-            .await
-            .unwrap();
+        let mut config = pki.config(keystore.clone(), seed);
+        if let Some(kt) = kt {
+            config.trust.kt = kt;
+        }
+        let endpoint = Endpoint::create(store, config).await.unwrap();
         let now = pki.now();
         let mut rng = SeededRng::from_u64(seed ^ 0xA5A5);
         let (mut ticket, token) = EnrollmentTicket::issue_default(
@@ -791,30 +821,14 @@ impl Member {
         .unwrap();
         endpoint
             .install_identity(Identity {
-                certificate: certificate.clone(),
+                certificate,
                 certificate_signer,
-                credential: credential.clone(),
+                credential,
                 authority: pki.authority_cert.clone(),
             })
             .await
             .unwrap();
-        let facts = PrincipalFacts {
-            credential,
-            authority: pki.authority_cert.clone(),
-            chain: vec![ChainEntry {
-                certificate,
-                signer: certificate_signer,
-            }],
-            recovery_key: None,
-            recovery_binding: None,
-            recovery_changes: Vec::new(),
-            kt: vec![pki.kt(endpoint.identity().await.unwrap().certificate.statement)],
-            removals: Vec::new(),
-            rotations: Vec::new(),
-        };
-        endpoint.record_principal(facts.clone()).await.unwrap();
-        pki.install_posture(&endpoint).await;
-        endpoint.apply_feeds(feeds).await.unwrap();
+        let facts = endpoint.identity_facts(principal).await.unwrap();
         let device = endpoint.device();
         Member {
             endpoint,
@@ -873,11 +887,15 @@ impl Member {
     }
 
     pub async fn reopen_with_wake(&mut self, pki: &Pki, wake: rtk_sdk::WakeLimits) {
-        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
-        let store = EndpointStore::open(&self.db).unwrap();
         self.seed += 1000;
         let mut config = pki.config(self.keystore.clone(), self.seed);
         config.wake = wake;
+        self.reopen_with_config(pki, config).await;
+    }
+
+    pub async fn reopen_with_config(&mut self, pki: &Pki, config: EndpointConfig) {
+        let mut recorded = self.endpoint.device_state().await.unwrap().statement;
+        let store = EndpointStore::open(&self.db).unwrap();
         self.endpoint = Endpoint::open(store, config).await.unwrap();
         // The broker answers for every space the reopened copy asks about. One that is missing in
         // the later record is one this device was removed from, by a commit it had read.
@@ -914,6 +932,18 @@ impl Member {
 }
 
 impl Member {
+    pub async fn withdraw_manifest(&self, pki: &Pki) {
+        let withdrawal = rtk_policy::CapabilityWithdrawal {
+            capability: "consent.manifest".parse().unwrap(),
+            withdrawn_at: pki.now(),
+            reason: "retired locally".into(),
+        };
+        self.endpoint
+            .withdraw_capability(rtk_proto::Signed::sign(withdrawal, &pki.release).unwrap())
+            .await
+            .unwrap();
+    }
+
     /// Narrow this member's consent manifest (version 1 → 2): the enrollment allowances for
     /// `keep` stay, within their original expiry, and `rules` are added (a deny for a subject,
     /// or an ask that replaces an allowance left out of `keep`).
@@ -1486,6 +1516,12 @@ impl OffClock {
         clock.set(ms);
         clock
     }
+    pub fn advance(&self, by: DurationMs) {
+        self.0.fetch_add(
+            i64::try_from(by.as_millis()).unwrap(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
     pub fn set(&self, ms: i64) {
         self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
     }
@@ -1637,4 +1673,20 @@ pub async fn local_delegate(
         .await
         .unwrap()
         .principal
+}
+
+/// `policy` as `creator` publishes it with a new space: without the wake levels that nobody holds
+/// from the start and that the broker's own roles would give (§11.3).
+pub fn as_published(
+    policy: &rtk_broker::SpacePolicy,
+    creator: PrincipalId,
+) -> rtk_broker::SpacePolicy {
+    let withheld = ["wake:urgent", "wake:interrupt"]
+        .map(|right| rtk_policy::Right::new(right).unwrap())
+        .into();
+    let departure = rtk_broker::policy::Departure {
+        withheld,
+        ..Default::default()
+    };
+    policy.with_departures(&[(creator, departure)].into())
 }

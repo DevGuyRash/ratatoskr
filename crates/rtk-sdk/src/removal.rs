@@ -92,6 +92,7 @@ fn since(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Seq> {
 
 /// The commit at `seq` takes `device` out of `space`.
 pub(crate) fn departed(tx: &Tx<'_>, space: SpaceId, device: DeviceId, seq: Seq) -> Result<()> {
+    crate::space_management::clear_order(tx, space, device)?;
     let since = since(tx, space, device)?;
     let mut key = departed_key(space, device);
     key.extend(seq.0.to_be_bytes());

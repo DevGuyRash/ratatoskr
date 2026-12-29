@@ -196,6 +196,7 @@ pub enum ExposureKind {
     Notify,
     GatewayCustodian,
     ContainedUse,
+    SecretCarry,
     CallRecording,
     UserBackup,
     CallForwarding,
@@ -349,6 +350,14 @@ pub const EXPOSURE_PATHS: &[ExposurePathDef] = &[
         default: ExposureDefault::Declared,
     },
     ExposurePathDef {
+        kind: ExposureKind::SecretCarry,
+        feature: "Carrying a sealed gift across spaces (§7.11)",
+        exposed: "The original space ID and log position, maker and device, recipient devices, handle, policy, deadline and sealed envelopes. Signed updates show when the maker checked this gift, replacement, revocation or deletion. No other gifts or roster are included.",
+        recipients: "The delivery group sees the sealed gift. Only named custodians can open it. Status updates address the named recipients.",
+        relation: ExposureRelation::DeclaredRecipient,
+        default: ExposureDefault::CreatorAcknowledgment,
+    },
+    ExposurePathDef {
         kind: ExposureKind::ContainedUse,
         feature: "Contained secret use (§7.11)",
         exposed: "The secret's value",
@@ -487,6 +496,8 @@ pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error
         DisclosurePath::Report => ExposureKind::Report,
         DisclosurePath::GatewayRead => ExposureKind::GatewayLink,
         DisclosurePath::CallRecording => ExposureKind::CallRecording,
+        DisclosurePath::SecretCarry => ExposureKind::SecretCarry,
+        DisclosurePath::CallForwarding(_) => ExposureKind::CallForwarding,
         DisclosurePath::Backup => ExposureKind::UserBackup,
     };
     EXPOSURE_PATHS

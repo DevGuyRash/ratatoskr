@@ -898,17 +898,7 @@ impl Endpoint {
         removing: bool,
     ) -> Result<Vec<DeviceId>> {
         self.run(move |ctx| {
-            let record = space::load(ctx.tx, space)?;
-            space::require_sendable(&record)?;
-            let me = ctx.principal()?;
-            if removing && me != principal && !record.policy.holds_at(me, "space:admin", ctx.now) {
-                return Err(Outcome::PolicyDenied.into());
-            }
-            let devices: Vec<_> = space::roster(ctx, space)?
-                .into_iter()
-                .filter(|c| c.principal == principal)
-                .map(|c| c.device)
-                .collect();
+            let devices = managed_devices(ctx, space, principal, removing)?;
             if devices.is_empty() {
                 return Err(Outcome::NotFound.into());
             }
@@ -1158,19 +1148,20 @@ pub(crate) fn thread_envelope(
     record: &SpaceRecord,
     thread: ThreadId,
 ) -> Result<rtk_retention::policy::Envelope> {
-    let mut envelope = record.policy.envelope()?;
+    in_thread(tx, record.space, record.policy.envelope()?, thread)
+}
+
+/// What the rules `envelope` of `space` are in `thread`.
+fn in_thread(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    mut envelope: rtk_retention::policy::Envelope,
+    thread: ThreadId,
+) -> Result<rtk_retention::policy::Envelope> {
     if let Some(retention) =
-        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(record.space, thread))?
+        tx.get::<RetentionClass>(THREAD_RETENTION, &space::thread_key(space, thread))?
     {
-        // Later legal holds raise the floor even for threads created under an older policy.
-        let floor = retention.floor().max(envelope.retention.floor());
-        let ceiling = match (retention.ceiling(), envelope.retention.ceiling()) {
-            (Some(a), Some(b)) => Some(a.min(b).max(floor)),
-            (Some(a), None) => Some(a.max(floor)),
-            (None, other) => other,
-        };
-        envelope.retention =
-            RetentionClass::new(floor, ceiling).ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+        envelope.retention = rtk_retention::policy::live_retention(envelope.retention, retention);
     }
     Ok(envelope)
 }
@@ -1182,10 +1173,40 @@ pub(crate) fn message_envelope(
     record: &SpaceRecord,
     header: &rtk_proto::PublicHeader,
 ) -> Result<rtk_retention::policy::Envelope> {
-    let mut envelope = thread_envelope(tx, record, header.thread)?;
+    envelope_under(tx, record.policy.envelope()?, header)
+}
+
+/// [`message_envelope`] under the rules `envelope` of the message's space.
+pub(crate) fn envelope_under(
+    tx: &crate::store::Tx<'_>,
+    envelope: rtk_retention::policy::Envelope,
+    header: &rtk_proto::PublicHeader,
+) -> Result<rtk_retention::policy::Envelope> {
+    // A control has the ceiling of its thread in its header, unless all have to read it: then it names
+    // none and lasts as long as the space lets ([`crate::state_control::lasts`]).
+    let mut envelope = match header.kind {
+        rtk_types::Kind::Control => envelope,
+        _ => in_thread(tx, header.space, envelope, header.thread)?,
+    };
     envelope.retention =
-        rtk_retention::policy::live_retention(envelope.retention, header.retention_class)?;
+        rtk_retention::policy::live_retention(envelope.retention, header.retention_class);
     Ok(envelope)
+}
+
+/// What `held` passes on to whatever is made of it: how long it lives now, which its header alone does
+/// not say (§6.6, §8.8).
+pub(crate) fn source_class(
+    tx: &crate::store::Tx<'_>,
+    record: &SpaceRecord,
+    held: &crate::receive::MessageRecord,
+) -> Result<rtk_retention::derivatives::SourceClass> {
+    let header = &held.header.statement;
+    Ok(rtk_retention::derivatives::SourceClass {
+        source: held.reference(),
+        sequenced_at: held.annotation.statement.delivered_at,
+        burn: header.burn_class.clone(),
+        retention: message_envelope(tx, record, header)?.retention,
+    })
 }
 
 pub(crate) fn apply_thread(
@@ -1513,7 +1534,125 @@ pub(crate) fn queue_removal(
     Ok(id)
 }
 
+fn managed_devices(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+    removing: bool,
+) -> Result<Vec<DeviceId>> {
+    let record = space::load(ctx.tx, space)?;
+    space::require_sendable(&record)?;
+    let me = ctx.principal()?;
+    if removing && me != principal && !record.policy.holds_at(me, "space:admin", ctx.now) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(space::roster(ctx, space)?
+        .into_iter()
+        .filter(|c| c.principal == principal)
+        .map(|c| c.device)
+        .collect())
+}
+
+// Each order covers exactly one admission. Consuming the row in the same transaction
+// as the Remove also retires it when another member acted, including a replacement Add.
+const ORDERED: &str = "ordered-member-removal";
+
+#[derive(Serialize, Deserialize)]
+struct OrderedRemoval {
+    joined: Seq,
+    principal: PrincipalId,
+    device: DeviceId,
+    since: Option<Seq>,
+}
+
+pub(crate) fn clear_order(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    device: DeviceId,
+) -> Result<()> {
+    tx.delete(ORDERED, &pending_key(space, device))
+}
+
+fn resume_order(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
+    let record = space::load(ctx.tx, space)?;
+    if record.pending_commit.is_some() || !record.is_operational() {
+        return Ok(None);
+    }
+    let me = ctx.principal()?;
+    let members = space::roster(ctx, space)?;
+    for (key, order) in ctx.tx.scan::<OrderedRemoval>(ORDERED, space.as_bytes())? {
+        if record.joined_at != order.joined
+            || (me != order.principal && !record.policy.holds_at(me, "space:admin", ctx.now))
+            || !members
+                .iter()
+                .any(|m| (m.principal, m.device) == (order.principal, order.device))
+            || crate::acknowledgment::member_since(ctx.tx, space, order.device)? != order.since
+        {
+            ctx.tx.delete(ORDERED, &key)?;
+            continue;
+        }
+        return queue_removal(ctx, space, order.device).map(Some);
+    }
+    Ok(None)
+}
+
 impl Endpoint {
+    /// Freeze the admissions the operator saw and queue the first Remove in one transaction.
+    /// Maintenance can finish an interrupted order, never a later stay of the same device.
+    pub async fn order_removal(
+        &self,
+        space: SpaceId,
+        principal: PrincipalId,
+        only: Option<DeviceId>,
+    ) -> Result<Vec<(DeviceId, Option<Seq>)>> {
+        self.run_changed(move |ctx| {
+            let devices = managed_devices(ctx, space, principal, true)?;
+            let mut members = Vec::new();
+            for device in devices
+                .into_iter()
+                .filter(|d| only.is_none_or(|id| id == *d))
+            {
+                if device == ctx.inner.device {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                let since = crate::acknowledgment::member_since(ctx.tx, space, device)?;
+                members.push((device, since));
+            }
+            if let Some(&(first, _)) = members.first() {
+                crate::permission::end(ctx, space, crate::permission::Which::Person(principal))?;
+                let joined = space::load(ctx.tx, space)?.joined_at;
+                queue_removal(ctx, space, first)?;
+                for &(device, since) in &members {
+                    ctx.tx.put(
+                        ORDERED,
+                        &pending_key(space, device),
+                        &OrderedRemoval {
+                            joined,
+                            principal,
+                            device,
+                            since,
+                        },
+                    )?;
+                }
+            }
+            Ok(members)
+        })
+        .await
+    }
+
+    /// Whether the order still covers any of the given devices.
+    pub async fn removal_pending(&self, space: SpaceId, devices: Vec<DeviceId>) -> Result<bool> {
+        self.run(move |ctx| {
+            for device in devices {
+                if ctx.tx.exists(ORDERED, &pending_key(space, device))? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+    }
+
     /// Queue a native broker removal atomically with its wire-binding marker. The generic
     /// outbox driver cannot send this commit as an ordinary application message.
     pub async fn queue_native_removal(&self, space: SpaceId, device: DeviceId) -> Result<OutboxId> {
@@ -1582,7 +1721,14 @@ impl Endpoint {
                     if let Some(id) = pending_native(ctx.tx, record.space)?
                         && !crate::contact::admits_with(ctx, record.space, id)?
                     {
-                        left.push((record.space, id));
+                        left.push((record.space, Some(id)));
+                    } else if record.pending_commit.is_none()
+                        && !ctx
+                            .tx
+                            .scan::<OrderedRemoval>(ORDERED, record.space.as_bytes())?
+                            .is_empty()
+                    {
+                        left.push((record.space, None));
                     }
                 }
                 Ok(left)
@@ -1590,6 +1736,17 @@ impl Endpoint {
             .await?;
         // Side by side, so that one that gets no answer again keeps no other space waiting.
         let finished = left.into_iter().map(async |(space, id)| {
+            let id = match id {
+                Some(id) => id,
+                None => match self.run_changed(move |ctx| resume_order(ctx, space)).await {
+                    Ok(Some(id)) => id,
+                    Ok(None) => return,
+                    Err(error) => {
+                        tracing::warn!(target: "rtk_service", %space, outcome = %rtk_types::HasOutcome::outcome(&error), "could not resume member removal");
+                        return;
+                    }
+                },
+            };
             let one = crate::endpoint::shared_lock(&self.inner.commit_locks, id);
             let Ok(_one) = one.try_lock() else {
                 return;
@@ -1793,6 +1950,12 @@ impl Endpoint {
                         if let Some(mut entry) = crate::outbox::load(ctx.tx, id)?
                             && matches!(entry.state, crate::outbox::EntryState::Prepared { .. })
                         {
+                            if !matches!(outcome, Outcome::EpochStale | Outcome::PolicyInputStale)
+                                && let crate::outbox::EntryKind::Commit(purpose) = &entry.kind
+                                && let space::CommitPurpose::Remove { device } = **purpose
+                            {
+                                clear_order(ctx.tx, entry.space, device)?;
+                            }
                             crate::outbox::unlink_refused(ctx, &entry)?;
                             space::commit_refused(ctx, &entry)?;
                             entry.state = crate::outbox::EntryState::Failed(outcome);
@@ -1893,9 +2056,17 @@ impl Endpoint {
     /// [`admit`](Self::admit) and [`bind_native_admission`](Self::bind_native_admission) in one step,
     /// kept by the invitation: whoever stops right after it finds the admission again.
     pub async fn admit_native(&self, offer: crate::JoinOffer) -> Result<crate::PendingAdmission> {
+        self.admit_native_for(offer, None).await
+    }
+    /// Like [`Self::admit_native`], binding an Add made for a bridge to that registration.
+    pub async fn admit_native_for(
+        &self,
+        offer: crate::JoinOffer,
+        bridge: Option<rtk_types::RegistrationId>,
+    ) -> Result<crate::PendingAdmission> {
         self.run_changed(move |ctx| {
             let invitation = space::invitation_digest(&offer.invitation)?;
-            let pending = space::admit(ctx, offer)?;
+            let pending = space::admit_device(ctx, offer, false, bridge)?;
             bind_admission(ctx, pending)?;
             ctx.tx.put(NATIVE_ADMISSION, &invitation, &pending)?;
             Ok(pending)
@@ -2174,15 +2345,25 @@ pub(crate) fn apply_leave(
     Ok(())
 }
 
+/// Only devices named when this person asked to leave are due for removal.
+pub(crate) fn leaving_devices(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    principal: PrincipalId,
+) -> Result<BTreeSet<DeviceId>> {
+    Ok(tx
+        .get::<LeaveRequest>(LEAVING, &leave_key(space, principal))?
+        .map(|request| request.devices)
+        .unwrap_or_default())
+}
+
 pub(crate) fn self_remove_requested(
     tx: &crate::store::Tx<'_>,
     space: SpaceId,
     principal: PrincipalId,
     device: DeviceId,
 ) -> Result<bool> {
-    Ok(tx
-        .get::<LeaveRequest>(LEAVING, &leave_key(space, principal))?
-        .is_some_and(|request| request.devices.contains(&device)))
+    Ok(leaving_devices(tx, space, principal)?.contains(&device))
 }
 
 /// Consume authenticated self-removes on the transport driver's ordinary outbox pass. Any

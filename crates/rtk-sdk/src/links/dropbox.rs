@@ -40,7 +40,9 @@ const TAKING: &str = "link-deposit-taking";
 /// What a deposit being taken will say in the space, kept sealed locally.
 const CONTENT: &str = "link-deposit-content";
 /// The verified descriptor of a drop box this endpoint opened, and the bearer factor in it.
-pub(super) const DESCRIPTOR: &str = "link-drop-descriptor";
+// Earlier cached descriptors lack the verified link level needed to enforce withdrawal.
+// Reopen the link before posting instead of inferring a level from the receiver.
+pub(super) const DESCRIPTOR: &str = "link-drop-descriptor-v2";
 const FACTOR: &str = "link-drop-factor";
 /// How long one pass waits for the messages it sent to be sequenced, so that a poster still
 /// there is told soon. A later pass reports what took longer.
@@ -69,6 +71,9 @@ enum Stage {
     /// Nothing was or will be redeemed for this secret deposit; what the custodian may hold of
     /// it has to go.
     Abandoned,
+    /// The custodian holds a secret deposit, and the broker is asked to redeem the link. `open`
+    /// counts the requests whose answer is not known: without one, nothing was redeemed.
+    Asking { open: u32 },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -82,6 +87,21 @@ struct Taking {
     /// How often the outbox gave its message up.
     failures: u32,
     stage: Stage,
+}
+
+impl Taking {
+    /// While an answer to its acceptance is missing, only the broker's verdict settles
+    /// whether the receiver owes a notice. The poster need never return.
+    fn may_be_redeemed(&self) -> bool {
+        self.secret
+            && matches!(
+                self.stage,
+                Stage::Accepting
+                    | Stage::Asking { open: 1.. }
+                    | Stage::Redeemed { .. }
+                    | Stage::Sending(_)
+            )
+    }
 }
 
 /// A secret deposit for the custodian to import.
@@ -139,8 +159,8 @@ fn creator_task(ctx: &Ctx<'_>, task: &DepositTask, secret: bool) -> Result<()> {
 /// `deny`, a human's `ask`) do not apply: only a rule of the creator's own manifest that
 /// refuses strangers in this space, or the authenticated `depositor` of a secret, its org or a
 /// role it holds, ends it (§12.9: consent only subtracts).
-fn consents(ctx: &Ctx<'_>, d: &Declaration, depositor: Option<PrincipalId>) -> Result<()> {
-    let record = crate::space::load(ctx.tx, d.space)?;
+fn consents(ctx: &Ctx<'_>, space: SpaceId, depositor: Option<PrincipalId>) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
     let world = rtk_policy::ConsentWorld {
         unknown_sender: true,
         ..match depositor {
@@ -148,7 +168,7 @@ fn consents(ctx: &Ctx<'_>, d: &Declaration, depositor: Option<PrincipalId>) -> R
                 crate::consent::world(ctx, &record, depositor, Some(record.main_thread))?
             }
             None => rtk_policy::ConsentWorld {
-                space: Some(record.space),
+                space: Some(space),
                 thread: Some(record.main_thread),
                 ..Default::default()
             },
@@ -180,7 +200,8 @@ fn admits(
 ) -> Result<std::result::Result<(), Outcome>> {
     // A secret names its depositor, whose signature is checked next; a plain deposit has none.
     let depositor = task.deposit.depositor.filter(|_| secret);
-    match creator_task(ctx, task, secret).and_then(|()| consents(ctx, &task.declaration, depositor))
+    match creator_task(ctx, task, secret)
+        .and_then(|()| consents(ctx, task.declaration.space, depositor))
     {
         Ok(()) => Ok(Ok(())),
         Err(error) => match error.outcome() {
@@ -326,8 +347,8 @@ fn put(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking, stage: Stage) -> Result<()>
     ctx.tx.put(TAKING, &id, &taking)
 }
 
-/// Whether a deposit has no space of this endpoint to reach any more: the endpoint is no member, or
-/// the space is closed. A contradicted space takes no message either and may still go on, so a
+/// Whether a deposit has no space to reach. Removal can be temporary, so a secret
+/// whose link may be redeemed waits for readmission. Closure is terminal. In a contradicted space a
 /// deposit waits there, but no longer than its link lives.
 fn stranded(ctx: &Ctx<'_>, taking: &Taking) -> Result<bool> {
     let space: Option<crate::space::SpaceRecord> = ctx
@@ -336,7 +357,7 @@ fn stranded(ctx: &Ctx<'_>, taking: &Taking) -> Result<bool> {
     let Some(space) = space else {
         return Ok(true);
     };
-    if space.state == crate::space::SpaceState::Removed
+    if (space.state == crate::space::SpaceState::Removed && !taking.may_be_redeemed())
         || crate::space_close::load(ctx.tx, taking.space)?.is_some()
     {
         return Ok(true);
@@ -375,11 +396,12 @@ fn give_up(ctx: &Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<()> {
     }
 }
 
-/// This endpoint returns to `space` after it was removed: like what it had queued, no deposit that
-/// waits is for the members of now. One whose message was sequenced is with those of that time.
+/// On readmission, never resend old plain content. A secret is in custody,
+/// not in its notice. Keep the obligation to settle it with the broker and
+/// announce a pending activation through the current space's send gates.
 pub(crate) fn abandon(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     for (key, taking) in ctx.tx.scan::<Taking>(TAKING, &[])? {
-        if taking.space != space || taking.stage == Stage::Abandoned {
+        if taking.space != space || taking.stage == Stage::Abandoned || taking.may_be_redeemed() {
             continue;
         }
         if let Stage::Sending(outbox) = taking.stage
@@ -408,6 +430,11 @@ fn send(ctx: &mut Ctx<'_>, id: [u8; 32], taking: &Taking) -> Result<Option<crate
             put(ctx, id, taking, Stage::Redeemed { retry: ctx.now })?;
         }
         return Ok(None);
+    }
+    if taking.secret {
+        // The receiver may have a new consent manifest since screening, in
+        // particular on readmission. Never send on the old authority alone.
+        consents(ctx, taking.space, taking.acceptance.statement.importer)?;
     }
     let sealed: SealedLocal = ctx
         .tx
@@ -597,7 +624,7 @@ impl BrokerClient {
         for (id, taking) in self.taking().await? {
             let result = match taking.stage {
                 Stage::Importing | Stage::Abandoned => continue,
-                Stage::Accepting => self.redeem(id, &taking).await,
+                Stage::Accepting | Stage::Asking { .. } => self.redeem(id, &taking).await,
                 Stage::Redeemed { retry } => self.send_redeemed(id, &taking, retry).await,
                 Stage::Sending(outbox) => self
                     .report_landing(id, &taking, outbox)
@@ -648,10 +675,19 @@ impl BrokerClient {
     /// committed it. Nothing is asked for while the message could not be sent.
     async fn redeem(&self, id: [u8; 32], taking: &Taking) -> Result<Option<crate::OutboxId>> {
         let (space, link) = (taking.space, taking.link);
-        let current = taking.clone();
+        // Without a session nothing would be sent, and no answer be missing.
+        let in_session = self.status().borrow().in_session();
         let hold = self
             .endpoint
             .run(move |ctx| {
+                let Some(current) = ctx.tx.get::<Taking>(TAKING, &id)? else {
+                    return Ok(true);
+                };
+                if current.may_be_redeemed()
+                    && crate::space::load(ctx.tx, space)?.state == crate::SpaceState::Removed
+                {
+                    return Ok(true);
+                }
                 if stranded(ctx, &current)? {
                     // The broker answers no question of somebody who is not a member.
                     return give_up(ctx, id, &current).map(|()| true);
@@ -659,13 +695,20 @@ impl BrokerClient {
                 let over = link_over(ctx, link)?;
                 // The end of a link is asked about all the same: the broker says that nothing was
                 // or will be redeemed.
-                Ok(!over && !deliverable(ctx, space)?)
+                if !in_session || !over && !deliverable(ctx, space)? {
+                    return Ok(true);
+                }
+                if let Stage::Asking { open } = current.stage {
+                    let open = open.saturating_add(1);
+                    put(ctx, id, &current, Stage::Asking { open })?;
+                }
+                Ok(false)
             })
             .await?;
         if hold {
             return Ok(None);
         }
-        let frame = self
+        let answer = self
             .domain_request(
                 capability(taking.level)?,
                 deposits::ACCEPT.into(),
@@ -676,16 +719,30 @@ impl BrokerClient {
                     acceptance: taking.acceptance.clone(),
                 },
             )
-            .await?;
+            .await;
+        // Who is no member is told so before anything is redeemed.
+        if let Err(error) = &answer
+            && matches!(error.outcome(), Outcome::NotFound | Outcome::NotAdmitted)
+        {
+            self.endpoint
+                .run(move |ctx| match ctx.tx.get::<Taking>(TAKING, &id)? {
+                    Some(taking) if let Stage::Asking { open } = taking.stage => {
+                        let open = open.saturating_sub(1);
+                        put(ctx, id, &taking, Stage::Asking { open })
+                    }
+                    _ => Ok(()),
+                })
+                .await?;
+        }
+        let frame = answer?;
         let result: DepositResult = rtk_codec::from_slice(&frame.body)?;
+        rtk_env::failpoint!("endpoint.deposit.redeemed")?;
         self.endpoint
             .run(move |ctx| {
                 // Another pass may have been told the same meanwhile, and gone on.
-                let Some(taking) = ctx
-                    .tx
-                    .get::<Taking>(TAKING, &id)?
-                    .filter(|taking| taking.stage == Stage::Accepting)
-                else {
+                let Some(taking) = ctx.tx.get::<Taking>(TAKING, &id)?.filter(|taking| {
+                    matches!(taking.stage, Stage::Accepting | Stage::Asking { .. })
+                }) else {
                     return Ok(None);
                 };
                 let DepositResult::Redeemed { receipt, .. } = result else {
@@ -770,7 +827,18 @@ impl BrokerClient {
                 return self
                     .endpoint
                     .run(move |ctx| {
+                        // Another pass may already have requeued or finished this notice.
+                        if ctx
+                            .tx
+                            .get::<Taking>(TAKING, &id)?
+                            .is_none_or(|current| current.stage != taking.stage)
+                        {
+                            return Ok(());
+                        }
                         crate::outbox::forget_body(ctx.tx, outbox.key())?;
+                        if taking.secret && outcome == Outcome::NotAdmitted {
+                            return put(ctx, id, &taking, Stage::Redeemed { retry: ctx.now });
+                        }
                         let Some(wait) = resend_after(&outcome, taking.failures) else {
                             return give_up(ctx, id, &taking);
                         };
@@ -863,7 +931,11 @@ impl BrokerClient {
             .await?
             .iter()
             .filter(|(_, taking)| {
-                taking.link == d.link && matches!(taking.stage, Stage::Importing | Stage::Accepting)
+                taking.link == d.link
+                    && matches!(
+                        taking.stage,
+                        Stage::Importing | Stage::Accepting | Stage::Asking { .. }
+                    )
             })
             .count();
         let info = self.link_info(d.space, d.link).await?;
@@ -919,13 +991,18 @@ impl BrokerClient {
                 if taking.stage != Stage::Importing {
                     return Ok(());
                 }
+                // No acceptance has left here yet. Removal before this point
+                // still ends an unredeemed import.
+                if stranded(ctx, &taking)? {
+                    return give_up(ctx, task.id, &taking);
+                }
                 let text = format!(
                     "Sealed secret {name:?} deposited by {} is held by the receiver's custodian. \
                      It is not usable until its creator activates {proposal}",
                     certificate.principal
                 );
                 keep_content(ctx, &task, text.into_bytes())?;
-                put(ctx, task.id, &taking, Stage::Accepting)
+                put(ctx, task.id, &taking, Stage::Asking { open: 0 })
             })
             .await?;
         self.advance_deposits().await
@@ -948,7 +1025,10 @@ impl BrokerClient {
                     .fetch_deposit((taking.space, taking.link, taking.level), id)
                     .await
                     .is_err_and(|error| error.outcome() == Outcome::NotFound),
-                Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_) => false,
+                Stage::Accepting
+                | Stage::Asking { .. }
+                | Stage::Redeemed { .. }
+                | Stage::Sending(_) => false,
             };
             if gone {
                 abandoned.push(DepositRef {
@@ -970,11 +1050,7 @@ impl BrokerClient {
             .await?
             .into_iter()
             .filter(|(_, taking)| {
-                taking.secret
-                    && matches!(
-                        taking.stage,
-                        Stage::Accepting | Stage::Redeemed { .. } | Stage::Sending(_)
-                    )
+                taking.may_be_redeemed() || matches!(taking.stage, Stage::Asking { .. })
             })
             .map(|(id, taking)| DepositRef {
                 id,
@@ -1011,6 +1087,7 @@ impl Endpoint {
                     .tx
                     .get(DESCRIPTOR, link.as_bytes())?
                     .ok_or(Outcome::PolicyInputStale)?;
+                super::require_level(ctx.tx, info.level)?;
                 let secret = info.receiver.secret;
                 let deposit = Deposit {
                     link,

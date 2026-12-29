@@ -685,7 +685,8 @@ async fn signed_mail() {
     for text in ["signed last week", "for Carol and the space"] {
         assert_eq!(trust(text), std::slice::from_ref(&bob), "{text}");
     }
-    // A reader is told so, by an endpoint that knows the bridge.
+    // A reader is told so, by an endpoint that knows the bridge and asked whether it still is one.
+    s.a.confirm_bridge_messages(s.space).await.unwrap();
     let told = |text: &'static str| {
         let s = &s;
         async move {

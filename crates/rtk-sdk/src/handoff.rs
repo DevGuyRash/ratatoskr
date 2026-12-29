@@ -299,6 +299,13 @@ fn secret(
     check_secret_constraints(ctx, &record, &crate::secret_consent::uses(payload))?;
     let limits = constraints(ctx, &record)?;
     let mut payload = payload.clone();
+    for e in payload
+        .envelopes
+        .iter_mut()
+        .filter(|e| e.device == ctx.inner.device)
+    {
+        crate::secret_delivery::replace(ctx, e)?;
+    }
     payload
         .envelopes
         .retain(|e| e.device == ctx.inner.device && e.custodian_key == custodian);

@@ -84,10 +84,19 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
                     }
                     let (request, response) =
                         gateway.decapsulate_public_request(&body, now).unwrap();
-                    assert_eq!(request.destination.url(), target_url);
-                    let body = response
-                        .encapsulate(http::StatusCode::OK, b"public instruction page")
-                        .unwrap();
+                    let body = if request.destination.url().ends_with("/v1/kt/lookup") {
+                        response
+                            .encapsulate(
+                                http::StatusCode::TOO_MANY_REQUESTS,
+                                b"kt-lookup-relay-limit",
+                            )
+                            .unwrap()
+                    } else {
+                        assert_eq!(request.destination.url(), target_url);
+                        response
+                            .encapsulate(http::StatusCode::OK, b"public instruction page")
+                            .unwrap()
+                    };
                     let _ = try_write_http(
                         &mut tls,
                         200,
@@ -112,6 +121,28 @@ async fn native_fetch_verifies_its_inputs_before_io_and_preserves_daily_suspensi
         .unwrap();
     assert_eq!(result.response.body.as_slice(), b"public instruction page");
     assert_eq!(result.protection, FetchProtection::ObliviousConditional);
+    let lookup = HttpRequest::new(
+        http::Method::POST,
+        destination(&direct_listener, "https", "/v1/kt/lookup"),
+        Zeroizing::new(
+            rtk_codec::to_vec(&rtk_kt::LookupIdentifier::Handle(
+                "missing@example.test".into(),
+            ))
+            .unwrap(),
+        ),
+    );
+    let limited = fetcher
+        .send(lookup, Limits::default(), |_| panic!("no direct retry"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(limited.outcome(), Outcome::Overloaded);
+    assert!(
+        limited
+            .explanation()
+            .unwrap()
+            .contains("shared KT lookup limit")
+    );
     relay_failed.store(true, Ordering::SeqCst);
     assert_eq!(
         fetcher

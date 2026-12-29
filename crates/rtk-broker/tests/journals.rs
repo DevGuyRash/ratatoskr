@@ -328,6 +328,7 @@ async fn broken_authority_chain(env: Env) {
             space: rtk_types::SpaceId::from_bytes(random16()),
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(bob_id.principal),
+            retention: None,
         })
         .await,
         "a space creation",
@@ -1789,6 +1790,15 @@ async fn expelled(env: Env) {
         .call(&expel(member.principal, member.principal).revocation)
         .await;
     assert_eq!(refused(&reply), Outcome::PolicyDenied);
+    // The principal about to be expelled is the only administrator.
+    let mut owner = Client::connect(broker.addr, &env.ca, &member).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut session]).await;
+    let removal = commit(&operator, space, 1, Generation(1), &[], &[member.device]);
+    assert_eq!(
+        refused(&session.call(&removal).await),
+        Outcome::PolicyDenied
+    );
+    owner.close().await;
     let still = Client::connect(broker.addr, &env.ca, &member).await;
     still.close().await;
 
@@ -1796,6 +1806,7 @@ async fn expelled(env: Env) {
         .call(&expel(member.principal, member.principal))
         .await;
     open_or_refusal::<AuthorityAck>(&reply).unwrap();
+    open_or_refusal::<rtk_proto::SendAccepted>(&session.call(&removal).await).unwrap();
     // The members of its spaces read the authority's word in its journal. The authority of another
     // access puts none there.
     let word = |access: PrincipalId| {
@@ -1886,6 +1897,7 @@ async fn local_restore(env: Env) {
             space: rtk_types::SpaceId::from_bytes(random16()),
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+            retention: None,
         })
         .await;
     assert_eq!(
@@ -2254,6 +2266,7 @@ async fn kt_two_servers(env: Env) {
         .start_with(&old_stores, env.seed, Start::default(), None)
         .await;
     publish(&old, &alice, &[&alice.certificate]).await;
+    common::carry_tenure(&env.path(&old_stores.state), &env.path(&new_stores.state));
     let new = env
         .start_with(&new_stores, env.seed, Start::default(), None)
         .await;
@@ -2485,6 +2498,7 @@ async fn journal_unavailable(env: Env) {
             space,
             epoch: 0,
             policy: rtk_broker::SpacePolicy::new_private(alice_id.principal),
+            retention: None,
         })
         .await;
     assert_eq!(
