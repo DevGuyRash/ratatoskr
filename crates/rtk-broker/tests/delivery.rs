@@ -19,6 +19,7 @@ on_both! {
     an_appointment_moves_only_anchored_files => transfer_files;
     a_lost_file_authority_grants_no_access => lost_authority;
     a_burn_closes_only_the_named_use => shared_burn;
+    a_hidden_message_keeps_its_file_and_serves_it_to_nobody => hidden_file;
     ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
     a_floor_in_force_before_publication_survives_restart => pending_floor;
     sender_heads_recover_after_upgrade => sender_upgrade;
@@ -5305,7 +5306,8 @@ async fn file_repair_restore_preserves_expired_bytes() {
         ..Default::default()
     };
     let broker = env.start(start()).await;
-    let mut a = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
     let space = create_space(&mut a).await;
     let blob = upload_timed(
         &mut a,
@@ -5313,6 +5315,7 @@ async fn file_repair_restore_preserves_expired_bytes() {
         clock.now().saturating_add(DurationMs::from_secs(5)),
     )
     .await;
+    let live = upload_file(&mut a, space).await;
     a.close().await;
     broker.stop().await;
     clock.advance(DurationMs::from_secs(6));
@@ -5328,6 +5331,20 @@ async fn file_repair_restore_preserves_expired_bytes() {
         })
         .await;
     assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
+    // AT-RST-3. Reading the log goes on. Files stay shut, also to their uploader.
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let gap = Outcome::OutcomeUnknown {
+        reason: Some(rtk_types::UnknownReason::EvidenceGap),
+    };
+    let get = BlobGet {
+        space,
+        blob: live,
+        index: 0,
+    };
+    assert_eq!(refused(&a.call(&get).await), gap.clone());
+    let delete = BlobDelete { space, blob: live };
+    assert_eq!(refused(&a.call(&delete).await), gap);
+    a.close().await;
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     broker.stop().await;
     assert!(path.join("0").exists());
@@ -6127,6 +6144,59 @@ async fn key_publication(env: Env) {
     let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
     open_or_refusal::<SendAccepted>(&client.call(&send).await).unwrap();
     client.close().await;
+    broker.stop().await;
+}
+
+// T-BRN-16. The message ends inside its floor, while every device is away.
+async fn hidden_file(env: Env) {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let broker = env.start(start()).await;
+    let owner = env.org.identity();
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let space = create_space(&mut a).await;
+    let blob = upload_file(&mut a, space).await;
+    let begun = clock.now();
+    let at = begun.saturating_add(DurationMs::from_secs(5));
+    let floor = DurationMs::from_mins(1);
+    let header = altered_header(&owner, space, &Spec::text(), b"hidden", |h| {
+        h.retention_class = rtk_types::RetentionClass::new(floor, None).unwrap();
+        h.burn_class.hide_until_floor = true;
+        h.burn_class.triggers = rtk_types::BurnClass::new([rtk_types::BurnTrigger::AtTime { at }]);
+    });
+    let mut send = message_with(header, space, 0, b"hidden");
+    attach(&mut a, &mut send, &[(blob, None)], clock.now()).await;
+    let sent = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+    let read = read_for(&mut a, sent.annotation.statement.message_ref(), blob).await;
+    open_or_refusal::<BlobChunk>(&a.call(&read).await).unwrap();
+    clock.set(at);
+    assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
+    a.close().await;
+    broker.stop().await;
+    let path = env
+        .path("state")
+        .join("blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&blob));
+    let due = begun.saturating_add(floor);
+    clock.set(due.checked_sub(DurationMs::from_millis(1)).unwrap());
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
+    let delete = BlobDelete { space, blob };
+    assert_eq!(
+        refused(&a.call(&delete).await),
+        Outcome::BurnConflictsRetentionFloor
+    );
+    assert!(path.join("0").exists());
+    a.close().await;
+    broker.stop().await;
+    clock.set(due);
+    let broker = env.start(start()).await;
+    wait_for_sweep(&path).await;
     broker.stop().await;
 }
 
