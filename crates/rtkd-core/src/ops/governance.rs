@@ -1116,8 +1116,15 @@ async fn join(
     let space = match (input.space, input.link) {
         (Some(space), None) => space,
         (None, Some(link)) if input.note.is_empty() && input.introduction.is_none() => {
-            let (progress, redemption) = super::link::join(link, endpoint, context).await?;
-            return crate::api::completed(OperationId::Join, join_view(progress, Some(redemption)));
+            let agreed = input.accept_disclosure;
+            let joined = super::link::join(link, agreed, endpoint, context).await?;
+            return crate::api::completed(
+                OperationId::Join,
+                rtk_api::dto::JoinView {
+                    next_step: joined.next_step(),
+                    ..join_view(joined.progress, Some(joined.redemption))
+                },
+            );
         }
         _ => {
             return Err(Error::malformed(
