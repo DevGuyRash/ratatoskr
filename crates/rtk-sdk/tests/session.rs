@@ -501,7 +501,8 @@ async fn a_second_stop_waits_for_the_driver_to_finish_closing() {
         "stop left the driver running"
     );
     gate.release.notify_one();
-    let _ = tokio::time::timeout(WAIT, second).await.unwrap();
+    let result = tokio::time::timeout(WAIT, second).await.unwrap();
+    assert_eq!(result.unwrap_err().outcome(), Outcome::TargetUnavailable);
     assert!(client.status().has_changed().is_err());
 }
 

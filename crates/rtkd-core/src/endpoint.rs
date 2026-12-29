@@ -1196,7 +1196,7 @@ impl EndpointRuntime {
         }
     }
 
-    /// Stop background work and retire the remote session when the daemon exits.
+    /// Stop background work and retire the broker session when the daemon exits.
     pub async fn shutdown(&self) {
         self.stop_monitoring().await;
         let mut session = self.broker.lock().await;
@@ -1205,12 +1205,9 @@ impl EndpointRuntime {
             end(&mut session.partners).await;
             end(&mut session.publications).await;
         }
-        // The remote broker survives a daemon restart. Retire the live session
-        // before dropping the driver, including on the socketless HTTPS binding.
-        let client = session
-            .as_ref()
-            .filter(|session| session.child.is_none())
-            .map(|session| session.client.clone());
+        // Both drivers hold the endpoint. Reaping a broker child on drop
+        // cannot guarantee that its SDK driver has released the state directory.
+        let client = session.as_ref().map(|session| session.client.clone());
         drop(session);
         if let Some(client) = client {
             let _ = client.stop().await;
