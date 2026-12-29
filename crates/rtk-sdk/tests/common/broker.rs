@@ -1692,6 +1692,31 @@ where
                 Err(outcome) => Frame::wrap(frame.corr, &Refused { outcome }).ok()?,
             }]);
         }
+        if frame.op == rtk_broker::burn_feed::CLOSED {
+            // Of a space whose feed is refused as lost: a journal without any decision.
+            let query: Signed<rtk_broker::burn_feed::Query> =
+                rtk_codec::from_slice(&frame.body).ok()?;
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            let query = query.verify(&key).ok()?.clone();
+            let genesis = rtk_proto::JournalHead::genesis(Scope::Space(query.space));
+            let head = self.signs(rtk_retention::feed::ClosedFeedHead {
+                space: query.space,
+                journal: rtk_proto::FeedHead {
+                    position: genesis.position,
+                    hash: genesis.hash.0,
+                },
+                at: self.inner.clock.now(),
+            });
+            let page = self.signs(rtk_broker::burn_feed::ClosedPage {
+                query,
+                entries: Vec::new(),
+                head,
+            });
+            return Some(vec![Frame {
+                body: rtk_codec::to_vec(&page).ok()?,
+                ..frame
+            }]);
+        }
         if frame.op == "burn.sync" {
             let query: Signed<rtk_broker::burn_feed::Query> =
                 rtk_codec::from_slice(&frame.body).ok()?;

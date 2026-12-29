@@ -952,3 +952,69 @@ async fn a_loss_the_person_took_is_not_asked_about_again() {
     assert!(trouble.regressions[0].1.is_some());
 }
 
+/// §19: a broker that says itself that it lost messages of a space contradicts nobody. A device
+/// that has nothing more shows it as the server's loss, and sends nothing there until the broker
+/// signs a length again. The rest goes on.
+#[tokio::test]
+async fn a_space_the_server_closed_is_its_loss_and_opens_with_its_record() {
+    use rtk_sdk::OutboxStatus;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 3525, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let (client, space, thread, seqs) = written(&pki, &broker, &member, &["kept"]).await;
+    let other = endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    offer_head(
+        &broker,
+        other,
+        rtk_types::Seq(0),
+        pki.now(),
+        Journal::Intact,
+    );
+    broker.burn_sync_page(space, Err(Outcome::BrokerRecordRegressed));
+    client.synchronize_burns().await.unwrap();
+    assert!(client.regressed() && endpoint.broker_regressed());
+    let loss = rtk_sdk::Regression {
+        space: Some(space),
+        held: seqs[0].0,
+        broker: seqs[0].0,
+    };
+    let trouble = endpoint.trouble(space).await.unwrap();
+    assert!(trouble.contradiction.is_none(), "{trouble:?}");
+    assert_eq!(trouble.regressions, [(loss, None)]);
+    let waiting = endpoint
+        .send_text(space, thread, "waits".into())
+        .await
+        .unwrap();
+    let elsewhere = endpoint.space_info(other).await.unwrap().main_thread;
+    let sent = endpoint
+        .send_text(other, elsewhere, "goes on".into())
+        .await
+        .unwrap();
+    client.wait_accepted(sent, common::WAIT).await.unwrap();
+    let shown = takes_loss(&member, space).await;
+    assert!(shown.contains("The broker says"), "{shown}");
+    assert!(!endpoint.broker_regressed());
+    client.synchronize_burns().await.unwrap();
+    assert!(!endpoint.broker_regressed(), "taken, and not asked again");
+    assert_eq!(
+        endpoint.outbox_status(waiting).await.unwrap(),
+        OutboxStatus::Queued
+    );
+
+    offer_head(&broker, space, seqs[0], pki.now(), Journal::Intact);
+    client.synchronize_burns().await.unwrap();
+    assert!(
+        endpoint
+            .trouble(space)
+            .await
+            .unwrap()
+            .regressions
+            .is_empty()
+    );
+    client.wait_accepted(waiting, common::WAIT).await.unwrap();
+    client.close().await;
+}

@@ -1075,6 +1075,28 @@ async fn missing_predecessor(env: Env, burn: bool) {
             Outcome::BrokerRecordRegressed
         );
 
+        // Every deletion is there with its proof all the same, for a member who was away.
+        let mut burned = Vec::new();
+        let page = closed_page(&mut member, &broker.key, space).await.unwrap();
+        for entry in &page.entries {
+            let record = entry.verify(&broker.key).unwrap();
+            if let Some(notice) = &record.notice {
+                let (tombstone, _) = record.proof.as_ref().expect("the proof of a deletion");
+                assert_eq!(tombstone.statement.notice().unwrap(), *notice);
+                burned.push(notice.seq);
+            }
+        }
+        assert_eq!(burned.contains(&sequenced(&doomed).0.seq), burn);
+        let last = page.entries.last().unwrap().statement.head.position;
+        assert_eq!(page.head.statement.journal.position, last);
+        assert_eq!(
+            closed_page(&mut owner, &broker.key, other)
+                .await
+                .unwrap_err(),
+            Outcome::PolicyInputStale,
+            "a space that is whole says how long it is"
+        );
+
         // What it still has is read, without what was deleted behind the gap.
         resume(&mut member, space, 0).await;
         let shown = items_through(&mut member, sequenced(&kept).0.seq.0, WAIT).await;
@@ -1136,13 +1158,34 @@ async fn ask<Q: rtk_proto::Statement>(client: &mut Client, op: &str, query: Q) -
     client.call_frame(frame).await
 }
 
-async fn feed_refusal(client: &mut Client, space: SpaceId) -> Outcome {
-    let query = rtk_broker::burn_feed::Query {
+fn all_deletions(space: SpaceId) -> rtk_broker::burn_feed::Query {
+    rtk_broker::burn_feed::Query {
         space,
         after: 0,
         nonce: [random16(), random16()].concat().try_into().unwrap(),
-    };
-    refused(&ask(client, "burn.sync", query).await)
+    }
+}
+
+async fn feed_refusal(client: &mut Client, space: SpaceId) -> Outcome {
+    refused(&ask(client, "burn.sync", all_deletions(space)).await)
+}
+
+/// The deletions of a space for which the broker signs no length.
+async fn closed_page(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    space: SpaceId,
+) -> Result<rtk_broker::burn_feed::ClosedPage, Outcome> {
+    let op = rtk_broker::burn_feed::CLOSED;
+    let reply = ask(client, op, all_deletions(space)).await;
+    if reply.op != op {
+        return Err(refused(&reply));
+    }
+    let page: Signed<rtk_broker::burn_feed::ClosedPage> =
+        rtk_codec::from_slice(&reply.body).unwrap();
+    let page = page.verify(broker).unwrap();
+    page.head.verify(broker).unwrap();
+    Ok(page.clone())
 }
 
 async fn endpoint_feed(

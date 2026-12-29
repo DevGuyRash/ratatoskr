@@ -30,6 +30,24 @@ impl Statement for Page {
     }
 }
 
+/// Asks for the deletions of a space whose length the broker does not sign, because it lost a part
+/// of its messages: it refused [`Query`] as `broker-record-regressed`.
+pub const CLOSED: &str = "burn.sync.closed";
+
+/// The answer to [`CLOSED`]: every deletion the journal holds, with its proof, and no word on how
+/// many messages there were.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClosedPage {
+    pub query: Query,
+    pub entries: Vec<Signed<rtk_retention::feed::BurnFeedRecord>>,
+    pub head: Signed<rtk_retention::feed::ClosedFeedHead>,
+}
+impl Statement for ClosedPage {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.burn-feed-closed-page", KeyClass::Broker)
+    }
+}
+
 pub(crate) async fn handle<P, J>(
     shared: &Arc<crate::context::Shared<P, J>>,
     caller: &crate::Caller,
@@ -50,9 +68,14 @@ where
     let journal = crate::endpoint_feeds::member_head(shared, query.space, caller).await?;
     let crate::space::Observed { through, at, whole } =
         crate::space::observe(shared, query.space, shared.now()).await?;
-    if !whole {
-        // No length is signed that some member knows to be too short (§19).
-        return Err(BrokerError::refused(Outcome::BrokerRecordRegressed));
+    // No length is signed that some member knows to be too short (§19). Whoever is refused asks for
+    // the deletions alone, and an answer without a length is given only where there is none.
+    let closed = frame.op == CLOSED;
+    if closed == whole {
+        return Err(BrokerError::refused(match whole {
+            true => Outcome::PolicyInputStale,
+            false => Outcome::BrokerRecordRegressed,
+        }));
     }
     if query.after > journal.position {
         return Err(BrokerError::refused(Outcome::PolicyInputStale));
@@ -87,28 +110,36 @@ where
             )?)
         })
         .collect::<BrokerResult<Vec<_>>>()?;
-    let head = Signed::sign(
-        rtk_retention::feed::BurnFeedHead {
-            space: query.space,
-            journal: rtk_proto::FeedHead {
-                position: journal.position,
-                hash: shared.keys.member_journal_hash(scope, journal.hash)?.0,
-            },
-            through,
-            at,
-        },
-        shared.keys.signing(),
-    )?;
-    let page = Signed::sign(
-        Page {
+    let space = query.space;
+    let key = shared.keys.signing();
+    let journal = rtk_proto::FeedHead {
+        position: journal.position,
+        hash: shared.keys.member_journal_hash(scope, journal.hash)?.0,
+    };
+    let body = if closed {
+        let head = rtk_retention::feed::ClosedFeedHead { space, journal, at };
+        let page = ClosedPage {
             query,
             entries,
-            head,
-        },
-        shared.keys.signing(),
-    )?;
+            head: Signed::sign(head, key)?,
+        };
+        rtk_codec::to_vec(&Signed::sign(page, key)?)?
+    } else {
+        let head = rtk_retention::feed::BurnFeedHead {
+            space,
+            journal,
+            through,
+            at,
+        };
+        let page = Page {
+            query,
+            entries,
+            head: Signed::sign(head, key)?,
+        };
+        rtk_codec::to_vec(&Signed::sign(page, key)?)?
+    };
     Ok(Frame {
-        body: rtk_codec::to_vec(&page)?,
+        body,
         ..frame.clone()
     })
 }

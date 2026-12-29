@@ -2969,6 +2969,12 @@ async fn handle_frame(
                 inflight.subscribed.get(&space).copied(),
             );
         }
+        if endpoint
+            .run(move |ctx| crate::burn_sync::read_to_end(ctx, space))
+            .await?
+        {
+            endpoint.notify();
+        }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
         take_reports(endpoint, receipts, Vec::new()).await?;

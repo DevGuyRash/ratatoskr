@@ -179,19 +179,32 @@ pub(crate) fn catch_up(ctx: &mut Ctx<'_>, space: SpaceId, at: Timestamp) -> Resu
             break;
         }
         // A contradiction stops the space, and the message shows again.
-        let _ = settle_one(ctx, space, &key, &entry, true)?;
+        let _ = settle_one(ctx, space, &key, &entry, Log::Reached)?;
         after = Some(key);
     }
     Ok(())
 }
 
-/// Judge one waiting burn for good if the log got there (`reached`), or if it waited for a day.
+/// How far the log of a space is applied, for a burn that waits for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Log {
+    /// What comes may still say who had the right to burn.
+    GoesOn,
+    /// It is applied up to the burn.
+    Reached,
+    /// All that the broker still has is applied, and it takes nothing new (§19). Nothing that comes
+    /// can say more, so a right this device knows of counts now. One it does not know of may be in
+    /// what the broker lost, and is no contradiction.
+    Ended,
+}
+
+/// Judge one waiting burn for good if the log got there or ended, or if it waited for a day.
 fn settle_one(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     key: &[u8],
     entry: &Entry,
-    reached: bool,
+    log: Log,
 ) -> Result<std::result::Result<(), Outcome>> {
     entry
         .verify(&crate::sequencer::key(ctx, space)?)
@@ -208,10 +221,10 @@ fn settle_one(
             .is_some_and(|waiting| {
                 waiting.authorized && ctx.now >= waiting.since.saturating_add(LONGEST_WAIT)
             });
-        if !reached && !overdue && !passed(ctx, space, tombstone.statement.time)? {
+        if log == Log::GoesOn && !overdue && !passed(ctx, space, tombstone.statement.time)? {
             return Ok(Ok(()));
         }
-        match judge(ctx, space, entry, reached)? {
+        match judge(ctx, space, entry, log == Log::Reached)? {
             Judged::Verified(Some(verified)) => commit(ctx, space, &verified, Some(annotation))?,
             Judged::Verified(None) => {}
             Judged::Waits => return Ok(Ok(())),
@@ -230,12 +243,9 @@ fn settle_one(
 }
 
 /// Judge again what waited.
-pub(crate) fn settle(
-    ctx: &mut Ctx<'_>,
-    space: SpaceId,
-) -> Result<std::result::Result<(), Outcome>> {
+fn settle(ctx: &mut Ctx<'_>, space: SpaceId, log: Log) -> Result<std::result::Result<(), Outcome>> {
     for (key, entry) in unverified(ctx, space)? {
-        if let Err(outcome) = settle_one(ctx, space, &key, &entry, false)? {
+        if let Err(outcome) = settle_one(ctx, space, &key, &entry, log)? {
             return Ok(Err(outcome));
         }
     }
@@ -267,6 +277,90 @@ pub(crate) fn closed(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> 
     Ok(tx.get::<Outcome>(FAILED, space.as_bytes())? == Some(Outcome::BrokerRecordRegressed))
 }
 
+/// Judge again what waited, with nothing new to go by but the time.
+pub(crate) fn settle_overdue(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+) -> Result<std::result::Result<(), Outcome>> {
+    settle(ctx, space, Log::GoesOn)
+}
+
+/// The log of `space` was read to its end: carry out the deletions of a space that its broker
+/// closed, for which nothing more comes. Returns whether it did close it.
+pub(crate) fn read_to_end(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let closed = closed(ctx.tx, space)?;
+    if closed {
+        // A contradiction is recorded with the space, like one that a replay finds.
+        let _ = settle(ctx, space, Log::Ended)?;
+    }
+    Ok(closed)
+}
+
+/// One page of a space's deletions, as the broker signed it.
+enum Answer {
+    Whole(rtk_proto::Signed<rtk_broker::burn_feed::Page>),
+    /// The broker lost messages of the space, and signs no length of its log.
+    Closed(rtk_proto::Signed<rtk_broker::burn_feed::ClosedPage>),
+}
+
+/// What both kinds of page say.
+struct Read<'a> {
+    query: &'a rtk_broker::burn_feed::Query,
+    entries: &'a [Entry],
+    journal: rtk_proto::FeedHead,
+    at: Timestamp,
+}
+
+impl Answer {
+    fn read(&self, key: &rtk_crypto::VerifyingKey) -> Result<Read<'_>> {
+        Ok(match self {
+            Self::Whole(page) => {
+                let page = page.verify(key)?;
+                let head = page.head.verify(key)?;
+                Read {
+                    query: &page.query,
+                    entries: &page.entries,
+                    journal: head.journal,
+                    at: head.at,
+                }
+            }
+            Self::Closed(page) => {
+                let page = page.verify(key)?;
+                let head = page.head.verify(key)?;
+                Read {
+                    query: &page.query,
+                    entries: &page.entries,
+                    journal: head.journal,
+                    at: head.at,
+                }
+            }
+        })
+    }
+
+    /// The last page was applied: check its head and record a loss it shows.
+    fn finish(
+        &self,
+        ctx: &mut Ctx<'_>,
+        feed: &mut rtk_retention::feed::BurnFeed,
+        key: &rtk_crypto::VerifyingKey,
+    ) -> Result<Option<crate::Regression>> {
+        match self {
+            Self::Whole(page) => finish(ctx, feed, &page.statement.head),
+            Self::Closed(page) => {
+                feed.finish_closed(&page.statement.head, key, ctx.now)?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn keep_as_evidence(&self, ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+        match self {
+            Self::Whole(page) => ctx.tx.put("burn-head-conflict", space.as_bytes(), page),
+            Self::Closed(page) => ctx.tx.put("burn-head-conflict", space.as_bytes(), page),
+        }
+    }
+}
+
 /// Commit a verified authority replay even when the ordinary message log is
 /// shorter (§19). Save its loss in the same transaction as the feed cursor.
 pub(crate) fn finish(
@@ -293,6 +387,15 @@ pub(crate) fn finish(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// What a complete replay of a space's deletions covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coverage {
+    /// The broker signs how long the log is.
+    Whole,
+    /// The broker lost messages of the space. Every deletion is there.
+    Closed,
 }
 
 impl BrokerClient {
@@ -324,16 +427,23 @@ impl BrokerClient {
                 .run_changed(move |ctx| {
                     let mut told = None;
                     match result {
-                        Ok(()) => {
+                        Ok(Coverage::Whole) => {
                             ctx.tx.delete(FAILED, space.as_bytes())?;
                             crate::contradiction::reopened(ctx, space)?;
                         }
-                        Err(error) => {
-                            let outcome = error.outcome();
+                        Ok(Coverage::Closed) => {
+                            let outcome = Outcome::BrokerRecordRegressed;
                             ctx.tx.put(FAILED, space.as_bytes(), &outcome)?;
-                            if outcome == Outcome::BrokerRecordRegressed {
-                                told = crate::contradiction::told(ctx, space)?;
+                            told = crate::contradiction::told(ctx, space)?;
+                            // A device that has more than the broker applied all there is.
+                            if ctx.inner.read_to_end.contains(&space, None)
+                                || crate::contradiction::short(ctx.tx, space)?
+                            {
+                                read_to_end(ctx, space)?;
                             }
+                        }
+                        Err(error) => {
+                            ctx.tx.put(FAILED, space.as_bytes(), &error.outcome())?;
                             if let Some(feed) = ctx.tx.get::<rtk_retention::feed::BurnFeed>(
                                 kind::BURN_FEED,
                                 space.as_bytes(),
@@ -356,7 +466,8 @@ impl BrokerClient {
         Ok(())
     }
 
-    async fn synchronize_space_burns(&self, space: rtk_types::SpaceId) -> Result<()> {
+    /// Replay the deletions of one space, and whether the broker signs how long its log is.
+    async fn synchronize_space_burns(&self, space: rtk_types::SpaceId) -> Result<Coverage> {
         let lock = {
             let mut locks = self
                 .endpoint
@@ -376,9 +487,10 @@ impl BrokerClient {
         };
         let _replay = lock.lock().await;
         self.endpoint
-            .run_changed(move |ctx| settle(ctx, space))
+            .run_changed(move |ctx| settle_overdue(ctx, space))
             .await?
             .map_err(SdkError::Outcome)?;
+        let mut coverage = Coverage::Whole;
         loop {
             let (query, waiting) = self
                 .endpoint
@@ -425,37 +537,54 @@ impl BrokerClient {
                     Ok((query, waiting))
                 })
                 .await?;
-            let frame = self
+            let op = match coverage {
+                Coverage::Whole => "burn.sync",
+                Coverage::Closed => rtk_broker::burn_feed::CLOSED,
+            };
+            let answer = self
                 .domain_request(
                     rtk_proto::caps::SIGNATURE_BINDING
                         .parse()
                         .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
-                    "burn.sync".into(),
+                    op.into(),
                     query.clone(),
                 )
-                .await?;
-            let page: rtk_proto::Signed<rtk_broker::burn_feed::Page> =
-                rtk_codec::from_slice_with_limits(
-                    &frame.body,
-                    rtk_codec::Limits {
-                        max_size: rtk_proto::MAX_FRAME_LEN,
-                        max_depth: 48,
-                        max_seq_len: 65536,
-                    },
-                )?;
+                .await;
+            let frame = match answer {
+                Err(error)
+                    if coverage == Coverage::Whole
+                        && error.outcome() == Outcome::BrokerRecordRegressed =>
+                {
+                    coverage = Coverage::Closed;
+                    continue;
+                }
+                answer => answer?,
+            };
+            let limits = rtk_codec::Limits {
+                max_size: rtk_proto::MAX_FRAME_LEN,
+                max_depth: 48,
+                max_seq_len: 65536,
+            };
+            let answer = match coverage {
+                Coverage::Whole => {
+                    Answer::Whole(rtk_codec::from_slice_with_limits(&frame.body, limits)?)
+                }
+                Coverage::Closed => {
+                    Answer::Closed(rtk_codec::from_slice_with_limits(&frame.body, limits)?)
+                }
+            };
             let (complete, loss) = self
                 .endpoint
                 .run_changed(move |ctx| {
                     let sequencer = crate::sequencer::key(ctx, space)?;
-                    let page = page.verify(&sequencer)?;
+                    let page = answer.read(&sequencer)?;
                     if page.query.space != query.space
                         || page.query.after != query.after
                         || page.query.nonce != query.nonce
                     {
                         return Err(Outcome::SignatureInvalid.into());
                     }
-                    let head = page.head.verify(&sequencer)?;
-                    ctx.inner.observe_clock(&sequencer, head.at);
+                    ctx.inner.observe_clock(&sequencer, page.at);
                     let mut feed: rtk_retention::feed::BurnFeed = ctx
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?
@@ -463,9 +592,9 @@ impl BrokerClient {
                     if feed.journal_head().position != query.after {
                         return Err(Outcome::CasConflict.into());
                     }
-                    for entry in &page.entries {
+                    for entry in page.entries {
                         let record = entry.verify(&sequencer)?;
-                        if record.head.position > head.journal.position {
+                        if record.head.position > page.journal.position {
                             return Err(Outcome::Malformed.into());
                         }
                         let proof = &record.proof;
@@ -474,7 +603,7 @@ impl BrokerClient {
                                 if !crate::facts::has_verified_tombstone(ctx.tx, tombstone)? =>
                             {
                                 // Nothing burned later than the broker says it is now.
-                                if tombstone.statement.time > head.at {
+                                if tombstone.statement.time > page.at {
                                     refuse(ctx, space, entry, tombstone.statement.seq)?;
                                     return Ok(Err(Outcome::PolicyDenied));
                                 }
@@ -531,7 +660,7 @@ impl BrokerClient {
                             crate::facts::record_burn_notice_only(ctx, notice)?;
                         }
                     }
-                    let complete = feed.journal_head().position == head.journal.position;
+                    let complete = feed.journal_head().position == page.journal.position;
                     let mut loss = None;
                     if complete {
                         if let Some((old, confirmed)) = ctx.tx.get::<(
@@ -550,12 +679,12 @@ impl BrokerClient {
                                 feed.restore_coverage(confirmed)?;
                             }
                         }
-                        match finish(ctx, &mut feed, &page.head) {
+                        match answer.finish(ctx, &mut feed, &sequencer) {
                             Ok(report) => loss = report,
                             Err(SdkError::Retention(rtk_retention::Error::Contradicted(
                                 reason,
                             ))) => {
-                                ctx.tx.put("burn-head-conflict", space.as_bytes(), page)?;
+                                answer.keep_as_evidence(ctx, space)?;
                                 crate::space::contradict_with(ctx, space, reason)?;
                                 return Ok(Err(Outcome::PolicyDenied));
                             }
@@ -587,9 +716,8 @@ impl BrokerClient {
                 }
             }
             if complete {
-                break;
+                return Ok(coverage);
             }
         }
-        Ok(())
     }
 }

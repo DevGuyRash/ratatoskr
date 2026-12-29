@@ -923,6 +923,38 @@ fn feed_resumes_after_its_cursor_and_preserves_the_confirmed_high_water_mark() {
     assert_contradicted(resumed.finish_sync(&signed(Seq(0)), &f.broker_public, day(1)));
 }
 
+/// §19: a broker that lost messages of a space says that its deletions are complete, and nothing
+/// about the length. That opens no gate, and moves no floor.
+#[test]
+fn the_head_of_a_closed_space_completes_the_deletions_and_opens_nothing() {
+    let f = Fixture::new([AtTime { at: day(1) }]);
+    let (t, first) = burn_entry(&f);
+    let mut feed = BurnFeed::new(space());
+    let closed = |hash, at| {
+        let head = ClosedFeedHead {
+            space: space(),
+            journal: FeedHead { position: 1, hash },
+            at,
+        };
+        Signed::sign(head, &f.broker).unwrap()
+    };
+    let head = closed(first.hash().0, day(1));
+    assert!(matches!(
+        feed.finish_closed(&head, &f.broker_public, day(1)),
+        Err(Error::Unverifiable(_))
+    ));
+    feed.apply(&first, Some(&t), false).unwrap();
+    assert_contradicted(feed.finish_closed(&closed([9; 32], day(1)), &f.broker_public, day(1)));
+    assert_contradicted(feed.finish_closed(
+        &closed(first.hash().0, time(0)),
+        &f.broker_public,
+        day(1),
+    ));
+    feed.finish_closed(&head, &f.broker_public, day(1)).unwrap();
+    assert!(!feed.catch_up_ready());
+    assert_eq!(feed.confirmed_head(), None);
+}
+
 #[test]
 fn trigger_decisions_check_the_actual_receipts_target_and_policy_generation() {
     let mut f = Fixture::new([AfterAck]);
