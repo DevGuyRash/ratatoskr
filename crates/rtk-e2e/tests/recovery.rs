@@ -103,8 +103,10 @@ async fn a_person_who_lost_every_device_recovers_with_the_code_they_wrote_down()
     let mut slip = Client::bare(&rtkd);
     slip.say(text(&request["handover"]));
     slip.next();
-    let wrong = if written.starts_with('A') { "B" } else { "A" };
-    slip.say(&format!("{wrong}{}", &written[1..]));
+    // This symbol holds only check bits. One slip in 256 elsewhere agrees with its check.
+    let (rest, last) = written.split_at(written.len() - 2);
+    let wrong = if last.starts_with('A') { "B" } else { "A" };
+    slip.say(&format!("{rest}{wrong}{}", &last[1..]));
     assert!(slip.refusal().contains("recovery code"));
 
     let (admission, next_code) = authorize(&rtkd, &new, &principal, &written).await;

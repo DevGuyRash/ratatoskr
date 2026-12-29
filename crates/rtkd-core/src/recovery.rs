@@ -159,7 +159,8 @@ pub fn written(code: &[u8; CODE_BYTES]) -> Zeroizing<String> {
     grouped
 }
 
-/// The code a person typed. A slip in one symbol is found here, before anything is signed.
+/// The code a person typed. A slip in it is found here in 255 of 256 cases, before anything is signed.
+/// Any other makes another code, and nothing that one signs is accepted.
 pub fn typed(text: &str) -> Result<Zeroizing<[u8; CODE_BYTES]>> {
     let wrong = || Error::malformed("recovery code: compare it with what you wrote down");
     // Base32 has no 0, 1 or 8: what looks like them is O, I or B.
