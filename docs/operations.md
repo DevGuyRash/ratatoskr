@@ -206,6 +206,8 @@ If a step says that a proposal has expired or is not valid yet, compare the cloc
 
 On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. So does a custodian on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
 
+If your organization marks destinations as production or able to mint authority, [install its policy on the custodian](#custody-policy-for-destinations-and-issuers) before creating a secret.
+
 A system update that removes the image of the running kernel, as Arch Linux does, stops veiled uses there: they answer only the error symbol `1`, or `capability-absent` once the custodian was restarted. Restarting the computer ends that.
 
 ### Forward calls for others
@@ -580,6 +582,24 @@ Cancel the request or its budget reservation. The endpoint blocks new dispatch a
 The supplied adapters send non-streaming Chat Completions and Messages. Neither operation has another stop command. [OpenAI cancellation](https://developers.openai.com/api/reference/resources/responses/methods/cancel) requires a background Response. [Anthropic cancellation](https://platform.claude.com/docs/en/api/messages/batches) applies to a message batch.
 
 For a cancelled request, `safety.get` reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
+
+## Custody policy for destinations and issuers
+
+The operator can put `custody-policy.json` in the custodian's own state directory, beside `custodian.db` for SQLite. Use that directory also with PostgreSQL. Keep the file out of the agent's control. Install it on each custodian that creates secrets for the organization and restart the service. An absent file adds no designations. A file that cannot be read or parsed stops startup.
+
+```json
+{
+  "production": ["https://deploy.example.org"],
+  "minting": ["https://keys.example.org"],
+  "minting_scopes": {"https://issuer.example.org": ["issue:keys", "create:principals"]}
+}
+```
+
+Use canonical HTTPS origins without a path or trailing slash. The issuer origin is that of the token endpoint. Scope names match whole, case-sensitive words in the issuer's scope string. These lists grant no network access.
+
+One production destination raises the entire secret to SC-1 unless the creator signs `acknowledged: same-host-custody` for SC-2. A minting destination or scope requires SC-1 and bound uses even with that acknowledgment. Set `creator_declares_minting` when the issuer can grant this authority. If a new minting scope only becomes known after exchange and the signed policy lacks the minting declaration, custody withholds the credential. Treat that exchange as unresolved and check issuance at the provider before trying again.
+
+On a handle, `kind: creator-declared` means custody could not corroborate the declared kind from the value's format. A corroborated format alone establishes neither the issuer's permissions nor hardware attestation. A refused operation can appear as `unknown-use` in the use ledger. A refusal before journaling carries no attempt ID or spend stamp.
 
 ## Paired exchange
 
