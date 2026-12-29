@@ -1301,12 +1301,19 @@ pub(crate) fn schedule(ctx: &Ctx<'_>, decision: &SignedControllerStatement) -> R
     ctx.tx.put(SCHEDULED, &decision.digest()?, decision)
 }
 
-fn queue_decision(
-    ctx: &mut Ctx<'_>,
-    decision: SignedControllerStatement,
-) -> Result<Option<OutboxId>> {
+fn queue_decision(ctx: &mut Ctx<'_>, key: &[u8]) -> Result<Option<OutboxId>> {
+    let decision = match ctx.tx.get::<SignedControllerStatement>(SCHEDULED, key) {
+        Ok(Some(decision)) => decision,
+        Ok(None) => return Ok(None),
+        Err(error) if crate::receive::permanent_fault(&error) => {
+            tracing::warn!(outcome=%error.outcome(), "unreadable derivative decision deferred");
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let digest = decision.digest()?;
-    if !ctx.tx.exists(SCHEDULED, &digest)? {
+    if digest.as_slice() != key {
+        tracing::warn!("misplaced derivative decision deferred");
         return Ok(None);
     }
     // Every device reads the principal's journal, but only a device
@@ -1510,13 +1517,11 @@ impl Endpoint {
     /// Publish decisions after their controller window ends (§12.9).
     pub async fn publish_derivative_decisions(&self) -> Result<bool> {
         let decisions = self
-            .run(|ctx| ctx.tx.scan::<SignedControllerStatement>(SCHEDULED, &[]))
+            .run(|ctx| ctx.tx.keys_after(SCHEDULED, &[], &[], usize::MAX))
             .await?;
         let mut sent = false;
-        for (_, decision) in decisions {
-            let result = self
-                .run_changed(move |ctx| queue_decision(ctx, decision))
-                .await;
+        for key in decisions {
+            let result = self.run_changed(move |ctx| queue_decision(ctx, &key)).await;
             match crate::receive::verdict(result)? {
                 Ok(id) => sent |= id.is_some(),
                 Err(outcome) => {
