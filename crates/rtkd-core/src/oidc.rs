@@ -269,6 +269,7 @@ struct Claims<'a> {
     aud: Audience<'a>,
     azp: Option<&'a str>,
     nonce: &'a str,
+    auth_time: u64,
     iat: u64,
     exp: u64,
     nbf: Option<u64>,
@@ -307,6 +308,8 @@ fn verify(
         _ => return Err(rejected()),
     };
     let seconds = now.as_millis() / 1000;
+    let latest = seconds.saturating_add(60);
+    let fresh = |time: u64| time <= latest && time.saturating_add(60) >= issued.as_millis() / 1000;
     if claims.iss != provider.issuer
         || audience != provider.client_id
         || claims.azp.is_some_and(|party| party != provider.client_id)
@@ -317,8 +320,8 @@ fn verify(
         || claims.exp <= seconds
         || claims.exp <= claims.iat
         || claims.nbf.is_some_and(|start| start > seconds)
-        || claims.iat > seconds.saturating_add(60)
-        || claims.iat.saturating_add(60) < issued.as_millis() / 1000
+        || !fresh(claims.iat)
+        || !fresh(claims.auth_time)
     {
         return Err(rejected());
     }

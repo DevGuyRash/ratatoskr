@@ -48,6 +48,8 @@ async fn authorize(
         ("client_id", provider.client_id.as_str()),
         ("redirect_uri", &redirect),
         ("scope", "openid"),
+        ("prompt", "login"),
+        ("max_age", "0"),
         ("response_type", "code"),
         ("nonce", nonce),
         ("state", &state),
