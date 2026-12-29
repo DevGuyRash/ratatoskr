@@ -1483,9 +1483,9 @@
   },
   "space.recovery": {
     "outcomes": "9359bf56154fdaf6e2d007d66cb9815d525a4b79a9efba94ab7621c2905a97d1",
-    "request": "0560b6569f6e796cfe37937731144b4e979267c4a25ba9dd537063a91990d5d8",
-    "response": "c200f37841c7a68b817b4a13031277137b4f7dbdbd06b6d819be0f87c7ce393d",
-    "schema": "cli.json.space.recovery/2"
+    "request": "23d35ffc42a19672edc190a1494869c60cd241f871cd34c9e92f9551d6dd5e77",
+    "response": "4c12ce3c489332ff97d042b73dcc9755850073718d7deadc0cabb409a86e98b5",
+    "schema": "cli.json.space.recovery/3"
   },
   "space.remove": {
     "outcomes": "d82725ac15bd420066b3b05902b471b55711b5fe4636f04eca9d03f3bd9c334f",

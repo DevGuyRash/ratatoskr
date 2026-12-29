@@ -13,6 +13,7 @@ use rtk_types::{DeviceId, Generation, MessageRef, PrincipalId, SecretHandleId, S
 use serde::{Deserialize, Serialize};
 
 pub(crate) const CONTROL: &str = "rtk.secret.use-ledger/1";
+const REVOKED: &str = "revoked-custodian";
 const HOLDERS: &str = "counted-secret-holders";
 const WAITING: &str = "unverified-secret-spend";
 const SPENT: &str = "verified-secret-spend";
@@ -113,12 +114,29 @@ pub(crate) struct Conflict {
 impl Conflict {
     pub(crate) fn kind(&self) -> &'static str {
         if matches!(
-            self.first.record.statement.stamp,
-            Some(SpendStamp::Partitioned { .. })
+            self.response(),
+            crate::ForkResponse::CustodianRevoked { .. }
         ) {
             "duplicate-use-ordinal"
         } else {
             "overlapping-winning-reservations"
+        }
+    }
+
+    pub(crate) fn response(&self) -> crate::ForkResponse {
+        let creator = self.creator;
+        let handle = self.first.record.statement.handle;
+        if matches!(
+            self.first.record.statement.stamp,
+            Some(SpendStamp::Partitioned { .. })
+        ) {
+            crate::ForkResponse::CustodianRevoked {
+                creator,
+                handle,
+                custodian: rtk_crypto::X25519Public::from_bytes(self.first.custodian.0),
+            }
+        } else {
+            crate::ForkResponse::ConflictingReservations { creator, handle }
         }
     }
 
@@ -128,6 +146,32 @@ impl Conflict {
             self,
         )?)
     }
+}
+
+/// A signature convicts its signer everywhere. Scope the encryption key to
+/// its journal owner, since another principal could name a public key it copied.
+fn key_of(principal: PrincipalId, key: CustodianId) -> Vec<u8> {
+    [principal.as_bytes().as_slice(), &key.0].concat()
+}
+
+pub(crate) fn revoked(
+    tx: &Tx<'_>,
+    principal: PrincipalId,
+    key: rtk_crypto::X25519Public,
+    signer: VerifyingKey,
+) -> Result<bool> {
+    Ok(tx.exists(REVOKED, &signer.to_bytes())?
+        || tx.exists(REVOKED, &key_of(principal, key.into()))?)
+}
+
+pub(crate) fn require_key(ctx: &Ctx<'_>, key: rtk_crypto::X25519Public) -> Result<()> {
+    if ctx
+        .tx
+        .exists(REVOKED, &key_of(ctx.principal()?, key.into()))?
+    {
+        return Err(rtk_types::Outcome::PolicyDenied.into());
+    }
+    Ok(())
 }
 
 pub(crate) fn conflict(tx: &Tx<'_>, space: SpaceId) -> Result<Option<Conflict>> {
@@ -296,6 +340,18 @@ fn compare(
                 first,
                 second,
             };
+            if let crate::ForkResponse::CustodianRevoked { .. } = proof.response() {
+                for debit in [&proof.first, &proof.second] {
+                    let scope = debit
+                        .record
+                        .statement
+                        .scope
+                        .ok_or_else(|| crate::store::corrupt("spend scope"))?;
+                    ctx.tx.put(REVOKED, &debit.signer.to_bytes(), &space)?;
+                    ctx.tx
+                        .put(REVOKED, &key_of(scope.principal, debit.custodian), &space)?;
+                }
+            }
             if !ctx.tx.exists(CONFLICT, space.as_bytes())? {
                 ctx.tx.put(CONFLICT, space.as_bytes(), &proof)?;
                 crate::space::contradict_with(ctx, space, proof.kind())?;

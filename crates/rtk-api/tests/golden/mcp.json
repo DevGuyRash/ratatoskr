@@ -33317,7 +33317,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.recovery/2:request",
+      "$id": "urn:ratatoskr:cli.json.space.recovery/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

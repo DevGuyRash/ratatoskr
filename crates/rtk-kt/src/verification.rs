@@ -311,6 +311,17 @@ pub fn gate_send(
 /// succession driver. This plan never attributes an MLS or KT divergence to a broker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForkResponse {
+    /// A single custodian signed two debits for one ordinal (§7.7).
+    CustodianRevoked {
+        creator: PrincipalId,
+        handle: rtk_types::SecretHandleId,
+        custodian: rtk_crypto::X25519Public,
+    },
+    /// Winning reservations overlap without a broker-signed fork proof.
+    ConflictingReservations {
+        creator: PrincipalId,
+        handle: rtk_types::SecretHandleId,
+    },
     /// Reinitialize without this principal; the driver must agree on a checkpoint no later
     /// than this pre-fork limit before carrying state forward (E-7.7-9/11).
     MemberReinitialize {

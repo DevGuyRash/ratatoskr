@@ -58,6 +58,13 @@ pub enum ForkFault {
         #[schemars(with = "Via<Seq>")]
         last_before: Seq,
     },
+    /// A custodian signed two uses of one slice ordinal.
+    Custodian {
+        #[schemars(with = "Via<PrincipalId>")]
+        creator: PrincipalId,
+        #[schemars(with = "Via<SecretHandleId>")]
+        handle: SecretHandleId,
+    },
     /// The evidence does not say.
     Unattributed,
 }

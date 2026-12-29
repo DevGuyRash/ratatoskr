@@ -9303,6 +9303,27 @@
             "type": "object"
           },
           {
+            "description": "A custodian signed two uses of one slice ordinal.",
+            "properties": {
+              "creator": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "handle": {
+                "$ref": "#/components/schemas/SecretHandleId"
+              },
+              "party": {
+                "const": "custodian",
+                "type": "string"
+              }
+            },
+            "required": [
+              "party",
+              "creator",
+              "handle"
+            ],
+            "type": "object"
+          },
+          {
             "description": "The evidence does not say.",
             "properties": {
               "party": {
@@ -74315,7 +74336,7 @@
                           }
                         },
                         "schema": {
-                          "const": "cli.json.space.recovery/2"
+                          "const": "cli.json.space.recovery/3"
                         }
                       }
                     }
@@ -74340,7 +74361,7 @@
         },
         "summary": "Show what stops work in a space, whose evidence says so, and how its members can go on.",
         "x-rtk-build-refusal": null,
-        "x-rtk-json-capability": "cli.json.space.recovery/2",
+        "x-rtk-json-capability": "cli.json.space.recovery/3",
         "x-rtk-outcome-families": [
           "bound-violated",
           "capability-absent",

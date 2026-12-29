@@ -92,6 +92,11 @@ async fn status(
         space,
         contradiction: trouble.contradiction.map(|(fork, acknowledged_at)| {
             let behind = fork.kind == "missing-control";
+            let details = match &fork.response {
+                Some(rtk_sdk::ForkResponse::CustodianRevoked {custodian,..}) => format!(" Revoked key {}.",data_encoding::HEXLOWER.encode(&custodian.to_bytes())),
+                Some(rtk_sdk::ForkResponse::ConflictingReservations {creator,handle}) => format!(" Creator {creator}, secret {handle}."),
+                _ => String::new(),
+            };
             let (fault, mut guidance) = respond(fork.response);
             if behind && matches!(fault, ForkFault::Unattributed) {
                 guidance = if only_inviter { BEHIND_ALONE } else { BEHIND };
@@ -101,7 +106,7 @@ async fn status(
                 evidence_digest: data_encoding::HEXLOWER.encode(&fork.evidence),
                 fault,
                 disputed_with: trouble.disputed_with.iter().copied().collect(),
-                guidance: guidance.into(),
+                guidance: format!("{guidance}{details}"),
                 acknowledged_at,
             }
         }),
@@ -165,6 +170,16 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str)
             },
             "PRD §7.7, §18.4: the broker signed two different items for one position. The space needs a new sequencer, appointed by its administrators, before its members can go on; a new space on this broker would rest on the same broker.",
         ),
+        Some(rtk_sdk::ForkResponse::CustodianRevoked {
+            creator, handle, ..
+        }) => (
+            ForkFault::Custodian { creator, handle },
+            "This device revoked the custodian key that signed two uses of the same ordinal. The creator must rotate the credential at its source before sharing a replacement. Install a fresh custodian. To continue, agree on members over another channel and name them in `rtk space recover` with step `propose`.",
+        ),
+        Some(rtk_sdk::ForkResponse::ConflictingReservations { .. }) => (
+            ForkFault::Unattributed,
+            "Two winning reservations overlap. Compare sequencing evidence over another channel before choosing who goes on. The creator should rotate the credential at its source. Name the members in `rtk space recover` with step `propose`.",
+        ),
         None => (
             ForkFault::Unattributed,
             "PRD §7.7: the evidence does not show who conflicted, so who goes on is your decision. `disputed_with` lists whose statement or change this device disagreed with; that proves nothing against them. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
@@ -212,7 +227,7 @@ async fn recover(
                     "PRD §7.7: this space is not stopped here; `rtk space create` starts another one",
                 )
             } else if members.is_none()
-                && let (ForkFault::Unattributed, guidance) =
+                && let (ForkFault::Unattributed | ForkFault::Custodian { .. }, guidance) =
                     respond(endpoint.fork_response(space).await.ok())
             {
                 Some(guidance)

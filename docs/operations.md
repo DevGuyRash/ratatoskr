@@ -370,6 +370,8 @@ rtk confirm PROPOSAL                                                         # s
 
 Run `rtk space recovery SPACE` on the device that stopped. A duplicate use ordinal means one custodian signed two debits for the same place in its slice. Overlapping winning reservations mean two claims on a shared count. The creator and recipients compare signed use records, including late deliveries. A repeated message spends nothing extra. A new generation has its own count. The device keeps both conflicting records and stops sending and running automation in the space.
 
+For a duplicate ordinal, recovery identifies the custodian key this device revoked, the creator and the handle. Replace that custodian with fresh keys. The creator must rotate the credential at its source, such as the service that issued it, before sharing a replacement. Revoking the key cannot take back a value a custodian already held. For competing reservations, compare the members’ sequencing evidence independently. Two custodians claiming the same slot alone cannot prove which party caused it. Agree on who continues, then use `rtk space recover` with step `propose` and list the members.
+
 ### Get both journals back from a partner
 
 Before taking over, stop the old server permanently. If only the bucket was lost, preserve the intact server and take a regular backup of it while stopped. Restore that backup as a copy in a fresh directory. Keep the original offline. If a previous resume already filled the stores and took a generation, retry plain `resume --original-is-gone` without a partner option.

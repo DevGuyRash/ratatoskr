@@ -144,6 +144,18 @@ async fn a_duplicate_ordinal_revokes_the_key_and_tells_the_creator_to_rotate() {
         certify().await.unwrap_err().outcome(),
         Outcome::PolicyDenied
     );
+    assert_eq!(
+        endpoint
+            .secret_gate_state(space, "secret:use".into())
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    assert!(
+        matches!(endpoint.fork_response(space).await.unwrap(),rtk_sdk::ForkResponse::CustodianRevoked {creator,handle:affected,custodian} if creator==principal && affected==handle && custodian==key)
+    );
     api.close().await;
     runtime.shutdown().await;
     server.shutdown().await;

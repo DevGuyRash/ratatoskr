@@ -280,7 +280,7 @@ pub(crate) fn fork(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<Fork>> {
     if let Some(conflict) = crate::secret_audit::conflict(ctx.tx, space)? {
         return Ok(Some(Fork {
             kind: conflict.kind().into(),
-            response: None,
+            response: Some(conflict.response()),
             evidence: conflict.digest()?,
         }));
     }
