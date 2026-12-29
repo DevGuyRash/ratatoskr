@@ -205,8 +205,9 @@ where
         .await?;
         held(&journals.primary, source).await?.ok_or_else(fenced)?
     };
-    if start(journals, &leases, keys, None, clock, audit, blobs).await?
-        != Some(cut.plan.destination)
+    let (destination, archive) = start(journals, &leases, keys, None, clock, audit, blobs).await?;
+    if destination != Some(cut.plan.destination)
+        || archive.is_none_or(|a| a.space != source || a.through != cut.plan.statement.anchor.seq)
     {
         return Err(fenced());
     }
@@ -412,8 +413,8 @@ pub(crate) async fn admit<T: SequencedTxn>(
     Ok(true)
 }
 
-/// PRD §§10.2–10.3, 18.4. There is no session or general actor for the
-/// retired space. Only a positive observation by its original executor
+/// PRD §§10.2–10.3, 18.4. The archive actor cannot settle work.
+/// Only a positive observation by its original executor
 /// with continuing reconciliation rights can append a resolution here.
 pub(crate) async fn settle<P, J>(
     shared: &std::sync::Arc<crate::context::Shared<P, J>>,
