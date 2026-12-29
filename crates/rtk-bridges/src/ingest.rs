@@ -606,6 +606,44 @@ pub struct Ingest {
     pub signer: Arc<SigningKey>,
 }
 impl Ingest {
+    /// Both SDK handoffs enforce the choice made by the bridge. Supplying a
+    /// registration directly must not be enough to select a private pair.
+    async fn addressed_message(
+        &self,
+        registration: &crate::registration::Registration,
+        event: &VerifiedEvent,
+        namespace: &str,
+    ) -> Result<InboundMessage> {
+        if self
+            .store
+            .is_own_post(event.platform, namespace, &event.post)
+            .await?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let mut message = event.message()?;
+        if event.platform != registration.config().platform
+            || namespace != registration.config().namespace
+            || !message.addressed_to(registration.config())
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        if registration.is_pair().await? {
+            let route = self
+                .store
+                .get(crate::routing::route_key(&message, event)?)
+                .await?;
+            if !matches!(route, Some(crate::routing::Route::Deliver(id)) if id == self.registration)
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+            if let Some((_, body)) = crate::routing::selector(&message.text) {
+                message.text = body.to_owned();
+            }
+        }
+        Ok(message)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn accept_with_attachments<B: rtk_sdk::BlobTransport, F: AttachmentSource>(
         &self,
@@ -622,25 +660,9 @@ impl Ingest {
                 .await?
                 .for_endpoint(endpoint);
         let _admit = registration.admit_ingest(now).await?;
-        if self
-            .store
-            .is_own_post(event.platform, namespace, &event.post)
-            .await?
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        let mut message = event.message()?;
-        if event.platform != registration.config().platform
-            || namespace != registration.config().namespace
-            || !message.addressed_to(registration.config())
-        {
-            return Err(Outcome::TargetMismatch.into());
-        }
-        if registration.is_pair().await?
-            && let Some((_, body)) = crate::routing::selector(&message.text)
-        {
-            message.text = body.to_owned();
-        }
+        let mut message = self
+            .addressed_message(&registration, &event, namespace)
+            .await?;
         let at = self
             .store
             .receive_time(
@@ -766,20 +788,9 @@ impl Ingest {
                 .await?
                 .for_endpoint(endpoint);
         let _admit = registration.admit_ingest(now).await?;
-        if self
-            .store
-            .is_own_post(event.platform, namespace, &event.post)
-            .await?
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        let mut message = event.message()?;
-        if event.platform != registration.config().platform
-            || namespace != registration.config().namespace
-            || !message.addressed_to(registration.config())
-        {
-            return Err(Outcome::TargetMismatch.into());
-        }
+        let mut message = self
+            .addressed_message(&registration, &event, namespace)
+            .await?;
         if message.account.platform == Platform::Slack {
             message.mentions = self
                 .identities

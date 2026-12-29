@@ -211,6 +211,22 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
             .await
             .unwrap()
     );
+    // An unknown root never defaults to the reader.
+    let unknown = s
+        .slack_delivery(
+            "lost-root",
+            serde_json::json!({
+                "user":"U-dan", "channel_type":"im", "channel":"D-42", "ts":"new-ts",
+                "thread_ts":"not-seen", "text":"unplaced"
+            }),
+        )
+        .await;
+    assert!(matches!(
+        s.bridge
+            .ingest_event(&reader, Inbound::Event(unknown), &NoFiles, &*s.m)
+            .await,
+        Err(rtk_bridges::Error(Outcome::TargetMismatch))
+    ));
     for (id, expected) in [(pair_registration.config().id, true), (second, false)] {
         assert_eq!(
             s.member
@@ -251,6 +267,19 @@ async fn two_pairs_for_one_platform_account_refuse_an_unqualified_reply() {
         );
     }
     assert_ne!(readers[1].config().space, readers[2].config().space);
+    // Choosing a registration at the SDK handoff cannot bypass the refusal.
+    let event = s
+        .slack_event("unrouted", "U-dan", "U-dan", "ts-unrouted", "private reply")
+        .await;
+    let taken = s
+        .bridge
+        .ingest(readers[1].config().id)
+        .accept(&s.member.endpoint, event, "team", s.world.pki.now())
+        .await;
+    assert!(matches!(
+        taken,
+        Err(rtk_bridges::Error(Outcome::TargetMismatch))
+    ));
     for (index, reader) in readers.iter().enumerate() {
         let id = format!("ambiguous-{index}");
         let event = s

@@ -19,6 +19,14 @@ pub(crate) enum Route {
     Prompt(RegistrationId),
 }
 
+pub(crate) fn route_key(message: &InboundMessage, event: &VerifiedEvent) -> Result<Vec<u8>> {
+    key("event-route", &(&message.account, event.event_id()))
+}
+
+pub(crate) fn post_key(id: RegistrationId, post: &str) -> Result<Vec<u8>> {
+    key("reply-post", &(id, post))
+}
+
 pub(crate) fn selector(text: &str) -> Option<(&str, &str)> {
     let rest = text.strip_prefix("to ")?.trim_start();
     let (name, body) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -50,7 +58,14 @@ impl<T> Bridge<T> {
         message: &InboundMessage,
         serving: Option<Vec<Registration>>,
     ) -> Result<Route> {
-        let slot = key("event-route", &(&message.account, event.event_id()))?;
+        if self
+            .store
+            .is_own_post(event.platform(), &message.account.workspace, event.post())
+            .await?
+        {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let slot = route_key(message, event)?;
         if let Some(route) = self.store.get(slot.clone()).await? {
             return Ok(route);
         }
@@ -115,7 +130,7 @@ impl<T> Bridge<T> {
             for post in &parents {
                 if !self
                     .store
-                    .get::<bool>(key("reply-post", &(config.id, post))?)
+                    .get::<bool>(post_key(config.id, post)?)
                     .await?
                     .unwrap_or(false)
                 {

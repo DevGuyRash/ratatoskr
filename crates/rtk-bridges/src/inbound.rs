@@ -155,48 +155,50 @@ impl<T> Bridge<T> {
         T: crate::outbound::PlatformTransport,
     {
         let chosen;
-        let registration = if let Inbound::Event(event) = &inbound {
-            let message = event.message()?;
-            if message
-                .operation
-                .as_ref()
-                .is_some_and(|op| op.name == crate::start::START)
-            {
-                self.since_adoption(registration, event).await?;
-                return self.accept_start(registration, event, message).await;
-            }
-            let route = self.route(event, &message, None).await?;
-            let id = match route {
-                Route::Deliver(id) | Route::Prompt(id) => id,
-            };
-            let destination = if id == registration.config().id {
-                registration
-            } else {
-                chosen = self.registration(id).await?;
-                self.sync(&chosen).await?;
-                if !self.ready(id).await? {
-                    return Err(Outcome::CapabilityAbsent.into());
+        let registration = match &inbound {
+            #[cfg(feature = "email")]
+            Inbound::Mail(_) => registration,
+            Inbound::Event(event) => {
+                let message = event.message()?;
+                if message
+                    .operation
+                    .as_ref()
+                    .is_some_and(|op| op.name == crate::start::START)
+                {
+                    self.since_adoption(registration, event).await?;
+                    return self.accept_start(registration, event, message).await;
                 }
-                &chosen
-            };
-            self.since_adoption(destination, event).await?;
-            if matches!(route, Route::Prompt(_)) {
-                let about = crate::dialogue::statement_about(
-                    destination.config().space,
-                    &("choose", &message.account, event.event_id()),
-                )?;
-                self.deliver_direct(
-                    destination,
-                    about,
-                    &message.account.user,
-                    Some(CHOOSE.into()),
-                )
-                .await?;
-                return Err(Outcome::TargetMismatch.into());
+                let route = self.route(event, &message, None).await?;
+                let id = match route {
+                    Route::Deliver(id) | Route::Prompt(id) => id,
+                };
+                let destination = if id == registration.config().id {
+                    registration
+                } else {
+                    chosen = self.registration(id).await?;
+                    self.sync(&chosen).await?;
+                    if !self.ready(id).await? {
+                        return Err(Outcome::CapabilityAbsent.into());
+                    }
+                    &chosen
+                };
+                self.since_adoption(destination, event).await?;
+                if matches!(route, Route::Prompt(_)) {
+                    let about = crate::dialogue::statement_about(
+                        destination.config().space,
+                        &("choose", &message.account, event.event_id()),
+                    )?;
+                    self.deliver_direct(
+                        destination,
+                        about,
+                        &message.account.user,
+                        Some(CHOOSE.into()),
+                    )
+                    .await?;
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                destination
             }
-            destination
-        } else {
-            registration
         };
         let config = registration.config();
         let now = self.clock.now();
@@ -231,7 +233,7 @@ impl<T> Bridge<T> {
                     )
                     .await?;
                 self.store
-                    .put(crate::store::key("reply-post", &(config.id, post))?, true)
+                    .put(crate::routing::post_key(config.id, &post)?, true)
                     .await?;
                 (outbox, replay, typed)
             }
