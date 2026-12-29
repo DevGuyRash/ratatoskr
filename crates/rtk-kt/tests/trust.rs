@@ -1519,6 +1519,7 @@ fn view(seed: u8, epoch: u64, position: u64, authenticator: u8) -> ComparisonArt
     ComparisonArtifacts {
         checkpoint: rtk_proto::Signed::sign(
             rtk_proto::Checkpoint {
+                readmission: None,
                 space: rtk_types::SpaceId::from_bytes([1; 16]),
                 position: rtk_types::Seq(position),
                 chain_heads: vec![],
@@ -1543,6 +1544,7 @@ fn authenticated_comparisons_are_epoch_aligned_sticky_and_attributed_only_by_evi
             &device(10),
             b,
             &device(11),
+            &signer(60, KeyClass::Broker).verifying_key(),
             &witness_policy(),
             &log_key().public_key(),
             "release.test/log",
@@ -1624,6 +1626,68 @@ fn authenticated_comparisons_are_epoch_aligned_sticky_and_attributed_only_by_evi
 }
 
 #[test]
+fn a_disputed_return_needs_the_sequencers_evidence_for_this_device_space_and_time() {
+    use rtk_proto::{DeliveryAnnotation, Signed};
+    use rtk_types::{Generation, HeaderDigest, Seq, SpaceId, WakeLevel};
+    let broker = signer(60, KeyClass::Broker);
+    let annotation = DeliveryAnnotation {
+        readmitted: None,
+        space: SpaceId::from_bytes([1; 16]),
+        seq: Seq(5),
+        generation: Generation(3),
+        delivered_at: now(),
+        wake_granted: WakeLevel::None,
+        header_digest: HeaderDigest::from_bytes([1; 32]),
+        epoch: 1,
+        franking_tag: rtk_crypto::FrankingTag([0; 32]),
+    };
+    // A device cannot obtain a dispute by naming a different device's return,
+    // a different space, a later admission or a different sequencer.
+    let member = device(10);
+    let first = view(10, 2, 5, 1);
+    let check = |receipt| {
+        let mut second = view(10, 2, 5, 2);
+        second.checkpoint.statement.readmission = Some(Box::new(receipt));
+        second.checkpoint =
+            Signed::sign(second.checkpoint.statement, &signer(10, KeyClass::Device)).unwrap();
+        compare_views(
+            &VerificationState::Unchecked,
+            &first,
+            &member,
+            &second,
+            &member,
+            &broker.verifying_key(),
+            &witness_policy(),
+            &log_key().public_key(),
+            "release.test/log",
+            now(),
+            DurationMs::from_hours(1),
+        )
+    };
+    let admitted = DeliveryAnnotation {
+        readmitted: Some(member.device),
+        ..annotation
+    };
+    let valid = Signed::sign(admitted.clone(), &broker).unwrap();
+    let VerificationState::Contradicted { evidence } = check(valid).unwrap() else {
+        panic!("conflict across admissions");
+    };
+    assert_eq!(evidence.attributed_party(), None);
+    for change in 0..5 {
+        let mut wrong = admitted.clone();
+        match change {
+            0 => wrong.readmitted = None,
+            1 => wrong.readmitted = Some(device(11).device),
+            2 => wrong.space = SpaceId::from_bytes([2; 16]),
+            3 => wrong.seq = Seq(6),
+            _ => wrong.epoch = 2,
+        }
+        assert!(check(Signed::sign(wrong, &broker).unwrap()).is_err());
+    }
+    assert!(check(Signed::sign(admitted, &signer(61, KeyClass::Broker)).unwrap()).is_err());
+}
+
+#[test]
 fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     use rtk_proto::{
         CeremonyChannel, CeremonyClass, CeremonyConfirmation, CeremonyDecision, DeliveryAnnotation,
@@ -1632,6 +1696,7 @@ fn broker_evidence_binds_generation_signature_and_the_ceremony_decision() {
     use rtk_types::{Generation, HeaderDigest, ProposalId, Seq, SpaceId, WakeLevel};
     let broker = signer(60, KeyClass::Broker);
     let annotation = DeliveryAnnotation {
+        readmitted: None,
         space: SpaceId::from_bytes([1; 16]),
         seq: Seq(5),
         generation: Generation(3),
@@ -1761,6 +1826,7 @@ fn same_device_checkpoint_equivocation_identifies_the_member_and_requires_ceremo
             &member,
             right,
             right_device,
+            &signer(60, KeyClass::Broker).verifying_key(),
             &witness_policy(),
             &log_key().public_key(),
             "release.test/log",
