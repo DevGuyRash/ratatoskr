@@ -108,6 +108,7 @@ mod raft;
 mod raft_store;
 pub mod read_claim;
 pub mod registration;
+pub mod report_tag;
 mod reports;
 mod router;
 mod server;

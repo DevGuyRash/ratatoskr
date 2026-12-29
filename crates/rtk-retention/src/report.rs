@@ -171,8 +171,18 @@ pub fn verify_report(
     broker_franking_key: &BrokerFrankingKey,
 ) -> Result<VerifiedReport, Error> {
     let verified = verify_signed_report(report, devices, broker_signing_key)?;
-    let h = &report.header.statement;
-    let a = &report.annotation.statement;
+    check_tag(&report.header, &report.annotation, broker_franking_key)?;
+    Ok(verified)
+}
+
+/// Recompute the MAC after authenticating the signed header and annotation.
+pub fn check_tag(
+    header: &SignedHeader,
+    annotation: &SignedAnnotation,
+    broker_franking_key: &BrokerFrankingKey,
+) -> Result<(), Error> {
+    let h = &header.statement;
+    let a = &annotation.statement;
     rtk_crypto::verify_broker_tag(
         broker_franking_key,
         &h.content_commitment,
@@ -184,7 +194,7 @@ pub fn verify_report(
         },
         &a.franking_tag,
     )?;
-    Ok(verified)
+    Ok(())
 }
 
 /// The checks of a moderator without the franking key (§9.4). The tag is a MAC only the broker can

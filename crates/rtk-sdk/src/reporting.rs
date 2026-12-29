@@ -180,7 +180,7 @@ fn label_line(policy: &crate::SpacePolicy) -> String {
         Reporting::To(recipient) => &recipient.statement,
     };
     format!(
-        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext, keeps a report for {} hours (longer only where the space has to) and stops receiving at {} (milliseconds since the epoch). Declared onward disclosure policy: {:?}.{}",
+        "Reporting: {}. Members can report messages to {} (device {}), who receives their plaintext, keeps a report for {} hours (longer only where the space has to) and stops receiving at {} (milliseconds since the epoch). The sequencer learns which messages the moderator checks. Declared onward disclosure policy: {:?}.{}",
         reporting_label(ReportingMode::Enabled),
         r.principal,
         r.device,
@@ -585,9 +585,13 @@ fn open(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<FrankedReport> {
     }
     Ok(report)
 }
-/// Open one packet and verify it by itself: who sent the message, that the broker accepted it, and
-/// that this is what it said.
-pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<VerifiedMessage> {
+const TAG_CHECK: &str = "report-tag-check";
+
+/// Check locally before asking the sequencer about any delivery metadata.
+fn authenticated(
+    ctx: &Ctx<'_>,
+    packet: &EncryptedReport,
+) -> Result<(FrankedReport, PrincipalId, [u8; 32])> {
     let report = open(ctx, packet)?;
     let header = report.header();
     let device = header.statement.sender_device;
@@ -605,6 +609,23 @@ pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<Verified
     .into();
     let sequencer = crate::sequencer::key(ctx, header.statement.space)?;
     rtk_retention::report::verify_signed_report(&report, &roster, &sequencer)?;
+    let digest = rtk_crypto::sha256(&rtk_codec::to_vec(report.annotation())?);
+    Ok((report, sender, digest))
+}
+
+/// Only show verified content with a signed check of this exact annotation, including its MAC.
+pub(crate) fn verify(ctx: &Ctx<'_>, packet: &EncryptedReport) -> Result<VerifiedMessage> {
+    let (report, sender, digest) = authenticated(ctx, packet)?;
+    let check = ctx
+        .tx
+        .get::<Signed<rtk_broker::report_tag::Check>>(TAG_CHECK, &digest)?
+        .ok_or(Outcome::PolicyInputStale)?;
+    let checked = check.verify(&crate::sequencer::key(ctx, packet.source.space)?)?;
+    if checked.annotation_digest != digest || !checked.valid {
+        return Err(Outcome::SignatureInvalid.into());
+    }
+    let header = report.header();
+    let device = header.statement.sender_device;
     let statement = &report.annotation().statement;
     // A report carries the bytes its sender committed to. A message's plaintext has them behind
     // their length.
@@ -840,8 +861,7 @@ impl Endpoint {
         });
         Ok(entries)
     }
-    /// Read a report sent to this device: every message in it opened and verified on its own.
-    pub async fn read_report(&self, report: MessageRef) -> Result<ReceivedReport> {
+    async fn report_bundle(&self, report: MessageRef) -> Result<(HistoryEntry, ReportBundle)> {
         let entry = self
             .history_entry(report)
             .await?
@@ -853,6 +873,12 @@ impl Endpoint {
         if bundle.packets().count() > MAX_REPORTED {
             return Err(Outcome::Malformed.into());
         }
+        Ok((entry, bundle))
+    }
+
+    /// Offline read. Until BrokerClient::read_report checks an annotation, its item remains unverified.
+    pub async fn read_report(&self, report: MessageRef) -> Result<ReceivedReport> {
+        let (entry, bundle) = self.report_bundle(report).await?;
         self.run_changed(move |ctx| {
             let reason = bundle.reason(ctx, entry.message.space)?;
             let mut items = Vec::new();
@@ -884,6 +910,67 @@ impl Endpoint {
             })
         })
         .await
+    }
+}
+
+impl crate::BrokerClient {
+    /// Explicit moderator read (§9.4). The sequencer learns the selected delivery metadata.
+    /// Its signed MAC checks also serve passive and subsequent offline views.
+    pub async fn read_report(&self, report: MessageRef) -> Result<ReceivedReport> {
+        use rtk_broker::report_tag::{CHECK, Check, Query};
+        let (_, bundle) = self.endpoint.report_bundle(report).await?;
+        let queries = self
+            .endpoint
+            .run(move |ctx| {
+                bundle.reason(ctx, report.space)?;
+                let mut queries = Vec::new();
+                for packet in bundle.packets() {
+                    if packet.source.space != report.space {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    let Ok((opened, _, digest)) =
+                        crate::receive::verdict(authenticated(ctx, packet))?
+                    else {
+                        continue;
+                    };
+                    if !ctx.tx.exists(TAG_CHECK, &digest)? {
+                        queries.push((
+                            digest,
+                            Query {
+                                header: opened.header().clone(),
+                                annotation: opened.annotation().clone(),
+                            },
+                        ));
+                    }
+                }
+                Ok(queries)
+            })
+            .await?;
+        for (digest, query) in queries {
+            let answer = self
+                .domain_request(
+                    rtk_proto::caps::SIGNATURE_BINDING
+                        .parse()
+                        .map_err(|_| SdkError::Invalid("capability"))?,
+                    CHECK.into(),
+                    query,
+                )
+                .await?;
+            let check: Signed<Check> = rtk_codec::from_slice(&answer.body)?;
+            self.endpoint
+                .run(move |ctx| {
+                    if check
+                        .verify(&crate::sequencer::key(ctx, report.space)?)?
+                        .annotation_digest
+                        != digest
+                    {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    ctx.tx.put(TAG_CHECK, &digest, &check)
+                })
+                .await?;
+        }
+        self.endpoint.read_report(report).await
     }
 }
 

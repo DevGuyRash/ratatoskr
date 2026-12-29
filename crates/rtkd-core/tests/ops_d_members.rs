@@ -142,9 +142,16 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     assert!(context.is_empty());
     // A passive read must not claim a MAC check, or tell the broker what was reported.
     let pending = team.bob.endpoint.message_view(sent.message).await.unwrap();
-    assert!(matches!(pending.content, Some(MessageContent::Report { reported })
-        if reported == [ReportedMessage::Unverified { source, outcome: Outcome::PolicyInputStale }]));
-    let checked = completed(b.call::<ops::ReportRead>(&MessageRequest { message: sent.message }).await);
+    assert!(
+        matches!(pending.content, Some(MessageContent::Report { reported })
+        if reported == [ReportedMessage::Unverified { source, outcome: Outcome::PolicyInputStale }])
+    );
+    let checked = completed(
+        b.call::<ops::ReportRead>(&MessageRequest {
+            message: sent.message,
+        })
+        .await,
+    );
     assert!(checked.messages[0].verified);
     let read = team.bob.endpoint.read_report(sent.message).await.unwrap();
     assert_eq!(read.reason, request.reason);
@@ -304,7 +311,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         let retry = completed(a.call::<ops::Report>(&late).await);
         assert_eq!(sent.message, retry.message);
         team.settle().await;
-        let read = team.bob.endpoint.read_report(sent.message).await.unwrap();
+        let read = team.b.read_report(sent.message).await.unwrap();
         assert_eq!(read.reason, reason);
         assert_eq!(read.items[0].verified.as_ref().unwrap().entry.message, kept);
     }
