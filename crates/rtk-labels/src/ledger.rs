@@ -876,6 +876,12 @@ impl DisclosureLedger {
         for e in self.entries.values().filter(|e| e.counts_as_exposure()) {
             let name = match (&e.intent.path, e.exported_object) {
                 (DisclosurePath::Link(_), None) => "link disclosure",
+                // A historical host mark is permanent. It is no assertion that
+                // the registration is still active or the service still enlisted.
+                (DisclosurePath::HostEnlistment(_) | DisclosurePath::HostIngest, _) => {
+                    host_readable += usize::from(e.intent.host_operated);
+                    continue;
+                }
                 (DisclosurePath::Webhook, None) => "webhook delivery",
                 (DisclosurePath::Notify(_), None) => "notify notice",
                 (DisclosurePath::Bridge(_), None) => "bridge delivery",

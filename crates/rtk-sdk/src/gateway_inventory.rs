@@ -227,6 +227,58 @@ pub(crate) fn queue(
     let record = crate::space::load(ctx.tx, space)?;
     let declaration = Signed::sign(declaration, ctx.inner.keys().signing())?;
     crate::egress::check_publication(ctx, space, &declaration)?;
+    // A declaration replaces the whole list. Refreshes and edits that leave a
+    // service in place do not enlist it again (§3.5).
+    let mut host = crate::label_state::host_parties(ctx, space, &record.policy)?;
+    let prior = draft(ctx, space)?;
+    let mut previous = host.clone();
+    if let Some(held) = &prior {
+        previous.extend(held.host_parties.iter().cloned());
+    }
+    host.extend(host_parties.iter().cloned());
+    for destination in &declaration.statement.destinations {
+        use rtk_labels::inventory::DestinationKind;
+        use rtk_proto::HostService;
+        let (service, recipient_class) = match destination.kind {
+            DestinationKind::CredentialProxy => (
+                HostService::CredentialProxy,
+                rtk_proto::RecipientClass::NamedSink,
+            ),
+            DestinationKind::SecretCustodian { .. } => {
+                (HostService::Custodian, rtk_proto::RecipientClass::Custodian)
+            }
+            DestinationKind::Gateway => (HostService::Gateway, rtk_proto::RecipientClass::Gateway),
+            DestinationKind::Summarizer => (
+                HostService::Summarizer,
+                rtk_proto::RecipientClass::NamedSink,
+            ),
+            _ => continue,
+        };
+        if !destination.placement.host_operated(&host)
+            || prior.as_ref().is_some_and(|held| {
+                held.declaration
+                    .destinations
+                    .iter()
+                    .any(|old| old.id == destination.id && old.placement.host_operated(&previous))
+            })
+        {
+            continue;
+        }
+        crate::space::host_export_gate(ctx, &record)?;
+        crate::derivation::disclose_locally(
+            ctx,
+            crate::derivation::LocalDisclosure {
+                space,
+                path: rtk_proto::DisclosurePath::HostEnlistment(service),
+                recipient_class,
+                host_operated: true,
+                expiry: None,
+                operation: "egress.publish",
+            },
+            &record.policy.generation,
+            &destination.id,
+        )?;
+    }
     let inventory = Signed::sign(
         GatewayInventory {
             declaration,
@@ -284,7 +336,7 @@ impl Endpoint {
         destination.id = destination
             .expected_id()
             .map_err(|error| SdkError::from(error.outcome()))?;
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             let mut draft = Draft::for_edit(ctx, space)?;
             if draft
                 .declaration
@@ -308,7 +360,7 @@ impl Endpoint {
         removed: bool,
         persists: bool,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             let mut draft = Draft::for_edit(ctx, space)?;
             draft.replace(
                 &[destination.id],
@@ -328,7 +380,7 @@ impl Endpoint {
         added: Vec<Destination>,
         persists: bool,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let mut draft = Draft::for_edit(ctx, space)?;
             draft.replace(&removed, added, persists);
@@ -350,7 +402,7 @@ impl Endpoint {
         custodian_keys: bool,
         at_authority: bool,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let mut draft = Draft::for_edit(ctx, space)?;
             if at_authority {
@@ -395,7 +447,7 @@ impl Endpoint {
         unknown_paths: Vec<String>,
         host_parties: BTreeSet<OperatingParty>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let record = crate::space::load(ctx.tx, space)?;
             let mut host = record.policy.labels.host_parties.clone();

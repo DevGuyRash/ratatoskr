@@ -349,6 +349,8 @@ impl DisclosureLine {
             },
             path: match &intent.path {
                 rtk_proto::DisclosurePath::Link(level) => format!("link {level}"),
+                rtk_proto::DisclosurePath::HostEnlistment(service) => format!("host service enrollment ({service:?})"),
+                rtk_proto::DisclosurePath::HostIngest => "host-terminated inbound event".into(),
                 rtk_proto::DisclosurePath::Webhook => "webhook".into(),
                 rtk_proto::DisclosurePath::Bridge(mode) => format!("bridge ({mode})"),
                 rtk_proto::DisclosurePath::Notify(event) => format!("notify notice ({event})"),

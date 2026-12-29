@@ -299,7 +299,7 @@ impl Endpoint {
         declaration: EgressDeclaration,
         org: Option<Signed<OrgEgressAttestation>>,
     ) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, declaration.space)?;
             if declaration.member != ctx.principal()? || declaration.device != ctx.inner.device {
                 return Err(Outcome::PolicyDenied.into());
@@ -318,7 +318,7 @@ impl Endpoint {
     }
     /// Repeat the current member declaration at a new issue time and policy generation.
     pub async fn refresh_egress_declaration(&self, space: SpaceId) -> Result<OutboxId> {
-        self.run_changed(move |ctx| {
+        self.change_disclosing(move |ctx| {
             crate::facts::require_fresh_in(ctx, space)?;
             let mut draft =
                 crate::gateway_inventory::draft(ctx, space)?.ok_or(Outcome::PolicyInputStale)?;

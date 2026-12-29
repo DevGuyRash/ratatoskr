@@ -190,6 +190,7 @@ pub enum ExposureKind {
     PingWebhook,
     EgressWebhook,
     HostIngest,
+    HostEnlistment,
     MirrorBridge,
     RelaySealedBridge,
     BridgedPair,
@@ -300,6 +301,14 @@ pub const EXPOSURE_PATHS: &[ExposurePathDef] = &[
         recipients: "The sink",
         relation: ExposureRelation::Path4,
         default: ExposureDefault::NeedsApproval,
+    },
+    ExposurePathDef {
+        kind: ExposureKind::HostEnlistment,
+        feature: "Enlisting a host-operated service (§3.5)",
+        exposed: "Access to the declared service scope, without proof of any particular transfer",
+        recipients: "The host-operated service",
+        relation: ExposureRelation::Path4,
+        default: ExposureDefault::Off,
     },
     ExposurePathDef {
         kind: ExposureKind::HostIngest,
@@ -469,6 +478,8 @@ pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error
         DisclosurePath::Link(rtk_types::LinkLevel::L3) => ExposureKind::GatewayLink,
         DisclosurePath::Link(_) => ExposureKind::SealedLink,
         DisclosurePath::Webhook => ExposureKind::EgressWebhook,
+        DisclosurePath::HostIngest => ExposureKind::HostIngest,
+        DisclosurePath::HostEnlistment(_) => ExposureKind::HostEnlistment,
         DisclosurePath::Bridge(mode) => match mode.as_str() {
             "mirror" => ExposureKind::MirrorBridge,
             "relay-sealed" => ExposureKind::RelaySealedBridge,

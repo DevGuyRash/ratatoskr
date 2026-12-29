@@ -496,10 +496,30 @@ pub enum DisclosedObject {
     Space,
 }
 
+/// The kind of service enlisted (§3.5). Its identity stays in the sealed declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostService {
+    /// An I-2 webhook endpoint.
+    Ingest,
+    /// A proxy authorized to handle credentials.
+    CredentialProxy,
+    /// A host-operated secret custodian.
+    Custodian,
+    /// A gateway and its operator.
+    Gateway,
+    /// A summarizer with access to plaintext.
+    Summarizer,
+}
+
 /// The path an object left by (§7.10).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DisclosurePath {
+    /// A service was enlisted. This alone says nothing about any particular message.
+    HostEnlistment(HostService),
+    /// An inbound payload verified at the host (§17.3 I-2).
+    HostIngest,
     /// A link and its level.
     Link(rtk_types::LinkLevel),
     /// An egress webhook delivery.
@@ -642,6 +662,8 @@ impl AttemptEvent {
                     | DisclosurePath::Projection
                     | DisclosurePath::CallForwarding(_)
                     | DisclosurePath::SecretCarry
+                    | DisclosurePath::HostIngest
+                    | DisclosurePath::HostEnlistment(_)
             )
             && Self::disclosure_ids(d.space, d.actor, d.ledger_id)
                 .is_ok_and(|ids| ids == (r.request_id, r.attempt_id))

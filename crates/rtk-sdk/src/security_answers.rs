@@ -206,6 +206,7 @@ impl Endpoint {
                         to,
                     } => *range == thread && (*from..=*to).contains(&message.seq),
                     rtk_proto::DisclosedObject::Space => match &intent.path {
+                        rtk_proto::DisclosurePath::HostEnlistment(_) | rtk_proto::DisclosurePath::HostIngest => false,
                         rtk_proto::DisclosurePath::Link(level) => {
                             let included = crate::links::includes_message(
                                 ctx.tx, intent, *level, entry.exported_object(), message,
