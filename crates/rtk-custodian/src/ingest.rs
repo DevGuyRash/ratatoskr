@@ -1397,7 +1397,8 @@ impl Custodian {
             envelopes.push(envelope::seal(value, &bundle.policy, &recipient, space)?);
         }
         let state = UseState::new(&bundle.policy, now)?;
-        let handle = creation_handle(&bundle.policy, &state, display_name, origin, importer);
+        let basis = rtk_secrets::custody::KindBasis::observed(crate::entropy::recognize(value.expose()).is_some());
+        let handle = creation_handle(&bundle.policy, &state, display_name, origin, importer, basis);
         Ok(SecretPayload {
             handle,
             envelopes,
@@ -1426,8 +1427,10 @@ fn creation_handle(
     display_name: &str,
     origin: IngestOrigin,
     importer: rtk_types::PrincipalId,
+    basis: rtk_secrets::custody::KindBasis,
 ) -> SecretHandle {
     let mut labels = vec![
+        basis.label().to_owned(),
         rtk_secrets::labels::count_claim(policy.budget.mode).to_owned(),
         rtk_secrets::labels::CHARGED_SCOPE.to_owned(),
         creation_label(origin, importer),

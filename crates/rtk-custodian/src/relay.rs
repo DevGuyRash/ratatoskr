@@ -422,6 +422,7 @@ impl Custodian {
                         child.expires,
                         vec![
                             rtk_secrets::labels::count_claim(child.budget.mode).to_owned(),
+                            rtk_secrets::custody::KindBasis::observed(record.recognized).label().to_owned(),
                             crate::ingest::creation_label(record.origin, record.importer),
                         ],
                     ),

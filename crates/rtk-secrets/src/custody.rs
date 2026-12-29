@@ -21,6 +21,22 @@ pub enum KindBasis {
     Corroborated,
     CreatorDeclared,
 }
+impl KindBasis {
+    pub fn observed(corroborated: bool) -> Self {
+        if corroborated {
+            Self::Corroborated
+        } else {
+            Self::CreatorDeclared
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Corroborated => "kind: corroborated",
+            Self::CreatorDeclared => "kind: creator-declared",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityEvidence {
@@ -40,11 +56,7 @@ impl CapabilityEvidence {
                 "declared kind contradicts recognizable format",
             ));
         }
-        Ok(if self.recognized_kind.is_some() {
-            KindBasis::Corroborated
-        } else {
-            KindBasis::CreatorDeclared
-        })
+        Ok(KindBasis::observed(self.recognized_kind.is_some()))
     }
     /// Merge independent observations from the custodian's reviewed adapter/issuer registry.
     /// An owner-signed declaration can add a floor, never suppress observed capability.
