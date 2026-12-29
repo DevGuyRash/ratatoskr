@@ -647,3 +647,52 @@ async fn delayed_notice(boundary: &'static str) {
     );
     assert_eq!(s.fake.count(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resumed_digest_rechecks_even_the_message_without_the_locator() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            cadence: Cadence::Hourly,
+            choice: DigestChoice::Summary,
+        },
+        true,
+    )
+    .await;
+    s.peer_says("first").await;
+    s.peer_says("last").await;
+    let time = rtk_env::ManualClock::new(s.world.pki.now());
+    let sender = s.sender(Arc::new(time.clone()));
+    sender.pass(&s.registration, &s.aliases).await.unwrap();
+    time.advance(DurationMs::from_hours(1));
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let interrupted = sender.pass(&s.registration, &s.aliases).await;
+    rtk_env::failpoints::remove("executor.pb2");
+    assert!(!interrupted.unwrap().delivered);
+    let flight = s.registration.flight().await.unwrap().unwrap();
+    assert_eq!(flight.ids().len(), 2);
+    let first = s.registration.pending().await.unwrap()[0];
+    assert_ne!(first, flight.source);
+    let request = s.alice.endpoint.request_burn(first).await.unwrap();
+    s.a.burn(request).await.unwrap();
+    sdk::eventually(&s.bob.endpoint, || async {
+        s.bob.endpoint.message_facts(first).await.is_err()
+    })
+    .await;
+
+    for _ in 0..3 {
+        time.advance(DurationMs::from_mins(5));
+        if sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+        {
+            break;
+        }
+    }
+    assert_eq!(s.fake.count(), 1);
+    assert_eq!(s.notices()[0]["count"], "1");
+    assert!(s.registration.pending().await.unwrap().is_empty());
+}
