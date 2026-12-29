@@ -890,6 +890,8 @@ pub enum StatementState {
 /// A journaled controller statement and its state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatementRecord {
+    /// Signatures verified against the set and bindings in force, excluding unverified claims.
+    pub verified_signers: Vec<ControllerKeyId>,
     /// The statement.
     pub statement: SignedControllerStatement,
     /// Its digest, which vetoes name.
@@ -1477,6 +1479,7 @@ impl Replay<'_, '_> {
             .map_err(|_| IdentityError::Invalid("statement digest"))?;
         let index = self.statements.len();
         self.statements.push(StatementRecord {
+            verified_signers: Vec::new(),
             statement: statement.clone(),
             digest,
             position,
@@ -1542,6 +1545,7 @@ impl Replay<'_, '_> {
                 return Ok(());
             }
         };
+        self.statements[index].verified_signers = signers.clone();
         let snapshot = self.open_at(sequenced_at)?;
         let immediate =
             effective_without_window(&self.set, &statement.statement.body, signers.len());

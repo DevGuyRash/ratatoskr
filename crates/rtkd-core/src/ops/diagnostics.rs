@@ -366,7 +366,7 @@ async fn explain(
         }
         rtk_api::dto::ExplainTarget::Revocation(id) => {
             let (head, record) = committed_revocation(&runtime, (*id).into()).await?;
-            let target = record.target.clone();
+            let actions = crate::identity::suspect_range_actions(endpoint, &record).await?;
             let observed =
                 super::security::revocation_observations(context, &runtime, &record).await?;
             let until = observed.answer.stops_at;
@@ -411,8 +411,7 @@ async fn explain(
                     .map(|_| "outstanding capability tokens".to_owned())
                     .into_iter()
                     .collect(),
-                suspect_range_actions: crate::identity::suspect_range_actions(endpoint, &target)
-                    .await?,
+                suspect_range_actions: actions,
                 readable_epochs: vec![],
                 custodian_held_secrets: vec![],
                 contained_use_secrets: vec![],

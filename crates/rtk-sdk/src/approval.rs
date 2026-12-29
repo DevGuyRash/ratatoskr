@@ -272,6 +272,24 @@ pub(crate) fn record(
     if statement.space_id != space || statement.approver_principal != principal {
         return Ok(());
     }
+    let key = rtk_proto::tagged_digest("ratatoskr.approval.local", statement)?;
+    if let Some((at, signers)) =
+        tx.get::<(Timestamp, Vec<rtk_proto::ControllerKeyId>)>("controller-approved", &key)?
+    {
+        crate::diagnostics::record_action(
+            tx,
+            &rtk_explain::explain::ControllerAction {
+                at,
+                signers,
+                space,
+                sequence: message.seq,
+                action: rtk_explain::explain::ControllerUse::Approval {
+                    request: statement.request_id,
+                },
+            },
+        )?;
+        tx.delete("controller-approved", &key)?;
+    }
     tx.put(
         kind::APPROVAL,
         &approval_key(space, statement.request_id, message),
@@ -334,15 +352,18 @@ pub(crate) fn controller_required(ctx: &Ctx<'_>, request: &ApprovalRequest) -> R
 
 /// Journal replay checks distinct current controller signatures, use threshold and vetoes.
 /// Never infer approval from the number of keys enrolled or the number of devices that answered.
-fn authorized(ctx: &Ctx<'_>, approval: &Approval, at: Timestamp) -> Result<bool> {
+fn authorization(
+    ctx: &Ctx<'_>,
+    approval: &Approval,
+    at: Timestamp,
+) -> Result<Option<rtk_identity::StatementRecord>> {
     let schema = ctx.inner.registry.resolve(&approval.op_id).args_schema_id;
     let body = approval.controller_body(&schema)?;
     Ok(
-        crate::identity_journal::applied_times(ctx, approval.approver_principal, |candidate| {
+        crate::identity_journal::applied(ctx, approval.approver_principal, |candidate| {
             candidate == &body
         })?
-        .values()
-        .any(|effective| *effective <= at),
+        .into_iter().find(|entry| matches!(entry.state,rtk_identity::StatementState::Applied{at:effective} if effective<=at)),
     )
 }
 
@@ -380,9 +401,14 @@ pub(crate) fn pending_decision(
         {
             continue;
         }
-        if !authorized(ctx, &approval, ctx.now)? {
+        let Some(entry) = authorization(ctx, &approval, ctx.now)? else {
             return Err(SdkError::CeremonyRequired(id));
-        }
+        };
+        ctx.tx.put(
+            "controller-approved",
+            &rtk_proto::tagged_digest("ratatoskr.approval.local", &approval)?,
+            &(entry.sequenced_at, entry.verified_signers),
+        )?;
         ctx.tx.delete(kind::PROPOSAL, id.as_bytes())?;
         ctx.tx.delete(PROPOSED_AUDIENCE, id.as_bytes())?;
         return Ok(Some(approval));
@@ -741,7 +767,7 @@ pub(crate) fn judge(
         };
         if high_risk
             && managed(&approver)
-            && !authorized(ctx, &approval.approval.statement, decision.at)?
+            && authorization(ctx, &approval.approval.statement, decision.at)?.is_none()
         {
             continue;
         }

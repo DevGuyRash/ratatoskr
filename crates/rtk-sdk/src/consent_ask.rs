@@ -186,8 +186,7 @@ pub(crate) fn settle(ctx: &mut Ctx<'_>) -> Result<()> {
         };
         if let TypedDecision::Incoming(inquiry) = ceremony::decision(&proposal)?
             && inquiry.answer(proposal.id, AskAnswer::Allow) == body
-            && !crate::identity_journal::applied_times(ctx, ctx.principal()?, |b| *b == body)?
-                .is_empty()
+            && !crate::identity_journal::applied(ctx, ctx.principal()?, |b| *b == body)?.is_empty()
         {
             decide(ctx, &proposal, &inquiry, AskAnswer::Allow)?;
         }

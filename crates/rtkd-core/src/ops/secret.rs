@@ -3099,6 +3099,7 @@ async fn confirm_reveal(
     };
     // The sealed value and the obligation to publish its ledger record are saved together.
     record.disclosure.revealed = Some(envelope);
+    record.disclosure.reveal_signers = signers.into_iter().collect();
     record.disclosure.pending_ledger = Some(ledger);
     record.save_disclosure(&context.state_dir)?;
     rtk_env::failpoint!("secret.reveal.before_publication")
@@ -3133,7 +3134,20 @@ async fn publish_reveal(
             .ok_or_else(|| Error::malformed("secret reveal publication"));
     };
     let seq = post_ledger(endpoint, client, record.space, &ledger).await?;
+    if !record.disclosure.reveal_signers.is_empty() {
+        rtk_sdk::secret_driver::published_reveal(
+            endpoint,
+            record.space,
+            seq,
+            record.policy.generation,
+            &ledger,
+            record.disclosure.reveal_signers.clone(),
+        )
+        .await
+        .map_err(domain)?;
+    }
     record.disclosure.pending_ledger = None;
+    record.disclosure.reveal_signers.clear();
     record.disclosure.revealed_at = Some(seq);
     record.save_disclosure(state)?;
     Ok(seq)

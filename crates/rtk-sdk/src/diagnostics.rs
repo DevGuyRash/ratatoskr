@@ -72,7 +72,33 @@ pub(crate) fn visible_device(
     Err(Outcome::NotFound.into())
 }
 
+const ACTION: &str = "controller-space-action";
+
+pub(crate) fn record_action(
+    tx: &crate::store::Tx<'_>,
+    action: &rtk_explain::explain::ControllerAction,
+) -> Result<()> {
+    tx.put(
+        ACTION,
+        &crate::store::seq_key(action.space, action.sequence),
+        action,
+    )
+}
+
+fn actions(tx: &crate::store::Tx<'_>) -> Result<Vec<rtk_explain::explain::ControllerAction>> {
+    Ok(tx
+        .scan(ACTION, &[])?
+        .into_iter()
+        .map(|(_, action)| action)
+        .collect())
+}
+
 impl Endpoint {
+    /// Local approvals and completed reveals attributable to controller signatures (§4.11).
+    pub async fn controller_actions(&self) -> Result<Vec<rtk_explain::explain::ControllerAction>> {
+        self.run(|ctx| actions(ctx.tx)).await
+    }
+
     /// Compose an authorized metadata target from the same persisted facts execution uses.
     pub async fn explain_metadata(
         &self,
@@ -166,6 +192,7 @@ impl Endpoint {
                         })
                         .map(|record| crate::identity_journal::proposal_id(&record.digest))
                         .collect();
+                    report.actions = actions(ctx.tx)?;
                     report.suspect_actions =
                         crate::identity_bindings::suspect_actions(ctx, &state, None)?;
                     Item::Controller(report)
