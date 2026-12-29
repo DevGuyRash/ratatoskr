@@ -733,6 +733,10 @@ fn an_operator_reviews_what_their_agents_accept() {
         );
         let (hints, decision) = version.split_once("Decision covered by the code:").unwrap();
         assert!(hints.contains("Local hints only"));
+        assert!(hints.contains("does not control a controller key cannot widen its own exposure."));
+        assert!(hints.contains("malicious or compromised controller"));
+        assert!(hints.contains("CC-3"));
+        assert!(hints.contains("already holds the plaintext"));
         assert!(hints.contains("another 89 days") || hints.contains("another 90 days"));
         assert!(decision.contains("operations executed on request: send"));
         assert!(!decision.contains("days left"));
