@@ -39,9 +39,17 @@ pub(crate) struct Transaction {
     #[serde(skip)]
     pub writer_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
+/// Each change has a whole record as bytes, and a byte is an element of a sequence there.
+const TRANSACTION: rtk_codec::Limits = rtk_codec::Limits {
+    max_seq_len: rtk_codec::Limits::DEFAULT.max_size,
+    ..rtk_codec::Limits::DEFAULT
+};
+pub(crate) fn transaction(bytes: &[u8]) -> std::result::Result<Transaction, rtk_codec::Error> {
+    rtk_codec::from_slice_with_limits(bytes, TRANSACTION)
+}
 fn apply<'a, T: ApplyTxn>(tx: &'a mut T, entry: &JournalEntry) -> ApplyFuture<'a> {
     // Decode before constructing the future to avoid tying its lifetime to `entry`.
-    let record = rtk_codec::from_slice::<Transaction>(entry.body());
+    let record = transaction(entry.body());
     let receipt = entry.dedup_key();
     Box::pin(async move {
         let record = record.map_err(|e| StoreError::unreadable("authority journal record", &e))?;
@@ -140,6 +148,11 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
     }
     pub async fn commit(&self, transaction: Transaction) -> Result<()> {
         let body = encode(&transaction)?;
+        // Every start reads the journal from its beginning, so one entry that is too large to read would
+        // end it for everybody.
+        if body.len() > TRANSACTION.max_size {
+            return Err(Error::Refused(Outcome::PolicyDenied));
+        }
         let receipt = key("transaction", &body)?;
         let predecessor = transaction.predecessor;
         rtk_store::commit_journal_first(
@@ -176,7 +189,7 @@ impl<P: JournalApplier, J: JournalStore> Database<P, J> {
             notifications: vec![],
         };
         for entry in entries {
-            let record: Transaction = decode(entry.body())?;
+            let record = transaction(entry.body())?;
             page.next_cursor = entry
                 .position()
                 .checked_add(1)

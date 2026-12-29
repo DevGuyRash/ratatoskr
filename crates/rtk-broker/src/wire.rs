@@ -441,6 +441,58 @@ impl PartialEq for NoticeDeliver {
 impl Eq for NoticeDeliver {}
 
 impl NoticeDeliver {
+    /// Recover the signed position only for an unfamiliar top-level notice (§15.2).
+    /// RCE is not self-describing. In both supported envelopes the notice comes
+    /// first and the fixed-schema annotation follows it. Never skip an unknown
+    /// field inside a known notice or an envelope carrying a burn proof.
+    pub fn unknown_position(frame: &rtk_proto::Frame) -> Option<SignedAnnotation> {
+        if !frame.is::<Self>() {
+            return None;
+        }
+        let mut body = frame.body.as_slice();
+        let count = rtk_codec::read_uvarint(&mut body).ok()?;
+        if rtk_codec::read_bytes(&mut body).ok()? != b"notice" {
+            return None;
+        }
+        let body = match count {
+            2 => body,
+            3 => body.strip_suffix(b"\x0aburn_proof\x00")?,
+            _ => return None,
+        };
+        let mut payload = body;
+        rtk_codec::read_bytes(&mut payload).ok()?;
+        let tag = &body[..body.len() - payload.len()];
+        if !matches!(
+            rtk_codec::from_slice::<Notice>(tag),
+            Err(rtk_codec::Error::UnknownVariant(_))
+        ) {
+            return None;
+        }
+        // Even with maximal varints the signed annotation fits in 512 bytes.
+        // Check the canonical suffix, then bind every opaque byte before it
+        // to the digest signed by the sequencer. No scan over a large payload.
+        const KEY: &[u8] = b"\x0aannotation";
+        let start = body.len().saturating_sub(512 + KEY.len()).max(tag.len());
+        for (offset, key) in body[start..].windows(KEY.len()).enumerate() {
+            if key != KEY {
+                continue;
+            }
+            let boundary = start + offset;
+            let Ok(annotation) =
+                rtk_codec::from_slice::<SignedAnnotation>(&body[boundary + KEY.len()..])
+            else {
+                continue;
+            };
+            let mut input = Vec::new();
+            rtk_codec::write_bytes(&mut input, b"ratatoskr.broker.notice");
+            input.extend_from_slice(&body[..boundary]);
+            return (annotation.statement.header_digest
+                == HeaderDigest::from_bytes(rtk_crypto::sha256(&input)))
+            .then_some(annotation);
+        }
+        None
+    }
+
     /// Construct a notice in the proof-capable wire schema (§8.5–§8.6).
     pub fn new(
         annotation: SignedAnnotation,
@@ -837,8 +889,8 @@ pub struct MemberRevoke {
     pub access: AuthorityAccess,
     /// That principal's credential, which tells other brokers whose member it was.
     pub credential: Signed<rtk_proto::PrincipalCredential>,
-    /// The revocation of exactly that principal.
-    pub revocation: RevokeSubmit,
+    /// The decision the members of its spaces act on, committed with the revocation.
+    pub expulsion: Signed<rtk_identity::Expulsion>,
 }
 
 /// The removal of a device by another one of its principal (§4.6, §4.7). Answered with
@@ -1774,29 +1826,7 @@ pub struct AuthorityAccess {
     pub authority: rtk_identity::IdentityAuthorityKeyCertificate,
 }
 
-/// Where and when the principal's sequencer journaled an identity event. The objection window
-/// of a statement starts at `sequenced_at`, never at a signer's timestamp (§4.11, §12.9).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdentitySequenced {
-    /// The principal whose journal holds the event.
-    pub principal: PrincipalId,
-    /// The event's position in that journal.
-    pub position: u64,
-    /// The event's journal deduplication digest
-    /// ([`AuthorityEvent::dedup_key`](rtk_proto::AuthorityEvent::dedup_key)).
-    pub event: [u8; 32],
-    /// The sequencer's time for the position.
-    pub sequenced_at: Timestamp,
-}
-
-impl rtk_proto::Statement for IdentitySequenced {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.broker.identity-sequenced",
-            rtk_crypto::KeyClass::Broker,
-        )
-    }
-}
+pub use rtk_identity::IdentitySequenced;
 
 /// The broker-signed receipt of a journaled identity event; a retry of the same event returns
 /// the receipt of its first commit.
@@ -2406,6 +2436,16 @@ impl LogRecord {
     }
 }
 
+/// The single-device replacement committed by an inviter for a returning device (§4.6).
+pub fn readmitted_device(
+    adds: &[Signed<DeviceCertificate>],
+    removes: &[DeviceId],
+) -> Option<DeviceId> {
+    let [added] = adds else { return None };
+    let device = added.statement.device;
+    removes.contains(&device).then_some(device)
+}
+
 /// What the broker signs annotations and receipts with.
 pub(crate) struct Signer<'a> {
     pub(crate) broker: BrokerId,
@@ -2472,7 +2512,12 @@ impl Signer<'_> {
                 seq,
             },
         );
+        let readmitted = match record {
+            LogRecord::Commit(c) => readmitted_device(&c.adds, &c.removes),
+            _ => None,
+        };
         let annotation = DeliveryAnnotation {
+            readmitted,
             space,
             seq,
             generation,

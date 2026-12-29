@@ -84,6 +84,7 @@ pub async fn enroll_with(
     let certificate = endpoint.certify_device(template).await.unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            home_nonce: None,
             principal_id: principal,
             kind,
             org: pki.org,
@@ -108,6 +109,7 @@ pub async fn enroll_with(
         credential,
         authority: pki.authority_cert.clone(),
         chain: vec![ChainEntry {
+            proof: rtk_identity::DeviceProof::Enrollment,
             certificate,
             signer: endpoint.device_key(),
         }],
