@@ -224,6 +224,8 @@ pub(super) fn retention_envelope(
 struct Fired {
     /// The trigger that fired, and the authorization a tombstone of it carries.
     event: Option<(TriggerFacts, BurnAuthorization)>,
+    /// The receipts that authorization follows from.
+    acknowledgments: Option<Vec<Signed<rtk_proto::Receipt>>>,
     /// When a trigger will fire if nothing else happens: the end of a dispute window.
     due: Option<Timestamp>,
 }
@@ -231,7 +233,15 @@ impl Fired {
     fn now(facts: TriggerFacts, authorization: BurnAuthorization) -> Self {
         Self {
             event: Some((facts, authorization)),
+            acknowledgments: None,
             due: None,
+        }
+    }
+    fn waits(due: Option<Timestamp>) -> Self {
+        Self {
+            event: None,
+            acknowledgments: None,
+            due,
         }
     }
 }
@@ -351,7 +361,7 @@ where
                                 burn_proof: None,
                                 notice: Notice::Acknowledged {
                                     target,
-                                    acknowledgments,
+                                    acknowledgments: acknowledgments.clone(),
                                 },
                             },
                             None,
@@ -362,17 +372,20 @@ where
                 }
                 // The replacement itself keeps its own lifetime (§6.13).
                 if !triggers.contains(&BurnTrigger::AfterAck) {
-                    return Ok(Fired { event: None, due });
+                    return Ok(Fired::waits(due));
                 }
-                return Ok(Fired::now(
-                    TriggerFacts::sequenced(target, BurnTrigger::AfterAck, now, generation),
-                    BurnAuthorization::AcknowledgmentBased {
-                        acknowledgments: digests,
-                    },
-                ));
+                return Ok(Fired {
+                    acknowledgments: Some(acknowledgments),
+                    ..Fired::now(
+                        TriggerFacts::sequenced(target, BurnTrigger::AfterAck, now, generation),
+                        BurnAuthorization::AcknowledgmentBased {
+                            acknowledgments: digests,
+                        },
+                    )
+                });
             }
         }
-        Ok(Fired { event: None, due })
+        Ok(Fired::waits(due))
     }
 
     /// A stale scan must leave the new durable deadline alone. Force another
@@ -610,6 +623,13 @@ where
                 history.sign_burn(header.sender_device, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
                 let slot = self.notice_slot(now);
+                // Another authorization may have come first.
+                let acknowledgments = fired.acknowledgments.filter(|_| {
+                    matches!(
+                        tombstone.statement.burn_authorization,
+                        BurnAuthorization::AcknowledgmentBased { .. }
+                    )
+                });
                 let outcome = shared
                     .journals
                     .commit_authority_data(
@@ -620,6 +640,7 @@ where
                             delivery: Some(history),
                             burn_proof: Some(Box::new((tombstone, annotation))),
                             notice: Some(slot),
+                            acknowledgments,
                             ..Default::default()
                         },
                         move |tx| inputs.validate(tx),

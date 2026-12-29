@@ -1709,6 +1709,7 @@ where
             });
             let page = self.signs(rtk_broker::burn_feed::ClosedPage {
                 query,
+                evidence: Vec::new(),
                 entries: Vec::new(),
                 head,
             });

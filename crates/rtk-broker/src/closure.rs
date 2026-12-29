@@ -117,6 +117,17 @@ pub(crate) async fn prepare(
     })
 }
 
+/// The close statement in a journaled [`rtk_proto::AuthorityEvent::SpaceClosed`], as the log holds
+/// it.
+pub(crate) fn statement(
+    record: &[u8],
+) -> BrokerResult<(rtk_store::SequencedItem, crate::wire::LogRecord)> {
+    let record: Record = crate::wire::decode(record)?;
+    let item = record.send.item;
+    let said = crate::wire::LogRecord::decode(&item.ciphertext)?;
+    Ok((item, said))
+}
+
 pub(crate) async fn apply(
     tx: &mut impl rtk_store::ApplyTxn,
     space: SpaceId,

@@ -39,9 +39,11 @@ enum Judged {
     Contradicted,
 }
 
-/// Judge `entry` by the state here. `reached`: the log is applied up to the burn, so that what is
-/// missing here was missing then.
-fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, reached: bool) -> Result<Judged> {
+/// Judge `entry` by the state here. What is missing where the log is applied up to the burn was
+/// missing then. Where the broker lost a part of the log, what is missing may be in that part: a
+/// burn that cannot be checked then waits, and hides the message until the log is back.
+fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, log: Log) -> Result<Judged> {
+    let reached = log == Log::Reached;
     let Some((tombstone, annotation)) = &entry.statement.proof else {
         return Ok(Judged::Verified(None));
     };
@@ -56,6 +58,13 @@ fn judge(ctx: &mut Ctx<'_>, space: SpaceId, entry: &Entry, reached: bool) -> Res
         });
     }
     match crate::facts::verify_tombstone_with(ctx, tombstone, Some(annotation)) {
+        Ok(None)
+            if !reached
+                && (log == Log::Ended || closed(ctx.tx, space)?)
+                && !passed(ctx, space, tombstone.statement.time)? =>
+        {
+            Ok(Judged::Waits)
+        }
         Ok(verified) => Ok(Judged::Verified(verified.map(Box::new))),
         // The log says who may burn. Until it is applied up to the burn, a right given since may
         // be missing here.
@@ -224,7 +233,7 @@ fn settle_one(
         if log == Log::GoesOn && !overdue && !passed(ctx, space, tombstone.statement.time)? {
             return Ok(Ok(()));
         }
-        match judge(ctx, space, entry, log == Log::Reached)? {
+        match judge(ctx, space, entry, log)? {
             Judged::Verified(Some(verified)) => commit(ctx, space, &verified, Some(annotation))?,
             Judged::Verified(None) => {}
             Judged::Waits => return Ok(Ok(())),
@@ -335,6 +344,36 @@ impl Answer {
                 }
             }
         })
+    }
+
+    /// Take what the deletions on this page follow from, where the log that held it is lost. The
+    /// caller has verified the page. It is checked like what comes with the log.
+    fn take_evidence(&self, ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
+        use rtk_broker::burn_feed::Evidence;
+        let Self::Closed(page) = self else {
+            return Ok(());
+        };
+        for evidence in &page.statement.evidence {
+            match evidence {
+                Evidence::Acknowledged {
+                    target,
+                    acknowledgments,
+                } => {
+                    if target.space != space {
+                        return Err(Outcome::Malformed.into());
+                    }
+                    // Receipts that seem to be missing contradict nobody: a removal that this
+                    // device cannot have read may explain it. So they stand behind everything.
+                    let behind = Seq(u64::MAX);
+                    let at = page.statement.head.statement.at;
+                    crate::acknowledgment::receive(ctx, behind, at, *target, acknowledgments)?;
+                }
+                Evidence::SpaceClosed { header, annotation } => {
+                    crate::space_close::prove(ctx, space, annotation, header)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The last page was applied: check its head and record a loss it shows.
@@ -585,6 +624,11 @@ impl BrokerClient {
                         return Err(Outcome::SignatureInvalid.into());
                     }
                     ctx.inner.observe_clock(&sequencer, page.at);
+                    answer.take_evidence(ctx, space)?;
+                    let log = match &answer {
+                        Answer::Whole(_) => Log::GoesOn,
+                        Answer::Closed(_) => Log::Ended,
+                    };
                     let mut feed: rtk_retention::feed::BurnFeed = ctx
                         .tx
                         .get(kind::BURN_FEED, space.as_bytes())?
@@ -607,7 +651,7 @@ impl BrokerClient {
                                     refuse(ctx, space, entry, tombstone.statement.seq)?;
                                     return Ok(Err(Outcome::PolicyDenied));
                                 }
-                                match judge(ctx, space, entry, false)? {
+                                match judge(ctx, space, entry, log)? {
                                     // Ahead of the log the state here may be older than the one
                                     // the burn was decided under: the message is hidden, and
                                     // judged and deleted when the log gets there.

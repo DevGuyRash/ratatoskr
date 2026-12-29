@@ -1125,7 +1125,7 @@ struct Actor<P, J> {
     burns: Arc<crate::hub::Burns>,
     /// Retry an unsequenced authority notice even without a deletion deadline.
     notices_pending: bool,
-    /// Burns committed since the last publication. Their notices take the next positions.
+    /// Decisions with a notice, committed since the last publication. The notices take the next positions.
     unpublished: u64,
     retention_next: Option<Timestamp>,
     retention_policy: Option<(Generation, rtk_types::RetentionClass)>,
@@ -5341,6 +5341,7 @@ where
             report: encode(&report)?,
         };
         let validate = self.session_validation();
+        let slot = self.notice_slot(report.at);
         let outcome = self
             .shared
             .journals
@@ -5348,7 +5349,10 @@ where
                 lease,
                 &event,
                 key,
-                crate::journal::AuthorityData::default(),
+                crate::journal::AuthorityData {
+                    notice: Some(slot),
+                    ..Default::default()
+                },
                 move |tx| {
                     Box::pin(async move {
                         validate()?;
@@ -5390,7 +5394,10 @@ where
             )
             .await?;
         let record = match &outcome {
-            rtk_store::AppendOutcome::Committed(_) => report,
+            rtk_store::AppendOutcome::Committed(_) => {
+                self.unpublished += 1;
+                report
+            }
             rtk_store::AppendOutcome::Deduplicated(entry) => {
                 let (rtk_proto::AuthorityEvent::RequestForceClose { report, .. }, _) =
                     crate::journal::authority_record(entry.body())?
@@ -5559,6 +5566,7 @@ where
         let expected = current.generation;
         let budget_slices = policy.budgets.clone();
         let validate = self.session_validation();
+        let slot = self.notice_slot(now);
         let outcome = shared
             .journals
             .commit_authority_data(
@@ -5567,6 +5575,7 @@ where
                 event.dedup_key()?,
                 crate::journal::AuthorityData {
                     retention,
+                    notice: Some(slot),
                     ..Default::default()
                 },
                 move |tx| {
@@ -5605,6 +5614,7 @@ where
             .await?;
         // Its notice precedes those of the burns that the scan below may commit.
         self.notices_pending = true;
+        self.unpublished += u64::from(matches!(&outcome, rtk_store::AppendOutcome::Committed(_)));
         self.policy = policy;
         // Committed whatever becomes of the steps below. A burn is refused while this differs from
         // what is stored.
@@ -7044,7 +7054,7 @@ where
         Ok(())
     }
 
-    /// Where the notice of a burn goes that is committed now, at `now`.
+    /// Where the notice of a decision goes that is committed now, at `now`.
     fn notice_slot(&self, now: Timestamp) -> crate::journal::NoticeSlot {
         crate::journal::NoticeSlot {
             seq: Seq(self.state.next_seq.0.saturating_add(self.unpublished)),
@@ -7083,30 +7093,11 @@ where
             for entry in entries.iter().take_while(|e| e.position() <= applied) {
                 last = entry.position();
                 let (event, data) = crate::journal::authority_record(entry.body())?;
-                let notice = match event {
-                    rtk_proto::AuthorityEvent::RequestForceClose {
-                        operator, report, ..
-                    } => Some(Notice::RequestForceClosed {
-                        operator,
-                        report: decode(&report)?,
-                    }),
-                    rtk_proto::AuthorityEvent::PolicyGeneration { policy, .. } => {
-                        let (policy, floor) = crate::floor::decode_policy(&policy)?;
-                        Some(match floor {
-                            Some(floor) => Notice::Floor {
-                                policy: Box::new(policy),
-                                floor,
-                            },
-                            None => Notice::Policy(Box::new(policy)),
-                        })
-                    }
-                    rtk_proto::AuthorityEvent::Burn(notice) => {
-                        // A burn applied by a replay is decided too.
-                        self.burns.burn(notice.seq);
-                        Some(Notice::Burn(notice))
-                    }
-                    _ => None,
-                };
+                if let rtk_proto::AuthorityEvent::Burn(notice) = &event {
+                    // A burn applied by a replay is decided too.
+                    self.burns.burn(notice.seq);
+                }
+                let notice = crate::journal::notice_of(event)?;
                 if let Some(notice) = notice {
                     notices.push((
                         notice_dedup_key(entry.position())?,

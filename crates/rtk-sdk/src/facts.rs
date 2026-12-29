@@ -2203,7 +2203,7 @@ pub(crate) fn verify_tombstone_with(
             // The statement precedes the burn in the log. Until this endpoint has it, the burn
             // waits. Once the log has passed the burn without one that counts, nothing authorizes
             // it (§8.6).
-            match crate::space_close::load(ctx.tx, space)? {
+            match crate::space_close::proof(ctx.tx, space)? {
                 Some(closure) => closure,
                 None => {
                     return Err(missing(

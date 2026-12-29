@@ -51,9 +51,12 @@ use crate::wire::{decode, encode, state_key};
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
     pub(crate) sequenced_at: Option<Timestamp>,
-    /// The position and time of the notice that follows a burn in its space's log. Nothing else is
-    /// sequenced there in between, so a restore can issue the same notice again (§19).
+    /// The position and time of the notice of this decision in its space's log. Nothing but earlier
+    /// notices is sequenced there in between, so a restore can issue the same notice again (§19).
     pub(crate) notice: Option<NoticeSlot>,
+    /// With an `after-ack` burn: the signed receipts it follows from, as the log publishes them to
+    /// the members. A restored log may lack them, and without them nobody can check the burn (§8.6).
+    pub(crate) acknowledgments: Option<Vec<rtk_proto::Signed<rtk_proto::Receipt>>>,
     /// With the announcement of a recovery: the principal's devices immediately before it, as the
     /// transparency log and the journal named them, each with its key then. Each may object to it,
     /// also once it is removed (§4.6).
@@ -86,6 +89,7 @@ impl Serialize for AuthorityData {
         let legacy = self.legacy_encoding
             && self.burn_proof.is_none()
             && self.retention.is_none()
+            && self.acknowledgments.is_none()
             && self.notice.is_none()
             && self.present.is_none();
         let mut fields = match legacy {
@@ -96,11 +100,15 @@ impl Serialize for AuthorityData {
             false => serializer.serialize_struct(
                 "AuthorityDataV2",
                 4 + usize::from(self.retention.is_some())
+                    + usize::from(self.acknowledgments.is_some())
                     + usize::from(self.notice.is_some())
                     + usize::from(self.present.is_some())
                     + usize::from(self.sequenced_at.is_some()),
             )?,
         };
+        if self.acknowledgments.is_some() {
+            fields.serialize_field("acknowledgments", &self.acknowledgments)?;
+        }
         fields.serialize_field("card", &self.card)?;
         fields.serialize_field("credential", &self.credential)?;
         fields.serialize_field("delivery", &self.delivery)?;
@@ -145,6 +153,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut sequenced_at = None;
                 let mut present = None;
                 let mut notice = None;
+                let mut acknowledgments = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "sequenced_at" => sequenced_at = map.next_value()?,
@@ -154,6 +163,15 @@ impl<'de> Deserialize<'de> for AuthorityData {
                                 return Err(serde::de::Error::custom("empty notice extension"));
                             }
                             notice = value;
+                        }
+                        "acknowledgments" => {
+                            let value = map
+                                .next_value::<Option<Vec<rtk_proto::Signed<rtk_proto::Receipt>>>>(
+                                )?;
+                            if value.is_none() {
+                                return Err(serde::de::Error::custom("empty receipts extension"));
+                            }
+                            acknowledgments = value;
                         }
                         "present" => {
                             let value =
@@ -178,6 +196,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             return Err(serde::de::Error::unknown_field(
                                 &key,
                                 &[
+                                    "acknowledgments",
                                     "card",
                                     "credential",
                                     "delivery",
@@ -194,6 +213,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 Ok(AuthorityData {
                     sequenced_at,
                     notice,
+                    acknowledgments,
                     present,
                     legacy_encoding: burn_proof.is_none(),
                     retention,
@@ -1944,7 +1964,32 @@ pub(crate) fn apply_authority<'a, T: ApplyTxn>(
     apply_with_slots(tx, entry, None)
 }
 
-/// [`apply_authority`] at a restore. A burn's notice takes the position and time it had, before
+/// What members read in the log of a space about an authority decision, if anything.
+pub(crate) fn notice_of(event: AuthorityEvent) -> BrokerResult<Option<crate::wire::Notice>> {
+    use crate::wire::Notice;
+    Ok(match event {
+        AuthorityEvent::RequestForceClose {
+            operator, report, ..
+        } => Some(Notice::RequestForceClosed {
+            operator,
+            report: decode(&report)?,
+        }),
+        AuthorityEvent::PolicyGeneration { policy, .. } => {
+            let (policy, floor) = crate::floor::decode_policy(&policy)?;
+            Some(match floor {
+                Some(floor) => Notice::Floor {
+                    policy: Box::new(policy),
+                    floor,
+                },
+                None => Notice::Policy(Box::new(policy)),
+            })
+        }
+        AuthorityEvent::Burn(notice) => Some(Notice::Burn(notice)),
+        _ => None,
+    })
+}
+
+/// [`apply_authority`] at a restore. A decision's notice takes the position and time it had, before
 /// the entries that follow it: they were decided after it was sequenced.
 fn apply_replayed<'a, T: ApplyTxn>(
     tx: &'a mut T,
@@ -1953,10 +1998,11 @@ fn apply_replayed<'a, T: ApplyTxn>(
 ) -> ApplyFuture<'a> {
     Box::pin(async move {
         apply_with_slots(tx, entry, slots.clone()).await?;
-        let Ok((AuthorityEvent::Burn(burn), data)) = authority_record(entry.body()) else {
+        let Ok((event, data)) = authority_record(entry.body()) else {
             return Ok(());
         };
-        let Some(notice) = data.notice else {
+        let (Some(notice), Some(said)) = (data.notice, notice_of(event).map_err(store_invalid)?)
+        else {
             return Ok(());
         };
         let mut state = replay_state(tx, notice.seq, slots.as_deref()).await?;
@@ -1965,7 +2011,7 @@ fn apply_replayed<'a, T: ApplyTxn>(
                 legacy_encoding: false,
                 accepted_at: notice.at,
                 epoch: state.epoch,
-                notice: crate::wire::Notice::Burn(burn),
+                notice: said,
                 burn_proof: data.burn_proof,
             };
             crate::space::replay_notice(tx, entry, notice.seq, record).await?;

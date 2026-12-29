@@ -1882,7 +1882,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
 /// Whether `header` is signed by its sender `device` of `principal`: with the device's current
 /// key, or, for a device that rotated its key (§4.5), with the key its leaf held when it sent
 /// the header (`before`, for a commit, or the leaf's key at this endpoint's epoch).
-fn sender_signed(
+pub(crate) fn sender_signed(
     ctx: &mut Ctx<'_>,
     header: &SignedHeader,
     principal: PrincipalId,
