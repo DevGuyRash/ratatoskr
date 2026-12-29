@@ -1,6 +1,7 @@
 //! A person with two daemons (PRD §4.3) has one view of a view-once message between them (§8.4),
 //! with the shipped programs alone: they link the second daemon, confirm it on a device no agent
-//! reaches, ask to join a space with it, and read there.
+//! reaches, ask to join a space with it, and read there. After a key rotation (§4.5)
+//! existing, new and returning members enforce both copy restrictions (§12.9).
 #![cfg(target_os = "linux")]
 #[path = "support/org_daemons.rs"]
 mod org_daemons;
@@ -16,7 +17,26 @@ use support::Daemon;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_with_two_daemons_views_a_view_once_message_once() {
+    // Four daemons share one loopback address and poll the same key log. Give
+    // this temporary broker a lookup budget for all four during enrollment,
+    // rotation and rejoining. Keep the embedded broker's ordinary SQLite journals.
     let alice = Daemon::start().await;
+    let broker = alice.state.path().join("broker");
+    rtk_ipc::ensure_secure_socket_dir(&broker).unwrap();
+    std::fs::write(
+        broker.join("journal.toml"),
+        r#"[journal.authority]
+backend = "sqlite"
+path = "authority.db"
+[journal.evidence]
+backend = "sqlite"
+path = "evidence.db"
+[rate.lookups]
+count = 1200
+per_ms = 60000
+"#,
+    )
+    .unwrap();
     done(&alice, &["up"]).await;
     let place = tempfile::tempdir().unwrap();
     let (bob, endpoint, up) = enrolled(&alice).await;

@@ -9394,7 +9394,12 @@ async fn two_rotated_restrictions_do_not_stop_delivery_or_admission() {
     let all = [&t.alice, &t.bob, &carol];
     t.caught_up(&all).await;
     for member in all {
-        common::confirm_growth(member, t.space).await;
+        if member.device == t.bob.device {
+            // This fixture installed the rotation in the device set alone.
+            common::confirm_growth_with_key(member, t.space, &next).await;
+        } else {
+            common::confirm_growth(member, t.space).await;
+        }
         let held = member
             .endpoint
             .derivative_narrowing(t.space, t.bob.principal)

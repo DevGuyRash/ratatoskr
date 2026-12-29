@@ -1122,24 +1122,26 @@ pub(crate) fn asked(
         if !of.may_have(COPIES) {
             break;
         }
-        if question.restrictions.contains(&seq)
-            || receive::message(ctx.tx, space, seq)?.is_none_or(|held| !held.has_content())
+        // A denied state edit can still have a body: a member may need it to
+        // establish what it was not. Leave that path intact. Only answer from
+        // policy when asked for it or when no original message is available.
+        let policy_only = question.restrictions.contains(&seq);
+        let original = receive::message(ctx.tx, space, seq)?;
+        if (policy_only || original.as_ref().is_none_or(|held| !held.has_content()))
+            && let Some(held) = crate::governance::published(ctx.tx, space, seq)?
+            && (answers || held.device == ctx.inner.device)
         {
-            if let Some(held) = crate::governance::published(ctx.tx, space, seq)?
-                && (answers || held.device == ctx.inner.device)
-            {
-                reply(
-                    ctx,
-                    &record,
-                    sender,
-                    &mut of,
-                    PolicyReply::Restriction(Box::new(held)),
-                )?;
-                ctx.tx.put(GIVEN, &key, &ctx.now)?;
-            }
+            reply(
+                ctx,
+                &record,
+                sender,
+                &mut of,
+                PolicyReply::Restriction(Box::new(held)),
+            )?;
+            ctx.tx.put(GIVEN, &key, &ctx.now)?;
             continue;
         }
-        let Some(held) = receive::message(ctx.tx, space, seq)? else {
+        let Some(held) = original.filter(|_| !policy_only) else {
             continue;
         };
         let header = &held.header.statement;
