@@ -1672,7 +1672,7 @@ where
                 event,
                 reply,
             } => {
-                let result = match self.fence().await {
+                let result = match self.notice_fence().await {
                     Ok(lease) => {
                         // The log of a closed space takes no notice. If it comes back, this one goes behind it.
                         let open = self.state.gap.is_none();
@@ -5574,7 +5574,9 @@ where
         retention: Option<(rtk_types::RetentionClass, Option<Seq>)>,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
-        let lease = self.writable().await?;
+        let lease = self.notice_fence().await?;
+        self.require_whole()?;
+        self.member(&caller)?;
         self.require_open()?;
         let shared = self.shared.clone();
         let now = self.now();
@@ -5652,22 +5654,9 @@ where
                         if generation != Some(expected) {
                             return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
                         }
-                        if retention.is_some() {
-                            let state = rtk_store::ApplyTxn::get_sequenced(
-                                tx,
-                                StateTable::Registers,
-                                space_state_key(),
-                            )
-                            .await?
-                            .as_deref()
-                            .map(rtk_codec::from_slice::<SpaceState>)
-                            .transpose()
-                            .map_err(crate::journal::store_invalid)?;
-                            if state.and_then(|state| state.pending_floor) != pending {
-                                return Err(rtk_store::StoreError::Refused(
-                                    Outcome::PolicyInputStale,
-                                ));
-                            }
+                        let state = crate::journal::notice_state(tx, Some(slot.seq)).await?;
+                        if retention.is_some() && state.pending_floor != pending {
+                            return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
                         }
                         crate::budget::validate_slices(tx, &budget_slices).await
                     })
@@ -7118,6 +7107,20 @@ where
             return self.fenced(published).await;
         }
         Ok(())
+    }
+
+    /// Taking the lease or repairing a settlement can advance the log.
+    /// Read under that fence, keeping the session check for the actual append.
+    async fn notice_fence(&mut self) -> BrokerResult<SequencerLease> {
+        let lease = self.fence().await?;
+        let mut tx = self
+            .shared
+            .journals
+            .primary
+            .sequenced(self.space, lease)
+            .await?;
+        self.sync(&mut tx).await?;
+        Ok(lease)
     }
 
     /// Where the notice of a decision goes that is committed now, at `now`.

@@ -1872,6 +1872,23 @@ pub(crate) fn store_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, StoreErro
     rtk_codec::to_vec(value).map_err(store_invalid)
 }
 
+/// Check the proposed position again under the journal append fence.
+pub(crate) async fn notice_state(
+    tx: &mut impl ApplyTxn,
+    expected: Option<rtk_types::Seq>,
+) -> rtk_store::StoreResult<SpaceState> {
+    let stale = || StoreError::Refused(Outcome::PolicyInputStale);
+    let bytes = tx
+        .get_sequenced(StateTable::Registers, space_state_key())
+        .await?
+        .ok_or_else(stale)?;
+    let state: SpaceState = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
+    if state.gap.is_none().then_some(state.next_seq) != expected {
+        return Err(stale());
+    }
+    Ok(state)
+}
+
 /// What the unapplied journal entries say of positions the primary lacks.
 pub(crate) enum ReplaySlot {
     Burn(u64, Box<rtk_proto::SignedHeader>),

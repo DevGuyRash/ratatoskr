@@ -680,7 +680,12 @@ where
                 notice,
                 ..Default::default()
             },
-            |_| Box::pin(async { Ok(()) }),
+            move |tx| {
+                Box::pin(async move {
+                    crate::journal::notice_state(tx, notice.map(|slot| slot.seq)).await?;
+                    Ok(())
+                })
+            },
         )
         .await?;
     Ok(crate::wire::SecretRevocationAck::Committed {
