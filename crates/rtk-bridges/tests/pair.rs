@@ -194,7 +194,7 @@ async fn a_platform_user_who_starts_talking_gets_a_locked_bridged_pair_never_cal
         .unwrap()
         .registration
         .unwrap();
-    s.restart_bridge();
+    s.base.restart_bridge();
     let reader = s.bridge.registration(second).await.unwrap();
     let reply = s
         .slack_delivery(
