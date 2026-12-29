@@ -151,7 +151,9 @@ impl Service {
     }
     /// Every service an installation can have.
     fn all() -> impl Iterator<Item = Self> {
-        std::iter::once(Self::Endpoint).chain(crate::process::BridgePlatform::ALL.map(Self::Bridge))
+        [Self::Endpoint, Self::Gateway]
+            .into_iter()
+            .chain(crate::process::BridgePlatform::ALL.map(Self::Bridge))
     }
     /// The service whose private state `directory` is.
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
@@ -344,6 +346,25 @@ impl Installation {
             return Err(Error::refused(Outcome::NotFound, "installed service"));
         }
         Ok(rtk_ipc::account_id(&service_account(name)?)?)
+    }
+    pub(crate) fn verify_gateway_account(&self) -> Result<()> {
+        let account = service_account(&Service::Gateway.user())?;
+        let own = rtk_ipc::account_id(&account)?;
+        if own != rtk_ipc::current_user_id()
+            || own == self.operator
+            || own == self.custodian_uid(Service::Gateway)?
+        {
+            return Err(Error::absent("gateway virtual account separation"));
+        }
+        acl::check_private(&service_directory(&Service::Gateway.user()), &account)
+    }
+    pub(crate) fn gateway_program(&self) -> Result<PathBuf> {
+        let path = prefix().join("rtk-gateway.exe");
+        let file = acl::open_administered(&path)?;
+        if self.receipt.files.get(&path) != Some(&hex(file_digest(file)?)) {
+            return Err(Error::denied("the installed gateway changed"));
+        }
+        Ok(path)
     }
     /// SHA-256 of the installed executable.
     pub fn build(&self) -> [u8; 32] {

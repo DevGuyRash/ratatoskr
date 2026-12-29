@@ -49,12 +49,16 @@ sudo /opt/ratatoskr/rtkd install --system --uninstall
 
 What may be installed is decided by `release`, the rule every signed update follows (PRD §7.8): the threshold of the pinned signers, a fresh witnessed head of the release log that contains the release, and no older version without a downgrade statement under the same threshold. Only a rotation the signers sign changes them. The log and its witnesses are replaced only by a release whose signers and former witnesses [changed the trust](../../docs/RELEASING.md#change-the-log-or-the-witnesses): the installer then says which log it trusts now, and refuses a `--release-trust` that no such change leads to. `release-records` in `rtk-e2e/examples` makes such records for a lab or an operator's own machines.
 
-Each service (`endpoint`, and one `bridge-<platform>` per bridge) runs as its own user, `rtk-endpoint` or `rtk-bridge-<platform>`. Each has a custodian of its own, and every custodian runs as `rtk-custodian`, whose state under `/var/lib/rtk-custodian` no other account can list. A custodian's socket admits one client: the user of the service it was installed for, by `SO_PEERCRED`, holding a seed that systemd hands to those two units alone (`LoadCredential=`). The binary is `/opt/ratatoskr/rtkd`; configuration and the receipt are in `/etc/ratatoskr`. All of it is root's. The operator's account, under which their agents also run, reaches a service only through its local API at `/run/rtk-<service>/rtkd.sock`; `rtk --service endpoint …` and `rtkd token --service endpoint` use it with the operator's own credential.
+Each endpoint and bridge service (`endpoint`, and one `bridge-<platform>` per bridge) runs as its own user, `rtk-endpoint` or `rtk-bridge-<platform>`. Each has a custodian of its own, and each of those custodians runs as `rtk-custodian`, whose state under `/var/lib/rtk-custodian` no other account can list. A custodian's socket admits one client: the user of the service it was installed for, by `SO_PEERCRED`, holding a seed that systemd hands to those two units alone (`LoadCredential=`). The binary is `/opt/ratatoskr/rtkd`; configuration and the receipt are in `/etc/ratatoskr`. All of it is root's. The operator's account, under which their agents also run, reaches a service only through its local API at `/run/rtk-<service>/rtkd.sock`; `rtk --service endpoint …` and `rtkd token --service endpoint` use it with the operator's own credential.
+
+For a gateway, supply `--broker gateway=FILE --kt-trust gateway=TRUST_FILE` with the RCE-encoded `RemoteBrokerProvision` and matching `KtTrust` from its enrollment. For private destinations, use `--network gateway=NETWORK_FILE` to provision the gateway custodian.
+
+On Linux and macOS the same installer can add a [separately released gateway](../rtk-gateway/README.md#same-machine-custody). Its supervisor and program run as `rtk-gateway` and its custodian runs as `rtk-gateway-custodian`. Only the service account has the gateway management socket. Agents reach its REST interface with their own delegate credentials. The installation gives the gateway no operator API token.
 
 The custodian states SC-2, and it is in force only while all of the following hold. Both sides check again at every call and otherwise report SC-3 and refuse S2 uses; `rtk --service endpoint daemon status` says which one fails.
 
 - The receipt records a finished installation, and every file it lists is unchanged and root's alone.
-- Both processes run the installed executable, the custodian as `rtk-custodian` with its keys private to it, outside a container.
+- The service and custodian run the installed programs outside a container. The custodian runs under its designated account and keeps its keys private to it.
 - A `ConformanceRecord` under the threshold of the release signers says the harness proved `linux-system-service-identity` with exactly this build (§25 F2).
 - The digest of the custodian's conformance statement is in the custodian key's KT entry. The endpoint certifies the key, its identity authority publishes it, and the endpoint reads it back.
 
@@ -70,7 +74,9 @@ The service starts nothing in the operator's session, so an agent that a message
 
 **Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_macos.rs) assumes a disposable Mac where only the account running the job can use sudo without a password. The operator is a separate administrator with no cached authorization. On the first GitHub runner, every administrator could use sudo without a password. The operator could become root and restart the custodian. The workflow now removes that group-wide exception before the test.
 
-GitHub’s macOS 15 ARM64 runner also had System Integrity Protection (SIP) disabled. The workflow reports its status. A run with SIP off can show how the services behave in that configuration. It cannot establish that installation, operation, upgrade and removal work with SIP enabled as on a new Mac, or which restrictions SIP would enforce. Do not disable SIP to install Ratatoskr.
+**Another local account may be able to interrupt the service.** On GitHub’s Intel and Apple silicon Macs running macOS 15 and 26, even a standard account could restart a system service. The installed custodian also restarted in the macOS installation trial. Restarting the custodian does not by itself give that account access to the keys or disclose the secret. A request in progress can lose its reply. If an operation reports `outcome-unknown`, check whether it took effect before submitting a new request.
+
+All those machines had System Integrity Protection (SIP) disabled. We have not tested the restart with SIP enabled and do not know whether SIP changes the result. Leave SIP enabled. The [installation test](../rtk-e2e/tests/system_install_macos.rs) prints its status and records it in the report.
 
 `sudo rtk install --system` on a Mac is to make the same installation with the same options, records, paths, upgrade and removal as [on Linux](#linux-system-install), under launchd. Each service and every custodian runs under a role account that nobody can log in as, with the aim of keeping programs under your account from reading the keys, tracing the custodian or using its socket. Do not assume that an administrator account has this protection. The conformance record names `macos-system-service-identity`; without one for exactly this build the installation reports SC-3 and says not to count your keys as separated.
 
@@ -92,7 +98,9 @@ What differs from Linux:
 
 ## Windows system install
 
-**Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_windows.rs) started the services under separate virtual accounts and checked which accounts could connect. It stopped when `rtk secret put` reported an I/O failure. Upgrade and removal remain unverified.
+The Windows installer supports the endpoint, bridges and an optional [gateway](../rtk-gateway/README.md#same-machine-custody). The gateway and its custodian have separate virtual accounts. Only an elevated administrator can provision the gateway or collect its one-time delegate handoffs.
+
+**Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_windows.rs) started the services under separate virtual accounts and completed a secret’s creation and use. Copying the running services’ files for inspection failed with sharing violations. Upgrade and removal remain unverified.
 
 An administrator installs the services with the same options in an elevated terminal (PRD §17.5):
 

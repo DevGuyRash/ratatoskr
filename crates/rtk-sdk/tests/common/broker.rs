@@ -262,6 +262,8 @@ struct Inner<P, J> {
 /// as a broker on the way that does not hold the journal could change it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalPage {
+    /// One delayed signed answer from the home, then normal service.
+    SlowOnce,
     /// The page, its progress signed.
     Genuine,
     EmptyProgress,
@@ -2201,6 +2203,10 @@ where
             if pages == JournalPage::StallAfterFirst && read.after != 0 {
                 return Some(Vec::new());
             }
+            if pages == JournalPage::SlowOnce {
+                self.serve_journal_pages(JournalPage::Genuine);
+                tokio::time::sleep(std::time::Duration::from_secs(21)).await;
+            }
             let position = read.after + 1;
             let at = rtk_types::Timestamp::from_millis(position);
             let event = rtk_proto::AuthorityEvent::ControllerSetChange(
@@ -2260,6 +2266,7 @@ where
                 // Answered above.
                 JournalPage::Kept | JournalPage::Withheld => return None,
                 JournalPage::Genuine
+                | JournalPage::SlowOnce
                 | JournalPage::EmptyProgress
                 | JournalPage::StallAfterFirst => rtk_broker::wire::IdentityLog {
                     progress: Some(progress(position, &signer)?),

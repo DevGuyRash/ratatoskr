@@ -295,10 +295,10 @@ fn must(command: &mut Command) -> String {
     assert!(status.success(), "{command:?}: {status} {stdout} {stderr}");
     stdout
 }
-fn systemctl(arguments: &[&str]) -> String {
+pub(crate) fn systemctl(arguments: &[&str]) -> String {
     must(Command::new("/usr/bin/systemctl").args(arguments))
 }
-fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(crate) fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
     command
         .uid(uid)
@@ -308,7 +308,7 @@ fn as_user(uid: u32, program: impl AsRef<std::ffi::OsStr>) -> Command {
         .current_dir("/");
     command
 }
-fn uid(user: &str) -> u32 {
+pub(crate) fn uid(user: &str) -> u32 {
     nix::unistd::User::from_name(user)
         .unwrap()
         .unwrap()
@@ -573,7 +573,7 @@ fn with(mut options: Vec<String>, more: &[&str]) -> Vec<String> {
     options
 }
 
-fn pid(unit: &str) -> String {
+pub(crate) fn pid(unit: &str) -> String {
     systemctl(&["show", "--property=MainPID", "--value", unit])
         .trim()
         .to_owned()
@@ -654,7 +654,11 @@ async fn part(name: &str, report: &mut Report) {
     }
     let world = World::restore().await;
     match name {
-        "custody" => Box::pin(custody(&world, report)).await,
+        "custody" => {
+            Box::pin(crate::installed_gateway::journey("operator", "other")).await;
+            report.step(crate::installed_gateway::PROOF);
+            Box::pin(custody(&world, report)).await;
+        }
         "upgrades" => Box::pin(upgrades(&world, report)).await,
         "organization" => {
             Box::pin(organized_bridge(world.release.options(&world.rtkd, true))).await;
@@ -707,7 +711,24 @@ async fn base(report: &mut Report) {
     .unwrap();
     let bridge = format!("slack={}", bridge.display());
     let [pin, trust] = release.trust();
-    let first = ["--operator", "operator", &pin, &trust, "--bridge", &bridge];
+    let gateway = Release::new("gateway-release");
+    let executable = program("rtk-gateway");
+    let proof = gateway.options(&executable, false);
+    let root = gateway.path("release-trust.rce");
+    let first = [
+        "--operator",
+        "operator",
+        &pin,
+        &trust,
+        "--bridge",
+        &bridge,
+        "--gateway-executable",
+        &proof[1],
+        "--gateway-release",
+        &proof[3],
+        "--gateway-release-trust",
+        &root,
+    ];
 
     // ---- Refusals before anything changes ----
     let unprivileged = rtk(
@@ -749,6 +770,8 @@ async fn base(report: &mut Report) {
     for (unit, user) in [
         ("rtkd-custodian.service", "rtk-custodian"),
         ("rtkd-run.service", "rtk-endpoint"),
+        ("rtkd-gateway.service", "rtk-gateway"),
+        ("rtkd-custodian-gateway.service", "rtk-gateway-custodian"),
         ("rtkd-custodian-bridge-slack.service", "rtk-custodian"),
         ("rtkd-bridge-slack.service", "rtk-bridge-slack"),
     ] {
@@ -1541,6 +1564,10 @@ async fn removal(world: &World, report: &mut Report) {
         "/var/lib/rtk-custodian",
         "/var/lib/rtk-endpoint",
         "/var/lib/rtk-bridge-slack",
+        "/var/lib/rtk-gateway",
+        "/var/lib/rtk-gateway-custodian",
+        "/etc/systemd/system/rtkd-gateway.service",
+        "/etc/systemd/system/rtkd-custodian-gateway.service",
         "/etc/ratatoskr/install.json",
         "/etc/ratatoskr/credentials",
         "/etc/ratatoskr/operator",

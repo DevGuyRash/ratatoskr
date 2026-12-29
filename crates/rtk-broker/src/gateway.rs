@@ -351,7 +351,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    crate::endpoint_evidence::handle(shared, &request.caller, &request.frame).await
+    crate::endpoint_evidence::handle(shared, &request.caller, &request.frame, &Default::default())
+        .await
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

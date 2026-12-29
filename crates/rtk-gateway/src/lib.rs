@@ -33,3 +33,6 @@ pub mod launch;
 mod inventory;
 
 mod management;
+
+#[cfg(windows)]
+pub mod windows_service;

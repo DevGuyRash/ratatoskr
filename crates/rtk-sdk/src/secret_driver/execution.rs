@@ -20,7 +20,7 @@ use rtk_types::{
     EffectClass, EnforcementClass, Generation, HasOutcome, MraClass, Outcome, PrincipalId,
     RequestId, SecretUseDeniedReason, UseClass,
 };
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,6 +77,9 @@ impl Endpoint {
         {
             return Err(Outcome::NotFound.into());
         }
+        let intent = bound::gateway_intent(&input)?;
+        let request = bound::gateway_request(credential, delegate, space, input.request)?;
+        let earlier = self.request_submission(space, request, intent).await?;
         broker.refresh_secret_authority(space).await?;
         self.require_secret_standing(gift).await?;
         let delivery = self.gateway_secret(space, handle).await?;
@@ -122,16 +125,6 @@ impl Endpoint {
         }
         bound::sign_content(&mut params, content.as_deref());
         let arguments = rtk_codec::to_vec(&(handle, &input.use_name, &params))?;
-        let intent = rtk_proto::tagged_digest(
-            "ratatoskr.gateway.secret-intent/1",
-            &(delegate, gift, &arguments),
-        )?;
-        let digest = rtk_proto::tagged_digest(
-            "ratatoskr.gateway.secret-request/1",
-            &(credential, delegate, space, input.request),
-        )?;
-        let request =
-            RequestId::from_bytes(digest[..16].try_into().map_err(|_| Outcome::Malformed)?);
         let deadline = input.deadline.min(gift.expires).min(scope.expires);
         let grant = delivery
             .grants
@@ -183,7 +176,6 @@ impl Endpoint {
         };
         let (output, attempt) = if external {
             let runner = EffectRunner::new(self.clone());
-            let earlier = self.request_submission(space, request, intent).await?;
             let begun = earlier.is_some() && bound::begun(&runner, space, request).await;
             if !begun {
                 if deadline <= self.now() {
@@ -220,7 +212,7 @@ impl Endpoint {
             let ended = Box::pin(runner.run(broker, space, request, &system))
                 .await
                 .map_err(|e| {
-                    if begun || system.attempted.load(std::sync::atomic::Ordering::Acquire) {
+                    if begun || system.attempted.load(Ordering::Acquire) {
                         unknown()
                     } else {
                         e
@@ -236,9 +228,18 @@ impl Endpoint {
                     .and_then(|a| a.last().copied()),
             )
         } else {
-            (system.perform(UseEffect::Internal).await?, None)
+            let answer = system.perform(UseEffect::Internal).await?;
+            match answer.result {
+                UseResult::Done { output, .. } => (output.to_vec(), None),
+                UseResult::Refused(outcome) => return Err(outcome.into()),
+            }
         };
-        self.require_secret_standing(gift).await?;
+        if external {
+            broker.refresh_authority().await.map_err(|_| unknown())?;
+        }
+        if let Err(error) = self.require_secret_standing(gift).await {
+            return Err(if external { unknown() } else { error });
+        }
         Ok(SecretUseResult {
             handle,
             output: serde_json::from_slice(&output).map_err(|_| unknown())?,
@@ -250,7 +251,7 @@ impl Endpoint {
 }
 
 impl<G: Gate + Send> Use<'_, G> {
-    async fn perform(&self, effect: UseEffect) -> Result<Vec<u8>> {
+    async fn perform(&self, effect: UseEffect) -> Result<UseAnswer> {
         super::carry_feed(self.gate, self.delivery.gift.handle, |query| {
             self.broker.custodian_feed(query)
         })
@@ -295,10 +296,7 @@ impl<G: Gate + Send> Use<'_, G> {
         if answer.in_doubt() {
             return Err(unknown());
         }
-        match answer.result {
-            UseResult::Done { output, .. } => Ok(output.to_vec()),
-            UseResult::Refused(outcome) => Err(outcome.into()),
-        }
+        Ok(answer)
     }
 
     async fn invoke(
@@ -375,6 +373,8 @@ impl<G: Gate + Send> Use<'_, G> {
         if self.deadline <= self.endpoint.now() {
             return Err(Outcome::TimedOut.into());
         }
+        // From here on only the custodian can say that nothing left.
+        self.attempted.store(true, Ordering::Release);
         match self.gate.ask(GateCall::Use(Box::new(call))).await {
             Ok(GateAnswer::Use(answer)) => Ok(answer),
             Ok(GateAnswer::Refused(outcome)) => Err(outcome.into()),
@@ -398,14 +398,43 @@ impl<G: Gate + Send> ExternalSystem for Use<'_, G> {
             return CallResult::NotSent;
         }
         let response = |body| ExternalResponse { status: None, body };
-        self.attempted
-            .store(true, std::sync::atomic::Ordering::Release);
-        match self.perform(permit.custodian_effect()).await {
-            Ok(output) => CallResult::Done(response(output)),
-            Err(error) if matches!(error.outcome(), Outcome::OutcomeUnknown { .. }) => {
-                CallResult::Ambiguous(response(Vec::new()))
+        let mut answer = self.perform(permit.custodian_effect()).await;
+        // Retry once under the very same permit. Each pass checks the deadline,
+        // credential and current authority again.
+        if answer.as_ref().is_ok_and(|a| a.retry_ready) {
+            self.attempted.store(false, Ordering::Release);
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            answer = self.perform(permit.custodian_effect()).await;
+        }
+        // Preflight can report a failure either as a gate error or as a
+        // settled refusal. Neither sends a use to the destination.
+        let outcome = match answer {
+            Ok(answer) if answer.retry_ready => {
+                self.attempted.store(false, Ordering::Release);
+                return CallResult::NotSent;
             }
-            Err(error) => CallResult::Refused(response(error.outcome().to_string().into_bytes())),
+            Ok(answer) => match answer.result {
+                UseResult::Done { output, .. } => {
+                    return CallResult::Done(response(output.to_vec()));
+                }
+                UseResult::Refused(outcome) => outcome,
+            },
+            Err(error) => error.outcome(),
+        };
+        match outcome {
+            Outcome::OutcomeUnknown { .. } => CallResult::Ambiguous(response(Vec::new())),
+            Outcome::TargetUnavailable
+            | Outcome::Overloaded
+            | Outcome::PolicyInputStale
+            | Outcome::SecretBudgetUnreachable
+            | Outcome::JournalUnavailable
+            | Outcome::Fenced
+            | Outcome::TimedOut
+                if !self.attempted.load(Ordering::Acquire) =>
+            {
+                CallResult::NotSent
+            }
+            _ => CallResult::Refused(response(outcome.to_string().into_bytes())),
         }
     }
     async fn lookup(&self, _: &EffectPermit) -> LookupAnswer {

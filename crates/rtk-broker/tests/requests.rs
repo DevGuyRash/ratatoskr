@@ -3268,6 +3268,12 @@ async fn reconcile_evidence(env: Env) {
         submit(&mut owner, foreign).await.unwrap_err(),
         Outcome::PolicyDenied
     );
+    let mut missing = confirmed.clone();
+    missing.ceremony.as_mut().unwrap().posture = None;
+    assert_eq!(
+        submit(&mut owner, missing).await.unwrap_err(),
+        Outcome::PolicyDenied
+    );
     let mut changed = confirmed.clone();
     changed.resolution = Resolution::Abandoned;
     assert_eq!(

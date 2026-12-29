@@ -530,3 +530,108 @@ async fn across_rotation(env: Env) {
         Some(Outcome::PolicyInputStale)
     );
 }
+
+#[tokio::test]
+async fn member_pages_can_take_longer_than_the_visibility_check() {
+    let _others = PAUSES.read().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, _, journal) = counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut owner).await;
+    let sent = send_text(&mut owner, space, 0, b"burn").await;
+    let request = burn(&owner.id, space, &sent);
+    open_or_refusal::<AuthorityAck>(&owner.call(&request).await).unwrap();
+    let spaces = [space];
+    let initial = feeds(&mut owner, &broker.key, &spaces, &[]).await.unwrap();
+    assert_eq!(initial.burns.len(), 1);
+
+    // With the journal settled, both handlers fetch the entries only after
+    // checking the roster. Hold the actual page past the 250 ms lookup round.
+    let slow_page = || {
+        let (seen, release) = journal.hold_journal_read(Scope::Space(space));
+        async move {
+            tokio::time::timeout(WAIT, seen).await.unwrap().unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let _ = release.send(());
+        }
+    };
+    let (burn, ()) = tokio::join!(burn_page(&mut owner, space), slow_page());
+    let (snapshot, ()) = tokio::join!(feeds(&mut owner, &broker.key, &spaces, &[]), slow_page());
+    let page = rtk_codec::from_slice::<Signed<rtk_broker::burn_feed::Page>>(&burn.body)
+        .map(|page| page.verify(&broker.key).unwrap().query.space)
+        .map_err(|_| refused(&burn));
+    assert_eq!((page.as_ref().err(), snapshot.as_ref().err()), (None, None));
+    assert_eq!(page.unwrap(), space);
+    assert_eq!(snapshot.unwrap().cursors, initial.cursors);
+    owner.close().await;
+    broker.stop().await;
+}
+
+#[tokio::test]
+async fn feed_visibility_is_bounded_until_every_space_is_known() {
+    use std::time::Duration;
+    let _others = PAUSES.read().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let (broker, primary, _) = counting::start(&env, Start::default()).await;
+    let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut stranger = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let private = create_space(&mut owner).await;
+    let missing = SpaceId::from_bytes(random16());
+    let own = create_space(&mut stranger).await;
+    for burn in [false, true] {
+        for (member, space, stalled) in [
+            (false, private, false),
+            (false, missing, false),
+            (true, private, true),
+            (false, private, true),
+            (false, missing, true),
+        ] {
+            let (client, first) = if member {
+                (&mut owner, private)
+            } else {
+                (&mut stranger, own)
+            };
+            // Block both the handler and the independent roster check.
+            let barriers = stalled.then(|| {
+                [
+                    primary.hold_next_register_read(space),
+                    primary.hold_next_register_read(space),
+                ]
+            });
+            let start = tokio::time::Instant::now();
+            let answer = tokio::time::timeout(WAIT, async {
+                if burn {
+                    refused(&burn_page(client, space).await)
+                } else {
+                    let spaces = if member {
+                        vec![space]
+                    } else {
+                        vec![first, space]
+                    };
+                    feeds(client, &broker.key, &spaces, &[])
+                        .await
+                        .err()
+                        .unwrap()
+                }
+            })
+            .await
+            .unwrap();
+            assert!(start.elapsed() >= Duration::from_millis(250));
+            let expected = if stalled {
+                Outcome::TargetUnavailable
+            } else {
+                Outcome::NotFound
+            };
+            assert_eq!(answer, expected, "member={member}, stalled={stalled}");
+            if let Some(barriers) = barriers {
+                for (mut seen, release) in barriers {
+                    seen.try_recv().unwrap();
+                    assert!(release.is_closed());
+                }
+            }
+        }
+    }
+    owner.close().await;
+    stranger.close().await;
+    broker.stop().await;
+}
