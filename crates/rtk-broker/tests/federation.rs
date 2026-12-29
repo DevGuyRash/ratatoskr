@@ -5557,8 +5557,6 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
         compromised_since: None,
         requested_at: now(),
     };
-    let ended: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
-    assert!(matches!(ended, SecretRevocationAck::Committed { .. }));
     let revoked: AuthorityAck =
         open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
     assert!(!revoked.deduplicated);
@@ -5591,6 +5589,11 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
         }
     }
     assert!(taken < FLOOD, "every delivery passed the revocation");
+    // A delivery (or a mirror part) is already waiting. A later secret end
+    // must still precede both when the index opens.
+    let ended: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
+    assert!(matches!(ended, SecretRevocationAck::Committed { .. }));
+    assert!(fake.recv(QUIET).await.is_none());
     drop(held);
     let mut revocation = false;
     let mut secret = false;
@@ -5612,11 +5615,14 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
                 if is_end(&frame) {
                     secret = true;
                 } else {
+                    assert!(secret, "an ordinary delivery passed the waiting secret end");
                     taken += 1;
                 }
             }
             Some(PeerMessage::JournalPart { .. }) => {
                 assert!(revocation, "the revocation goes first");
+                assert!(secret, "a journal copy passed the waiting secret end");
+                assert!(taken >= FLOOD, "a journal copy passed queued deliveries");
                 copy = true;
             }
             Some(_) => {}

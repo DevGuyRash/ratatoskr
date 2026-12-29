@@ -2234,3 +2234,229 @@ async fn the_incoming_authority_queue_charges_bytes_before_reading_more() {
     drop(peer);
     broker.stop().await;
 }
+
+/// A local confirmation behind a stopped index. All subsequent pages stay full
+/// because another node commits before we let this node read each next page.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_excluded_rows_keep_filling_pages() {
+    full_pages(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_announced_rows_keep_filling_pages() {
+    full_pages(false).await;
+}
+
+async fn withdraw(env: &Env, broker: &TestBroker) -> DeviceId {
+    let person = env.org.identity();
+    let device = env.org.device_of(person.principal).device;
+    let mut client = Client::connect(broker.addr, &env.ca, &person).await;
+    let revoke = rtk_broker::wire::RevokeSubmit {
+        id: RevocationId::from_bytes(random16()),
+        target: RevocationTarget::Device {
+            principal: person.principal,
+            device,
+        },
+        compromised_since: None,
+        requested_at: now(),
+    };
+    let ack: AuthorityAck = open_or_refusal(&client.call(&revoke).await).unwrap();
+    assert!(!ack.deduplicated);
+    client.close().await;
+    device
+}
+
+async fn full_pages(excluded: bool) {
+    let Some(env) = Env::new(Backend::Postgres).await else {
+        return;
+    };
+    let (partner, second) = beside(&env).await;
+    let mut options = Start {
+        node: true,
+        ..partner.options(&env, partner.org.anchor.clone())
+    };
+    options.limits.catch_up_page = 1;
+    let peers = vec![partner.pin.clone()];
+    let first = partner
+        .site
+        .start(&env, peers.clone(), options.clone())
+        .await;
+    let (other, primary, _) = counting::start_site(&env, &second, peers, options).await;
+    let mut source = partner.replay(&first, &[]).await;
+    let mut peer = partner.replay_to(&second, &other, &[]).await;
+    let held = primary.hold_revocations().await;
+    let device = withdraw(&env, &other).await;
+    let mut pages = primary.pace_revocations();
+    let mut append = async || {
+        if excluded {
+            let entry = partner.proven();
+            source.send(&entry.message).await;
+            wait_revoked(&first, &entry).await;
+        } else {
+            withdraw(&env, &first).await;
+        }
+    };
+    append().await;
+    append().await;
+    peer.send(&PeerMessage::Lookup {
+        id: 412,
+        identifier: rtk_kt::LookupIdentifier::Principal(partner.org.identity().principal),
+    })
+    .await;
+    assert!(peer.recv(QUIET).await.is_none(), "passed the confirmation");
+    drop(held);
+    let mut advanced = 0;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        let fill = async {
+            while let Some(page) = pages.recv().await {
+                append().await;
+                advanced += 1;
+                let _ = page.send(());
+            }
+        };
+        let read = async {
+            let Some(PeerMessage::Authority { event, .. }) = peer.recv(WAIT).await else {
+                panic!("local revocation must go first");
+            };
+            assert!(matches!(*event, AuthorityEvent::Revocation {
+                target: RevocationTarget::Device { device: d, .. }, ..
+            } if d == device));
+            loop {
+                match peer.recv(WAIT).await {
+                    Some(PeerMessage::Found { id: 412, .. }) => break,
+                    Some(PeerMessage::Authority { .. }) if !excluded => {}
+                    _ => panic!("unexpected traffic or reset"),
+                }
+            }
+        };
+        tokio::select! {
+            () = fill => panic!("page reader stopped"),
+            () = read => {}
+        }
+    })
+    .await
+    .expect("full pages silenced the queued answer");
+    assert!(advanced >= 2);
+    assert!(other.running.peered(peer.id));
+    drop((source, peer, pages));
+    other.stop().await;
+    first.stop().await;
+}
+
+#[derive(Clone, Copy)]
+enum Stall {
+    Checkpoint,
+    Cursor,
+    Snapshot,
+    Resume,
+    EarlyReady,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_checkpoint_deadline() {
+    replay_after(Stall::Checkpoint).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_cursor_deadline() {
+    replay_after(Stall::Cursor).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_snapshot_deadline() {
+    replay_after(Stall::Snapshot).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_resume_deadline() {
+    replay_after(Stall::Resume).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_order_ready_before_resume() {
+    replay_after(Stall::EarlyReady).await;
+}
+
+async fn replay_after(stall: Stall) {
+    let Some(env) = Env::new(Backend::Sqlite).await else {
+        return;
+    };
+    let partner = Partner::new(&env);
+    let settings = FederationSettings {
+        listen: partner.site.address(),
+        identity: partner.site.cert.identity(),
+        peers: vec![partner.pin.clone()],
+    };
+    let options = partner.options(&env, partner.org.anchor.clone());
+    let (broker, primary, journal) = counting::start_with(&env, options, Some(settings)).await;
+    let device = withdraw(&env, &broker).await;
+    let (_, scope, _) = primary.revocations(None, 1).await.unwrap()[0];
+    let mut gate = None;
+    let blocked = match stall {
+        Stall::Checkpoint => {
+            let mut input = Vec::new();
+            let peer = BrokerId::from_key(&partner.pin.key);
+            for part in [
+                b"ratatoskr.federation.replay-checkpoint-v2".as_slice(),
+                partner.site.id().as_bytes(),
+                peer.as_bytes(),
+                &rtk_codec::to_vec(&partner.pin.orgs).unwrap(),
+            ] {
+                rtk_codec::write_bytes(&mut input, part);
+            }
+            let id = rtk_codec::to_vec(&(rtk_crypto::sha256(&input), scope)).unwrap();
+            Some(primary.hold_next_state(Scope::Deployment, place("replay-position", &id)))
+        }
+        Stall::Cursor => {
+            gate = Some(primary.hold_revocations().await);
+            None
+        }
+        Stall::Snapshot => Some(journal.hold_read(scope)),
+        Stall::Resume | Stall::EarlyReady => None,
+    };
+    let mut peer = FakePeer::before_resume(
+        &partner.site,
+        &partner.ca,
+        &partner.cert,
+        partner.key.clone(),
+        None,
+    )
+    .await
+    .unwrap();
+    match stall {
+        Stall::Resume => peer.send(&PeerMessage::Ping).await,
+        Stall::EarlyReady => {
+            peer.send(&PeerMessage::AuthoritySynced).await;
+            peer.send(&PeerMessage::AuthorityReady).await;
+        }
+        _ => {
+            peer.send(&PeerMessage::AuthorityResume {
+                positions: BTreeMap::new(),
+            })
+            .await
+        }
+    }
+    let release = if let Some((paused, release)) = blocked {
+        reached(paused, "the startup read began").await;
+        Some(release)
+    } else {
+        None
+    };
+    let wait = if matches!(stall, Stall::EarlyReady) {
+        3
+    } else {
+        15
+    };
+    peer.expect_reset(Duration::from_secs(wait)).await;
+    assert!(!broker.running.peered(peer.id));
+    drop((gate, release, peer));
+    let mut resumed = partner.replay(&broker, &[]).await;
+    let Some(PeerMessage::Authority { event, .. }) = resumed.recv(WAIT).await else {
+        panic!("reconnect did not replay");
+    };
+    assert!(matches!(*event, AuthorityEvent::Revocation {
+        target: RevocationTarget::Device { device: d, .. }, ..
+    } if d == device));
+    drop(resumed);
+    broker.stop().await;
+}

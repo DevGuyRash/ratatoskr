@@ -5,6 +5,8 @@ use rtk_store::*;
 use rtk_types::{DeviceId, Generation, Outcome, Seq, SpaceId, Timestamp};
 use std::sync::{Arc, Mutex};
 
+type PagePermit = tokio::sync::oneshot::Sender<()>;
+
 struct ApplyFailure {
     /// Nothing fails before a transaction of this scope began.
     after: Option<Scope>,
@@ -90,9 +92,11 @@ pub struct Counting<S> {
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     index_reads: Arc<Mutex<usize>>,
+    before_page: Arc<Mutex<Option<tokio::sync::mpsc::Sender<PagePermit>>>>,
     index_gate: Arc<tokio::sync::RwLock<()>>,
     standing_reads: Arc<Mutex<std::collections::BTreeMap<Scope, StandingReads>>>,
     standing_stall: Arc<Mutex<Option<ScopeStall>>>,
+    read_stall: Arc<Mutex<Option<ScopeStall>>>,
     head_stall: Arc<Mutex<Option<ScopeStall>>>,
     appended_stall: Arc<Mutex<Option<ScopeStall>>>,
     generation_task: Arc<Mutex<Option<tokio::task::Id>>>,
@@ -120,9 +124,11 @@ impl<S> Counting<S> {
             scopes_before_failure: Arc::default(),
             unavailable: Arc::default(),
             index_reads: Arc::default(),
+            before_page: Arc::default(),
             index_gate: Arc::default(),
             standing_reads: Arc::default(),
             standing_stall: Arc::default(),
+            read_stall: Arc::default(),
             head_stall: Arc::default(),
             appended_stall: Arc::default(),
             generation_task: Arc::default(),
@@ -159,6 +165,13 @@ impl<S> Counting<S> {
     /// Hold every read of the index of revocations until the guard is dropped.
     pub async fn hold_revocations(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         self.index_gate.clone().write_owned().await
+    }
+
+    /// Let another writer commit before each successive index page is read.
+    pub fn pace_revocations(&self) -> tokio::sync::mpsc::Receiver<PagePermit> {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        *self.before_page.lock().unwrap() = Some(tx);
+        rx
     }
 
     pub fn revocation_reads(&self) -> (usize, usize) {
@@ -209,6 +222,16 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.appended_stall, scope)
+    }
+
+    pub fn hold_read(
+        &self,
+        scope: Scope,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        hold_scope(&self.read_stall, scope)
     }
 
     pub fn hold_head(
@@ -741,6 +764,15 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
     ) -> StoreResult<Vec<(u64, Scope, u64)>> {
         *self.index_reads.lock().unwrap() += 1;
         let _open = self.index_gate.read().await;
+        let pace = self.before_page.lock().unwrap().clone();
+        if let Some(tx) = pace
+            && after.is_some_and(|cursor| cursor > 0)
+        {
+            let (release, released) = tokio::sync::oneshot::channel();
+            if tx.send(release).await.is_ok() {
+                let _ = released.await;
+            }
+        }
         self.inner.revocations(after, limit).await
     }
     fn applied_head(
@@ -837,14 +869,23 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         self.inner.head(scope).await
     }
 
-    fn read_from(
+    async fn read_from(
         &self,
         scope: Scope,
         position: u64,
         max: usize,
-    ) -> impl Future<Output = StoreResult<Vec<JournalEntry>>> + Send {
+    ) -> StoreResult<Vec<JournalEntry>> {
         self.reads.lock().unwrap().push((scope, position));
-        self.inner.read_from(scope, position, max)
+        let stall = self
+            .read_stall
+            .lock()
+            .unwrap()
+            .take_if(|s| s.scope == scope);
+        if let Some(stall) = stall {
+            let _ = stall.observed.send(());
+            let _ = stall.released.await;
+        }
+        self.inner.read_from(scope, position, max).await
     }
 
     fn find_dedup(

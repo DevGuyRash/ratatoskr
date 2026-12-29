@@ -383,6 +383,24 @@ impl FakePeer {
         synced: bool,
         positions: std::collections::BTreeMap<rtk_proto::Scope, (u64, rtk_proto::EntryHash)>,
     ) -> Option<Self> {
+        let mut peer = Self::before_resume(site, ca, cert, key, receive_buffer).await?;
+        peer.send(&PeerMessage::AuthorityResume { positions }).await;
+        if !synced {
+            return Some(peer);
+        }
+        peer.send(&PeerMessage::AuthoritySynced).await;
+        peer.finish_sync().await?;
+        Some(peer)
+    }
+
+    /// Authenticate without telling the broker where to start replay.
+    pub async fn before_resume(
+        site: &Site,
+        ca: &PeerCa,
+        cert: &PeerCert,
+        key: SigningKey,
+        receive_buffer: Option<u32>,
+    ) -> Option<Self> {
         let tls = peer_tls(site, ca.root(), Some(cert), receive_buffer)
             .await
             .unwrap();
@@ -412,13 +430,28 @@ impl FakePeer {
             }
             other => panic!("expected the broker's hello, got {other:?}"),
         }
-        peer.send(&PeerMessage::AuthorityResume { positions }).await;
-        if !synced {
-            return Some(peer);
-        }
-        peer.send(&PeerMessage::AuthoritySynced).await;
-        peer.finish_sync().await?;
         Some(peer)
+    }
+
+    /// Observe an actual disconnect, distinguishing it from a quiet socket.
+    pub async fn expect_reset(&mut self, within: Duration) {
+        tokio::time::timeout(within, async {
+            while let Some(Ok(frame)) = self.ws.next().await {
+                if let Message::Binary(bytes) = frame {
+                    assert!(
+                        matches!(
+                            PeerMessage::decode(&bytes).unwrap(),
+                            PeerMessage::Ping
+                                | PeerMessage::AuthorityResume { .. }
+                                | PeerMessage::AuthorityReady
+                        ),
+                        "traffic escaped before replay"
+                    );
+                }
+            }
+        })
+        .await
+        .expect("the broker left the link open");
     }
 
     /// Complete the §18.6 authority replay handshake before waiting for link readiness.
