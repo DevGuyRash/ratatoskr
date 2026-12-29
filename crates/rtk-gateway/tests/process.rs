@@ -29,6 +29,22 @@ use std::{path::Path, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use zeroize::Zeroizing;
 
+#[test]
+fn an_unknown_use_keeps_its_reason_without_claiming_a_refusal() {
+    use rtk_sdk::{EffectOutcome, SdkError, secret_driver::bound};
+    use rtk_types::{Outcome, UnknownReason};
+
+    for reason in [None, Some(UnknownReason::EvidenceGap)] {
+        let ended = EffectOutcome::OutcomeUnknown { reason };
+        let outcome = bound::projection(ended).unwrap_err();
+        let sdk = rtk_gateway::Error::from(SdkError::Outcome(outcome.clone()));
+        for error in [sdk, rtk_gateway::Error::from(outcome)] {
+            assert_eq!(error.outcome, Outcome::OutcomeUnknown { reason });
+            assert_eq!(error.reason, "whether the operation took effect is unknown");
+        }
+    }
+}
+
 fn json(path: &Path, value: &impl serde::Serialize) {
     std::fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
 }

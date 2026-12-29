@@ -940,26 +940,29 @@ pub async fn refresh(mut env: super::Env) {
         unmark(true);
         custody.conformance().await.unwrap();
         assert_eq!(custody.class(), Sc3);
+        // The peer also checks placement after the pause. Let both checks
+        // of the older request succeed without starting a new refresh.
+        unmark(false);
         release.send(()).unwrap();
     });
-    let _ = late;
+    late.unwrap();
     assert_eq!(
         custody.class(),
         Sc3,
         "older evidence undid a newer withdrawal"
     );
-    unmark(false);
     custody.refresh(endpoint, &client).await.unwrap();
     assert_eq!(custody.class(), Sc1);
     unmark(true);
     let (arrived, release) = remote.hold_next();
-    let (_old, ()) = tokio::join!(custody.conformance(), async {
+    let (old, ()) = tokio::join!(custody.conformance(), async {
         arrived.await.unwrap();
         unmark(false);
         custody.refresh(endpoint, &client).await.unwrap();
         assert_eq!(custody.class(), Sc1);
         release.send(()).unwrap();
     });
+    old.unwrap();
     assert_eq!(custody.class(), Sc1, "a late withdrawal undid the repair");
     client.close().await;
     broker.stop().await;
