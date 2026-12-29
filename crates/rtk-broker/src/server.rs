@@ -648,10 +648,10 @@ where
 /// The session behind an HTTPS request, after checking its proof of possession: refused
 /// `signature-invalid`, or `overloaded` with a retry delay when the session's replay memory is
 /// full (see [`unauthenticated`]).
-fn authenticate<P, J>(
+async fn authenticate<P, J>(
     server: &Server<P, J>,
     parts: &http::request::Parts,
-    body: &[u8],
+    body: Bytes,
 ) -> BrokerResult<Arc<Session>>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -676,14 +676,24 @@ where
         .uri
         .path_and_query()
         .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned());
-    session.verify_request(
-        &proof,
-        parts.method.as_str(),
-        &path,
-        body,
-        now,
-        &shared.limits,
-    )?;
+    let verifier = session.clone();
+    let clock = shared.clock.clone();
+    let method = parts.method.clone();
+    let limits = shared.limits;
+    crate::space::run_compute(shared, move || {
+        verifier.verify_request(
+            &proof,
+            method.as_str(),
+            &path,
+            &body,
+            clock.as_ref(),
+            &limits,
+        )
+    })
+    .await?;
+    if session.ended(shared.now()).is_some() {
+        return Err(invalid());
+    }
     session.liveness.heard();
     Ok(session)
 }
@@ -718,7 +728,7 @@ where
         Ok(body) => body,
         Err(refused) => return refused.response(),
     };
-    let session = match authenticate(&server, &parts, &body) {
+    let session = match authenticate(&server, &parts, body.clone()).await {
         Ok(session) => session,
         Err(error) => return unauthenticated(error),
     };
@@ -801,7 +811,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     let (parts, _) = request.into_parts();
-    let session = match authenticate(&server, &parts, &[]) {
+    let session = match authenticate(&server, &parts, Bytes::new()).await {
         Ok(session) => session,
         Err(error) => return unauthenticated(error),
     };
@@ -846,7 +856,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     let (parts, _) = request.into_parts();
-    let session = match authenticate(&server, &parts, &[]) {
+    let session = match authenticate(&server, &parts, Bytes::new()).await {
         Ok(session) => session,
         Err(error) => return unauthenticated(error),
     };

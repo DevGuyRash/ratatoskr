@@ -206,12 +206,30 @@ async fn stream(
     Path(token): Path<String>,
     mut request: Request,
 ) -> Response {
-    let headers = request.headers();
+    let judge = desk
+        .judge
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let Some(judge) = judge else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
     let url = format!("{}/{token}", desk.media);
-    if voice::authentic_stream(&desk.key, headers, &url, now).is_err() {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let key = desk.key;
+    let signed_headers = request.headers().clone();
+    let Ok(check) = judge
+        .pool
+        .submit(move || voice::authentic_stream(&key, &signed_headers, &url, now))
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match check.await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+    let headers = request.headers();
     let taker = desk
         .expected
         .lock()
