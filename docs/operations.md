@@ -150,7 +150,16 @@ When an organization-managed agent answers an E3 or high-authority question with
 
 After a one-key controller change, reconnect each device to read the identity journal through the deadline. A device that has received only a broadcast cannot conclude that nobody objected. An objection sequenced before the deadline counts even if the notice reaches that device later. The `H-RACE-9` rehearsal checks the deadline and both sides of it.
 
-For a controller reveal of your own stored secret, use a separate deciding device holding enough controller keys for immediate authorization (at least two). The one-key waiting option is unavailable in this build.
+To see your own stored secret again, run `rtkd device reveal` on a separate deciding device. Give the key it prints to `rtk secret reveal`, and paste back what that prints. With two controller keys on that device, confirm once and hand in the confirmation with `rtk confirm`. The value then appears on that device alone.
+
+With one controller key, all your devices first have 72 hours to object:
+
+1. The deciding device says that it holds too few keys, and prints two lines after you confirm. Keep both, and the key from the start.
+2. Hand in the second line with `rtk consent answer --args @FILE`. The 72 hours start then. The answer names a proposal. To stop the reveal, run `rtk controller object` with that proposal on any of your devices.
+3. After 72 hours, and within two days of that, hand in the first line with `rtk confirm --args @FILE`. Handed in earlier, it says until when your devices can object. A custodian installed apart from the daemon learns the end of the wait from your organization's identity authority, which can take another hour.
+4. Run `rtk secret reveal` again with the same key, and give its answer to `rtkd device reveal --finish` on the deciding device.
+
+While a reveal waits, another key for the same secret is refused, so nobody can restart the wait unnoticed. Until the wait ends, the key that signed counts for no other high-risk controller decision. `rtk explain controller` and `rtk consent review` show on each of your devices what waits. If you did not ask for it, object and replace the controller key. Where your whole controller set is a single key, only the identity authority of your organization can object.
 
 Use `rtk explain controller` to see which controller keys authorized approvals and completed reveals recorded on this endpoint. Each entry names a space and sequence. After a compromise, `rtk explain revocation` lists the affected actions for the revoked key and time range. Review those requests and rotate any revealed credential at its source. A recorded reveal means the custodian sealed it for the deciding device. The endpoint cannot tell whether a person read it.
 

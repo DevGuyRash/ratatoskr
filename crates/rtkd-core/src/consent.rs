@@ -788,6 +788,10 @@ fn render(shown: &ConsentUnderReview, events: &rtk_identity::IdentityState) -> S
             ControllerStatementBody::ControllerChange { .. } => {
                 ("the controller keys of this principal change", &[][..])
             }
+            ControllerStatementBody::RevealAllow { .. } => (
+                "the value of a stored secret can be shown on the device that asked",
+                &[][..],
+            ),
             _ => (
                 "another signed change of this principal takes effect",
                 &[][..],

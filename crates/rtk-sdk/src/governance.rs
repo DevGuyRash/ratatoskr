@@ -2346,6 +2346,7 @@ pub(crate) fn apply_effect(ctx: &Ctx<'_>, statement: &SignedControllerStatement)
         | ControllerStatementBody::Veto { .. }
         | ControllerStatementBody::AskAnswer { .. }
         | ControllerStatementBody::MentionPull { .. }
+        | ControllerStatementBody::RevealAllow { .. }
         | ControllerStatementBody::DispatchAllow { .. }
         | ControllerStatementBody::Approval { .. }
         | ControllerStatementBody::Reveal { .. } => {}

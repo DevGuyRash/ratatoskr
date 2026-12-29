@@ -1085,7 +1085,7 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
         ControllerStatementBody::Veto { .. } => {
             Some("any device of the principal vetoes a change: use `rtk controller object`")
         }
-        ControllerStatementBody::Reveal { .. } => {
+        ControllerStatementBody::Reveal { .. } | ControllerStatementBody::RevealAllow { .. } => {
             Some("a reveal is made for a key this device generates: use `rtkd device reveal`")
         }
         _ => None,

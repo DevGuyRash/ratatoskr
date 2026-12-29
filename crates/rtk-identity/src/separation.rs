@@ -291,6 +291,48 @@ impl Statement for DeviceCustodian {
     }
 }
 
+/// A reveal that fewer controller keys signed than reveal at once, and to which nobody objected within
+/// the window (§12.9), as the identity authority says it for a custodian that reads no journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettledReveal {
+    /// The digest the confirming device signed for it, which names the policy, the device and the key
+    /// the value is sealed to.
+    pub decision: [u8; 32],
+    /// When its window ended.
+    pub at: Timestamp,
+}
+
+impl SettledReveal {
+    /// The most that are named at once.
+    pub const MAX: usize = 16;
+    /// How long after the window's end it is named. The broker dates an objection before it hands it
+    /// over, so one that came at the last moment is here by then.
+    const MARGIN: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(1);
+
+    /// Those that `statements`, a journal read to its end at `now`, leave to be carried out.
+    pub fn among(statements: &[crate::StatementRecord], now: Timestamp) -> Vec<Self> {
+        let mut settled: Vec<_> = statements
+            .iter()
+            .filter_map(|record| {
+                let rtk_proto::ControllerStatementBody::RevealAllow { decision, .. } =
+                    record.statement.statement.body
+                else {
+                    return None;
+                };
+                let crate::StatementState::Applied { at } = record.state else {
+                    return None;
+                };
+                let lapses = at.saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME);
+                (at.saturating_add(Self::MARGIN) <= now && now < lapses)
+                    .then_some(Self { decision, at })
+            })
+            .collect();
+        // The newest are kept.
+        settled.drain(..settled.len().saturating_sub(Self::MAX));
+        settled
+    }
+}
+
 /// Whose key a device's key is, as the org's identity authority says it from the principal's own
 /// journal (§7.6, §7.11, §17.5). A person's first device certifies itself, so no signature in the
 /// device-set chain or the log ties its key to the person; this one does, for whoever pins the org's
@@ -314,6 +356,9 @@ pub struct NamedDevice {
     pub controllers: Vec<KeyMaterial>,
     /// The device's own certificate of its custodian.
     pub custodian: Option<Signed<rtk_proto::CustodianKeyCertificate>>,
+    /// The reveals nobody objected to in time. Only a device that decides is told them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled: Vec<SettledReveal>,
     /// When it was said.
     pub at: Timestamp,
     /// Until when it counts.
@@ -350,6 +395,7 @@ impl NamedDevice {
             return Err(IdentityError::PolicyInputStale);
         }
         if named.controllers.len() > MAX_KEYS
+            || named.settled.len() > SettledReveal::MAX
             || named.expires > named.at.saturating_add(Self::LIFETIME)
         {
             return Err(IdentityError::PolicyDenied);

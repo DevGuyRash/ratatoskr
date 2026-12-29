@@ -8,7 +8,7 @@ use rtk_crypto::rand_core::OsRng;
 use rtk_crypto::{KeyClass, SigningKey, X25519Public, X25519Secret};
 use rtk_custodian::protocol::{GenerateSpec, GrantFacts, IngestAnswer, RevealCall};
 use rtk_custodian::{Custodian, KeyEvidence, KeyPins};
-use rtk_identity::{IdentityAuthorityKeyCertificate, NamedDevice, OrgRoot};
+use rtk_identity::{IdentityAuthorityKeyCertificate, NamedDevice, OrgRoot, SettledReveal};
 use rtk_kt::{
     CheckpointNote, KtEntry, LookupIdentifier, LookupResult, MemoryStore, NoteRole,
     TransparencyLog, TransparencySigningKey, VrfKey, WitnessPolicy,
@@ -216,6 +216,7 @@ impl Org {
                         .map(|key| KeyMaterial::Ed25519(key.verifying_key()))
                         .collect(),
                     custodian: device.certified(),
+                    settled: vec![],
                     at: START,
                     expires: START.checked_add(DurationMs::from_days(7)).unwrap(),
                 },
@@ -518,6 +519,32 @@ async fn a_reveal_goes_only_to_the_device_its_person_decides_with() {
     let (sealed, _) = remote_reveal(&env, &custodian, quorum).await;
     #[cfg(not(feature = "remote-custodian"))]
     let (sealed, _) = custodian.reveal(quorum).await.unwrap();
+    let opened = rtk_crypto::hpke_open(
+        &shown,
+        rtk_custodian::reveal::REVEAL_INFO,
+        &rtk_custodian::reveal::reveal_aad(&policy, me, phone.id),
+        &sealed.envelope,
+    )
+    .unwrap();
+    assert_eq!(opened.as_slice(), value.as_slice());
+
+    // §12.9: one key is enough once the authority says that nobody objected to exactly this reveal.
+    let alone = |decision, at| {
+        let mut evidence = newer.clone();
+        let mut named = evidence.named.statement.clone();
+        named.settled = vec![SettledReveal { decision, at }];
+        evidence.named = Signed::sign(named, &org.authority).unwrap();
+        on_phone(Some(evidence))
+    };
+    let decision = on_phone(None).confirmation.statement.rendered.0;
+    let later = now.saturating_add(DurationMs::from_secs(1));
+    for (decision, at) in [([9; 32], now), (decision, later)] {
+        assert_eq!(
+            refused(&custodian, alone(decision, at)).await,
+            Outcome::CeremonyRequired
+        );
+    }
+    let (sealed, _) = custodian.reveal(alone(decision, now)).await.unwrap();
     let opened = rtk_crypto::hpke_open(
         &shown,
         rtk_custodian::reveal::REVEAL_INFO,

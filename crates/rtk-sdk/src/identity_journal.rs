@@ -178,6 +178,19 @@ pub enum ControllerWrite {
     Contested,
 }
 
+/// Where a reveal stands that fewer controller keys signed than reveal at once (§12.9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevealStanding {
+    /// No controller put it before the principal's devices.
+    Unasked,
+    /// They may still object, until then.
+    Waits(Timestamp),
+    /// One objected, or it was signed with a key that no longer counts.
+    Stopped,
+    /// Nobody objected in time.
+    Settled,
+}
+
 /// The proposal ID a pending statement or recovery event is shown and vetoed by.
 pub fn proposal_id(digest: &[u8; 32]) -> ProposalId {
     let mut id = [0; 16];
@@ -1742,6 +1755,55 @@ enum Submission {
 }
 
 impl Endpoint {
+    /// Where the reveal `decision` names stands, by this principal's journal read to its end now.
+    pub async fn reveal_standing(
+        &self,
+        client: &BrokerClient,
+        decision: [u8; 32],
+    ) -> Result<RevealStanding> {
+        self.sync_identity(client).await?;
+        self.run(move |ctx| {
+            let principal = ctx.principal()?;
+            let same = |body: &ControllerStatementBody| {
+                matches!(body, ControllerStatementBody::RevealAllow { decision: of, .. } if *of == decision)
+            };
+            if !applied(ctx, principal, same)?.is_empty() {
+                return Ok(RevealStanding::Settled);
+            }
+            let state = state_of(ctx, principal)?;
+            let last = state
+                .statements
+                .iter()
+                .rfind(|record| same(&record.statement.statement.body));
+            Ok(match last.map(|record| &record.state) {
+                None => RevealStanding::Unasked,
+                Some(StatementState::Pending(change)) => RevealStanding::Waits(change.window_ends),
+                Some(StatementState::Applied { at }) => RevealStanding::Waits(*at),
+                Some(_) => RevealStanding::Stopped,
+            })
+        })
+        .await
+    }
+
+    /// Whether a reveal of `secret` waits for objections, or can be carried out since, as far as this
+    /// device read the principal's journal.
+    pub async fn reveal_waits(&self, secret: rtk_types::SecretHandleId) -> Result<bool> {
+        self.run(move |ctx| {
+            let state = state_of(ctx, ctx.principal()?)?;
+            Ok(state.statements.iter().any(|record| {
+                matches!(record.statement.statement.body, ControllerStatementBody::RevealAllow { secret: of, .. } if of == secret)
+                    && match &record.state {
+                        StatementState::Pending(_) => true,
+                        StatementState::Applied { at } => {
+                            ctx.now < at.saturating_add(rtk_types::defaults::SETTLED_REVEAL_LIFETIME)
+                        }
+                        _ => false,
+                    }
+            }))
+        })
+        .await
+    }
+
     /// Journal one of this principal's identity events at its sequencer, record the receipt
     /// and broadcast the event into every space it belongs to. The event must already be what
     /// the caller means: the dry run refuses what the evaluators would refuse. `access` is this
@@ -1874,6 +1936,7 @@ impl Endpoint {
                     body,
                     ControllerStatementBody::Approval { .. }
                         | ControllerStatementBody::DispatchAllow { .. }
+                        | ControllerStatementBody::RevealAllow { .. }
                 );
                 let state = self
                     .submit_identity(

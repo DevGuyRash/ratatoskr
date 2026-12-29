@@ -371,7 +371,7 @@ pub use handoff::{
 };
 pub use identity_card::{HoldReason, IdentityCard, StoredIntroductions};
 pub use identity_confirm::IdentityOutcome;
-pub use identity_journal::{IdentityNotice, proposal_id};
+pub use identity_journal::{IdentityNotice, RevealStanding, proposal_id};
 pub use identity_link::{DeviceSetNotice, LinkProposal};
 pub use join::{JoinHandoff, JoinIntent, JoinRequestInfo};
 pub use join_flow::{JoinDriver, JoinProgress, JoinStatus};

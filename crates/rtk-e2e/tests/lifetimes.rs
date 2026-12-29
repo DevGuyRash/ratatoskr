@@ -676,6 +676,24 @@ enum Link {
     LongJournal,
 }
 
+/// Run `work` with the stack an endpoint needs.
+fn runs<T: Send + 'static, F: Future<Output = T>>(work: impl FnOnce() -> F + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(rtk_env::STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(rtk_env::STACK)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(work())
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
 /// While the daemon is stopped, journal real changes to the classes its device declares.
 /// Fourteen 32 KiB entries exceed one 512 KiB page after base64 encoding.
 async fn long_journal(state: &std::path::Path) {
@@ -718,20 +736,7 @@ impl Person {
         home.done(None, &["up"]);
         if matches!(case, Link::LongJournal) {
             let state = home.state.clone();
-            std::thread::Builder::new()
-                .stack_size(rtk_env::STACK)
-                .spawn(move || {
-                    tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(2)
-                        .thread_stack_size(rtk_env::STACK)
-                        .enable_all()
-                        .build()
-                        .unwrap()
-                        .block_on(long_journal(&state));
-                })
-                .unwrap()
-                .join()
-                .unwrap();
+            runs(move || async move { long_journal(&state).await });
         }
         home.start();
         let up = home.done(None, &["up"]);
@@ -1025,6 +1030,29 @@ impl Person {
         json!({"handle": policy.handle, "recipient": self.principal})
     }
 
+    /// How many reveals the authority says nobody objected to, in what it says of the phone. The
+    /// daemon is stopped.
+    fn settled(&self) -> usize {
+        let state = self.home.state.clone();
+        let phone = self.phone_id.parse().unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + self.home.clock.moved();
+        let now = rtk_types::Timestamp::from_millis(now.as_millis() as u64);
+        runs(move || async move {
+            let clock = std::sync::Arc::new(rtk_env::ManualClock::new(now));
+            let runtime = rtkd_core::endpoint::EndpointRuntime::open_at(
+                &state,
+                &rtkd_core::endpoint::EnrollAs::Agent,
+                clock,
+            )
+            .await
+            .unwrap();
+            let declared = runtime.endpoint().posture(phone).await.unwrap();
+            let issued = declared.and_then(|declared| declared.statement.issued);
+            let named = issued.and_then(|issued| issued.named);
+            named.map_or(0, |named| named.statement.settled.len())
+        })
+    }
+
     /// The phone, which holds one controller key, confirms that it shows `secret`: how the daemon is
     /// asked for it, the confirmation, and the statement their devices can object to.
     fn asks_to_see(&self, secret: &Value) -> (String, String, String) {
@@ -1137,7 +1165,18 @@ fn a_person_with_one_controller_key_sees_their_credential_unless_a_device_object
     assert!(client.next()["value"] == *value, "the value they stored");
     client.finished();
     assert!(show().refusal().contains("no reveal of this secret waits"));
-    person.home.stop();
+
+    // ---- Their identity authority says so to a custodian that does not believe the daemon ----
+    let deadline = Instant::now() + WAIT;
+    loop {
+        person.home.stop();
+        if person.settled() == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the authority names the reveal");
+        person.home.start();
+        std::thread::sleep(Duration::from_secs(20));
+    }
 }
 
 /// §4.3, §4.6, §12.9. Both devices need the decisions made at the end of the journal.
