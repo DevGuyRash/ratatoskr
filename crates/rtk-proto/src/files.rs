@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 pub const TRANSIT: DurationMs = DurationMs::from_days(7);
+/// How far ahead of the sequencer a device's clock may run.
+const CLOCK_SKEW: DurationMs = DurationMs::from_mins(5);
 const INFO: &[u8] = b"ratatoskr.file-use/1";
 // RCE framing, opening and list length fit in 64 bytes. Each fixed
 // reference, field labels, enum discriminant and u64 need under 128.
@@ -194,7 +196,7 @@ impl FileInstruction {
             || attempt.sealed_at < key.starts
             || attempt.sealed_at >= key.expires
             || now >= key.retirement()
-            || attempt.sealed_at > now
+            || attempt.sealed_at > now.saturating_add(CLOCK_SKEW)
             || now > attempt.sealed_at.saturating_add(TRANSIT)
         {
             return Err(STALE);
