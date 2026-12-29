@@ -12,7 +12,7 @@ use rtk_broker::config::Limits;
 use rtk_broker::wire::{Accepted, AuthorityAck, BurnSubmit};
 use rtk_env::Clock;
 use rtk_proto::{BurnRequest, Cursor, Frame, SendAccepted, SessionResume, Signed};
-use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq};
+use rtk_types::{DurationMs, Generation, MessageRef, Outcome, Seq, Timestamp};
 
 on_both! {
     scoped_sequencer_key_is_published_to_members => key_publication;

@@ -514,10 +514,7 @@ where
         } else {
             rtk_proto::TrustFloor::External
         };
-        let mut send = raw.seal(&pki, space, header, &body);
-        if salt == 47 {
-            add_instruction(&raw, &mut send, &body);
-        }
+        let send = raw.seal(&pki, space, header, &body);
         let accepted: rtk_proto::SendAccepted =
             broker.sequence_raw(raw.device, send).await.open().unwrap();
         let reference = accepted.annotation.statement.message_ref();
@@ -631,7 +628,10 @@ where
             body.file_opening = Some(rtk_crypto::FileOpening::from_bytes([54; 32]));
             header.file_commitment = body.file_commitment().unwrap();
         }
-        let send = raw.seal(&pki, space, header, &body);
+        let mut send = raw.seal(&pki, space, header, &body);
+        if salt == 47 {
+            add_instruction(&raw, &mut send, &body);
+        }
         let accepted: rtk_proto::SendAccepted =
             broker.sequence_raw(raw.device, send).await.open().unwrap();
         let reference = accepted.annotation.statement.message_ref();
