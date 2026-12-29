@@ -33,6 +33,65 @@ impl SqliteJournalStore {
 }
 
 impl crate::JournalStore for SqliteJournalStore {
+    async fn recovery(&self) -> StoreResult<Option<crate::Recovery>> {
+        self.database
+            .read(|db| {
+                db.query_row(
+                    "SELECT record FROM journal_recovery WHERE id=1",
+                    [],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+                .map_err(sqlite_error)?
+                .map(|bytes| {
+                    rtk_codec::from_slice(&bytes).map_err(|e| StoreError::Invalid(e.to_string()))
+                })
+                .transpose()
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
+    async fn save_recovery(&self, record: &crate::Recovery) -> StoreResult<()> {
+        let (next, previous) = record.transition()?;
+        self.database
+            .write(Scope::Deployment, move |tx| {
+                let changed = match previous {
+                    None => tx.execute(
+                        "INSERT INTO journal_recovery VALUES(1,?1) ON CONFLICT DO NOTHING",
+                        [next],
+                    ),
+                    Some(old) => tx.execute(
+                        "UPDATE journal_recovery SET record=?1 WHERE id=1 AND record=?2",
+                        params![next, old],
+                    ),
+                }
+                .map_err(sqlite_error)?;
+                if changed != 1 {
+                    return Err(StoreError::Fenced);
+                }
+                Ok(())
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
+    async fn holder(&self, scope: Scope) -> StoreResult<Option<BrokerId>> {
+        self.database
+            .read(move |db| {
+                load_holder_tx(db, &encode_scope(scope)?)?
+                    .map(|bytes| {
+                        bytes
+                            .try_into()
+                            .map(BrokerId::from_bytes)
+                            .map_err(|_| StoreError::Invalid("journal holder length".into()))
+                    })
+                    .transpose()
+            })
+            .await
+            .map_err(journal_failure)
+    }
+
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         self.database
             .read(|db| {
@@ -307,7 +366,8 @@ impl crate::JournalStore for SqliteJournalStore {
 fn migrate(connection: &Connection) -> StoreResult<()> {
     connection
         .execute_batch(
-            "CREATE TABLE IF NOT EXISTS journal_heads(
+            "CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1), record BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS journal_heads(
                 scope BLOB PRIMARY KEY NOT NULL,
                 position INTEGER NOT NULL,
                 generation INTEGER NOT NULL,

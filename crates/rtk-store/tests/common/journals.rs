@@ -85,6 +85,54 @@ pub async fn effect_class_floor<P: JournalApplier, J: JournalStore>(primary: &P,
     );
 }
 
+async fn recovery(journal: &impl JournalStore) {
+    let original = journal.scopes().await.unwrap();
+    let mut record = Recovery {
+        id: RecoveryId([1; 16]),
+        target: RecoveryTarget {
+            log: [2; 32],
+            authority: vec![JournalHead::genesis(Scope::Deployment)],
+            evidence: Vec::new(),
+        },
+        whole: false,
+    };
+    let mut other = record.clone();
+    other.id = RecoveryId([3; 16]);
+    assert_eq!(journal.recovery().await.unwrap(), None);
+    let (first, second) = tokio::join!(
+        journal.save_recovery(&record),
+        journal.save_recovery(&other)
+    );
+    if first.is_err() {
+        std::mem::swap(&mut record, &mut other);
+        second.unwrap();
+        assert!(matches!(first, Err(StoreError::Fenced)));
+    } else {
+        assert!(matches!(second, Err(StoreError::Fenced)));
+    }
+    assert_eq!(journal.recovery().await.unwrap().as_ref(), Some(&record));
+    other.whole = true;
+    assert!(matches!(
+        journal.save_recovery(&other).await,
+        Err(StoreError::Fenced)
+    ));
+    other.id = record.id;
+    other.target.authority.clear();
+    assert!(matches!(
+        journal.save_recovery(&other).await,
+        Err(StoreError::Fenced)
+    ));
+    let copying = record.clone();
+    record.whole = true;
+    journal.save_recovery(&record).await.unwrap();
+    assert!(matches!(
+        journal.save_recovery(&copying).await,
+        Err(StoreError::Fenced)
+    ));
+    assert_eq!(journal.recovery().await.unwrap(), Some(record));
+    assert_eq!(journal.scopes().await.unwrap(), original);
+}
+
 pub async fn protocol<P: JournalApplier, J: JournalStore>(
     primary: &P,
     restored: &P,
@@ -92,6 +140,7 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
     evidence: &J,
 ) {
     let keys = fixtures::keys();
+    recovery(evidence).await;
     let lease = SequencerLease::new(Generation(1), BrokerId::from_bytes([77; 32]));
     let events = fixtures::authority_events(&keys);
     assert_eq!(

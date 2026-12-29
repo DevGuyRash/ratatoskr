@@ -879,7 +879,7 @@ impl PostgresJournalStore {
             .batch_execute("SELECT pg_advisory_xact_lock(hashtext('rtk-store-pg-schema'))")
             .await
             .map_err(journal_error)?;
-        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
+        client.batch_execute("CREATE TABLE IF NOT EXISTS journal_recovery(id INTEGER PRIMARY KEY CHECK(id=1),record BYTEA NOT NULL); CREATE TABLE IF NOT EXISTS journal_heads(scope BYTEA PRIMARY KEY,position BIGINT NOT NULL,generation BIGINT NOT NULL,hash BYTEA NOT NULL,holder_id BYTEA); CREATE TABLE IF NOT EXISTS journal_entries(scope BYTEA NOT NULL,position BIGINT NOT NULL,generation BIGINT NOT NULL,prev_hash BYTEA NOT NULL,dedup_key BYTEA NOT NULL,body BYTEA NOT NULL,hash BYTEA NOT NULL,PRIMARY KEY(scope,position),UNIQUE(scope,dedup_key));").await.map_err(journal_error)?;
         client.commit().await.map_err(journal_failure)
     }
     async fn client(&self) -> StoreResult<Pooled> {
@@ -921,6 +921,66 @@ impl PostgresJournalStore {
 }
 
 impl JournalStore for PostgresJournalStore {
+    async fn recovery(&self) -> StoreResult<Option<rtk_store::Recovery>> {
+        self.client()
+            .await?
+            .query_opt("SELECT record FROM journal_recovery WHERE id=1", &[])
+            .await
+            .map_err(journal_error)?
+            .map(|row| {
+                rtk_codec::from_slice(&row.get::<_, Vec<u8>>(0))
+                    .map_err(|e| StoreError::Invalid(e.to_string()))
+            })
+            .transpose()
+    }
+
+    async fn save_recovery(&self, record: &rtk_store::Recovery) -> StoreResult<()> {
+        let (next, previous) = record.transition()?;
+        let client = self.client().await?;
+        let changed = match previous {
+            None => {
+                client
+                    .execute(
+                        "INSERT INTO journal_recovery VALUES(1,$1) ON CONFLICT DO NOTHING",
+                        &[&next],
+                    )
+                    .await
+            }
+            Some(old) => {
+                client
+                    .execute(
+                        "UPDATE journal_recovery SET record=$1 WHERE id=1 AND record=$2",
+                        &[&next, &old],
+                    )
+                    .await
+            }
+        }
+        .map_err(journal_error)?;
+        if changed != 1 {
+            return Err(StoreError::Fenced);
+        }
+        Ok(())
+    }
+
+    async fn holder(&self, scope: Scope) -> StoreResult<Option<BrokerId>> {
+        self.client()
+            .await?
+            .query_opt(
+                "SELECT holder_id FROM journal_heads WHERE scope=$1",
+                &[&scope_bytes(scope)?],
+            )
+            .await
+            .map_err(journal_error)?
+            .and_then(|row| row.get::<_, Option<Vec<u8>>>(0))
+            .map(|bytes| {
+                bytes
+                    .try_into()
+                    .map(BrokerId::from_bytes)
+                    .map_err(|_| StoreError::Invalid("journal holder length".into()))
+            })
+            .transpose()
+    }
+
     async fn find_dedup(&self, scope: Scope, key: DedupKey) -> StoreResult<Option<JournalEntry>> {
         self.client()
             .await?

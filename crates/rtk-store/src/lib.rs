@@ -196,11 +196,67 @@ impl StoreError {
 /// A shared result alias used by the storage interfaces.
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// §19. A fresh identifier for each verified import into new stores, even at identical heads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryId(pub [u8; 16]);
+
+/// Verified partner frontier. The log binds the origin, key and witness policy.
+/// Each list is ordered by scope and omits signatures, which can change on retry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryTarget {
+    pub log: [u8; 32],
+    pub authority: Vec<JournalHead>,
+    pub evidence: Vec<JournalHead>,
+}
+
+/// The only transitions in one destination are absent → copying → whole.
+/// The primary tracks completion separately, so a different backup can still need marks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    pub id: RecoveryId,
+    pub target: RecoveryTarget,
+    pub whole: bool,
+}
+
+impl Recovery {
+    /// Canonical SQL values for the new record and its only legal predecessor.
+    pub fn transition(&self) -> StoreResult<(Vec<u8>, Option<Vec<u8>>)> {
+        let encode =
+            |value: &Self| rtk_codec::to_vec(value).map_err(|e| StoreError::Invalid(e.to_string()));
+        let next = encode(self)?;
+        if next.len() > rtk_codec::Limits::DEFAULT.max_size {
+            return Err(StoreError::Invalid("recovery record too large".into()));
+        }
+        let previous = self
+            .whole
+            .then(|| {
+                encode(&Self {
+                    whole: false,
+                    ..self.clone()
+                })
+            })
+            .transpose()?;
+        Ok((next, previous))
+    }
+}
+
 /// A storage implementation for an authority or execution-evidence journal.
 ///
 /// Implementations must make `append_cas` durable before returning `Committed`. The caller can
 /// therefore use the returned append as the commit point and apply it to a derived primary.
 pub trait JournalStore: Send + Sync {
+    /// Read independently of the scope registry. An unsupported adapter cannot prove absence.
+    fn recovery(&self) -> impl Future<Output = StoreResult<Option<Recovery>>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
+    /// Compare against the sole legal predecessor, returning Fenced on a conflict.
+    fn save_recovery(&self, _record: &Recovery) -> impl Future<Output = StoreResult<()>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
+    /// Check a historical fence without advancing or creating it.
+    fn holder(&self, _scope: Scope) -> impl Future<Output = StoreResult<Option<BrokerId>>> + Send {
+        async { Err(StoreError::Refused(Outcome::CapabilityAbsent)) }
+    }
     /// Enumerates every recorded scope, including those created after a primary backup.
     fn scopes(&self) -> impl Future<Output = StoreResult<Vec<Scope>>> + Send;
     /// Reads the current head, including the fenced generation for an empty journal.

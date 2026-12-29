@@ -628,6 +628,10 @@ impl<S: JournalApplier> JournalApplier for Counting<S> {
 }
 
 impl<S: JournalStore> JournalStore for Counting<S> {
+    async fn recovery(&self) -> StoreResult<Option<rtk_store::Recovery>> {
+        self.inner.recovery().await
+    }
+
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         {
             let mut remaining = self.scopes_before_failure.lock().unwrap();

@@ -11,8 +11,8 @@
 //! content names the hash before it. So an object that was changed, moved to another place or
 //! taken from another journal is refused as [`StoreError::Forged`].
 //!
-//! An older version put back in its own place still carries its MAC. So each version of the two
-//! objects that change, a scope's head and the list of scopes, is counted, and before a write is
+//! An older version put back in its own place still carries its MAC. So each version of the mutable
+//! objects (heads, scope registry and recovery record), is counted, and before a write is
 //! acknowledged its number is left in the store as an object of its own (`mark`). The writer's
 //! credential cannot take such a number away again: a locked version stays, and S3 says when it
 //! is hidden behind a delete marker. A version whose successor's number is there is refused
@@ -34,6 +34,8 @@ pub const MAX_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 /// Objects that only test the store. They say nothing about the journal and carry no MAC.
 const PROBE: &str = "_rtk_";
 /// The list of scopes, and the numbers of its versions: it only grows, so its length counts them.
+const RECOVERY: &str = "recovery/head";
+const RECOVERY_SERIES: &str = "recovery/revision";
 const SCOPES: &str = "scopes";
 const SCOPES_SERIES: &str = "scopes-revision";
 const MAC_BYTES: usize = 32;
@@ -721,6 +723,49 @@ where
             _ => Err(StoreError::Unavailable),
         }
     }
+    // The two authenticated states are also the only two possible revisions. As with
+    // scope heads, repair a missing marker or retention lock before relying on a read.
+    async fn load_recovery(&self) -> StoreResult<(Option<crate::Recovery>, Option<String>)> {
+        let mut outdated = None;
+        for _ in 0..8 {
+            let object = self.request(Method::GET, RECOVERY, None, None).await?;
+            let record: Option<crate::Recovery> = if object.status == StatusCode::NOT_FOUND {
+                None
+            } else if object.status.is_success() && object.tag.is_some() {
+                Some(decode(&object.body)?)
+            } else {
+                return Err(StoreError::Unavailable);
+            };
+            let revision = record.as_ref().map_or(0, |r| 1 + u64::from(r.whole));
+            if !self.latest(RECOVERY_SERIES, revision).await? {
+                if outdated.replace(revision) == Some(revision) {
+                    return Err(StoreError::Forged(RECOVERY.into()));
+                }
+                continue;
+            }
+            if record.is_some() && self.verify_retention(&object).is_err() {
+                let tag = object.tag.ok_or(StoreError::Unavailable)?;
+                let repaired = self
+                    .request(
+                        Method::PUT,
+                        RECOVERY,
+                        Some(object.body),
+                        Some(("if-match", tag)),
+                    )
+                    .await?;
+                if repaired.status == StatusCode::PRECONDITION_FAILED {
+                    continue;
+                }
+                if !repaired.status.is_success() || repaired.tag.is_none() {
+                    return Err(StoreError::Unavailable);
+                }
+                return Ok((record, repaired.tag));
+            }
+            return Ok((record, object.tag));
+        }
+        Err(StoreError::Unavailable)
+    }
+
     async fn load_scopes(&self) -> StoreResult<(BTreeSet<Scope>, Option<String>)> {
         let mut outdated = None;
         for _ in 0..8 {
@@ -779,6 +824,48 @@ where
     T: Fn(Request<Vec<u8>>) -> F + Send + Sync,
     F: Future<Output = StoreResult<Response<Vec<u8>>>> + Send,
 {
+    async fn recovery(&self) -> StoreResult<Option<crate::Recovery>> {
+        Ok(self.load_recovery().await?.0)
+    }
+
+    async fn save_recovery(&self, record: &crate::Recovery) -> StoreResult<()> {
+        let (current, tag) = self.load_recovery().await?;
+        let condition = match (current, tag) {
+            (None, None) if !record.whole => ("if-none-match", "*".into()),
+            (Some(old), Some(tag))
+                if record.whole
+                    && !old.whole
+                    && old.id == record.id
+                    && old.target == record.target =>
+            {
+                ("if-match", tag)
+            }
+            _ => return Err(StoreError::Fenced),
+        };
+        let response = self
+            .request(
+                Method::PUT,
+                RECOVERY,
+                Some(encode(record)?),
+                Some(condition),
+            )
+            .await?;
+        match response.status {
+            StatusCode::PRECONDITION_FAILED => Err(StoreError::Fenced),
+            s if s.is_success() => self
+                .mark(RECOVERY_SERIES, 1 + u64::from(record.whole))
+                .await
+                .map_err(|_| StoreError::CommitUnknown),
+            s if s.is_server_error() => Err(StoreError::CommitUnknown),
+            _ => Err(StoreError::Unavailable),
+        }
+    }
+
+    async fn holder(&self, scope: Scope) -> StoreResult<Option<BrokerId>> {
+        let (doc, tag) = self.load_head(scope).await?;
+        Ok(tag.map(|_| doc.holder))
+    }
+
     async fn scopes(&self) -> StoreResult<Vec<Scope>> {
         let (scopes, _) = self.load_scopes().await?;
         Ok(scopes.into_iter().collect())
