@@ -634,6 +634,9 @@ async fn an_l0_handle_requires_a_visible_space_and_its_first_broker_policy() {
         .create_named_space(template, rtk_sdk::SpaceKind::Group, options)
         .await
         .unwrap();
+    // The session publishes a space that nobody published, a few seconds after it was made.
+    let fail = format!("endpoint.publish.{space}");
+    rtk_env::failpoints::set(&fail, rtk_env::failpoints::Action::Error);
     let input = LinkCreateRequest { space, ..request };
     let pending = api
         .client
@@ -657,6 +660,7 @@ async fn an_l0_handle_requires_a_visible_space_and_its_first_broker_policy() {
             .await
             .is_err()
     );
+    rtk_env::failpoints::remove(&fail);
 
     api.close().await;
     server.shutdown().await;

@@ -273,7 +273,7 @@ async fn backup(
             .get(&who)
             .ok_or_else(|| Error::malformed("custody backup principal"))?;
         disclose_backup(agent, space, digest).await?;
-        super::backup::declare(agent, space, true).await?;
+        super::backup::declare(agent, space, true, false).await?;
         included.insert(who);
     }
     crate::api::completed(

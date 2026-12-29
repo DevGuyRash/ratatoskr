@@ -59,6 +59,10 @@ const MAX_TASKS: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct TicketSubmission {
     credential: String,
+    /// A guest joining through a direct partner (§18.1). The device signs the
+    /// destination with the submission. Ordinary local and HTTP tickets omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partner: Option<(rtk_types::OrgId, rtk_proto::BrokerId)>,
     pub redemption: Signed<Redemption>,
     /// Who redeems, for the creator, which may never have met them: a joining device's identity,
     /// or an enrolling device's presentation of the ticket inside the box (§4.2).
@@ -82,6 +86,7 @@ impl TicketSubmission {
         claim: Vec<u8>,
     ) -> Self {
         Self {
+            partner: None,
             credential: credential.expose_for_redemption().to_string(),
             redemption,
             claim,
