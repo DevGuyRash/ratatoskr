@@ -467,6 +467,7 @@ pub fn disclosing_attempt_record() -> AttemptRecord {
 
 pub fn disclosure_intent() -> DisclosureIntent {
     DisclosureIntent {
+        webhook: None,
         ledger_id: LedgerId([26; 16]),
         attempt_id: attempt(),
         space: space(),

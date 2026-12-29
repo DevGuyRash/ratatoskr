@@ -910,6 +910,7 @@ fn disclosure_event(
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let intent = DisclosureIntent {
+        webhook: None,
         ledger_id: ledger,
         attempt_id: attempt,
         space,
@@ -1636,6 +1637,7 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let di = DisclosureIntent {
+        webhook: None,
         ledger_id,
         attempt_id: attempt,
         space,
@@ -1714,6 +1716,7 @@ fn disclosure_ledger_follows_intent_possible_outcome_reconciliation_and_shred_pl
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let di = DisclosureIntent {
+        webhook: None,
         ledger_id,
         attempt_id: attempt,
         space,
@@ -1923,6 +1926,7 @@ fn link_retention_uses_the_earliest_expiry_or_revocation() {
         args_commitment: rtk_proto::ArgsCommitment([0; 32]),
     };
     let di = DisclosureIntent {
+        webhook: None,
         ledger_id,
         attempt_id: attempt,
         space,

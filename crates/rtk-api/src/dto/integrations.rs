@@ -612,8 +612,11 @@ pub struct WebhookRegisterRequest {
     pub selector: Option<String>,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub expiry: Option<Timestamp>,
+    #[serde(default)]
     pub scope: ExternalEffectScope,
+    #[serde(default)]
     pub stance: WebhookStance,
+    #[serde(default)]
     pub signing: WebhookSigning,
     /// Who runs an egress webhook's sink. The space's approvers, its label and its inventory go by
     /// this. A sink that names neither its operator nor its infrastructure counts as the host's.
@@ -697,6 +700,9 @@ pub enum PingField {
 /// Public registration state. A signing secret appears once, in the answer that made it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebhookView {
+    /// Possible extra deliveries by webhook-id in recent successful egress history.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub possible_duplicates: std::collections::BTreeMap<String, u64>,
     /// The ping registrant's latest broker-signed sink acceptance (§9.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ping_delivery: Option<Rce<rtk_proto::Signed<rtk_proto::Receipt>>>,
@@ -1329,18 +1335,20 @@ pub enum WebhookKind {
     Egress,
     Ingest,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExternalEffectScope {
     Notify,
     Page,
     Deploy,
     Billing,
+    #[default]
     Unknown,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum WebhookSigning {
+    #[default]
     Ed25519,
     CompatHmac,
 }
@@ -1364,9 +1372,10 @@ pub enum DigestCadence {
     Hourly,
     Daily,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "class", rename_all = "kebab-case")]
 pub enum WebhookStance {
+    #[default]
     E3AtMostOnce,
     DuplicateTolerant,
     E2 {

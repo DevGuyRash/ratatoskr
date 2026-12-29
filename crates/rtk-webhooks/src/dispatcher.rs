@@ -827,6 +827,10 @@ impl Dispatcher {
         let device = executor.device;
         let generation = auth.checks.claim_generation;
         let ledger = job.event.ledger();
+        let webhook = Some(rtk_proto::WebhookEvidence {
+            payload_digest: job.event.digest(),
+            internal_exception: registration.internal_exception().is_some(),
+        });
         let message = job.event.message();
         let host_operated = auth.host_operated_sink;
         let space = registration.config().space;
@@ -857,6 +861,7 @@ impl Dispatcher {
                     (Some(ledger_id), Some(message)) => Some(
                         Signed::sign(
                             DisclosureIntent {
+                                webhook,
                                 ledger_id,
                                 attempt_id: id,
                                 space,

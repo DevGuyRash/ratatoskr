@@ -182,7 +182,7 @@ pub use effect::{
     ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,
     DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey, GapResolution,
     OutcomeRecord, OutcomeStatus, RecipientClass, ReconciliationCeremony, ReconciliationCommit,
-    ReconciliationRecord, Resolution,
+    ReconciliationRecord, Resolution, WebhookEvidence,
 };
 pub use error::ProtoError;
 pub use frame::{

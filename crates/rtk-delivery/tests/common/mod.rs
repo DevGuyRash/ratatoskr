@@ -101,6 +101,7 @@ pub fn attempt(
     let intent = disclosure.then(|| {
         Signed::sign(
             rtk_proto::DisclosureIntent {
+                webhook: None,
                 ledger_id: ledger(1),
                 attempt_id: id,
                 space: s(1),

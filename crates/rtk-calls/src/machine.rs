@@ -390,6 +390,7 @@ impl Call {
             destination: destination.clone(),
             notify: self.participants.keys().copied().collect(),
             disclosure: DisclosureIntent {
+                webhook: None,
                 ledger_id,
                 attempt_id,
                 space: self.space,

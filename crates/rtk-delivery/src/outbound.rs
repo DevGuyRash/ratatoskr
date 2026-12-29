@@ -37,17 +37,26 @@ impl OutboundKind {
         !matches!(self, Self::Ping | Self::BurnDeletion | Self::PhoneEnd)
     }
 }
+/// §17.3 counts all other 4xx responses as definite webhook refusals.
+pub const fn webhook_refusal(status: u16) -> bool {
+    matches!(status, 400..=499) && !matches!(status, 408 | 425 | 429)
+}
 /// Deterministic event identity, stable over attempts and manual redrive. `generation` names
 /// the sink/platform configuration, not the executor claim. Notify uses a digest/notice reference.
 pub fn outbound_event_id(
     registration: RegistrationId,
     message: MessageRef,
-    request: RequestId,
+    _request: RequestId,
     generation: Generation,
 ) -> Result<EffectId> {
     let step =
         rtk_codec::to_vec(&(registration, message, generation)).map_err(|_| Outcome::Malformed)?;
-    Ok(rtk_crypto::effect_id(&message.space, &request, &step))
+    // §10.6 identifies a mediated effect by this tuple. A carrier request can expire.
+    Ok(rtk_crypto::effect_id(
+        &message.space,
+        &RequestId::from_bytes([0; 16]),
+        &step,
+    ))
 }
 #[derive(Clone, Debug)]
 pub struct EgressAuthorization {
@@ -79,11 +88,10 @@ pub fn authorize_egress(a: &EgressAuthorization) -> AuthorizationDecision {
         a.authority.clone(),
         a.budget.clone(),
         a.burn.clone(),
-        a.network.clone(),
     ];
     // What refuses for good decides, whatever else is not known yet: a delivery nobody may send any
     // more does not wait for news about something else.
-    let mut stale = None;
+    let mut stale = a.network.clone().err();
     for check in checks {
         match check {
             Ok(()) => {}
@@ -512,11 +520,7 @@ impl OutboundMachine {
         } else {
             match status {
                 Some(200..=299) => ExternalResult::Done,
-                Some(code)
-                    if self.kind != OutboundKind::Ping
-                        && (400..500).contains(&code)
-                        && !matches!(code, 408 | 425 | 429) =>
-                {
+                Some(code) if self.kind != OutboundKind::Ping && webhook_refusal(code) => {
                     ExternalResult::FailedDefinite
                 }
                 _ => ExternalResult::Ambiguous,

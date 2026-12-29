@@ -55,10 +55,15 @@ pub(super) async fn fill(
             entry.deliveries = hook
                 .delivered
                 .iter()
-                .copied()
-                .map(super::super::diagnostics::delivered)
+                .map(|(at, _, _)| super::super::diagnostics::delivered(*at))
                 .collect();
             let view = &mut entry.view;
+            view.possible_duplicates = hook
+                .delivered
+                .iter()
+                .filter(|(_, _, count)| *count > 0)
+                .map(|(_, id, count)| (id.as_str().to_owned(), *count))
+                .collect();
             view.generation = hook
                 .keys
                 .first()
