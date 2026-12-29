@@ -9,12 +9,18 @@ use rtk_proto::{Payload, SealedBody, SecretPayload};
 use rtk_types::{MessageRef, Outcome, SpaceId, ThreadId};
 
 impl Endpoint {
+    /// Check S1 authority without disclosing the message or queueing a transfer.
+    pub async fn check_secret_forward(&self, source: MessageRef) -> Result<()> {
+        self.inspect(move |ctx| carried(ctx, source).map(|_| ()))
+            .await
+    }
+
     /// Forward the `secret` message `source` unchanged into `thread` of `space`: its handle, every
     /// envelope (each sealed to a recipient's custodian key, which this endpoint cannot open) and
     /// the creator-signed policy. Handing a secret onward needs `secret:share` where it is
     /// (§7.11), under the same fresh authority, restore and andon gates its uses pass
-    /// (`policy-denied` otherwise). A message with a burn class is not forwarded: its copy would
-    /// outlive the burn. The target space's secret constraints are its recipients' to enforce,
+    /// (`policy-denied` otherwise). The policy deadline follows the ciphertext.
+    /// Any additional burn restriction precludes forwarding. The target space's secret constraints are its recipients' to enforce,
     /// at receipt and again at custody handoff, as for any `secret` message.
     pub async fn forward_sealed_secret(
         &self,
@@ -24,17 +30,57 @@ impl Endpoint {
     ) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
             crate::withdrawal::require_named(ctx.tx, "secret.s1")?;
-            let payload = carried(ctx, source)?;
-            crate::outbox::queue(ctx, Compose::new(space, thread, Payload::Secret(payload)))
+            let (payload, burn) = carried(ctx, source)?;
+            let target = crate::space::roster(ctx, space)?;
+            if payload.envelopes.is_empty()
+                || payload
+                    .envelopes
+                    .iter()
+                    .any(|e| !target.iter().any(|d| d.device == e.device))
+            {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            let mut recipients = std::collections::BTreeSet::new();
+            for member in target
+                .iter()
+                .filter(|m| payload.envelopes.iter().any(|e| e.device == m.device))
+            {
+                crate::secret_consent::require_recipient(ctx, member.principal)?;
+                recipients.insert(member.principal);
+            }
+            let mut compose = Compose::new(space, thread, Payload::Secret(payload.clone()));
+            compose.burn = Some(burn);
+            let sent = crate::outbox::queue(ctx, compose)?;
+            if source.space != space {
+                crate::derivation::disclose_object_locally(
+                    ctx,
+                    crate::derivation::LocalDisclosure {
+                        space: source.space,
+                        path: rtk_proto::DisclosurePath::SecretCarry,
+                        recipient_class: rtk_proto::RecipientClass::Custodian,
+                        host_operated: false,
+                        expiry: Some(payload.handle.expiry()),
+                        operation: "secret.forward",
+                    },
+                    rtk_proto::DisclosedObject::Message(source),
+                    &source,
+                    &(space, &recipients),
+                )?;
+                crate::secret_proof::carry(ctx, &payload, space, recipients)?;
+            }
+            Ok(sent)
         })
         .await
     }
 }
 
 /// The secret payload of a `secret` message this endpoint holds the content of (one it sent, or
-/// one that passed its receive pipeline, its consent included), without a burn class, where the
+/// one that passed its receive pipeline, its consent included), with its deadline, where the
 /// caller may share it.
-fn carried(ctx: &mut Ctx<'_>, source: MessageRef) -> Result<SecretPayload> {
+fn carried(
+    ctx: &mut Ctx<'_>,
+    source: MessageRef,
+) -> Result<(SecretPayload, rtk_proto::HeaderBurnClass)> {
     crate::secret_gate::gate_state(ctx, source.space, "secret:share")?.require()?;
     if let Err(outcome) = crate::dispatch::retention_gate(ctx, source)? {
         return Err(SdkError::Outcome(outcome));
@@ -42,13 +88,43 @@ fn carried(ctx: &mut Ctx<'_>, source: MessageRef) -> Result<SecretPayload> {
     // The retention gate passed: this endpoint holds the message as `source` names it.
     let held = crate::receive::message(ctx.tx, source.space, source.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-    if !held.header.statement.burn_class.triggers.is_none() {
-        return Err(Outcome::PolicyDenied.into());
-    }
+
     let body = crate::receive::message_body(ctx.tx, source.space, source.seq)?
         .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
     let Payload::Secret(payload) = SealedBody::from_plaintext(&body)?.payload else {
         return Err(Outcome::PolicyDenied.into());
     };
-    Ok(payload)
+    let authority = payload
+        .authority
+        .as_ref()
+        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+    let a = &authority.statement;
+    let destinations = a
+        .onward
+        .as_ref()
+        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+    let root = crate::secret_standing::gift_in(ctx, source)?
+        .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?;
+    if !root.onward
+        || root.gift.handle != payload.handle.id()
+        || payload
+            .envelopes
+            .iter()
+            .any(|e| !destinations.contains(&e.device))
+        || (!held.header.statement.burn_class.triggers.is_none()
+            && held.header.statement.burn_class
+                != crate::secret_standing::policy_burn(root.gift.expires))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    crate::secret_consent::require_recipient(ctx, ctx.principal()?)?;
+    authority.verify(&crate::facts::device_key(
+        ctx.tx,
+        ctx.now,
+        &ctx.inner.trust,
+        a.creator,
+        a.device,
+    )?)?;
+    crate::secret_standing::require(ctx, &root.gift)?;
+    Ok((payload, held.header.statement.burn_class))
 }

@@ -10,12 +10,12 @@ publish.workspace = true
 
 [features]
 default = []
-pty = ["dep:portable-pty", "dep:vt100", "dep:filedescriptor", "dep:rtk-env"]
+pty = ["dep:portable-pty", "dep:vt100", "dep:filedescriptor"]
 
 [dependencies]
 rtk-codec.workspace = true
 rtk-crypto.workspace = true
-rtk-env = { workspace = true, optional = true }
+rtk-env.workspace = true
 sha2.workspace = true
 rtk-types.workspace = true
 rtk-proto.workspace = true

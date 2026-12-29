@@ -500,6 +500,13 @@ impl IssuanceBook {
         i.in_flight = None;
         Ok(Phase::IssuanceAborted)
     }
+    /// An artifact can leave quarantine only when its whole closure is known to be
+    /// terminal (§7.11). Missing evidence keeps the artifact sealed.
+    pub fn closure_closed_for(&self, handle: AuthorityHandleId, now: Timestamp) -> bool {
+        self.owners
+            .get(&handle)
+            .is_some_and(|id| matches!(self.closure_open(*id, now), Ok(false)))
+    }
     pub fn closure_open(&self, id: IssuanceId, now: Timestamp) -> Result<bool> {
         let i = self
             .instances

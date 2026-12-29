@@ -112,6 +112,7 @@ pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::
 }
 
 pub(crate) struct Inner {
+    pub consent_trace: std::sync::OnceLock<Arc<rtk_env::MemorySink>>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub db: Db,
     pub keystore: Arc<dyn KeyStore>,
@@ -712,6 +713,7 @@ impl Endpoint {
             delegate: None,
             v_quorum: None,
             inner: Arc::new(Inner {
+                consent_trace: Default::default(),
                 trace: Default::default(),
                 db,
                 keystore: config.keystore,
@@ -892,6 +894,17 @@ impl Endpoint {
     /// describe decisions inside transactions, including those later rolled back.
     pub fn trace_decisions(&self, sink: Arc<dyn rtk_env::TraceSink>) -> bool {
         self.inner.trace.set(sink).is_ok()
+    }
+
+    /// Share the ordinary decision stream with service drivers of this endpoint.
+    pub fn decision_trace(&self) -> Option<&Arc<dyn rtk_env::TraceSink>> {
+        self.inner.trace.get()
+    }
+
+    /// Capture private rules and evaluation facts only for a disposable in-memory rehearsal.
+    /// Never send this stream to the ordinary daemon trace file.
+    pub fn trace_private_consent(&self, sink: Arc<rtk_env::MemorySink>) -> bool {
+        self.inner.consent_trace.set(sink).is_ok()
     }
 
     /// Share the endpoint's injected clock with public service drivers, without retaining
@@ -1106,7 +1119,7 @@ impl Endpoint {
             else {
                 return Ok(Err(Outcome::PolicyDenied));
             };
-            let mut marks = facts::marks(ctx.tx)?;
+            let mut marks = facts::stored_marks(ctx.tx)?;
             marks.kt = Some(rtk_proto::KtTreeHead {
                 tree_size: head.head().size,
                 root_hash: head.head().root,

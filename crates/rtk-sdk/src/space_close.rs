@@ -86,6 +86,13 @@ fn is_statement(header: &SignedHeader) -> bool {
         && header.burn_class == HeaderBurnClass::default()
 }
 
+/// Whether `header` and `payload` are a close and nothing else: the statement says everything, and
+/// nothing about the payload makes it void.
+pub(crate) fn closes(header: &SignedHeader, payload: &Payload) -> bool {
+    is_statement(header)
+        && matches!(payload, Payload::Control(ControlPayload::Domain { name, .. }) if name == CONTROL)
+}
+
 /// Close the space if the sequenced item `header` is a statement of a member that may. The caller
 /// has authenticated the header as `sender`'s.
 pub(crate) fn apply(
