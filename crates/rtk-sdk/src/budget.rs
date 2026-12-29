@@ -90,6 +90,7 @@ pub(crate) fn admit_claim(
         ctx.principal()?,
         Some(ctx.inner.device),
         Some(meta.thread),
+        meta.parent_request,
         &claim.ledger,
     )
 }
@@ -100,6 +101,7 @@ pub(crate) fn spend(
     principal: rtk_types::PrincipalId,
     device: Option<rtk_types::DeviceId>,
     thread: Option<rtk_types::ThreadId>,
+    lineage: Option<RequestId>,
     ledger: &str,
 ) -> Result<()> {
     let mut operation = rtk_policy::OperationRequest::new("spend", Vec::new());
@@ -113,6 +115,7 @@ pub(crate) fn spend(
         &operation,
         rtk_policy::Boundary::BudgetReservation,
         device,
+        lineage,
     )?;
     if !decision.allowed {
         return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
@@ -164,6 +167,7 @@ pub(crate) fn check(
         sender,
         Some(header.sender_device),
         Some(header.thread),
+        header.parent_request,
         &claim.ledger,
     )?;
     let r = proof(ctx, signed, annotation, deadline)?.ok_or(Outcome::PolicyInputStale)?;

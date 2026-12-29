@@ -233,6 +233,7 @@ fn authorize_spend(
         principal,
         Some(ctx.inner.device),
         Some(held.header.statement.thread),
+        Some(held.request_id()),
         &data_encoding::HEXLOWER.encode(&ledger.0),
     )
 }

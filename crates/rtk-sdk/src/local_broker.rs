@@ -478,7 +478,7 @@ pub(crate) fn project_rights(
                 departure.withheld.insert(rtk_policy::Right::new(name)?);
                 for ledger in base.budgets.keys() {
                     if crate::receive::verdict(crate::budget::spend(
-                        ctx, record, *principal, None, None, ledger,
+                        ctx, record, *principal, None, None, None, ledger,
                     ))?
                     .is_ok()
                     {
