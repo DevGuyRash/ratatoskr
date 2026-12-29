@@ -439,6 +439,22 @@ async fn after_n_reads_takes_one_acknowledged_view_at_a_time() {
         bob.message_view(message).await.unwrap_err().outcome(),
         Outcome::TargetBurned
     );
+    let receipts = bob.signed_receipts(message).await.unwrap();
+    let attempts: Vec<_> = receipts
+        .iter()
+        .filter(|r| r.statement.kind() == rtk_proto::ReceiptKind::DispatchAttempted)
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert_ne!(attempts[0], attempts[1]);
+    let key = rtk_crypto::KeyStore::signing_key(&*w.bob.keystore, rtk_sdk::DEVICE_KEY)
+        .unwrap()
+        .unwrap();
+    for attempt in attempts {
+        assert_eq!(
+            attempt.verify(&key.verifying_key()).unwrap().subject(),
+            &rtk_proto::ReceiptSubject::Message(message)
+        );
+    }
     w.close().await;
 }
 
