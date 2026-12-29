@@ -32,11 +32,11 @@ fn freeze(ctx: &Ctx<'_>, source: SpaceId) -> Result<()> {
     Ok(())
 }
 
-#[derive(Serialize, Deserialize)]
-struct Review {
-    offer: Signed<Offer>,
-    reports: Vec<Signed<History>>,
-    members: Option<BTreeSet<PrincipalId>>,
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FreshDraft {
+    pub offer: Signed<Offer>,
+    pub reports: Vec<Signed<History>>,
+    pub members: Option<BTreeSet<PrincipalId>>,
 }
 
 pub(super) fn require_uncommitted(
@@ -91,17 +91,6 @@ fn local(
         .is_some_and(|g| g > proposal.authority.generation)
     {
         return Err(Outcome::Fenced.into());
-    }
-    if ctx
-        .tx
-        .get::<SuccessionVote>(VOTE, source.as_bytes())?
-        .is_some_and(|vote| vote.statement.statement.generation >= statement.generation)
-        || ctx
-            .tx
-            .get::<super::Proposal>(super::APPROVED, source.as_bytes())?
-            .is_some_and(|p| p.authority.generation >= proposal.authority.generation)
-    {
-        return Err(Outcome::CasConflict.into());
     }
     let mut records = Vec::new();
     for position in record.joined_at.0.max(1)..=record.cursor.0 {
@@ -233,7 +222,7 @@ fn unchanged_governance(ctx: &Ctx<'_>, source: SpaceId, through: Seq) -> Result<
     Ok(())
 }
 
-fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)> {
+fn examine(ctx: &mut Ctx<'_>, review: &FreshDraft) -> Result<(Plan, Option<Signed<History>>)> {
     let here = local(ctx, &review.offer, None)?;
     let proposal = &review.offer.statement.proposal;
     let comparison = proposal
@@ -244,11 +233,10 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
             review.reports.clone(),
         )
         .map_err(refused)?;
-    let own = comparison
-        .reports
-        .get(&ctx.inner.device)
-        .ok_or(Outcome::PolicyDenied)?;
-    if own.statement != here.history {
+    let own = comparison.reports.get(&ctx.inner.device);
+    if own.is_some_and(|report| report.statement != here.history)
+        || comparison.settings != here.history.settings
+    {
         return Err(Outcome::Fenced.into());
     }
     verify_admissions(ctx, proposal.space, comparison.reports.values())?;
@@ -273,7 +261,26 @@ fn examine(ctx: &mut Ctx<'_>, review: &Review) -> Result<(Plan, Signed<History>)
     if space::find(ctx.tx, plan.destination)?.is_some() {
         return Err(Outcome::CasConflict.into());
     }
-    Ok((plan, own.clone()))
+    Ok((plan, own.cloned()))
+}
+
+fn ready_to_vote(
+    ctx: &mut Ctx<'_>,
+    plan: &Plan,
+    review: &FreshDraft,
+    agreements: &[Agreement],
+) -> Result<()> {
+    let source = plan.statement.space;
+    fresh(ctx, &review.offer.statement)?;
+    require_uncommitted(ctx.tx, source, plan.statement.generation)?;
+    if ctx
+        .tx
+        .get::<SuccessionVote>(VOTE, source.as_bytes())?
+        .is_some_and(|vote| vote.statement.statement.generation >= plan.statement.generation)
+    {
+        return Err(Outcome::CasConflict.into());
+    }
+    verify_agreements(ctx, plan, agreements)
 }
 
 fn checked(
@@ -323,21 +330,26 @@ impl Endpoint {
         .await
     }
 
-    /// First call asks for confirmation. The same request after confirmation
-    /// returns the stored ballot, including after a lost reply or restart.
+    /// Compare the signed histories without authorizing installation.
+    pub async fn draft_fresh(&self, draft: FreshDraft) -> Result<Plan> {
+        self.run(move |ctx| {
+            let (plan, own) = examine(ctx, &draft)?;
+            own.ok_or(Outcome::PolicyDenied)?;
+            fresh(ctx, &draft.offer.statement)?;
+            Ok(plan)
+        })
+        .await
+    }
+
+    /// A binding vote requires every continuing member’s exact agreement.
     pub async fn appoint_fresh(
         &self,
-        offer: Signed<Offer>,
-        reports: Vec<Signed<History>>,
-        members: Option<BTreeSet<PrincipalId>>,
+        review: FreshDraft,
+        agreements: Vec<Agreement>,
     ) -> Result<(Plan, std::result::Result<Ballot, ProposalId>)> {
         self.run(move |ctx| {
-            let review = Review {
-                offer,
-                reports,
-                members,
-            };
-            let (plan, _) = examine(ctx, &review)?;
+            let (plan, own) = examine(ctx, &review)?;
+            own.ok_or(Outcome::PolicyDenied)?;
             let source = plan.statement.space;
             if let Some(ballot) = ctx.tx.get::<Ballot>(SIGNED, source.as_bytes())? {
                 if ballot.vote.statement.statement != plan.statement {
@@ -345,7 +357,7 @@ impl Endpoint {
                 }
                 return Ok((plan, Ok(ballot)));
             }
-            fresh(ctx, &review.offer.statement)?;
+            ready_to_vote(ctx, &plan, &review, &agreements)?;
             let expires = review
                 .offer
                 .statement
@@ -356,7 +368,7 @@ impl Endpoint {
                 TypedDecision::FreshAppointment(plan.clone()),
                 expires.saturating_since(ctx.now),
             )?;
-            ctx.tx.put(REVIEW, id.as_bytes(), &review)?;
+            ctx.tx.put(REVIEW, id.as_bytes(), &(review, agreements))?;
             Ok((plan, Err(id)))
         })
         .await
@@ -368,14 +380,14 @@ impl Endpoint {
         confirmation: Signed<CeremonyConfirmation>,
     ) -> Result<()> {
         self.run_changed(move |ctx| {
-            let review: Review = ctx
+            let (review, agreements): (FreshDraft, Vec<Agreement>) = ctx
                 .tx
                 .get(REVIEW, id.as_bytes())?
                 .ok_or(Outcome::PolicyStaleSyncRequired)?;
             let (plan, report) = examine(ctx, &review)?;
             let source = plan.statement.space;
-            fresh(ctx, &review.offer.statement)?;
-            require_uncommitted(ctx.tx, source, plan.statement.generation)?;
+            let report = report.ok_or(Outcome::PolicyDenied)?;
+            ready_to_vote(ctx, &plan, &review, &agreements)?;
             let pending = ceremony::pending(ctx.tx, id)?.ok_or(Outcome::CeremonyRequired)?;
             if ceremony::decision(&pending)? != TypedDecision::FreshAppointment(plan.clone()) {
                 return Err(Outcome::HeaderMismatch.into());
@@ -566,6 +578,21 @@ fn participant(
     decided_at: Option<rtk_types::Timestamp>,
 ) -> Result<Plan> {
     let plan = checked(ctx, certificate, decided_at)?;
+    participant_history(
+        ctx,
+        &plan,
+        certificate.ballots.iter().map(|b| &b.report),
+        decided_at,
+    )?;
+    Ok(plan)
+}
+
+fn participant_history<'a>(
+    ctx: &mut Ctx<'_>,
+    plan: &Plan,
+    reports: impl Iterator<Item = &'a Signed<History>>,
+    decided_at: Option<rtk_types::Timestamp>,
+) -> Result<()> {
     let source = plan.statement.space;
     let at = plan.statement.anchor.seq;
     let held = space::load(ctx.tx, source)?;
@@ -593,13 +620,13 @@ fn participant(
         return Err(Outcome::Fenced.into());
     }
     if let Some(previous) = ctx.tx.get::<Certificate>(CERTIFIED, source.as_bytes())?
-        && checked(ctx, &previous, decided_at)? != plan
+        && checked(ctx, &previous, decided_at)? != *plan
     {
         return Err(Outcome::CasConflict.into());
     }
     let mut common = std::collections::BTreeMap::new();
-    for ballot in &certificate.ballots {
-        for record in &ballot.report.statement.records {
+    for report in reports {
+        for record in &report.statement.records {
             if record.statement.seq <= at {
                 common.insert(record.statement.seq, &record.statement);
             }
@@ -618,7 +645,7 @@ fn participant(
             return Err(HistoryGap::Different { position: n }.into());
         }
     }
-    Ok(plan)
+    Ok(())
 }
 
 /// Assembly is durable evidence of past agreement. Only this device's
@@ -650,6 +677,10 @@ fn verify_agreements(ctx: &mut Ctx<'_>, plan: &Plan, agreements: &[Agreement]) -
         .collect();
     plan.verify_agreements(&devices, agreements, ctx.now)
         .map_err(refused)?;
+    if !plan.members.contains(&ctx.principal()?) {
+        // An administrator can vote without continuing in the destination.
+        return Ok(());
+    }
     let own: Agreement = ctx
         .tx
         .get(AGREED, plan.destination.as_bytes())?
@@ -662,7 +693,7 @@ fn verify_agreements(ctx: &mut Ctx<'_>, plan: &Plan, agreements: &[Agreement]) -
 
 fn request_agreement(
     ctx: &mut Ctx<'_>,
-    certificate: &Certificate,
+    draft: &FreshDraft,
     plan: Plan,
     retired: bool,
 ) -> Result<(Plan, std::result::Result<Agreement, ProposalId>)> {
@@ -670,20 +701,47 @@ fn request_agreement(
         return Ok((plan, Ok(prior)));
     }
     if retired {
-        ballot_ready(ctx, &certificate.offer.statement)?;
+        ballot_ready(ctx, &draft.offer.statement)?;
     } else {
-        fresh(ctx, &certificate.offer.statement)?;
+        fresh(ctx, &draft.offer.statement)?;
     }
     let (id, _) = ceremony::require_once(
         ctx,
         TypedDecision::FreshMembership(plan.clone()),
         INSPECTION_LIFETIME,
     )?;
-    ctx.tx.put(JOIN_REVIEW, id.as_bytes(), certificate)?;
+    ctx.tx.put(JOIN_REVIEW, id.as_bytes(), draft)?;
     Ok((plan, Err(id)))
 }
 
+impl From<Certificate> for FreshDraft {
+    fn from(certificate: Certificate) -> Self {
+        Self {
+            members: certificate.ballots.first().map(|b| b.members.clone()),
+            offer: certificate.offer,
+            reports: certificate.ballots.into_iter().map(|b| b.report).collect(),
+        }
+    }
+}
+
+fn proposed_membership(ctx: &mut Ctx<'_>, draft: &FreshDraft) -> Result<Plan> {
+    let (plan, _) = examine(ctx, draft)?;
+    participant_history(ctx, &plan, draft.reports.iter(), None)?;
+    Ok(plan)
+}
+
 impl Endpoint {
+    pub async fn agree_draft(
+        &self,
+        draft: FreshDraft,
+    ) -> Result<(Plan, std::result::Result<Agreement, ProposalId>)> {
+        self.run(move |ctx| {
+            let plan = proposed_membership(ctx, &draft)?;
+            request_agreement(ctx, &draft, plan, false)
+        })
+        .await
+    }
+
     /// Every person confirms separately, including every voter.
     pub async fn agree_fresh(
         &self,
@@ -691,7 +749,7 @@ impl Endpoint {
     ) -> Result<(Plan, std::result::Result<Agreement, ProposalId>)> {
         self.run(move |ctx| {
             let plan = participant(ctx, &certificate, None)?;
-            request_agreement(ctx, &certificate, plan, false)
+            request_agreement(ctx, &certificate.into(), plan, false)
         })
         .await
     }
@@ -706,7 +764,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let (plan, saved) = admission::decision(ctx, &receipt)?;
             ctx.tx.put(RENEWAL, plan.destination.as_bytes(), &receipt)?;
-            request_agreement(ctx, &saved.certificate, plan, true)
+            request_agreement(ctx, &saved.certificate.into(), plan, true)
         })
         .await
     }
@@ -721,18 +779,18 @@ impl Endpoint {
             let TypedDecision::FreshMembership(wanted) = ceremony::decision(&pending)? else {
                 return Err(Outcome::HeaderMismatch.into());
             };
-            let (plan, certificate) = if let Some(receipt) = renewal(ctx.tx, wanted.destination)? {
+            let plan = if let Some(receipt) = renewal(ctx.tx, wanted.destination)? {
                 let (plan, saved) = admission::decision(ctx, &receipt)?;
                 ballot_ready(ctx, &saved.certificate.offer.statement)?;
-                (plan, saved.certificate)
+                plan
             } else {
-                let certificate: Certificate = ctx
+                let draft: FreshDraft = ctx
                     .tx
                     .get(JOIN_REVIEW, id.as_bytes())?
                     .ok_or(Outcome::PolicyStaleSyncRequired)?;
-                let plan = participant(ctx, &certificate, None)?;
-                fresh(ctx, &certificate.offer.statement)?;
-                (plan, certificate)
+                let plan = proposed_membership(ctx, &draft)?;
+                fresh(ctx, &draft.offer.statement)?;
+                plan
             };
             if plan != wanted {
                 return Err(Outcome::HeaderMismatch.into());
@@ -747,16 +805,6 @@ impl Endpoint {
                 },
                 ctx.inner.keys().signing(),
             )?;
-            let key = plan.statement.space.as_bytes();
-            if ctx
-                .tx
-                .get::<Certificate>(CERTIFIED, key)?
-                .is_none_or(|old| {
-                    old.offer.statement.checked_at < certificate.offer.statement.checked_at
-                })
-            {
-                ctx.tx.put(CERTIFIED, key, &certificate)?;
-            }
             ctx.tx
                 .put(AGREED, plan.destination.as_bytes(), &agreement)?;
             ctx.tx.delete(JOIN_REVIEW, id.as_bytes())?;
@@ -788,6 +836,16 @@ impl Endpoint {
                 // Check every signature again before replacing the set.
             }
             verify_agreements(ctx, &plan, &agreements)?;
+            let source = plan.statement.space.as_bytes();
+            if ctx
+                .tx
+                .get::<Certificate>(CERTIFIED, source)?
+                .is_none_or(|old| {
+                    old.offer.statement.checked_at < certificate.offer.statement.checked_at
+                })
+            {
+                ctx.tx.put(CERTIFIED, source, &certificate)?;
+            }
             ctx.tx.put(
                 ARCHIVE,
                 key,

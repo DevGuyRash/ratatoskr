@@ -751,8 +751,14 @@ async fn conflict_at_vote(already_voted: bool) {
         .unwrap();
         let history = e.succession_history(inspected.clone()).await.unwrap();
         assert!(history.statement.conflict.is_some());
+        let draft = rtk_sdk::FreshDraft {
+            offer: inspected.clone(),
+            reports: vec![history],
+            members: None,
+        };
+        let agreements = vec![agree_to_roster(e, draft.clone()).await];
         let (plan, review) = e
-            .appoint_fresh(inspected.clone(), vec![history.clone()], None)
+            .appoint_fresh(draft.clone(), agreements.clone())
             .await
             .unwrap();
         assert_eq!(plan.fork, Some(seq));
@@ -773,12 +779,7 @@ async fn conflict_at_vote(already_voted: bool) {
             .await
             .unwrap();
         e.confirm_fresh(id, yes).await.unwrap();
-        let ballot = e
-            .appoint_fresh(inspected.clone(), vec![history], None)
-            .await
-            .unwrap()
-            .1
-            .unwrap();
+        let ballot = e.appoint_fresh(draft, agreements).await.unwrap().1.unwrap();
         e.certify_fresh(rtk_broker::succession::fresh::Certificate {
             offer: inspected,
             ballots: vec![ballot],
@@ -1015,14 +1016,13 @@ async fn interrupted_posts() {
 
 async fn agree_to_roster(
     endpoint: &rtk_sdk::Endpoint,
-    certificate: rtk_broker::succession::fresh::Certificate,
+    draft: impl Into<rtk_sdk::FreshDraft>,
 ) -> rtk_proto::Signed<rtk_sdk::RecoveryAgreement> {
-    let id = endpoint
-        .agree_fresh(certificate.clone())
-        .await
-        .unwrap()
-        .1
-        .unwrap_err();
+    let draft = draft.into();
+    let id = match endpoint.agree_draft(draft.clone()).await.unwrap().1 {
+        Ok(signed) => return signed,
+        Err(id) => id,
+    };
     let pending = endpoint.proposal(id).await.unwrap();
     let yes = endpoint
         .confirm_proposal(
@@ -1033,7 +1033,7 @@ async fn agree_to_roster(
         .await
         .unwrap();
     endpoint.confirm_membership(id, yes).await.unwrap();
-    endpoint.agree_fresh(certificate).await.unwrap().1.unwrap()
+    endpoint.agree_draft(draft).await.unwrap().1.unwrap()
 }
 
 /// The endpoint can check intact signed history on both sides of the
@@ -1113,13 +1113,14 @@ async fn long_tail(controls: bool) {
                 .await
                 .unwrap(),
         ];
+        let draft = rtk_sdk::FreshDraft {
+            offer,
+            reports,
+            members: None,
+        };
         for e in [owner, &b.member.endpoint] {
-            let (plan, review) = e
-                .appoint_fresh(offer.clone(), reports.clone(), None)
-                .await
-                .unwrap();
+            let plan = e.draft_fresh(draft.clone()).await.unwrap();
             assert_eq!(plan.statement.anchor.seq, agreed);
-            assert!(review.is_err());
         }
         a.client.close().await;
         broker.shutdown().await;
@@ -1155,17 +1156,13 @@ async fn long_tail(controls: bool) {
                 .await
                 .unwrap(),
         ];
-        let (left, review) = owner
-            .appoint_fresh(offer.clone(), reports.clone(), None)
-            .await
-            .unwrap();
-        assert!(review.is_err());
-        let (right, _) = b
-            .member
-            .endpoint
-            .appoint_fresh(offer.clone(), reports.clone(), None)
-            .await
-            .unwrap();
+        let draft = rtk_sdk::FreshDraft {
+            offer: offer.clone(),
+            reports: reports.clone(),
+            members: None,
+        };
+        let left = owner.draft_fresh(draft.clone()).await.unwrap();
+        let right = b.member.endpoint.draft_fresh(draft.clone()).await.unwrap();
         assert_eq!(left, right);
         assert_eq!(left.statement.anchor.seq, agreed);
         assert_eq!(left.end, seq);
@@ -1173,9 +1170,13 @@ async fn long_tail(controls: bool) {
             use rtk_broker::succession::fresh::Certificate;
             let people = [owner, &b.member.endpoint];
             let mut ballots = vec![];
+            let mut agreements = vec![];
+            for e in people {
+                agreements.push(agree_to_roster(e, draft.clone()).await);
+            }
             for e in people {
                 let id = e
-                    .appoint_fresh(offer.clone(), reports.clone(), None)
+                    .appoint_fresh(draft.clone(), agreements.clone())
                     .await
                     .unwrap()
                     .1
@@ -1191,7 +1192,7 @@ async fn long_tail(controls: bool) {
                     .unwrap();
                 e.confirm_fresh(id, yes).await.unwrap();
                 ballots.push(
-                    e.appoint_fresh(offer.clone(), reports.clone(), None)
+                    e.appoint_fresh(draft.clone(), agreements.clone())
                         .await
                         .unwrap()
                         .1
@@ -2538,11 +2539,14 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .unwrap(),
     ];
     for e in [&a.member.endpoint, &b.member.endpoint] {
-        let (plan, pending) = e
-            .appoint_fresh(inspection.clone(), reports.clone(), None)
+        let plan = e
+            .draft_fresh(rtk_sdk::FreshDraft {
+                offer: inspection.clone(),
+                reports: reports.clone(),
+                members: None,
+            })
             .await
             .unwrap();
-        assert!(pending.is_err());
         assert_eq!(plan.statement.anchor.seq, fourth);
         assert_eq!(plan.previous, second.broker_id());
         assert_eq!(plan.statement.generation.0, at_inspection.generation.0 + 1);

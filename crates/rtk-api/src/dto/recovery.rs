@@ -133,10 +133,12 @@ pub struct RecoveredFromView {
 pub enum SpaceRecoverRequest {
     /// Sign the continuous history checked here for the chosen operator's inspection.
     History { offer: String },
-    /// Review the last common checkpoint. After confirmation return this person's ballot.
+    /// Without agreements, return a draft. With every agreement, review and vote.
     Appoint {
         offer: String,
         reports: Vec<String>,
+        #[serde(default)]
+        agreements: Option<Vec<String>>,
         /// The old members continuing together. Omit for everyone. Both people continue in a direct space.
         #[serde(default)]
         #[schemars(with = "Option<Vec<Via<PrincipalId>>>")]

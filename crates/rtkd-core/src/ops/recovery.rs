@@ -249,6 +249,7 @@ async fn recover(
             offer,
             reports,
             members,
+            agreements,
         } => {
             let members = members
                 .map(|names| {
@@ -266,8 +267,31 @@ async fn recover(
                 .iter()
                 .map(|s| parse(s, "Give each voter's history text once."))
                 .collect::<Result<_>>()?;
+            let draft = rtk_sdk::FreshDraft {
+                offer,
+                reports,
+                members,
+            };
+            let Some(agreements) = agreements else {
+                let plan = endpoint
+                    .draft_fresh(draft.clone())
+                    .await
+                    .map_err(fresh_error)?;
+                return crate::api::completed(
+                    operation,
+                    SpaceRecoverResult {
+                        space: plan.destination,
+                        proposal: None,
+                        handovers: handovers(vec![(runtime.principal(), draft)])?,
+                    },
+                );
+            };
+            let agreements = agreements
+                .iter()
+                .map(|s| parse(s, "Give each member's agreement to the draft once."))
+                .collect::<Result<_>>()?;
             let (plan, vote) = endpoint
-                .appoint_fresh(offer, reports, members)
+                .appoint_fresh(draft, agreements)
                 .await
                 .map_err(fresh_error)?;
             let (proposal, handovers) = match vote {
@@ -315,10 +339,13 @@ async fn recover(
             )
         }
         SpaceRecoverRequest::Agree { certificate } => {
-            let what = "Give the quorum certificate from certify or, to renew your own approval after retirement, the receipt from --open.";
+            let what = "Give the draft from appoint, the certificate from certify or the receipt from --open to renew your approval after retirement.";
             let (plan, decision) = match parse(&certificate, what) {
-                Ok(vote) => endpoint.agree_fresh(vote).await,
-                Err(_) => endpoint.renew_fresh(parse(&certificate, what)?).await,
+                Ok(draft) => endpoint.agree_draft(draft).await,
+                Err(_) => match parse(&certificate, what) {
+                    Ok(vote) => endpoint.agree_fresh(vote).await,
+                    Err(_) => endpoint.renew_fresh(parse(&certificate, what)?).await,
+                },
             }
             .map_err(fresh_error)?;
             let (proposal, handovers) = match decision {

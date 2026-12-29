@@ -3,10 +3,10 @@
 //! never switches routes. The successor must first acknowledge the joint decision.
 
 mod fresh;
-pub use fresh::FreshArchive;
 pub(crate) use fresh::{
     ARCHIVE, agreed_add, agreed_snapshot, consume, handover, invited, read_prefix, record_home,
 };
+pub use fresh::{FreshArchive, FreshDraft};
 
 use rtk_broker::succession::{
     Appointment, Devices, HistoryGap, Installed, Offer, Proposal, require_intact_tip,
