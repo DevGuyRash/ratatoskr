@@ -1027,10 +1027,7 @@ async fn long_tail(controls: bool) {
             .wait_accepted(subscription, sdk::WAIT)
             .await
             .unwrap();
-        owner
-            .apply_kt_checkpoint(a.member.facts.kt[0].checkpoint.clone(), Vec::new())
-            .await
-            .unwrap();
+        // Introducing the second member already recorded the later KT head.
         let comparison = owner.send_checkpoint(space).await.unwrap();
         a.client.wait_accepted(comparison, sdk::WAIT).await.unwrap();
         let discard = a.say(space, "temporary").await;
