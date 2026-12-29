@@ -111,6 +111,8 @@ pub(crate) fn patience(asked: u32) -> DurationMs {
 /// Copy policy is independent of the authority snapshot (§12.9). A missing control can
 /// still have restricted the sender's own messages even after all the holders agreed.
 const MISSING_RESTRICTION: &str = "missing-derivative-restriction";
+/// This admission's committer can account for a departed author's control.
+const COPY_SOURCE: &str = "copy-policy-committer";
 const PAGE: &str = "derivative-restrictions-page";
 const NEXT_PAGE: &str = "missing-derivative-page";
 const PAGE_BYTES: usize = 32 * 1024;
@@ -122,6 +124,18 @@ pub(crate) struct MissingRestriction {
     pub(crate) device: DeviceId,
     pub(crate) request: rtk_types::RequestId,
     pub(crate) nonce: [u8; 16],
+}
+
+impl MissingRestriction {
+    fn at(message: &MessageRecord) -> Self {
+        let header = &message.header.statement;
+        Self {
+            author: message.sender,
+            device: header.sender_device,
+            request: header.request_id,
+            nonce: header.idempotency_key.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,7 +207,23 @@ impl Page {
     pub(crate) fn take(&self, tx: &Tx<'_>, space: SpaceId, through: Seq) -> Result<()> {
         for entry in &self.entries {
             match entry {
-                Entry::Held(held) if held.seq < through => held.keep(tx, space)?,
+                Entry::Held(held) if held.seq < through => {
+                    let key = seq_key(space, held.seq);
+                    let header = match receive::message(tx, space, held.seq)? {
+                        Some(message) => Some(MissingRestriction::at(&message)),
+                        None => tx.get(MISSING_RESTRICTION, &key)?,
+                    };
+                    if let Some(header) = &header
+                        && !matches!(receive::verdict(held.answers(space, header))?, Ok(true))
+                    {
+                        continue;
+                    }
+                    // A bad entry cannot invalidate the other entries or the
+                    // Welcome. Storage faults still roll the transaction back.
+                    if receive::verdict(held.keep(tx, space, header.is_some()))?.is_ok() {
+                        tx.delete(MISSING_RESTRICTION, &key)?;
+                    }
+                }
                 Entry::Missing(seq, gap) if *seq < through => {
                     if !crate::governance::said_anew(tx, space, gap.author, gap.device, *seq)?
                         && !crate::governance::has_narrowing(tx, space, *seq, gap)?
@@ -201,7 +231,7 @@ impl Page {
                         tx.put(MISSING_RESTRICTION, &seq_key(space, *seq), gap)?;
                     }
                 }
-                _ => return Err(Outcome::HeaderMismatch.into()),
+                _ => {}
             }
         }
         match self.next {
@@ -232,20 +262,11 @@ fn missing_restrictions(tx: &Tx<'_>, space: SpaceId) -> Result<BTreeMap<Seq, Mis
             && let Some(author) = gap.sender
             && let Some(message) = receive::message(tx, space, seq)?
         {
-            let header = message.header.statement;
-            let device = header.sender_device;
-            if !crate::governance::said_anew(tx, space, author, device, seq)?
+            let position = MissingRestriction::at(&message);
+            if !crate::governance::said_anew(tx, space, author, position.device, seq)?
                 && crate::governance::published(tx, space, seq)?.is_none()
             {
-                found.insert(
-                    seq,
-                    MissingRestriction {
-                        author,
-                        device,
-                        request: header.request_id,
-                        nonce: header.idempotency_key.0,
-                    },
-                );
+                found.insert(seq, position);
             }
         }
     }
@@ -334,6 +355,8 @@ struct Question {
     page: Option<Digest>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     restrictions: BTreeSet<Seq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<DeviceId>,
 }
 /// What this device remembers of another that asks it for something. How many are to answer follows
 /// from that, and not from anything the other says.
@@ -390,6 +413,7 @@ impl Asker {
 enum PolicyReply {
     Page(Page),
     Restriction(Box<crate::governance::Narrowing>),
+    NoRestriction(Seq),
 }
 /// The original framed plaintext. Only the header held at this position can authenticate it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -863,6 +887,7 @@ pub(crate) fn replace(
     ctx: &Ctx<'_>,
     space: SpaceId,
     commit: Seq,
+    committer: DeviceId,
     (handed, hole): (&Missed, Option<Seq>),
     back: bool,
 ) -> Result<()> {
@@ -873,6 +898,7 @@ pub(crate) fn replace(
         Some((seq, held)) if seq == commit => held,
         _ => true,
     };
+    ctx.tx.put(COPY_SOURCE, space.as_bytes(), &committer)?;
     for of in [MISSED, GIVEN, ASKERS, MISSING_RESTRICTION] {
         ctx.tx.delete_prefix(of, space.as_bytes())?;
     }
@@ -1038,6 +1064,7 @@ pub(crate) fn due(
         lacks,
         page,
         restrictions,
+        source: ctx.tx.get(COPY_SOURCE, space.as_bytes())?,
     })?;
     outbox::queue(ctx, control(record, QUESTION_CONTROL, body)).map(Some)
 }
@@ -1141,10 +1168,34 @@ pub(crate) fn asked(
             ctx.tx.put(GIVEN, &key, &ctx.now)?;
             continue;
         }
-        let Some(held) = original.filter(|_| !policy_only) else {
+        let Some(held) = original else {
             continue;
         };
         let header = &held.header.statement;
+        if policy_only {
+            // Silence, a missing body or an unverified narrowing proves
+            // nothing. Identify another control without sending its contents.
+            if header.kind == Kind::Control
+                && header.op_class == OpClass::Control
+                && (held.sender == ctx.principal()?
+                    || question.source == Some(ctx.inner.device)
+                        && !present(ctx, space, held.sender)?)
+                && let Some(body) = receive::message_body(ctx.tx, space, seq)?
+                && let Payload::Control(ControlPayload::Domain { name, .. }) =
+                    crate::store::stored_body(&body)?.payload
+                && name != crate::governance::NARROWING_CONTROL
+            {
+                reply(
+                    ctx,
+                    &record,
+                    sender,
+                    &mut of,
+                    PolicyReply::NoRestriction(seq),
+                )?;
+                ctx.tx.put(GIVEN, &key, &ctx.now)?;
+            }
+            continue;
+        }
         let for_it = match &header.audience {
             Audience::ThreadSubscribers => true,
             Audience::Principals(named) => named.contains(&sender),
@@ -1224,9 +1275,20 @@ fn answers(
     Ok(before < circle)
 }
 
+fn present(ctx: &mut Ctx<'_>, space: SpaceId, author: PrincipalId) -> Result<bool> {
+    Ok(space::roster(ctx, space)?
+        .iter()
+        .any(|member| member.principal == author))
+}
+
 /// A copy of a control this device went on without. It counts by itself: the header is the one the
 /// sequencer annotated at that position, its sender signed it, and the body is the one it commits to.
-pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<()> {
+pub(crate) fn given(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    (sender, device): (PrincipalId, DeviceId),
+    bytes: &[u8],
+) -> Result<()> {
     let Repair { seq, body } = rtk_codec::from_slice(bytes)?;
     let key = seq_key(space, seq);
     let record = space::load(ctx.tx, space)?;
@@ -1240,6 +1302,24 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
                 page.cache(ctx.tx, space)?;
                 page.take(ctx.tx, space, record.cursor)?;
             }
+            PolicyReply::NoRestriction(at) => {
+                let key = seq_key(space, at);
+                let Some(gap) = ctx
+                    .tx
+                    .get::<MissingRestriction>(MISSING_RESTRICTION, &key)?
+                else {
+                    return Ok(());
+                };
+                if sender != gap.author
+                    && (ctx.tx.get::<DeviceId>(COPY_SOURCE, space.as_bytes())? != Some(device)
+                        || present(ctx, space, gap.author)?)
+                {
+                    return Ok(());
+                }
+                // This settles only the inherited copy question. The original
+                // control is still missing for all other purposes.
+                ctx.tx.delete(MISSING_RESTRICTION, &key)?;
+            }
             PolicyReply::Restriction(held) => {
                 let key = seq_key(space, held.seq);
                 let Some(gap) = missing_restrictions(ctx.tx, space)?.remove(&held.seq) else {
@@ -1248,7 +1328,7 @@ pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<(
                 if !held.answers(space, &gap)? {
                     return Err(Outcome::HeaderMismatch.into());
                 }
-                held.keep(ctx.tx, space)?;
+                held.keep(ctx.tx, space, true)?;
                 ctx.tx.delete(MISSING_RESTRICTION, &key)?;
                 // Only the copy gate credits that projection. A request ID alone
                 // never clears a possible stop or any unrelated withdrawal.

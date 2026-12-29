@@ -826,7 +826,7 @@ pub(crate) fn accept(
         ctx.tx.delete(of, space.as_bytes())?;
     }
     let handed = (&handoff.missed, handoff.hole);
-    missed::replace(ctx, space, commit, handed, held.is_some())?;
+    missed::replace(ctx, space, commit, committer.0, handed, held.is_some())?;
     handoff
         .restrictions
         .clone()

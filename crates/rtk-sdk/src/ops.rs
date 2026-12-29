@@ -630,7 +630,9 @@ pub(crate) fn apply_sequenced(
                 }
             }
             crate::missed::COPY_CONTROL if !own => {
-                if let Err(error) = crate::missed::given(ctx, record.space, bytes) {
+                let device = header.statement.sender_device;
+                if let Err(error) = crate::missed::given(ctx, record.space, (sender, device), bytes)
+                {
                     return Ok(Some(void(error)?));
                 }
             }
@@ -820,14 +822,18 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(Outcome::PolicyDenied));
                 }
                 let device = header.statement.sender_device;
-                if let Err(error) = crate::governance::apply_narrowing(
+                match crate::governance::apply_narrowing(
                     ctx,
                     message,
                     sender,
                     &header.statement,
                     bytes,
                 ) {
-                    return Ok(Some(void(error)?));
+                    Err(error) => return Ok(Some(void(error)?)),
+                    // A late earlier position can change which four count. Keep
+                    // the valid publication for replay even if it has no effect.
+                    Ok(false) => return Ok(own.then_some(Outcome::Overloaded)),
+                    Ok(true) => {}
                 }
                 let said = crate::governance::Said::Narrowing;
                 crate::governance::consent_said(ctx.tx, message, sender, device, said)?;
