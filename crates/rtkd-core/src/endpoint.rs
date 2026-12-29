@@ -2279,8 +2279,8 @@ impl EndpointRuntime {
         load_display_name(&self.state_dir)
     }
 
-    /// Get the person's note-to-self (§6.11). Only the founding computer or a recovery
-    /// creates one. Everything using this space, including backups, waits for admission.
+    /// Get the person's note-to-self (§6.11). Wait for the initial invitation only
+    /// while the admitting computer can still send it.
     pub async fn ensure_solo(&self) -> Result<(rtk_types::SpaceId, SpaceInfo)> {
         self.bootstrap_solo().await?.ok_or_else(|| Error::refused(
             Outcome::NotAdmitted,
@@ -2291,42 +2291,47 @@ impl EndpointRuntime {
     async fn bootstrap_solo(&self) -> Result<Option<(rtk_types::SpaceId, SpaceInfo)>> {
         let mut solo = Vec::new();
         let mut unreadable = None;
-        for space in self
+        let (spaces, known) = self
             .endpoint
-            .solo_spaces()
+            .note_spaces()
             .await
-            .map_err(|error| assembly(error, "solo space listing"))?
-        {
+            .map_err(|error| assembly(error, "solo space listing"))?;
+        for space in spaces {
             match self.endpoint.space_info(space).await {
-                Ok(info) if info.name == info.template.id() => solo.push((space, info)),
-                Ok(_) => (),
+                Ok(info) => solo.push((space, info)),
                 Err(error) => {
                     tracing::warn!(%space, outcome = %error.outcome(), "a solo space cannot be read; another one is taken where there is one");
                     unreadable = Some(error);
                 }
             }
         }
-        if let Some(shared) = solo
-            .into_iter()
-            .min_by_key(|(space, info)| (std::cmp::Reverse(info.devices.len()), *space))
-        {
+        if let Some(shared) = solo.into_iter().min_by_key(|(space, info)| {
+            (
+                std::cmp::Reverse(info.devices.len()),
+                info.name != info.template.id(),
+                *space,
+            )
+        }) {
             return Ok(Some(shared));
         }
         if let Some(error) = unreadable {
             return Err(assembly(error, "solo space read"));
         }
         // Look at the original admission. A rotated key names this device itself.
-        let facts = self
-            .endpoint
-            .identity_facts(self.principal())
-            .await
-            .map_err(domain)?;
-        if facts.chain.iter().any(|entry| {
-            let cert = &entry.certificate.statement;
-            cert.device == self.device()
-                && matches!(cert.admitted_by, rtk_proto::Admitter::Device(id) if id != cert.device)
-        }) {
-            return Ok(None);
+        if !known {
+            let active = self
+                .endpoint
+                .identity_devices(self.principal())
+                .await
+                .map_err(domain)?;
+            if active.iter().any(|entry| {
+                let cert = &entry.statement;
+                cert.device == self.device()
+                    && matches!(cert.admitted_by, rtk_proto::Admitter::Device(id)
+                        if id != cert.device && active.iter().any(|other| other.statement.device == id))
+            }) {
+                return Ok(None);
+            }
         }
         let space = self
             .endpoint

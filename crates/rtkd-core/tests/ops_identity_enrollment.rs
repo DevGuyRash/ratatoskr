@@ -44,6 +44,7 @@ macro_rules! on_daemon_stack {
 }
 
 on_daemon_stack! {
+    a_laptop_loses_its_admitting_computer_before_joining_notes
     order_review_adoption_after_a_code_change_and_a_recovery
     an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_once
     a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_code_once
@@ -3193,4 +3194,61 @@ async fn order_review_adoption_after_a_code_change_and_a_recovery() {
     let result = api::completed(api.call::<ops::HandleIssue>(&request).await);
     assert_eq!(result.principal, principal);
     api.close().await;
+}
+
+/// §4.6. The first computer was lost before the laptop answered its invitation.
+async fn a_laptop_loses_its_admitting_computer_before_joining_notes() {
+    let f = Fixture::new().await;
+    let first = &f.members[0];
+    let original = first.ensure_solo().await.unwrap().0;
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let (dir, runtime, key) = new_device_with_key(&f).await;
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    a.close().await;
+    let (runtime, d) = install(&f, &dir, d, runtime, approval).await;
+    assert!(runtime.ensure_solo().await.is_err());
+    let principal = runtime.principal();
+    let owner = runtime.endpoint();
+    let controllers = owner.controller_set().await.unwrap();
+    owner
+        .record_posture(posture(
+            &f,
+            principal,
+            runtime.device(),
+            &controllers,
+            owner.now(),
+        ))
+        .await
+        .unwrap();
+    let proposal = owner
+        .prepare_identity_decision(rtk_sdk::identity_ops::IdentityDecision::RemoveDevice {
+            device: first.device(),
+        })
+        .await
+        .unwrap();
+    let answer = confirmation(&d, owner, &key, proposal).await;
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(answer),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(
+        !owner
+            .identity_devices(principal)
+            .await
+            .unwrap()
+            .iter()
+            .any(|cert| cert.statement.device == first.device())
+    );
+    let replacement = runtime.ensure_solo().await.unwrap().0;
+    assert_ne!(replacement, original);
+    assert_eq!(runtime.ensure_solo().await.unwrap().0, replacement);
+    d.close().await;
+    drop(runtime);
+    f.close().await;
 }
