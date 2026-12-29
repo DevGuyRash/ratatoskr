@@ -978,6 +978,25 @@ async fn sender_can_export_both_signed_deletion_claims_after_a_live_burn() {
         bob.endpoint.body(target).await.is_ok()
     })
     .await;
+    bob.endpoint.burn_own_copy(target).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        let claims = alice.endpoint.signed_receipts(target).await.unwrap();
+        claims.iter().any(|signed| {
+            signed.statement.kind() == rtk_proto::ReceiptKind::Burned
+                && matches!(signed.statement.issuer(), rtk_proto::Issuer::Broker(_))
+                && signed.verify(&world.pki.broker.verifying_key()).is_ok()
+        })
+    })
+    .await;
+    assert!(alice.endpoint.body(target).await.is_ok());
+    assert!(
+        alice
+            .endpoint
+            .message_tombstones(target)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     burn(&alice, &a, target).await;
     eventually(&alice.endpoint, || async {
         let claims = alice.endpoint.signed_receipts(target).await.unwrap();
