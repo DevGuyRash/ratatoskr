@@ -44,6 +44,7 @@ fn grant_entry(
         }
     };
     Ok(UseLedgerEntry {
+        receipt: None,
         readers: crate::state::ledger_readers(policy),
         scope: Some(LedgerScope {
             space,

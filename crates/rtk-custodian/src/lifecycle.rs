@@ -228,6 +228,7 @@ impl Custodian {
                 txn.record(
                     keys,
                     UseLedgerEntry {
+                        receipt: None,
                         readers: Default::default(),
                         scope: None,
                         seq: 0,
@@ -310,6 +311,7 @@ impl Custodian {
         txn.record(
             &self.inner.keys,
             UseLedgerEntry {
+                receipt: None,
                 readers: Default::default(),
                 scope: None,
                 seq: 0,
@@ -503,6 +505,9 @@ impl Custodian {
                 Ok((ledger, next, performed, echoed, spent))
             })
             .await?;
+        for entry in &ledger {
+            UseLedgerEntry::verify_receipt(entry, &self.inner.keys.statement_key())?;
+        }
         let mut advice = Vec::new();
         if record.state.rotate_at_source() || record.echoes > 0 {
             advice.push(format!(

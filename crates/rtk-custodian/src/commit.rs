@@ -303,6 +303,10 @@ impl<'s> Txn<'s> {
         let seq = self.meta().ledger_seq;
         entry.seq = seq;
         self.meta_mut().ledger_seq = seq + 1;
+        entry.receipt = entry
+            .observation(&keys.statement_key())?
+            .map(|claim| Signed::sign(claim, keys.device()).map(Box::new))
+            .transpose()?;
         let signed = Signed::sign(entry, keys.device())?;
         self.ledger.push(signed.clone());
         Ok(signed)
