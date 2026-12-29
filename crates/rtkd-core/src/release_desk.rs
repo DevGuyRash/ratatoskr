@@ -403,6 +403,19 @@ fn check_trust(trust: &ReleaseTrust) -> Result<()> {
     trust.validate().map_err(domain)
 }
 
+/// The installer authenticates the channel alongside the binary. A private
+/// channel need not have a public pool. Invalid public evidence fails closed.
+pub(crate) fn deployment_witnesses() -> Result<Option<rtk_kt::WitnessList>> {
+    let Some(path) = crate::user_service::packaged_channel("rtkd")? else {
+        return Ok(None);
+    };
+    let config: ReleaseConfiguration = read(&path)?;
+    if config.genesis.is_some() {
+        check_genesis(&config, rtk_env::SystemClock.now())?;
+    }
+    Ok(config.genesis.map(|genesis| genesis.list))
+}
+
 /// Check the exact list the installer will use, against the same line's keys and history.
 fn check_genesis(config: &ReleaseConfiguration, now: Timestamp) -> Result<()> {
     let trust = &config.trust;
