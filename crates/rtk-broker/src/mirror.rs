@@ -799,7 +799,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     let pending = config.state.dir.join(PENDING);
     if pending.try_exists().map_err(|_| invalid())? {
         let interrupted = read_heads(&pending)?;
-        interrupted.check_extension(Some(&expected), SystemClock.now())?;
+        interrupted.check_extension(None, SystemClock.now())?;
         heads.check_extension(Some(&interrupted), SystemClock.now())?;
         include(&interrupted, None)?;
     }
@@ -974,9 +974,6 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
     {
         crate::place::declare_copy(&config.state.dir).map_err(|_| invalid())?;
     }
-    // Survives every partial fill and ordinary restart until the broker has
-    // replayed both stores and durably marked potentially lost attempts.
-    crate::witnessing::persist(&config.state.dir.join(PENDING), &encode(heads.as_ref())?)?;
     let now = SystemClock.now().as_millis() / 1000;
     let signed = expected
         .authority
@@ -1019,14 +1016,14 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
         JournalTargets::ObjectStore(store) => {
             let journals =
                 crate::object_store::journals(config, store, true, Arc::new(SystemClock)).await?;
-            restore(&keys, &heads, source, journals).await?;
+            restore(&keys, &heads, source, journals, &pending).await?;
         }
         JournalTargets::Separate {
             authority: JournalTarget::Sqlite { path: a },
             evidence: JournalTarget::Sqlite { path: e },
         } => {
             let journals = crate::launch::sqlite_journals(config, a, e).await?;
-            restore(&keys, &heads, source, journals).await?;
+            restore(&keys, &heads, source, journals, &pending).await?;
         }
         #[cfg(feature = "postgres")]
         JournalTargets::Separate {
@@ -1039,7 +1036,7 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
             let (a, e) = crate::launch::pg_journals(config, [a, e], &primary).await?;
-            restore(&keys, &heads, source, [a, e]).await?;
+            restore(&keys, &heads, source, [a, e], &pending).await?;
         }
         _ => return Err(BrokerError::refused(Outcome::CapabilityAbsent)),
     }
@@ -1052,80 +1049,131 @@ async fn restore<J: rtk_store::JournalStore>(
     heads: &WitnessedHeads,
     mut source: Reader,
     journals: [J; 2],
+    note: &Path,
 ) -> BrokerResult<()> {
-    use crate::partner_return::{self, Step};
-    let holder = keys.broker_id();
+    use rtk_store::{Recovery, RecoveryId, StoreError};
     let evidence = &journals[1];
+    let target = crate::partner_return::target(heads)?;
+    let existing = evidence.recovery().await?;
+    if let Some(record) = &existing
+        && record.target != target
+    {
+        return Err(BrokerError::Config("these stores already have a return. Retry with the same target or make a new verified copy into empty stores. If already filled, retry plain resume".into()));
+    }
+    let holder = keys.broker_id();
     let advanced = || {
-        BrokerError::Config("the store has advanced. If an earlier resume was interrupted after filling the journals, retry plain resume without --from-peer or --from-mirror".into())
+        BrokerError::Config("the store has advanced. If an earlier resume filled the journals, retry plain resume without --from-peer or --from-mirror. After journal loss make a new verified copy into empty stores, never use an older image with a newer database".into())
     };
-    // The records of returns come first: whoever starts these stores without the note finds there
-    // that they may be filled in part. Older records precede the new one, as in the partner's copy,
-    // and are copied under a name that shows them for what they are.
-    let own = (true, Scope::Deployment);
-    let returns = streams(heads)
-        .find(|(kind, end)| (*kind, end.scope) == own)
-        .unwrap_or((true, JournalHead::genesis(Scope::Deployment)));
-    // An unfinished return leaves records that no partner has.
-    let open = matches!(
-        partner_return::last(evidence).await?,
-        Some((Step::Copying | Step::Begun(_) | Step::Filled, _))
-    );
-    let entries = || streams(heads).filter(move |(kind, end)| (*kind, end.scope) != own);
-    // Check every scope before the first write, so that a store of another history stays as it is.
-    for (kind, end) in std::iter::once(returns).chain(entries()) {
-        let db = &journals[usize::from(kind)];
-        let current = db.head(end.scope).await?;
-        let records = (kind, end.scope) == own;
-        if current.position > end.position && !(records && open)
-            || current.generation > end.generation && !records
-        {
-            return Err(advanced());
+    // Validate *all* destinations before publishing a copying record. A fence may
+    // be ahead of its last entry, but cannot change the next signed generation.
+    for (kind, db) in journals.iter().enumerate() {
+        let kind = kind == 1;
+        let ends: std::collections::BTreeMap<_, _> = streams(heads)
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, h)| (h.scope, h))
+            .collect();
+        for scope in db.scopes().await? {
+            if !ends.contains_key(&scope) {
+                return Err(advanced());
+            }
         }
-        let shared = current.position.min(end.position);
-        if shared == 0 {
-            continue;
+        for end in ends.values() {
+            let current = db.head(end.scope).await?;
+            if current.position > end.position || current.generation > end.generation {
+                return Err(advanced());
+            }
+            if current.position > 0 {
+                let item: Signed<Sealed> =
+                    decode(&source.read(kind, end.scope, current.position)?)?;
+                let expected = item.verify(&keys.verifying_key())?.head;
+                if current.hash != expected.hash || current.generation < expected.generation {
+                    return Err(advanced());
+                }
+            }
+            if !rtk_store::inspect_journal(db, end.scope, 0, Some(current))
+                .await
+                .complete()
+            {
+                return Err(invalid());
+            }
+            if current.position < end.position {
+                let next: Signed<Sealed> =
+                    decode(&source.read(kind, end.scope, current.position + 1)?)?;
+                let generation = next.verify(&keys.verifying_key())?.head.generation;
+                if current.generation > generation {
+                    return Err(advanced());
+                }
+                if current.generation == generation
+                    && db.holder(end.scope).await?.is_some_and(|id| id != holder)
+                {
+                    return Err(holder_conflict());
+                }
+            }
         }
-        let hash = if shared == current.position {
-            current.hash
-        } else {
-            db.read_from(end.scope, shared, 1)
-                .await?
-                .first()
-                .ok_or_else(invalid)?
-                .head()
-                .hash
+    }
+    let mut record = if let Some(record) = existing {
+        record
+    } else {
+        let mut id = [0; 16];
+        rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
+        let proposed = Recovery {
+            id: RecoveryId(id),
+            target,
+            whole: false,
         };
-        let sealed: Signed<Sealed> = decode(&source.read(kind, end.scope, shared)?)?;
-        if sealed.verify(&keys.verifying_key())?.head.hash != hash {
+        match evidence.save_recovery(&proposed).await {
+            Ok(()) => proposed,
+            Err(StoreError::Fenced) => evidence
+                .recovery()
+                .await?
+                .filter(|r| r.target == proposed.target)
+                .ok_or_else(crate::partner_return::unfinished)?,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    crate::witnessing::persist(note, &encode(heads)?)?;
+    if !record.whole {
+        boundary("fenced")?;
+        boundary("begun")?;
+        // Copy evidence first. Even a genuine earlier note cannot release the
+        // broker while an authority removal is still outstanding.
+        for kind in [true, false] {
+            for stream in streams(heads).filter(|(k, _)| *k == kind) {
+                fill(
+                    &mut source,
+                    &journals[usize::from(kind)],
+                    stream,
+                    (keys, holder),
+                )
+                .await?;
+            }
+        }
+        boundary("fill_fence")?;
+    }
+    for (kind, end) in streams(heads) {
+        let health =
+            rtk_store::inspect_journal(&journals[usize::from(kind)], end.scope, 0, Some(end)).await;
+        if !health.complete() || health.head() != Some(end) {
             return Err(invalid());
         }
     }
-    if evidence.head(Scope::Deployment).await?.position < returns.1.position {
-        fill(
-            &mut source,
-            evidence,
-            returns,
-            (keys, partner_return::COPYING),
-        )
-        .await?;
+    if !record.whole {
+        record.whole = true;
+        match evidence.save_recovery(&record).await {
+            Ok(()) => {}
+            Err(StoreError::Fenced) if evidence.recovery().await?.as_ref() == Some(&record) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-    partner_return::record(evidence, holder, partner_return::begun(heads)?).await?;
-    boundary("begun")?;
-    for (kind, end) in entries() {
-        fill(
-            &mut source,
-            &journals[usize::from(kind)],
-            (kind, end),
-            (keys, holder),
-        )
-        .await?;
-    }
-    partner_return::record(evidence, holder, Step::Filled).await
+    Ok(())
+}
+
+fn holder_conflict() -> BrokerError {
+    BrokerError::Config("another machine holds the generation needed by the next entry. Resume on the machine that began the import or make a new verified copy into empty stores".into())
 }
 
 /// Extend one scope of `db` as `holder` with the verified entries of `source` through `end`. The
-/// reader is borrowed mutably because its connection cannot be shared between threads.
+/// destination never substitutes a new generation for a signed one.
 async fn fill<J: rtk_store::JournalStore>(
     source: &mut Reader,
     db: &J,
@@ -1167,7 +1215,9 @@ async fn fill<J: rtk_store::JournalStore>(
             return Err(invalid());
         }
     }
-    if current.generation < end.generation || end.position == 0 {
+    if current.generation < end.generation
+        || end.position == 0 && db.holder(end.scope).await?.is_none()
+    {
         db.advance_generation(end.scope, end.generation, holder)
             .await?;
     }

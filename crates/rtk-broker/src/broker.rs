@@ -387,6 +387,8 @@ where
             compute,
             tracker.clone(),
         );
+        let mut recovery =
+            crate::partner_return::Start::read(&journals.primary, &journals.evidence).await?;
         let pending = self.state_dir.join(crate::mirror::PENDING);
         let noted = pending
             .try_exists()
@@ -401,16 +403,20 @@ where
                         .into(),
                 )
             })?;
-            recovered.check_extension(Some(old), self.clock.now()).map_err(|_| {
-                BrokerError::Config("partner-recovery.rce conflicts with retained heads. Preserve both and retry from a fresh backup copy with journals covering both checkpoints".into())
-            })?;
-            self.witnessed = Some(recovered);
+            if recovered.origin != old.origin
+                || recovered.log_key != old.log_key
+                || recovered.policy != old.policy
+            {
+                return Err(BrokerError::Config("partner-recovery.rce has a different journal identity. Preserve both checkpoints and recover from verified copies".into()));
+            }
+            recovered.check_extension(None, self.clock.now())?;
+            recovery.note = Some(recovered);
         }
         let (mut report, pending_gaps) = journals
             .restore(
                 self.restored,
                 self.embedded,
-                noted,
+                &recovery,
                 &self.state_dir,
                 self.witnessed.as_ref(),
                 self.clock.now(),
@@ -629,30 +635,34 @@ where
             return Err(error);
         }
         let begin = async {
-            use crate::partner_return::Step;
-            let holder = shared.broker_id();
             let returned = pending_gaps.filter(|_| report.mode == ServingMode::Serving);
-            if noted && returned.is_some() {
-                // From here on every directory with these stores can finish the return.
-                shared.journals.record_return(holder, Step::Filled).await?;
-            }
             let begun = crate::tenure::begin(&shared, self.restored).await?;
             if let Some(pending_gaps) = returned {
                 if !begun && !pending_gaps.is_empty() {
-                    let requests = pending_gaps.values().map(Vec::len).sum();
+                    let requests = pending_gaps
+                        .values()
+                        .map(|(_, requests)| requests.len())
+                        .sum();
                     return Err(crate::partner_return::needs_majority(requests));
                 }
                 crate::mirror::boundary("reported")?;
-                for (space, requests) in pending_gaps {
+                for (space, (position, requests)) in pending_gaps {
                     let owned = crate::space::acquire_space_lease(&shared, space).await?;
                     shared
                         .journals
-                        .journal_gaps(space, owned.lease, &requests)
+                        .journal_gaps(space, owned.lease, position, &requests)
                         .await?;
                 }
                 // No publisher or client runs until every mark is replayable.
                 crate::mirror::boundary("marked")?;
-                shared.journals.record_return(holder, Step::Closed).await?;
+            }
+            if report.mode == ServingMode::Serving {
+                recovery
+                    .finish(&shared.journals.primary, &shared.journals.evidence)
+                    .await?;
+                crate::mirror::boundary("completed")?;
+            }
+            if noted && report.mode == ServingMode::Serving {
                 std::fs::remove_file(&pending)
                     .or_else(|error| match error.kind() {
                         // Another directory began this return.

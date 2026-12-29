@@ -71,6 +71,12 @@ where
         shared.leases.release(scope);
         return Err(error.into());
     }
+    if scope == crate::kt::scope(&shared.keys)? {
+        tracing::info!(
+            generation = lease.generation.0,
+            "authority journal accepted this server's generation"
+        );
+    }
     Ok(lease)
 }
 

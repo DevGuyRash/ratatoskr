@@ -1,162 +1,138 @@
-//! What the stores themselves know about a return from a partner (PRD §19 step 4).
-//!
-//! A note beside the state says which positions a return has to reach. A backup that is put back
-//! into a fresh directory does not have that note, and neither does another member of a cluster. So
-//! the evidence journal keeps, in its deployment scope, how far the last return came. Nothing else
-//! is written to that scope.
-use rtk_proto::{JournalEntry, Scope};
-use rtk_store::{JournalStore, SequencerLease, StoreError};
-use rtk_types::Outcome;
-use serde::{Deserialize, Serialize};
-
+//! PRD §19. The journal store records the verified copy independently of the
+//! history it copies. Each primary records which copy it finished processing.
 use crate::wire::{decode, encode, state_key};
-use crate::{BrokerError, BrokerResult};
+use crate::{BrokerError, BrokerResult, WitnessedHeads};
+use rtk_proto::{DedupKey, JournalHead, Scope};
+use rtk_store::{
+    ApplyTxn, JournalApplier, JournalKind, JournalStore, Recovery, RecoveryId, RecoveryTarget,
+    StoreError,
+};
 
-/// How far a return came.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum Step {
-    /// A return is about to begin, and the last record is still that of an earlier one. No record
-    /// says this: the journal's fence does, see [`COPYING`].
-    #[serde(skip)]
-    Copying,
-    /// The journals may be filled in part, also where older heads find them whole. The digest is
-    /// that of the heads they have to reach, so that no other note stands in for this one.
-    Begun([u8; 32]),
-    /// Both journals are whole through the partner's heads. Requests without a mark may remain.
-    Filled,
-    /// Every request that the primary of this return left uncertain is marked in the journal. That
-    /// holds for primaries that applied this record. Another backup can know further requests.
-    Closed,
-}
-
-/// Who holds the fence of the scope from before the first copied record of an earlier return until
-/// [`Step::Begun`] is there. The copied records have to stay as the partner has them, so nothing
-/// can be recorded before or between them. The steps after that carry the server's own name.
-pub(crate) const COPYING: rtk_proto::BrokerId =
-    rtk_proto::BrokerId::from_bytes(*b"copying records of older returns");
-
-/// What [`Step::Begun`] says of a return through `heads`.
-pub(crate) fn begun(heads: &crate::WitnessedHeads) -> BrokerResult<Step> {
-    Ok(Step::Begun(rtk_crypto::sha256(&encode(heads)?)))
-}
-
-/// `after` is the position before this one, so that each record has its own deduplication key.
-#[derive(Serialize, Deserialize)]
-struct Record {
-    after: u64,
-    partner_return: Step,
-}
-
-/// The step that `entry` records, or nothing when it is another kind of evidence.
-pub(crate) fn step_of(entry: &JournalEntry) -> BrokerResult<Option<Step>> {
-    let Ok(record) = decode::<Record>(entry.body()) else {
-        return Ok(None);
+pub(crate) fn target(heads: &WitnessedHeads) -> BrokerResult<RecoveryTarget> {
+    let sorted = |list: &[rtk_kt::WitnessedJournalHead]| {
+        let mut result = list.iter().map(|h| h.journal_head).collect::<Vec<_>>();
+        result.sort_by_key(|h| h.scope);
+        result
     };
-    if record.after.checked_add(1) != Some(entry.position())
-        || entry.scope() != Scope::Deployment
-        || entry.dedup_key() != state_key("partner-return", entry.body())
-    {
-        return Err(BrokerError::refused(Outcome::Malformed));
-    }
-    Ok(Some(record.partner_return))
+    Ok(RecoveryTarget {
+        log: rtk_crypto::sha256(&encode(&(&heads.origin, &heads.log_key, &heads.policy))?),
+        authority: sorted(&heads.authority),
+        evidence: sorted(&heads.evidence),
+    })
 }
 
-/// How far the last return came, and the position of the record that says so.
-pub(crate) async fn last<J: JournalStore>(evidence: &J) -> BrokerResult<Option<(Step, u64)>> {
-    let head = evidence.head(Scope::Deployment).await?;
-    if head.generation.0 == 0 {
-        return Ok(None);
-    }
-    // Taking the generation that is there changes nothing. Only its holder may.
-    let copying = match evidence
-        .advance_generation(Scope::Deployment, head.generation, COPYING)
-        .await
-    {
-        Ok(()) => true,
-        Err(StoreError::Fenced) => false,
-        Err(error) => return Err(error.into()),
-    };
-    if head.position == 0 {
-        return Ok(copying.then_some((Step::Copying, 0)));
-    }
-    let entries = evidence
-        .read_from(Scope::Deployment, head.position, 1)
-        .await?;
-    match entries.first() {
-        Some(entry) if entry.head().hash == head.hash => {
-            Ok(step_of(entry)?.map(|step| {
-                // The digest of a `Begun` tells an earlier one from that of this return.
-                let earlier = copying && !matches!(step, Step::Begun(_));
-                (if earlier { Step::Copying } else { step }, head.position)
-            }))
+fn completion() -> DedupKey {
+    state_key("finished-partner-recovery", &[])
+}
+
+/// A snapshot to compare again after locking the deployment. A different
+/// primary backup can have finished a different return, or none yet.
+pub(crate) struct Start {
+    pub(crate) note: Option<WitnessedHeads>,
+    record: Option<Recovery>,
+    completed: Option<RecoveryId>,
+}
+
+impl Start {
+    pub(crate) async fn read(
+        primary: &impl JournalApplier,
+        evidence: &impl JournalStore,
+    ) -> BrokerResult<Self> {
+        let record = evidence.recovery().await?;
+        if record.as_ref().is_some_and(|r| !r.whole) {
+            return Err(unfinished());
         }
-        _ => Err(BrokerError::refused(Outcome::JournalUnavailable)),
-    }
-}
-
-/// Record `step` unless it is the last one already. No other sequencer writes to this scope, so
-/// it needs no lease of a cluster: the journal's own fence decides between two that record at once.
-pub(crate) async fn record<J: JournalStore>(
-    evidence: &J,
-    holder: rtk_proto::BrokerId,
-    step: Step,
-) -> BrokerResult<()> {
-    const ATTEMPTS: usize = 8;
-    // A stop between the fence and the record must not show the earlier record as the last word.
-    let holder = match step {
-        Step::Begun(_) => COPYING,
-        _ => holder,
-    };
-    for _ in 0..ATTEMPTS {
-        if last(evidence)
+        let completed = primary
+            .state(JournalKind::Evidence, Scope::Deployment, completion())
             .await?
-            .is_some_and(|(recorded, _)| recorded == step)
+            .as_deref()
+            .map(decode)
+            .transpose()?;
+        if record.is_none() && completed.is_some() {
+            return Err(BrokerError::Config("the primary records a recovery missing from the journals. Never use an older journal image with a newer database. After journal loss make a new verified copy into empty stores".into()));
+        }
+        Ok(Self {
+            note: None,
+            record,
+            completed,
+        })
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.record
+            .as_ref()
+            .is_some_and(|r| Some(r.id) != self.completed)
+    }
+
+    pub(crate) fn heads(&self, kind: JournalKind) -> &[JournalHead] {
+        match &self.record {
+            None => &[],
+            Some(r) => match kind {
+                JournalKind::Authority => &r.target.authority,
+                JournalKind::Evidence => &r.target.evidence,
+            },
+        }
+    }
+
+    pub(crate) fn frontier(&self, scope: Scope) -> u64 {
+        let heads = self.heads(JournalKind::Evidence);
+        heads
+            .binary_search_by_key(&scope, |h| h.scope)
+            .map_or(0, |i| heads[i].position)
+    }
+
+    async fn check(
+        &self,
+        evidence: &impl JournalStore,
+        completed: Option<Vec<u8>>,
+    ) -> BrokerResult<()> {
+        if evidence.recovery().await? != self.record
+            || completed.as_deref().map(decode::<RecoveryId>).transpose()? != self.completed
         {
-            return Ok(());
+            return Err(StoreError::Fenced.into());
         }
-        match append(evidence, holder, step).await {
-            Err(BrokerError::Refused(Outcome::Fenced)) => {}
-            done => return done,
-        }
+        Ok(())
     }
-    Err(BrokerError::refused(Outcome::Fenced))
+
+    pub(crate) async fn mark(
+        &self,
+        primary: &impl JournalApplier,
+        evidence: &impl JournalStore,
+        space: rtk_types::SpaceId,
+        witness: Option<u64>,
+        frontier: Option<u64>,
+    ) -> BrokerResult<()> {
+        let (mut tx, completed) = primary.begin_gap_mark(space, completion()).await?;
+        self.check(evidence, completed).await?;
+        rtk_store::mark_locked_gaps(&mut tx, rtk_types::Timestamp::UNIX_EPOCH, witness, frontier)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Complete only after every mark has been journaled and applied. An ordinary
+    /// start must also exclude a return that began while it inspected the stores.
+    pub(crate) async fn finish(
+        &self,
+        primary: &impl JournalApplier,
+        evidence: &impl JournalStore,
+    ) -> BrokerResult<()> {
+        let mut tx = primary
+            .begin_apply(JournalKind::Evidence, Scope::Deployment, None)
+            .await?;
+        self.check(evidence, tx.get(completion()).await?).await?;
+        if let Some(record) = &self.record
+            && self.pending()
+        {
+            tx.put(completion(), encode(&record.id)?).await?;
+            tx.commit().await?;
+        }
+        Ok(())
+    }
 }
 
-async fn append<J: JournalStore>(
-    evidence: &J,
-    holder: rtk_proto::BrokerId,
-    step: Step,
-) -> BrokerResult<()> {
-    let head = evidence.head(Scope::Deployment).await?;
-    let generation = head.generation.next().ok_or(StoreError::Fenced)?;
-    evidence
-        .advance_generation(Scope::Deployment, generation, holder)
-        .await?;
-    crate::mirror::boundary("fenced")?;
-    if step == Step::Filled {
-        crate::mirror::boundary("fill_fence")?;
-    }
-    let body = encode(&Record {
-        after: head.position,
-        partner_return: step,
-    })?;
-    evidence
-        .append_cas(
-            Scope::Deployment,
-            head.position + 1,
-            SequencerLease::new(generation, holder),
-            head.hash,
-            state_key("partner-return", &body),
-            body,
-        )
-        .await?;
-    Ok(())
-}
-
-/// The journals were filled in part, and nothing here says up to where they have to reach.
 pub(crate) fn unfinished() -> BrokerError {
-    BrokerError::Config("a return from a partner began to fill these journals and did not finish, and this directory has no note that says how far they have to reach, so entries may be missing and nothing is served. Repeat the return on the restored copy, from the same partner or file: `rtkd server resume --dir DIR --original-is-gone` with --from-peer or --from-mirror, or `rtk-broker --recover-journals` or `--import-journals`. Keep the journals as they are".into())
+    BrokerError::Config("a return from a partner began to fill these journals and did not finish. Nothing is served. Repeat the verified import with the same target on the machine that began it, using `rtkd server resume --dir DIR --original-is-gone` with --from-peer or --from-mirror, or `rtk-broker --recover-journals` or `--import-journals`. Otherwise preserve these stores and make a new verified copy into empty stores. Never pair an older journal image with a newer database".into())
 }
 
 /// Marks are evidence, and a cluster lets nobody write evidence without its majority (§18.3).
