@@ -332,11 +332,13 @@ const CORE_SPECS: &[CoreSpec] = &[
         approval: true,
         ceremony: false,
     },
+    // §10.2: only external uses submit this operation. No adapter promises
+    // both durable keys and outcome lookup for the whole retry horizon.
     CoreSpec {
         op: "secret.use",
         rights: &["secret:use"],
         class: OpClass::Act,
-        effect: EffectClass::E2,
+        effect: EffectClass::E3,
         approval: false,
         ceremony: false,
     },

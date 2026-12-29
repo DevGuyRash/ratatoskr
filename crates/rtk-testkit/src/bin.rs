@@ -126,7 +126,7 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
             .unwrap_or_else(|e| panic!("cannot create {}: {e}", ordinary.display()));
         ordinary.join(format!("{bin}{suffix}"))
     } else {
-        let features = features.replace(',', "-");
+        let features = features.replace([',', '/'], "-");
         layout.profile_dir.join(format!("{bin}-{features}{suffix}"))
     };
     save_executable(&built, &saved);

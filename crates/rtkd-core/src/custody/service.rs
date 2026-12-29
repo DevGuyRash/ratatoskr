@@ -147,6 +147,17 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     .await?;
     restores.replaceable = false;
     custodian.stand_apart();
+    if matches!(service, Service::Bridge(_)) {
+        custodian.serve_bridge();
+    }
+    if let Some(broker) = crate::service::feed_broker(service)? {
+        custodian.pin_feed(broker.broker).map_err(super::domain)?;
+        crate::partners::start_custodian(
+            &custodian,
+            &broker,
+            crate::service::partner_list(service),
+        );
+    }
     match crate::service::key_pins(service) {
         Ok(Some(pins)) => custodian.pin_keys(pins),
         Ok(None) => {}
@@ -327,7 +338,7 @@ impl ServicePeer {
     pub fn installation(&self) -> &Installation {
         &self.installation
     }
-    pub(super) fn checks_keys(&self) -> bool {
+    pub(crate) fn checks_keys(&self) -> bool {
         self.checks_keys
     }
     pub(super) fn custodian_uid(&self) -> u32 {
@@ -476,7 +487,7 @@ impl ServicePeer {
     }
 
     /// The classes this installation provides now, with the reason when SC-2 is not among them.
-    /// `veiled_unavailable` is the custodian's own report at start.
+    /// `veiled_unavailable` is the custodian's most recent report.
     pub async fn classes(&self, veiled_unavailable: bool) -> Result<rtk_api::dto::ClassReport> {
         use crate::platform::{
             ClassContext, Custody, HostProbe, InstallType, Platform, class_report, classify,

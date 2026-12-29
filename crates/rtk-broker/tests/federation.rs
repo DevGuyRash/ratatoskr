@@ -83,6 +83,8 @@ on_both! {
     a_partner_in_doubt_says_so_of_a_listed_space => doubt_about_listed;
     a_late_request_of_an_earlier_session_ends_no_later_one => late_request;
     a_late_request_of_an_ended_session_shuts_no_later_one_out => late_after_the_end;
+    two_routes_share_one_device_session => two_routes;
+    two_routes_end_before_a_late_lookup_returns => late_lookup;
     a_broker_in_the_middle_passes_nothing_on_for_an_ended_session => ended_in_the_middle;
     additions_leave_room_for_other_requests_at_a_partner => room_beside_additions;
     an_addition_waits_for_a_partner_that_does_not_answer => addition_without_an_answer;
@@ -200,9 +202,8 @@ async fn secret_entitlement(env: Env) {
     broker.stop().await;
 }
 
-/// §7.11, §18.6: a secret's revocation is for the members of its space, who read it from the
-/// broker that sequences it. It crosses to no peer, neither when it is journaled nor when a link
-/// comes back, and the link goes on carrying what does cross.
+/// §7.11, §18.6: a peer without a member never gets a secret revocation
+/// in its own authority journal, including when its link comes back.
 async fn secret_stays_home(env: Env) {
     let mut pair = Pair::new(&env).await;
     let owner = pair.b_org.identity();
@@ -984,7 +985,7 @@ async fn partner_in_doubt(env: Env) {
     }
     let mut dave = Client::connect(pair.b.addr, &env.ca, &ids[2]).await;
     let answer = dave.call(&read(there)).await;
-    assert!(!answer.is::<Refused>() || refused(&answer) == Outcome::TargetUnavailable);
+    assert_eq!(refused(&answer), Outcome::TargetUnavailable);
 
     alice.close().await;
     pair.a.stop().await;
@@ -1043,11 +1044,17 @@ async fn silent_beside_another(env: Env) {
     let mut alice = Client::connect(a.addr, &env.ca, &env.org.identity()).await;
     let mut bob = Client::connect(b.addr, &env.ca, &bob_id).await;
     let space = create_space(&mut alice).await;
-    add_members(&mut alice, space, 0, &[&bob_id]).await;
+    let through = Seq(add_members(&mut alice, space, 0, &[&bob_id]).await);
     let story = async {
         let began = std::time::Instant::now();
-        let answer = bob.call(&read(space)).await;
-        assert!(!answer.is::<Refused>(), "{answer:?}");
+        let answer = bob
+            .call(&CursorRead {
+                after: through,
+                ..read(space)
+            })
+            .await;
+        let end = answer.open::<rtk_proto::CursorEnd>().unwrap();
+        assert_eq!((end.space, end.through), (space, through));
         assert!(began.elapsed() < PROMPT, "{:?}", began.elapsed());
     };
     tokio::select! {
@@ -1368,6 +1375,7 @@ async fn receipts_beside_a_refusal(env: Env) {
             space,
             epoch: 0,
             policy: rtk_broker::policy::SpacePolicy::new_private(alice.id.principal),
+            retention: None,
         };
         open_or_refusal::<rtk_broker::wire::SpaceCreated>(&alice.call(&create).await).unwrap();
         refusing.push(create.space);
@@ -1377,15 +1385,17 @@ async fn receipts_beside_a_refusal(env: Env) {
         let known = sent.annotation.statement.message_ref();
         items_through(&mut bob, known.seq.0, WAIT).await;
         carol.drain_unsolicited();
-        let receipts = vec![
-            receipt_in(&bob_id, refusing, known),
-            receipt_in(&bob_id, home, known),
-        ];
+        let expected = receipt_in(&bob_id, home, known);
+        let receipts = vec![receipt_in(&bob_id, refusing, known), expected.clone()];
         let answer = bob.call(&rtk_proto::Receipts { receipts }).await;
         assert_eq!(refused(&answer), Outcome::NotFound);
         loop {
             let frame = carol.next(WAIT).await.expect("the receipt arrives");
             if frame.is::<rtk_proto::Receipts>() {
+                assert_eq!(
+                    frame.open::<rtk_proto::Receipts>().unwrap().receipts,
+                    [expected]
+                );
                 break;
             }
         }
@@ -1590,14 +1600,24 @@ async fn answers_bounded(env: Env) {
                 };
                 frames.push(bob.corr_frame(asks.unwrap()));
             }
-            let asked = bob.send_frames(frames).await;
+            let asked = bob.send_frames(frames.clone()).await;
             // The device takes nothing until all are there.
             reaches(&seen, 64 * round).await;
             tokio::time::sleep(Duration::from_secs(1)).await;
-            for corr in asked {
-                match bob.response(corr).await.unwrap().is::<Overloaded>() {
-                    true => later += 1,
-                    false => whole += 1,
+            for (corr, request) in asked.into_iter().zip(frames) {
+                let answer = bob.response(corr).await.unwrap();
+                assert_eq!(answer.corr, corr);
+                if answer.is::<Overloaded>() {
+                    answer.open::<Overloaded>().unwrap();
+                    later += 1;
+                } else {
+                    assert_eq!(answer.cap, request.cap);
+                    assert_eq!(answer.op, request.op);
+                    assert!(
+                        answer.body == vec![corr as u8; 1_000_000],
+                        "wrong payload for {corr}"
+                    );
+                    whole += 1;
                 }
             }
             assert!(
@@ -1620,7 +1640,7 @@ async fn answers_bounded(env: Env) {
             // One frame of nearly the most that a frame may hold.
             if asked.len() == 64 {
                 for (id, mut frame) in asked.drain(..) {
-                    frame.body = vec![0; 1_000_000];
+                    frame.body = vec![frame.corr as u8; 1_000_000];
                     let frames = vec![frame];
                     fake.send(&PeerMessage::Response { id, frames }).await;
                     seen.send_modify(|seen| *seen += 1);
@@ -1653,6 +1673,7 @@ async fn doubt_about_listed(env: Env) {
             space,
             epoch: 0,
             policy,
+            retention: None,
         })
         .await;
     open_or_refusal::<rtk_broker::wire::SpaceCreated>(&created).unwrap();
@@ -2232,11 +2253,9 @@ async fn late_after_the_end(env: Env) {
     a.stop().await;
 }
 
-/// A broker in the middle looks for the space before it passes a request on. When the session of that
-/// request ends meanwhile, or a later one follows it, the sequencer hears of the later one alone.
-async fn ended_in_the_middle(env: Env) {
+async fn two_neighbors(env: &Env, same_org: bool) -> (TestBroker, Org, FakePeer, FakePeer) {
     let ca = PeerCa::new();
-    let site = Site::main(&env, &ca, "r.peers.test", env.org.id, "r.example");
+    let site = Site::main(env, &ca, "r.peers.test", env.org.id, "r.example");
     let (h_org, q_org) = (Org::new(false), Org::new(false));
     let (h_key, q_key) = (
         FakePeer::key_below(site.id()),
@@ -2254,18 +2273,134 @@ async fn ended_in_the_middle(env: Env) {
     };
     let peers = vec![
         pin(&h_key, "h.peers.test", h_org.id),
-        pin(&q_key, "q.peers.test", q_org.id),
+        pin(
+            &q_key,
+            "q.peers.test",
+            if same_org { h_org.id } else { q_org.id },
+        ),
     ];
     let trust = [&env.org, &h_org, &q_org].map(|org| org.anchor.clone());
     let options = Start {
         trust: Some(trust.into()),
         ..Start::default()
     };
-    let r = site.start(&env, peers, options).await;
-    let mut h = FakePeer::connect(&site, &ca, &h_cert, h_key, None).await;
-    let mut q = FakePeer::connect(&site, &ca, &q_cert, q_key, None).await;
+    let r = site.start(env, peers, options).await;
+    let h = FakePeer::connect(&site, &ca, &h_cert, h_key, None).await;
+    let q = FakePeer::connect(&site, &ca, &q_cert, q_key, None).await;
     wait_peered(&r, h.id).await;
     wait_peered(&r, q.id).await;
+    (r, h_org, h, q)
+}
+
+/// The same authenticated home session arrives directly and via a forwarding peer.
+async fn two_routes(env: Env) {
+    let (r, org, mut h, mut q) = two_neighbors(&env, true).await;
+    let bob = org.identity();
+    let mut alice = Client::connect(r.addr, &env.ca, &env.org.identity()).await;
+    let space = create_space(&mut alice).await;
+    let through = Seq(add_members(&mut alice, space, 0, &[&bob]).await);
+    let session = SessionId::from_bytes(random16());
+    let device = bob.device;
+    let home = h.id;
+    for id in 1..=4 {
+        let mut path = route(home, id);
+        let peer = if id == 2 || id == 4 {
+            path.path.push(q.id);
+            path.hops_left -= 1;
+            &mut q
+        } else {
+            &mut h
+        };
+        let frame = Frame::wrap(
+            7,
+            &CursorRead {
+                after: through,
+                ..read(space)
+            },
+        )
+        .unwrap();
+        peer.send(&forwarded(id.into(), path, space, session, &bob, frame))
+            .await;
+        let frames = response(peer, id.into()).await;
+        let end = frames[0].open::<rtk_proto::CursorEnd>().unwrap();
+        assert_eq!((end.space, end.through), (space, through));
+        if id == 3 {
+            h.send(&PeerMessage::Ended { device, session }).await;
+        }
+    }
+    q.send(&PeerMessage::Ended { device, session }).await;
+    alice.close().await;
+    drop((h, q));
+    r.stop().await;
+}
+
+/// One request has reached Q and a second is looking for another space when H disconnects.
+/// Complete the lookup as soon as Q hears the end of the first relay.
+async fn late_lookup(env: Env) {
+    let (r, org, mut h, mut q) = two_neighbors(&env, false).await;
+    let bob = org.identity();
+    let session = SessionId::from_bytes(random16());
+    let device = bob.device;
+    for id in 1..=2 {
+        let space = SpaceId::from_bytes(random16());
+        let frame = Frame::wrap(7, &read(space)).unwrap();
+        h.send(&forwarded(
+            id.into(),
+            route(h.id, id),
+            space,
+            session,
+            &bob,
+            frame,
+        ))
+        .await;
+        let lookup = loop {
+            if let PeerMessage::Locate { id, .. } = q.recv(WAIT).await.unwrap() {
+                break id;
+            }
+        };
+        if id == 2 {
+            let point = format!("broker.relay_ended.{device}");
+            rtk_env::failpoints::set(&point, rtk_env::failpoints::Action::Error);
+            h.send(&PeerMessage::Ended { device, session }).await;
+            loop {
+                if let PeerMessage::Ended { session: ended, .. } = q.recv(WAIT).await.unwrap() {
+                    assert_eq!(session, ended);
+                    break;
+                }
+            }
+            rtk_env::failpoints::remove(&point);
+        }
+        q.send(&PeerMessage::Located {
+            id: lookup,
+            relays: Some(0),
+        })
+        .await;
+        if id == 1 {
+            loop {
+                if let PeerMessage::Request { .. } = q.recv(WAIT).await.unwrap() {
+                    break;
+                }
+            }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + PROMPT;
+    while let Some(msg) = q
+        .recv(deadline.saturating_duration_since(tokio::time::Instant::now()))
+        .await
+    {
+        assert!(
+            !matches!(msg, PeerMessage::Request { .. }),
+            "request after Ended"
+        );
+    }
+    drop((h, q));
+    r.stop().await;
+}
+
+/// A broker in the middle looks for the space before it passes a request on. When the session of that
+/// request ends meanwhile, or a later one follows it, the sequencer hears of the later one alone.
+async fn ended_in_the_middle(env: Env) {
+    let (r, h_org, mut h, mut q) = two_neighbors(&env, false).await;
     let mut id = 0;
     for ends in [true, false] {
         let bob = h_org.identity();
@@ -4751,14 +4886,35 @@ async fn revocation_priority(env: Env) {
         let ack: AuthorityAck =
             open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
         assert!(!ack.deduplicated);
+        // Dave is still catching up. A secret end must not wait behind
+        // the backlog, even though it is addressed only to space members.
+        let handle = rtk_types::SecretHandleId::from_bytes(random16());
+        let end = RevokeSubmit {
+            id: RevocationId::from_bytes(random16()),
+            target: RevocationTarget::Secret { space, handle },
+            compromised_since: None,
+            requested_at: now(),
+        };
+        let committed: SecretRevocationAck = open_or_refusal(&alice.call(&end).await).unwrap();
+        assert!(matches!(committed, SecretRevocationAck::Committed { .. }));
+        let mut passed = None;
 
         // Count every flood message on each side of the revocation.
         let mut before = received.len();
         let mut after = 0usize;
         let mut revocation = None;
-        while revocation.is_none() || before + after < FLOOD {
+        while revocation.is_none() || passed.is_none() || before + after < FLOOD {
             match fake.recv(WAIT).await {
                 Some(PeerMessage::Deliver { frame, .. }) => {
+                    if let Ok(notice) = frame.open::<rtk_broker::wire::NoticeDeliver>()
+                        && let rtk_broker::wire::Notice::SecretRevoked(end) = notice.notice
+                    {
+                        assert_eq!(
+                            (end.space, end.handle, end.issuer, end.through),
+                            (space, handle, alice_id.principal, None)
+                        );
+                        passed.get_or_insert(received.len());
+                    }
                     if let Some(Item::Message(message)) = Item::from_frame(&frame) {
                         received.push(message.annotation.statement.message_ref());
                         if revocation.is_none() {
@@ -4781,6 +4937,10 @@ async fn revocation_priority(env: Env) {
         assert_eq!(
             received, expected,
             "every queued delivery arrives once and in order"
+        );
+        assert!(
+            passed.unwrap() < 128,
+            "the secret end also passes queued messages"
         );
         let (credential, event) = revocation.unwrap();
         assert_eq!(
