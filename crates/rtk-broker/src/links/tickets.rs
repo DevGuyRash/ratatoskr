@@ -100,6 +100,9 @@ where
             .inspect(redemption.link)
             .await
             .map_err(|error| BrokerError::from_outcome(&error))?;
+        if submission.partner.is_some() && row.declaration().verb != LinkVerb::JoinGuest {
+            return Err(BrokerError::not_found());
+        }
         self.redeem_ticket(shared, &store, signer, &row, submission, IpClass::Unknown)
             .await
     }

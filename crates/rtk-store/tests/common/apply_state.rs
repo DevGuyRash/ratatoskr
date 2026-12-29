@@ -115,6 +115,25 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
     .await;
     rtk_env::failpoints::remove("journal.after_domain_write");
     assert!(failed.is_err());
+    // The index follows the independent append, including the rolled-back burn.
+    // It also holds the earlier evidence scope. A stale acknowledgment cannot
+    // erase a later position, and retiring a page cannot shift the next one.
+    let scope = Scope::Space(space);
+    let first = journal.pending_applications(None, 1).await.unwrap();
+    assert_eq!(first, [(scope, Some(1))]);
+    journal
+        .acknowledge_applications(&[(scope, 0)])
+        .await
+        .unwrap();
+    assert_eq!(journal.pending_applications(None, 1).await.unwrap(), first);
+    let evidence = Scope::Space(message_item().space);
+    let next = journal.pending_applications(Some(scope), 1).await.unwrap();
+    assert_eq!(next, [(evidence, Some(1))]);
+    journal
+        .acknowledge_applications(&[(evidence, 1)])
+        .await
+        .unwrap();
+    assert_eq!(journal.pending_applications(None, 2).await.unwrap(), first);
     assert_eq!(
         primary
             .read_space_from(space, Seq(0), 10)
@@ -212,6 +231,17 @@ pub async fn conformance<P: JournalApplier, J: JournalStore>(
     .unwrap_err();
     assert_eq!(denied.outcome(), Outcome::PolicyDenied);
     assert_eq!(journal.head(Scope::Space(space)).await.unwrap(), head);
+    journal
+        .acknowledge_applications(&[(scope, head.position)])
+        .await
+        .unwrap();
+    assert!(
+        journal
+            .pending_applications(None, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn message_item() -> SequencedItem {
