@@ -1027,6 +1027,39 @@ async fn long_tail() {
                         .unwrap(),
                 );
             }
+            // The original broker still has the first omitted message. Its
+            // real signed delivery must not change the shorter voter's report.
+            let late = Seq(agreed.0 + 1);
+            let row = world
+                .primary
+                .read_space_from(space, late, 1)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let rtk_broker::wire::LogRecord::Message(item) =
+                rtk_broker::wire::LogRecord::decode(&row.ciphertext).unwrap()
+            else {
+                panic!("expected the first omitted message")
+            };
+            let annotation = reports[0]
+                .statement
+                .records
+                .iter()
+                .find(|r| r.statement.seq == late)
+                .unwrap()
+                .clone();
+            let peer = &b.member.endpoint;
+            let received = peer
+                .process_delivery(rtk_proto::Deliver {
+                    annotation,
+                    header: item.header,
+                    mls: item.mls,
+                })
+                .await
+                .unwrap();
+            assert_eq!(peer.space_info(space).await.unwrap().cursor, agreed);
+            assert!(received.is_empty());
             let mut certificate = Certificate { offer, ballots };
             for late in [false, true] {
                 if late {
