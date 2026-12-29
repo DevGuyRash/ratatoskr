@@ -1351,6 +1351,7 @@ async fn offline_catch_up_uses_the_same_operational_close_and_acceptance_clock()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_slots_cover_the_subtree_until_proven_finished() {
     let team = Team::new(7832).await;
+    common::permit_spend(&team.alice, &team.a, team.space).await;
     let endpoint = &team.alice.endpoint;
     let [root, left, leaf, right] = [1, 2, 3, 4].map(|n| BudgetId([n; 16]));
     endpoint
@@ -1616,6 +1617,7 @@ where
     a.connected(WAIT).await.unwrap();
     b.connected(WAIT).await.unwrap();
     let space = common::direct_space(pki, &alice, &a, &bob).await;
+    common::permit_spend(&alice, &a, space).await;
     let ledger = BudgetId([7; 16]);
     endpoint
         .monetary_budget(Budget::Create {
@@ -1729,6 +1731,7 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_work() {
     let mut team = Team::new(7760).await;
+    common::permit_spend(&team.alice, &team.a, team.space).await;
     let ledger = BudgetId([77; 16]);
     team.alice
         .endpoint
@@ -1873,6 +1876,7 @@ async fn recovery_cancels_unstarted_reservations_and_only_reconciles_started_wor
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bystanders_cannot_force_request_workflow_or_monetary_transitions() {
     let team = Team::new(7710).await;
+    common::permit_spend(&team.alice, &team.a, team.space).await;
     let space = team.space;
     let request = team.submit().await;
     let runner = EffectRunner::new(team.bob.endpoint.clone());
@@ -3058,6 +3062,7 @@ async fn only_the_workflow_owner_can_attest_completed_compensation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ambiguity_report_after_recovery_prevents_refund_and_survives_restore() {
     let mut team = Team::new(7810).await;
+    common::permit_spend(&team.alice, &team.a, team.space).await;
     let request = team.submit().await;
     let ledger = BudgetId([81; 16]);
     for command in [

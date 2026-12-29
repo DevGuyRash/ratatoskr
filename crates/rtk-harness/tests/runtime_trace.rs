@@ -197,6 +197,7 @@ async fn wss_register_falls_back_without_recording_names_or_values() {
 async fn accepted_request_claim_and_strict_reservation_including_refusal() {
     let w = world::world().await;
     let space = world::bare_space(&w).await;
+    common::permit_spend(&w.alice, &w.client, space).await;
     let endpoint = &w.alice.endpoint;
     let thread = endpoint.space_info(space).await.unwrap().main_thread;
     let capability = endpoint

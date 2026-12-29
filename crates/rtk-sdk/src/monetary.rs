@@ -180,6 +180,37 @@ pub(crate) fn generation_stop(
     Ok(Some(GenerationStop::Stopped))
 }
 
+// A request capability and a secret-use approval grant no authority to spend.
+// Apply the same decision when reserving and again just before starting the call.
+fn authorize_spend(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+    ledger: BudgetId,
+) -> Result<()> {
+    let principal = ctx.principal()?;
+    crate::facts::require_fresh_in(ctx, held.space)?;
+    crate::identity_journal::require_high_risk(ctx)?;
+    if ctx.delegate.is_some() || !crate::facts::is_active(ctx, principal, ctx.inner.device)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let record = crate::space::load(ctx.tx, held.space)?;
+    let mut operation = rtk_policy::OperationRequest::new("spend", Vec::new());
+    operation.space = Some(held.space);
+    operation.thread = Some(held.header.statement.thread);
+    operation.budget = Some(data_encoding::HEXLOWER.encode(&ledger.0));
+    let decision = crate::authority::decide(
+        ctx,
+        &record,
+        principal,
+        &operation,
+        rtk_policy::Boundary::BudgetReservation,
+    )?;
+    if !decision.allowed {
+        return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
+    }
+    Ok(())
+}
+
 fn view(ledger: &BudgetLedger) -> Result<BudgetView> {
     let (reserved, settled, disputed) = ledger.totals();
     let amount = |n: u128| u64::try_from(n).map_err(|_| SdkError::Outcome(Outcome::BudgetDenied));
@@ -276,12 +307,7 @@ impl Endpoint {
                     crate::dispatch::retention_gate(ctx, held.message())?
                         .map_err(SdkError::Outcome)?;
                     let content = held.header.statement.content_commitment.0;
-                    let record = crate::space::load(ctx.tx, space)?;
-                    if held.requester != ctx.principal()?
-                        && !record.policy.holds_at(ctx.principal()?, "spend", ctx.now)
-                    {
-                        return Err(Outcome::PolicyDenied.into());
-                    }
+                    authorize_spend(ctx, &held, id)?;
                     let prices = ctx.tx.get::<PriceTable>(PRICES, &id.0)?;
                     let key = binding_key(id, request);
                     if let Some(previous) = ctx.tx.get::<ModelCostBinding>(BINDING, &key)? {
@@ -633,7 +659,9 @@ impl Endpoint {
             }
             let key = binding_key(ledger, request);
             let binding: ModelCostBinding = ctx.tx.get(BINDING, &key)?.ok_or(Outcome::NotFound)?;
-            crate::safety::boundary_for_result(ctx.tx, binding.space, request)?;
+            let held = crate::request::require(ctx.tx, binding.space, request)?;
+            authorize_spend(ctx, &held, ledger)?;
+            crate::safety::boundary(ctx, binding.space, request)?;
             if ctx.tx.exists(STARTED, &key)? {
                 return Err(Outcome::PolicyDenied.into());
             }
