@@ -2781,7 +2781,17 @@ async fn handle_frame(
             } else {
                 DurationMs::ZERO
             };
-            match refuse(endpoint, admission, outcome, wait).await {
+            let closed = outcome == Outcome::BrokerRecordRegressed;
+            let refused = refuse(endpoint, admission, outcome, wait).await;
+            if closed
+                && refused.is_ok()
+                && let Some(loss) = endpoint
+                    .run_changed(move |ctx| crate::contradiction::told(ctx, admission.space()))
+                    .await?
+            {
+                publish_regression(status, admission.space(), loss);
+            }
+            match refused {
                 Ok(true) => {
                     inflight.ids.remove(&id);
                     sends.settled(id);

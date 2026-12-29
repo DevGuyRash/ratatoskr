@@ -1217,7 +1217,7 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         }
         // While the broker's record is short, what it sequences next follows a history this device
         // may not share. It is read once the two are found to be one.
-        _ if crate::contradiction::lost(ctx.tx, statement.space)? => return Ok(Taken::Held),
+        _ if crate::contradiction::short(ctx.tx, statement.space)? => return Ok(Taken::Held),
         _ if statement.seq.0 - record.cursor.0 > MAX_AHEAD => {
             ctx.tx.put(DROPPED, statement.space.as_bytes(), &())?;
             return Ok(Taken::Held);
@@ -1536,7 +1536,7 @@ fn drain_space(
 ) -> Result<(bool, bool)> {
     let (mut applied, mut learned) = (false, false);
     // Nothing is applied on a record of the broker's that may be of another history.
-    if crate::contradiction::lost(ctx.tx, space)? {
+    if crate::contradiction::short(ctx.tx, space)? {
         return Ok((applied, learned));
     }
     loop {

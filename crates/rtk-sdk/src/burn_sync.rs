@@ -250,6 +250,23 @@ pub(crate) fn signed_length(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result
         .unwrap_or_default())
 }
 
+/// Why the last replay of the burns of `space` failed, if it did.
+const FAILED: &str = "burn-sync-error";
+
+/// Whether burns of `space` may still be unknown here that a later replay brings. A broker that
+/// says that it lost messages there signs no such list any more: nothing is waited for, and the
+/// space itself is held (§19).
+pub(crate) fn unread(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(tx
+        .get::<Outcome>(FAILED, space.as_bytes())?
+        .is_some_and(|outcome| outcome != Outcome::BrokerRecordRegressed))
+}
+
+/// Whether the broker said at the last replay that it lost messages of `space`.
+pub(crate) fn closed(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(tx.get::<Outcome>(FAILED, space.as_bytes())? == Some(Outcome::BrokerRecordRegressed))
+}
+
 /// Commit a verified authority replay even when the ordinary message log is
 /// shorter (§19). Save its loss in the same transaction as the feed cursor.
 pub(crate) fn finish(
@@ -302,13 +319,21 @@ impl BrokerClient {
     pub(crate) async fn synchronize_burns_in(&self, spaces: Vec<SpaceId>) -> Result<()> {
         for space in spaces {
             let result = self.synchronize_space_burns(space).await;
-            self.endpoint
+            let told = self
+                .endpoint
                 .run_changed(move |ctx| {
+                    let mut told = None;
                     match result {
-                        Ok(()) => ctx.tx.delete("burn-sync-error", space.as_bytes())?,
+                        Ok(()) => {
+                            ctx.tx.delete(FAILED, space.as_bytes())?;
+                            crate::contradiction::reopened(ctx, space)?;
+                        }
                         Err(error) => {
-                            ctx.tx
-                                .put("burn-sync-error", space.as_bytes(), &error.outcome())?;
+                            let outcome = error.outcome();
+                            ctx.tx.put(FAILED, space.as_bytes(), &outcome)?;
+                            if outcome == Outcome::BrokerRecordRegressed {
+                                told = crate::contradiction::told(ctx, space)?;
+                            }
                             if let Some(feed) = ctx.tx.get::<rtk_retention::feed::BurnFeed>(
                                 kind::BURN_FEED,
                                 space.as_bytes(),
@@ -321,9 +346,12 @@ impl BrokerClient {
                             }
                         }
                     }
-                    Ok(())
+                    Ok(told)
                 })
                 .await?;
+            if let (Some(loss), Some(status)) = (told, self.status_tx.upgrade()) {
+                crate::client::publish_regression(&status, space, loss);
+            }
         }
         Ok(())
     }

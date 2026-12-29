@@ -254,8 +254,15 @@ pub struct Regression {
     pub space: Option<SpaceId>,
     /// How far this device got: a position of the space, or its own state generation.
     pub held: u64,
-    /// How far the broker's record goes.
+    /// How far the broker's record goes. As far as `held` where the broker itself says that it
+    /// lost messages, and this device has nothing that shows which.
     pub broker: u64,
+}
+impl Regression {
+    /// Whether only the broker says so, and nothing this device has shows it.
+    pub fn only_told(&self) -> bool {
+        self.held == self.broker
+    }
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Regressed {
@@ -269,6 +276,50 @@ fn regression_key(space: Option<SpaceId>) -> Vec<u8> {
 /// device's outbox there: each new message would take a position it already holds.
 pub(crate) fn lost(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(REGRESSION, &regression_key(Some(space)))
+}
+/// Whether the broker's record of `space` is shorter than what this device has. What the broker
+/// shows there may then be of another history.
+pub(crate) fn short(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(tx
+        .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
+        .is_some_and(|regressed| !regressed.of.only_told()))
+}
+/// The broker says itself that it lost messages of `space` and takes nothing new there. That is no
+/// contradiction, and this device may have nothing the broker lacks: what the broker still has is
+/// read on. Returns the report that holds this device's work, if any.
+pub(crate) fn told(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Regression>> {
+    let key = regression_key(Some(space));
+    if let Some(known) = ctx.tx.get::<Regressed>(REGRESSION, &key)? {
+        return Ok(known.acknowledged.is_none().then_some(known.of));
+    }
+    let record = space::load(ctx.tx, space)?;
+    if record.state != SpaceState::Active {
+        return Ok(None);
+    }
+    let held = crate::burn_sync::signed_length(ctx.tx, space)?.max(record.cursor);
+    let of = Regression {
+        space: Some(space),
+        held: held.0,
+        broker: held.0,
+    };
+    ctx.tx.put(
+        REGRESSION,
+        &key,
+        &Regressed {
+            of,
+            acknowledged: None,
+        },
+    )?;
+    ctx.regression_change.set(Some(true));
+    Ok(Some(of))
+}
+/// The broker signs a length of `space` again, so what it only [`told`] is over.
+pub(crate) fn reopened(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if lost(ctx.tx, space)? && !short(ctx.tx, space)? {
+        caught_up(ctx, Some(space))?;
+        ctx.regression_change.set(Some(held(ctx.tx)?));
+    }
+    Ok(())
 }
 /// Refuse what would take a position in `space` while the broker's record of it is short.
 pub(crate) fn require_whole(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
@@ -284,10 +335,11 @@ pub(crate) fn given_up(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
         .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
         .is_some_and(|regressed| regressed.acknowledged.is_some()))
 }
-/// Where the broker's record of `space` was found to end, while that is short.
+/// Where the broker's record of `space` was found to end, while that is [`short`].
 pub(crate) fn lost_from(tx: &Tx<'_>, space: SpaceId) -> Result<Option<u64>> {
     Ok(tx
         .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
+        .filter(|regressed| !regressed.of.only_told())
         .map(|regressed| regressed.of.broker))
 }
 /// Whether E2 and E3 work through the broker is held: a regression nobody acknowledged is left.
