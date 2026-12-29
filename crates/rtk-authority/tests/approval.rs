@@ -256,7 +256,9 @@ async fn approval<P: JournalApplier, J: JournalStore>(p: Arc<P>, j: Arc<J>) {
     ];
     let routine = ControllerStatement {
         principal: subject,
-        body: ControllerStatementBody::ConsentReplace(renewed),
+        body: ControllerStatementBody::ConsentReplace(renewed)
+            .sealed(&mut rtk_crypto::OsRng)
+            .unwrap(),
         signed_at: f.clock.now(),
     };
     assert!(

@@ -140,6 +140,12 @@ rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
 
 The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**, once. Write it down and keep it apart from the computer. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
 
+### When the consent rules are lost
+
+If `rtk consent review` reports a change this device cannot read, bring another device online in the same note-to-self or give this one the original signed statement. The controller report and diagnostics list the affected changes under `unread_consent`.
+
+If no copy survives, run `rtk consent reset` to preview a new list. It keeps known denials, asks about first contact and admission, and denies the other actions. A block known only to a lost device cannot be reconstructed. Review the proposed rules and the devices that will miss them. Repeat with `--code CODE` to sign on this machine or follow the instructions for signing on a separate device. A single controller signature starts the objection window. Check the resulting rules with `rtk consent ls`.
+
 ### By a link instead
 
 With a link nothing is carried back and forth: you compare a short code with whoever used it, and say yes. It needs a second device of yours that your agents cannot reach, and a team space in which you may invite.
@@ -148,7 +154,7 @@ With a link nothing is carried back and forth: you compare a short code with who
 rtk --state-dir /srv/ratatoskr/server/operator invite SPACE --link --enroll agent    # or: person
 ```
 
-It prints the link, what the other side runs, and how you say yes. The link works once, for 24 hours at most, and makes somebody of your organization who is in no space yet.
+It prints the link, what the other side runs, and how you say yes. The link works once and makes somebody of your organization who is in no space yet. It lasts 24 hours by default. Use `--expires` for up to seven days.
 
 ### Give people names
 
@@ -356,6 +362,8 @@ rtk confirm PROPOSAL                                                         # s
 
 **A space in which anything was written after the backup cannot go on, also when no person wrote.** The devices of its members compare the log of keys in it by themselves, by default about every half hour while they are online. So only a backup that is minutes old keeps most conversations. The server would give the next message a position under which some members already hold another one, and to them it would look like a server that tells people different things. Nor can members give the server back what it lost: it takes a message only from its sender and at the end of the record. They keep what they hold and go on in a new space, with `rtk dm PRINCIPAL` or `rtk space create`, and say again what the others missed. A space that was made after the backup is lost in the same way.
 
+**When upgrading a server without a `generation` file**, normal startup works only at journal generation zero. If the journal has advanced, check that no other server is using it. Only once the original is stopped, start the intended successor once with `rtk-broker --restore` or `rtkd broker --restored`. The same applies if the file was lost.
+
 **If the old machine turns up again,** its server refuses to start and says that the journals went on without it. If it still runs somewhere, it stops accepting anything within about ten seconds, and what it accepted in that time is lost. It learns this from the object store: one that cannot reach the store does not notice. So `--original-is-gone` remains your word. Switch the old machine off if you can.
 
 ### Move to another machine or another disk
@@ -500,9 +508,25 @@ Three things concern whoever runs the installation:
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
 - An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.
 
+## Cancel a paid generation
+
+Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
+
+The supplied adapters send non-streaming Chat Completions and Messages. Neither operation has another stop command. [OpenAI cancellation](https://developers.openai.com/api/reference/resources/responses/methods/cancel) requires a background Response. [Anthropic cancellation](https://platform.claude.com/docs/en/api/messages/batches) applies to a message batch.
+
+For a cancelled request, `safety.get` reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
+
+## Paired exchange
+
+A reviewed twin read requires two different authorization codes for the same subject and scope. Upload both directly to the custodian in one message, each as a code optionally followed by LF and its PKCE verifier. Separate the two entries with two LF bytes. Leave off the trailing newline. The ordinary single-code format stays unchanged. No production operation currently has the required signed release review.
+
+If either response is lost, keep the original attempt. The custodian can return a completed pair or request closure of both issuer keys, retaining each confirmed closure across interruptions. A partial result never activates a pair. The issuer must answer for both keys before closure is complete.
+
 ## When an exchange ends without an answer
 
-An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows.
+An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows. After installation the daemon acknowledges the sealed answer so custody can discard its recovery copy. The attempt and its spent key remain on record. Losing that acknowledgement cannot redeem the code again.
+
+If you end a secret while creation or rotation is still being settled, the daemon keeps the exchange request and stops installation. It asks the issuer to close that key even when the custodian received a credential. A queued revocation names the open exchange. Check it at the issuer if it stays open. An issuer that already returned a credential must confirm revocation. A claim that nothing was issued then leaves the exchange unresolved.
 
 An issuer you run, or one that offers it, can close such an exchange. Name its endpoint as `settlement_url` beside `token_url` in the metadata of `rtk secret put`; it must be HTTPS at the same origin. The person who activates the secret sees it. Then:
 
@@ -527,3 +551,15 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 ### Moderate directory cards
 
 To hide a listing on this broker, add a top-level `suppressed_cards = [{ principal = "PRINCIPAL_ID" }, { space = "SPACE_ID" }]` before the first table in the broker TOML. Substitute the IDs to suppress and omit any unwanted entries. Restart the broker. Suppression follows the subject through edits, relisting and journal replay. Remove the entry and restart to show the latest card if still listed. Owners still see their listing policy and signed card. Public join-card reads stop and transparent feeds omit the card title and description. Exact handles, membership, feed posts and previously obtained copies are unaffected.
+
+### Custodian commit recovery and verifier time (§7.11)
+
+With an installed verifier set, the custodian reserves the next write in its store before asking for votes. A restart or a second member sharing the store finishes that sealed write before making another decision or handing over to a successor. The reservation grants no use. Before asking the old set to freeze, verifier-change reserves the current head for that transition. If interrupted, repeat the same command with the same plan. Custody cannot write against that head until the change finishes. Keep the store and key store together, including the next wrapping key during a rotation. A missing quorum blocks progress until it returns. A failure after reservation means outcome-unknown. Retry internal uses with the same signed request. An internal reservation is charged once and requires a separate committed claim before execution. Once claimed, a lost result can remain unknown. For journaled uses keep the original effect key and present a fresh passport.
+
+Local custody reserves a separate stream for revoke, burn, retirement and release of staged imports. Each use destination admits at most two requests including any still waiting for a late reply. An overload before admission means nothing was sent. A caller deadline includes queue time and can leave the outcome unknown. Local settlement handles known ends before contacting brokers, then publishes in order within each space, up to eight spaces at once.
+
+A PostgreSQL snapshot may take as long as needed while rows keep arriving. Five seconds without a row during the scan abandons the connection. The supervised child answers a heartbeat after reaching the commit lock, observing another row or while a commit waits for its verifiers. A vote ends once the quorum has answered.
+
+The custodian proposes an hourly epoch. Each installed verifier refuses to sign an advance beyond its own current hour and journals its signed step with the head. Keep the clocks of the custodian and verifiers synchronized. A fast custodian alone cannot move the quorum into the future. A fast quorum together with a fast custodian, or a fast local bootstrap clock, can still defer the next allowance until time catches up. Rolling back the counter would renew spent allowance.
+
+During a custodian key rotation the daemon hands over unopened local envelopes, including those awaiting a confined first use. The custodian seals them to the new key along with any completed exchange answers that still await installation. The same policy and first-use checks still apply. If the unopened envelopes exceed the rotation request limit, use or retire some secrets before rotating.

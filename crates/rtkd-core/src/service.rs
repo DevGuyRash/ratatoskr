@@ -241,6 +241,25 @@ pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::Mo
     Ok(Some(MonitorChannel::Database(state.join("release.db"))))
 }
 
+/// The service administrator's broker pin is independent of the user daemon and KT material.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn feed_broker(
+    service: Service,
+) -> Result<Option<crate::endpoint::RemoteBrokerProvision>> {
+    configuration(service, "broker")?
+        .map(|bytes| crate::endpoint::decode_remote_provision(&bytes))
+        .transpose()
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub(crate) fn partner_list(
+    service: Service,
+) -> Result<Option<rtk_proto::Signed<rtk_sdk::PartnerList>>> {
+    configuration(service, "partner-orgs")?
+        .map(|bytes| crate::partners::decode(&bytes))
+        .transpose()
+}
+
 /// What the administrator pinned for the custodian of `service` to check a named key with (§7.6,
 /// §17.5): the root of its org, from the broker's connection, and the log, each as the installer
 /// put it there. `None` where the installation was given no such connection. One that runs its own
@@ -255,19 +274,9 @@ pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins
     };
     let broker: crate::endpoint::RemoteBrokerProvision =
         rtk_codec::from_slice(&broker).map_err(|_| Error::malformed("remote broker"))?;
-    let root = broker
-        .anchor
-        .org_root()
-        .map_err(|_| Error::malformed("pinned org root"))?;
     let log =
         crate::decode_trust_bundle(&log).map_err(|outcome| Error::refused(outcome, "log trust"))?;
-    Ok(Some(rtk_custodian::KeyPins {
-        root,
-        origin: log.origin,
-        log_key: log.log_key,
-        vrf: log.vrf,
-        witnesses: log.witnesses,
-    }))
+    crate::connection::recipient_pins(&broker, log).map(Some)
 }
 
 /// What the person's recovery code says their backups are sealed to, as the administrator gave it

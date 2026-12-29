@@ -1122,8 +1122,18 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
                 // A new backup's contents were read before its file was written.
                 .or_else(|| result.get("contacts").and_then(|_| backup_contents(result)));
             // Under a long answer, where a terminal ends.
-            let below =
-                identity_note(result).or_else(|| invitation_note(result).map(str::to_owned));
+            let below = identity_note(result)
+                .or_else(|| invitation_note(result).map(str::to_owned))
+                .or_else(|| {
+                    [
+                        OperationId::SecretGet,
+                        OperationId::SecretList,
+                        OperationId::SecretRevoke,
+                    ]
+                    .iter()
+                    .any(|op| value["operation"] == op.as_str())
+                    .then(|| rtk_types::SECRET_END_NOTICE.to_owned())
+                });
             [above, Some(text), below]
                 .into_iter()
                 .flatten()

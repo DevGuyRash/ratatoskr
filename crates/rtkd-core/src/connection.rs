@@ -132,3 +132,26 @@ pub(crate) fn replace(directory: &Path, name: &str, contents: &[u8]) -> Result<(
     rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
 }
+
+/// The recipient trust anchors installed locally at either kind of separated custodian (§7.6).
+#[cfg(any(
+    feature = "remote-custodian",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+))]
+pub(crate) fn recipient_pins(
+    broker: &RemoteBrokerProvision,
+    log: rtk_sdk::KtTrust,
+) -> Result<rtk_custodian::KeyPins> {
+    Ok(rtk_custodian::KeyPins {
+        root: broker
+            .anchor
+            .org_root()
+            .map_err(|_| Error::malformed("pinned org root"))?,
+        origin: log.origin,
+        log_key: log.log_key,
+        vrf: log.vrf,
+        witnesses: log.witnesses,
+    })
+}

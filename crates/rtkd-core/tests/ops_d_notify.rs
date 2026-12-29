@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![cfg(unix)]
 //! Recipient-owned notify registrations and optional-build refusals (PRD §17.6, §22.8, §25 E3).
 #[path = "support/ops_l_api.rs"]
@@ -10,11 +11,12 @@ use rtk_types::Outcome;
 use support::{Api, completed};
 
 #[cfg(feature = "notify")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_durably() {
-    let (state, runtime, server, space, _) = support::broker_runtime().await;
-    let api = Api::start(state.path(), runtime.clone()).await;
-    let input = NotifyAddRequest {
+#[path = "support/governance.rs"]
+mod governance;
+
+#[cfg(feature = "notify")]
+fn email_notice(space: rtk_types::SpaceId) -> NotifyAddRequest {
+    NotifyAddRequest {
         platform: Platform::Email,
         destinations: vec![NotifySpace {
             space,
@@ -27,7 +29,70 @@ async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_dur
         cadence: DigestCadence::Immediate,
         credential: Some(rtk_types::SecretHandleId::from_bytes([93; 16])),
         target: "owner@example.test".into(),
+    }
+}
+
+#[cfg(feature = "notify")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_human_registers_email_for_their_own_solo_space_without_an_operator_list() {
+    let f = governance::Fixture::with_humans(2, &[0]).await;
+    let person = &f.members[0];
+    let (space, _) = person.ensure_solo().await.unwrap();
+    person.publish_space(space).await.unwrap();
+    // The fixture allows all actions globally. Limit its posture allowance
+    // to the team so that the solo space exercises the human default.
+    let mut manifest = person
+        .endpoint()
+        .consent_manifest(person.principal())
+        .await
+        .unwrap()
+        .unwrap()
+        .statement;
+    manifest.base_version = Some(manifest.version);
+    manifest.version += 1;
+    let rule = manifest
+        .rules
+        .iter_mut()
+        .find(|rule| rule.action() == rtk_proto::ConsentAction::SpacePosture)
+        .unwrap();
+    *rule = rtk_proto::ConsentRule::new(
+        rtk_proto::ConsentSubject::Anyone,
+        rule.action(),
+        rtk_proto::ConsentDecision::Allow,
+        None,
+        rtk_proto::ConsentScope::Space(f.space),
+        rule.expiry(),
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    person
+        .endpoint()
+        .configure_consent(Some(manifest), None)
+        .await
+        .unwrap();
+    let api = Api::start(f.dirs[0].path(), person.clone()).await;
+    let added = completed(api.call::<ops::NotifyAdd>(&email_notice(space)).await);
+    let page = PageRequest {
+        space: Some(space),
+        cursor: None,
+        limit: 10,
     };
+    assert_eq!(
+        completed(api.call::<ops::NotifyList>(&page).await).items,
+        vec![added]
+    );
+    api.close().await;
+    f.close().await;
+}
+
+#[cfg(feature = "notify")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn email_notify_is_recipient_owned_policy_checked_declared_and_removed_durably() {
+    let (state, runtime, server, space, _) = support::broker_runtime().await;
+    let api = Api::start(state.path(), runtime.clone()).await;
+    let input = email_notice(space);
     // The operator of the agent has approved no destination yet, and is told where they do.
     let refused = api.call::<ops::NotifyAdd>(&input).await;
     assert!(

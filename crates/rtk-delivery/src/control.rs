@@ -29,8 +29,22 @@ pub struct ForceCloseRecord {
     pub unknown_attempts: BTreeSet<AttemptId>,
     pub at: Timestamp,
 }
+/// What this endpoint can establish about its own paid calls (§14.3).
+/// A request reaching Stopped or CleanedUp is not a provider acknowledgement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GenerationStop {
+    /// Cancellation closed admission before dispatch.
+    Stopped,
+    /// The provider may have accepted work. Usage alone cannot establish when it stopped.
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cancellation {
+    /// Local observation on safety.get only. Absent without a local reservation record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_generation: Option<GenerationStop>,
     request: RequestId,
     state: CancellationState,
     cleanup: Vec<CleanupStep>,
@@ -41,6 +55,7 @@ impl Cancellation {
     pub fn new(request: RequestId, cleanup: Vec<CleanupStep>) -> Self {
         Self {
             request,
+            local_generation: None,
             state: CancellationState::Requested,
             cleanup,
             unknown_attempts: BTreeSet::new(),

@@ -392,6 +392,16 @@ pub struct QuoteContext<'a> {
 /// Call for every render AND injection. A hidden rendering supplies a placeholder, never
 /// excerpt text; quote policy denial leaves the remainder of the reply intact.
 pub fn render_quote(c: QuoteContext<'_>, now: Timestamp) -> Result<QuoteRendering, Error> {
+    render_quote_with_relaxation(c, now, None)
+}
+
+/// As [`render_quote`], with a controller decision the caller verified
+/// for this target before the reply (§12.9). Verify the unchanged body.
+pub fn render_quote_with_relaxation(
+    c: QuoteContext<'_>,
+    now: Timestamp,
+    relaxed: Option<DerivativeValue>,
+) -> Result<QuoteRendering, Error> {
     crate::policy::validate_triggers(&c.reply.burn.triggers)?;
     if c.feed.space() != c.reply.source.space
         || c.reply.source.space != c.target.space
@@ -449,7 +459,7 @@ pub fn render_quote(c: QuoteContext<'_>, now: Timestamp) -> Result<QuoteRenderin
         if !present {
             return Err(Error::Refused(Outcome::QuoteNotInTarget));
         }
-        if held.body.derivative_policy.quote == DerivativeValue::Deny {
+        if relaxed.unwrap_or(held.body.derivative_policy.quote) == DerivativeValue::Deny {
             return Ok(QuoteRendering::Hidden(Outcome::QuoteDeniedByAuthor));
         }
         // Floor compatibility is a send-time check. A later legal hold delays existing

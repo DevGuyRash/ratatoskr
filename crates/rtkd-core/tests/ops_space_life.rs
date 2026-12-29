@@ -448,6 +448,22 @@ async fn latest_only_waits_for_every_recipient_of_the_replacement() {
     let space = life.space();
     let thread = life.thread().await;
     let writer = life.f.members[0].endpoint();
+    let recipient = writer
+        .accept_reports(
+            false,
+            DurationMs::from_days(1),
+            writer.now().saturating_add(DurationMs::from_days(2)),
+        )
+        .await
+        .unwrap();
+    let declaration = writer
+        .declare_reporting(rtk_sdk::ReportingPolicy {
+            space,
+            recipient: Some(recipient),
+        })
+        .await
+        .unwrap();
+    life.accepted(0, declaration).await;
     let mode = writer
         .coordinate(
             space,
@@ -480,17 +496,42 @@ async fn latest_only_waits_for_every_recipient_of_the_replacement() {
         first.seq
     );
     let latest = write(2).await;
-    reader.acknowledge(latest).await.unwrap();
+    let ack = async |member: usize, preserve_for_report: Option<bool>| {
+        life.api[member]
+            .call::<ops::Ack>(&AckRequest {
+                message: latest,
+                acted_upon: false,
+                preserve_for_report,
+            })
+            .await
+    };
+    // The offer names this device's displaced value, even though both acknowledge
+    // the same replacement. Neither offer issues the receipt.
+    for (member, prior) in [(1, first), (2, middle)] {
+        let offer = ack(member, None).await;
+        assert_outcome(&offer, Outcome::Malformed);
+        let Reply::Reported {
+            reason: Some(reason),
+            ..
+        } = offer.reply
+        else {
+            panic!("missing offer")
+        };
+        assert!(reason.contains("preserve_for_report"));
+        assert!(
+            reason.contains(&format!("sequence {}", prior.seq.0)),
+            "{reason}"
+        );
+    }
+    assert_outcome(&ack(1, Some(true)).await, Outcome::DurablyQueued);
+    assert_eq!(reader.preserved_report(first).await.unwrap().source, first);
+    assert!(reader.preserved_report(latest).await.is_err());
     // Each member must retain its own prior value until the last acknowledgment.
     for (index, member) in life.f.members.iter().enumerate() {
         let prior = if index == 1 { first } else { middle };
         assert!(member.endpoint().body(prior).await.is_ok());
     }
-    life.f.members[2]
-        .endpoint()
-        .acknowledge(latest)
-        .await
-        .unwrap();
+    assert_outcome(&ack(2, Some(false)).await, Outcome::DurablyQueued);
     for (index, member) in life.f.members.iter().enumerate() {
         let prior = if index == 1 { first } else { middle };
         until(async || member.endpoint().erasure(prior).await.unwrap() != rtk_sdk::Erasure::Held)
@@ -506,6 +547,14 @@ async fn latest_only_waits_for_every_recipient_of_the_replacement() {
             latest.seq
         );
     }
+    assert_eq!(reader.preserved_report(first).await.unwrap().source, first);
+    assert!(
+        life.f.members[2]
+            .endpoint()
+            .preserved_report(middle)
+            .await
+            .is_err()
+    );
     reader.burn_local(latest).await.unwrap();
     assert!(
         reader

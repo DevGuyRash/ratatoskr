@@ -2039,9 +2039,19 @@ fn veiled(api: &CredentialApi, value: &str) {
         serde_json::from_str::<Value>(ran["output"].as_str().unwrap().trim()).unwrap(),
         json!({"symbol": 2})
     );
-    // Without a tool of its own, through the local API.
-    let answer = result(secret_use(&up, &handle, "veiled-0", json!({})));
-    assert_eq!(answer["output"], json!({"symbol": 2}));
+    // Two concurrent uses by the same principal must both receive their
+    // own charged symbol. Neither may take the other's release slot.
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let ask = || {
+            start.wait();
+            let answer = result(secret_use(&up, &handle, "veiled-0", json!({})));
+            assert_eq!(answer["output"], json!({"symbol":2}));
+        };
+        let concurrent = scope.spawn(ask);
+        ask();
+        concurrent.join().unwrap();
+    });
     assert_eq!(api.authorized(), before);
 }
 fn custody_root() -> PathBuf {

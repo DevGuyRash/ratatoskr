@@ -20,6 +20,7 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) const MISSING_ADMISSION: &str = "admission provenance unavailable";
 const ADMISSION: &str = "label-admission";
 pub(crate) const MEMBER_HOST_PARTIES: &str = "label-member-host-parties";
 /// Prior label ranges and admission facts authenticated by an inviting device's signature.
@@ -338,7 +339,7 @@ pub(crate) fn inputs(
             }
             None => AdmissionProvenance::new(
                 rtk_labels::Epoch(epoch),
-                "admission provenance unavailable".into(),
+                MISSING_ADMISSION.into(),
                 false,
                 false,
             ),

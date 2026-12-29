@@ -244,6 +244,7 @@ fn spend_rules(
         generation: Generation(1),
         evidence,
         recipients: vec![Recipient {
+            device: None,
             principal: p(2),
             agent: true,
             custodian,
@@ -305,6 +306,7 @@ fn spend_rules(
     );
     let before_sharing = policy.clone();
     policy.recipients.push(Recipient {
+        device: None,
         principal: p(3),
         agent: true,
         custodian: other,
