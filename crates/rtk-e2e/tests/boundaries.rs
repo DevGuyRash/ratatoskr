@@ -3128,6 +3128,9 @@ impl Provider {
     }
     /// The provider fixture whose bound use allows `uses` calls a minute.
     async fn with_rate(backend: common::Backend, uses: u64) -> Self {
+        Self::for_model(backend, uses, "gpt-test").await
+    }
+    async fn for_model(backend: common::Backend, uses: u64, model: &str) -> Self {
         // The custodian's conversation type, by its RCE field and variant names.
         #[derive(serde::Serialize)]
         struct Conversation {
@@ -3158,7 +3161,7 @@ impl Provider {
                     "adapter": "openai",
                     "operation": "generate",
                     "parameters": {
-                        "model": {"kind": "enumeration", "values": ["gpt-test"]},
+                        "model": {"kind": "enumeration", "values": [model]},
                         "max_tokens": {"kind": "integer", "min": 1, "max": 4096}
                     },
                     "charged": false,
@@ -3210,7 +3213,7 @@ impl Provider {
         .unwrap();
         let body = serde_json::json!({
             "use": "bound:openai:generate",
-            "parameters": {"model": "gpt-test", "max_tokens": 64},
+            "parameters": {"model": model, "max_tokens": 64},
             "content_base64": data_encoding::BASE64.encode(&conversation),
         })
         .to_string();
@@ -3305,6 +3308,17 @@ impl Provider {
         .await
         .expect("the provider accepted the call");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_call_needs_a_price_for_the_actual_model() {
+    let mut provider = Provider::for_model(common::Backend::Sqlite, 10, "unpriced").await;
+    let refused = provider.run(true).await;
+    assert_eq!(refused["reply"]["outcome"], "budget-unboundable", "{refused}");
+    assert!(provider.fixture.api.completions().is_empty());
+    assert_eq!(provider.amounts().await, Some((0, 0, 0)));
+    provider.fixture.stop().await;
 }
 
 /// SEC-14.3-CREDENTIAL-PROXY (§14.3): `rtk run` admits a provider call only after reserving its
