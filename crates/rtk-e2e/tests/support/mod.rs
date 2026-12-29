@@ -66,7 +66,7 @@ pub async fn binary(package: &'static str, name: &'static str) -> PathBuf {
         .unwrap()
 }
 
-async fn timed_binary(name: &'static str) -> PathBuf {
+pub(super) async fn timed_binary(name: &'static str) -> PathBuf {
     tokio::task::spawn_blocking(move || {
         rtk_testkit::bin_path_with_features(name, name, &["test-clock"])
     })

@@ -2408,6 +2408,24 @@ async fn fresh_journey(env: Env, loss: Loss) {
         assert_eq!(agent, bob.principal);
         drop(_new);
         drop(_returned);
+        if two_pending {
+            // The archive's expired file is still on disk after the inventory
+            // commit. The next startup must finish removing it.
+            let mut command = rtk_testkit::crash_command(support::timed_binary("rtk-broker").await);
+            command
+                .arg(config)
+                .env_clear()
+                .env("RTK_TEST_ELAPSED_MS", succession::THREE_DAYS.to_string())
+                .env("RTK_FAILPOINTS", "blob.after_inventory_delete=crash");
+            let mut interrupted = Process::spawn(command, &env.path("captures"), "archive");
+            assert!(!interrupted.wait().await.success());
+            let stderr = interrupted.stderr();
+            assert!(
+                String::from_utf8_lossy(&stderr)
+                    .contains("rtk failpoint blob.after_inventory_delete: crash")
+            );
+            assert_eq!(chunks(), 2);
+        }
         let (next_server, bound, _) = Process::broker_at(
             std::path::Path::new(config),
             &env.path("captures"),
@@ -2523,9 +2541,14 @@ async fn fresh_journey(env: Env, loss: Loss) {
         );
     }
     if two_pending {
+        let query = json!({"space":space,"query":"temporary document","page":{"limit":8}}).to_string();
         until(
             "timed file and timed message removed from source storage",
-            async || chunks() == 0,
+            async || {
+                chunks() == 0
+                    && done(&b, &["message", "search", "--args", &query]).await["items"]
+                        == json!([])
+            },
         )
         .await;
     }
