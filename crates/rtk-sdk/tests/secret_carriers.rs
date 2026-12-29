@@ -58,6 +58,10 @@ fn key(seed: u64) -> rtk_crypto::X25519Public {
     rtk_crypto::X25519Secret::generate(&mut rtk_crypto::SeededRng::from_u64(seed)).public_key()
 }
 
+/// Held by a test with many gifts: two of them at once keep the disk so busy that waits run out.
+static MANY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+const DAY: DurationMs = DurationMs::from_days(1);
+
 /// A gift of `creator` in `space` that only `user`, who is not there, can open.
 async fn onward(
     creator: (&Member, &BrokerClient),
@@ -65,7 +69,7 @@ async fn onward(
     user: &Member,
     nonce: u16,
 ) -> MessageRef {
-    let payload = outside(creator.0, space, user, nonce, DurationMs::from_days(1)).await;
+    let payload = outside(creator.0, space, user, nonce, DAY).await;
     gifts::post(creator, space, payload).await
 }
 
@@ -242,6 +246,27 @@ impl Parties {
             gifts::read(self.carrier(index), &self.creator, self.source).await;
         }
         root
+    }
+    /// Many gifts at once, each from its nonce and for its time.
+    async fn give_all(&self, gifts: impl Iterator<Item = (u16, DurationMs)>) -> Vec<MessageRef> {
+        let source = self.creator.endpoint.space_info(self.source).await.unwrap();
+        let mut posted = Vec::new();
+        for (nonce, lasts) in gifts {
+            let payload = outside(&self.creator, self.source, &self.user, nonce, lasts).await;
+            let secret = Payload::Secret(payload);
+            let compose = rtk_sdk::Compose::new(self.source, source.main_thread, secret);
+            posted.push(self.creator.endpoint.send(compose).await.unwrap());
+        }
+        let mut roots = Vec::new();
+        for sent in posted {
+            self.creators.wait_accepted(sent, WAIT).await.unwrap();
+            roots.push(self.creator.endpoint.sent_ref(sent).await.unwrap());
+        }
+        gifts::vouched(self.maker()).await;
+        for index in 0..self.carriers.len() {
+            gifts::read(self.carrier(index), &self.creator, self.source).await;
+        }
+        roots
     }
     /// What the daemons of the giver, one carrier and the user do in a round.
     async fn round(&self, carrier: usize) {
@@ -618,27 +643,12 @@ async fn a_carried_end_goes_before_a_renewal_of_the_carriers_own_gift() {
 /// takes that one once another has expired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_carrier_without_a_place_refuses_until_one_comes_free() {
+    let _alone = MANY.lock().await;
     let p = Parties::meet(1, 1, false).await;
     let (carrier, client) = p.carrier(0);
-    let source = p.creator.endpoint.space_info(p.source).await.unwrap();
-    let mut posted = Vec::new();
-    for nonce in 0..257 {
-        let lasts = if nonce == 0 {
-            DurationMs::from_mins(30)
-        } else {
-            DurationMs::from_days(1)
-        };
-        let payload = outside(&p.creator, p.source, &p.user, nonce, lasts).await;
-        let compose = rtk_sdk::Compose::new(p.source, source.main_thread, Payload::Secret(payload));
-        posted.push(p.creator.endpoint.send(compose).await.unwrap());
-    }
-    let mut roots = Vec::new();
-    for sent in posted {
-        p.creators.wait_accepted(sent, WAIT).await.unwrap();
-        roots.push(p.creator.endpoint.sent_ref(sent).await.unwrap());
-    }
-    gifts::vouched(p.maker()).await;
-    gifts::read((carrier, client), &p.creator, p.source).await;
+    let soon = DurationMs::from_mins(30);
+    let all = (0..257).map(|nonce| (nonce, if nonce == 0 { soon } else { DAY }));
+    let mut roots = p.give_all(all).await;
 
     let last = roots.pop().unwrap();
     let there = carrier.endpoint.space_info(p.delivery).await.unwrap();
@@ -721,11 +731,9 @@ async fn a_gift_that_cannot_be_judged_holds_back_no_end() {
 /// one message holds all of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn renewals_grow_with_what_is_carried_and_not_with_who_could() {
+    let _alone = MANY.lock().await;
     let p = Parties::meet(9, 1, false).await;
-    let mut roots = Vec::new();
-    for nonce in 100..120 {
-        roots.push(p.give(nonce).await);
-    }
+    let roots = p.give_all((100..120).map(|nonce| (nonce, DAY))).await;
     // Twenty gifts could be carried by nine members. Nobody does, so nothing is due.
     p.clock.advance(DurationMs::from_mins(3));
     assert_eq!(gifts::vouched(p.maker()).await, 0);
