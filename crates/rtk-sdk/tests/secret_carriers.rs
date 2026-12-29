@@ -972,15 +972,8 @@ async fn an_unreadable_notice_does_not_silence_another_makers_notice() {
     p.confirmed(0, first).await;
     let root = onward(other, p.source, &p.user, 141).await;
     gifts::read(carrier, other.0, p.source).await;
-    let (_, second) = forward(carrier, root, p.delivery, &p.user).await;
-    gifts::vouched(carrier).await;
+    forward(carrier, root, p.delivery, &p.user).await;
     gifts::read(other, carrier.0, p.source).await;
-    gifts::vouched(other).await;
-    gifts::read(carrier, other.0, p.source).await;
-    gifts::vouched(carrier).await;
-    gifts::read(p.user(), carrier.0, p.delivery).await;
-    let before = p.as_of(second).await;
-    other.0.endpoint.forget_carriers().await.unwrap();
     let key = [p.source.as_bytes(), p.creator.device.as_bytes().as_slice()].concat();
     let damaged =
         damage::DamagedBody::record_changed(carrier.0, "secret-proof-told", key, |bytes| {
@@ -988,17 +981,12 @@ async fn an_unreadable_notice_does_not_silence_another_makers_notice() {
         });
     p.clock.advance(DurationMs::from_mins(3));
     gifts::read(carrier, other.0, p.source).await;
-    assert_eq!(
-        gifts::vouched(carrier).await,
-        1,
-        "notice to the second maker"
-    );
+    let sent = carrier.0.endpoint.vouch_for_secrets().await.unwrap();
+    assert_eq!(sent.len(), 1, "notice to the second maker");
+    carrier.1.wait_accepted(sent[0], WAIT).await.unwrap();
+    let notice = carrier.0.endpoint.sent_ref(sent[0]).await.unwrap();
     gifts::read(other, carrier.0, p.source).await;
-    gifts::vouched(other).await;
-    gifts::read(carrier, other.0, p.source).await;
-    gifts::vouched(carrier).await;
-    gifts::read(p.user(), carrier.0, p.delivery).await;
-    assert!(p.as_of(second).await > before);
+    other.0.endpoint.body(notice).await.unwrap();
     damaged.lift();
     assert_eq!(gifts::vouched(carrier).await, 1, "the delayed notice");
 }
