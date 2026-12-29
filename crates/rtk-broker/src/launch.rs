@@ -396,9 +396,10 @@ async fn launch_stores(
             let primary = sqlite_primary(config, path, spaces).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] = crate::object_store::journals(
+                    let [authority, evidence] = crate::object_store::serving_journals(
                         config,
                         store,
+                        primary.object_journal_index(),
                         restored,
                         Arc::new(SystemClock),
                     )
@@ -432,9 +433,14 @@ async fn launch_stores(
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] = crate::object_store::journals(
+                    let [authority, evidence] = crate::object_store::serving_journals(
                         config,
                         store,
+                        Arc::new(rtk_store_pg::PostgresObjectIndex(crate::pg::pool(
+                            conninfo,
+                            &config.state_path(ca),
+                            4,
+                        )?)),
                         restored,
                         Arc::new(SystemClock),
                     )

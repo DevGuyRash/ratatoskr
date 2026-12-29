@@ -81,6 +81,13 @@ impl<P: JournalApplier> JournalApplier for Watch<'_, P> {
         self.begin.notify_one();
         self.primary.begin_apply(k, s, l).await
     }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        self.primary.revocations(after, limit).await
+    }
     async fn applied_head(&self, k: JournalKind, s: Scope) -> StoreResult<JournalHead> {
         self.primary.applied_head(k, s).await
     }

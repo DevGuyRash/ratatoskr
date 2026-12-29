@@ -2649,8 +2649,8 @@ fn sendable<T>(
     let mut out = Vec::new();
     let rotating = crate::device_rotation::under_way(ctx.tx)?;
     let mut spaces = space::all(ctx.tx)?;
-    if let Some(after) = session.and_then(|s| s.after) {
-        let next = spaces.partition_point(|s| s.space <= after);
+    if let Some(after) = session.and_then(|reading| reading.after) {
+        let next = spaces.partition_point(|space| space.space <= after);
         spaces.rotate_left(next);
     }
     let mut unread = BTreeSet::new();
@@ -3035,7 +3035,7 @@ impl Endpoint {
                 };
                 let mut slots = window;
                 let mut used = std::collections::BTreeMap::new();
-                let mut away = 0;
+                let mut away = 0usize;
                 for admission in pending {
                     if retired.ids.contains(&admission.id) {
                         continue;
@@ -3058,7 +3058,8 @@ impl Endpoint {
                 for (space, _) in &retired.reread {
                     reading.applied.remove(space);
                 }
-                // Reserve a home slot and at least half the window for other routes.
+                // Silent partners leave one slot for home, and one partner
+                // can occupy at most half of the admission window.
                 let ready = sendable(ctx, slots, &at, Some(&reading), |ctx, space, id| {
                     if reading.reserved.contains(&id) && !retired.ids.contains(&id) {
                         return Ok(None);
@@ -3069,20 +3070,20 @@ impl Endpoint {
                     });
                     if count
                         .as_deref()
-                        .is_some_and(|n| *n >= window / 2 || away >= window - 1)
+                        .is_some_and(|n| *n >= window / 2 || away >= window.saturating_sub(1))
                     {
                         return Ok(None);
                     }
                     at.space(space);
                     at.entry(Some(id));
-                    let admitted = crate::transmission::admit(ctx, id)?;
-                    if admitted.is_some()
-                        && let Some(count) = count
+                    let admission = crate::transmission::admit(ctx, id)?;
+                    if let Some(count) = count
+                        && admission.is_some()
                     {
                         *count += 1;
                         away += 1;
                     }
-                    Ok(admitted)
+                    Ok(admission)
                 })?;
                 Ok((retired, ready))
             })();

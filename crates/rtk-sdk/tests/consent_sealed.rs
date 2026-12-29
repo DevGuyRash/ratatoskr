@@ -571,6 +571,7 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     let next = RecoveryCode::generate(&mut rng);
     let rotation = RecoveryKeyRotation {
         principal,
+        old_key: Some(code.verifying_key()),
         new_key: next.verifying_key(),
         rotated_at: now,
     };
@@ -601,7 +602,7 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
         .await
         .unwrap();
     let recovery = IdentityRecord::Recovery {
-        announcement: admission.announcement,
+        announcement: admission.announcement.clone(),
         authority: None,
         certificate: Some(admission.certificate.clone()),
         controllers: admission.controllers,
@@ -615,6 +616,7 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     broker.keep_event(recovery).unwrap();
     let mut facts = old.facts.clone();
     facts.chain.push(ChainEntry {
+        proof: rtk_identity::DeviceProof::Recovery(Box::new(admission.announcement)),
         certificate: admission.certificate.clone(),
         signer: code.verifying_key(),
     });

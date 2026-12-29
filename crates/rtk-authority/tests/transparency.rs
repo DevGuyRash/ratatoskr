@@ -66,6 +66,13 @@ impl JournalApplier for ObservedPrimary {
         }
         self.inner.begin_apply(kind, scope, lease).await
     }
+    async fn revocations(
+        &self,
+        after: Option<u64>,
+        limit: usize,
+    ) -> StoreResult<Vec<(u64, Scope, u64)>> {
+        self.inner.revocations(after, limit).await
+    }
     async fn applied_head(&self, kind: JournalKind, scope: Scope) -> StoreResult<JournalHead> {
         self.inner.applied_head(kind, scope).await
     }

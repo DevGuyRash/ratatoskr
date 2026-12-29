@@ -94,6 +94,7 @@ pub struct Org {
     pub id: OrgId,
     pub root: SigningKey,
     authority: SigningKey,
+    openings: std::sync::Mutex<std::collections::BTreeMap<PrincipalId, [u8; 16]>>,
     pub anchor: TrustAnchor,
 }
 
@@ -201,13 +202,19 @@ impl Org {
             id,
             root,
             authority,
+            openings: Default::default(),
             anchor,
         }
     }
 
     /// A new principal with one self-admitted device.
     pub fn identity(&self) -> Identity {
-        self.device_of(PrincipalId::from_bytes(random16()))
+        // A scripted home answering a validation knows the first device ID,
+        // so use those random bytes as the public opening in this fixture.
+        let nonce = random16();
+        let principal = PrincipalCredential::id_for_home(self.id, nonce);
+        self.openings.lock().unwrap().insert(principal, nonce);
+        self.make_device(principal, DeviceId::from_bytes(nonce), ClientClass::Native)
     }
 
     /// Another device of `principal`.
@@ -226,7 +233,15 @@ impl Org {
     /// A new principal's device of `class`: an org-managed agent, whose device certificate the
     /// org's enrollment service signs (§4.2), so the broker authenticates it without a KT entry.
     pub fn device_of_class(&self, principal: PrincipalId, class: ClientClass) -> Identity {
-        let device = DeviceId::from_bytes(random16());
+        self.make_device(principal, DeviceId::from_bytes(random16()), class)
+    }
+
+    fn make_device(
+        &self,
+        principal: PrincipalId,
+        device: DeviceId,
+        class: ClientClass,
+    ) -> Identity {
         let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
         Identity {
             principal,
@@ -246,6 +261,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
                 principal_id: principal,
                 kind,
                 org: self.id,
@@ -268,6 +284,7 @@ impl Org {
     ) -> Signed<PrincipalCredential> {
         Signed::sign(
             PrincipalCredential {
+                home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
                 principal_id: principal,
                 kind: PrincipalKind::Agent,
                 org: self.id,
@@ -504,6 +521,8 @@ pub struct Start {
     pub restored: bool,
     /// Inside a member's own daemon, and not a server for others.
     pub embedded: bool,
+    /// One node of several over the same PostgreSQL stores, with the leases they share.
+    pub node: bool,
     /// The operator dates checkpoints for a log without independent witnesses.
     pub member_operated_log: bool,
     pub push: Option<Arc<dyn PushDispatcher>>,
@@ -544,6 +563,7 @@ impl Default for Start {
             rates: RateLimits::default(),
             restored: false,
             embedded: false,
+            node: false,
             member_operated_log: false,
             push: None,
             trust: None,
@@ -941,12 +961,18 @@ impl Env {
         J: JournalStore + Clone + 'static,
     {
         let keys = BrokerKeys::from_seed(&seed, rtk_broker::KT_KEY_NAME).unwrap();
-        let leases = match options.lease_pool {
-            Some((pool, ttl)) => {
-                Leases::postgres(keys.broker_id(), options.clock.clone().unwrap(), pool, ttl)
-                    .await?
-            }
-            None => Leases::single(keys.broker_id()),
+        let clock = match &options.clock {
+            Some(clock) => clock.clone() as Arc<dyn rtk_env::Clock>,
+            None => Arc::new(rtk_env::SystemClock),
+        };
+        let leases = if let Some((pool, ttl)) = options.lease_pool {
+            Leases::postgres(keys.broker_id(), clock.clone(), pool, ttl).await?
+        } else if options.node {
+            let pg = self.pg.as_ref().unwrap();
+            let ttl = rtk_types::DurationMs::from_millis(10_000);
+            Leases::postgres(keys.broker_id(), clock.clone(), pg.pool(&pg.leases, 4), ttl).await?
+        } else {
+            Leases::single(keys.broker_id())
         };
         let push: Arc<dyn PushDispatcher> = match &options.push {
             Some(push) => push.clone(),
@@ -958,10 +984,7 @@ impl Env {
             evidence,
             keys,
             leases,
-            match &options.clock {
-                Some(clock) => clock.clone() as Arc<dyn rtk_env::Clock>,
-                None => Arc::new(rtk_env::SystemClock),
-            },
+            clock,
             self.tls(),
             options
                 .listen
@@ -2243,8 +2266,8 @@ impl Spec {
 type Heads = BTreeMap<(SpaceId, DeviceId), (u64, ChainLink)>;
 static HEADS: std::sync::Mutex<Heads> = std::sync::Mutex::new(BTreeMap::new());
 
-/// Remember the message or commit in `frame` as the last of its sender if `reply` accepted it. The
-/// next [`header`] of that sender follows it.
+/// Continue the sender's chain when `reply` accepts `frame`. [`Client::call`] does so by itself;
+/// a test that sends frames and awaits their responses apart has to.
 pub fn accepted_header(frame: &Frame, reply: &Frame) {
     if reply.open::<SendAccepted>().is_err() {
         return;
@@ -3023,6 +3046,46 @@ async fn send(
 /// stores; `extra` is appended verbatim. Returns the configuration's path.
 pub fn write_config(env: &Env, state: &Path, extra: &str) -> PathBuf {
     write_config_for(env, state, &Stores::main(env), &[&env.org.anchor], extra)
+}
+
+/// One `endpoint.feeds` exchange: the verified snapshot, or the refusal.
+pub async fn feeds(
+    client: &mut Client,
+    broker: &rtk_crypto::VerifyingKey,
+    spaces: &[SpaceId],
+    cursors: &[rtk_broker::endpoint_feeds::FeedCursor],
+) -> Result<rtk_broker::endpoint_feeds::FeedSnapshot, Outcome> {
+    let query = rtk_broker::endpoint_feeds::FeedQuery {
+        nonce: [random16(), random16()].concat().try_into().unwrap(),
+        device: client.id.device,
+        spaces: spaces.to_vec(),
+        cursors: cursors.to_vec(),
+    };
+    let frame = client.corr_frame(Frame {
+        cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+        op: "endpoint.feeds".into(),
+        corr: 0,
+        body: rtk_codec::to_vec(&Signed::sign(query.clone(), &client.id.key).unwrap()).unwrap(),
+    });
+    let reply = client.call_frame(frame).await;
+    let Ok(signed) =
+        rtk_codec::from_slice::<Signed<rtk_broker::endpoint_feeds::FeedSnapshot>>(&reply.body)
+    else {
+        return Err(refused(&reply));
+    };
+    signed.verify(broker).unwrap();
+    let snapshot = signed.statement;
+    assert_eq!(
+        (
+            snapshot.nonce,
+            snapshot.device,
+            &snapshot.spaces,
+            &snapshot.after
+        ),
+        (query.nonce, query.device, &query.spaces, &query.cursors),
+        "the snapshot answers exactly this query"
+    );
+    Ok(snapshot)
 }
 
 /// [`write_config`] for a broker over `stores` trusting `anchors`.

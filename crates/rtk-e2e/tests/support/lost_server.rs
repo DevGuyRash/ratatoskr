@@ -77,6 +77,13 @@ credentials = ["journal-role"]
     }
 }
 
+#[path = "home.rs"]
+mod homes;
+
+fn home(machine: &Machine) -> (rtk_types::OrgId, rtk_types::PrincipalId, [u8; 16]) {
+    homes::home(&machine.state)
+}
+
 /// Send `what` until the server answered that it took it, and return the text it took.
 fn acknowledged(from: &Machine, space: &str, what: &str) -> String {
     (0..5)
@@ -185,6 +192,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let witnesses = watched(&mut old);
     let running = old.run();
 
+    let original = home(&old.machine);
     let (ada, ada_daemon, ada_id) = old.enroll_agent();
     let (bob, bob_daemon, bob_id) = old.enroll_agent();
     let (dave, dave_daemon, dave_id) = old.enroll_agent();
@@ -209,9 +217,9 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     // The server took this for Bob, who is away and gets it from the next one.
     bob_daemon.stop();
     let waiting = acknowledged(&ada, &space, "while Bob was away");
-    // Stop Ada before the snapshot. Later background controls from this
-    // device would put her conversation with Dave past the restored head.
-    // Dave opened it, so Ada cannot remove him herself.
+    // Ada must learn of the expulsion only from the replacement. Stop her
+    // before the snapshot so her background controls cannot advance the
+    // conversation with Dave past the head the new server will restore.
     ada_daemon.stop();
     let (left_open, cancelled) = (old.invitation(&[]), old.invitation(&[]));
 
@@ -231,7 +239,10 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     // what the witnesses signed, too.
     let done = old.machine.done(&["enroll", "--cancel-ticket", &cancelled]);
     assert!(done["note"].is_string(), "{done}");
+    let (_absent, absent_daemon, absent_id, _) = old.enroll_person();
+    absent_daemon.stop();
     let (carol, carol_daemon, carol_id, _) = old.enroll_person();
+    let before = [&ada, &bob, &carol, &erin].map(home);
     let lost = open_between(&carol, &erin, &erin_id);
     let gone = acknowledged(&carol, &lost, "after the backup");
     hears(&erin, &gone);
@@ -279,14 +290,17 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     );
     *store.fake.objects.lock().unwrap() = whole;
     let said = succeeds(&machine, "resume", &directory, &gone_for_good);
-    assert!(said.contains("Enrolled after the backup: 1."), "{said}");
     assert!(!said.contains("previous return"), "{said}");
+    assert!(said.contains("Enrolled after the backup: 2."), "{said}");
     let new = Server {
         machine,
         directory,
         fingerprint: old.fingerprint.clone(),
     };
     let running = new.run();
+    assert_eq!(home(&new.machine), original);
+    // No session or identity card from this post-backup member at the replacement.
+    new.machine.expel(&absent_id);
 
     // Members go on by themselves. What the old server had taken arrives, once.
     let ada_daemon = ada.daemon();
@@ -297,11 +311,14 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     say(&bob, &space, "still the same conversation");
     hears_once(&ada, "still the same conversation");
     hears_once(&bob, "before the backup");
+    assert_eq!([&ada, &bob, &carol, &erin].map(home), before);
     // Whoever was removed stays out, and no invitation of the lost server works.
+    // A proven removal may already be complete on the first read.
     ada.wait_for(&["security", "readers", &with_dave], |readers| {
         let roster = readers["answer"]["confidentiality"]["roster"].as_array()?;
-        let stays = roster.iter().any(|member| member["principal"] == dave_id);
-        (!stays).then_some(())
+        let remains =
+            |principal: &str| roster.iter().any(|member| member["principal"] == principal);
+        (remains(&ada_id) && !remains(&dave_id)).then_some(())
     });
     // A disconnected daemon still queues locally. It cannot report broker acceptance.
     let sent = dave.rtk(&["send", "--space", &with_dave, "--text", "let me in"]);
@@ -390,6 +407,7 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     let said = refuses(&old.machine, rtkd(), &run);
     assert!(said.contains("went on without it"), "{said}");
     let running = new.run();
+    assert_eq!(home(&new.machine), original);
     say(&ada, &space, "the old one came and went");
     hears_once(&bob, "the old one came and went");
 
@@ -407,23 +425,141 @@ fn a_server_comes_back_after_its_machine_is_lost() {
     drop(witnesses);
 }
 
+/// Wait for a verified copy at the other server. The totals come from the
+/// owner's independently witnessed heads, never from the replica being tested.
+fn mirrored(peer: &Server, owner: &Server, heads: &Path, after: u64) -> u64 {
+    let connection = rtkd_core::connection::read(&owner.directory.join("connection.toml")).unwrap();
+    let state = peer.directory.join("broker");
+    let deadline = Instant::now() + Duration::from_secs(180);
+    loop {
+        let (copied, note) = step(
+            &owner.machine,
+            "heads",
+            &owner.directory,
+            &["--to", text(heads)],
+        );
+        if copied {
+            let path = std::fs::read_dir(heads)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|file| {
+                    file.extension().is_some_and(|ext| ext == "rce")
+                        && !text(file).ends_with(".audit.rce")
+                })
+                .unwrap();
+            let snapshot: rtk_broker::WitnessedHeads =
+                rtk_codec::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let [authority, evidence] = [snapshot.authority, snapshot.evidence]
+                .map(|heads| heads.iter().map(|h| h.journal_head.position).sum::<u64>());
+            if authority > after
+                && let Ok([a, e]) = rtk_broker::mirror::inspect(&state, &connection.broker.broker)
+                && a >= authority
+                && e >= evidence
+            {
+                return a;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting for partner to mirror past {after}: {note}"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// An ordinary backup predates a new enrollment. Only the lost server
+/// resumes. Its partner keeps running with its earlier view of the journals.
+#[test]
+fn a_partner_recognizes_the_server_resumed_from_an_older_backup() {
+    let store = ObjectStore::serve();
+    store.readable_by(0o600);
+    let tables = store.tables();
+    let journals = ["--journals", text(&tables), "--backup-retention-days", "21"];
+    let mut old = Server::set_up_with(
+        Machine::with_id("a").for_partners(),
+        rtk_testkit::free_port(),
+        "example.org",
+        &journals,
+    );
+    let mut peer = Server::set_up_for(
+        Machine::new().for_partners(),
+        rtk_testkit::free_port(),
+        "example.net",
+    );
+    let _watching = [watched(&mut old), watched(&mut peer)];
+    let [running, other] = peer_operators(&old, &peer);
+    let (visitor, visitor_daemon, id) = partner_member(&old);
+    let (host, host_daemon, _) = partner_member(&peer);
+    // Keep the conversation at the surviving sequencer. We are testing a
+    // change of the other server's journal origin, not lost space history.
+    let space = open_between(&host, &visitor, &id);
+    say(&host, &space, "before the server was lost");
+    hears_once(&visitor, "before the server was lost");
+    visitor_daemon.stop();
+
+    let disk = tempfile::tempdir().unwrap();
+    let backup = disk.path().join("backup");
+    let heads = disk.path().join("heads");
+    succeeds(
+        &old.machine,
+        "backup",
+        &old.directory,
+        &["--to", text(&backup)],
+    );
+    let (_, later, _, _) = old.enroll_person();
+    later.stop();
+    let before = mirrored(&peer, &old, &heads, 0);
+    running.lose();
+    let fingerprint = old.fingerprint.clone();
+    drop(old);
+
+    let mut machine = Machine::with_id("b").for_partners();
+    let directory = machine.disk.path().join("server");
+    machine.state = directory.join("operator");
+    let from = ["--from", text(&backup), "--witnessed", text(&heads)];
+    succeeds(&machine, "restore", &directory, &from);
+    let resumed = succeeds(&machine, "resume", &directory, &["--original-is-gone"]);
+    assert!(
+        resumed.contains("Enrolled after the backup: 1."),
+        "{resumed}"
+    );
+    let new = Server {
+        machine,
+        directory,
+        fingerprint,
+    };
+    let service = new.run();
+    let visitor_daemon = visitor.daemon();
+    say(&host, &space, "a visitor comes back");
+    hears_once(&visitor, "a visitor comes back");
+    say(&visitor, &space, "from the replacement server");
+    hears_once(&host, "from the replacement server");
+    let (_, another, _, _) = new.enroll_person();
+    another.stop();
+    mirrored(&peer, &new, &disk.path().join("later-heads"), before);
+    for process in [visitor_daemon, host_daemon, service, other] {
+        process.stop();
+    }
+}
+
 #[test]
 fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
     let store = ObjectStore::serve();
     store.readable_by(0o600);
     let tables = store.tables();
     let mut owner = Server::set_up_with(
-        Machine::partner(),
+        Machine::new().for_partners(),
         rtk_testkit::free_port(),
         "example.org",
         &["--journals", text(&tables), "--backup-retention-days", "21"],
     );
-    let mut holder =
-        Server::set_up_for(Machine::partner(), rtk_testkit::free_port(), "example.net");
+    let mut holder = Server::set_up_for(
+        Machine::new().for_partners(),
+        rtk_testkit::free_port(),
+        "example.net",
+    );
     let _watching = [watched(&mut owner), watched(&mut holder)];
-    peer_servers(&owner, &holder);
-    let holding = holder.run();
-    let running = owner.run();
+    let [running, holding] = peer_operators(&owner, &holder);
     let away = tempfile::tempdir().unwrap();
     let backup = away.path().join("backup");
     let heads = away.path().join("heads");
@@ -487,7 +623,7 @@ fn a_partner_returns_the_journals_after_both_disk_and_bucket_are_lost() {
     );
     running.lose();
     store.fake.objects.lock().unwrap().clear();
-    let mut machine = Machine::partner();
+    let mut machine = Machine::new().for_partners();
     let directory = machine.disk.path().join("server");
     machine.state = directory.join("operator");
     succeeds(

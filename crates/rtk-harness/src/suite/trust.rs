@@ -652,14 +652,12 @@ fn recovered_pair_quorums(
     ) {
         return Ok(false);
     }
-    devices.admit_certificate(
-        Signed {
-            signature: code.sign(&recovered)?,
-            statement: recovered,
-        },
-        &code.verifying_key(),
-        end,
-    )?;
+    let issued = Signed {
+        signature: code.sign(&recovered)?,
+        statement: recovered,
+    };
+    let evidence = rtk_identity::DeviceProof::direct(&issued, &replacement)?;
+    devices.admit_certificate(issued, &code.verifying_key(), &evidence, end)?;
     let reissued = recovery_event(
         p(4),
         RecoveryEventKind::IdentityReissued,
