@@ -842,6 +842,7 @@ struct Refusing {
     client: custodian::remote::RemoteClient,
     digest: [u8; 32],
     attempts: Mutex<Vec<SecretHandleId>>,
+    registration_error: Mutex<Option<rtk_types::Outcome>>,
 }
 impl rtk_sdk::secret_driver::Gate for Refusing {
     async fn ask(
@@ -849,6 +850,11 @@ impl rtk_sdk::secret_driver::Gate for Refusing {
         call: custodian::protocol::GateCall,
     ) -> rtk_sdk::Result<custodian::protocol::GateAnswer> {
         use custodian::protocol::{GateAnswer, GateCall};
+        if matches!(&call, GateCall::RegisterCell { .. })
+            && let Some(error) = self.registration_error.lock().unwrap().take()
+        {
+            return Ok(GateAnswer::Refused(error));
+        }
         if let GateCall::Retire { handle, .. } = &call {
             let mut seen = self.attempts.lock().unwrap();
             seen.push(*handle);
@@ -903,6 +909,19 @@ pub async fn refresh(mut env: super::Env) {
     });
     refreshed.unwrap();
     assert_eq!(custody.class(), Sc1);
+
+    // A digestless call that starts and finishes inside the first refresh
+    // has no evidence to withdraw.
+    let polling = open();
+    let (arrived, release) = remote.hold_next();
+    let (refreshed, ()) = tokio::join!(polling.refresh(endpoint, &client), async {
+        arrived.await.unwrap();
+        assert_eq!(polling.class(), Sc3);
+        polling.conformance().await.unwrap();
+        release.send(()).unwrap();
+    });
+    refreshed.unwrap();
+    assert_eq!(polling.class(), Sc1, "polling blocked the refresh");
 
     // A call that went out before the class was known does not take it away.
     let starting = open();
@@ -1012,6 +1031,7 @@ pub async fn retirement(mut env: super::Env) {
         client: remote.config.open().unwrap().0,
         digest: remote.peer.statement().unwrap().statement.digest().unwrap(),
         attempts: Mutex::default(),
+        registration_error: Mutex::default(),
     };
     let send = async |id| {
         Box::pin(give(
@@ -1037,6 +1057,43 @@ pub async fn retirement(mut env: super::Env) {
             && endpoint.gateway_secret(space, second).await.is_ok()
     })
     .await;
+    // A refusal before the use stays final, but a temporary failure at
+    // the very same step leaves the same request available for retry.
+    use rtk_types::{HasOutcome, Outcome};
+    let gift = endpoint.gateway_secret(space, first).await.unwrap().gift;
+    let scope = rtk_sdk::DelegateScope {
+        space,
+        threads: [endpoint.space_position(space).await.unwrap().main_thread].into(),
+        rights: [rtk_policy::Right::new("read").unwrap()].into(),
+        expires: endpoint.now().saturating_add(DurationMs::from_mins(10)),
+        secrets: [first].into(),
+    };
+    let run = async |key| {
+        let input = serde_json::from_value(cancel(space, first, key, 42)).unwrap();
+        Box::pin(endpoint.use_gateway_secret(
+            &client,
+            &source,
+            &gate,
+            PrincipalId::from_bytes([151; 16]),
+            [11; 32],
+            scope.clone(),
+            gift,
+            input,
+        ))
+        .await
+        .map_err(|error| error.outcome())
+    };
+    *gate.registration_error.lock().unwrap() = Some(Outcome::PolicyDenied);
+    for _ in 0..2 {
+        assert_eq!(run(1).await.err(), Some(Outcome::PolicyDenied));
+    }
+    *gate.registration_error.lock().unwrap() = Some(Outcome::TargetUnavailable);
+    assert_eq!(run(2).await.err(), Some(Outcome::TargetUnavailable));
+    assert!(gate.registration_error.lock().unwrap().is_none());
+    assert!(destination.seen.lock().unwrap().is_empty());
+    run(2).await.unwrap();
+    assert_eq!(destination.seen.lock().unwrap().len(), 1);
+
     for handle in [first, second] {
         let gift = endpoint.gateway_secret(space, handle).await.unwrap().gift;
         sending.revoke_secret(space, handle, None).await.unwrap();

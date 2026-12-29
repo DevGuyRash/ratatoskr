@@ -531,9 +531,9 @@ async fn feed_visibility_is_bounded_until_every_space_is_known() {
         for (member, space, stalled) in [
             (false, private, false),
             (false, missing, false),
+            (true, private, true),
             (false, private, true),
             (false, missing, true),
-            (true, private, true),
         ] {
             let (client, first) = if member {
                 (&mut owner, private)
@@ -566,7 +566,12 @@ async fn feed_visibility_is_bounded_until_every_space_is_known() {
             .await
             .unwrap();
             assert!(start.elapsed() >= Duration::from_millis(250));
-            assert_eq!(answer, Outcome::NotFound);
+            let expected = if stalled {
+                Outcome::TargetUnavailable
+            } else {
+                Outcome::NotFound
+            };
+            assert_eq!(answer, expected, "member={member}, stalled={stalled}");
             if let Some(barriers) = barriers {
                 for (mut seen, release) in barriers {
                     seen.try_recv().unwrap();
