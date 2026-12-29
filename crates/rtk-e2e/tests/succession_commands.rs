@@ -1580,6 +1580,38 @@ async fn fresh_journey(env: Env, loss: Loss) {
     let end = offer["through"].as_u64().unwrap();
     assert!(end >= omitted.0);
     let observe = json!({"step":"history","offer":offer["offer"]});
+    if !team && !offline {
+        // The member holding the longer history votes before learning that
+        // the peer needs a fresh start. That vote has no second signature.
+        let path = env.path("intact.json");
+        fs::write(&path, serde_json::to_vec(&offer).unwrap()).unwrap();
+        approve(&a, &ka, alice.device, name, path.to_str().unwrap(), &offer).await;
+        let blocked = recovery_step(&a, observe.clone()).await;
+        assert_eq!(blocked["outcome"], "cas-conflict", "{blocked}");
+        let ask = json!({"step":"retire-vote","space":space});
+        let refusal = recovery_step(&b, ask.clone()).await;
+        assert_ne!(refusal["status"], "completed", "{refusal}");
+        let request = recovery_step(&a, ask).await;
+        assert_eq!(request["status"], "completed", "{request}");
+        let file = env.path("retire.json");
+        fs::write(&file, json!({"reply":request}).to_string()).unwrap();
+        let retire = [
+            "operator",
+            "succession",
+            "--config",
+            config,
+            "--retire",
+            file.to_str().unwrap(),
+        ];
+        let (_, receipt) = a.cli(&retire, None).await;
+        assert!(receipt["retirement"].is_string(), "{receipt}");
+        assert_eq!(a.cli(&retire, None).await.1, receipt);
+        let record = json!({"step":"record-retirement","receipt":receipt["retirement"]});
+        let applied = recovery_step(&a, record.clone()).await;
+        assert_eq!(applied["status"], "completed", "{applied}");
+        a.restart().await;
+        assert_eq!(recovery_step(&a, record).await, applied);
+    }
     let left = recovery_step(&a, observe.clone()).await;
     let right = recovery_step(&b, observe).await;
     for reply in [&left, &right] {
