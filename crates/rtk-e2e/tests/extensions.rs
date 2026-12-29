@@ -2149,25 +2149,38 @@ async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_recon
             .await;
     assert_eq!(settled["reply"]["outcome"], "durably-queued", "{settled}");
     assert!(inbox(&n.e.daemon).await.effects.is_empty());
-    // Why it was settled so is kept in the space, sealed, where its members read it.
-    let space = n.e.space;
-    let state = n.e.daemon.state.path().to_owned();
-    drop(n.e.daemon.process.take());
-    let runtime = rtkd_core::endpoint::EndpointRuntime::open(&state)
+    // Why it was settled so is kept in the space, sealed, where its members read it. The answer
+    // says that it is queued: a daemon that ends before it was sent sends it in its next life.
+    let given_up = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !noted(&mut n.e, request, "the sink shows the delivery").await {
+        assert!(
+            std::time::Instant::now() < given_up,
+            "the reconciler's note is not dropped"
+        );
+        n.e.daemon.restart().await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Whether the space holds `note` as the reason `request` was settled. Ends the daemon to read it.
+async fn noted(e: &mut Endpoint, request: RequestId, note: &str) -> bool {
+    drop(e.daemon.process.take());
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(e.daemon.state.path())
         .await
         .unwrap();
-    let mut noted = false;
-    for entry in runtime.endpoint().history(space).await.unwrap() {
+    let endpoint = runtime.endpoint();
+    for entry in endpoint.history(e.space).await.unwrap() {
         if entry.kind == rtk_types::Kind::Control
-            && let Ok(held) = runtime.endpoint().visible_message(entry.message).await
+            && let Ok(held) = endpoint.visible_message(entry.message).await
             && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) =
                 held.payload
-            && let Ok((of, note)) = rtk_codec::from_slice::<(RequestId, String)>(&body)
+            && let Ok(found) = rtk_codec::from_slice::<(RequestId, String)>(&body)
+            && found == (request, note.to_owned())
         {
-            noted |= of == request && note == "the sink shows the delivery";
+            return true;
         }
     }
-    assert!(noted, "the reconciler's note is not dropped");
+    false
 }
 
 /// PRD §16.4, §3.5: removing an extension ends its process and takes back what it declared, so
