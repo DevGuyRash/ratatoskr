@@ -1270,3 +1270,38 @@ async fn private_request_watch_counts_a_sequenced_claim() {
     .await;
     t.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dispatch_denial_between_preparation_and_launch_stops_the_briefing() {
+    let t = Pair::new(9521).await;
+    let bob = &t.bob.endpoint;
+    let (_, message) = t.asks().await;
+    t.held(message).await;
+    let (run, wakes) = bob.prepare_activation(16).await.unwrap().unwrap();
+    assert_eq!(messages(&wakes), [message]);
+    let mut next = common::consent::manifest(&t.bob).await;
+    next.base_version = Some(next.version);
+    next.version += 1;
+    next.rules.push(common::consent::rule(
+        ConsentSubject::Principal(t.alice.principal),
+        ConsentAction::Dispatch,
+        ConsentDecision::Deny,
+    ));
+    bob.narrow_consent(next).await.unwrap();
+    let stopped = bob.start_activation(run, vec![message]).await;
+    assert_eq!(stopped.unwrap_err().outcome(), Outcome::DeclinedByExecutor);
+    assert!(!bob.open_activation().await.unwrap().unwrap().started);
+    bob.finish_activation(run, ActivationEnd::NotStarted)
+        .await
+        .unwrap();
+    assert!(bob.prepare_activation(16).await.unwrap().is_none());
+    assert!(bob.open_requests(16).await.unwrap().is_empty());
+    assert!(
+        !bob.unacknowledged(16)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.entry.message == message)
+    );
+    t.close().await;
+}
