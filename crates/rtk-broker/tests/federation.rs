@@ -5452,7 +5452,8 @@ async fn revocation_priority(env: Env) {
 
 /// From its confirmation on, a revocation goes ahead of whatever waits for the link, also while the
 /// broker has yet to read it from its index (FED-18.6-REVOCATION-PRIORITY): the link is full, the read is
-/// held, and what the peer then takes off the wire ends without the end of a secret or the last deliveries.
+/// held, and what the peer then takes off the wire ends without the end of a secret, the last deliveries or
+/// the copy of a journal that the peer asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_back() {
     let Some(env) = Env::new(Backend::Sqlite).await else {
@@ -5476,20 +5477,41 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
             handle_domains: BTreeSet::new(),
         }],
     };
+    // With kept heads the broker offers its partner a copy of its journals.
+    let kept = tempfile::tempdir().unwrap();
+    let heads = kept.path().join("heads.rce");
+    let pinned = witnessed(&[], &log_key(7));
     let mut options = Start {
         trust: Some(vec![env.org.anchor.clone(), f_org.anchor.clone()]),
+        witnessing: Some(rtk_broker::witnessing::JournalWitnessing {
+            policy: pinned.policy,
+            origin: pinned.origin,
+            retained_heads: heads.clone(),
+            network: rtk_broker::witnessing::WitnessNetwork {
+                ca: Vec::new(),
+                internal_destinations: Vec::new(),
+            },
+        }),
         ..Start::default()
     };
     // The decision about one message shows that those before it were handed to the link.
     options.limits.catch_up_page = 1;
-    let (a, primary, _) = counting::start_with(&env, options, Some(settings)).await;
-    let mut fake = FakePeer::connect(&site, &ca, &cert, key, Some(4_096)).await;
-    wait_peered(&a, fake.id).await;
+    let (a, primary, authority) = counting::start_with(&env, options, Some(settings)).await;
     let (alice_id, erin_id) = (env.org.identity(), env.org.identity());
     let erin_spare = env.org.device_of(erin_id.principal);
     let dave = f_org.identity();
     let mut alice = Client::connect(a.addr, &env.ca, &alice_id).await;
     let space = create_space(&mut alice).await;
+    let head = authority.head(Scope::Space(space)).await.unwrap();
+    assert!(head.position > 0, "the space has a journal to copy");
+    let offer = witnessed(&[head], &log_key(7));
+    std::fs::write(&heads, rtk_codec::to_vec(&offer).unwrap()).unwrap();
+    let mut fake = FakePeer::connect(&site, &ca, &cert, key, Some(4_096)).await;
+    wait_peered(&a, fake.id).await;
+    while !matches!(
+        fake.recv(WAIT).await.expect("the offer of the copy"),
+        PeerMessage::JournalHeads(_)
+    ) {}
     let added = add_members(&mut alice, space, 0, &[&dave]).await;
     // More than the buffers of the connection take, and less than the lane does.
     const FLOOD: usize = 200;
@@ -5539,6 +5561,12 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
         open_or_refusal(&erin.call(&revoke_device(&erin_id, &erin_spare)).await).unwrap();
     assert!(!revoked.deduplicated);
 
+    let next = PeerMessage::JournalNext {
+        evidence: false,
+        after: rtk_proto::JournalHead::genesis(head.scope),
+    };
+    fake.send(&next).await;
+
     // The peer reads again, and takes what was on the wire before the confirmation.
     let is_end = |frame: &Frame| {
         frame
@@ -5554,6 +5582,7 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
                 assert!(!is_end(&frame), "the end of a secret passed the revocation");
                 taken += 1;
             }
+            Some(PeerMessage::JournalPart { .. }) => panic!("a copy passed the revocation"),
             Some(PeerMessage::Authority { .. }) => panic!("the read of the index is held"),
             Some(_) => {}
             None => break,
@@ -5563,7 +5592,8 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
     drop(held);
     let mut revocation = false;
     let mut secret = false;
-    while !revocation || !secret || taken < FLOOD {
+    let mut copy = false;
+    while !revocation || !secret || !copy || taken < FLOOD {
         match fake.recv(WAIT).await {
             Some(PeerMessage::Authority { event, .. }) => {
                 assert!(matches!(
@@ -5583,9 +5613,13 @@ async fn a_confirmed_revocation_that_is_not_queued_yet_holds_the_other_traffic_b
                     taken += 1;
                 }
             }
+            Some(PeerMessage::JournalPart { .. }) => {
+                assert!(revocation, "the revocation goes first");
+                copy = true;
+            }
             Some(_) => {}
             None => {
-                panic!("the link went quiet: {taken} deliveries, the end of the secret {secret}")
+                panic!("quiet: {taken} deliveries, end of the secret {secret}, copy {copy}")
             }
         }
     }

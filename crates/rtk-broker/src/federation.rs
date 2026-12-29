@@ -2285,7 +2285,8 @@ where
     });
     let budget = Arc::new(Semaphore::new(IN_FLIGHT + AGREEMENT));
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
-    // The next message of the lower lanes. A confirmed revocation may still be on its way to its lane.
+    // The next message of the lower lanes, or of the journal mirror (then true). A confirmed revocation
+    // may still be on its way to its lane. Neither its confirmation nor its reader waits for the mirror.
     let mut held = None;
     let mut last_heard = tokio::time::Instant::now();
     loop {
@@ -2300,7 +2301,8 @@ where
                 let message = match priority_rx.try_recv() {
                     Ok(ahead) => ahead,
                     Err(_) => {
-                        let Some(message) = held.take() else { continue };
+                        let Some((message, copy)) = held.take() else { continue };
+                        if copy && federation.require_trust(peer).is_err() { break }
                         // Cursor recovery uses solicited responses. No live content may leave a
                         // fail-closed sequencer or forwarding broker, even if it was already queued.
                         if matches!(message, PeerMessage::Deliver { .. })
@@ -2315,8 +2317,8 @@ where
             }
             // A full end queue can stall its own delivery pumps, but never
             // consumes the last slot needed by an authority event (§18.6).
-            Some(message) = ends_rx.recv(), if held.is_none() => held = Some(message),
-            Some(message) = normal_rx.recv(), if held.is_none() => held = Some(message),
+            Some(message) = ends_rx.recv(), if held.is_none() => held = Some((message, false)),
+            Some(message) = normal_rx.recv(), if held.is_none() => held = Some((message, false)),
             message = wire.recv() => {
                 let Some((message, size)) = message else { break };
                 if federation.require_trust(peer).is_err() { break; }
@@ -2365,12 +2367,7 @@ where
                     break;
                 }
             }
-            Some(message) = mirrored.recv() => {
-                if federation.require_trust(peer).is_err()
-                    || !send_or_reset(&mut wire, &message, &reset).await {
-                    break;
-                }
-            }
+            Some(message) = mirrored.recv(), if held.is_none() => held = Some((message, true)),
             _ = heartbeat.tick() => {
                 if federation.require_trust(peer).is_err() || last_heard.elapsed() > HEARTBEAT * 4
                     || !send_or_reset(&mut wire, &PeerMessage::Ping, &reset).await
