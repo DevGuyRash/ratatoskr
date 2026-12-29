@@ -147,8 +147,8 @@ async fn large_space(world: &World) -> (SpaceId, Vec<Member>, Vec<BrokerClient>)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
-    use rtk_types::{DurationMs, HasOutcome, Outcome, RetentionClass};
+async fn stored_cards_outlive_the_message_ceiling() {
+    use rtk_types::{DurationMs, RetentionClass};
     let clock = std::sync::Arc::new(common::OffClock::default());
     let pki = broker_pki_at(clock.clone());
     let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
@@ -194,24 +194,11 @@ async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
         rtk_sdk::JoinDecision::Offer(offer) => *offer,
         _ => common::accept_from_airlock(&carol, space).await,
     };
-    let first = format!("introductions.before_expiry.{space}.0");
-    let retry = format!("introductions.before_expiry.{space}.1");
-    let prepare = || {
-        alice
-            .endpoint
-            .prepare_introductions(&world.client, None, space, carol.principal)
-    };
-    for point in [&first, &retry] {
-        rtk_env::failpoints::set(point, rtk_env::failpoints::Action::Error);
-    }
-    let result = prepare().await;
-    assert!(prepare().await.is_err());
-    rtk_env::failpoints::remove(&retry);
-    let error = result.unwrap_err();
-    assert_eq!(error.outcome(), Outcome::TargetUnavailable);
-    assert!(error.to_string().contains("cards"));
-    prepare().await.unwrap();
-    rtk_env::failpoints::remove(&first);
+    alice
+        .endpoint
+        .prepare_introductions(&world.client, None, space, carol.principal)
+        .await
+        .unwrap();
     let pending = alice.endpoint.admit(offer).await.unwrap();
     world
         .client
@@ -220,19 +207,18 @@ async fn stored_cards_need_a_confirmed_end_and_outlive_the_message_ceiling() {
         .unwrap();
     let welcome = alice.endpoint.welcome(pending).await.unwrap();
     assert!(welcome.stored.is_some());
-    let files = world._dir.path().join("state/blobs");
-    let count = || {
-        std::fs::read_dir(&files)
-            .unwrap()
-            .map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap().count())
-            .sum::<usize>()
-    };
+    let files = world
+        ._dir
+        .path()
+        .join("state/blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()));
+    let count = || std::fs::read_dir(&files).unwrap().count();
     alice
         .endpoint
         .drive_pending_joins(&world.client)
         .await
         .unwrap();
-    assert_eq!(count(), 3);
+    assert_eq!(count(), 1);
     world.client.stop().await.unwrap();
     world.alice.reopen(&world.pki).await;
     clock.advance(DurationMs::from_hours(2));

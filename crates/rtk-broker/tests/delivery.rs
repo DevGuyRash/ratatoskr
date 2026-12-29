@@ -2437,12 +2437,7 @@ async fn attachments(env: Env) {
         blobs.push(blob);
     }
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
-    let ends = |blob, until| rtk_broker::blob::BlobExpire {
-        introduction: false,
-        space,
-        blob,
-        until,
-    };
+    let ends = |blob, until| rtk_broker::blob::BlobExpire { space, blob, until };
     let soon = ends(blobs[0], now.saturating_add(DurationMs::from_secs(1)));
     let foreign = https
         .frames(vec![rtk_proto::Frame::wrap(2, &soon).unwrap()])
@@ -4604,13 +4599,8 @@ async fn upload_timed(
 ) -> [u8; 32] {
     let blob = upload_file(a, space).await;
     open_or_refusal::<Accepted>(
-        &a.call(&rtk_broker::blob::BlobExpire {
-            introduction: false,
-            space,
-            blob,
-            until,
-        })
-        .await,
+        &a.call(&rtk_broker::blob::BlobExpire { space, blob, until })
+            .await,
     )
     .unwrap();
 
@@ -4737,7 +4727,6 @@ async fn kept_uses(env: Env) {
     .await;
     open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     let expire = BlobExpire {
-        introduction: false,
         space,
         blob,
         until: clock.now().saturating_add(DurationMs::from_secs(5)),
@@ -4936,7 +4925,6 @@ async fn upload_floor(env: Env) {
         Outcome::BurnConflictsRetentionFloor
     );
     let expire = rtk_broker::blob::BlobExpire {
-        introduction: false,
         space,
         blob,
         until: clock.now(),
@@ -5232,16 +5220,21 @@ async fn unbound_sweep(env: Env, timer: DurationMs, floor: DurationMs) {
         .await,
     )
     .unwrap();
-    open_or_refusal::<Accepted>(
-        &a.call(&rtk_broker::blob::BlobExpire {
-            space,
-            blob,
-            until: clock.now().saturating_add(timer),
-            introduction,
-        })
-        .await,
-    )
-    .unwrap();
+    let shorten = rtk_broker::blob::BlobExpire {
+        space,
+        blob,
+        until: clock.now().saturating_add(timer),
+    };
+    let reply = a.call(&shorten).await;
+    if introduction {
+        assert_eq!(
+            refused(&reply),
+            Outcome::PolicyDenied,
+            "fixed at the first byte"
+        );
+    } else {
+        open_or_refusal::<Accepted>(&reply).unwrap();
+    }
     if introduction {
         let mut send = message(
             &owner,
@@ -5727,7 +5720,6 @@ async fn restore_gap(env: Env, shown: bool, hold: bool) {
                 space,
                 blob,
                 until: clock.now().saturating_add(floor),
-                introduction: true
             })
             .await
         ),

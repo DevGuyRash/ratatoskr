@@ -95,12 +95,9 @@ pub struct BlobDelete {
     pub blob: BlobName,
 }
 
-/// Delete a blob of this device at `until`, whatever becomes of the device.
+/// End an unsent draft of this device at `until`, whatever becomes of the device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobExpire {
-    /// Reserved for a newcomer’s cards, which have no message.
-    #[serde(default)]
-    pub introduction: bool,
     /// The space.
     pub space: SpaceId,
     /// The blob.
@@ -291,8 +288,7 @@ pub(crate) fn floors_key() -> rtk_proto::DedupKey {
     state_key("timed-blob-floors", b"")
 }
 
-// The marker and timer are published by one rename. Older eight-byte
-// records are ordinary timers and never grant access to other members.
+/// When the uploader ends it, and whether it is a card package, whose end was fixed at its first byte.
 async fn deadline(dir: &Path) -> BrokerResult<(Option<Timestamp>, bool)> {
     if let Some(cards) = read_optional(&dir.join(CARDS)).await? {
         return Ok((Some(decode::<CardPackage>(&cards)?.until), true));
@@ -300,16 +296,13 @@ async fn deadline(dir: &Path) -> BrokerResult<(Option<Timestamp>, bool)> {
     let Some(bytes) = read_optional(&dir.join(UNTIL)).await? else {
         return Ok((None, false));
     };
-    let (timer, introduction) = match bytes.as_slice() {
-        [1, timer @ ..] if timer.len() == 8 => (timer, true),
-        ordinary => (ordinary, false),
-    };
-    let value = timer
+    let value = bytes
+        .as_slice()
         .try_into()
         .map_err(|_| BrokerError::Failed("invalid blob deadline"))?;
     Ok((
         Some(Timestamp::from_millis(u64::from_be_bytes(value))),
-        introduction,
+        false,
     ))
 }
 
@@ -850,23 +843,17 @@ impl BlobStore {
             .await?
             .is_some()
             || !listed(tx, &expire.blob).await?
-            || introduction != expire.introduction
-            || (introduction && previous != Some(expire.until))
+            || introduction
         {
             return Err(BrokerError::refused(Outcome::PolicyDenied));
         }
         if previous.is_some_and(|until| until <= expire.until) {
             return Ok(());
         }
-        let mut until = Vec::with_capacity(9);
-        if expire.introduction {
-            until.push(1);
-        }
-        until.extend_from_slice(&expire.until.as_millis().to_be_bytes());
         if !upload_open(&blob, now).await? {
             return Err(BrokerError::refused(Outcome::TargetBurned));
         }
-        write_atomic(&blob.join(UNTIL), &until).await
+        write_atomic(&blob.join(UNTIL), &expire.until.as_millis().to_be_bytes()).await
     }
 
     /// Delete the blobs that have ended, in every space.

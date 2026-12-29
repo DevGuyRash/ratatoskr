@@ -1085,7 +1085,6 @@ where
     world.clock.advance(DurationMs::from_millis(1));
     let delete = rtk_broker::blob::BlobDelete { space, blob };
     let expire = rtk_broker::blob::BlobExpire {
-        introduction: false,
         space,
         blob,
         until: world.clock.now(),

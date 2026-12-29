@@ -18,8 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::ProtoError;
 use crate::sign::{Signed, Statement, classes, tagged_digest};
 
-/// §9.4 disclosure format and commitment domain for timed attachments.
-/// Version one used the untagged header and disclosed the actual timed keys.
+/// §9.4 disclosure format, and the commitment domain of a message with files.
 pub const FRANKING_VERSION: &str = "rtk.franking/2";
 
 /// A header with its sender device's signature.
@@ -135,8 +134,8 @@ impl PublicHeader {
     /// `content_commitment` itself (§9.4), so the commitment is not circular.
     pub fn commitment_input(&self) -> Result<Vec<u8>, ProtoError> {
         let header = HeaderForCommitment::of(self);
-        // Bind the interpretation of the 32-byte key slots into the signed
-        // commitment. The input for messages without timed files is unchanged.
+        // A report discloses the file keys, so the signed commitment names the format it is
+        // disclosed in. The input for messages without files is unchanged.
         if self.file_commitment.is_some() {
             Ok(rtk_codec::to_vec(&(FRANKING_VERSION, header))?)
         } else {

@@ -50,7 +50,6 @@ const KEPT: DurationMs = DurationMs::from_days(28);
 const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// The cards left at the broker for the newcomers of a space.
 const SNAPSHOT: &str = "introduction-card-snapshot";
-const UNCONFIRMED: &str = "unconfirmed-introductions";
 const STORED: &str = "stored-introductions";
 /// The members a Welcome introduces, by its commit.
 const FOR_WELCOME: &str = "welcome-introductions";
@@ -749,38 +748,6 @@ impl Endpoint {
             hash: blob.sealed.ciphertext_hash,
             size: blob.size,
         };
-        let expiry = rtk_broker::blob::BlobExpire {
-            introduction: true,
-            space,
-            blob: place.hash,
-            until,
-        };
-        let mut confirmed = false;
-        for attempt in 0..2 {
-            if rtk_env::failpoint!(&format!("introductions.before_expiry.{space}.{attempt}"))
-                .is_ok()
-                && client
-                    .request::<_, rtk_broker::wire::Accepted>(&expiry, WAIT)
-                    .await
-                    .is_ok()
-            {
-                confirmed = true;
-                break;
-            }
-        }
-        if !confirmed || until < self.now().saturating_add(EXCHANGE) {
-            // Never put an unconfirmed reference in a Welcome.
-            // Record cleanup even when the broker is unavailable or
-            // a hold prevents deletion. Never cache the unused key.
-            let hash = place.hash;
-            self.run(move |ctx| ctx.tx.put(UNCONFIRMED, &hash, &space))
-                .await?;
-            return if cards.len() <= MAX_WELCOME {
-                Ok(())
-            } else {
-                Err(SdkError::CardsPending)
-            };
-        }
         self.run(move |ctx| {
             ctx.tx
                 .put(SNAPSHOT, &place.hash, serde_bytes::Bytes::new(&cards))?;
@@ -816,16 +783,7 @@ impl Endpoint {
                             key.get(..16).unwrap_or_default(),
                             "stored introductions key",
                         )?);
-                        due.push((Some(key), space, hash));
-                    }
-                }
-                for (key, space) in ctx.tx.scan::<SpaceId>(UNCONFIRMED, &[])? {
-                    if crate::attachment::deletion_due(ctx, &key)? {
-                        due.push((
-                            None,
-                            space,
-                            crate::store::exact(&key, "unconfirmed introductions")?,
-                        ));
+                        due.push((key, space, hash));
                     }
                 }
                 Ok(due)
@@ -847,9 +805,6 @@ impl Endpoint {
             }
             self.run(move |ctx| {
                 crate::attachment::clear_deletion_retry(ctx, &hash)?;
-                let Some(key) = key else {
-                    return ctx.tx.delete(UNCONFIRMED, &hash);
-                };
                 ctx.tx.delete(SNAPSHOT, &hash)?;
                 if ctx
                     .tx
