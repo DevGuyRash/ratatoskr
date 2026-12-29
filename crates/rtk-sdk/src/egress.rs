@@ -541,10 +541,10 @@ pub(crate) fn check_join_declaration(
     certificate: &rtk_proto::DeviceCertificate,
     space: SpaceId,
     policy: &crate::SpacePolicy,
+    label: rtk_types::ConfidentialityLabel,
     now: rtk_types::Timestamp,
 ) -> Result<()> {
-    let host_confidential =
-        policy.policy.min_label == rtk_types::ConfidentialityLabel::HostConfidential;
+    let host_confidential = label == rtk_types::ConfidentialityLabel::HostConfidential;
     let Some(declaration) = declaration else {
         // A service that somebody operates and that declares no operator and infrastructure
         // counts as host-operated (§3.4 path 4).
@@ -599,8 +599,9 @@ pub(crate) fn check_host_operated(
     declaration: Option<&Signed<EgressDeclaration>>,
     space: SpaceId,
     policy: &crate::SpacePolicy,
+    label: rtk_types::ConfidentialityLabel,
 ) -> Result<()> {
-    if policy.policy.min_label != rtk_types::ConfidentialityLabel::HostConfidential {
+    if label != rtk_types::ConfidentialityLabel::HostConfidential {
         return Ok(());
     }
     let host = crate::label_state::host_parties(ctx, space, policy)?;

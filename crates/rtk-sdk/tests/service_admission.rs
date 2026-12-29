@@ -400,15 +400,20 @@ async fn withdrawal_stops_a_queued_derivative_grant_on_reconnect() {
 
 /// PRD §3.4 path 3 (b): endpoints refuse a device whose code the host serves, whoever invites it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "open: the admitting endpoint judges such a space as an ordinary sealed one"]
 async fn a_host_confidential_space_refuses_a_device_whose_code_the_host_serves() {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
     let alice = Member::enroll(&pki, 12_511, PrincipalKind::Human).await;
+    let native = Member::enroll(&pki, 12_513, PrincipalKind::Human).await;
+    common::introduce(&alice, &native).await;
     let serves = &pki.host_serves_code;
     serves.store(true, std::sync::atomic::Ordering::Relaxed);
     let browser = Member::enroll(&pki, 12_512, PrincipalKind::Human).await;
     common::introduce(&alice, &browser).await;
+    assert_eq!(
+        browser.facts.chain[0].certificate.statement.client_class,
+        rtk_types::ClientClass::HostTrusting
+    );
     let client = BrokerClient::start(alice.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
     let template = pki.template(SpaceTemplate::Team);
@@ -427,5 +432,52 @@ async fn a_host_confidential_space_refuses_a_device_whose_code_the_host_serves()
         admitted.map(|_| ()).map_err(|error| error.outcome()),
         Err(Outcome::NotAdmitted)
     );
+    // The signed minimum is only Sealed. Earn the stronger label after
+    // the invitation, then check the live decision before the Add.
+    let template = pki.template(SpaceTemplate::Paste);
+    assert_eq!(
+        template.policy.min_label,
+        rtk_types::ConfidentialityLabel::Sealed
+    );
+    let other = alice
+        .endpoint
+        .create_space(template, SpaceKind::Group)
+        .await
+        .unwrap();
+    let pending = self::offer(&alice, &browser, other).await.unwrap();
+    alice
+        .endpoint
+        .verify_client_release(
+            common::release::trust(),
+            common::release::update(1, pki.now(), &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    alice
+        .endpoint
+        .apply_kt_checkpoint(browser.facts.kt[0].checkpoint.clone(), Vec::new())
+        .await
+        .unwrap();
+    let before = alice.endpoint.space_info(other).await.unwrap();
+    assert_eq!(
+        before.label,
+        rtk_types::ConfidentialityLabel::HostConfidential
+    );
+    assert_eq!(
+        alice
+            .endpoint
+            .admit(pending)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.outcome()),
+        Err(Outcome::NotAdmitted)
+    );
+    let after = alice.endpoint.space_info(other).await.unwrap();
+    assert_eq!(after.devices, before.devices);
+    assert_eq!(after.epoch, before.epoch);
+    assert_eq!(after.label, before.label);
+    let native_offer = self::offer(&alice, &native, other).await.unwrap();
+    alice.endpoint.admit(native_offer).await.unwrap();
     client.close().await;
 }
