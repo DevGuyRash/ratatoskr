@@ -9301,13 +9301,13 @@ async fn send_branch(
     t: &Team,
     (author, client): (&Member, &BrokerClient),
     manifest: rtk_proto::ConsentManifest,
-) {
+) -> Result<Seq, SdkError> {
     let signed = Signed::sign(manifest, &device_key(author)).unwrap();
     let body = rtk_codec::to_vec(&signed).unwrap();
     let id = t
         .send_raw(author, "rtk-sdk.derivative-narrowing", body)
         .await;
-    client.wait_accepted(id, WAIT).await.unwrap();
+    client.wait_accepted(id, WAIT).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9359,7 +9359,7 @@ async fn concurrent_thread_restrictions_survive_admission_in_either_order() {
             branches.reverse();
         }
         for (author, manifest) in branches {
-            send_branch(&t, author, manifest).await;
+            send_branch(&t, author, manifest).await.unwrap();
         }
         t.caught_up(&[&t.alice, &t.bob, &phone]).await;
         let (carol, c) = carol_of(&t, seed + 3).await;
@@ -9397,10 +9397,12 @@ async fn an_unreconciled_device_branch_holds_copies_even_without_a_gap() {
         .await
         .unwrap()
         .main_thread;
-    for n in [3, 4] {
-        let rules = branch_rules(&t, &[rtk_types::ThreadId::from_bytes([n; 16])]).await;
-        send_branch(&t, bob, rules).await;
-    }
+    let threads = [3, 4].map(|n| rtk_types::ThreadId::from_bytes([n; 16]));
+    let first = branch_rules(&t, &threads[..1]).await;
+    send_branch(&t, bob, first).await.unwrap();
+    let second = branch_rules(&t, &threads[1..]).await;
+    // Check the reader even when the sender reports a refusal at this position.
+    let sent = send_branch(&t, bob, second).await;
     t.caught_up(&[&t.alice]).await;
     let (carol, c) = carol_of(&t, 14_173).await;
     t.admit(&carol).await;
@@ -9414,6 +9416,15 @@ async fn an_unreconciled_device_branch_holds_copies_even_without_a_gap() {
             quotes(&t, member, said).await,
             Err(Outcome::PolicyInputStale)
         );
+    }
+    sent.unwrap();
+    let mut successor = branch_rules(&t, &threads).await;
+    successor.base_version = Some(successor.version);
+    successor.version += 1;
+    send_branch(&t, bob, successor).await.unwrap();
+    t.caught_up(&[&t.alice, &carol]).await;
+    for member in [&t.alice, &carol] {
+        assert_eq!(quotes(&t, member, said).await, Ok(()));
     }
     t.close(vec![c]).await;
 }
@@ -9492,7 +9503,7 @@ async fn a_full_page_of_departed_authors_delays_only_copies() {
         t.confirmed(&author).await;
         let mut rules = branch_rules(&t, &thread_ids(80)).await;
         rules.principal = author.principal;
-        send_branch(&t, (&author, &client), rules).await;
+        send_branch(&t, (&author, &client), rules).await.unwrap();
         t.caught_up(&[&t.alice, &t.bob]).await;
         let removal = t
             .alice
