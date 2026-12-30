@@ -394,6 +394,8 @@ impl LinkInvitation {
 /// The new device's answer to a [`LinkInvitation`], signed by its locally generated key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkOffer {
+    /// Provenance of the code making the offer (§3.4), covered by both signatures.
+    pub client_class: rtk_types::ClientClass,
     /// The invitation's digest.
     pub invitation: [u8; 32],
     /// The new device.
@@ -422,7 +424,12 @@ pub fn link_comparison(invitation: &LinkInvitation, offer: &LinkOffer) -> String
 
 /// The transcript a link ceremony's [`DeviceLinkRequest`] carries.
 pub fn link_transcript(invitation: &LinkInvitation, offer: &LinkOffer) -> Vec<u8> {
-    [invitation.nonce.as_slice(), &offer.nonce].concat()
+    [
+        invitation.nonce.as_slice(),
+        &offer.nonce,
+        offer.client_class.as_str().as_bytes(),
+    ]
+    .concat()
 }
 
 /// A verified link offer: the invitation it answers, still unexpired, and its proof of
@@ -1231,6 +1238,7 @@ impl DeviceProof {
                     expires: evidence.expires,
                 };
                 let offer = LinkOffer {
+                    client_class: cert.client_class,
                     invitation: invitation.digest()?,
                     device: cert.device,
                     device_key: cert.device_key,

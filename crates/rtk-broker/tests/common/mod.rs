@@ -1690,6 +1690,10 @@ impl Client {
             )
             .unwrap();
         if let Binding::Browser(origin) = binding {
+            upgrade.headers_mut().insert(
+                "sec-websocket-protocol",
+                http::HeaderValue::from_static("rtk.host-trusting.v1"),
+            );
             upgrade
                 .headers_mut()
                 .insert("origin", http::HeaderValue::from_static(origin));
@@ -2890,6 +2894,7 @@ impl Https {
         let mut all = headers.to_vec();
         if let Some(origin) = self.origin {
             all.push(("origin", origin.to_owned()));
+            all.push(("rtk-browser-notice", "host-trusting".to_owned()));
         }
         all
     }

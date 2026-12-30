@@ -85,8 +85,14 @@ impl IdentityDecision {
     pub(crate) fn render(&self, owner: PrincipalId) -> Result<String> {
         Ok(match self {
             Self::LinkDevice { invitation, offer } => format!(
-                "Admit device {} to principal {owner}, approved by device {}. The new device shows the code {}; confirm only if it is exactly the code shown here. The device is announced in every space the principal belongs to, with the device that approved it, and recorded in key transparency.\n",
+                "Admit device {} ({}) to principal {owner}, approved by device {}. The new device shows the code {}; confirm only if it is exactly the code shown here. The device is announced in every space the principal belongs to, with the device that approved it, and recorded in key transparency.\n",
                 offer.statement.device,
+                match offer.statement.client_class {
+                    rtk_types::ClientClass::Native =>
+                        "native, confirm only for an installed client",
+                    rtk_types::ClientClass::HostTrusting =>
+                        "host-trusting browser, its host can read sealed content",
+                },
                 invitation.approving_device,
                 rtk_identity::link_comparison(invitation, &offer.statement),
             ),

@@ -457,6 +457,20 @@ async fn channel_bindings(env: Env) {
     send_text(&mut browser, space, 0, b"from a browser").await;
     browser.close().await;
 
+    let first = Https::new(broker.addr, &env.ca)
+        .request(
+            "POST",
+            "/v1/session/hello",
+            Vec::new(),
+            &[("origin", "https://app.example".into())],
+        )
+        .await;
+    assert_eq!(first.status, 428);
+    assert!(
+        String::from_utf8(first.body)
+            .unwrap()
+            .contains("sealed content")
+    );
     let other_page = env.org.browser();
     let mut https = Https::new(broker.addr, &env.ca).browser("https://app.example");
     https.establish(&other_page).await.unwrap();

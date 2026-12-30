@@ -684,3 +684,7 @@ These can fail on a busy computer without a fault in the program. Look at them b
 - Disambiguate local guest links when a listed partner advertises the local address. Keep the creator and server checks when resolving the conflict.
 - Make replacement of an installed peer atomic across its connection files. After an interrupted replacement, repeat `server peer add` before restarting.
 - Allow a pending guest redemption to resume after verified replacement of the partner address or key. Today it ends and the reservation can remain taken for up to 24 hours.
+
+### Browser display contract (§3.4)
+
+The graphical client lives in a separate project. It must display the trust notice and the code origin on screen before first sealed I/O. The local operations API returns HTTP 428 with the notice, origin and acknowledgement value. After display, send that value in `RTK-Browser-Notice` on operations. For the broker, obtain the 428 notice from session hello, show it with the serving origin and use `RTK-Browser-Notice: host-trusting` during HTTPS session establishment or the `rtk.host-trusting.v1` WebSocket subprotocol. This contract cannot make hostile scripts display anything. Only a verified local installation qualifies as local on the daemon route. Other origins use the host-trusting class. Use the compared offer and install flow for these devices. Other enrollment ceremonies through a hosted page return `policy-denied`.
