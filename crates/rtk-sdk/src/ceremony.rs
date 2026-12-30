@@ -75,13 +75,19 @@ pub enum TypedDecision {
     AcknowledgeContradiction(ContradictionDecision),
     Reinitialize(crate::ReinitializationDecision),
     /// Appoint a fresh destination. Each member still has to join separately.
-    FreshAppointment(rtk_broker::succession::fresh::Plan),
+    FreshAppointment(
+        rtk_broker::succession::fresh::Plan,
+        Option<rtk_broker::blob::FileRecovery>,
+    ),
     FreshMembership(rtk_broker::succession::fresh::Plan, u64),
     /// CER-7c. Appoint a replacement at the verified tip (§18.4).
     Succession {
         previous: rtk_proto::BrokerId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inspected_at: Option<Timestamp>,
+        /// What the inspection said about the files of earlier messages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<rtk_broker::blob::FileRecovery>,
         rule: String,
         statement: rtk_delivery::SuccessionStatement,
     },
@@ -185,7 +191,7 @@ impl TypedDecision {
             TypedDecision::AcknowledgeContradiction(_)
             | TypedDecision::Reinitialize(_)
             | TypedDecision::FreshMembership(..)
-            | TypedDecision::FreshAppointment(_)
+            | TypedDecision::FreshAppointment(..)
             | TypedDecision::Succession { .. } => CeremonyClass::AcknowledgeContradiction,
             TypedDecision::AcknowledgeEvidenceGap(_) | TypedDecision::ReconcileEvidenceGap(_) => {
                 CeremonyClass::AcknowledgeEvidenceGap
@@ -646,7 +652,7 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 intro.sender, intro.space
             ));
         }
-        TypedDecision::FreshAppointment(plan) | TypedDecision::FreshMembership(plan, _) => {
+        TypedDecision::FreshAppointment(plan, _) | TypedDecision::FreshMembership(plan, _) => {
             let at = plan.statement.anchor.seq.0;
             let members = plan
                 .members
@@ -700,21 +706,27 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 text.push_str(&format!("The eligible voters are {eligible}. Appointment requires {needed} votes. Your agreement is separate from a vote. "));
                 text.push_str("Join with exactly these people at this checkpoint? Your approval lasts one hour. Old links and drop boxes do not move. Each item in the archive keeps its original access rules and burn duties.\n");
             } else {
+                if let TypedDecision::FreshAppointment(_, files) = decision {
+                    text.push_str(&crate::succession::files_ahead(files.as_ref()));
+                    text.push(' ');
+                }
                 text.push_str(&binding_vote(&plan.statement));
             }
         }
         TypedDecision::Succession {
             previous,
             inspected_at,
+            files,
             rule,
             statement,
         } => {
+            let files = crate::succession::files_ahead(files.as_ref());
             let inspected = match inspected_at {
                 Some(at) => format!("At {} the replacement reported checking the full sequence, both journals and the signed audit record. That inspection expires after five minutes. Installation checks the stores again.", at.rfc3339()),
                 None => "This proposal covers the ordering checkpoint only. No signed inspection of the journals or audit records was supplied.".into(),
             };
             text.push_str(&format!(
-                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). No positions are being discarded. The replacement takes over the files of these messages. If the old server's key or a file is gone by then, it withholds the files concerned and reports how many. {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. {}",
+                "Appoint broker {} to sequence space {} in place of broker {} at generation {}.\nThis device checked every position it received through {} (checkpoint {}). No positions are being discarded. The replacement takes over the files of these messages. {files} {inspected} {rule} Once installed, the old server can never take this space back. If you enabled push, this device will register its token with the replacement. {}",
                 hex(statement.new_broker.as_bytes()), statement.space, hex(previous.as_bytes()),
                 statement.generation.0, statement.anchor.seq.0, hex(&statement.anchor.hash), binding_vote(statement),
             ));

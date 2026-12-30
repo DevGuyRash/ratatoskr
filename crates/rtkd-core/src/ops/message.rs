@@ -1123,9 +1123,14 @@ pub(super) async fn queued_changes(
     match result {
         Ok(id) => {
             changes.send_modify(|value| *value = value.wrapping_add(1));
-            if let rtk_sdk::OutboxStatus::Held(outcome) =
-                endpoint.outbox_status(id).await.map_err(domain)?
-            {
+            let status = endpoint.outbox_status(id).await.map_err(domain)?;
+            if let rtk_sdk::OutboxStatus::Failed(outcome) = &status {
+                let refusal = endpoint.send_refusal(id, outcome.clone()).await;
+                if refusal.explanation().is_some() {
+                    return Err(domain(refusal));
+                }
+            }
+            if let rtk_sdk::OutboxStatus::Held(outcome) = status {
                 return crate::api::reported(
                     operation,
                     outcome,

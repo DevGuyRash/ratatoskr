@@ -136,7 +136,7 @@ async fn status(
         .map(|lost| rtk_api::dto::LostFilesView {
             withheld: lost.withheld,
             missing: lost.missing,
-            guidance: "The new server could not take over some files of earlier messages. The messages and all other files stay readable. The server cannot tell which files these are. Where a file does not open, ask whoever shared it to share it again. A copy already saved on a device stays there.".into(),
+            guidance: "Some files of earlier messages were lost when the server changed or since then. The messages and all other files stay readable. The server cannot tell which files these are. Where a file does not open, ask whoever shared it to share it again. A copy already saved on a device stays there.".into(),
         });
     let nothing_known = format!("{} {SPACE_LOST}", super::ONLY_THE_SERVER_SAYS);
     Ok(SpaceRecoveryView {
@@ -853,7 +853,7 @@ pub(super) async fn confirm(
         TypedDecision::AcknowledgeEvidenceGap(decision) => Some(decision.space),
         TypedDecision::AcknowledgeRegression(decision) => decision.space,
         TypedDecision::Reinitialize(decision) => Some(decision.plan.source),
-        TypedDecision::FreshAppointment(plan) | TypedDecision::FreshMembership(plan, _) => {
+        TypedDecision::FreshAppointment(plan, _) | TypedDecision::FreshMembership(plan, _) => {
             if matches!(&decision, TypedDecision::FreshMembership(..)) {
                 endpoint
                     .confirm_membership(proposal.id, confirmation.clone())
@@ -1343,14 +1343,15 @@ async fn succession(
                         .check_succession_votes(offer.statement.proposal, votes.clone())
                         .await
                         .is_ok();
+                    let files = rtk_sdk::files_ahead(offer.statement.files.as_ref());
                     view.reason = if view.can_take_over {
                         format!(
-                            "The required voters approved the complete history through {}. The operator must recheck the live stores at installation.",
+                            "The required voters approved the complete history through {}. {files} The operator must recheck the live stores at installation.",
                             statement.anchor.seq.0
                         )
                     } else {
                         format!(
-                            "History agrees through {}. {rule} Ask each required voter for their own vote.",
+                            "History agrees through {}. {files} {rule} Ask each required voter for their own vote.",
                             statement.anchor.seq.0
                         )
                     };

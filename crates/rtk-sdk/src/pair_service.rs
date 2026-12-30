@@ -322,6 +322,7 @@ impl Endpoint {
                         .map(|m| m.installed),
                     plan,
                     statement,
+                    files: offer.statement.files,
                 },
                 ctx.inner.keys().signing(),
             )?;
@@ -399,6 +400,7 @@ impl Endpoint {
             let typed = TypedDecision::Succession {
                 previous: BrokerId::from_key(&proof.statement.previous),
                 inspected_at: Some(at),
+                files: proof.statement.files,
                 rule: format!("{} You are the represented person outside the group. The counterpart and bridge signed this checkpoint. You have no message history and will not join. {}",
                     pin.pair.bridged_label(proof.statement.plan.pair.as_ref().ok_or(Outcome::PolicyDenied)?.bridge)?
                         .ok_or(Outcome::PolicyDenied)?.1, proof.statement.plan.rule()),

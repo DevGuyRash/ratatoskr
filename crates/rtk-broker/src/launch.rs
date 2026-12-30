@@ -985,6 +985,7 @@ where
                 &keys,
                 SystemClock.now(),
                 &mut audit,
+                &files,
                 submitted.as_deref().map(|a| &a.certificate),
             )
             .await?;

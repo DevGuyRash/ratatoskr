@@ -64,6 +64,18 @@ pub async fn approve(
         words.contains("No positions are being discarded."),
         "{words}"
     );
+    let files = format!(
+        "will not open after the move: {}.",
+        offer["files"]["withheld"]
+    );
+    let told = [words, candidate["reason"].as_str().unwrap()];
+    for text in told {
+        assert_eq!(
+            text.contains(&files),
+            offer["files"]["withheld"] != 0,
+            "{text}"
+        );
+    }
     assert!(words.contains("both journals"));
     assert!(words.contains("expires after five minutes"));
     assert!(words.contains("can never take this space back"));

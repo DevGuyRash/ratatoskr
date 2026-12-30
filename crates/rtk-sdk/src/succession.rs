@@ -507,6 +507,7 @@ impl Endpoint {
             let typed = TypedDecision::Succession {
                 previous: proposal.previous,
                 inspected_at,
+                files: report.as_ref().and_then(|r| r.statement.files),
                 rule: plan.rule(),
                 statement: statement.clone(),
             };
@@ -667,8 +668,25 @@ pub(crate) fn frozen(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
 
 const LOST: &str = "succession-lost-files";
 
+/// What a voter should know about the files before the move (§18.4), from the operator's signed
+/// inspection. Counts only: the server cannot say which files these are.
+pub fn files_ahead(report: Option<&rtk_broker::blob::FileRecovery>) -> String {
+    let what_then = "The messages stay readable. Whoever shared such a file can share it again.";
+    match report {
+        None => format!("Nobody checked the files of earlier messages. Any whose content or record is gone will not open after the move. {what_then}"),
+        Some(report) if report.withheld == 0 => {
+            "The replacement can take over every file it found there. If one is lost before the move, it will not open and the replacement reports it.".into()
+        }
+        Some(report) => format!(
+            "Files of earlier messages that will not open after the move: {}. Files whose content is missing or damaged: {}. The replacement cannot tell which files these are. {what_then}",
+            report.withheld, report.missing
+        ),
+    }
+}
+
 impl Endpoint {
-    /// Keep what the appointed server reported for the space that holds the files.
+    /// Keep what the appointed server reported. A group opened afresh and the archive it goes on
+    /// from have one report between them.
     pub(crate) async fn note_lost_files(
         &self,
         space: SpaceId,
@@ -679,10 +697,14 @@ impl Endpoint {
                 .0
                 .archive
                 .map_or(space, |(source, _)| source);
-            if lost == Default::default() {
-                return ctx.tx.delete(LOST, holder.as_bytes());
+            for kept in [space, holder] {
+                if lost == Default::default() {
+                    ctx.tx.delete(LOST, kept.as_bytes())?;
+                } else {
+                    ctx.tx.put(LOST, kept.as_bytes(), &lost)?;
+                }
             }
-            ctx.tx.put(LOST, holder.as_bytes(), &lost)
+            Ok(())
         })
         .await
     }

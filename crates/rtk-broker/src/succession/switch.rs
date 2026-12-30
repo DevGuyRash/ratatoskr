@@ -103,6 +103,7 @@ where
             keys,
             clock.now(),
             audit,
+            files,
             Some(certificate),
         )
         .await?;

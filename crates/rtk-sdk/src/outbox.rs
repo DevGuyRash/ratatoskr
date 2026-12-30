@@ -359,6 +359,9 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
                 forget_body(tx, entry.id.key())?;
             }
         }
+        if matches!(entry.state, EntryState::Accepted { .. }) {
+            tx.delete(UPLOADED_TO, &entry.id.0)?;
+        }
         if entry.meta.kind == Kind::Approval {
             tx.delete(crate::approval::REQUIRED_PROOF, &entry.id.0)?;
         }
@@ -439,6 +442,8 @@ pub(crate) fn forget_body(tx: &Tx<'_>, key: rtk_proto::IdempotencyKey) -> Result
 /// The excerpt a waiting body lost because the message it quotes burned: that message, and the digest
 /// of the excerpt. It stays while a copy that was signed with the excerpt may still be sequenced.
 const LOST_QUOTE: &str = "outbox-lost-quote";
+/// The sequencer that holds the files a waiting message uploaded.
+const UPLOADED_TO: &str = "outbox-uploaded-to";
 
 /// What `entry` quoted, if `header`, which was sequenced, was signed for its body with the excerpt that
 /// `body` does not have any more (§6.7). One that was signed again since says what `body` says.
@@ -1302,6 +1307,12 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     if !compose.attachments.is_empty() {
         body.file_opening = Some(rtk_crypto::FileOpening::generate(&mut *ctx.rng));
     }
+    // A file of this space that is only shared again moves with it. Any other lies as an upload
+    // where this device sent it, and an upload stays behind when the space moves (§18.4).
+    let uploads = compose.attachments.iter().any(|file| {
+        file.source
+            .is_none_or(|source| source.space != compose.space)
+    });
     for prepared in compose.attachments {
         if prepared.space != compose.space {
             return Err(Outcome::HeaderMismatch.into());
@@ -1424,6 +1435,10 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         capability_ref: delegated_capability.or(capability),
     };
     rtk_env::log::link(Some(request_id), None, None);
+    if uploads {
+        let server = crate::sequencer::key(ctx, compose.space)?;
+        ctx.tx.put(UPLOADED_TO, &id.0, &server)?;
+    }
     let entry = OutboxEntry {
         id,
         space: compose.space,
@@ -3388,6 +3403,31 @@ impl Endpoint {
     /// Where an outbox entry stands.
     pub async fn outbox_status(&self, id: OutboxId) -> Result<OutboxStatus> {
         self.run(move |ctx| status(ctx, id)).await
+    }
+
+    /// Why this send ended with `outcome`, in words where this device knows what helps.
+    pub async fn send_refusal(&self, id: OutboxId, outcome: Outcome) -> SdkError {
+        if outcome != Outcome::PolicyDenied {
+            return outcome.into();
+        }
+        let left_behind = self
+            .run(move |ctx| {
+                let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+                let server: Option<rtk_crypto::VerifyingKey> = ctx.tx.get(UPLOADED_TO, &id.0)?;
+                Ok(match server {
+                    Some(server) => server != crate::sequencer::key(ctx, entry.space)?,
+                    None => false,
+                })
+            })
+            .await;
+        match left_behind {
+            Ok(true) => SdkError::RecoveryStep {
+                outcome,
+                reason: "Not sent. This conversation moved to a new server while the message waited, and its file was still on the old one. Attach the file again and send a new message.",
+            },
+            Ok(false) => outcome.into(),
+            Err(error) => error,
+        }
     }
 
     /// Where an outbox entry stands, or `None` where its source burned and the log can still show

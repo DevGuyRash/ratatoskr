@@ -69,6 +69,7 @@ pub(super) async fn dispatch(
     }
     let mut report = None;
     let mut inspected = None;
+    let mut files = String::new();
     let mut decision = None;
     let mut following = None;
     let current;
@@ -136,6 +137,7 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(|e| Error::refused(e.outcome(), CHECK))?;
                 inspected = Some(statement.new_broker);
+                files = rtk_sdk::files_ahead(offer.statement.files.as_ref());
                 if input.approve {
                     decision = Some(
                         endpoint
@@ -179,6 +181,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|e| Error::refused(e.outcome(), REPORT))?;
             inspected = Some(ballot.continuity.statement.statement.new_broker);
+            files = rtk_sdk::files_ahead(ballot.continuity.statement.files.as_ref());
             let proof = ballot.continuity.clone();
             if input.approve {
                 decision = Some(endpoint.approve_represented(ballot, None).await);
@@ -238,6 +241,8 @@ pub(super) async fn dispatch(
             can_take_over: following == Some(*id),
             reason: if current == *id {
                 "This server now sequences the conversation.".into()
+            } else if inspected == Some(*id) {
+                format!("{files} {guidance}")
             } else {
                 guidance.clone()
             },

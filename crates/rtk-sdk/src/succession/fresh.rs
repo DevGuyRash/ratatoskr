@@ -390,7 +390,7 @@ impl Endpoint {
                 .saturating_add(INSPECTION_LIFETIME);
             let (id, _) = ceremony::require_once(
                 ctx,
-                TypedDecision::FreshAppointment(plan.clone()),
+                TypedDecision::FreshAppointment(plan.clone(), review.offer.statement.files),
                 expires.saturating_since(ctx.now),
             )?;
             ctx.tx.put(REVIEW, id.as_bytes(), &(review, agreements))?;
@@ -414,7 +414,9 @@ impl Endpoint {
             let report = report.ok_or(Outcome::PolicyDenied)?;
             ready_to_vote(ctx, &plan, &review, &agreements)?;
             let pending = ceremony::pending(ctx.tx, id)?.ok_or(Outcome::CeremonyRequired)?;
-            if ceremony::decision(&pending)? != TypedDecision::FreshAppointment(plan.clone()) {
+            if ceremony::decision(&pending)?
+                != TypedDecision::FreshAppointment(plan.clone(), review.offer.statement.files)
+            {
                 return Err(Outcome::HeaderMismatch.into());
             }
             ceremony::complete_own(ctx, &pending, &confirmation, ceremony::Separation::Required)?;

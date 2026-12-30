@@ -346,6 +346,8 @@ async fn journey(env: Env, race: bool) {
     fs::rename(&away, &audit).unwrap();
     let (_, offer) = a.cli(&inspect, None).await;
     assert_eq!(offer["broker"], id, "{offer}");
+    // The old key is gone, so the one file here will not open. The voters hear it first.
+    assert_eq!(offer["files"], json!({"withheld":1,"missing":0}), "{offer}");
     let file = env.path("offer.json");
     fs::write(&file, serde_json::to_vec(&offer).unwrap()).unwrap();
     let file = file.to_str().unwrap();
@@ -2134,6 +2136,10 @@ async fn fresh_journey(env: Env, loss: Loss) {
             );
         }
         assert!(
+            words.contains("can take over every file it found"),
+            "{words}"
+        );
+        assert!(
             words.contains(&format!("common history through {}", last.0)),
             "{words}"
         );
@@ -2539,7 +2545,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
     let dest = next.as_str().unwrap();
     // The replacement and all three participants advance together.
     // A subsequent daemon restart must not renew an expired deputy role.
-    let _serving = if let Some((agent, prior)) = late {
+    let mut _serving = if let Some((agent, prior)) = late {
         assert_eq!(agent, bob.principal);
         drop(_new);
         drop(_returned);
@@ -2674,6 +2680,39 @@ async fn fresh_journey(env: Env, loss: Loss) {
     }
     succession::send_after_growth(&b, &kb, bob.device, dest, "answer in the new group").await;
     receives(&a, "answer in the new group").await;
+    if !team {
+        // §18.4. The new group's own files are checked at every start, like those of its past.
+        let own = json!({"space":dest,"text":"a file of the new group","idempotency_key":rtk_types::RequestId::from_bytes([55;16]),
+            "attachments":[{"name":"new.txt","media_type":"text/plain","source":{"kind":"inline","data":data}}]});
+        let own = done(&a, &["send", "--args", &own.to_string()]).await["message"].clone();
+        receives(&b, "a file of the new group").await;
+        let read = json!({"message":own,"index":0,"offset":0,"length":17}).to_string();
+        let read = ["attachment", "read", "--args", &read];
+        drop(_serving);
+        let group: rtk_types::SpaceId = dest.parse().unwrap();
+        let folder = data_encoding::HEXLOWER.encode(group.as_bytes());
+        fs::remove_dir_all(state.join("blobs").join(folder)).unwrap();
+        (_serving, _, _) = Process::broker(
+            std::path::Path::new(config),
+            &env.path("captures"),
+            None,
+            false,
+        )
+        .await;
+        b.restart().await;
+        until("both members' lost file is counted", async || {
+            let (_, seen) = b.cli(&["space", "recovery", dest], None).await;
+            seen["reply"]["result"]["lost_files"]["withheld"] == 1
+        })
+        .await;
+        let (_, gone) = b.cli(&read, None).await;
+        assert_eq!(gone["reply"]["outcome"], "not-found", "{gone}");
+        let reason = gone["reply"]["reason"].as_str().unwrap();
+        assert!(reason.contains("share it again"), "{gone}");
+        a.restart().await;
+        succession::send_once(&a, dest, "after the loss").await;
+        receives(&b, "after the loss").await;
+    }
     if offline {
         let (_, reply) = a.cli(&["send", "--args", &unsent], None).await;
         assert_eq!(reply["reply"]["outcome"], "policy-denied", "{reply}");

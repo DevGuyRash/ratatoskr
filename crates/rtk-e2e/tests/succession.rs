@@ -548,7 +548,25 @@ async fn files_part_ways<P: JournalApplier + Clone + 'static, J: JournalStore + 
     let burn = a.member.endpoint.request_burn(last).await.unwrap();
     a.client.burn(burn).await.unwrap();
     a.client.synchronize_burns().await.unwrap();
+    // This one is uploaded, and its message waits for the server that takes over.
+    let owner = &a.member.endpoint;
+    let upload = std::io::Cursor::new(b"left behind".to_vec());
+    let (name, media) = ("left.txt".into(), "text/plain".into());
+    let left = owner
+        .prepare_attachment(space, upload, name, media, 4096, &a.client)
+        .await
+        .unwrap();
     a.client.stop().await.unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        owner.space_info(space).await.unwrap().main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "waits".into(),
+            supersedes: None,
+        }),
+    );
+    compose.attachments.push(left);
+    let waits = owner.send(compose).await.unwrap();
     first.shutdown().await;
     // The next start of the old server sweeps what has ended.
     world.clock.set(120_000);
@@ -652,6 +670,10 @@ async fn files_part_ways<P: JournalApplier + Clone + 'static, J: JournalStore + 
         };
         assert_eq!(text.text, "kept");
     }
+    let refused = a.client.wait_accepted(waits, sdk::WAIT).await.unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyDenied);
+    let why = refused.explanation().unwrap();
+    assert!(why.contains("Attach the file again"), "{why}");
     a.say(space, "the conversation goes on").await;
     a.client.stop().await.unwrap();
     second.shutdown().await;
@@ -882,6 +904,7 @@ async fn interrupted_removal(before_loss: bool) {
         assert!(e.commit_native_change(&a.client, id).await.is_err());
         assert!(e.is_undecided(id).await.unwrap());
         let mut inspection = rtk_broker::succession::Offer {
+            files: None,
             checked_at: pki.now(),
             epoch: before.epoch + 1,
             generations: Default::default(),
@@ -1065,6 +1088,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
         // even if the last retained row agrees with the inspection.
         let inspected = rtk_proto::Signed::sign(
             rtk_broker::succession::Offer {
+                files: None,
                 checked_at: world.pki.now(),
                 epoch: e.space_info(space).await.unwrap().epoch,
                 generations: Default::default(),
@@ -1439,6 +1463,7 @@ async fn long_tail(controls: bool) {
         let proposal = world.propose(space, SECOND).await.unwrap();
         let offer = rtk_proto::Signed::sign(
             rtk_broker::succession::Offer {
+                files: None,
                 checked_at: world.pki.now(),
                 epoch: before.epoch + 1,
                 generations: Default::default(),
@@ -1482,6 +1507,7 @@ async fn long_tail(controls: bool) {
         let proposal = world.propose(space, SECOND).await.unwrap();
         let offer = rtk_proto::Signed::sign(
             rtk_broker::succession::Offer {
+                files: None,
                 checked_at: world.pki.now(),
                 epoch: 1,
                 generations: Default::default(),
@@ -1736,6 +1762,7 @@ async fn temporary_administrator(expire_before_transfer: bool) {
         // cannot justify discarding the role change that established them.
         let offer = rtk_proto::Signed::sign(
             rtk_broker::succession::Offer {
+                files: None,
                 checked_at: world.pki.now(),
                 epoch: owner.space_info(space).await.unwrap().epoch,
                 generations: Default::default(),
@@ -2317,6 +2344,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let proposal = world.propose(space, SECOND).await.unwrap();
     assert_eq!(proposal.history.len() as u64, tip.0);
     let inspection = rtk_broker::succession::Offer {
+        files: None,
         epoch: 1,
         generations: Default::default(),
         checked_at: pki
@@ -2397,6 +2425,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .checked_sub(rtk_types::DurationMs::from_mins(4))
         .unwrap();
     let report = rtk_broker::succession::Offer {
+        files: None,
         checked_at: at,
         epoch: 1,
         generations: Default::default(),
@@ -2925,6 +2954,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     let replacement = world.propose(space, THIRD).await.unwrap();
     let inspection = rtk_proto::Signed::sign(
         rtk_broker::succession::Offer {
+            files: None,
             checked_at: world.pki.now(),
             epoch: a.member.endpoint.space_info(space).await.unwrap().epoch,
             generations: Default::default(),

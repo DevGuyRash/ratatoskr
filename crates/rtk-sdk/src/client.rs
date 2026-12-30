@@ -765,7 +765,7 @@ impl BrokerClient {
             loop {
                 match self.endpoint.known_status(id).await? {
                     Some(OutboxStatus::Accepted { seq }) => return Ok(seq),
-                    Some(OutboxStatus::Failed(outcome)) => return Err(SdkError::Outcome(outcome)),
+                    Some(OutboxStatus::Failed(outcome)) => return Err(outcome.into()),
                     // This session reads the log, which settles what is not known yet.
                     Some(OutboxStatus::Queued | OutboxStatus::Held(_)) | None => {}
                 }
@@ -782,8 +782,9 @@ impl BrokerClient {
         .unwrap_or(Err(SdkError::Outcome(Outcome::DurablyQueued)));
         match (accepted, self.endpoint.outbox_status(id).await?) {
             // Say what it waits for: a broker that answers does not help it.
-            (Err(_), OutboxStatus::Held(outcome) | OutboxStatus::Failed(outcome)) => {
-                Err(SdkError::Outcome(outcome))
+            (Err(_), OutboxStatus::Held(outcome)) => Err(outcome.into()),
+            (Err(_), OutboxStatus::Failed(outcome)) => {
+                Err(self.endpoint.send_refusal(id, outcome).await)
             }
             (accepted, _) => accepted,
         }

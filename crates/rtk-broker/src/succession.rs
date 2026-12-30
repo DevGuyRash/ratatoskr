@@ -158,6 +158,10 @@ pub struct Offer {
     pub epoch: u64,
     pub generations: BTreeMap<DeviceId, u64>,
     pub proposal: Proposal,
+    /// The files this server would withhold if the space moved at the time of the check
+    /// (§18.4). Absent where nobody looked at the files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<crate::blob::FileRecovery>,
 }
 impl Statement for Offer {
     fn statement_class(&self) -> StatementClass {
@@ -196,6 +200,9 @@ pub struct Continuity {
     pub prior: Option<Signed<Installed>>,
     pub plan: Plan,
     pub statement: SuccessionStatement,
+    /// What the operator's inspection said about the files ([`Offer::files`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<crate::blob::FileRecovery>,
 }
 impl Continuity {
     /// The first report starts at the pin. Every later one carries the
@@ -1049,6 +1056,7 @@ pub(crate) async fn inspect<
     keys: &crate::BrokerKeys,
     checked_at: Timestamp,
     audit: &mut crate::audit::AuditStore,
+    files: &Files<'_>,
     certificate: Option<&fresh::Certificate>,
 ) -> BrokerResult<(Offer, SpacePolicy, Devices, fresh::Signers)> {
     if switch::held(&journals.primary, space).await?.is_some() {
@@ -1119,12 +1127,28 @@ pub(crate) async fn inspect<
             crate::endpoint_state::observed_generation(&mut tx, device).await?;
         generations.insert(device, registered.max(sent).unwrap_or(0));
     }
+    let decision = proposal.statement(&source.policy, &source.devices)?;
+    let former = SequencerLease::new(proposal.authority.generation, source.previous);
+    let withheld = files
+        .forecast(
+            journals.primary.sequenced(space, former).await?,
+            crate::blob::succession::Appointment {
+                former,
+                successor: SequencerLease::new(decision.generation, decision.new_broker),
+                space,
+                through: decision.anchor.seq,
+                anchor: decision.anchor.hash,
+            },
+            checked_at,
+        )
+        .await?;
     Ok((
         Offer {
             checked_at,
             epoch: source.state.epoch,
             generations,
             proposal,
+            files: Some(withheld),
         },
         source.policy,
         source.devices,
@@ -1317,7 +1341,16 @@ where
         }
         if let Some(cut) = cut {
             switch::finish(journals, keys, &cut).await?;
-            restricted = Some(cut.plan.destination);
+            let opened = cut.plan.destination;
+            // The group that goes on has files of its own once its organizer created it.
+            if journals
+                .authority_state(Scope::Space(opened), policy_key())
+                .await?
+                .is_some()
+            {
+                files.settle(journals, opened, clock.now()).await?;
+            }
+            restricted = Some(opened);
             archive = Some(Archive {
                 space,
                 through: cut.plan.statement.anchor.seq,
@@ -1792,9 +1825,13 @@ pub(crate) async fn lost_files<
     if shared.appointed != Some(space) {
         return Ok(Default::default());
     }
+    let primary = &shared.journals.primary;
+    let own = crate::blob::succession::loss(primary, space).await?;
     // The files of a fresh group's past are in the archive it goes on from.
-    let holder = shared.archive.map_or(space, |archive| archive.space);
-    crate::blob::succession::loss(&shared.journals.primary, holder).await
+    let Some(archive) = shared.archive else {
+        return Ok(own);
+    };
+    Ok(own.after(crate::blob::succession::loss(primary, archive.space).await?))
 }
 
 pub(crate) async fn proof<
