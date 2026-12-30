@@ -91,7 +91,7 @@ impl Custody {
     }
 }
 
-impl World {
+impl<B: PrimaryFixture> World<B> {
     pub(super) fn issue_handle(&mut self, actor: usize) -> Result<(), Error> {
         let c = &mut self.custody;
         if actor == 1 {

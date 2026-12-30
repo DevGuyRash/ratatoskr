@@ -141,13 +141,17 @@ pub struct Report {
     pub failures: Vec<RunFailure>,
     pub trace_digest: [u8; 32],
 }
-fn report(seed: u64, schedules: impl IntoIterator<Item = FaultSchedule>) -> Report {
+fn report<B: crate::store::PrimaryFixture>(
+    seed: u64,
+    schedules: impl IntoIterator<Item = FaultSchedule>,
+    mut fresh: impl FnMut() -> Result<B, Error>,
+) -> Report {
     use rtk_types::HasOutcome;
     let mut cases = Vec::new();
     let mut failures = Vec::new();
     let mut digest = rtk_crypto::sha256(b"rtk.canonical.report/1");
     for schedule in schedules {
-        match canonical::run(seed, schedule) {
+        match fresh().and_then(|db| canonical::run_on(seed, schedule, db)) {
             Ok(case) => {
                 digest =
                     rtk_crypto::sha256(&[digest.as_slice(), case.trace_digest.as_slice()].concat());
@@ -182,6 +186,14 @@ pub fn canonical_scenario() -> Report {
     canonical_scenario_with_seed(0)
 }
 pub fn canonical_scenario_with_seed(seed: u64) -> Report {
+    canonical_scenario_on(seed, canonical::sqlite)
+}
+
+/// Run the same §21.3 matrix with a fresh primary for each schedule.
+pub fn canonical_scenario_on<B: crate::store::PrimaryFixture>(
+    seed: u64,
+    fresh: impl FnMut() -> Result<B, Error>,
+) -> Report {
     let mut schedules = Vec::new();
     for boundary in PersistenceBoundary::ALL {
         for stance in [E3Stance::AtMostOnce, E3Stance::AtLeastOnce] {
@@ -234,7 +246,7 @@ pub fn canonical_scenario_with_seed(seed: u64) -> Report {
             }
         }
     }
-    report(seed, schedules)
+    report(seed, schedules, fresh)
 }
 /// Execute one saved schedule, retaining all recorded inputs and observations.
 pub fn run_case(seed: u64, schedule: FaultSchedule) -> Result<CaseReport, Error> {
@@ -273,7 +285,10 @@ pub fn run_seeds(seeds: impl IntoIterator<Item = u64>) -> Result<Vec<Report>, Er
                         let Some(seed) = seeds.get(index).copied() else {
                             break;
                         };
-                        completed.push((index, report(seed, [FaultSchedule::for_seed(seed)])));
+                        completed.push((
+                            index,
+                            report(seed, [FaultSchedule::for_seed(seed)], canonical::sqlite),
+                        ));
                     }
                     completed
                 }) {
