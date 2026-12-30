@@ -500,8 +500,10 @@ where
                     .event
                     .as_ref()
                     .map_or_else(TriggerFacts::default, |(facts, _)| *facts);
+                let class =
+                    rtk_retention::policy::timed_class(&self.policy.tightenings, item.seq, header);
                 let decision = copy
-                    .evaluate(&envelope, &header.burn_class, now, facts)
+                    .evaluate(&envelope, &class, now, facts)
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 let authorization = match (decision.burn, fired.event) {
                     (BurnDecision::Delete(BurnCause::Ceiling), _) => BurnAuthorization::Ceiling {
@@ -533,7 +535,7 @@ where
                         };
                         let at = rtk_retention::policy::next_deadline(
                             &envelope,
-                            &header.burn_class,
+                            &class,
                             record.accepted_at(),
                             None,
                             pending,

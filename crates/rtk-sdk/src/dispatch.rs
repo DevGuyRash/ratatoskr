@@ -988,6 +988,42 @@ pub(crate) fn retire_local(ctx: &Ctx<'_>, message: MessageRef, cause: LocalBurn)
     Ok(())
 }
 
+/// Recheck affected copies through the normal burn gate, including when
+/// disconnected. A hold can move the deletion time while the copy waits.
+pub(crate) fn schedule_tightening(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    rule: rtk_retention::policy::Tightening,
+) -> Result<()> {
+    let mut after = None;
+    loop {
+        let page = tx.scan_after::<receive::MessageRecord>(
+            kind::MESSAGE,
+            space.as_bytes(),
+            after.as_deref(),
+            64,
+        )?;
+        if page.is_empty() {
+            return Ok(());
+        }
+        for (key, held) in page {
+            let source = held.reference();
+            if source.seq > rule.through {
+                return Ok(());
+            }
+            let header = &held.header.statement;
+            if held.has_content()
+                && rtk_retention::policy::timed_class(&[rule], source.seq, header)
+                    != header.burn_class
+            {
+                tx.put(PENDING_LOCAL, &key, &source)?;
+                crate::archive::burn(tx, source)?;
+            }
+            after = Some(key);
+        }
+    }
+}
+
 /// A raised floor can change again before deletion. Recheck the current envelope
 /// even when the owner never opens the hidden message again.
 pub(crate) fn settle_local(ctx: &Ctx<'_>) -> Result<()> {
@@ -1091,7 +1127,11 @@ fn check_retention(
         .tx
         .get(kind::COPY, &key)?
         .unwrap_or_else(|| RecipientCopy::new(message, me, held.annotation.statement.delivered_at));
-    let mut effective_burn = held.header.statement.burn_class.clone();
+    let mut effective_burn = rtk_retention::policy::timed_class(
+        &record.policy.tightenings,
+        message.seq,
+        &held.header.statement,
+    );
     if let Some(at) = crate::ops::replacement_deadline(ctx, &key)? {
         let mut triggers = effective_burn.triggers.triggers().to_vec();
         triggers.push(rtk_types::BurnTrigger::AtTime { at });
@@ -1302,7 +1342,7 @@ fn gate(
         &header,
         &mut copy,
         &envelope,
-        &header.burn_class,
+        &rtk_retention::policy::timed_class(&record.policy.tightenings, message.seq, &header),
         true,
     )?;
     if let rtk_retention::policy::BurnDecision::Hide { .. } = decision.burn {

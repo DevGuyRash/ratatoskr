@@ -75,6 +75,7 @@ impl Away {
         let set = api::completed(
             owner
                 .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                    existing_messages: None,
                     space,
                     if_generation: generation(0).await,
                     retention: RetentionClass::new(DurationMs::ZERO, ceiling).unwrap(),
@@ -374,6 +375,7 @@ async fn a_one_minute_space_keeps_its_own_state_for_a_member_that_was_away() {
         .unwrap()
         .policy_generation;
     let mut envelope = EnvelopeRequest {
+        existing_messages: None,
         space,
         if_generation: generation,
         retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))).unwrap(),
@@ -1267,6 +1269,7 @@ async fn existing_messages_take_a_time_trigger_only_after_an_explicit_confirmati
     let message = away.send(away.compose("already here").await).await;
     away.reads(1, message).await;
     let mut edit = EnvelopeRequest {
+        existing_messages: None,
         space,
         if_generation: away
             .endpoint(0)

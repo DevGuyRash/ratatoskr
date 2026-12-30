@@ -193,7 +193,16 @@ fn source_bytes(
     // The source is this endpoint's own record of a message it validated: its body is read, and
     // opened against the commitment it was validated under, as the storage returns it.
     let (bytes, body) = crate::receive::held_opened(ctx.tx, &held)?;
-    if !eligible(&held.header.statement, &body, plan.retention) {
+    let record = crate::space::load(ctx.tx, reference.space)?;
+    if !rtk_retention::policy::timed_class(
+        &record.policy.tightenings,
+        reference.seq,
+        &held.header.statement,
+    )
+    .triggers
+    .is_none()
+        || !eligible(&held.header.statement, &body, plan.retention)
+    {
         return Err(Outcome::PolicyDenied.into());
     }
     Ok((held, bytes))
@@ -313,10 +322,8 @@ impl Endpoint {
             }
             let issuer = crate::facts::principal_of(ctx.tx, package.issuer)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            if !crate::space::load(ctx.tx, package.plan.space)?
-                .policy
-                .holds_at(issuer, "declassify", ctx.now)
-            {
+            let record = crate::space::load(ctx.tx, package.plan.space)?;
+            if !record.policy.holds_at(issuer, "declassify", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             signed.verify(&crate::facts::device_key(
@@ -394,6 +401,13 @@ impl Endpoint {
                     return Err(Outcome::TargetMismatch.into());
                 }
                 if ctx.tx.exists(ERASED, &at)?
+                    || !rtk_retention::policy::timed_class(
+                        &record.policy.tightenings,
+                        source.seq,
+                        &entry.header.statement,
+                    )
+                    .triggers
+                    .is_none()
                     || crate::facts::withdrawn(ctx, source.space, source.seq)?
                 {
                     continue;

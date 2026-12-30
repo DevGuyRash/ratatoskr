@@ -206,6 +206,7 @@ async fn native_burn_without_epoch_update_registers_state_before_restart() {
     completed(
         daemon
             .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                existing_messages: None,
                 space,
                 if_generation: generation,
                 retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_hours(1)))
@@ -258,6 +259,7 @@ async fn native_acceptance_contract_refuses_evidence_that_expires_before_dispute
     completed(
         daemon
             .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                existing_messages: None,
                 space,
                 if_generation: generation,
                 retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_mins(1)))
@@ -407,6 +409,7 @@ async fn native_quotes_check_source_membership_and_keep_the_sources_absolute_exp
     completed(
         daemon
             .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                existing_messages: None,
                 space,
                 if_generation: generation,
                 retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(15)))

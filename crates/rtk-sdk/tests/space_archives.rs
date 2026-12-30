@@ -930,3 +930,74 @@ async fn the_message_ceiling_ends_a_blob_while_the_sender_is_offline() {
     .await;
     close_broker_client(b).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_time_limit_retires_archived_keys_before_the_chat_copy() {
+    use rtk_sdk::space_management::PolicyChange;
+    use rtk_types::{BurnClass, BurnTrigger};
+
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob] = world.members(7431).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    let seq = say((&alice, &a), space, "not for the archive", |_| {}).await;
+    archived(&bob, space, 1).await;
+    let message = bob
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.message.seq == seq)
+        .unwrap()
+        .message;
+    let before = alice
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .policy_generation;
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            before,
+            PolicyChange {
+                tighten_existing: true,
+                default_burn: Some(rtk_proto::HeaderBurnClass {
+                    triggers: BurnClass::new([BurnTrigger::AfterDuration {
+                        after: DurationMs::from_secs(5),
+                    }]),
+                    hide_until_floor: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&bob.endpoint, || async {
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation
+            == generation
+    })
+    .await;
+    bob.endpoint.maintain_archives().await.unwrap();
+    assert!(texts(&bob, space).await.is_empty());
+    assert!(bob.endpoint.body(message).await.is_ok());
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+    world.clock.advance(DurationMs::from_secs(5));
+    for member in [&alice, &bob] {
+        member.endpoint.settle_due_burns().await.unwrap();
+        assert_ne!(
+            member.endpoint.erasure(message).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+    }
+}

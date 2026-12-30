@@ -679,6 +679,7 @@ async fn two_member_spaces_enforce_administration_invitation_projection_and_thre
         Outcome::PolicyDenied,
     );
     let envelope = EnvelopeRequest {
+        existing_messages: None,
         space: space.space,
         if_generation: Generation(1),
         retention: rtk_types::RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7)))

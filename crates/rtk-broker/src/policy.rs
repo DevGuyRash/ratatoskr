@@ -138,6 +138,9 @@ const OWNER: &str = "owner";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct SpacePolicy {
+    /// Confirmed time limits for already sequenced messages (§8.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tightenings: Vec<rtk_retention::policy::Tightening>,
     /// The policy generation; each change is the previous generation plus one.
     pub generation: Generation,
     /// Roles by name, with the rights each grants.
@@ -228,6 +231,7 @@ impl SpacePolicy {
         .filter_map(|right| Right::new(right).ok())
         .collect();
         Self {
+            tightenings: Vec::new(),
             generation: Generation(1),
             roles: BTreeMap::from([(OWNER.to_owned(), owner), ("member".to_owned(), member)]),
             assignments: BTreeMap::from([(creator, BTreeSet::from([OWNER.to_owned()]))]),
@@ -470,7 +474,8 @@ impl SpacePolicy {
             }
         };
         let locked = !matches!(self.lock, MembershipLock::None);
-        if !card_ok
+        if self.tightenings.iter().any(|r| !r.valid())
+            || !card_ok
             || (self.awaiting_card
                 && (self.visibility != Discoverability::Unlisted || self.card.is_some()))
             || self.budgets.len() > 128
@@ -511,6 +516,11 @@ impl SpacePolicy {
             return Err(BrokerError::refused(Outcome::PolicyInputStale));
         }
         let held = current.rights_at(principal, at);
+        if !self.tightenings.starts_with(&current.tightenings)
+            || (self.tightenings != current.tightenings && !holds(&held, rights::ADMIN))
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         // Whether the space is transparent is fixed with its MLS group (§6.2).
         if self.lock != current.lock || self.confidentiality != current.confidentiality {
             return Err(BrokerError::refused(Outcome::PolicyDenied));

@@ -2258,7 +2258,11 @@ pub(crate) fn verify_tombstone_with(
         annotation: &annotation,
         envelope: &envelope,
         applied_generation: crate::space::header_generation(ctx.tx, &record)?,
-        effective_burn: &statement.signed_header.statement.burn_class,
+        effective_burn: &rtk_retention::policy::timed_class(
+            &record.policy.tightenings,
+            statement.seq,
+            &statement.signed_header.statement,
+        ),
         // Checked against the recipients this endpoint knows before it was kept.
         recipient_endpoints: &acknowledged
             .iter()

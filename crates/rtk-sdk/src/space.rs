@@ -233,6 +233,8 @@ pub struct SpacePolicy {
     pub retention_floor: DurationMs,
     /// The retention ceiling.
     pub retention_ceiling: Option<DurationMs>,
+    /// Signed retrospective time limits on earlier messages (§8.3).
+    pub tightenings: Vec<rtk_retention::policy::Tightening>,
     /// The default burn class of messages.
     pub default_burn: HeaderBurnClass,
     /// The size-padding buckets the space chose (§5); empty while it uses the default ones.
@@ -324,6 +326,8 @@ struct SpacePolicyFieldsV2 {
 
     retention_ceiling: Option<DurationMs>,
 
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tightenings: Vec<rtk_retention::policy::Tightening>,
     default_burn: HeaderBurnClass,
 
     buckets: Vec<u32>,
@@ -879,12 +883,64 @@ pub(crate) fn find(tx: &Tx<'_>, space: SpaceId) -> Result<Option<SpaceRecord>> {
     tx.get(kind::SPACE, space.as_bytes())
 }
 
+const RETENTION_NOTICE: &str = "retention-notice";
+
+/// Record the member notification in the same transaction that changes the
+/// agreement. A reconnect can apply several revisions before a watcher wakes.
+fn retention_notice(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    before: &SpacePolicy,
+    after: &SpacePolicy,
+) -> Result<()> {
+    if before.retention_floor == after.retention_floor
+        && before.retention_ceiling == after.retention_ceiling
+        && before.default_burn == after.default_burn
+        && before.tightenings == after.tightenings
+        && before.auditor == after.auditor
+        && before.retention_options == after.retention_options
+    {
+        return Ok(());
+    }
+    let ceiling = after
+        .retention_ceiling
+        .map_or_else(|| "none".into(), |c| format!("{} ms", c.as_millis()));
+    let auditor = after
+        .auditor
+        .map_or_else(|| "none".into(), |id| id.to_string());
+    let mut text = format!(
+        "Retention changed (generation {}). Floor {} ms, ceiling {ceiling}, auditor {auditor}, default {:?}.",
+        after.generation.0,
+        after.retention_floor.as_millis(),
+        after.default_burn.triggers.triggers()
+    );
+    if before.tightenings != after.tightenings
+        && let Some(rule) = after.tightenings.last()
+    {
+        text.push_str(&format!(" Existing chat messages through position {} also take this time limit. It cannot be undone.", rule.through.0));
+    }
+    tx.put(
+        RETENTION_NOTICE,
+        &crate::store::seq_key(space, Seq(after.generation.0)),
+        &text,
+    )
+}
+
 pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
     // Preserve authenticated policy generations for offline burn verification (PRD §8.5).
     match find(tx, record.space)? {
         Some(old) if old.policy.generation == record.policy.generation => {}
         old => {
             if let Some(old) = old {
+                retention_notice(tx, record.space, &old.policy, &record.policy)?;
+                for rule in record
+                    .policy
+                    .tightenings
+                    .iter()
+                    .skip(old.policy.tightenings.len())
+                {
+                    crate::dispatch::schedule_tightening(tx, record.space, *rule)?;
+                }
                 if old.policy.retention_floor != record.policy.retention_floor
                     || old.policy.retention_ceiling != record.policy.retention_ceiling
                 {
@@ -1578,6 +1634,10 @@ fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberCla
 /// A space as this endpoint sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceInfo {
+    /// The current space agreement and notices since this device joined (§8.3).
+    pub retention: RetentionClass,
+    pub default_burn: Vec<rtk_types::BurnTrigger>,
+    pub retention_changes: Vec<String>,
     /// One row per MLS device, including members with no current declarations.
     pub member_classes: Vec<MemberClasses>,
     /// Persisted member-visible name.
@@ -2743,6 +2803,7 @@ fn initial_policy(
         generation: Generation(1),
         retention_floor,
         retention_ceiling: None,
+        tightenings: Vec::new(),
         default_burn: HeaderBurnClass::default(),
         buckets: Vec::new(),
         capability_root,
@@ -3017,6 +3078,14 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let removal = crate::removal::of(ctx.tx, &record)?;
     let only_inviter = only_inviter(ctx, &record.policy, &roster);
     Ok(SpaceInfo {
+        retention: record.policy.envelope()?.retention,
+        default_burn: record.policy.default_burn.triggers.triggers().to_vec(),
+        retention_changes: ctx
+            .tx
+            .scan::<String>(RETENTION_NOTICE, space.as_bytes())?
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect(),
         member_classes: roster
             .iter()
             .map(|member| member_classes(ctx, member))

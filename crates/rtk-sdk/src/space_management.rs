@@ -89,6 +89,8 @@ pub struct CreationOptions {
 }
 #[derive(Clone, Debug, Default)]
 pub struct PolicyChange {
+    /// Irreversibly add the new time default to the already seen chat history.
+    pub tighten_existing: bool,
     pub labels: Option<rtk_labels::labels::SpaceLabelPolicy>,
     pub policy: Option<TemplatePolicy>,
     pub confidentiality: Option<rtk_types::Confidentiality>,
@@ -130,6 +132,9 @@ const MAX_RESTRICTED_REGISTERS: usize = 256;
 /// Whether a space can be what `policy` and `group` say, for whoever makes, changes or is asked to
 /// join it.
 pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
+    if policy.tightenings.iter().any(|r| !r.valid()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !group.required_proven.is_empty() {
         crate::withdrawal::require_usable(ctx.tx, &group.required_proven)?;
     }
@@ -634,6 +639,20 @@ impl Endpoint {
             if let Some(value) = options.retention_options {
                 next.retention_options = Some(value);
             }
+            if options.tighten_existing {
+                let class = options.default_burn.as_ref().ok_or(Outcome::PolicyDenied)?;
+                let [trigger] = class.triggers.triggers() else {
+                    return Err(Outcome::PolicyDenied.into());
+                };
+                let rule = rtk_retention::policy::Tightening {
+                    through: record.cursor,
+                    trigger: *trigger,
+                };
+                if !rule.valid() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                next.tightenings.push(rule);
+            }
             if let Some(value) = options.default_burn {
                 next.default_burn = value;
             }
@@ -979,6 +998,7 @@ impl Endpoint {
                 let retention = record.policy.envelope()?.retention;
                 // A listing change must preserve the broker's role assignments and budget slices.
                 let mut policy = stored.clone();
+                policy.tightenings.clone_from(&record.policy.tightenings);
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
@@ -1214,7 +1234,11 @@ pub(crate) fn source_class(
     Ok(rtk_retention::derivatives::SourceClass {
         source: held.reference(),
         sequenced_at: held.annotation.statement.delivered_at,
-        burn: header.burn_class.clone(),
+        burn: rtk_retention::policy::timed_class(
+            &record.policy.tightenings,
+            held.reference().seq,
+            header,
+        ),
         retention: message_envelope(tx, record, header)?.retention,
     })
 }
@@ -1362,7 +1386,17 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
     if Some(change.policy.generation) != change.base.next() {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if change.policy.creator != record.policy.creator
+    if !change
+        .policy
+        .tightenings
+        .starts_with(&record.policy.tightenings)
+        || change.policy.tightenings.len() > record.policy.tightenings.len() + 1
+        || (change.policy.tightenings != record.policy.tightenings
+            && change.policy.tightenings.last().is_some_and(|rule| {
+                rule.through > record.cursor
+                    || change.policy.default_burn.triggers.triggers() != [rule.trigger]
+            }))
+        || change.policy.creator != record.policy.creator
         || change.policy.kind != record.policy.kind
         || change.group.membership != record.group.membership
         || change.group.is_transparent() != record.group.is_transparent()

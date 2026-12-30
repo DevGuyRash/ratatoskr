@@ -256,6 +256,57 @@ pub struct ResolvedPolicy {
     pub attachment: HeaderBurnClass,
 }
 
+/// A time limit confirmed for the messages already seen by the editor (§8.3).
+/// Its signed cut is a sequence number, independent of every device's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tightening {
+    pub through: rtk_types::Seq,
+    pub trigger: BurnTrigger,
+}
+
+impl Tightening {
+    pub fn valid(&self) -> bool {
+        matches!(
+            self.trigger,
+            BurnTrigger::AtTime { .. } | BurnTrigger::AfterDuration { .. }
+        )
+    }
+}
+
+/// Preserve permanent control state and the read and request contracts as sent.
+/// Dispute evidence therefore still waits for its request to close.
+pub fn timed_class(
+    rules: &[Tightening],
+    seq: rtk_types::Seq,
+    header: &rtk_proto::PublicHeader,
+) -> HeaderBurnClass {
+    let original = &header.burn_class;
+    if rules.is_empty()
+        || matches!(
+            header.kind,
+            rtk_types::Kind::Control | rtk_types::Kind::Checkpoint
+        )
+        || original.triggers.triggers().iter().any(|t| {
+            !matches!(
+                t,
+                BurnTrigger::AtTime { .. } | BurnTrigger::AfterDuration { .. }
+            )
+        })
+    {
+        return original.clone();
+    }
+    let additional = HeaderBurnClass {
+        triggers: BurnClass::new(
+            rules
+                .iter()
+                .filter(|r| seq <= r.through && r.valid())
+                .map(|r| r.trigger),
+        ),
+        hide_until_floor: false,
+    };
+    tighten(original, &additional)
+}
+
 /// Retaining all old triggers ensures a later policy never loosens a sent message.
 /// Hide-until-floor is the sender's choice; a tightening cannot enable it silently.
 pub fn tighten(original: &HeaderBurnClass, additional: &HeaderBurnClass) -> HeaderBurnClass {
