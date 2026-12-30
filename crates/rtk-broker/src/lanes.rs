@@ -68,14 +68,22 @@ impl PeerSlots {
         limits: &Limits,
     ) -> BrokerResult<(SemaphorePermit<'_>, OwnedSemaphorePermit)> {
         let foreign = self.reserve(limits)?;
+        Ok((foreign, self.partner(peer, limits)?))
+    }
+
+    /// A read with several authenticated destinations reserves its session place once.
+    pub(crate) fn partner(
+        &self,
+        peer: BrokerId,
+        limits: &Limits,
+    ) -> BrokerResult<OwnedSemaphorePermit> {
         let mut slots = self.peers.lock().unwrap_or_else(|e| e.into_inner());
-        let place = slots
+        slots
             .entry(peer)
             .or_insert_with(|| Arc::new(Semaphore::new(PER_PEER)))
             .clone()
             .try_acquire_owned()
-            .map_err(|_| overloaded(limits))?;
-        Ok((foreign, place))
+            .map_err(|_| overloaded(limits))
     }
 
     pub(crate) fn full(&self) -> bool {

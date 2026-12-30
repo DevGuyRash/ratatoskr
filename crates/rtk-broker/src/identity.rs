@@ -1660,6 +1660,7 @@ async fn from_home<P, J>(
     space: rtk_types::SpaceId,
     reader: rtk_types::PrincipalId,
     visibility: &crate::session::Visibility,
+    slots: &crate::lanes::PeerSlots,
     evidence: Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
 ) -> BrokerResult<IdentityLog>
 where
@@ -1709,12 +1710,21 @@ where
     if asked.is_empty() {
         return Err(unavailable());
     }
+    // One session place for the read. Each pending call also uses its actual
+    // partner's share, released on completion or when another answer wins.
+    let _place = slots.reserve(&shared.limits)?;
     // Only a proven admission gives the home the longer time to answer.
     visibility.established().await;
     let mut answers: futures::stream::FuturesUnordered<_> = asked
         .into_iter()
         .map(|(home, theirs)| {
-            federation.journal_read(home, principal, read.after, space, reader, theirs)
+            let federation = &federation;
+            async move {
+                let _partner = slots.partner(home, &shared.limits)?;
+                federation
+                    .journal_read(home, principal, read.after, space, reader, theirs)
+                    .await
+            }
         })
         .collect();
     let mut refusal = unavailable();
@@ -1773,6 +1783,7 @@ pub(crate) async fn log<P, J>(
     caller: &Caller,
     read: IdentityLogRead,
     visibility: &crate::session::Visibility,
+    slots: &crate::lanes::PeerSlots,
 ) -> BrokerResult<IdentityLog>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1788,8 +1799,16 @@ where
                     if evidence.is_empty() {
                         return Err(BrokerError::not_found());
                     }
-                    return from_home(shared, &read, space, caller.principal, visibility, evidence)
-                        .await;
+                    return from_home(
+                        shared,
+                        &read,
+                        space,
+                        caller.principal,
+                        visibility,
+                        slots,
+                        evidence,
+                    )
+                    .await;
                 }
                 if proof_required {
                     let key = shared.keys.verifying_key();
