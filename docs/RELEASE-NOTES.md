@@ -11,20 +11,22 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 When moving from `pgp` 0.21 to 0.23.1, check these files.
 
 - Bindings with repeated key or signature expiration fields end at the earliest finite signed deadline. A zero cannot cancel another limit.
-- Certificates with a possible primary self-signature, binding or revocation below the ECDSA minimum are refused in full. The minimum is 256 digest bits for P-256, 384 for P-384 and 512 for P-521. An absent issuer counts as a possible match, an explicitly different issuer does not.
-- Standalone ECDSA revocations below that minimum receive the same explanation.
+- The minimum ECDSA digest size is 256 bits for P-256, secp256k1 and Brainpool P-256, 384 bits for P-384 and Brainpool P-384, and 512 bits for P-521. A shorter digest on a possible primary self-signature or revocation invalidates the certificate. For direct key and user certifications, a missing issuer counts as a possible match. For subkey bindings and subkey revocations, the minimum applies regardless of the issuer hint or declared signing algorithm.
+- The certificate reader and standalone revocation verifier report when the digest is too short for the primary curve. The authority can pass that explanation on for standalone revocations. Callers that return only a typed outcome omit the detail.
 - Detached ECDSA statements below that minimum fail verification.
 - Ed25519 signatures must pass strict verification.
 - ECDSA and ECDH keys must use uncompressed SEC1 points.
 - Version 4 certificates with a recognized subkey version other than 4 are refused.
 - Mail recipient certificates without a valid primary self-signature are refused. Version 6 requires a direct key signature.
 - Armor containing two certificates is refused even when the first certificate is valid.
-- Detached statements and standalone revocations containing multiple signatures are refused.
+- Detached statements, signed mail and standalone revocations containing multiple signatures in one signature block are refused.
 - Armored certificates, statements and revocations with extra non-whitespace data after the block are refused.
 - Armor headers must start on their own line. Headers and footers each have a 64 KiB limit.
 - Armored base64 data can now contain spaces and tabs.
 
-Marker packets and unknown non-critical packet types are ignored, as are unknown subkey versions in certificates. Revocations still apply. Unknown critical packet types and damaged known signatures or subkeys, including those with trailing bytes, invalidate the input. The signing and mail encryption algorithm lists are unchanged.
+The reader ignores markers, unknown non-critical packets and local trust packets in certificates. It skips unknown subkey versions together with their binding and revocation signatures. A verified primary revocation applies anywhere in the certificate, even after the last subkey. A primary revocation that cannot be verified against the owner invalidates the certificate. Unknown critical packet types and damaged known signatures or subkeys, including those with trailing bytes, also invalidate it.
+
+Mail recipients can carry other people's certifications alongside their own self-certifications. The signing and mail encryption algorithm lists are unchanged. The verifier can now authenticate bindings made by Brainpool P-256 and P-384 primaries, so an eligible Ed25519 subkey on such a certificate can sign.
 
 ### Should you use it?
 

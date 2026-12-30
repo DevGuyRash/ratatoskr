@@ -136,6 +136,8 @@ impl OpenPgpCert {
         let mut rest = bytes;
         let mut checked = Vec::with_capacity(bytes.len());
         let mut primary = None;
+        let mut revocations = Vec::new();
+        let mut unknown_subkey = false;
         while let Some(mut body) = next_packet(rest)? {
             let start = rest;
             let header = body.packet_header();
@@ -153,12 +155,11 @@ impl OpenPgpCert {
                         .map_err(|_| CryptoError::Malformed)?
                         .first()
                         .ok_or(CryptoError::Malformed)?;
-                    if matches!(
+                    unknown_subkey = matches!(
                         KeyVersion::from(version),
                         KeyVersion::V5 | KeyVersion::Other(_)
-                    ) {
-                        // Remove only the unknown subkey. rPGP would also discard
-                        // every following signature, even a primary revocation.
+                    );
+                    if unknown_subkey {
                         rest = body.skip().map_err(|_| CryptoError::Malformed)?;
                         continue;
                     }
@@ -168,19 +169,65 @@ impl OpenPgpCert {
                 }
                 Tag::Signature => {
                     let (sig, tail) = read_signature(body)?;
+                    // A primary revocation signs the primary alone. Keep it out of
+                    // rPGP's positional grouping with user IDs and subkeys.
+                    if sig.typ() == Some(SignatureType::KeyRevocation) {
+                        revocations.push(sig);
+                        rest = tail;
+                        continue;
+                    }
+                    if unknown_subkey
+                        && matches!(
+                            sig.typ(),
+                            Some(SignatureType::SubkeyBinding | SignatureType::SubkeyRevocation)
+                        )
+                    {
+                        rest = tail;
+                        continue;
+                    }
                     check_primary_digest(primary.as_ref().ok_or(CryptoError::Malformed)?, &sig)?;
                     Ok(tail)
                 }
-                Tag::UserId | Tag::UserAttribute | Tag::Trust if primary.is_some() => body.skip(),
-                Tag::Padding => body.skip(),
+                Tag::UserId | Tag::UserAttribute if primary.is_some() => {
+                    unknown_subkey = false;
+                    body.skip()
+                }
+                Tag::Trust | Tag::Padding => {
+                    rest = body.skip().map_err(|_| CryptoError::Malformed)?;
+                    continue;
+                }
                 _ => return Err(CryptoError::Malformed),
             }
             .map_err(|_| CryptoError::Malformed)?;
             checked.extend_from_slice(&start[..start.len() - rest.len()]);
         }
-        SignedPublicKey::from_bytes(checked.as_slice())
-            .map(Self)
-            .map_err(|_| CryptoError::Malformed)
+        let mut cert =
+            SignedPublicKey::from_bytes(checked.as_slice()).map_err(|_| CryptoError::Malformed)?;
+        for sig in &revocations {
+            check_primary_digest(&cert.primary_key, sig)?;
+            sig.verify_key(&cert.primary_key)
+                .map_err(|_| CryptoError::OpenPgpUnassignedRevocation)?;
+        }
+        cert.details.revocation_signatures = revocations;
+        Ok(Self(cert))
+    }
+
+    /// Verify the owner's bindings for mail (§17.6). rPGP treats every
+    /// attached certification as a self-signature. Exclude certifications
+    /// naming other issuers, then require rPGP to verify each remaining
+    /// binding, including a self-signature on each user ID and attribute.
+    pub fn verify_mail_bindings(mut self) -> Result<Self, CryptoError> {
+        let cert = &mut self.0;
+        let candidate = |sig: &Signature| possible_primary_issuer(&cert.primary_key, sig);
+        for user in &mut cert.details.users {
+            user.signatures.retain(candidate);
+        }
+        for attribute in &mut cert.details.user_attributes {
+            attribute.signatures.retain(candidate);
+        }
+        cert.verify_bindings()
+            .map_err(|_| CryptoError::VerificationFailed)?;
+        Ok(self)
     }
 
     /// Transfer the checked packet structure to mail and revocation verifiers.
@@ -483,45 +530,45 @@ fn check_primary_digest(primary: &PublicKey, sig: &Signature) -> Result<(), Cryp
         return Ok(());
     };
     // RFC 9580 §5.2.3.2 caps the P-521 requirement at 512 bits.
-    if config.pub_alg != primary.algorithm()
-        || !matches!(
-            config.typ,
-            SignatureType::Key
-                | SignatureType::KeyRevocation
-                | SignatureType::CertGeneric
-                | SignatureType::CertPersona
-                | SignatureType::CertCasual
-                | SignatureType::CertPositive
-                | SignatureType::CertRevocation
-                | SignatureType::SubkeyBinding
-                | SignatureType::SubkeyRevocation
-        )
-        || config
-            .hash_alg
-            .digest_size()
-            .zip(curve.field_size())
-            .is_none_or(|(digest, field)| digest >= field.min(64))
+    if config
+        .hash_alg
+        .digest_size()
+        .zip(curve.field_size())
+        .is_none_or(|(digest, field)| digest >= field.min(64))
     {
         return Ok(());
     }
-    // Mirror rPGP's issuer candidates, including signatures without a hint.
-    // A match only causes rejection. It never authenticates the issuer.
-    let ids = sig.issuer_key_id();
-    let fingerprints = sig.issuer_fingerprint();
-    if (ids.is_empty() && fingerprints.is_empty())
-        || ids.contains(&&primary.legacy_key_id())
-        || fingerprints.contains(&&primary.fingerprint())
-    {
+    // rPGP's verify_subkey_binding tries the primary regardless of the
+    // declared algorithm and issuer. Its key and certification verifiers
+    // consider issuer hints. Neither path authenticates a key by hint alone.
+    let candidate = match config.typ {
+        SignatureType::SubkeyBinding | SignatureType::SubkeyRevocation => true,
+        SignatureType::Key | SignatureType::KeyRevocation => possible_primary_issuer(primary, sig),
+        _ => sig.is_certification() && possible_primary_issuer(primary, sig),
+    };
+    if candidate {
         return Err(CryptoError::OpenPgpDigestTooShort);
     }
     Ok(())
 }
 
+fn possible_primary_issuer(primary: &PublicKey, sig: &Signature) -> bool {
+    if sig
+        .config()
+        .is_none_or(|config| config.pub_alg != primary.algorithm())
+    {
+        return false;
+    }
+    let ids = sig.issuer_key_id();
+    let fingerprints = sig.issuer_fingerprint();
+    (ids.is_empty() && fingerprints.is_empty())
+        || ids.contains(&&primary.legacy_key_id())
+        || fingerprints.contains(&&primary.fingerprint())
+}
+
 fn primary_revoked(key: &SignedPublicKey) -> bool {
-    key.details
-        .revocation_signatures
-        .iter()
-        .any(|sig| sig.verify_key(&key.primary_key).is_ok())
+    // from_binary verified every primary revocation before attaching it.
+    !key.details.revocation_signatures.is_empty()
 }
 
 /// The primary key's current self-signature: the most recent valid user ID self-certification
