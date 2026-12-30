@@ -830,6 +830,15 @@ pub(crate) fn apply_sequenced(
             crate::secret_consent::hold(ctx, message)?;
         }
         Payload::Control(ControlPayload::Domain { name, body: bytes }) => match name.as_str() {
+            crate::secret_audit::CONTROL => {
+                crate::secret_audit::receive(
+                    ctx,
+                    message,
+                    sender,
+                    &header.statement.audience,
+                    bytes,
+                )?;
+            }
             crate::secret_proof::CONTROL if !own && !history_only => {
                 crate::secret_proof::receive(
                     ctx,
@@ -3562,7 +3571,10 @@ impl Endpoint {
 
 /// The role a defect report goes to: the current members the space's `owner` role names, or its
 /// creator, who holds the owner's rights, where nobody published one (§6.1, §11.8).
-fn owner_role(ctx: &mut Ctx<'_>, record: &space::SpaceRecord) -> Result<BTreeSet<PrincipalId>> {
+pub(crate) fn owner_role(
+    ctx: &mut Ctx<'_>,
+    record: &space::SpaceRecord,
+) -> Result<BTreeSet<PrincipalId>> {
     let mut owners = crate::mention::current_holders(&record.policy, "owner").map_or_else(
         || BTreeSet::from([record.policy.creator]),
         |(_, holders)| holders,

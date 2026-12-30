@@ -131,6 +131,7 @@ pub use consent_ask::{Incoming, Inquiry};
 mod consent_review;
 mod contacts;
 mod contradiction;
+mod contradiction_notice;
 mod coordination;
 mod credential_renewal;
 mod custodian_kt;
@@ -279,6 +280,7 @@ mod surface;
 pub use surface::HistoricalMessage;
 mod transmission;
 pub use summary::{CONTROL as SUMMARY_CONTROL, SummaryContent};
+mod secret_audit;
 mod secret_carry;
 mod secret_consent;
 mod secret_delivery;
@@ -337,6 +339,7 @@ pub use client::{
 };
 pub use conformance::{ReleaseTrust, VerifiedRelease};
 pub use contradiction::{Acknowledge, Fork, Regression, Trouble};
+pub use contradiction_notice::{ContradictionNotice, StoppedSpace};
 pub use declaration::{DeviceKeys, IssuedPosture};
 pub use delegate::{
     DelegateAttribution, DelegateContext, DelegateRequestInfo, DelegatedEndpoint, GATEWAY_READ,

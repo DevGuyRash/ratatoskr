@@ -200,10 +200,18 @@ fn publish_custody(ctx: &crate::endpoint::Ctx<'_>, entry: &mut KtEntry) -> Resul
     let (records, active) = crate::identity_journal::custody(ctx, entry.principal)?;
     entry.set_deciding_devices(|device, set| records.decides(device, set, &active));
     for (device, custodian) in &records.custodians {
+        let principal = entry.principal;
         crate::custodian_kt::publish(
             entry,
             *device,
-            Some(&crate::custodian_kt::OwnCustodian::stated(custodian)),
+            (!crate::secret_audit::revoked(
+                ctx.tx,
+                principal,
+                custodian.certificate.statement.custodian_key,
+                custodian.statement_key,
+            )?)
+            .then(|| crate::custodian_kt::OwnCustodian::stated(custodian))
+            .as_ref(),
         );
     }
     Ok(())

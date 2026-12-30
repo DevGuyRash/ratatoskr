@@ -291,6 +291,8 @@ fn secret(
     message: MessageRef,
     custodian: X25519Public,
 ) -> Result<(VerifiedSecret, bool)> {
+    crate::custodian_kt::require_current(ctx)?;
+    crate::secret_audit::require_key(ctx, custodian)?;
     let record = crate::space::load(ctx.tx, message.space)?;
     let validated =
         crate::dispatch::revalidated(ctx, &record, message)?.map_err(SdkError::Outcome)?;

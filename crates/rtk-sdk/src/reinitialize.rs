@@ -159,7 +159,10 @@ fn found(ctx: &mut Ctx<'_>, source: SpaceId) -> Result<Found> {
         Some(ForkResponse::MemberReinitialize { member, checkpoint }) => (Some(member), checkpoint),
         // No local acknowledgment replaces a valid succession (§18.4).
         Some(ForkResponse::BrokerSuccession { .. }) => return Err(Outcome::Fenced.into()),
-        None => {
+        Some(
+            ForkResponse::CustodianRevoked { .. } | ForkResponse::ConflictingReservations { .. },
+        )
+        | None => {
             let before = crate::contradiction::before(ctx.tx, source)?;
             (None, before.unwrap_or(cursor))
         }

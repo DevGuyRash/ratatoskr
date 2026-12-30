@@ -718,7 +718,17 @@ impl Tx<'_> {
         kind: &str,
         prefix: &[u8],
     ) -> Result<Option<(Vec<u8>, T)>> {
-        let row: Option<(Vec<u8>, Vec<u8>)> = match upper_bound(prefix) {
+        self.last_before(kind, prefix, upper_bound(prefix).as_deref())
+    }
+
+    /// The last record in the half-open key range, with an optional exclusive end.
+    pub(crate) fn last_before<T: Serialize + DeserializeOwned>(
+        &self,
+        kind: &str,
+        prefix: &[u8],
+        end: Option<&[u8]>,
+    ) -> Result<Option<(Vec<u8>, T)>> {
+        let row: Option<(Vec<u8>, Vec<u8>)> = match end {
             Some(upper) => self.tx.query_row(
                 "SELECT key, value FROM sdk_records WHERE kind=?1 AND key>=?2 AND key<?3
                  ORDER BY key DESC LIMIT 1",

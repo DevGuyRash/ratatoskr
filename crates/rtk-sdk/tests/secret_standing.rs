@@ -656,3 +656,360 @@ async fn a_late_envelope_changes_only_its_seal_and_missing_custody_is_final() {
         }
     }
 }
+
+#[path = "../../rtk-secrets/tests/common/mod.rs"]
+mod policies;
+
+/// What the second record of a place in a budget is.
+#[derive(Clone, Copy, PartialEq)]
+enum Again {
+    /// Another custodian, shown another history, won the same slot of the register.
+    OtherWinner,
+    /// The same custodian, put back unnoticed, used its one reservation again.
+    OneWinnerTwice,
+    /// The same custodian used an ordinal of its slice again.
+    Ordinal,
+    /// The same in a slice that a relay moved to it and that the creator's policy does not name.
+    RelayedOrdinal,
+}
+
+/// §7.7, §7.11. Two independent register views or a rolled-back custodian. Both
+/// statements travel as ordinary sealed controls, with distinct journaled signers
+/// for the competing winners. No duplicate broker position or checkpoint.
+async fn conflicting_uses(again: Again) {
+    use rtk_crypto::{KeyClass, SeededRng, SigningKey, X25519Secret};
+    use rtk_custodian::{LedgerEvent, LedgerScope, PolicyBundle, UseLedgerEntry};
+    use rtk_proto::{Audience, ControlPayload, Payload, Signed};
+    use rtk_secrets::budget::{BudgetMode, CountBudget, SpendRegister};
+    use rtk_secrets::{CustodianId, policy::Recipient};
+    use rtk_types::{CustodianClass, Seq};
+
+    let partitioned = matches!(again, Again::Ordinal | Again::RelayedOrdinal);
+    let world = Deployment::start().await;
+    let creator = member(&world, 7471, PrincipalKind::Human).await;
+    let first = member(&world, 7472, PrincipalKind::Human).await;
+    let other = member(&world, 7473, PrincipalKind::Human).await;
+    introduce(&creator, &first).await;
+    introduce(&creator, &other).await;
+    introduce(&first, &other).await;
+    let creators = world.client(&creator).await;
+    let a = world.client(&first).await;
+    let b = world.client(&other).await;
+    let from = (&creator, &*creators);
+    let space = world.team(from, &[(&first, &a), (&other, &b)]).await;
+    let mut rng = SeededRng::from_u64(7474);
+    let mut signers = Vec::new();
+    let holders = if partitioned {
+        vec![&first]
+    } else {
+        vec![&first, &other]
+    };
+    let (mut payload, gift) = sealed(&creator, space, 5, 1, &holders).await;
+    let mut policy = policies::policy();
+    policy.handle = gift.handle;
+    policy.creator = creator.principal;
+    policy.expires = gift.expires;
+    policy.recipients.clear();
+    for ((holder, client), envelope) in [(&first, &a), (&other, &b)]
+        .into_iter()
+        .zip(&mut payload.envelopes)
+    {
+        let signer = SigningKey::generate(&mut rng, KeyClass::Device);
+        let key = X25519Secret::generate(&mut rng).public_key();
+        envelope.custodian_key = key;
+        holder
+            .endpoint
+            .certify_custodian(
+                key,
+                signer.verifying_key(),
+                vec![],
+                CustodianClass::Sc2,
+                [5; 32],
+            )
+            .await
+            .unwrap();
+        holder.endpoint.state_custodian(client).await.unwrap();
+        policy.recipients.push(Recipient {
+            device: Some(holder.device),
+            principal: holder.principal,
+            agent: false,
+            custodian: CustodianId(key.to_bytes()),
+        });
+        signers.push(signer);
+    }
+    creator
+        .endpoint
+        .sync_member_identities(&creators)
+        .await
+        .unwrap();
+    let one = policy.recipients[0].custodian;
+    policy.budget.count = Some(1);
+    if partitioned {
+        policy.budget.slices[0].custodian = one;
+        policy.budget.slices[0].size = 1;
+    } else {
+        policy.budget.mode = BudgetMode::Sequenced;
+        policy.budget.slices.clear();
+    }
+    payload.policy = PolicyBundle {
+        policy: policy.clone(),
+        root: None,
+        relays: vec![],
+        token: vec![],
+        grant: None,
+        activation: None,
+        grants: vec![],
+        pair: None,
+    }
+    .encode()
+    .unwrap();
+    let given = post(from, space, payload.clone()).await;
+    read((&first, &a), &creator, space).await;
+    read((&other, &b), &creator, space).await;
+    let readers = std::iter::once(creator.principal)
+        .chain(holders.iter().map(|h| h.principal))
+        .collect::<std::collections::BTreeSet<_>>();
+    let claim = |index: usize, seq: u64| {
+        let recipient = &policy.recipients[index];
+        let stamp = if again == Again::RelayedOrdinal {
+            rtk_secrets::budget::SpendStamp::Partitioned {
+                slice: rtk_secrets::SliceId([0; 16]),
+                ordinal: 1,
+            }
+        } else if partitioned {
+            CountBudget::new(&policy.budget, [one].into())
+                .unwrap()
+                .spend_partitioned(one, policy.budget.slices[0].id)
+                .unwrap()
+        } else {
+            SpendRegister::new(&policy)
+                .unwrap()
+                .reserve(
+                    recipient.custodian,
+                    [u8::try_from(seq).unwrap(); 32],
+                    None,
+                    Seq(given.seq.0 + 1),
+                    1,
+                    true,
+                )
+                .unwrap()
+                .stamp()
+        };
+        Signed::sign(
+            UseLedgerEntry {
+                readers: readers.clone(),
+                scope: Some(LedgerScope {
+                    space,
+                    principal: recipient.principal,
+                    generation: gift.generation,
+                    grantee: None,
+                    grant_digest: None,
+                }),
+                seq,
+                handle: gift.handle,
+                use_class: Some(policy.uses[0].class),
+                event: LedgerEvent::Use,
+                use_name: policy.uses[0].name.clone(),
+                destination: "bound".into(),
+                stamp: Some(stamp),
+                at: world
+                    .pki
+                    .now()
+                    .saturating_add(rtk_types::DurationMs::from_millis(seq)),
+                outcome: None,
+                reveal_equivalent: false,
+                echo_detected: false,
+                attempt: None,
+                on_behalf_of: None,
+            },
+            &signers[index],
+        )
+        .unwrap()
+    };
+    let thread = creator
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .main_thread;
+    let publish = async |who: &Member, client: &BrokerClient, entry: &Signed<UseLedgerEntry>| {
+        let mut compose = rtk_sdk::Compose::new(
+            space,
+            thread,
+            Payload::Control(ControlPayload::Domain {
+                name: "rtk.secret.use-ledger/1".into(),
+                body: rtk_codec::to_vec(entry).unwrap(),
+            }),
+        );
+        compose.audience = Audience::Principals(readers.clone());
+        let out = who.endpoint.send(compose).await.unwrap();
+        client.wait_accepted(out, WAIT).await.unwrap();
+        read(from, who, space).await;
+    };
+    let left = claim(0, 1);
+    publish(&first, &a, &left).await;
+    publish(&first, &a, &left).await;
+    // A retry that made no new debit, and an unused reservation that was
+    // refused. Neither has a winning stamp in the custodian's ledger.
+    for (seq, outcome) in [(4, None), (3, Some(Outcome::CasConflict))] {
+        let mut retry = left.statement.clone();
+        retry.seq = seq;
+        retry.stamp = None;
+        retry.outcome = outcome;
+        publish(&first, &a, &Signed::sign(retry, &signers[0]).unwrap()).await;
+    }
+    // A custodian put back from a copy reports once more how a use ended that was open in it.
+    let mut settled = left.statement.clone();
+    settled.seq = 9;
+    settled.outcome = Some(Outcome::OutcomeUnknown { reason: None });
+    publish(&first, &a, &Signed::sign(settled, &signers[0]).unwrap()).await;
+    if !partitioned {
+        // The creator raises the count on rotation. The second use arrives first,
+        // and the original generation's last record arrives after both.
+        let (mut next, new_gift) = sealed(&creator, space, 5, 2, &holders).await;
+        next.envelopes = payload.envelopes;
+        let mut bundle = PolicyBundle::decode(&payload.policy).unwrap();
+        bundle.policy.generation = new_gift.generation;
+        bundle.policy.expires = new_gift.expires;
+        bundle.policy.budget.count = Some(2);
+        next.policy = bundle.encode().unwrap();
+        creators
+            .revoke_secret(space, gift.handle, Some(gift.generation))
+            .await
+            .unwrap();
+        let raised = post(from, space, next).await;
+        read((&first, &a), &creator, space).await;
+        let mut register = SpendRegister::new(&bundle.policy).unwrap();
+        let mut uses = Vec::new();
+        for n in [1u8, 2] {
+            let mut entry = left.statement.clone();
+            entry.scope.as_mut().unwrap().generation = new_gift.generation;
+            entry.seq = 4 + u64::from(n);
+            entry.stamp = Some(
+                register
+                    .reserve(
+                        one,
+                        [n; 32],
+                        register.sequence(),
+                        Seq(raised.seq.0 + u64::from(n)),
+                        1,
+                        true,
+                    )
+                    .unwrap()
+                    .stamp(),
+            );
+            uses.push(Signed::sign(entry, &signers[0]).unwrap());
+        }
+        for entry in uses.iter().rev() {
+            publish(&first, &a, entry).await;
+        }
+        publish(&first, &a, &left).await;
+    }
+    let mut forged = left.clone();
+    forged.statement.seq += 1;
+    publish(&first, &a, &forged).await;
+    assert_eq!(
+        creator.endpoint.space_info(space).await.unwrap().state,
+        rtk_sdk::SpaceState::Active
+    );
+    if again == Again::OtherWinner {
+        publish(&other, &b, &claim(1, 2)).await;
+    } else {
+        publish(&first, &a, &claim(0, 2)).await;
+    }
+    let (fork, seen) = creator
+        .endpoint
+        .trouble(space)
+        .await
+        .unwrap()
+        .contradiction
+        .expect("two signed spends must stop the space");
+    assert!(seen.is_none());
+    assert_eq!(
+        fork.kind,
+        if again == Again::OtherWinner {
+            "overlapping-winning-reservations"
+        } else {
+            "duplicate-use-ordinal"
+        }
+    );
+    assert_eq!(
+        creator
+            .endpoint
+            .send_text(space, thread, "after".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+
+    // The recipient found it too. It tells the owner and the operator, each once.
+    eventually(&first.endpoint, || async {
+        first.endpoint.space_info(space).await.unwrap().state == rtk_sdk::SpaceState::Contradicted
+    })
+    .await;
+    for _ in 0..2 {
+        let direct = world.pki.template(rtk_policy::SpaceTemplate::Direct);
+        first
+            .endpoint
+            .tell_owners_of_contradictions(direct)
+            .await
+            .unwrap();
+        let told = first.endpoint.sent_introductions().await.unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].recipient, creator.principal);
+    }
+    let owed = first.endpoint.owed_contradiction_notices().await.unwrap();
+    let [notice] = owed.as_slice() else {
+        panic!("one finding: {owed:?}");
+    };
+    let mut forged = notice.clone();
+    forged.statement.principal = other.principal;
+    let refused = creator.endpoint.take_contradiction_notice(forged).await;
+    assert_eq!(refused.unwrap_err().outcome(), Outcome::NotAdmitted);
+    for _ in 0..2 {
+        creator
+            .endpoint
+            .take_contradiction_notice(notice.clone())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        creator.endpoint.contradiction_notices().await.unwrap(),
+        std::slice::from_ref(&notice.statement)
+    );
+    first
+        .endpoint
+        .contradiction_notice_taken(&notice.statement)
+        .await
+        .unwrap();
+    assert!(
+        first
+            .endpoint
+            .owed_contradiction_notices()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(first.endpoint.stopped_spaces().await.unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_last_use_winners_stop_the_space() {
+    conflicting_uses(Again::OtherWinner).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_uses_of_one_reservation_stop_the_space() {
+    conflicting_uses(Again::OneWinnerTwice).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_uses_of_a_relayed_slice_stop_the_space() {
+    conflicting_uses(Again::RelayedOrdinal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conflicting_slice_uses_stop_the_space() {
+    conflicting_uses(Again::Ordinal).await;
+}

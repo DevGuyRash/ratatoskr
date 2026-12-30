@@ -904,6 +904,9 @@ async fn round(
     let maintained = maintain_endpoint(runtime, members).await.map(drop);
     let erased = runtime.endpoint().erase_ended_key_packages().await;
     let consented = crate::consent::apply(runtime, founder, consent).await;
+    if let Err(error) = crate::contradictions::tell(runtime, founder).await {
+        tracing::debug!(outcome = %rtk_types::HasOutcome::outcome(&error), "somebody was not told of a stopped space");
+    }
     maintained
         .and(consented)
         .and(erased.map(drop).map_err(domain))
@@ -1768,6 +1771,15 @@ pub(crate) async fn ask_authority(
     runtime: &EndpointRuntime,
     step: &impl serde::Serialize,
 ) -> Result<Value> {
+    relay(runtime, step, rtk_types::DurationMs::from_secs(40)).await
+}
+
+/// Have the broker pass `request` to this device's org authority, and return its answer.
+pub(crate) async fn relay(
+    runtime: &EndpointRuntime,
+    request: &impl serde::Serialize,
+    within: rtk_types::DurationMs,
+) -> Result<Value> {
     let unavailable = || {
         Error::refused(
             Outcome::TargetUnavailable,
@@ -1786,7 +1798,7 @@ pub(crate) async fn ask_authority(
     )?;
     let body = rtk_codec::to_vec(&rtk_broker::wire::EnrollmentPost {
         org: provision.anchor.org,
-        body: serde_json::to_vec(step).map_err(|_| Error::malformed("enrollment request"))?,
+        body: serde_json::to_vec(request).map_err(|_| Error::malformed("enrollment request"))?,
     })
     .map_err(domain)?;
     let response = network
@@ -1797,7 +1809,7 @@ pub(crate) async fn ask_authority(
                 zeroize::Zeroizing::new(body),
             ),
             rtk_net::Limits {
-                absolute: rtk_types::DurationMs::from_secs(40),
+                absolute: within,
                 request_bytes: 128 * 1024,
                 response_bytes: 128 * 1024,
                 ..Default::default()
@@ -1821,7 +1833,7 @@ pub(crate) async fn ask_authority(
 const ENROLLMENT_POLL: Duration = Duration::from_secs(2);
 
 /// As the identity authority of an org on a standalone broker, answer what devices without an
-/// identity ask through it, until the daemon stops. It handles sign-in, ticket claims and recovery admissions.
+/// identity ask through it, until the daemon stops. It handles sign-in, ticket claims, recovery admissions and signed notices of stopped spaces.
 pub async fn serve_enrollment(
     runtime: Arc<EndpointRuntime>,
     context: Arc<crate::ops::DispatchContext>,
@@ -1879,6 +1891,9 @@ async fn answer_enrollment(
     context: &crate::ops::DispatchContext,
     body: &[u8],
 ) -> Value {
+    if let Some(taken) = crate::contradictions::take(runtime, body).await {
+        return taken;
+    }
     let answer = match serde_json::from_slice::<EnrollLink>(body) {
         Ok(step @ (EnrollLink::RedeemTicket { .. } | EnrollLink::AdmitRecovery { .. })) => {
             // Boxed: this is itself reached from a step.

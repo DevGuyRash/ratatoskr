@@ -674,6 +674,14 @@ fn certified<'a>(
     active: &BTreeSet<DeviceId>,
     found: &SecretRecipient,
 ) -> Result<Option<&'a rtk_identity::DeviceCustodian>> {
+    if crate::secret_audit::revoked(
+        ctx.tx,
+        found.principal,
+        found.custodian_key,
+        found.statement_key,
+    )? {
+        return Ok(None);
+    }
     let Some(stated) = records
         .custodians
         .get(&found.device)
@@ -809,7 +817,14 @@ impl Endpoint {
                             && *statement_key == found.statement_key
                             && earlier.contains(&custodian)
                     });
-                if found.custodian_key == custodian || predecessor {
+                if (found.custodian_key == custodian || predecessor)
+                    && !crate::secret_audit::revoked(
+                        ctx.tx,
+                        principal,
+                        custodian,
+                        found.statement_key,
+                    )?
+                {
                     return Ok(found.statement_key);
                 }
             }

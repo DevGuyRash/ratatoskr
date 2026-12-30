@@ -4,7 +4,8 @@
 //! The authority is the operator's daemon, which reaches this broker as any member does and accepts
 //! no connection itself. A device that has no identity yet posts its request here; the authority
 //! takes it at its next poll and answers through its own session, and the device's connection
-//! carries the answer back. The broker decides nothing: a ticket's bearer token is sealed to the
+//! carries the answer back. A member's signed notice that a space stopped (§7.7) takes the same way
+//! to the operator. The broker decides nothing: a ticket's bearer token is sealed to the
 //! authority and bound to the request, and the device checks the answer against the organization's
 //! root. It holds a bounded number of requests for a bounded time, so a device whose
 //! connection ends asks again; the authority answers a repeated request the same way.

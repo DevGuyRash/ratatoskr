@@ -62,7 +62,32 @@ impl OwnCustodian {
 }
 
 pub(crate) fn own(ctx: &crate::endpoint::Ctx<'_>) -> Result<Option<OwnCustodian>> {
-    ctx.tx.get(kind::SINGLETON, OWN)
+    let held = ctx.tx.get::<OwnCustodian>(kind::SINGLETON, OWN)?;
+    if let Some(own) = &held
+        && retired(ctx, own)?
+    {
+        return Ok(None);
+    }
+    Ok(held)
+}
+
+fn retired(ctx: &crate::endpoint::Ctx<'_>, own: &OwnCustodian) -> Result<bool> {
+    crate::secret_audit::revoked(
+        ctx.tx,
+        ctx.principal()?,
+        own.certificate.statement.custodian_key,
+        own.statement_key,
+    )
+}
+
+/// A custodian whose state was duplicated cannot use even another space's envelopes.
+pub(crate) fn require_current(ctx: &crate::endpoint::Ctx<'_>) -> Result<()> {
+    if let Some(own) = ctx.tx.get::<OwnCustodian>(kind::SINGLETON, OWN)?
+        && retired(ctx, &own)?
+    {
+        return Err(rtk_types::Outcome::PolicyDenied.into());
+    }
+    Ok(())
 }
 
 /// Put this device's certified custodian in `entry`, in place of any earlier one of the same
@@ -113,6 +138,13 @@ impl Endpoint {
         conformance: [u8; 32],
     ) -> Result<()> {
         self.run_changed(move |ctx| {
+            if crate::secret_audit::revoked(ctx.tx, ctx.principal()?, custodian_key, statement_key)?
+            {
+                return Err(rtk_types::Outcome::PolicyDenied.into());
+            }
+            for key in &earlier {
+                crate::secret_audit::require_key(ctx, *key)?;
+            }
             let last = own(ctx)?;
             if last.as_ref().is_some_and(|held| {
                 held.statement_key == statement_key && held.earlier.contains(&custodian_key)
@@ -167,6 +199,9 @@ impl Endpoint {
         class: CustodianClass,
     ) -> Result<[Signed<CustodianKeyCertificate>; 2]> {
         self.run(move |ctx| {
+            require_current(ctx)?;
+            crate::secret_audit::require_key(ctx, present)?;
+            crate::secret_audit::require_key(ctx, next)?;
             let certify = |custodian_key| {
                 Signed::sign(
                     CustodianKeyCertificate {

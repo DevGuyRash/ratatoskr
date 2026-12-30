@@ -50,13 +50,16 @@ pub(crate) fn gate_state(
     right: &str,
 ) -> Result<SecretGateState> {
     crate::recovery_evidence::require_ready(ctx)?;
+    crate::custodian_kt::require_current(ctx)?;
     let marks = crate::facts::fresh_marks_in(ctx, space)?;
     let identity = ctx.identity()?;
     let principal = identity.certificate.statement.principal;
     let record = crate::space::load(ctx.tx, space)?;
     // A closed space starts nothing, a use of its secrets included (§8.4).
-    let authority_allowed = record.state != crate::SpaceState::Closed
-        && record.policy.holds_at(principal, right, ctx.now);
+    let authority_allowed = !matches!(
+        record.state,
+        crate::SpaceState::Closed | crate::SpaceState::Contradicted
+    ) && record.policy.holds_at(principal, right, ctx.now);
     let andon_clear = !crate::andon::on_own_work(ctx, space)?.engaged();
     let authority_allowed = authority_allowed
         && crate::receive::verdict(crate::identity_journal::require_right(ctx, right))?.is_ok();

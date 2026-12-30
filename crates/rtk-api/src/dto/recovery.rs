@@ -58,6 +58,13 @@ pub enum ForkFault {
         #[schemars(with = "Via<Seq>")]
         last_before: Seq,
     },
+    /// A custodian signed two uses of one place in a secret's budget.
+    Custodian {
+        #[schemars(with = "Via<PrincipalId>")]
+        creator: PrincipalId,
+        #[schemars(with = "Via<SecretHandleId>")]
+        handle: SecretHandleId,
+    },
     /// The evidence does not say.
     Unattributed,
 }

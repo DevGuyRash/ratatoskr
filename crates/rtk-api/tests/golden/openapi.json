@@ -6165,6 +6165,13 @@
               "null"
             ]
           },
+          "stopped": {
+            "description": "Spaces that stopped because evidence in them conflicts (PRD §7.7): those of this\ninstallation until a person acknowledges it or goes on in a new space, and, where this is\nthe organization's identity authority, those that members' devices reported within the last\n30 days. Absent while there are none.",
+            "items": {
+              "$ref": "#/components/schemas/StoppedSpace"
+            },
+            "type": "array"
+          },
           "unpublished": {
             "description": "Spaces made here that the server does not have, because publishing them failed. What is\nwritten there waits on this device, and nobody can be let in. Absent while there are none.",
             "items": {
@@ -9953,6 +9960,27 @@
               "party",
               "generation",
               "last_before"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A custodian signed two uses of one place in a secret's budget.",
+            "properties": {
+              "creator": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "handle": {
+                "$ref": "#/components/schemas/SecretHandleId"
+              },
+              "party": {
+                "const": "custodian",
+                "type": "string"
+              }
+            },
+            "required": [
+              "party",
+              "creator",
+              "handle"
             ],
             "type": "object"
           },
@@ -36070,6 +36098,44 @@
         "required": [
           "space",
           "write"
+        ],
+        "type": "object"
+      },
+      "StoppedSpace": {
+        "description": "A space that stopped because evidence in it conflicts.",
+        "properties": {
+          "evidence": {
+            "description": "The kind of evidence, as `space.recovery` names it.",
+            "type": "string"
+          },
+          "found_at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "name": {
+            "description": "Its name; absent where another installation reported it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "principal": {
+            "$ref": "#/components/schemas/PrincipalId",
+            "description": "Whose device found it."
+          },
+          "remedy": {
+            "description": "What it means and what to do, in words for a person.",
+            "type": "string"
+          },
+          "space": {
+            "$ref": "#/components/schemas/SpaceId"
+          }
+        },
+        "required": [
+          "space",
+          "principal",
+          "evidence",
+          "found_at",
+          "remedy"
         ],
         "type": "object"
       },

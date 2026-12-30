@@ -99,6 +99,16 @@ async fn status(
         space,
         contradiction: trouble.contradiction.map(|(fork, acknowledged_at)| {
             let behind = fork.kind == "missing-control";
+            let details = match &fork.response {
+                Some(rtk_sdk::ForkResponse::CustodianRevoked { custodian, .. }) => format!(
+                    " The key: {}.",
+                    data_encoding::HEXLOWER.encode(&custodian.to_bytes())
+                ),
+                Some(rtk_sdk::ForkResponse::ConflictingReservations { creator, handle }) => {
+                    format!(" The secret: {handle}, of {creator}.")
+                }
+                _ => String::new(),
+            };
             let (fault, mut guidance) = respond(fork.response);
             if behind && matches!(fault, ForkFault::Unattributed) {
                 guidance = if only_inviter { BEHIND_ALONE } else { BEHIND };
@@ -109,8 +119,8 @@ async fn status(
                 fault,
                 disputed_with: trouble.disputed_with.iter().copied().collect(),
                 guidance: match prepared {
-                    Some(id) => format!("{guidance} Pending proposal {id}. Use the propose step without members or carry to retrieve its invitations. Nobody has agreed yet by acknowledging the conflict."),
-                    None => guidance.into(),
+                    Some(id) => format!("{guidance}{details} Pending proposal {id}. Use the propose step without members or carry to retrieve its invitations. Nobody has agreed yet by acknowledging the conflict."),
+                    None => format!("{guidance}{details}"),
                 },
                 acknowledged_at,
             }
@@ -177,6 +187,16 @@ fn respond(response: Option<rtk_sdk::ForkResponse>) -> (ForkFault, &'static str)
             },
             "PRD §7.7, §18.4: the broker signed two different items for one position. The space needs a new sequencer, appointed by its administrators, before its members can go on; a new space on this broker would rest on the same broker.",
         ),
+        Some(rtk_sdk::ForkResponse::CustodianRevoked {
+            creator, handle, ..
+        }) => (
+            ForkFault::Custodian { creator, handle },
+            "PRD §7.7: one custodian signed two uses of the same place in this secret's budget, so its state was rolled back or runs twice, and nobody can say how often the secret was used. Its key does not count any more on this device. Whoever created the secret has to rotate the credential at its source, that is at the service that issued it, before sharing it again. Whoever runs that custodian has to set up a new one. Then agree over another channel who goes on: one of you runs `rtk space recover` with the step `propose` and names them in `members`.",
+        ),
+        Some(rtk_sdk::ForkResponse::ConflictingReservations { .. }) => (
+            ForkFault::Unattributed,
+            "PRD §7.7: two custodians each say that they won the same use of this secret. That does not show who is wrong: the server may have shown them different histories. Whoever created the secret should rotate the credential at its source, that is at the service that issued it, because it was used more often than allowed. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
+        ),
         None => (
             ForkFault::Unattributed,
             "PRD §7.7: the evidence does not show who conflicted, so who goes on is your decision. `disputed_with` lists whose statement or change this device disagreed with; that proves nothing against them. Compare over another channel what the other members see. Then one of you runs `rtk space recover` with the step `propose` and names in `members` everybody who goes on.",
@@ -224,7 +244,7 @@ async fn recover(
                     "PRD §7.7: this space is not stopped here; `rtk space create` starts another one",
                 )
             } else if members.is_none()
-                && let (ForkFault::Unattributed, guidance) =
+                && let (ForkFault::Unattributed | ForkFault::Custodian { .. }, guidance) =
                     respond(endpoint.fork_response(space).await.ok())
             {
                 Some(guidance)
