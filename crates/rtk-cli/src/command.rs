@@ -1558,7 +1558,7 @@ fn provision_extension(args: &ExtProvisionArgs, state: &Path) -> Result<Value, L
 simple_group!(IntroductionCommand { Send => IntroductionSend });
 simple_group!(AirlockCommand { List => AirlockList, Decline => AirlockDecline });
 simple_group!(ArchiveCommand { Read => ArchiveRead, Rotate => ArchiveRotate });
-simple_group!(HandleCommand { Issue => HandleIssue, Rename => HandleRename, Resolve => HandleResolve });
+simple_group!(HandleCommand { Successor => HandleSuccessor, Reserve => HandleReserve, Issue => HandleIssue, Approve => HandleApprove, Rename => HandleRename, Resolve => HandleResolve });
 simple_group!(ReputationCommand { Inspect => ReputationInspect, Respond => ReputationRespond });
 simple_group!(ConfigCommand { Get => ConfigGet, Set => ConfigSet });
 simple_group!(DisclosureCommand { Detail => DisclosureDetail });

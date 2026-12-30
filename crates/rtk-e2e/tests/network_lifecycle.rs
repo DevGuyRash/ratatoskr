@@ -612,6 +612,17 @@ async fn native_fetches_use_the_registered_relay_and_never_retry_a_failed_relay_
         "the shipped daemon's directory API uses the relay without direct-fetch acknowledgement"
     );
 
+    let unknown = rtk_api::dto::HandleRequest {
+        handle: "private-handle@example.test".into(),
+    };
+    let answer = daemon.call::<rtk_api::ops::HandleResolve>(&unknown).await;
+    assert_eq!(answer.reply.outcome(), Some(&Outcome::TargetUnavailable));
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        8,
+        "the daemon looked up the exact name through the relay"
+    );
+
     offline.store(true, Ordering::SeqCst);
     let error = fetcher
         .send(

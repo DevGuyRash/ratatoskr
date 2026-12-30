@@ -871,7 +871,10 @@ catalogue! {
     SubscriptionRequest: "subscription.request", 4, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
     ReputationInspect: "reputation.inspect", 4, PageRequest => Page<ReputationInput>, Read, false, "Read the observations that reached this device. Each names the observer, evidence, age and whether the subject answered. Coverage depends on existing direct spaces.";
     ReputationRespond: "reputation.respond", 4, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
+    HandleSuccessor: "handle.successor", 1, SuccessorRequest => SuccessorView, Identity, false, "Sign or verify a cross-organization statement, or publish its authorized forward. No roles or memberships transfer.";
+    HandleReserve: "handle.reserve", 1, HandleRequest => HandleRequest, Identity, false, "Reserve an unissued name and its confusable spellings in this organization without publishing it.";
     HandleIssue: "handle.issue", 3, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
+    HandleApprove: "handle.approve", 1, HandleRenameRequest => HandleRenameRequest, Identity, false, "Sign an exact rename and optional forwarding deadline for the organization operator.";
     HandleRename: "handle.rename", 3, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
     Up: "up", 8, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
     Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
@@ -1110,7 +1113,7 @@ catalogue! {
     DirectoryList: "directory.list", 3, ListingEditRequest => ListingView, Identity, false, "List a principal, as its controller, or a space, as a holder of `list`, in the public directory under a signed card; nothing else ever lists one.";
     DirectoryEdit: "directory.edit", 3, ListingEditRequest => ListingView, Identity, false, "Edit a card without listing it; a principal's declared availability changes at most once an hour.";
     DirectoryUnlist: "directory.unlist", 2, ListingRequest => ListingView, Identity, false, "Take a card out of the directory for the future without claiming recall of what was seen.";
-    AvailabilityDeclare: "availability.declare", 1, AvailabilityRequest => AvailabilityView, Identity, false, "Declare dormant capability, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.";
+    AvailabilityDeclare: "availability.declare", 1, AvailabilityRequest => AvailabilityView, Identity, false, "Declare dormant capability, optional introduction preference, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.";
     AvailabilityList: "availability.list", 1, SpaceRequest => Vec<AvailabilityView>, Read, false, "Read what the members of a space declare about their availability; never a live state.";
     HandleResolve: "handle.resolve", 4, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
 }

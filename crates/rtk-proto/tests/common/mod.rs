@@ -1172,7 +1172,6 @@ pub fn card() -> Card {
             notify_registrations: 0,
         }),
         availability: Some(CardAvailability {
-            accepts_introductions: true,
             wake_tier: Some(WakeTier::B),
             declared_enforcement: None,
             declared_reach: None,

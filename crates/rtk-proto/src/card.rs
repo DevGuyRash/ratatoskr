@@ -88,8 +88,6 @@ pub struct EgressSummary {
 /// The availability the directory entry shows: declared policy, never measured state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardAvailability {
-    /// Whether introductions are accepted.
-    pub accepts_introductions: bool,
     /// No claim when the controller has not selected a tier.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
     pub wake_tier: Option<WakeTier>,

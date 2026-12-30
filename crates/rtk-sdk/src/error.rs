@@ -15,6 +15,13 @@ pub enum SdkError {
         "This installation comes from an incompatible development build. Set it up anew in a new state directory."
     )]
     IncompatibleInstallation,
+    /// Information only. Never substitute this principal as the destination.
+    #[error("handle-retired")]
+    HandleForward {
+        principal: rtk_types::PrincipalId,
+        org: String,
+        until: Timestamp,
+    },
     /// Public KT reports the quota scope without identifying the reader.
     #[error("overloaded: {0}")]
     LookupLimited(&'static str),
@@ -272,6 +279,7 @@ impl HasOutcome for SdkError {
     fn outcome(&self) -> Outcome {
         match self {
             Self::HistoryFull(_) => Outcome::NotAdmitted,
+            Self::HandleForward { .. } => Outcome::HandleRetired,
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
             SdkError::Store(error) => error.outcome(),
@@ -325,6 +333,7 @@ impl HasOutcome for SdkError {
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),
             SdkError::Link(error) => error.explanation(),
+            Self::HandleForward { principal, org, until } => Some(format!("Retired handle. Forward to {principal} at {org} until {} (Unix ms).", until.as_millis())),
             SdkError::LookupLimited(reason) => Some((*reason).to_owned()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::CarriesEnough => Some(CARRIES_ENOUGH.to_owned()),

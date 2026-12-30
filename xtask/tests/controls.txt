@@ -50,6 +50,7 @@ rtk-sdk.join-decision
 rtk-sdk.join-link-ended/1
 rtk-sdk.join-link/1
 rtk-sdk.leave-request
+rtk-sdk.local-rename
 rtk-sdk.locator-key
 rtk-sdk.mention-result
 rtk-sdk.missed-controls/1

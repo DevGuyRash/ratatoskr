@@ -1613,6 +1613,8 @@ fn member_classes(
 /// A space as this endpoint sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceInfo {
+    /// Authenticated member name changes observed in this space (§25 F4).
+    pub handle_changes: Vec<crate::HandleChange>,
     /// One row per MLS device, including members with no current declarations.
     pub member_classes: Vec<MemberClasses>,
     /// Persisted member-visible name.
@@ -3163,6 +3165,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let removal = crate::removal::of(ctx.tx, &record)?;
     let only_inviter = only_inviter(ctx, &record.policy, &roster);
     Ok(SpaceInfo {
+        handle_changes: crate::org_handles::changes(ctx, &record, &roster)?,
         member_classes: roster
             .iter()
             .map(|member| member_classes(ctx, space, epoch, member))

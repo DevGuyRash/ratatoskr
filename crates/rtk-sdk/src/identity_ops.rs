@@ -621,16 +621,26 @@ impl Endpoint {
                 let Ok(log) = crate::receive::verdict(trusted)? else { continue; };
                 let root = crate::trust::root(ctx, org)?;
                 if root.namespace() != Some(handle.org.as_str()) { continue; }
-                let proof = facts.kt.iter().filter(|proof| matches!(&proof.lookup.identifier, rtk_kt::LookupIdentifier::Handle(name) if name == &handle.as_str())).max_by_key(|proof| proof.lookup.head.size);
-                let Some(proof) = proof else { continue; };
-                let trust = &log.kt;
-                let freshness = rtk_kt::evaluate_freshness(&proof.checkpoint, None, &[], &trust.witnesses, ctx.now, rtk_types::defaults::KT_MAX_STALENESS, &trust.origin, &trust.log_key)?;
-                let verified = freshness.require_fresh(ctx.now)?;
-                if verified.head() != &proof.lookup.head { return Err(Outcome::PolicyInputStale.into()); }
-                let entry = rtk_kt::verify_lookup(&proof.lookup, trust.vrf)?;
+                let canonical = handle.as_str();
+                let proof = facts.kt.iter().filter(|proof| {
+                    matches!(&proof.lookup.identifier, rtk_kt::LookupIdentifier::Handle(name) if name == &canonical)
+                }).max_by_key(|proof| proof.lookup.head.size);
+                let Some(proof) = proof else { continue };
+                // A fresh lookup of another name or of the principal can already
+                // show this retirement. Never address the old name on older evidence.
+                if facts.kt.iter().any(|other| {
+                    other.lookup.head.size > proof.lookup.head.size
+                        && other.lookup.entry.attributes.iter().any(|attribute| {
+                            matches!(attribute, rtk_kt::KtAttribute::Handle(binding)
+                                if binding.handle == canonical && binding.principal == facts.principal()
+                                    && binding.status == rtk_kt::HandleStatus::Retired)
+                        })
+                }) {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let entry = log.lookup_entry(ctx, proof)?;
                 if entry.principal != facts.principal() || facts.credential.statement.expiry <= ctx.now { return Err(Outcome::PolicyInputStale.into()); }
-                let binding = entry.attributes.iter().find_map(|attribute| match attribute { rtk_kt::KtAttribute::Handle(binding) if binding.handle == handle.as_str() && binding.principal == entry.principal => Some(binding), _ => None }).ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                return match binding.status { rtk_kt::HandleStatus::Active => Ok(binding.principal), rtk_kt::HandleStatus::Retired => Err(Outcome::HandleRetired.into()) };
+                return Ok(entry.principal);
             }
             Err(Outcome::TargetUnavailable.into())
         })

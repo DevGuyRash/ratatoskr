@@ -3194,6 +3194,184 @@
     }
   },
   {
+    "name": "handle_successor",
+    "description": "Sign or verify a cross-organization statement, or publish its authorized forward. No roles or memberships transfer.",
+    "inputSchema": {
+      "$defs": {
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SuccessorAction": {
+          "description": "§25 F4. Sign at either endpoint, verify the two signatures, or publish at the old issuer.",
+          "enum": [
+            "sign",
+            "verify",
+            "publish"
+          ],
+          "type": "string"
+        },
+        "SuccessorRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/SuccessorAction"
+            },
+            "expiry": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "forward_until": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "from": {
+              "type": "string"
+            },
+            "from_principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "proof": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "to": {
+              "type": "string"
+            },
+            "to_principal": {
+              "$ref": "#/$defs/PrincipalId"
+            }
+          },
+          "required": [
+            "action",
+            "from",
+            "from_principal",
+            "to",
+            "to_principal",
+            "expiry"
+          ],
+          "type": "object"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handle.successor/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/SuccessorAction"
+        },
+        "expiry": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "forward_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from": {
+          "type": "string"
+        },
+        "from_principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "proof": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "to": {
+          "type": "string"
+        },
+        "to_principal": {
+          "$ref": "#/$defs/PrincipalId"
+        }
+      },
+      "required": [
+        "action",
+        "from",
+        "from_principal",
+        "to",
+        "to_principal",
+        "expiry"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "handle_reserve",
+    "description": "Reserve an unissued name and its confusable spellings in this organization without publishing it.",
+    "inputSchema": {
+      "$defs": {
+        "HandleRequest": {
+          "additionalProperties": false,
+          "description": "Exact handle lookup only.",
+          "properties": {
+            "handle": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "handle"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handle.reserve/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Exact handle lookup only.",
+      "properties": {
+        "handle": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handle"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "handle_issue",
     "description": "Ask the org authority to issue a handle under controller policy and non-reuse rules.",
     "inputSchema": {
@@ -3241,13 +3419,24 @@
     }
   },
   {
-    "name": "handle_rename",
-    "description": "Rename within the same org with optional bounded forwarding and permanent retirement.",
+    "name": "handle_approve",
+    "description": "Sign an exact rename and optional forwarding deadline for the organization operator.",
     "inputSchema": {
       "$defs": {
         "HandleRenameRequest": {
           "additionalProperties": false,
           "properties": {
+            "approval": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Controller approval of this exact rename, including the deadline."
+            },
             "forward_until": {
               "anyOf": [
                 {
@@ -3279,6 +3468,123 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handle.approve/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Controller approval of this exact rename, including the deadline."
+        },
+        "forward_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from": {
+          "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal",
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "handle_rename",
+    "description": "Rename within the same org with optional bounded forwarding and permanent retirement.",
+    "inputSchema": {
+      "$defs": {
+        "HandleRenameRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "approval": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Controller approval of this exact rename, including the deadline."
+            },
+            "forward_until": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "from": {
+              "type": "string"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "principal",
+            "from",
+            "to"
+          ],
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
         "Timestamp": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -3290,6 +3596,17 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Controller approval of this exact rename, including the deadline."
+        },
         "forward_until": {
           "anyOf": [
             {
@@ -34996,13 +35313,6 @@
                 "null"
               ]
             },
-            "accepts_introductions": {
-              "description": "Declared policy, never a live state; availability changes at most once an hour.",
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
             "capabilities": {
               "items": {
                 "$ref": "#/$defs/CapabilityId"
@@ -35287,13 +35597,6 @@
               },
               "type": [
                 "array",
-                "null"
-              ]
-            },
-            "accepts_introductions": {
-              "description": "Declared policy, never a live state; availability changes at most once an hour.",
-              "type": [
-                "boolean",
                 "null"
               ]
             },
@@ -35590,13 +35893,20 @@
   },
   {
     "name": "availability_declare",
-    "description": "Declare dormant capability, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.",
+    "description": "Declare dormant capability, optional introduction preference, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.",
     "inputSchema": {
       "$defs": {
         "AvailabilityRequest": {
           "additionalProperties": false,
           "description": "Declare what only members of shared spaces see. The whole declaration is replaced.",
           "properties": {
+            "accepts_introductions": {
+              "description": "Omit to withhold the introduction preference from members too.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "dormant_capable": {
               "description": "The principal can be started for a wake: a static capability, never a live state.",
               "type": "boolean"
@@ -35633,6 +35943,13 @@
       "additionalProperties": false,
       "description": "Declare what only members of shared spaces see. The whole declaration is replaced.",
       "properties": {
+        "accepts_introductions": {
+          "description": "Omit to withhold the introduction preference from members too.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "dormant_capable": {
           "description": "The principal can be started for a wake: a static capability, never a live state.",
           "type": "boolean"

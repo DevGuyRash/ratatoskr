@@ -463,7 +463,6 @@
       "accepted_operations": [
         "review"
       ],
-      "accepts_introductions": true,
       "capabilities": [
         "template.team"
       ],
@@ -550,6 +549,12 @@
     "capability_ref": "@capability-ref",
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "handle.approve": {
+    "forward_until": null,
+    "from": "",
+    "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "to": ""
+  },
   "handle.issue": {
     "handle": "",
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -559,6 +564,9 @@
     "from": "",
     "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "to": ""
+  },
+  "handle.reserve": {
+    "handle": "office@example.test"
   },
   "handle.resolve": {
     "handle": ""
@@ -1540,5 +1548,15 @@
       "seq": 7,
       "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     }
+  },
+  "handle.successor": {
+    "action": "sign",
+    "expiry": 2000,
+    "forward_until": null,
+    "from": "member@example.test",
+    "from_principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "proof": null,
+    "to": "member@other.test",
+    "to_principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaba"
   }
 }

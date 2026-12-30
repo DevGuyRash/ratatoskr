@@ -651,9 +651,8 @@ async fn dispatch_scoped(
             apart(move || org_root::dispatch(operation, request, context))
         }
         KeyList | KeyBind | KeyRevoke => apart(move || key::dispatch(operation, request, context)),
-        HandleIssue | HandleRename | HandleResolve => {
-            apart(move || handle::dispatch(operation, request, context))
-        }
+        HandleSuccessor | HandleReserve | HandleIssue | HandleApprove | HandleRename
+        | HandleResolve => apart(move || handle::dispatch(operation, request, context)),
         SpaceCreate
         | SpaceList
         | SpaceGet
@@ -941,6 +940,10 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        handle_changes: info.handle_changes.iter().map(|change| rtk_api::dto::HandleChangeView {
+            principal: change.principal, from: change.from.clone(), to: change.to.clone(),
+            initiator: change.initiator.clone(), at: change.at,
+        }).collect(),
         member_classes: info.member_classes.iter().map(|row| rtk_api::dto::MemberClassView {
             comparison: row.comparison.as_ref().map(|state| comparison_view(state).0),
             principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,

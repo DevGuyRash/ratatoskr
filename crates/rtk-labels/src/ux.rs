@@ -212,7 +212,6 @@ pub struct PublicCard {
     pub description: String,
     pub capabilities: Vec<String>,
     pub accepted_operations: Vec<String>,
-    pub accepts_introductions: Option<bool>,
     pub wake_tier: Option<String>,
     pub gateway: Option<String>,
     pub handle: Option<String>,

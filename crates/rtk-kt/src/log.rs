@@ -132,6 +132,19 @@ pub enum KtAttribute {
     SponsoredAdmission(Box<rtk_proto::Signed<rtk_proto::SponsoredAdmission>>),
     /// A handle binding, live or retired.
     Handle(HandleBinding),
+    /// Destination authorized for one retired name. The binding carries the deadline.
+    HandleForward {
+        from: String,
+        principal: PrincipalId,
+        org: String,
+    },
+    /// A rename in this principal's namespace. Its spaces are never listed here (§25 F4).
+    HandleRename {
+        from: String,
+        to: String,
+        organization_initiated: bool,
+        at: Timestamp,
+    },
     /// An external key's role binding.
     ExternalKeyRole(ExternalKeyRoleBinding),
     /// Public material for a verified two-way statement (§4.11). Only meaningful

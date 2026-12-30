@@ -664,7 +664,12 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         resolve(&bob, "carolyn@example.org")["result"]["principal"],
         carol
     );
-    // Asked by somebody who did not look it up before: a lookup stays good for a while.
+    // The new name proves the cached binding has been retired too.
+    assert_eq!(
+        resolve(&bob, "carol@example.org")["outcome"],
+        "handle-retired"
+    );
+    // Also asked by somebody who did not look it up before.
     assert_eq!(
         resolve(&ada, "carol@example.org")["outcome"],
         "handle-retired"
@@ -1051,6 +1056,125 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     }
     ada_daemon.stop();
     bob_daemon.stop();
+}
+
+#[test]
+fn reserved_names_stay_private_and_block_lookalikes_after_restart() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (member, service, principal) = server.enroll_agent();
+    let reserve = |machine: &Machine, name: &str| {
+        machine.rtk(&[
+            "handle",
+            "reserve",
+            "--args",
+            &json!({"handle":name}).to_string(),
+        ])["reply"]
+            .take()
+    };
+    assert_eq!(
+        reserve(&member, "staff@example.org")["outcome"],
+        "not-admitted"
+    );
+    assert_eq!(
+        reserve(&server.machine, "staff@other.org")["outcome"],
+        "policy-denied"
+    );
+    assert_eq!(
+        reserve(&server.machine, "Carol@example.org")["result"]["handle"],
+        "carol@example.org"
+    );
+    running.stop();
+    let running = server.run();
+    for name in ["carol@example.org", "caro1@example.org"] {
+        let issue = json!({"principal":principal,"handle":name});
+        let reply = server
+            .machine
+            .rtk(&["handle", "issue", "--args", &issue.to_string()]);
+        assert_eq!(reply["reply"]["outcome"], "handle-unavailable", "{reply}");
+    }
+    let resolve = |name: &str| {
+        member.rtk(&[
+            "handle",
+            "resolve",
+            "--args",
+            &json!({"handle":name}).to_string(),
+        ])["reply"]
+            .take()
+    };
+    let unknown = resolve("unused@example.org");
+    assert_eq!(unknown["outcome"], "target-unavailable");
+    assert_eq!(resolve("carol@example.org"), unknown);
+    service.stop();
+    running.stop();
+}
+
+#[test]
+fn only_a_member_can_opt_into_a_handle_forward() {
+    use rtk_env::Clock;
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (member, service, principal) = server.enroll_agent();
+    let (peer, peer_service, peer_id) = server.enroll_agent();
+    let space = open_direct(&member, &peer_id);
+    let old = "orchard@example.org";
+    let issue = json!({"principal":principal,"handle":old});
+    server
+        .machine
+        .done(&["handle", "issue", "--args", &issue.to_string()]);
+    let until = rtk_env::SystemClock
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_days(1));
+    let request =
+        json!({"principal":principal,"from":old,"to":"meadow@example.org","forward_until":until});
+    let refused = server
+        .machine
+        .rtk(&["handle", "rename", "--args", &request.to_string()]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    let signed = member.done(&["handle", "approve", "--args", &request.to_string()]);
+    let mut altered = signed.clone();
+    altered["to"] = json!("forest@example.org");
+    let refused = server
+        .machine
+        .rtk(&["handle", "rename", "--args", &altered.to_string()]);
+    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
+    server
+        .machine
+        .done(&["handle", "rename", "--args", &signed.to_string()]);
+    let lookup = member.rtk(&[
+        "handle",
+        "resolve",
+        "--args",
+        &json!({"handle":old}).to_string(),
+    ]);
+    assert_eq!(lookup["reply"]["outcome"], "handle-retired", "{lookup}");
+    let reason = lookup["reply"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&principal)
+            && reason.contains("example.org")
+            && reason.contains(&until.as_millis().to_string()),
+        "{lookup}"
+    );
+    let rename =
+        json!({"principal":principal,"from":"meadow@example.org","to":"river@example.org"});
+    server
+        .machine
+        .done(&["handle", "rename", "--args", &rename.to_string()]);
+    let query = json!({"handle":"river@example.org"}).to_string();
+    peer.wait_for(&["handle", "resolve", "--args", &query], |answer| {
+        (answer["principal"] == principal).then_some(())
+    });
+    let view = peer.done(&["space", "get", &space]);
+    let changes = view["handle_changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["initiator"], "requested by the principal");
+    assert_eq!(changes[1]["from"], "meadow@example.org");
+    assert_eq!(changes[1]["to"], "river@example.org");
+    assert_eq!(changes[1]["principal"], principal);
+    assert_eq!(changes[1]["initiator"], "renamed by example.org");
+    peer_service.stop();
+    service.stop();
+    running.stop();
 }
 
 #[test]
@@ -2240,6 +2364,81 @@ fn partner_member(server: &Server) -> (Machine, Service, String) {
     machine.done(&["install", "--partner-orgs", &list]);
     let (daemon, _) = machine.up();
     (machine, daemon, principal)
+}
+
+#[test]
+fn successor_statements_need_both_organizations_members_and_transfer_no_membership() {
+    use rtk_env::Clock;
+    let mut here = Server::set_up_on(Machine::new().for_partners(), rtk_testkit::free_port());
+    let mut there = Server::set_up_for(
+        Machine::new().for_partners(),
+        rtk_testkit::free_port(),
+        "example.net",
+    );
+    let _watching = [watched(&mut here), watched(&mut there)];
+    let running = peer_operators(&here, &there);
+    let (old, left, old_id) = partner_member(&here);
+    let (new, right, new_id) = partner_member(&there);
+    let space = old.done(&["space", "create", "--name", "Private"])["space"].clone();
+    for (server, principal, name) in [
+        (&here, &old_id, "past@example.org"),
+        (&there, &new_id, "next@example.net"),
+    ] {
+        server.machine.done(&[
+            "handle",
+            "issue",
+            "--args",
+            &json!({"principal":principal,"handle":name}).to_string(),
+        ]);
+    }
+    let expiry = rtk_env::SystemClock
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_days(1));
+    let input = json!({"action":"sign","from_principal":old_id,"to_principal":new_id,"from":"past@example.org","to":"next@example.net","expiry":expiry,"forward_until":expiry});
+    let sign = |machine: &Machine, request: &Value| {
+        machine.wait_within(
+            INTRODUCED,
+            &["handle", "successor", "--args", &request.to_string()],
+            |reply| reply.get("request").cloned(),
+        )
+    };
+    let first = sign(&old, &input);
+    let mut incomplete = first.clone();
+    incomplete["action"] = json!("verify");
+    let refusal = here
+        .machine
+        .rtk(&["handle", "successor", "--args", &incomplete.to_string()]);
+    assert_ne!(refusal["reply"]["status"], "completed", "{refusal}");
+    let mut both = sign(&new, &first);
+    both["action"] = json!("publish");
+    let published = here
+        .machine
+        .done(&["handle", "successor", "--args", &both.to_string()]);
+    assert_eq!(published["verified"], true);
+    let ask = json!({"handle":"past@example.org"});
+    let retired = new.rtk(&["handle", "resolve", "--args", &ask.to_string()]);
+    assert_eq!(retired["reply"]["outcome"], "handle-retired", "{retired}");
+    let reason = retired["reply"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&new_id) && reason.contains("example.net"),
+        "{reason}"
+    );
+    both["action"] = json!("verify");
+    let view = new.done(&["handle", "successor", "--args", &both.to_string()]);
+    assert_eq!(view["verified"], true);
+    assert!(
+        view["statement"]
+            .as_str()
+            .unwrap()
+            .contains("No authority or membership")
+    );
+    let denied = new.rtk(&["space", "get", space.as_str().unwrap()]);
+    assert_ne!(denied["reply"]["status"], "completed", "{denied}");
+    left.stop();
+    right.stop();
+    for service in running {
+        service.stop();
+    }
 }
 
 /// Two operators peer their servers and list each other's organization (§18.1), with nothing but

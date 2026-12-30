@@ -3422,7 +3422,6 @@ pub fn principal_card(
             owner: id.principal,
             egress: Some(rtk_proto::EgressSummary::default()),
             availability: Some(rtk_proto::CardAvailability {
-                accepts_introductions: true,
                 wake_tier: Some(tier),
                 declared_enforcement: None,
                 declared_reach: None,

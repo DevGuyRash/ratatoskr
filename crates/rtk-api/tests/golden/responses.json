@@ -7845,6 +7845,19 @@
     },
     "schema": "cli.json.grant.revoke/3"
   },
+  "handle.approve": {
+    "operation": "handle.approve",
+    "reply": {
+      "result": {
+        "forward_until": null,
+        "from": "",
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "to": ""
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.handle.approve/1"
+  },
   "handle.issue": {
     "operation": "handle.issue",
     "reply": {
@@ -7868,6 +7881,16 @@
       "status": "completed"
     },
     "schema": "cli.json.handle.rename/3"
+  },
+  "handle.reserve": {
+    "operation": "handle.reserve",
+    "reply": {
+      "result": {
+        "handle": "office@example.test"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.handle.reserve/1"
   },
   "handle.resolve": {
     "operation": "handle.resolve",
@@ -11487,5 +11510,26 @@
         "next_cursor": null
       }
     }
+  },
+  "handle.successor": {
+    "operation": "handle.successor",
+    "reply": {
+      "result": {
+        "request": {
+          "action": "sign",
+          "expiry": 2000,
+          "forward_until": null,
+          "from": "member@example.test",
+          "from_principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "proof": null,
+          "to": "member@other.test",
+          "to_principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaba"
+        },
+        "statement": "Awaiting the other signature.",
+        "verified": false
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.handle.successor/1"
   }
 }

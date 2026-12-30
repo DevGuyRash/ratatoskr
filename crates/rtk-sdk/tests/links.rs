@@ -2835,7 +2835,6 @@ async fn a_controller_can_withdraw_each_class_without_losing_the_listing() {
         .client
         .list_principal(CardEdit {
             name: Some("Worker".into()),
-            accepts_introductions: Some(true),
             wake_tier: Some(Some(WakeTier::D)),
             declared_enforcement: Some(Some(EnforcementClass::X1)),
             declared_reach: Some(Some(ReachClass::R3)),
@@ -2893,7 +2892,12 @@ async fn a_controller_can_withdraw_each_class_without_losing_the_listing() {
         assert_eq!(cards.len(), 1);
         let card = cards[0].verify(&world.alice.endpoint.device_key()).unwrap();
         let availability = card.availability.unwrap();
-        assert!(availability.accepts_introductions);
+        assert!(
+            serde_json::to_value(availability)
+                .unwrap()
+                .get("accepts_introductions")
+                .is_none()
+        );
         assert_eq!(availability.wake_tier, tier);
         assert_eq!(availability.declared_enforcement, enforcement);
         assert_eq!(availability.declared_reach, None);

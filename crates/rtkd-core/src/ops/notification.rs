@@ -167,9 +167,7 @@ pub(super) async fn dispatch(
                         rtk_sdk::SignalKind::VerifiedReport => Observation::VerifiedReport,
                     },
                     observed_at: view.signal.observed_at,
-                    weight_permille: 1000u16
-                        .checked_shr(u32::try_from(view.half_lives).unwrap_or(u32::MAX))
-                        .unwrap_or(0),
+                    weight_permille: view.weight_permille(),
                     evidence_available: !view.evidence_unavailable,
                     answered: view.answered,
                     response: endpoint

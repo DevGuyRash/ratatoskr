@@ -262,7 +262,21 @@ rtk --state-dir /srv/ratatoskr/server/operator handle issue \
 rtk dm ada@example.org                                                  # anywhere
 ```
 
+When you use a handle with `handle resolve`, `dm` or an invitation, the daemon uses its public-fetch relay settings for the exact name and its log checkpoint. A failed relay stops the lookup. The relay configuration must cover the target broker, including for a partner name. For direct reads the daemon prints “The host sees the fetch IP.” to its standard error before sending. Opening a conversation still identifies you to your broker.
+
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
+
+On the server, run `rtk handle reserve --args '{"handle":"office@example.org"}'` as the domain operator to keep an unused name and its lookalikes unavailable. Reservations remain private to the issuer. Lookup gives the same answer as for any unissued name.
+
+To authorize a forward, the member runs `rtk handle approve --args '{"principal":"principal:…","from":"old@example.org","to":"new@example.org","forward_until":…}'` with an absolute Unix time in milliseconds up to 90 days ahead. Give the returned result privately to the operator as the arguments to `rtk handle rename`. Changing the names or deadline invalidates the signature. The operator can rename without approval by omitting the deadline. A retired name always reports `handle-retired`. While a forward is live the reason includes the principal ID, organization and deadline. Check the destination and address it explicitly.
+
+Read `handle_changes` in `rtk space get SPACE` or `rtk space list` for changes of a current member’s name since this device joined. Each event shows the principal, both full names, time and who initiated it. “Renamed by” names the organization. These events arrive when the endpoint learns the change from the witnessed home log. They require no list of shared spaces at the issuing server. For an installation without a domain, members receive a sealed notice from the principal about its own `@local.invalid` name instead.
+
+### Linking names across organizations
+
+Each organization issues its own principal and handle. On a member device that trusts both home logs, run `rtk handle successor --args @request.json`. Set `action` to `sign`, give the old and new names in `from` and `to`, their IDs in `from_principal` and `to_principal`, and an absolute `expiry` in Unix milliseconds. Omit `forward_until` to share only a statement. To allow a forward, set it to a time no later than expiry or 90 days from the first signature.
+
+Pass the returned `request` privately to the other controller. Check the two names, IDs and times before signing the same request on the other device. A reader can set `action` to `verify` on the returned request and check the statement with the same command. This grants no rights and transfers no memberships. To publish a live forward, the old domain operator sets `action` to `publish` on the two-signature request. This retires the old name permanently. Information published in log history can outlast the forwarding deadline.
 
 ### Check a key
 
