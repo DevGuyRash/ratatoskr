@@ -49,9 +49,12 @@ async fn reissued() -> Reissue {
     )
     .unwrap();
     let (submission, confirmation) = f.human_submission(&ticket.ticket, cert, &key, None);
-    a.enroll_human(ticket.token, proof, submission, confirmation)
+    let issued = a
+        .enroll_human(ticket.token, proof, submission, confirmation)
         .await
         .unwrap();
+    assert!(!old.credential.statement.reissued);
+    assert!(issued.credential.statement.reissued);
     Reissue {
         a,
         f,

@@ -1245,10 +1245,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(dk).await?.is_some() || self.db.raw(public_key).await?.is_some() {
             return Err(Error::Refused(Outcome::DeviceDuplicate));
         }
+        let reissue = self
+            .db
+            .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
+            .await?;
         let credential = self
             .sign(PrincipalCredential {
                 enrollment_passkey,
-                reissued: false,
+                reissued: reissue.is_some(),
                 home_nonce: plan.home_nonce,
                 principal_id: plan.principal,
                 kind: plan.kind,
@@ -1287,11 +1291,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             recovery_binding: None,
             recoveries: Vec::new(),
         };
-        if let Some(notice) = self
-            .db
-            .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
-            .await?
-        {
+        if let Some(notice) = reissue {
             // Re-read under the same KT transaction that records the replacement.
             // An operator may have expelled the person since the invitation was issued.
             let previous: PrincipalRecord = self
