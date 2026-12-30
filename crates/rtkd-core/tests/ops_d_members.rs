@@ -4048,6 +4048,9 @@ async fn request_explanation_keeps_per_hop_versions_and_lower_settlement() {
         trace.budgets,
         vec![BudgetTrace {
             request,
+            assurance: "space slice only. Uncontrolled spend is advisory, no bound".into(),
+            credentials: "not established by a sequencer claim".into(),
+            disputed: None,
             reserved: 17,
             settled: Some(7),
             unit: "tokens".into()
