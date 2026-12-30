@@ -8829,7 +8829,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/11"
+    "schema": "cli.json.message.send/12"
   },
   "notice.cancel": {
     "operation": "notice.cancel",
@@ -9163,7 +9163,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/18"
+    "schema": "cli.json.preflight/19"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -9885,11 +9885,12 @@
           "header_digest": "header:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "seq": 7,
           "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
-        }
+        },
+        "note": "handed over; it can be used once the device that gave it has confirmed that it stands"
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.forward/2"
+    "schema": "cli.json.secret.forward/3"
   },
   "secret.get": {
     "operation": "secret.get",

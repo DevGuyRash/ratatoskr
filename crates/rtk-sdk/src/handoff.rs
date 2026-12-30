@@ -55,6 +55,7 @@ impl Statement for IngestAttachments {
 /// its creator policy, never a value or decryption key. The custodian independently verifies
 /// its policy/envelope binding before installation.
 pub struct VerifiedSecret {
+    pub repair: Option<Box<rtk_proto::SecretRepair>>,
     message: MessageRef,
     sender: DeviceId,
     payload: SecretPayload,
@@ -299,12 +300,13 @@ fn secret(
     check_secret_constraints(ctx, &record, &crate::secret_consent::uses(payload))?;
     let limits = constraints(ctx, &record)?;
     let mut payload = payload.clone();
+    let mut repair = None;
     for e in payload
         .envelopes
         .iter_mut()
         .filter(|e| e.device == ctx.inner.device)
     {
-        crate::secret_delivery::replace(ctx, e)?;
+        repair = crate::secret_delivery::replace(ctx, e)?;
     }
     payload
         .envelopes
@@ -314,6 +316,7 @@ fn secret(
     }
     Ok((
         VerifiedSecret {
+            repair,
             message,
             sender: validated.header().statement.sender_device,
             payload,

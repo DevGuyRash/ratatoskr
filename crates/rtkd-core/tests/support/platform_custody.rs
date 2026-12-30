@@ -354,6 +354,7 @@ impl Custody {
             require_charged: false,
             require_attested: false,
             q_l: None,
+            carry_key: None,
             revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
         };
         let mut seed = Zeroizing::new([0u8; 32]);

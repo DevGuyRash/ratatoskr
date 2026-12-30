@@ -2074,7 +2074,12 @@ async fn still_a_member() {
     let daemon = Daemon::start(&base).await;
     let (space, bridge) = (base.space, base.member.principal);
     let id = attached(&base, &daemon).await;
-    base.bridge.adopt().await.unwrap();
+    let adopted = sdk_until(&base, || async {
+        let found = base.bridge.adopt().await.unwrap();
+        (!found.is_empty()).then_some(found)
+    })
+    .await;
+    assert_eq!(adopted, [Adoption::Adopted(id)]);
     assert!(names_the_bridge(&daemon, space).await);
     let admin = || rtk_policy::Right::new("space:admin").unwrap();
     base.grant(&base.carol, |rights| {
@@ -2279,7 +2284,7 @@ async fn delayed_delivery() {
 
     base.world.held.send_replace(deployment::Held {
         spaces: vec![space],
-        from_commit: false,
+        ..Default::default()
     });
     base.a = base.world.client(&base.alice).await;
     base.pass_time(&clock, rtk_types::DurationMs::from_hours(25))

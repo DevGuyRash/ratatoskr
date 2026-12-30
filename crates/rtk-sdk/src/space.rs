@@ -894,6 +894,11 @@ pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
         Some(old) if old.policy.generation == record.policy.generation => {}
         old => {
             if let Some(old) = old {
+                if old.policy.retention_floor != record.policy.retention_floor
+                    || old.policy.retention_ceiling != record.policy.retention_ceiling
+                {
+                    crate::derivation::reconsider_burns(tx, record.space)?;
+                }
                 store_retention_envelope(tx, old.space, &old.policy.envelope()?)?;
             }
             store_retention_envelope(tx, record.space, &record.policy.envelope()?)?;
@@ -5622,6 +5627,9 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         paired_at: None,
     };
     store(ctx.tx, &record)?;
+    if joins_again {
+        crate::derivation::readmitted(ctx, space)?;
+    }
     crate::let_in::joined(ctx, space, rejoined && !joins_again)?;
     // The state as it stands after the Add replaces the invitation's, which was signed before it.
     // Everything in it was sequenced by then, so it is judged at that time.

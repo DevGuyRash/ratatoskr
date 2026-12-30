@@ -5,7 +5,7 @@ mod common;
 use common::{Member, OffClock, WAIT, eventually, introduce, system_pki};
 use rtk_kt::{KtAttribute, KtEntry};
 use rtk_policy::SpaceTemplate;
-use rtk_proto::{PrincipalKind, Signed};
+use rtk_proto::{ControlPayload, Payload, PrincipalKind, Signed};
 use rtk_sdk::{BrokerClient, Endpoint, JoinDecision, OfferedSecret, SecretConsent, SpaceKind};
 use rtk_types::{
     CustodianClass, DurationMs, EnforcementClass, Generation, HasOutcome, MraClass, Outcome,
@@ -55,6 +55,7 @@ async fn space_with(
 
 fn secret(creator: &Member, id: u8, generation: u64, class: MraClass) -> OfferedSecret {
     OfferedSecret {
+        carried_from: None,
         transfer: None,
         authority: None,
         custodians: Default::default(),
@@ -324,6 +325,86 @@ async fn nobody_takes_or_blocks_another_creators_handle() {
     for client in [creators, agents, firsts, rivals] {
         client.close().await;
     }
+}
+
+/// What the asker puts on the wire, and what comes back.
+#[derive(serde::Serialize)]
+struct Offer {
+    to: std::collections::BTreeSet<PrincipalId>,
+    secret: OfferedSecret,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Answer {
+    sender: PrincipalId,
+    secret: [u8; 32],
+    refusal: Option<Outcome>,
+    acceptance: Option<Signed<rtk_proto::SecretAcceptance>>,
+}
+
+/// A recipient signs for a gift from a space it is not in only under the alias made of that gift,
+/// whatever space the asker names (§7.11 S1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gift_from_outside_is_accepted_only_under_its_alias() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let creator = Member::enroll(&pki, 7261, PrincipalKind::Human).await;
+    let user = Member::enroll(&pki, 7262, PrincipalKind::Human).await;
+    introduce(&creator, &user).await;
+    let creators = BrokerClient::start(creator.endpoint.clone(), broker.connector());
+    let users = BrokerClient::start(user.endpoint.clone(), broker.connector());
+    creators.connected(WAIT).await.unwrap();
+    users.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &creator, &creators, &user).await;
+    let offered = secret(&creator, 9, 2, MraClass::Mra1);
+    let scope = |generation| rtk_proto::secret_scope(offered.handle, Generation(generation));
+    let alias = scope(2).unwrap();
+    for (named, refusal) in [
+        (space, Some(Outcome::PolicyDenied)),
+        (scope(1).unwrap(), Some(Outcome::PolicyDenied)),
+        (alias, None),
+    ] {
+        // This program asks for no other, so the offer is posted as a changed one would.
+        let offer = Offer {
+            to: [user.principal].into(),
+            secret: OfferedSecret {
+                carried_from: Some(named),
+                ..offered.clone()
+            },
+        };
+        let control = Payload::Control(ControlPayload::Domain {
+            name: "rtk.secret.offer/2".into(),
+            body: rtk_codec::to_vec(&offer).unwrap(),
+        });
+        let thread = creator
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .main_thread;
+        let compose = rtk_sdk::Compose::new(space, thread, control);
+        let sent = creator.endpoint.send(compose).await.unwrap();
+        let asked = creators.wait_accepted(sent, WAIT).await.unwrap();
+        let answer = async || {
+            for row in creator.endpoint.history(space).await.unwrap() {
+                if row.message.seq > asked
+                    && let Ok(body) = creator.endpoint.body(row.message).await
+                    && let Payload::Control(ControlPayload::Domain { name, body }) = body.payload
+                    && name == "rtk.secret.offer-answer/2"
+                {
+                    return Some(rtk_codec::from_slice::<Answer>(&body).unwrap());
+                }
+            }
+            None
+        };
+        eventually(&creator.endpoint, || async { answer().await.is_some() }).await;
+        let answer = answer().await.unwrap();
+        assert_eq!(answer.sender, creator.principal);
+        assert_eq!(answer.refusal, refusal);
+        let signed = answer.acceptance.map(|signed| signed.statement.space);
+        assert_eq!(signed, refusal.is_none().then_some(alias));
+    }
+    creators.close().await;
+    users.close().await;
 }
 
 /// Sealing needs a member with a published custodian, proven at a fresh head; the strongest is

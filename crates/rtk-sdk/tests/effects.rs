@@ -1699,6 +1699,38 @@ async fn an_ambiguous_at_least_once_e3_effect_is_retried_and_the_duplicate_count
     p.b.close().await;
 }
 
+/// The gateway uses at-most-once adapters. Exercise its shared status reader
+/// with an operation that permits a second attempt after an ambiguous answer.
+#[cfg(feature = "secret-driver")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_later_refusal_cannot_settle_an_earlier_attempt() {
+    let _serial = FAILPOINTS.lock().await;
+    let p = pair(PING_E3, 321).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(&ca, ExternalMode::NonConforming).await;
+    let network = loopback_network(&ca, p.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let limits = Limits {
+        absolute: DurationMs::from_secs(2),
+        ..Limits::default()
+    };
+    let system = HttpSystem::new(network, limits, e3_tolerant_target(&fake));
+    fake.queue(Disposition::DelayAfter(Duration::from_secs(3)));
+    fake.queue(Disposition::FailBefore(422));
+    let runner = EffectRunner::new(p.bob.endpoint.clone());
+    runner.run(&p.b, p.space, p.request, &system).await.unwrap();
+    assert_eq!(fake.counts().requests, 2);
+    assert_eq!(fake.counts().performed, 1);
+    assert_eq!(runner.attempts(p.space, p.request).await.unwrap().len(), 2);
+    assert_eq!(
+        rtk_sdk::secret_driver::bound::recorded(&runner, p.space, p.request)
+            .await
+            .0,
+        Outcome::OutcomeUnknown { reason: None }
+    );
+    p.a.close().await;
+    p.b.close().await;
+}
+
 struct CrashBeforeRetry(HttpSystem, bool);
 impl rtk_sdk::ExternalSystem for CrashBeforeRetry {
     fn declaration(&self) -> ExternalDeclaration {
@@ -6455,6 +6487,10 @@ where
             .is_none()
     );
     assert_eq!(fake.counts().requests, 1);
+    assert_eq!(
+        bound::recorded(&runner, space, request).await.1,
+        "the use was performed, and its output can no longer be released"
+    );
     let recovered = runner.run(&a, space, request, &system).await.unwrap();
     assert!(matches!(
         bound::projection(recovered),

@@ -85,15 +85,27 @@ macro_rules! administrator {
 }
 pub(crate) use administrator;
 
+/// The gateway follows its own authenticated release log (§25 B2).
+#[derive(Clone, Debug)]
+pub struct GatewayRelease {
+    pub executable: PathBuf,
+    pub release: PathBuf,
+    pub trust: Option<PathBuf>,
+}
+
 /// Where the installed executable lives: root-owned, so that no service or agent identity can
 /// replace what runs.
 pub const PREFIX: &str = "/opt/ratatoskr";
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn gateway_program() -> PathBuf {
+    Path::new(PREFIX).join("rtk-gateway")
+}
 /// Root-owned configuration, signed records and the installation receipt.
 pub const CONFIGURATION: &str = "/etc/ratatoskr";
 /// The user unit of the starter (§17.5). It runs in the session of an account that enables it, as
 /// that account, and never by the installation's own doing.
 pub const STARTER_UNIT: &str = "rtkd-starter.service";
-/// The dedicated system user of every custodian (§17.5). On Windows each has an account of its own
+/// The dedicated system user of endpoint and bridge custodians (§17.5). On Windows each has an account of its own
 /// whose name begins with this.
 pub const CUSTODIAN_USER: &str = "rtk-custodian";
 /// The §17.5 row a system install's custodian constructs, as `rtk_labels::platform` names it.
@@ -114,21 +126,26 @@ const RUNTIME: &str = if cfg!(target_os = "macos") {
 };
 
 /// A service that runs an endpoint, and so has a custodian of its own: the member's endpoint, or
-/// a bridge, which is its own principal (§17.6). Each custodian admits one of these users.
+/// a bridge or gateway with its own principal (§17.6). Each custodian admits one of these users.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Service {
     Endpoint,
     Bridge(BridgePlatform),
+    Gateway,
 }
 impl Service {
     pub fn name(self) -> String {
         match self {
             Self::Endpoint => "endpoint".into(),
+            Service::Gateway => "gateway".into(),
             Self::Bridge(platform) => format!("bridge-{}", platform.as_str()),
         }
     }
     pub fn parse(name: &str) -> Result<Self> {
+        if name == "gateway" {
+            return Ok(Self::Gateway);
+        }
         if name == "endpoint" {
             return Ok(Self::Endpoint);
         }
@@ -147,13 +164,30 @@ impl Service {
     pub fn unit(self) -> String {
         match self {
             Self::Endpoint => "rtkd-run.service".into(),
+            Service::Gateway => "rtkd-gateway.service".into(),
             Self::Bridge(_) => format!("rtkd-{}.service", self.name()),
         }
     }
     pub fn custodian_unit(self) -> String {
         match self {
             Self::Endpoint => "rtkd-custodian.service".into(),
+            Service::Gateway => "rtkd-custodian-gateway.service".into(),
             Self::Bridge(_) => format!("rtkd-custodian-{}.service", self.name()),
+        }
+    }
+    /// The operator reaches a gateway only through its own management
+    /// socket. It has no daemon API or operator seed.
+    pub(crate) fn credentials(self) -> &'static [&'static str] {
+        match self {
+            Self::Gateway => &["link"],
+            _ => &["link", "api"],
+        }
+    }
+    /// The gateway's key store is private even from the other custodians.
+    pub fn custody_account(self) -> &'static str {
+        match self {
+            Self::Gateway => "rtk-gateway-custodian",
+            _ => CUSTODIAN_USER,
         }
     }
     /// The service's private state.
@@ -173,18 +207,18 @@ impl Service {
     /// The directory the keys of the custodian that serves it are under ([`custody_root`]).
     #[cfg(not(windows))]
     pub fn custody_root(self) -> PathBuf {
-        custody_root()
+        Path::new("/var/lib").join(self.custody_account())
     }
     /// The state of the custodian that serves it, inside [`custody_root`].
     #[cfg(not(windows))]
     pub fn custodian_state(self) -> PathBuf {
-        custody_root().join(self.name())
+        self.custody_root().join(self.name())
     }
     /// The one socket that custodian takes its client's calls on.
     #[cfg(not(windows))]
     pub fn custodian_socket(self) -> PathBuf {
         Path::new(RUNTIME)
-            .join(CUSTODIAN_USER)
+            .join(self.custody_account())
             .join(self.name())
             .join("control.sock")
     }
@@ -195,7 +229,7 @@ impl Service {
         [Email, Slack, Github, Discord, Sms, Teams, Voice]
             .map(Self::Bridge)
             .into_iter()
-            .chain([Self::Endpoint])
+            .chain([Self::Endpoint, Self::Gateway])
             .find(|service| directory == service.state() || directory == service.custodian_state())
     }
     /// Its operator-provisioned files in [`CONFIGURATION`].
@@ -434,12 +468,23 @@ impl SystemInstall {
         .concat();
         let mut users =
             format!("u {CUSTODIAN_USER} - \"Ratatoskr custodian\" /var/lib/{CUSTODIAN_USER}\n");
+        let mut directories =
+            format!("d /var/lib/{CUSTODIAN_USER} 0700 {CUSTODIAN_USER} {CUSTODIAN_USER} -\n");
         if request.cells {
             // Most distributions make it; whoever is in it may open `/dev/kvm`.
             users.push_str("g kvm -\n");
         }
         for service in &request.services {
             let (name, user) = (service.name(), service.user());
+            let account = service.custody_account();
+            if account != CUSTODIAN_USER {
+                users.push_str(&format!(
+                    "u {account} - \"Ratatoskr gateway custodian\" /var/lib/{account}\n"
+                ));
+                directories.push_str(&format!(
+                    "d /var/lib/{account} 0700 {account} {account} -\n"
+                ));
+            }
             users.push_str(&format!(
                 "u {user} - \"Ratatoskr {name}\" /var/lib/{user}\n"
             ));
@@ -448,10 +493,10 @@ impl SystemInstall {
                 text: Unit {
                     description: format!("custodian of the {name} service"),
                     dependencies: String::new(),
-                    user: CUSTODIAN_USER,
+                    user: account,
                     command: format!("{executable} custodian --service {name}"),
-                    state: format!("{CUSTODIAN_USER}/{name}"),
-                    runtime: format!("{CUSTODIAN_USER}/{name}"),
+                    state: format!("{account}/{name}"),
+                    runtime: format!("{account}/{name}"),
                     credentials: credential_line("link", *service),
                     hardening: &custodian_hardening,
                 }
@@ -466,14 +511,18 @@ impl SystemInstall {
                     user: &user,
                     command: match service {
                         Service::Endpoint => format!("{executable} run --service"),
+                        Service::Gateway => format!("{executable} gateway-service"),
                         Service::Bridge(platform) => {
                             format!("{executable} bridge {} --service", platform.as_str())
                         }
                     },
                     state: user.clone(),
                     runtime: user.clone(),
-                    credentials: credential_line("link", *service)
-                        + &credential_line("api", *service),
+                    credentials: service
+                        .credentials()
+                        .iter()
+                        .map(|name| credential_line(name, *service))
+                        .collect(),
                     hardening: "",
                 }
                 .text(),
@@ -491,7 +540,7 @@ impl SystemInstall {
         });
         files.push(InstallFile {
             relative_path: "tmpfiles.d/ratatoskr.conf".into(),
-            text: format!("d /var/lib/{CUSTODIAN_USER} 0700 {CUSTODIAN_USER} {CUSTODIAN_USER} -\n"),
+            text: directories,
         });
         Ok(Self { files })
     }

@@ -25,6 +25,7 @@ on_both! {
     expired_authority_cannot_burn_or_close => ends;
     a_clock_step_back_does_not_predate_the_message => rollback;
     published_rights_end_at_the_deadline => rights_end;
+    repeated_close_does_not_resolve_a_dispute => repeated_close;
     evidence_burns_only_after_the_dispute_window => dispute_close;
     a_closed_space_takes_nothing_new_and_stays_closed => space_close;
     acknowledgments_burn_when_the_last_recipient_gave_one => after_ack;
@@ -115,6 +116,45 @@ async fn burns(
 /// Long enough for the sequencer's maintenance to have run.
 async fn settle() {
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+}
+
+async fn repeated_close(env: Env) {
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let space = create_space(&mut owner).await;
+    let request = Spec::request(EffectClass::E1);
+    let sent = post(&mut owner, space, 0, &request, |header| {
+        burns_on(header, BurnTrigger::OnDisputeClose)
+    })
+    .await
+    .unwrap();
+    let target = sequenced(&sent).0;
+    for (change, generation) in [
+        (StateChange::Claim, 1),
+        (StateChange::DeadLetter, 1),
+        (StateChange::Dispute, 0),
+        (StateChange::DeadLetter, 1),
+    ] {
+        let spec = Spec::claim(request.request, change, Generation(generation));
+        post(&mut owner, space, 0, &spec, |_| {}).await.unwrap();
+        clock.advance(DurationMs::from_secs(1));
+    }
+    owner.close().await;
+    clock.advance(DurationMs::from_days(45));
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    settle().await;
+    assert_eq!(burned(&mut owner, &broker.key, target).await, None);
+    let resolve = Spec::claim(request.request, StateChange::ResolveDispute, Generation(0));
+    post(&mut owner, space, 0, &resolve, |_| {}).await.unwrap();
+    burns(&mut owner, &broker.key, target).await;
+    owner.close().await;
 }
 
 /// PRD §6.5, §8.4 `on-dispute-close`: evidence outlives the operational close. Its burn follows

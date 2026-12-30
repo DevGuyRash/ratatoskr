@@ -154,6 +154,8 @@ impl Doubt {
 /// an anchor names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    requests: crate::request_close::Snapshot,
     /// Later devices inherit the original pair opening, even on readmission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paired_at: Option<Timestamp>,
@@ -173,6 +175,9 @@ struct State {
     /// Last sequenced derivative decisions, including withdrawals (§12.9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     derivatives: BTreeMap<PrincipalId, crate::derivation::Proof>,
+    /// The highest refused generation of everybody who published no decision that counts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    derivative_floors: BTreeMap<PrincipalId, u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     bridge_admissions: BTreeMap<DeviceId, crate::let_in::Binding>,
     /// The bridges attached to the space, and those whose attachment ended before its expiry.
@@ -315,6 +320,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         }
     }
     Ok(State {
+        requests: crate::request_close::snapshot(ctx.tx, space)?,
         paired_at: record.paired_at,
         pending: crate::space_management::pending_changes(ctx.tx, space)?,
         audits,
@@ -326,6 +332,7 @@ fn capture(ctx: &Ctx<'_>, space: SpaceId) -> Result<State> {
         calls: None,
         admissions: admissions(ctx.tx, space)?,
         derivatives: crate::derivation::projections(ctx, space)?,
+        derivative_floors: crate::derivation::floors(ctx, space)?,
         bridge_admissions: crate::let_in::bindings(ctx.tx, space)?,
         bridges: crate::bridge_approval::held(ctx.tx, space)?,
         statement: record.policy_statement,
@@ -349,8 +356,10 @@ fn no_call(call: &crate::calls::Kept) -> bool {
 }
 /// The state of `space` as it is now.
 pub(crate) fn cut(ctx: &Ctx<'_>, space: SpaceId) -> Result<Cut> {
+    let mut state = capture(ctx, space)?;
+    state.requests = crate::request_close::all(ctx.tx, space)?;
     Ok(Cut {
-        state: capture(ctx, space)?,
+        state,
         #[cfg(feature = "calls")]
         call: crate::calls::kept(ctx.tx, space)?,
     })
@@ -359,9 +368,11 @@ pub(crate) fn cut(ctx: &Ctx<'_>, space: SpaceId) -> Result<Cut> {
 /// and those are not judged again.
 pub(crate) fn restore(ctx: &mut Ctx<'_>, space: SpaceId, cut: &Cut) -> Result<()> {
     install(ctx, space, &cut.state)?;
+    crate::request_close::restore(ctx.tx, space, &cut.state.requests)?;
     crate::bridge_approval::restore(ctx.tx, space, &cut.state.bridges)?;
     crate::let_in::restore(ctx.tx, space, &cut.state.bridge_admissions)?;
     crate::derivation::restore(ctx, space, &cut.state.derivatives)?;
+    crate::derivation::restore_floors(ctx, space, &cut.state.derivative_floors)?;
     #[cfg(feature = "calls")]
     crate::calls::restore(ctx.tx, space, &cut.call)?;
     Ok(())
@@ -529,6 +540,7 @@ pub(crate) fn epoch_started(
     crate::permission::follow_roster(ctx, space, own, &group.members, removes, at)?;
     crate::space_management::drop_abandoned(ctx, space, &group.members)?;
     crate::space_management::drop_left(ctx.tx, space, &group.members, removes)?;
+    crate::request_close::epoch(ctx.tx, space, at)?;
     let digest = capture(ctx, space)?.digest()?;
     let mut view = view(ctx.tx, space)?;
     view.starts.insert(group.epoch, digest);
@@ -775,29 +787,16 @@ pub(crate) fn accept(
         crate::approval::returned(ctx.tx, space, commit)?;
     }
 
-    // Never let readmission roll an author back, or refresh an old
-    // decision with the time of the Welcome. A device that missed a control can have refused a
-    // decision for want of it, and then holds an older value under that decision's generation.
-    let missed = missed::any(ctx.tx, space)?;
-    for (author, proof) in &state.derivatives {
-        let projection = &proof.narrow;
-        if (projection.space, projection.principal) != (space, *author)
-            || projection.cg == 0
-            || projection.published_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
-        {
-            return Err(Outcome::HeaderMismatch.into());
-        }
-        if let Some(old) = crate::derivation::recorded_projection(ctx.tx, space, *author)?
-            && (old.cg > projection.cg
-                || (old.cg == projection.cg
-                    && crate::derivation::snapshot(ctx, old)? != *proof
-                    && !(missed && *author != ctx.principal()?)))
-        {
-            return Err(Outcome::PolicyDenied.into());
-        }
-        crate::derivation::inherit(ctx, proof)?;
-    }
+    // A readmission rolls no author back, and does not refresh an old decision with its own time.
+    crate::derivation::take_over(
+        ctx,
+        space,
+        &state.derivatives,
+        &state.derivative_floors,
+        &handoff.missed,
+    )?;
     // Whatever this device kept from an earlier stay in the space is not the space's state now.
+    crate::request_close::install(ctx.tx, space, &state.requests)?;
     install(ctx, space, &state)?;
     crate::capability::handed(ctx.tx, &space::load(ctx.tx, space)?, commit)?;
     crate::bridge_approval::replace(ctx.tx, space, commit, &state.bridges)?;
@@ -849,6 +848,7 @@ pub(crate) fn accept(
         },
     )?;
     crate::verification::epoch_started(ctx, space, group.epoch, &group.members)?;
+    crate::derivation::say_again(ctx, space)?;
     Ok(labels)
 }
 
@@ -1254,6 +1254,13 @@ pub struct FalseState {
     /// Whether the stops in force are left out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub without_stops: bool,
+    /// Grants put beside the held ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<Signed<crate::GrantIssuance>>,
+    /// What it says of these authors' decisions on derivatives: a projection in place of what it holds of
+    /// them, or nothing at all.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub decisions: BTreeMap<PrincipalId, Option<rtk_policy::ConsentProjection>>,
     /// What it says that it went on without, in place of the truth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gaps: Option<BTreeSet<Seq>>,
@@ -1271,6 +1278,15 @@ fn falsified(ctx: &Ctx<'_>, space: SpaceId, mut state: State) -> Result<State> {
     };
     if lie.without_stops {
         state.andons.clear();
+    }
+    state.policy.grants.extend(lie.grants);
+    for (author, decision) in lie.decisions {
+        state.derivative_floors.remove(&author);
+        state.derivatives.remove(&author);
+        if let Some(decision) = decision {
+            let proof = crate::derivation::Proof::unsigned(decision);
+            state.derivatives.insert(author, proof);
+        }
     }
     for (name, role) in lie.roles {
         // It hands over the record of that very version, if it holds one.

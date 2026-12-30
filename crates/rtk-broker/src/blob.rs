@@ -328,7 +328,12 @@ impl BlobStore {
     }
 
     /// Chunk `index` of a sealed blob that has not ended, with the blob's chunk count.
-    pub(crate) async fn get(&self, get: &BlobGet, now: Timestamp) -> BrokerResult<BlobChunk> {
+    pub(crate) async fn get(
+        &self,
+        get: &BlobGet,
+        now: Timestamp,
+        visibility: &crate::session::Visibility,
+    ) -> BrokerResult<BlobChunk> {
         if ended(&self.path(get.space, &get.blob), now).await? {
             return Err(BrokerError::not_found());
         }
@@ -338,6 +343,7 @@ impl BlobStore {
         if get.index >= chunks {
             return Err(BrokerError::not_found());
         }
+        visibility.established().await;
         let chunk = read_optional(&self.path(get.space, &get.blob).join(get.index.to_string()))
             .await?
             .ok_or_else(BrokerError::not_found)?;

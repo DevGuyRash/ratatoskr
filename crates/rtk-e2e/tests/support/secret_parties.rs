@@ -56,7 +56,10 @@ async fn opened(
         rtk_crypto::FileKeyStore::create(&file, unlock, Default::default(), &machine)
     }
     .unwrap();
-    let clock = Arc::new(rtk_env::SystemClock);
+    let clock = network.as_ref().map_or_else(
+        || Arc::new(rtk_env::SystemClock) as Arc<dyn rtk_env::Clock>,
+        |net| net.clock.clone(),
+    );
     let custodian = Custodian::open(CustodianConfig {
         deployment_keys: None,
         verifier: None,
@@ -794,4 +797,87 @@ pub async fn revoke(party: &Party, handle: SecretHandleId) -> Reply<Committed> {
         .call::<ops::SecretRevoke>(&SecretRequest { handle })
         .await
         .reply
+}
+
+struct Local;
+impl rtk_net::Dns for Local {
+    fn resolve<'a>(
+        &'a self,
+        _: &'a str,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Vec<std::net::IpAddr>, rtk_net::Error>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(vec![std::net::Ipv4Addr::LOCALHOST.into()]) })
+    }
+}
+
+/// The one endpoint that may receive the credential `value`, for one request to cancel a run. No
+/// public network.
+pub async fn destination(
+    value: &rtk_testkit::canary::Canary,
+) -> (
+    rtk_custodian::NetworkConfig,
+    rtkd_core::custody::NetworkProvision,
+    tokio::task::JoinHandle<()>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let ca = rtk_testkit::TestCa::new();
+    let cert = ca.issue_localhost();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("https://{addr}");
+    let mut policy = rtk_net::NetworkPolicy::default();
+    policy
+        .allowed_ports
+        .insert((rtk_net::Protocol::Https, addr.port()));
+    policy
+        .internal_destinations
+        .push(rtk_net::InternalDestination {
+            origin: rtk_net::Origin::parse(&origin).unwrap(),
+            addresses: [addr.ip()].into(),
+        });
+    let provision = rtkd_core::custody::NetworkProvision {
+        ca: ca.cert_der().to_vec(),
+        postgres: None,
+        destinations: vec![rtkd_core::custody::PinnedDestination {
+            origin,
+            addresses: vec![addr.ip()],
+            spki: rtk_net::tls::SpkiPin::from_certificate(&cert.chain()[0])
+                .unwrap()
+                .0,
+        }],
+    };
+    let network = rtk_custodian::NetworkConfig {
+        policy,
+        dns: Arc::new(Local),
+        roots: rtk_net::tls::TrustRoots::Private(vec![ca.cert_der()]),
+        clock: Arc::new(rtk_env::SystemClock),
+    };
+    let expected = zeroize::Zeroizing::new(value.value().to_vec());
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cert.server_config()));
+    let task = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut conn = tls.accept(tcp).await.unwrap();
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        while !bytes.ends_with(b"\r\n\r\n") {
+            assert!(bytes.len() < 16384);
+            bytes.push(conn.read_u8().await.unwrap());
+        }
+        let request = std::str::from_utf8(&bytes).unwrap();
+        assert!(request.starts_with("POST /repos/acme/widgets/actions/runs/42/cancel "));
+        let auth = request
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .unwrap()
+            .1
+            .trim();
+        assert!(
+            auth.strip_prefix("Bearer ")
+                .is_some_and(|v| v.as_bytes() == expected.as_slice())
+        );
+        conn.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+        conn.shutdown().await.unwrap();
+    });
+    (network, provision, task)
 }

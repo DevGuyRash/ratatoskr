@@ -20,7 +20,7 @@ ohttp = ["rtk-net/ohttp", "dep:rustls"]
 openpgp = ["rtk-identity/openpgp"]
 smime = ["rtk-identity/smime"]
 # B2: optional public service surfaces used by the separately built gateway.
-gateway = ["secret-driver", "dep:rtk-ipc", "rtk-custodian/remote-custodian", "rtk-custodian/adapter-http", "rtk-custodian/adapter-ci"]
+gateway = ["secret-driver", "dep:rtk-ipc", "rtk-custodian/remote-custodian", "rtk-custodian/adapter-http", "rtk-custodian/adapter-ci", "rtk-custodian/adapter-crypto"]
 secret-driver = ["surface", "dep:rtk-custodian", "dep:rtk-secrets"]
 # Held messages as the surface contract returns them (the daemon's local API and the gateway).
 surface = ["dep:rtk-api"]

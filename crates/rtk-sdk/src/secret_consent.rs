@@ -46,6 +46,10 @@ type Uses = Vec<(String, UseClass)>;
 /// this whole, so it stands for no other secret and no wider one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferedSecret {
+    /// A creator can ask in a direct conversation for consent to a gift
+    /// bound to this delivery alias. Older readers cannot answer for that scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried_from: Option<SpaceId>,
     /// A yes to one transfer is not consent to another from the same sender.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<rtk_types::RequestId>,
@@ -215,6 +219,19 @@ pub(crate) fn hold(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
     Ok(())
 }
 
+/// Whether the carried copy `message` of `gift` is in custody, or may still come to it.
+pub(crate) fn taken_or_waits(
+    ctx: &Ctx<'_>,
+    gift: &crate::SecretGift,
+    message: MessageRef,
+) -> Result<bool> {
+    let slot = rtk_codec::to_vec(&(gift.handle, gift.generation))?;
+    Ok(ctx.tx.exists(TAKEN, &slot)?
+        || ctx
+            .tx
+            .exists(RECEIVED, &seq_key(message.space, message.seq))?)
+}
+
 /// Answer `sender`'s offer, where it names this principal and still waits.
 pub(crate) fn answer(
     ctx: &mut Ctx<'_>,
@@ -250,7 +267,13 @@ pub(crate) fn answer(
         return Ok(());
     }
     // A third party may ask only about a real gift in this space.
-    let authorized = if sender == creator {
+    let authorized = if let Some(alias) = offer.secret.carried_from {
+        // Never sign for a space that exists: a gift from outside has only this alias here.
+        alias == rtk_proto::secret_scope(offer.secret.handle, offer.secret.generation)?
+            && sender == creator
+            && offer.secret.transfer.is_none()
+            && matches!(record.policy.kind, crate::SpaceKind::Direct { .. })
+    } else if sender == creator {
         true
     } else if let Some(authority) = &offer.secret.authority {
         let a = &authority.statement;
@@ -309,7 +332,7 @@ pub(crate) fn answer(
                 creator,
                 recipient: ctx.principal()?,
                 device: ctx.inner.device,
-                space: record.space,
+                space: offer.secret.carried_from.unwrap_or(record.space),
                 handle: offer.secret.handle,
                 generation: offer.secret.generation,
                 uses: offer.secret.uses,
@@ -426,7 +449,7 @@ fn standing(
             || proof.device != device
             || proof.recipient != recipient
             || proof.creator != offered.creator
-            || proof.space != space
+            || proof.space != offered.carried_from.unwrap_or(space)
             || proof.handle != offered.handle
             || proof.generation != offered.generation
             || proof.uses != offered.uses
@@ -672,20 +695,25 @@ impl Endpoint {
         onward: Option<Vec<DeviceId>>,
     ) -> Result<Signed<SecretAuthority>> {
         self.run(move |ctx| {
-            Ok(Signed::sign(
-                SecretAuthority {
-                    onward,
-                    creator: ctx.principal()?,
-                    device: ctx.inner.device,
-                    nonce,
-                    generation,
-                    after: crate::space::load(ctx.tx, space)?.cursor,
-                    space,
-                    origin,
-                    root,
-                },
-                ctx.inner.keys().signing(),
-            )?)
+            let mut authority = SecretAuthority {
+                forward_signature: None,
+                onward,
+                creator: ctx.principal()?,
+                device: ctx.inner.device,
+                nonce,
+                generation,
+                after: crate::space::load(ctx.tx, space)?.cursor,
+                space,
+                origin,
+                root,
+            };
+            let keys = ctx.inner.keys();
+            let key = keys.signing();
+            if authority.onward.as_ref().is_some_and(|ids| !ids.is_empty()) {
+                authority.forward_signature =
+                    Some(Signed::sign(authority.for_delivery()?, key)?.signature);
+            }
+            Ok(Signed::sign(authority, key)?)
         })
         .await
     }
@@ -726,7 +754,13 @@ impl Endpoint {
                     };
                     let gift = given.gift;
                     let slot = rtk_codec::to_vec(&(gift.handle, gift.generation))?;
-                    if ctx.tx.get::<MessageRef>(TAKEN, &slot)? == Some(message) {
+                    let taken = ctx.tx.get::<MessageRef>(TAKEN, &slot)?;
+                    let carried = crate::secret_proof::is_carried(&gift)?;
+                    if carried && taken.is_some_and(|held| held != message) {
+                        // Another carrier brought the same gift. Its copy adds nothing to the one
+                        // in custody. Only the maker's word that it brings counts.
+                        ctx.tx.delete(RECEIVED, &key)?;
+                    } else if taken == Some(message) {
                         // Acceptance survived a crash or a failed enqueue. Never
                         // ask custody to accept this message a second time.
                         if gift.expires <= ctx.now {
@@ -734,7 +768,10 @@ impl Endpoint {
                         } else {
                             receipts.push(message);
                         }
-                    } else if !pending.contains(&message) {
+                    } else if !pending
+                        .iter()
+                        .any(|(asked, of)| *asked == message || carried && *of == gift)
+                    {
                         waiting.push(given);
                     }
                 }
@@ -747,6 +784,27 @@ impl Endpoint {
             }
         }
         Ok(waiting)
+    }
+
+    /// The carried gift of `handle` that lies here and waits for its maker's word before the
+    /// custodian can take it in.
+    pub async fn secret_awaiting_maker(
+        &self,
+        handle: rtk_types::SecretHandleId,
+    ) -> Result<Option<crate::SecretGift>> {
+        self.run(move |ctx| {
+            for (_, message) in ctx.tx.scan::<MessageRef>(RECEIVED, &[])? {
+                if let Some(given) = crate::secret_standing::delivery_in(ctx, message)?
+                    && given.gift.handle == handle
+                    && crate::secret_proof::is_carried(&given.gift)?
+                    && !crate::secret_proof::vouched(ctx, &given)?
+                {
+                    return Ok(Some(given.gift));
+                }
+            }
+            Ok(None)
+        })
+        .await
     }
 
     /// The whole sealed payload of `message`, which every member holds: what a member that keeps
@@ -843,6 +901,20 @@ impl BrokerClient {
             return Err(Outcome::Malformed.into());
         }
         let endpoint = &self.endpoint;
+        let space = if let Some(origin) = secret.carried_from {
+            let [(peer, _)] = recipients.as_slice() else {
+                return Err(Outcome::UnsupportedForRecipient.into());
+            };
+            if origin != rtk_proto::secret_scope(secret.handle, secret.generation)? {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            endpoint
+                .direct_space(*peer)
+                .await?
+                .ok_or(Outcome::UnsupportedForRecipient)?
+        } else {
+            space
+        };
         let mut changes = endpoint.changes();
         let deadline = tokio::time::Instant::now() + wait;
         let offered = secret.digest()?;

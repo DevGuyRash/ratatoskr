@@ -23,6 +23,9 @@ mod world {
     }
 }
 
+/// Gifts that a member of two spaces carries out of the one they were made in.
+#[path = "support/carried_secrets.rs"]
+mod carried;
 #[path = "support/secret_parties.rs"]
 mod parties;
 

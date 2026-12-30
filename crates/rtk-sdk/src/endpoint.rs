@@ -245,6 +245,9 @@ pub(crate) struct Ctx<'a> {
     /// its own: it could not read it, or does not know the key it was signed with. Other members may
     /// have applied it.
     pub unjudged: std::cell::Cell<bool>,
+    /// Whether a gap in what this endpoint read of a space is being repaired
+    /// ([`crate::derivation::repairing`]).
+    pub repairing: std::cell::Cell<bool>,
     /// Whether waiting items may be tried now ([`crate::receive::retry_waiting`]).
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
     pub opening: Option<crate::opening::Opening>,
@@ -1255,6 +1258,7 @@ impl Inner {
                 delegate: None,
                 v_quorum: None,
                 unjudged: std::cell::Cell::new(false),
+                repairing: std::cell::Cell::default(),
                 waiting: std::cell::Cell::default(),
                 opening: None,
                 recovery_start: None,

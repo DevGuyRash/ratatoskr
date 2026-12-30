@@ -582,7 +582,7 @@ async fn delayed_notice(boundary: &'static str) {
     if boundary == "outbound.queued" {
         s.world.held.send_replace(deployment::Held {
             spaces: vec![s.carrier],
-            from_commit: false,
+            ..Default::default()
         });
     }
     rtk_env::failpoints::set(boundary, rtk_env::failpoints::Action::Error);

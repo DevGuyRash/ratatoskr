@@ -359,6 +359,8 @@ env > environment
 echo end >> log"#,
         "confined = false",
     );
+    // However late the second wake is, it finds the window open, and closes it because it is urgent.
+    let config = config.replace("\"300ms\"", "\"60s\"");
     w.start(&config, None).await;
     // The second wake must exceed the first or the broker coalesces it before the
     // agent can see both. Give the sender that level in the space's sealed policy.

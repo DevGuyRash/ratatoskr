@@ -189,19 +189,51 @@ fn may_judge(
         )? == Some(principal))
 }
 
-fn apply(
+// A verified resolution can settle a header-only dispute even when the
+// appointment was erased before the reader saw the objection.
+fn dispute_event(
     ctx: &Ctx<'_>,
     space: SpaceId,
+    lifecycle: &mut RequestLifecycle,
+    resolve: bool,
+    at: Timestamp,
+) -> Result<LifecycleEvent> {
+    if !resolve {
+        return Ok(LifecycleEvent::Dispute { at });
+    }
+    if lifecycle.state() != rtk_delivery::RequestState::Disputed
+        && crate::request_close::open_dispute(ctx.tx, space, lifecycle.id())?
+    {
+        // The local window may have elapsed while the timeline still
+        // holds evidence. Only the signed resolution is outstanding.
+        lifecycle.tick(at)?;
+        if lifecycle.terminal() {
+            return Ok(LifecycleEvent::Tick { now: at });
+        }
+        lifecycle.apply(LifecycleEvent::Dispute { at }, Ok(()))?;
+    }
+    Ok(LifecycleEvent::ResolveDispute { at })
+}
+
+pub(crate) fn receive(
+    ctx: &Ctx<'_>,
+    header: &PublicHeader,
     sender: PrincipalId,
-    device: DeviceId,
-    change: Change,
+    bytes: &[u8],
     at: Timestamp,
 ) -> Result<()> {
+    let change: Change = rtk_codec::from_slice(bytes)?;
+    let (space, device) = (header.space, header.sender_device);
     let held = crate::request::require(ctx.tx, space, change.request())?;
     if held.history_only {
         return Err(Outcome::PolicyDenied.into());
     }
-    authorize(ctx, &held, sender, device, &change, at)?;
+    if !(matches!(change, Change::DisputeEvidence { resolve: true, .. })
+        && change.request() == header.subject_request()
+        && crate::request_close::proves_resolution(ctx.tx, header, sender, at)?)
+    {
+        authorize(ctx, &held, sender, device, &change, at)?;
+    }
     let mut lifecycle = load(ctx, &held)?;
     match change {
         Change::Redrive { .. } => {
@@ -235,14 +267,8 @@ fn apply(
             if reason.trim().is_empty() || reason.len() > 4096 || evidence.len() > 1024 {
                 return Err(Outcome::Malformed.into());
             }
-            lifecycle.apply(
-                if resolve {
-                    LifecycleEvent::ResolveDispute { at }
-                } else {
-                    LifecycleEvent::Dispute { at }
-                },
-                Ok(()),
-            )?;
+            let event = dispute_event(ctx, space, &mut lifecycle, resolve, at)?;
+            lifecycle.apply(event, Ok(()))?;
             ctx.tx.put(
                 if resolve {
                     "request-resolution-evidence"
@@ -257,24 +283,29 @@ fn apply(
     store(ctx, space, &lifecycle)
 }
 
-/// Take the change that a signed header claims, where this endpoint has no body to take it from. A
+/// Apply an authenticated header transition even without the sealed statement. A
 /// statement burns with the closure it brings (§8.4), so it can be gone before a member read it,
 /// and a member that never learned of the closure would keep what the closure deletes.
 ///
-/// `crate::request_close` has checked that `sender` may make the change as far as headers tell.
+/// `crate::request_close` has checked that the signer may make the change as far as headers tell.
 /// An acceptance needs the statement in its body. Without it the request lapses, which keeps
 /// evidence longer and never shorter.
 pub(crate) fn follow(
     ctx: &Ctx<'_>,
     header: &PublicHeader,
+    request: RequestId,
     change: StateChange,
     sender: PrincipalId,
     at: Timestamp,
 ) -> Result<()> {
-    let Some(held) = crate::request::load(ctx.tx, header.space, header.subject_request())? else {
+    let Some(held) = crate::request::load(ctx.tx, header.space, request)? else {
         return Ok(());
     };
-    if held.history_only {
+    if held.history_only
+        || (change == StateChange::Cancel
+            && held.claim.is_none_or(|claim| claim.expires() <= at)
+            && !crate::effect::unresolved_attempts(ctx, header.space, request)?.is_empty())
+    {
         return Ok(());
     }
     let mut lifecycle = load(ctx, &held)?;
@@ -285,14 +316,25 @@ pub(crate) fn follow(
         StateChange::DeadLetter => close(CloseReason::DeadLettered),
         // A claimed request closes only once its holder stopped (§14.4).
         StateChange::Cancel
-            if held
-                .claim
-                .is_none_or(|claim| claim.device == header.sender_device) =>
+            if held.claim.is_none_or(|claim| {
+                claim.expires() <= at
+                    || (request == header.subject_request()
+                        && claim.device == header.sender_device
+                        && header.claim_generation == claim.generation)
+            }) =>
         {
             close(CloseReason::Cancelled)
         }
+        // Standing governs acceptance. The timeline separately holds evidence.
         StateChange::Dispute if may_judge(ctx, &held, sender)? => LifecycleEvent::Dispute { at },
-        StateChange::ResolveDispute => LifecycleEvent::ResolveDispute { at },
+        // take_in verified the requester or the current appointment opening
+        // against this space, request and signer, even if the appointment burned.
+        StateChange::ResolveDispute | StateChange::AppointedResolve(_) => {
+            if lifecycle.state() == rtk_delivery::RequestState::Submitted {
+                return Ok(());
+            }
+            dispute_event(ctx, header.space, &mut lifecycle, true, at)?
+        }
         _ => return Ok(()),
     };
     // A change that does not follow from the request's state changes nothing, as with a body.
@@ -300,24 +342,6 @@ pub(crate) fn follow(
         return Ok(());
     }
     store(ctx, header.space, &lifecycle)
-}
-
-pub(crate) fn receive(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    sender: PrincipalId,
-    device: DeviceId,
-    bytes: &[u8],
-    at: Timestamp,
-) -> Result<()> {
-    apply(
-        ctx,
-        space,
-        sender,
-        device,
-        rtk_codec::from_slice(bytes)?,
-        at,
-    )
 }
 
 impl Endpoint {
@@ -445,14 +469,8 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
             if reason.trim().is_empty() || reason.len() > 4096 || evidence.len() > 1024 {
                 return Err(Outcome::Malformed.into());
             }
-            lifecycle.apply(
-                if *resolve {
-                    LifecycleEvent::ResolveDispute { at: preview_at }
-                } else {
-                    LifecycleEvent::Dispute { at: preview_at }
-                },
-                Ok(()),
-            )?;
+            let event = dispute_event(ctx, space, &mut lifecycle, *resolve, preview_at)?;
+            lifecycle.apply(event, Ok(()))?;
         }
     }
     let mut compose = Compose::new(
@@ -477,8 +495,24 @@ pub(crate) fn queue(ctx: &mut Ctx<'_>, space: SpaceId, change: Change) -> Result
         Change::DeadLetter { generation, .. } => Some((StateChange::DeadLetter, *generation)),
         Change::Redrive { .. } => None,
     };
-    if stated.is_some() {
-        compose.state_change = stated;
+    if let Some((mut state, generation)) = stated {
+        if principal != held.requester
+            && matches!(state, StateChange::Accept | StateChange::ResolveDispute)
+        {
+            let opening = ctx
+                .tx
+                .get(
+                    crate::coordination::OPENING,
+                    &crate::request::key(space, held.request_id()),
+                )?
+                .ok_or(Outcome::DependencyMissing)?;
+            state = if state == StateChange::Accept {
+                StateChange::AppointedAccept(opening)
+            } else {
+                StateChange::AppointedResolve(opening)
+            };
+        }
+        compose.state_change = Some((state, generation));
         compose.request = Some(outbox::RequestHeader {
             request_id: held.request_id(),
             parent: None,

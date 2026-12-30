@@ -127,6 +127,10 @@ name = "timing"
 required-features = ["postgres"]
 
 [[test]]
+name = "visibility"
+required-features = ["postgres"]
+
+[[test]]
 name = "repair"
 required-features = ["postgres"]
 

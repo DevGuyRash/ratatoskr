@@ -251,7 +251,14 @@ impl BoundUses {
         )
         .await?;
         self.hold(gate, handle, &record).await?;
-        if let Err(error) = crate::secret_reception::carry_feed(&runtime, gate, handle).await {
+        if let Err(error) = crate::secret_reception::carry_feed(
+            &runtime,
+            gate,
+            handle,
+            record.policy.carry_key.as_ref().map(|_| record.gift),
+        )
+        .await
+        {
             #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
             if error.outcome() == Outcome::PolicyInputStale
                 && let Some(peer) = context.custodian.as_ref()
@@ -409,6 +416,7 @@ mod tests {
                 require_charged: false,
                 require_attested: false,
                 q_l: None,
+                carry_key: None,
                 revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
             },
             payload: Some(rtk_proto::SecretPayload {
@@ -426,12 +434,13 @@ mod tests {
                 authority: None,
             }),
             facts: rtk_custodian::protocol::AcceptFacts {
+                repair: None,
+                standing: None,
                 creator_root: rtk_policy::CapabilityIssuer::from_bytes(&seed)
                     .root()
                     .unwrap(),
                 space,
                 sequencer: None,
-                twin_of: None,
                 origin: rtk_proto::IngestOrigin::Import,
                 relay_signers: Vec::new(),
                 activation: None,

@@ -81,6 +81,7 @@ impl Message {
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 readmitted: None,
+                claim_exhausted: false,
                 space: space(),
                 seq: Seq(1),
                 generation: Generation(1),

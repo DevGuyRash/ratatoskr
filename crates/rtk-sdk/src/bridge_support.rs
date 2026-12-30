@@ -59,7 +59,7 @@ fn outbound_gate(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
         {
             Err(Outcome::PolicyInputStale.into())
         }
-        Ok(()) => Ok(()),
+        Ok(()) => crate::derivation::source_gate(ctx, &crate::receive::held(ctx.tx, message)?),
     }
 }
 
@@ -762,11 +762,7 @@ impl Endpoint {
             let projection = rtk_policy::ConsentProjection {
                 principal: me,
                 space,
-                cg: old
-                    .as_ref()
-                    .map_or(0, |p| p.cg)
-                    .checked_add(1)
-                    .ok_or(SdkError::Outcome(Outcome::Malformed))?,
+                cg: crate::derivation::next_generation(ctx, space, me, old.as_ref())?,
                 value: old.map_or(rtk_proto::DerivativeValue::WithinSpace, |p| p.value),
                 bridge_attachments: named,
                 published_at: ctx.now,

@@ -452,6 +452,8 @@ pub struct SecretForwardRequest {
 pub struct SecretForwardResult {
     #[schemars(with = "Via<MessageRef>")]
     pub message: MessageRef,
+    /// What still has to happen before the recipient can use it.
+    pub note: String,
 }
 
 /// Back up this daemon's custodian keys and the secrets it holds (§7.9 "Endpoint backups",

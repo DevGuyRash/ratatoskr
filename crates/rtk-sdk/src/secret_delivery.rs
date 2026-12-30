@@ -9,8 +9,10 @@ use rtk_types::{
     DeviceId, DurationMs, MessageRef, Outcome, PrincipalId, SecretHandleId, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 pub(crate) const CONTROL: &str = "rtk.secret.delivery/1";
+/// Where the answer to a request goes: a space, and somebody in it.
 const VIA: &str = "secret-delivery-via";
 const SENT: &str = "secret-delivery-sent";
 const REQUESTS: &str = "secret-delivery-requests";
@@ -20,38 +22,8 @@ const GONE: &str = "secret-delivery-gone";
 const REFUSED: &str = "secret-relay-refused";
 const NOTICE: &str = "secret-delivery-notice";
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretDeliveryRequest {
-    pub id: [u8; 32],
-    pub recipient: PrincipalId,
-    pub device: DeviceId,
-    pub previous: X25519Public,
-    /// None acknowledges durable acceptance.
-    pub next: Option<X25519Public>,
-    pub receipt: Option<Signed<rtk_proto::SecretReceipt>>,
-    pub gift: SecretGift,
-}
-impl rtk_proto::Statement for SecretDeliveryRequest {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.secret.delivery-request",
-            rtk_crypto::KeyClass::Device,
-        )
-    }
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct Reply {
-    request: SecretDeliveryRequest,
-    envelope: Option<SecretEnvelope>,
-}
-impl rtk_proto::Statement for Reply {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.secret.delivery-reply",
-            rtk_crypto::KeyClass::Device,
-        )
-    }
-}
+use rtk_proto::SecretDeliveryReply as Reply;
+pub use rtk_proto::SecretDeliveryRequest;
 #[derive(Serialize, Deserialize)]
 enum Control {
     Ask(Signed<SecretDeliveryRequest>),
@@ -62,10 +34,11 @@ enum Control {
 #[derive(Serialize, Deserialize)]
 struct Waiting {
     request: SecretDeliveryRequest,
-    sender: DeviceId,
+    /// Who may bring the answer: the sender, or everybody there who carried this gift here.
+    from: BTreeSet<DeviceId>,
     at: Timestamp,
     message: MessageRef,
-    reply: Option<Reply>,
+    reply: Option<Signed<Reply>>,
 }
 
 type Sent = (MessageRef, SecretGift, DeviceId, X25519Public);
@@ -75,6 +48,11 @@ pub(crate) fn sent(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) 
         return Ok(());
     };
     let gift = SecretGift::new(&authority.statement, payload.handle.expiry())?;
+    let gift = crate::secret_proof::source(ctx, gift)?;
+    if gift.device == ctx.inner.device && gift.space != message.space {
+        // The maker carries its own gift. Its original message stays the record of it.
+        return Ok(());
+    }
     for e in &payload.envelopes {
         if e.device != ctx.inner.device {
             ctx.tx.put(
@@ -87,8 +65,15 @@ pub(crate) fn sent(ctx: &Ctx<'_>, message: MessageRef, payload: &SecretPayload) 
     Ok(())
 }
 
-fn queue(ctx: &mut Ctx<'_>, space: SpaceId, to: PrincipalId, control: Control) -> Result<OutboxId> {
-    crate::secret_consent::require_recipient(ctx, to)?;
+fn queue(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    to: BTreeSet<PrincipalId>,
+    control: Control,
+) -> Result<OutboxId> {
+    for one in &to {
+        crate::secret_consent::require_recipient(ctx, *one)?;
+    }
     let record = crate::space::load(ctx.tx, space)?;
     let mut compose = Compose::new(
         space,
@@ -105,7 +90,7 @@ fn queue(ctx: &mut Ctx<'_>, space: SpaceId, to: PrincipalId, control: Control) -
             answer.statement.request.gift.expires,
         ));
     }
-    compose.audience = Audience::Principals([to].into());
+    compose.audience = Audience::Principals(to);
     crate::outbox::queue(ctx, compose)
 }
 
@@ -172,44 +157,53 @@ pub(crate) fn receive(
                     let _ = crate::receive::verdict(queue(
                         ctx,
                         space,
-                        principal,
+                        [principal].into(),
                         Control::Answer(reply),
                     ))?;
                 }
                 return Ok(());
             };
+            // The maker carried it here itself, and the recipient answers to it directly.
+            let own = gift.device == ctx.inner.device
+                && gift.space != space
+                && crate::secret_proof::carried_into(ctx, message, space)?;
             if r.receipt.is_some() == r.next.is_some()
-                || message.space != space
+                || !own && message.space != space
                 || to != r.device
-                || gift != r.gift
+                || gift != crate::secret_proof::source(ctx, r.gift)?
                 || old != r.previous
             {
                 return Ok(());
             }
-            if gift.space != space {
+            if gift.space != space && !own {
                 // S1 return path. Only the actual final device may ask here.
                 if device == r.device && principal == r.recipient {
                     let _ = crate::receive::verdict(queue(
                         ctx,
                         gift.space,
-                        gift.creator,
+                        [gift.creator].into(),
                         Control::Ask(signed),
                     ))?;
                 }
                 return Ok(());
             }
             if device != r.device {
-                if gift.device != ctx.inner.device
-                    || !crate::secret_proof::portable(ctx, Some(message))?
+                if own
+                    || gift.device != ctx.inner.device
+                    || crate::secret_proof::subject(ctx, message)?.is_none()
                 {
                     return Ok(());
                 }
-                ctx.tx.put(VIA, &r.id, &principal)?;
+                ctx.tx.put(VIA, &r.id, &(space, principal))?;
             } else {
                 if principal != r.recipient {
                     return Ok(());
                 }
-                ctx.tx.delete(VIA, &r.id)?;
+                if own {
+                    ctx.tx.put(VIA, &r.id, &(space, principal))?;
+                } else {
+                    ctx.tx.delete(VIA, &r.id)?;
+                }
             }
             if ctx
                 .tx
@@ -230,7 +224,7 @@ pub(crate) fn receive(
                 else {
                     return Ok(());
                 };
-                if gift == r.gift
+                if gift == crate::secret_proof::source(ctx, r.gift)?
                     && to == r.device
                     && old == r.previous
                     && gift.device == device
@@ -249,7 +243,7 @@ pub(crate) fn receive(
                     let _ = crate::receive::verdict(queue(
                         ctx,
                         message.space,
-                        r.recipient,
+                        [r.recipient].into(),
                         Control::Answer(signed),
                     ))?;
                 }
@@ -268,7 +262,7 @@ pub(crate) fn receive(
                 return Ok(());
             };
             if r.device != ctx.inner.device
-                || waiting.sender != device
+                || !waiting.from.contains(&device)
                 || space != waiting.message.space
                 || waiting.request != *r
                 || waiting.reply.is_some()
@@ -284,7 +278,7 @@ pub(crate) fn receive(
                 ctx.tx
                     .put(NOTICE, r.gift.handle.as_bytes(), &Outcome::NotFound)?;
             }
-            waiting.reply = Some(reply.clone());
+            waiting.reply = Some(signed.clone());
             ctx.tx.put(WAITING, &r.id, &waiting)?;
         }
     }
@@ -293,7 +287,7 @@ pub(crate) fn receive(
 
 /// Do not wake the daemon again on its own send while the remote device
 /// is away. A reply, expiry or the retry interval makes it runnable.
-pub(crate) fn outstanding(ctx: &Ctx<'_>) -> Result<Vec<MessageRef>> {
+pub(crate) fn outstanding(ctx: &Ctx<'_>) -> Result<Vec<(MessageRef, SecretGift)>> {
     Ok(ctx
         .tx
         .scan::<Waiting>(WAITING, &[])?
@@ -302,7 +296,7 @@ pub(crate) fn outstanding(ctx: &Ctx<'_>) -> Result<Vec<MessageRef>> {
             (w.reply.is_none()
                 && ctx.now < w.request.gift.expires
                 && ctx.now.saturating_since(w.at) < RETRY)
-                .then_some(w.message)
+                .then_some((w.message, w.request.gift))
         })
         .collect())
 }
@@ -318,7 +312,10 @@ pub(crate) fn finish(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
 }
 
 /// Applied after the original message passed dispatch and retention again.
-pub(crate) fn replace(ctx: &Ctx<'_>, envelope: &mut SecretEnvelope) -> Result<()> {
+pub(crate) fn replace(
+    ctx: &Ctx<'_>,
+    envelope: &mut SecretEnvelope,
+) -> Result<Option<Box<rtk_proto::SecretRepair>>> {
     let id = envelope.delivery_id()?;
     if ctx.tx.exists(GONE, &id)? {
         return Err(Outcome::NotFound.into());
@@ -326,9 +323,16 @@ pub(crate) fn replace(ctx: &Ctx<'_>, envelope: &mut SecretEnvelope) -> Result<()
     if let Some(waiting) = ctx.tx.get::<Waiting>(WAITING, &id)?
         && let Some(reply) = waiting.reply
     {
-        *envelope = reply.envelope.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        *envelope = reply
+            .statement
+            .envelope
+            .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+        return Ok(Some(Box::new(rtk_proto::SecretRepair {
+            request: reply.statement.request,
+            signature: reply.signature,
+        })));
     }
-    Ok(())
+    Ok(None)
 }
 
 impl Endpoint {
@@ -348,8 +352,6 @@ impl Endpoint {
             .run(move |ctx| {
                 let held = crate::receive::message(ctx.tx, message.space, message.seq)?
                     .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-                let sender = held.header.statement.sender_device;
-                let to = held.sender;
                 let Payload::Secret(payload) = crate::receive::held_body(ctx.tx, &held)?.payload
                 else {
                     return Err(Outcome::NotVisible.into());
@@ -362,6 +364,18 @@ impl Endpoint {
                 let gift = crate::secret_standing::delivery_in(ctx, message)?
                     .ok_or(SdkError::Outcome(Outcome::NotVisible))?
                     .gift;
+                // One carrier can be gone or away. The maker answers through any other as well.
+                let (from, to) = if crate::secret_proof::is_carried(&gift)? {
+                    crate::secret_proof::forwarders(ctx, &payload, message.space)?
+                        .into_iter()
+                        .unzip()
+                } else {
+                    let sender = held.header.statement.sender_device;
+                    (BTreeSet::from([sender]), BTreeSet::from([held.sender]))
+                };
+                if from.is_empty() {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
                 let id = original.delivery_id()?;
                 let request = SecretDeliveryRequest {
                     id,
@@ -397,7 +411,7 @@ impl Endpoint {
                             request: request.clone(),
                             at: ctx.now,
                             message,
-                            sender,
+                            from,
                             reply: None,
                         },
                     )?;
@@ -448,7 +462,12 @@ impl Endpoint {
                     && let Some(held) = crate::receive::message(ctx.tx, message.space, message.seq)?
                     && held.header.statement.sender_device != row.gift.device
                 {
-                    queue(ctx, message.space, held.sender, Control::Refused(message))?;
+                    queue(
+                        ctx,
+                        message.space,
+                        [held.sender].into(),
+                        Control::Refused(message),
+                    )?;
                 }
             }
             Ok(())
@@ -563,13 +582,12 @@ impl Endpoint {
             if envelope.is_some() {
                 crate::secret_standing::require(ctx, &request.gift)?;
             }
-            let space = request.gift.space;
-            let to = ctx
-                .tx
-                .get::<PrincipalId>(VIA, &id)?
-                .unwrap_or(request.recipient);
+            let (space, to) = match ctx.tx.get::<(SpaceId, PrincipalId)>(VIA, &id)? {
+                Some(via) => via,
+                None => (request.gift.space, request.recipient),
+            };
             let reply = Signed::sign(Reply { request, envelope }, ctx.inner.keys().signing())?;
-            let sent = queue(ctx, space, to, Control::Answer(reply))?;
+            let sent = queue(ctx, space, [to].into(), Control::Answer(reply))?;
             ctx.tx.delete(REQUESTS, &id)?;
             Ok(sent)
         })

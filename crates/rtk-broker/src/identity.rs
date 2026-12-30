@@ -1659,6 +1659,7 @@ async fn from_home<P, J>(
     read: &IdentityLogRead,
     space: rtk_types::SpaceId,
     reader: rtk_types::PrincipalId,
+    visibility: &crate::session::Visibility,
     evidence: Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
 ) -> BrokerResult<IdentityLog>
 where
@@ -1672,37 +1673,50 @@ where
     if evidence.is_empty() {
         return Err(BrokerError::not_found());
     }
-    // A routing hint never changes the audience of an admission receipt.
-    for receipt in &evidence {
-        let validation = &receipt.statement.validation.statement;
-        if validation.permission.statement.principal != read.principal
-            || validation.permission.statement.org != org
-        {
-            return Err(unavailable());
-        }
-        validation.check_home(org)?;
-    }
     // A receipt is for its own signing home only. Do not reveal it to a
     // different partner merely because both are pinned for this org.
-    let mut answers = futures::stream::FuturesUnordered::new();
-    for home in federation.homes(org) {
-        let key = federation.peer_key(home).ok_or_else(unavailable)?;
-        let theirs: Vec<_> = evidence
-            .iter()
-            .filter(|receipt| receipt.statement.validation.verify(&key).is_ok())
-            .cloned()
-            .collect();
-        if !theirs.is_empty() {
-            answers.push(federation.journal_read(
-                home,
-                read.principal,
-                read.after,
-                space,
-                reader,
-                theirs,
-            ));
+    let homes: Vec<_> = federation
+        .homes(org)
+        .filter_map(|home| Some((home, federation.peer_key(home)?)))
+        .collect();
+    let sequencer = shared.keys.verifying_key();
+    let principal = read.principal;
+    let asked = crate::space::run_compute(shared, move || {
+        // A routing hint never changes the audience of an admission receipt.
+        for receipt in &evidence {
+            let validation = &receipt.statement.validation.statement;
+            if validation.permission.statement.principal != principal
+                || validation.permission.statement.org != org
+            {
+                return Err(BrokerError::refused(Outcome::TargetUnavailable));
+            }
+            validation.check_home(org)?;
         }
+        let permits = crate::identity_admission::permits;
+        Ok(homes
+            .iter()
+            .filter_map(|(home, key)| {
+                let theirs: Vec<_> = evidence
+                    .iter()
+                    .filter(|receipt| permits(receipt, key, &sequencer, principal, space).is_ok())
+                    .cloned()
+                    .collect();
+                (!theirs.is_empty()).then_some((*home, theirs))
+            })
+            .collect::<Vec<_>>())
+    })
+    .await?;
+    if asked.is_empty() {
+        return Err(unavailable());
     }
+    // Only a proven admission gives the home the longer time to answer.
+    visibility.established().await;
+    let mut answers: futures::stream::FuturesUnordered<_> = asked
+        .into_iter()
+        .map(|(home, theirs)| {
+            federation.journal_read(home, principal, read.after, space, reader, theirs)
+        })
+        .collect();
     let mut refusal = unavailable();
     while let Some(result) = answers.next().await {
         match result {
@@ -1758,6 +1772,7 @@ pub(crate) async fn log<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     read: IdentityLogRead,
+    visibility: &crate::session::Visibility,
 ) -> BrokerResult<IdentityLog>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1770,7 +1785,11 @@ where
                 let (evidence, proof_required) =
                     co_member(shared, caller, space, read.principal).await?;
                 if !journal_homed_here(shared, read.principal).await? {
-                    return from_home(shared, &read, space, caller.principal, evidence).await;
+                    if evidence.is_empty() {
+                        return Err(BrokerError::not_found());
+                    }
+                    return from_home(shared, &read, space, caller.principal, visibility, evidence)
+                        .await;
                 }
                 if proof_required {
                     let key = shared.keys.verifying_key();
@@ -1792,6 +1811,7 @@ where
             (None, None) => return Err(BrokerError::not_found()),
         }
     }
+    visibility.established().await;
     page(shared, read.principal, read.after).await
 }
 

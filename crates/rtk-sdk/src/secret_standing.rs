@@ -40,34 +40,7 @@ const SINCE: &str = "secret-member-since";
 const READ: &str = "secret-read-through";
 const REVOKED: &str = "secret-revoked-by";
 
-/// One generation of a secret as its creator gave it: what its signed statement and its policy
-/// say.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SecretGift {
-    pub space: SpaceId,
-    pub handle: SecretHandleId,
-    pub creator: PrincipalId,
-    /// The device that made the secret.
-    pub device: DeviceId,
-    pub generation: Generation,
-    /// How far that device had read the space's log.
-    pub after: Seq,
-    pub expires: Timestamp,
-}
-impl SecretGift {
-    /// The gift `authority` states, under a policy that expires at `expires`.
-    pub fn new(authority: &SecretAuthority, expires: Timestamp) -> Result<Self> {
-        Ok(Self {
-            space: authority.space,
-            handle: authority.handle()?,
-            creator: authority.creator,
-            device: authority.device,
-            generation: authority.generation,
-            after: authority.after,
-            expires,
-        })
-    }
-}
+pub use rtk_proto::{SecretEnd, SecretGift};
 
 /// A gift as its message brought it, with the devices the message has an envelope for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,24 +63,6 @@ pub enum SecretStanding {
     /// secret has not said for days that it stands. So the secret waits.
     Unknown,
     Ended(SecretEnd),
-}
-
-/// Why a secret is over here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SecretEnd {
-    /// Its creator revoked it, for good. The message that gave it may be burned as well.
-    Revoked {
-        burned: bool,
-    },
-    /// Its creator gave a newer generation.
-    Replaced,
-    /// The message that gave it is burned.
-    Burned,
-    Expired,
-    /// The device that made it is not in the space, or came into it again since.
-    CreatorAway,
-    /// This device is not in the space.
-    Outside,
 }
 
 /// Up to when this device has read a space's authority feed and its log.
@@ -211,7 +166,7 @@ pub(crate) fn given(
                 && stayed(ctx, gift.space, ctx.inner.device, gift.after)?
         {
             if foreign {
-                crate::secret_proof::arrived(ctx, gift, message, payload)?;
+                crate::secret_proof::arrived(ctx, gift, message, device, payload)?;
             }
             ctx.tx.put(
                 DELIVERED,
@@ -358,6 +313,8 @@ fn withdraw(
 ) -> Result<()> {
     revoked(ctx, space, handle, ctx.principal()?, through)?;
     crate::secret_word::ended_here(ctx, space, handle)?;
+    // Outside the space it goes first, and by itself.
+    crate::secret_proof::ends(ctx, Some(space))?;
     crate::secret_word::give(ctx, space).map(drop)
 }
 
@@ -397,7 +354,11 @@ pub(crate) fn burned(ctx: &Ctx<'_>, given: &GivenSecret, gift: &SecretGift) -> R
 }
 
 /// Every gift of `handle` its creator made in `space`, oldest generation first.
-fn gifts(ctx: &Ctx<'_>, space: SpaceId, handle: SecretHandleId) -> Result<Vec<GivenSecret>> {
+pub(crate) fn gifts(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    handle: SecretHandleId,
+) -> Result<Vec<GivenSecret>> {
     let prefix = [handle.as_bytes().as_slice(), space.as_bytes()].concat();
     Ok(ctx
         .tx
@@ -467,6 +428,8 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
     if let Some(standing) = crate::secret_proof::standing(ctx, gift)? {
         return Ok(standing);
     }
+    let resolved = crate::secret_proof::source(ctx, *gift)?;
+    let gift = &resolved;
     let given = gifts(ctx, gift.space, gift.handle)?;
     if let Some(end) = end(ctx, gift, &given)? {
         return Ok(SecretStanding::Ended(end));
@@ -500,6 +463,7 @@ pub(crate) fn over_unsent(ctx: &Ctx<'_>, payload: &SecretPayload) -> Result<bool
         return Ok(false);
     };
     let gift = SecretGift::new(&authority.statement, payload.handle.expiry())?;
+    let gift = crate::secret_proof::source(ctx, gift)?;
     let elsewhere = payload.envelopes.iter().any(|to| to.device != gift.device);
     Ok(
         end(ctx, &gift, &gifts(ctx, gift.space, gift.handle)?)?.is_some()

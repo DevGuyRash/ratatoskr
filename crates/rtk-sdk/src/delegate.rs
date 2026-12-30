@@ -146,6 +146,18 @@ pub(crate) fn hold(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<()> {
     ctx.tx.put(REVOKED, principal.as_bytes(), &true)
 }
 impl DelegatedEndpoint {
+    /// Upper bound for a registration. Execution still needs current authorization.
+    pub async fn credential_expiry(&self, space: SpaceId) -> Result<rtk_types::Timestamp> {
+        self.endpoint
+            .run(move |ctx| {
+                let token = &ctx.delegate.as_ref().ok_or(Outcome::PolicyDenied)?.token;
+                let record = crate::space::load(ctx.tx, space)?;
+                let issuer = crate::capability::issuer(ctx, &record, token)?;
+                Ok(rtk_policy::capability_expiry(token, issuer.root)?)
+            })
+            .await
+    }
+
     pub async fn request(
         &self,
         id: RequestId,

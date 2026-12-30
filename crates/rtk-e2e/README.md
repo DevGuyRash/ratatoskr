@@ -29,7 +29,7 @@ To run one suite, add `--test` and the name in the first column. For example, `c
 
 ## Scripted agent qualification
 
-The [class contracts](../../xtask/src/evidence/reach.rs) bind each required success and failure journey to its workspace test program. The standing CI suite runs [links](tests/links.rs) for R0 and R2 and [gateway](tests/gateway.rs) plus the [gateway process test](../rtk-gateway/tests/process.rs) for R1. The local SC-3 refusal cannot qualify as a successful handle use. R1 remains unproven until the installed gateway joins. Its required success test `standalone_gateway_with_handle::sqlite` is missing from this tree.
+The [class contracts](../../xtask/src/evidence/reach.rs) bind each required success and failure journey to its workspace test program. The standing CI suite runs [links](tests/links.rs) for R0 and R2 and [gateway](tests/gateway.rs) plus the [gateway process test](../rtk-gateway/tests/process.rs) for R1. The local SC-3 refusal cannot qualify as a successful handle use. R1 also requires `standalone_gateway_with_handle::sqlite` of the gateway process test, which uses a handle at a custodian on another machine.
 
 Read `xtask-results/tested-agents.json` after CI. It lists the contracts, test executable hashes, qualified scripted clients and missing observations. Each case must pass once in its own program. An unsuccessful CI join withholds all qualifications. The signed `agents-evidence.json` records one implementation result per class for the test bundle. The bundle hash covers the compact JSON encoding of the report's `bundle` object. Release binaries retain their own evidence requirements. No result qualifies a hosted tool or establishes its browser or network policy.
 

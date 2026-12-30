@@ -346,6 +346,7 @@ both_backends!(
                 let header = Signed::sign(header, &signer()).unwrap();
                 let annotation = rtk_proto::DeliveryAnnotation {
                     readmitted: None,
+                    claim_exhausted: false,
                     space: space(),
                     seq: Seq(9),
                     generation: Generation(1),

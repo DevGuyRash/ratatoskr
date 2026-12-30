@@ -578,11 +578,14 @@ impl<T> Bridge<T> {
     /// decides; an invitation it declines is left unanswered. An invitation or a Welcome that
     /// fails never holds up the others: a fault that may clear is returned after the pass.
     pub async fn serve_handoffs(&self, space: SpaceId) -> Result<Handoffs> {
-        let handoffs: rtk_broker::wire::BridgeHandoffs = self
-            .client
-            .request(&rtk_broker::wire::BridgeHandoffRead { space }, WAIT)
-            .await
-            .map_err(mapped)?;
+        let read = rtk_broker::wire::BridgeHandoffRead { space };
+        let handoffs: rtk_broker::wire::BridgeHandoffs =
+            match self.client.request(&read, WAIT).await.map_err(mapped) {
+                // A nonmember can get this while the invitation scan is still undecided
+                // (§13.9). Only a list can withdraw questions before their airlock expiry.
+                Err(crate::Error(Outcome::NotFound)) => return Ok(Handoffs::default()),
+                handoffs => handoffs?,
+            };
         let mut report = Handoffs::default();
         let mut waits = None;
         let listed = handoffs.invitations.iter().chain(&handoffs.welcomes);

@@ -181,6 +181,96 @@ pub async fn begun(runner: &crate::EffectRunner, space: SpaceId, request: Reques
     )
 }
 
+/// Scope an agent's request ID to the authenticated credential.
+pub fn gateway_request(
+    credential: [u8; 32],
+    delegate: PrincipalId,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<RequestId> {
+    let digest = rtk_proto::tagged_digest(
+        "ratatoskr.gateway.secret-request/1",
+        &(credential, delegate, space, request),
+    )?;
+    let request = RequestId::from_bytes(
+        digest[..16]
+            .try_into()
+            .map_err(|_| rtk_types::Outcome::Malformed)?,
+    );
+    Ok(request)
+}
+
+/// Bind what the caller asked for before consulting a gift or doing any I/O.
+/// The caller can renew the wait, but cannot change the handle, operation or arguments.
+pub fn gateway_intent(input: &rtk_api::dto::SecretUseRequest) -> Result<[u8; 32]> {
+    Ok(rtk_proto::tagged_digest(
+        "ratatoskr.gateway.secret-intent/1",
+        &(
+            input.handle,
+            &input.use_name,
+            crate::encode_json(&input.args)?,
+        ),
+    )?)
+}
+
+/// How a use that began ended, by its record alone. Current checks no longer let its output out, or
+/// nobody can say how it ended. It never reads as a refusal of something that may have happened: only a
+/// definite failure on record keeps its own outcome.
+pub async fn recorded(
+    runner: &crate::EffectRunner,
+    space: SpaceId,
+    request: RequestId,
+) -> (rtk_types::Outcome, &'static str) {
+    let completed = (
+        rtk_types::Outcome::OutcomeUnknown { reason: None },
+        "the use was performed, and its output can no longer be released",
+    );
+    if matches!(
+        runner.standing(space, request).await,
+        Ok(crate::EffectStanding::Done)
+    ) {
+        return completed;
+    }
+    let unknown = (
+        rtk_types::Outcome::OutcomeUnknown { reason: None },
+        "the use began, and how it ended is not on record",
+    );
+    let Ok(records) = runner.outcome_records(space, request).await else {
+        return unknown;
+    };
+    // One success settles the action, but a refusal settles only its own
+    // attempt. A later refusal cannot speak for an earlier missing answer.
+    let mut failed = BTreeSet::new();
+    for record in records {
+        match record.statement.status {
+            rtk_proto::OutcomeStatus::Done => return completed,
+            rtk_proto::OutcomeStatus::FailedDefinite => {
+                failed.insert(record.statement.attempt_id);
+            }
+            rtk_proto::OutcomeStatus::Unknown => {}
+        }
+    }
+    let Ok(attempts) = runner.possibly_sent_attempts(space, request).await else {
+        return unknown;
+    };
+    if attempts.is_empty() || !attempts.iter().all(|id| failed.contains(id)) {
+        return unknown;
+    }
+    let response = runner.last_response(space, request).await.ok().flatten();
+    (
+        response.map_or(rtk_types::Outcome::Failed, |response| refusal(&response)),
+        "the use ended in this definite failure",
+    )
+}
+
+/// The outcome that an adapter's definite failure was recorded with.
+pub fn refusal(response: &crate::ExternalResponse) -> rtk_types::Outcome {
+    std::str::from_utf8(&response.body)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(rtk_types::Outcome::Failed)
+}
+
 /// Every adapter destination has the at-most-once contract (§10.2).
 pub fn declaration() -> crate::ExternalDeclaration {
     crate::ExternalDeclaration {
@@ -217,10 +307,7 @@ pub fn released_projection(
                 Err(Outcome::OutcomeUnknown { reason: None })
             }
         },
-        EffectOutcome::FailedDefinite { response, .. } => Err(std::str::from_utf8(&response.body)
-            .ok()
-            .and_then(|s| s.parse::<Outcome>().ok())
-            .unwrap_or(Outcome::Failed)),
+        EffectOutcome::FailedDefinite { response, .. } => Err(refusal(&response)),
         EffectOutcome::Abandoned => Err(Outcome::Failed),
         EffectOutcome::OutcomeUnknown { reason } => Err(Outcome::OutcomeUnknown { reason }),
     }

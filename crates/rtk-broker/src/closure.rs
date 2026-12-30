@@ -11,10 +11,9 @@
 //! (§8.1).
 //!
 //! A request's closure (`on-operational-close`, `on-dispute-close`) follows from the state changes
-//! that signed headers claim. A statement that shortens a message's life counts only from the
-//! requester, whom the sequencer knows. A dispute counts from anyone, because it only keeps
-//! evidence longer. An acceptance authority the requester named inside the sealed request is
-//! unknown here: for its statements the burn follows at the lapse, or at the ceiling.
+//! that signed headers claim. A requester can appoint a sealed authority by commitment.
+//! An acceptance or resolution opens it against the actual signer. A dispute can
+//! only extend retention. An operator force-close names its journal notice.
 use rtk_store::PrimaryStore;
 use rtk_types::{BurnTrigger, HeaderDigest, RequestId, SpaceId, Timestamp};
 use serde::{Deserialize, Serialize};

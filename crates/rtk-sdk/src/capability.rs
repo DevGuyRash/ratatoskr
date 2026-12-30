@@ -101,6 +101,15 @@ pub(crate) fn issuer(
     }
 }
 
+/// Whether the capability of `grant` stands under the key of the space itself, which no device takes along.
+pub(crate) fn under_space(policy: &crate::SpacePolicy, grant: &crate::GrantIssuance) -> bool {
+    let space = Issuer {
+        root: policy.capability_root,
+        member: None,
+    };
+    CapabilityToken::from_bytes(grant.capability.0.clone()).is_ok_and(|token| issued(&token, space))
+}
+
 fn issued(token: &CapabilityToken, issuer: Issuer) -> bool {
     token
         .root_hint()

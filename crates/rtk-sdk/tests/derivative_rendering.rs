@@ -19,6 +19,7 @@ fn content(payloads: Vec<Payload>) -> DerivedContent {
     DerivedContent {
         manifest: Signed::sign(
             ProjectionManifest {
+                binding: None,
                 selection: ExportSelection {
                     sources: vec![source],
                     destination: SpaceId::from_bytes([2; 16]),

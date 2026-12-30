@@ -419,6 +419,7 @@ pub use rtk_retention::report::REPORTING_LIMITS;
 pub use secret_consent::{OfferedSecret, SecretConsent, SecretRecipient};
 pub use secret_delivery::SecretDeliveryRequest;
 pub use secret_gate::SecretGateState;
+pub use secret_proof::is_carried_gift;
 pub use secret_standing::{GivenSecret, SecretEnd, SecretGift, SecretStanding};
 pub use secret_word::SECRET_WORD_LASTS;
 pub use space::{

@@ -212,6 +212,7 @@ fn all_seven_tombstone_authorizations_reject_forgery() {
     let close_digest = close_header.digest().unwrap();
     let accept_digest = accept_header.digest().unwrap();
     let mut close = RequestClosure {
+        authenticated: Default::default(),
         request: f.header.statement.request_id,
         transitions: vec![close_digest],
         acceptance_or_lapse: None,

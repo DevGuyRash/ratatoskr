@@ -92,13 +92,50 @@ async fn rounds_take_an_attachment_from_invitation_to_mirroring_and_isolate_faul
     attach::publish(&s.alice.endpoint, &s.a, &s.attacher)
         .await
         .unwrap();
-    // Once the announcement is sequenced the round adopts it.
-    let adopted = until(&s.member.endpoint, || async {
+    // Delay the first registration lookup after membership is established.
+    // A definite refusal here would permanently skip this attachment.
+    let outsider = s
+        .world
+        .member(
+            9220,
+            rtk_proto::PrincipalKind::Human,
+            rtk_types::KeyCustody::PrincipalHeld,
+        )
+        .await;
+    let client = s.world.client(&outsider).await;
+    let (entered, mut waiting) = tokio::sync::watch::channel(false);
+    let started = waiting.clone();
+    rtk_env::failpoints::pause_once("broker.bridge_get", async move {
+        entered.send(true).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    });
+    let hidden = async {
+        use rtk_types::HasOutcome;
+        tokio::time::timeout(sdk::WAIT, waiting.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        for space in [s.space, rtk_types::SpaceId::from_bytes([94; 16])] {
+            let query = rtk_broker::wire::BridgeGet {
+                space,
+                registration: s.id,
+                device: s.alice.device,
+            };
+            let start = tokio::time::Instant::now();
+            let answer = client
+                .request::<_, rtk_broker::wire::BridgeStatus>(&query, sdk::WAIT)
+                .await;
+            assert!(start.elapsed() >= std::time::Duration::from_millis(250));
+            assert_eq!(answer.unwrap_err().outcome(), Outcome::NotFound);
+        }
+    };
+    let adoption = until(&s.member.endpoint, || async {
         let round = service.round().await;
         let adopted = round.adopted.unwrap();
-        (!adopted.is_empty()).then_some(adopted)
-    })
-    .await;
+        // Wait for delivery only. The first lookup must settle adoption.
+        (*started.borrow()).then_some(adopted)
+    });
+    let (adopted, ()) = tokio::join!(adoption, hidden);
     assert_eq!(adopted, [Adoption::Adopted(s.id)]);
     // Bob opts in and speaks; a platform user speaks; the platform connection then fails.
     s.opts_in(&s.bob, &s.b).await;
@@ -390,6 +427,126 @@ async fn a_rule_for_the_bridge_stands_above_the_spaces_its_operator_named() {
         let admitted = attach::admit_offers(endpoint, &s.a, None, store, s.space).await;
         assert_eq!(admitted.unwrap(), [s.id]);
         assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
+    }
+}
+
+/// Nobody invited the bridge to a space its operator named, or nobody does any more. The server does not
+/// say whether there is such a space. For the round that means that nothing waits, and a question that is
+/// left from an earlier invitation is withdrawn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_without_an_invitation_is_no_fault_of_the_round() {
+    let _serial = SERIAL.lock().await;
+    let clock = world::OffsetClock::default();
+    let s = Scenario::invited(Arc::new(clock.clone())).await;
+    let (alice, bridge) = (&s.alice.endpoint, &s.member.endpoint);
+    let team = s.world.pki.template(rtk_policy::SpaceTemplate::Team);
+    let elsewhere = alice.create_space(team, rtk_sdk::SpaceKind::Group).await;
+    let elsewhere = elsewhere.unwrap();
+    rules(&s, rtk_proto::ConsentDecision::Ask).await;
+    // Alice's endpoint made an invitation, and none was left at the server.
+    let invited = alice.invite_handoff(None, elsewhere, s.member.principal);
+    let decided = bridge.consider_handoff(None, elsewhere, invited.await.unwrap());
+    decided.await.unwrap();
+    assert_eq!(bridge.airlock().await.unwrap().len(), 1, "the question");
+    let service = Service {
+        bridge: s.bridge.clone(),
+        source: Connection(Arc::new(Platform_::default())),
+        files: NoFiles,
+        spaces: vec![elsewhere, s.space],
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+    };
+    let round = service.round().await;
+    assert_eq!(
+        round.handoffs[0].1.as_ref().unwrap(),
+        &rtk_bridges::bridge::Handoffs::default()
+    );
+    assert!(round.handoffs[1].1.is_ok());
+    assert!(round.adopted.is_ok() && round.media.is_ok());
+    let live = bridge.airlock().await.unwrap();
+    assert_eq!(live.len(), 2);
+    assert!(live.iter().any(|item| item.space == elsewhere));
+    assert!(live.iter().any(|item| item.space == s.space));
+    let last = live.iter().map(|item| item.until).max().unwrap();
+    clock.advance(last.saturating_since(bridge.now()));
+    assert!(bridge.airlock().await.unwrap().is_empty());
+}
+
+/// A slow handoff lookup must leave a controller's live question alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_invitation_is_still_waiting() {
+    use rtk_broker::wire::{BridgeHandoffRead, BridgeHandoffs};
+    use rtk_types::HasOutcome;
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    rules(&s, rtk_proto::ConsentDecision::Ask).await;
+    let endpoint = &s.member.endpoint;
+    s.bridge.serve_handoffs(s.space).await.unwrap();
+    let before = endpoint.airlock().await.unwrap();
+    assert_eq!(before.len(), 1);
+
+    let missing = BridgeHandoffRead {
+        space: rtk_types::SpaceId::from_bytes([91; 16]),
+    };
+    let absent = s.m.request::<_, BridgeHandoffs>(&missing, sdk::WAIT).await;
+    let absent = absent.err().unwrap().outcome();
+    assert_eq!(absent, Outcome::NotFound);
+
+    // Alice's lookup occupies the actor while the bridge asks again on its own session.
+    let (entered, seen) = tokio::sync::oneshot::channel();
+    let (release, hold) = tokio::sync::oneshot::channel::<()>();
+    rtk_env::failpoints::pause_once("broker.handoff_scan", async move {
+        let _ = entered.send(());
+        let _ = hold.await;
+    });
+    let read = BridgeHandoffRead { space: s.space };
+    let (owner, during) = tokio::join!(s.a.request::<_, BridgeHandoffs>(&read, sdk::WAIT), async {
+        tokio::time::timeout(sdk::WAIT, seen)
+            .await
+            .unwrap()
+            .unwrap();
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let late = s.m.request::<_, BridgeHandoffs>(&read, sdk::WAIT).await;
+            assert_eq!(late.err().unwrap().outcome(), absent);
+            assert_eq!(
+                s.bridge.serve_handoffs(s.space).await.unwrap(),
+                rtk_bridges::bridge::Handoffs::default()
+            );
+            endpoint.airlock().await.unwrap()
+        })
+        .await;
+        let _ = release.send(());
+        observed
+    });
+    owner.unwrap();
+    let still_there: BridgeHandoffs = s.m.request(&read, sdk::WAIT).await.unwrap();
+    assert_eq!(still_there.invitations.len(), 1);
+    let during = during.expect("the undecided lookup must be bounded");
+    assert_eq!(during.len(), 1, "a delay withdrew an outstanding question");
+    assert_eq!(during[0].proposal, before[0].proposal);
+}
+
+/// The invited bridge is no member. It gets what was left for it also when the server takes longer than a
+/// look-up may, once it found the invitation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invited_bridge_gets_a_slow_answer() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::invited(Arc::new(rtk_env::SystemClock)).await;
+    let read = rtk_broker::wire::BridgeHandoffRead { space: s.space };
+    let slow = std::time::Duration::from_millis(600);
+    let until = tokio::time::Instant::now() + sdk::WAIT;
+    loop {
+        rtk_env::failpoints::pause_once("broker.visible", tokio::time::sleep(slow));
+        let start = tokio::time::Instant::now();
+        let left: Result<rtk_broker::wire::BridgeHandoffs, _> = s.m.request(&read, sdk::WAIT).await;
+        // Another request may have met the pause instead, or the decision came too late.
+        if start.elapsed() >= slow
+            && let Ok(left) = &left
+        {
+            assert_eq!(left.invitations.len(), 1);
+            break;
+        }
+        let answered = left.map(|left| left.invitations.len());
+        assert!(tokio::time::Instant::now() < until, "{answered:?}");
     }
 }
 

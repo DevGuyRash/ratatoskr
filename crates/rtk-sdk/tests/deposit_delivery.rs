@@ -420,6 +420,7 @@ async fn a_contradicted_space_keeps_a_deposit_until_its_link_ends() {
     .await;
     let annotation = rtk_proto::DeliveryAnnotation {
         readmitted: None,
+        claim_exhausted: false,
         space,
         seq: item.seq,
         generation: item.generation,

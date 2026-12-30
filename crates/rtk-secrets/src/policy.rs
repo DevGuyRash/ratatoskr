@@ -240,6 +240,10 @@ impl UsePolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsePolicy {
+    /// S1 outside the creation space. The seal authenticates this verifier
+    /// through the policy digest, even when the carrier supplies the facts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carry_key: Option<Box<VerifyingKey>>,
     pub handle: SecretHandleId,
     pub lineage: rtk_types::LineageId,
     pub creator: PrincipalId,
@@ -454,6 +458,7 @@ impl UsePolicy {
         let immutable = child.handle == self.handle
             && child.lineage == self.lineage
             && child.creator == self.creator
+            && child.carry_key == self.carry_key
             && child.generation == self.generation
             && child.evidence == self.evidence
             && child.high_value == self.high_value
