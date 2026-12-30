@@ -5039,6 +5039,7 @@ async fn catch_up(seed: u64, removed: bool, named: bool) {
     t.caught_up(&[&t.alice, &t.bob, &bridge, &dave]).await;
     d.close().await;
 
+    let signed_at = t.pki.now();
     let (id, mut announcement) = t.approved_attachment(&bridge).await;
     if named {
         announcement = named_attachment(&t, &announcement);
@@ -5049,22 +5050,27 @@ async fn catch_up(seed: u64, removed: bool, named: bool) {
 
     if removed {
         let key = device_key(&t.bob);
-        let mut facts = t.bob.facts.clone();
-        facts.removals.push(rtk_sdk::DeviceRemoval {
-            after_certificates: facts.chain.len(),
-            signed_after: None,
+        let removal = rtk_identity::DeviceSetChange::Removed {
             removal: Signed::sign(
                 rtk_identity::DeviceSetRemoval {
                     principal: t.bob.principal,
                     device: t.bob.device,
-                    removed_at: t.pki.now(),
+                    removed_at: signed_at,
                 },
                 &key,
-            )
-            .unwrap(),
+            ).unwrap(),
             signer: key.verifying_key(),
-        });
-        dave.endpoint.record_principal(facts).await.unwrap();
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let journal = t.pki.sqlite_broker();
+        journal.keep_journal(vec![common::recovery::journaled(
+            &t.pki, 1, t.pki.now(), rtk_identity::IdentityRecord::DeviceSet(removal)
+        )]);
+        let reader = BrokerClient::start_bootstrap(dave.endpoint.clone(), journal.connector());
+        reader.connected(WAIT).await.unwrap();
+        dave.endpoint.sync_member_identities(&reader).await.unwrap();
+        reader.close().await;
+        assert!(!dave.endpoint.identity_notices_of(t.bob.principal).await.unwrap().is_empty());
     }
     let d = BrokerClient::start(dave.endpoint.clone(), t.broker.connector());
     d.connected(WAIT).await.unwrap();

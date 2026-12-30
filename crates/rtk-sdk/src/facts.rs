@@ -705,10 +705,20 @@ impl PrincipalFacts {
     /// that signed something the item carries.
     fn known_at(
         mut self,
+        tx: &Tx<'_>,
         at: Timestamp,
         certificate: &DeviceCertificate,
         beside: Option<DeviceId>,
-    ) -> Self {
+    ) -> Result<Self> {
+        // A later certificate cannot pull an authenticated removal back across
+        // its journal receipt, even if the signer backdated the removal.
+        let mut effective = Vec::new();
+        for change in self.removals {
+            if crate::identity_journal::removal_receipt(tx, &change.removal)?.is_none_or(|receipt| receipt <= at) {
+                effective.push(change);
+            }
+        }
+        self.removals = effective;
         let named = self.rotations.iter().position(|record| {
             record.rotation.device == certificate.device
                 && record.rotation.new_key == certificate.device_key
@@ -772,7 +782,7 @@ impl PrincipalFacts {
             index += 1;
             named || entry.after_certificates < known || entry.rotation.rotated_at <= at
         });
-        self
+        Ok(self)
     }
 
     /// The device set at `at`, in which the device of `certificate` holds the key it names: what a
@@ -799,7 +809,7 @@ impl PrincipalFacts {
             reached |= rotation.new_key == certificate.device_key;
             kept
         });
-        self.known_at(at, certificate, beside)
+        self.known_at(tx, at, certificate, beside)?
             .device_set_with_trust(tx, at, trust)
     }
 
@@ -1578,7 +1588,8 @@ pub(crate) fn check_certificate(
     };
     let set = facts
         .clone()
-        .known_at(now, cert, None)
+        .known_at(tx, now, cert, None)
+        .map_err(|_| rtk_mls::Error::Storage(rtk_mls::KvError::Unavailable))?
         .device_set_with_trust(tx, now, trust)
         .map_err(|_| rtk_mls::Error::Credential)?;
     // The certificate as it stands after the device's authenticated key rotations (§4.5).
@@ -1687,7 +1698,7 @@ pub(crate) fn device_keys_at(
         .statement;
     let set = facts
         .clone()
-        .known_at(at, certificate, None)
+        .known_at(tx, at, certificate, None)?
         .device_set_with_trust(tx, at, trust)?;
     let held = set
         .device(device)
@@ -2498,7 +2509,7 @@ fn device_at(
     };
     let certificate = entry.certificate.statement.clone();
     let set = facts
-        .known_at(at, &certificate, None)
+        .known_at(ctx.tx, at, &certificate, None)?
         .device_set_with_trust(ctx.tx, at, &ctx.inner.trust);
     let Ok(set) = crate::receive::verdict(set)? else {
         return Ok(None);
