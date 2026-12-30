@@ -10920,6 +10920,9 @@
     "operation": "archive.read",
     "reply": {
       "result": {
+        "notices": [
+          "An archive weakens forward secrecy. Later members can read archived messages. Past messages stay protected only if every recipient deletes the keys. After a compromise, an update or removal protects future messages only once the attacker loses device access."
+        ],
         "custodians": [
           "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         ],

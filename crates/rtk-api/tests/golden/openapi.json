@@ -395,6 +395,12 @@
       "AirlockItemView": {
         "description": "An invitation in the airlock. Everything its sender wrote is untrusted; nothing of it reaches\na model.",
         "properties": {
+          "archive_warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "confidentiality": {
             "$ref": "#/components/schemas/Confidentiality",
             "description": "Whether the space's host can read what is said in it (PRD §6.2)."
@@ -1017,6 +1023,13 @@
               }
             ],
             "description": "Where the next page starts; none when this is the last."
+          },
+          "notices": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "omitted": {
             "description": "How many more the custodians say are not archived, such as controls and messages with a\nburn class.",
