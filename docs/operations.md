@@ -170,6 +170,8 @@ When you use a handle with `handle resolve`, `dm` or an invitation, the daemon u
 
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
 
+On the server, run `rtk handle reserve --args '{"handle":"office@example.org"}'` as the domain operator to keep an unused name and its lookalikes unavailable. Reservations remain private to the issuer. Lookup gives the same answer as for any unissued name.
+
 To authorize a forward, the member runs `rtk handle approve --args '{"principal":"principal:…","from":"old@example.org","to":"new@example.org","forward_until":…}'` with an absolute Unix time in milliseconds up to 90 days ahead. Give the returned result privately to the operator as the arguments to `rtk handle rename`. Changing the names or deadline invalidates the signature. The operator can rename without approval by omitting the deadline. A retired name always reports `handle-retired`. While a forward is live the reason includes the principal ID, organization and deadline. Check the destination and address it explicitly.
 
 ### A second computer for the same person

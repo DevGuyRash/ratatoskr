@@ -909,6 +909,57 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
 }
 
 #[test]
+fn reserved_names_stay_private_and_block_lookalikes_after_restart() {
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (member, service, principal) = server.enroll_agent();
+    let reserve = |machine: &Machine, name: &str| {
+        machine.rtk(&[
+            "handle",
+            "reserve",
+            "--args",
+            &json!({"handle":name}).to_string(),
+        ])["reply"]
+            .take()
+    };
+    assert_eq!(
+        reserve(&member, "staff@example.org")["outcome"],
+        "not-admitted"
+    );
+    assert_eq!(
+        reserve(&server.machine, "staff@other.org")["outcome"],
+        "policy-denied"
+    );
+    assert_eq!(
+        reserve(&server.machine, "Carol@example.org")["result"]["handle"],
+        "carol@example.org"
+    );
+    running.stop();
+    let running = server.run();
+    for name in ["carol@example.org", "caro1@example.org"] {
+        let issue = json!({"principal":principal,"handle":name});
+        let reply = server
+            .machine
+            .rtk(&["handle", "issue", "--args", &issue.to_string()]);
+        assert_eq!(reply["reply"]["outcome"], "handle-unavailable", "{reply}");
+    }
+    let resolve = |name: &str| {
+        member.rtk(&[
+            "handle",
+            "resolve",
+            "--args",
+            &json!({"handle":name}).to_string(),
+        ])["reply"]
+            .take()
+    };
+    let unknown = resolve("unused@example.org");
+    assert_eq!(unknown["outcome"], "target-unavailable");
+    assert_eq!(resolve("carol@example.org"), unknown);
+    service.stop();
+    running.stop();
+}
+
+#[test]
 fn only_a_member_can_opt_into_a_handle_forward() {
     use rtk_env::Clock;
     let server = Server::set_up(rtk_testkit::free_port());

@@ -47,6 +47,22 @@ pub(super) async fn dispatch(
                 },
             )
         }
+        (OperationId::HandleReserve, Request::HandleReserve(input)) => {
+            crate::identity::org_authority(&runtime)
+                .await
+                .map_err(|_| {
+                    Error::refused(
+                        Outcome::NotAdmitted,
+                        "only the organization operator can reserve names",
+                    )
+                })?;
+            let handle = runtime
+                .endpoint()
+                .reserve_handle(input.handle)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, rtk_api::dto::HandleRequest { handle })
+        }
         (OperationId::HandleIssue, Request::HandleIssue(input)) => {
             let handle = rtk_identity::normalize_handle(&input.handle)
                 .map_err(domain)?

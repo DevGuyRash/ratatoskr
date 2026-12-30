@@ -16,7 +16,8 @@ const GIVEN: &[u8] = b"org-handles";
 /// One change of the namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Given {
-    principal: PrincipalId,
+    /// No principal for a private reservation.
+    principal: Option<PrincipalId>,
     handle: String,
     /// The principal's handle until then, which nobody gets again.
     instead_of: Option<String>,
@@ -50,6 +51,20 @@ impl Endpoint {
         raw: String,
         from: Option<(String, Option<rtk_types::Timestamp>)>,
     ) -> Result<String> {
+        self.record_handle(Some(principal), raw, from).await
+    }
+
+    /// Keep an unused spelling and its skeleton out of circulation. No KT publication.
+    pub async fn reserve_handle(&self, raw: String) -> Result<String> {
+        self.record_handle(None, raw, None).await
+    }
+
+    async fn record_handle(
+        &self,
+        principal: Option<PrincipalId>,
+        raw: String,
+        from: Option<(String, Option<rtk_types::Timestamp>)>,
+    ) -> Result<String> {
         self.run(move |ctx| {
             let org = ctx.identity()?.credential.statement.org;
             let root = crate::trust::root(ctx, org)?;
@@ -73,10 +88,12 @@ impl Endpoint {
                 return Ok(change.handle);
             }
             // One name at a time: another one replaces it.
-            let holds = given.iter().any(|held| {
-                held.principal == principal
-                    && namespace.resolve(&held.handle, ctx.now)
-                        == rtk_identity::HandleResolution::Principal(principal)
+            let holds = principal.is_some_and(|principal| {
+                given.iter().any(|held| {
+                    held.principal == Some(principal)
+                        && namespace.resolve(&held.handle, ctx.now)
+                            == rtk_identity::HandleResolution::Principal(principal)
+                })
             });
             if holds && change.instead_of.is_none() {
                 return Err(Outcome::HandleUnavailable.into());
@@ -92,15 +109,19 @@ impl Endpoint {
 }
 
 fn apply(namespace: &mut HandleNamespace<'_>, change: &Given) -> Result<()> {
+    let Some(principal) = change.principal else {
+        namespace.reserve(&change.handle)?;
+        return Ok(());
+    };
     match &change.instead_of {
         None => {
-            namespace.issue(&change.handle, change.principal)?;
+            namespace.issue(&change.handle, principal)?;
         }
         Some(old) => {
             namespace.rename(
                 old,
                 &change.handle,
-                change.principal,
+                principal,
                 RenameInitiator::Organization,
             )?;
         }
