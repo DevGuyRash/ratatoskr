@@ -91,6 +91,7 @@ pub mod metadata;
 pub mod mirror;
 pub mod mls;
 mod object_store;
+mod operator;
 mod org_root;
 mod peer_trust;
 #[cfg(feature = "postgres")]
@@ -135,6 +136,7 @@ pub use launch::{
 pub use lease::Leases;
 pub use metadata::MetadataExtension;
 pub use object_store::object_store_credentials;
+pub use operator::OperatorRelease;
 pub use peer_trust::{LogSource, PeerKt};
 pub use policy::SpacePolicy;
 pub use pool::PoolClass;

@@ -1497,15 +1497,29 @@ async fn operator_statement(env: Env) {
 /// The operator statement is entered in the release transparency log (§3.8, E-7.8-4): the broker
 /// serves the log's inclusion of exactly its statement, which an endpoint checks against a fresh,
 /// witnessed head of the release log. An inclusion of anything else does not start the broker,
-/// and a broker given none answers the uniform not-found, so endpoints flag its statement as
-/// unlogged.
+/// and a broker without an external line has its own signed record log.
 async fn statement_inclusion(env: Env) {
     let broker = env.start(Start::default()).await;
     let https = Https::new(broker.addr, &env.ca);
     let reply = https
         .request("GET", "/v1/operator-statement/inclusion", Vec::new(), &[])
         .await;
-    assert_eq!(reply.status, 404);
+    assert_eq!(reply.status, 200);
+    let first: rtk_broker::OperatorInclusion = rtk_codec::from_slice(&reply.body).unwrap();
+    first
+        .checkpoint
+        .verify_log_signature(&broker.kt_log)
+        .unwrap();
+    assert_eq!(first.log_index, 0);
+    rtk_kt::verify_inclusion(
+        first.checkpoint.head(),
+        0,
+        &rtk_broker::operator_statement(&operator())
+            .digest()
+            .unwrap(),
+        &first.inclusion_proof,
+    )
+    .unwrap();
     broker.stop().await;
 
     let origin = "rtk.test/releases";
@@ -1577,6 +1591,45 @@ async fn statement_inclusion(env: Env) {
     // The broker process takes the inclusion of its configured statement from its configuration.
     let state = env.path("broker");
     let config = write_config(&env, &state, "");
+    let base = std::fs::read_to_string(&config).unwrap();
+    let mut previous: Option<rtk_kt::LogHead> = None;
+    for (days, index) in [(7, 0), (7, 0), (9, 1), (7, 2)] {
+        std::fs::write(&config, base.replace("7 days", &format!("{days} days"))).unwrap();
+        let process = Process::spawn(&config, None, false).await;
+        let https = Https::new(process.addr, &env.ca);
+        let reply = https
+            .request("GET", "/v1/operator-statement/inclusion", Vec::new(), &[])
+            .await;
+        assert_eq!(reply.status, 200);
+        let proof: rtk_broker::OperatorInclusion = rtk_codec::from_slice(&reply.body).unwrap();
+        let reply = https
+            .request("GET", "/v1/operator-statement", Vec::new(), &[])
+            .await;
+        let signed: rtk_kt::SignedOperatorStatement = rtk_codec::from_slice(&reply.body).unwrap();
+        assert_eq!(signed.statement.client_ip_retention, format!("{days} days"));
+        assert_eq!(proof.log_index, index);
+        let head = proof.checkpoint.head();
+        assert_eq!(head.size, index + 1);
+        rtk_kt::verify_inclusion(
+            head,
+            index,
+            &signed.statement.digest().unwrap(),
+            &proof.inclusion_proof,
+        )
+        .unwrap();
+        if let Some(old) = previous {
+            let path = format!(
+                "/v1/operator-statement/consistency?size={}&root={}",
+                old.size,
+                data_encoding::HEXLOWER.encode(&old.root)
+            );
+            let reply = https.request("GET", &path, Vec::new(), &[]).await;
+            assert_eq!(reply.status, 200);
+            rtk_kt::verify_consistency(&old, head, &reply.body).unwrap();
+        }
+        previous = Some(head.clone());
+        process.stop().await;
+    }
     let operator = rtk_broker::config::BrokerConfig::load(&config)
         .unwrap()
         .operator;
@@ -1612,6 +1665,8 @@ async fn statement_inclusion(env: Env) {
     let served: rtk_broker::OperatorInclusion = rtk_codec::from_slice(&reply.body).unwrap();
     assert_eq!(served, inclusion);
     process.stop().await;
+    std::fs::write(&config, base).unwrap();
+    assert!(!Process::refused(&config).await.0.success());
 }
 
 async fn join_cap(env: Env) {

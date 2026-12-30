@@ -89,8 +89,6 @@ pub(crate) struct Server<P, J> {
     pub(crate) member_operated_log: bool,
     pub(crate) links: Option<Arc<dyn crate::router::LinkService>>,
     pub(crate) statement: Bytes,
-    /// The statement's inclusion in the release transparency log, when the operator gave it.
-    pub(crate) inclusion: Option<Bytes>,
 }
 
 impl<P, J> Server<P, J> {
@@ -1083,7 +1081,10 @@ where
     if matches!(
         (&method, path.as_str()),
         (&Method::POST, "/v1/kt/lookup")
-            | (&Method::GET, "/v1/kt/checkpoint" | "/v1/kt/consistency")
+            | (
+                &Method::GET,
+                "/v1/kt/checkpoint" | "/v1/kt/consistency" | "/v1/operator-statement/consistency"
+            )
     ) {
         let shared = &server.shared;
         // Only an operator-declared transport peer gets an aggregate KT allowance.
@@ -1124,19 +1125,31 @@ where
             let body = serde_json::json!({"primary_durability": label, "e1": e1});
             respond(status, "application/json", Bytes::from(body.to_string()))
         }
-        (Method::GET, "/v1/operator-statement") => respond(
-            StatusCode::OK,
-            "application/vnd.ratatoskr.operator-statement",
-            server.statement.clone(),
-        ),
-        (Method::GET, "/v1/operator-statement/inclusion") => match &server.inclusion {
-            Some(inclusion) => respond(
-                StatusCode::OK,
-                "application/vnd.ratatoskr.operator-inclusion",
-                inclusion.clone(),
-            ),
-            None => not_found(),
-        },
+        (Method::GET, path @ ("/v1/operator-statement" | "/v1/operator-statement/inclusion")) => {
+            let Some(proof) = server.shared.operator.proof() else {
+                return respond(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "text/plain",
+                    Bytes::from_static(b"operator statement awaiting witnesses"),
+                );
+            };
+            if path.ends_with("/inclusion") {
+                respond(
+                    StatusCode::OK,
+                    "application/vnd.ratatoskr.operator-inclusion",
+                    proof,
+                )
+            } else {
+                respond(
+                    StatusCode::OK,
+                    "application/vnd.ratatoskr.operator-statement",
+                    server.statement.clone(),
+                )
+            }
+        }
+        (Method::GET, "/v1/operator-statement/consistency") => {
+            kt_consistency(server, request).await
+        }
         (Method::GET, "/v1/directory") => directory(server, request, ip, relayed).await,
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
@@ -1956,6 +1969,20 @@ where
         return not_found();
     };
     let shared = &server.shared;
+    if request.uri().path() == "/v1/operator-statement/consistency" {
+        let Some(local) = &shared.operator.local else {
+            return kt_answer(
+                Ok(shared.operator.consistency.get(&size).cloned()),
+                "application/octet-stream",
+            );
+        };
+        let old = LogHead {
+            origin: local.inclusion.origin.clone(),
+            size,
+            root,
+        };
+        return kt_answer(Ok(local.consistency(&old).ok()), "application/octet-stream");
+    }
     if let Some(service) = &shared.enrollment {
         return kt_answer(
             service

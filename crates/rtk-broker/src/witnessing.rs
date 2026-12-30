@@ -649,6 +649,20 @@ where
             if owner.kt.incomplete() {
                 crate::kt::recover(&owner).await;
             }
+            if let Some(publisher) = &publisher && let Some(local) = &owner.operator.local {
+                let result = cosign(
+                    &publisher.network,
+                    &publisher.config.policy,
+                    &owner.keys.transparency_key(),
+                    local.inclusion.checkpoint.clone(),
+                    || owner.now(),
+                    || owner.check_running(),
+                    |old| std::future::ready(local.consistency(&old)),
+                ).await.and_then(|note| owner.operator.publish(note));
+                if let Err(error) = result {
+                    tracing::warn!(outcome = %error.outcome(), "operator statement witnessing unavailable");
+                }
+            }
             // The collector checks shutdown between pages. Never detach an in-flight write.
             let result = match &publisher {
                 Some(publisher) => publisher.publish(&owner).await.map(|_| ()),

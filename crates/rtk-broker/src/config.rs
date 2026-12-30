@@ -707,7 +707,8 @@ pub struct OperatorConfig {
     #[serde(default)]
     pub moderators: Vec<rtk_types::PrincipalId>,
     /// The statement's inclusion in the release transparency log (an RCE-encoded
-    /// [`crate::OperatorInclusion`]), once the log's operator logged it.
+    /// [`crate::OperatorRelease`] or [`crate::OperatorInclusion`]). Without an external
+    /// release line the broker runs its own durable log.
     #[serde(default)]
     pub inclusion: Option<PathBuf>,
 }
