@@ -371,10 +371,18 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ## Async runtime, HTTP, WebSocket, TLS
 
+### `aws-lc-rs`
+
+- **Version · license:** 1.18.1 · `ISC AND (Apache-2.0 OR ISC)` (existing lockfile version, beneath `rustls`).
+- **Why:** `rtk-crypto`'s `smime` feature encrypts relay-sealed mail to an S/MIME key with it (§17.6): AES-256-GCM, ephemeral-static ECDH on P-256, P-384 and P-521 with AES key wrap, and RSAES-OAEP. `rtk-testkit` reads such mail with it.
+- **Alternatives considered:** RustCrypto's `p256`, `p384`, `p521`, `aes-gcm` and `aes-kw` (five more direct dependencies for what the TLS provider here already does); `cms`'s own builder (RSA with PKCS #1 v1.5 and CBC, which this mail must not use).
+- **Attack surface:** as `rustls`, whose provider it is; reachable code — public-key operations on the attacher's own certificate, which the bridge accepts only for the key a live binding names.
+- **Features:** `default-features = false`; `alloc`, `aws-lc-sys`.
+
 ### `cms`
 
 - **Version · license:** 0.2.3 · `Apache-2.0 OR MIT`
-- **Why:** `rtk-crypto`'s `smime` feature reads the CMS `SignedData` of an S/MIME signature (RFC 5652) for the role bindings of §4.11 and signed mail (§17.6). It decodes only; signatures are verified by `rustls-webpki`.
+- **Why:** `rtk-crypto`'s `smime` feature reads the CMS `SignedData` of an S/MIME signature (RFC 5652) for the role bindings of §4.11 and signed mail (§17.6), and writes the message types of mail encrypted to such a key. It decodes and encodes only; signatures are verified by `rustls-webpki`, and `aws-lc-rs` encrypts.
 - **Alternatives considered:** hand-parsed ASN.1 (rejected by P16); `cryptographic-message-syntax` (brings its own network client, certificate store and `ring`); calling OpenSSL (an external program over attacker-supplied files).
 - **Attack surface:** privileged position — parses signatures from received mail, holds no secret; unsafe/native — `#![forbid(unsafe_code)]`, no native code; reachable code — DER decoding of one bounded (256 KiB) signature after its lengths are made definite, property tested against damage; publishers — the RustCrypto family already present; maintenance — maintained; ownership — RustCrypto organization.
 - **Features:** `default-features = false`; none, so no builder, no PBE decryption and no signature code.

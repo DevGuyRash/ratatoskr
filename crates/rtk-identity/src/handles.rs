@@ -801,17 +801,20 @@ fn validate_role_binding(
     if matches!(binding.key, KeyMaterial::Ed25519(_))
         || (binding.role == BindingRole::IdentityAttestation
             && !matches!(binding.key, KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. }))
-        // Mail is encrypted only to an OpenPGP key (§4.11, §17.6), and signed only by an
-        // OpenPGP or S/MIME one, which signs nothing but mail.
-        || (binding.role == BindingRole::MailEncryption
-            && !matches!(binding.key, KeyMaterial::OpenPgp { .. }))
-        || (binding.role == BindingRole::MailSigning
-            && !matches!(
+        // Mail is encrypted only to an OpenPGP or S/MIME key, and signed only by one (§4.11,
+        // §17.6). An S/MIME key serves nothing but mail.
+        || (matches!(
+            binding.role,
+            BindingRole::MailEncryption | BindingRole::MailSigning
+        ) && !matches!(
                 binding.key,
                 KeyMaterial::OpenPgp { .. } | KeyMaterial::X509 { .. }
             ))
         || (matches!(binding.key, KeyMaterial::X509 { .. })
-            && binding.role != BindingRole::MailSigning)
+            && !matches!(
+                binding.role,
+                BindingRole::MailEncryption | BindingRole::MailSigning
+            ))
         || binding.key != attestation.key
         || binding.validity_start != attestation.validity_start
         || binding.expiry != attestation.expiry
