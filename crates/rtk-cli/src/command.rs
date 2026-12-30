@@ -1254,7 +1254,7 @@ simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List =
 simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });
 simple_group!(QuorumCommand { Arrange => QuorumArrange, List => QuorumList });
 simple_group!(LocatorCommand { Rotate => LocatorRotate });
-simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
+simple_group!(WakeCommand { RespondOnlyWhenAddressed => AddressedOnly, QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 #[derive(Subcommand, Debug)]
 pub enum DeviceCommand {
@@ -5724,10 +5724,12 @@ where
             submit_claim(&client, &mut value).await;
         }
         // An installed service is nobody's workspace: its identity lives in its own state.
-        if operation == OperationId::Enroll
+        let enrollment =
+            operation == OperationId::Enroll && value["reply"]["result"]["credential"].is_string();
+        let named_agent = operation == OperationId::Up && cli.agent.is_some();
+        if (enrollment || named_agent)
             && cli.service.is_none()
             && value["reply"]["status"] == "completed"
-            && value["reply"]["result"]["credential"].is_string()
             && let Ok(cwd) = std::env::current_dir()
             && let Ok(device) = serde_json::from_value::<rtk_types::DeviceId>(
                 value["reply"]["result"]["device"].clone(),
@@ -5740,7 +5742,7 @@ where
                 .as_str()
                 .unwrap_or_default();
             value["reply"]["result"]["note"] = format!(
-                "{told}{}The device is enrolled. This directory could not be bound to it, so name its state directory or socket when you work here.",
+                "{told}{}The device is enrolled. This directory could not be bound to it, so specify the agent and its installation when you work here.",
                 if told.is_empty() { "" } else { " " },
             )
             .into();

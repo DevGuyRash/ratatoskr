@@ -112,6 +112,7 @@ pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::
 }
 
 pub(crate) struct Inner {
+    pub native_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub consent_trace: std::sync::OnceLock<Arc<rtk_env::MemorySink>>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub db: Db,
@@ -732,6 +733,7 @@ impl Endpoint {
             delegate: None,
             v_quorum: None,
             inner: Arc::new(Inner {
+                native_calls: Default::default(),
                 consent_trace: Default::default(),
                 trace: Default::default(),
                 db,

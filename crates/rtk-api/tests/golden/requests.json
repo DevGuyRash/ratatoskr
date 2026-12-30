@@ -1373,6 +1373,10 @@
     "display_name": null
   },
   "wake.quiet-hours": {},
+  "wake.respond-only-when-addressed": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "enabled": true
+  },
   "wake.set-quiet-hours": {
     "hours": {
       "from": "22:00",

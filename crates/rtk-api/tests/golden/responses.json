@@ -10693,6 +10693,14 @@
     },
     "schema": "cli.json.wake.quiet-hours/1"
   },
+  "wake.respond-only-when-addressed": {
+    "operation": "wake.respond-only-when-addressed",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.wake.respond-only-when-addressed/1"
+  },
   "wake.set-quiet-hours": {
     "operation": "wake.set-quiet-hours",
     "reply": {

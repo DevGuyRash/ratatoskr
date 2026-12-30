@@ -1343,8 +1343,8 @@ impl EffectRunner {
         let execution: futures::future::BoxFuture<'_, Result<EffectOutcome>> =
             Box::pin(self.execute_inner(client, space, request, system, resume));
         rtk_env::log::Context::for_request(request)
-            .scope(execution)
-            .await
+            .scope(self.endpoint.native_call(execution))
+            .await?
     }
 
     async fn execute_inner<S: ExternalSystem>(

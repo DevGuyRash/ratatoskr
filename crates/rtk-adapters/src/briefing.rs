@@ -290,6 +290,8 @@ pub struct BriefingMessage {
     pub host_readable: bool,
     /// Whether it carries a wake this briefing answers.
     pub wake: bool,
+    /// Background traffic under the agent’s addressed-only rule (§6.8).
+    pub context_only: bool,
     /// Local flags (§11.9).
     pub flags: NotificationFlags,
     /// For content from outside the space, what the endpoint knows of where it came from.
@@ -322,10 +324,16 @@ pub enum Body {
 
 impl BriefingMessage {
     fn own(&self) -> Own {
-        let mut own = Own::new(if self.wake { "wake, " } else { "" })
-            .fact(&self.kind)
-            .say(" from ")
-            .fact(&self.sender);
+        let mut own = Own::new(if self.wake {
+            "wake, "
+        } else if self.context_only {
+            "context only, "
+        } else {
+            ""
+        })
+        .fact(&self.kind)
+        .say(" from ")
+        .fact(&self.sender);
         if let Some(delegate) = &self.on_behalf_of {
             own = own.say(", written by its delegate ").fact(delegate);
         }
