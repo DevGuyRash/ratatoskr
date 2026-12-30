@@ -868,7 +868,8 @@ impl Endpoint {
             .run(|ctx| {
                 let mut owed = Vec::new();
                 for record in space::all(ctx.tx)? {
-                    if crate::missed::evidence_owed(ctx.tx, record.space)?
+                    if record.state != SpaceState::Removed
+                        && crate::missed::evidence_owed(ctx.tx, record.space)?
                         && crate::sequencer::partner(ctx.tx, record.space)?.is_none()
                     {
                         owed.push(record.space);

@@ -335,7 +335,7 @@ fn plainly(outcome: &Outcome) -> &'static str {
             "this was changed since you read it: read it again, and repeat this with what it says now"
         }
         Outcome::EpochStale => {
-            "this was sent before a change that a device may have missed, so it goes no further there. Whoever made the request reads in `rtk request get` what became of it. Only where that says `epoch-stale` they cancel it, because somebody else may still take it, and submit it again with a new key"
+            "the device may have missed a change. Refresh the space and check the operation's status before trying again. For a request, use `rtk request get`. If it says `epoch-stale`, cancel the old request before submitting it with a new key"
         }
         Outcome::TimedOut | Outcome::OutcomeUnknown { .. } => {
             "The effect may have happened. Check `rtk request get` with space and request and inspect `rtk reconcile` including not_established. Never repeat an unresolved external effect."

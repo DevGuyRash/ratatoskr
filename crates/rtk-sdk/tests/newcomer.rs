@@ -1135,6 +1135,9 @@ async fn a_stale_bundle_brings_the_spaces_state_up_to_date() {
     let mut t = team(9961).await;
     let (carol, c) = carol_of(&t, 9963).await;
     t.away().await;
+    common::consent::blocks(&t.alice, t.bob.principal).await;
+    let contact = t.alice.endpoint.publish_contact_consent(t.space).await.unwrap();
+    t.a.wait_accepted(contact, WAIT).await.unwrap();
     t.role(
         RoleMutation::Create,
         write("caller", 0, &["call:start"], &[t.bob.principal]),
@@ -1153,6 +1156,8 @@ async fn a_stale_bundle_brings_the_spaces_state_up_to_date() {
         assert_eq!(imported.freshness, Some(Outcome::BundleStale));
     }
     assert_eq!(t.decision(&t.bob, "call:start").await.unwrap(), None);
+    let intro = t.bob.endpoint.send_introduction(t.space, t.alice.principal, t.bob.principal, "hello".into()).await;
+    assert_eq!(intro.unwrap_err().outcome(), Outcome::DeclinedByRecipientPolicy);
     t.back().await;
     t.admit(&carol).await;
     t.confirmed(&carol).await;

@@ -350,6 +350,21 @@ fn feedback(tx: &Tx<'_>, message: MessageRef, outcome: Outcome) -> Result<Denial
     Ok(denial)
 }
 
+fn follow_refused(
+    ctx: &Ctx<'_>, annotation: &SignedAnnotation, header: &SignedHeader,
+    sender: PrincipalId, deadline: Timestamp, history_only: bool, constraints: &[u8],
+) -> Result<()> {
+    let recorded = with_savepoint(ctx.tx, || {
+        crate::request::record_refused(ctx, annotation, header, sender, deadline, history_only, constraints)
+    });
+    let message = annotation.statement.message_ref();
+    match verdict(recorded)? {
+        Ok(()) => rtk_env::log::note!(Debug, rtk_env::log::Step::Reception, "following a locally refused request without its content", message),
+        Err(outcome) => rtk_env::log::note!(Refused, rtk_env::log::Step::Reception, "request cannot join the shared lifecycle", message, outcome),
+    }
+    Ok(())
+}
+
 /// Steps 2–5 for an opened message (§6.4), as checked again at every action boundary.
 /// `Ok(Err(_))` is the verdict about the message; `Err(_)` is a fault of this endpoint's own
 /// storage or runtime, which says nothing about the message.
@@ -3246,9 +3261,10 @@ fn take_opened(
     // Whoever belongs to an org that is a partner no longer is a stranger again, in a space this
     // endpoint's own broker sequences as well (§18.1). What changes the space itself applies all the
     // same: it has to be one space for every member, and others may trust that org still.
-    if !matches!(&opened.body().payload, Payload::Control(_))
+    let parted = !matches!(&opened.body().payload, Payload::Control(_))
         && crate::state_control::of(&opened.body().payload).is_none()
-        && crate::partner::parted(ctx, sender.principal)?
+        && crate::partner::parted(ctx, sender.principal)?;
+    if parted && !matches!(&opened.body().payload, Payload::Request(_))
     {
         return Ok(Processed::Done(deny(
             ctx,
@@ -3269,25 +3285,13 @@ fn take_opened(
     // The signed item was opened and its historical sender checked.
     // A request already waiting on local input has a local cutoff too,
     // whether it is a feed, a replay or maintenance that wakes it.
-    if let Some(deadline) = deadline
-        && ctx.clock >= deadline
-        && ctx
-            .tx
-            .get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())?
-            == Some((message.seq, deadline))
-    {
-        return Ok(Processed::Done(deny(
-            ctx,
-            &annotation,
-            &header,
-            &mls,
-            sender.principal,
-            (!history_only).then_some(&record.policy),
-            4,
-            Outcome::TimedOut,
-            receipts,
-        )?));
-    }
+    let expired_here = if let Some(deadline) = deadline {
+        ctx.clock >= deadline
+            && ctx.tx.get::<(Seq, Timestamp)>(REQUEST_WAIT, record.space.as_bytes())?
+                == Some((message.seq, deadline))
+    } else {
+        false
+    };
     let at = annotation.statement.delivered_at;
     let judged = at_time(ctx, at, |ctx| {
         let retention = header.statement.retention_class;
@@ -3314,7 +3318,7 @@ fn take_opened(
         }
         judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });
-    if let Ok(checked) = &judged
+    if !parted && !expired_here && let Ok(checked) = &judged
         && let Payload::Request(request) = &checked.opened.body().payload
         && !history_only
         && ctx.clock < request.deadline
@@ -3383,7 +3387,18 @@ fn take_opened(
         }
         _ => Vec::new(),
     };
-    let validated = match judged.and_then(|judged| apply_consent(ctx, record, sender, judged)) {
+    // A local refusal can hide the content, but it cannot dispose of work at
+    // other members. Follow only well-formed requests or a timed-out feed wait.
+    let judged = judged.and_then(|checked| {
+        if parted {
+            Err(Rejection::Step(2, Outcome::NotAdmitted))
+        } else if expired_here {
+            Err(Rejection::Step(4, Outcome::TimedOut))
+        } else {
+            apply_consent(ctx, record, sender, checked)
+        }
+    });
+    let validated = match judged {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
         Err(Rejection::Step(4, Outcome::PolicyInputStale)) if waiting_control => {
@@ -3409,17 +3424,10 @@ fn take_opened(
             if ctx.clock < deadline {
                 return Ok(Processed::WaitUntil(deadline));
             }
-            return Ok(Processed::Done(deny(
-                ctx,
-                &annotation,
-                &header,
-                &mls,
-                sender.principal,
-                (!history_only).then_some(&record.policy),
-                4,
-                Outcome::TimedOut,
-                receipts,
-            )?));
+            let report = deny(ctx, &annotation, &header, &mls, sender.principal,
+                (!history_only).then_some(&record.policy), 4, Outcome::TimedOut, receipts)?;
+            follow_refused(ctx, &annotation, &header, sender.principal, deadline, history_only, &parent_constraints)?;
+            return Ok(Processed::Done(report));
         }
         Err(Rejection::Step(step, outcome)) => {
             // Step 1 already verified the opening. Keep evidence away from all normal
@@ -3445,35 +3453,12 @@ fn take_opened(
                 )?;
                 crate::burn::track_quote(ctx.tx, message, &body)?;
             }
-            let denied = deny(
-                ctx,
-                &annotation,
-                &header,
-                &mls,
-                sender.principal,
-                (!history_only).then_some(&record.policy),
-                step,
-                outcome,
-                receipts,
-            )?;
-            // Step 5 asks this member alone.
-            if step == 5
-                && let Some(deadline) = deadline
-            {
-                let recorded = with_savepoint(ctx.tx, || {
-                    crate::request::record_refused(
-                        ctx,
-                        &annotation,
-                        &header,
-                        sender.principal,
-                        deadline,
-                        history_only,
-                        &parent_constraints,
-                    )
-                });
-                if let Err(outcome) = verdict(recorded)? {
-                    tracing::info!(target: "rtk_sdk", %outcome, "a refused request counts for nobody");
-                }
+            let follow = step == 5 || parted && step == 2 && outcome == Outcome::NotAdmitted
+                || expired_here && step == 4 && outcome == Outcome::TimedOut;
+            let denied = deny(ctx, &annotation, &header, &mls, sender.principal,
+                (!history_only).then_some(&record.policy), step, outcome, receipts)?;
+            if follow && let Some(deadline) = deadline {
+                follow_refused(ctx, &annotation, &header, sender.principal, deadline, history_only, &parent_constraints)?;
             }
             return Ok(Processed::Done(denied));
         }

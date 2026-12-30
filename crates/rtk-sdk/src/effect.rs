@@ -5267,6 +5267,7 @@ pub(crate) fn begun(ctx: &Ctx<'_>, held: &RequestRecord) -> Result<Begun> {
     let read = match held.claim {
         Some(own) if other.is_none() => {
             crate::evidence::covers(ctx, space, request, own.generation)?
+                || crate::evidence::closed_since(ctx, space, request, own.expires())?
         }
         claim => {
             let since = claim.map_or(Timestamp::from_millis(0), |claim| claim.expires());

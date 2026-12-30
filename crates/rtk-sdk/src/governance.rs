@@ -873,8 +873,7 @@ fn retire(
 
 /// End what shares the capability of `late`, a grant that was revoked before it came, as if it had come
 /// before that. Its first identifier stays revoked, so that nothing made of that capability counts later
-/// either. That takes room only where no grant of it is held, and is refused like another grant if there
-/// is none.
+/// either. At capacity, promote the revoked descendant to its verified capability root.
 fn retire_with(
     policy: &mut SpacePolicy,
     late: &GrantIssuance,
@@ -894,7 +893,18 @@ fn retire_with(
     let known = (policy.all_revoked()).any(|(id, held)| id == first && *held >= until);
     if until > at && !known {
         if !policy.revoked.contains_key(first) && policy.reserved() >= MAX_REVOKED {
-            return Err(Outcome::Overloaded.into());
+            // grant_claims verified the complete path. Replacing one revoked
+            // descendant by the root preserves every denial, including its expiry.
+            for ids in std::iter::once(&mut policy.revoked).chain(policy.unsequenced.values_mut()) {
+                if let Some(expiry) = late.revocation.iter().find_map(|id| ids.remove(id)) {
+                    let expiry = until.max(expiry).max(ids.get(first).copied().unwrap_or(until));
+                    ids.insert(first.clone(), expiry);
+                    ended.push((first.clone(), expiry));
+                    rtk_env::log::note!(Info, rtk_env::log::Step::Policy, "full revocation table retained the capability root", space = late.space, expiry);
+                    return Ok(ended);
+                }
+            }
+            return Err(crate::store::corrupt("revocation missing from a retired capability"));
         }
         policy.revoked.insert(first.clone(), until);
         ended.push((first.clone(), until));
