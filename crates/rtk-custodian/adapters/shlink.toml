@@ -1,5 +1,3 @@
-# Shared-operator hosting is deliberately outside this grammar until a concrete listed
-# server version has passed every cross-key ownership probe (PRD Appendix E5).
 id = "shlink"
 domain = "shlink"
 kind = "protocol"
@@ -17,7 +15,7 @@ effect = "E3"
 class = "MRA-3"
 safe_idempotent = false
 params = [
-    { name = "hosting", type = "enum", values = ["principal-own-instance"], fixed = true },
+    { name = "hosting", type = "enum", values = ["principal-own-instance", "shared-operator"], fixed = true },
     { name = "long_url", type = "text", max = 2048, charset = "printable" },
     { name = "expiry_ms", type = "integer", min = 1, max = 253402300799000 },
     { name = "max_visits", type = "integer", min = 1, max = 4294967295 },
@@ -31,7 +29,7 @@ effect = "E1"
 class = "MRA-3"
 safe_idempotent = true
 params = [
-    { name = "hosting", type = "enum", values = ["principal-own-instance"], fixed = true },
+    { name = "hosting", type = "enum", values = ["principal-own-instance", "shared-operator"], fixed = true },
     { name = "slug", type = "text", max = 52, charset = "id" },
     { name = "long_url", type = "text", max = 2048, charset = "printable" },
     { name = "expiry_ms", type = "integer", min = 1, max = 253402300799000 },
@@ -48,7 +46,7 @@ effect = "E2"
 class = "MRA-3"
 safe_idempotent = false
 params = [
-    { name = "hosting", type = "enum", values = ["principal-own-instance"], fixed = true },
+    { name = "hosting", type = "enum", values = ["principal-own-instance", "shared-operator"], fixed = true },
     { name = "short_url", type = "text", max = 2048, charset = "printable" },
 ]
 projection = [{ name = "deleted", type = "boolean", rule = "compared" }]
@@ -58,5 +56,5 @@ name = "health"
 effect = "E1"
 class = "MRA-3"
 safe_idempotent = true
-params = [{ name = "hosting", type = "enum", values = ["principal-own-instance"], fixed = true }]
+params = [{ name = "hosting", type = "enum", values = ["principal-own-instance", "shared-operator"], fixed = true }]
 projection = [{ name = "version", type = "text", max = 128, rule = "compared", near_uniform_bits = 0 }]

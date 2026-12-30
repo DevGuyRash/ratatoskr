@@ -660,6 +660,7 @@ impl Gateway {
                             status: args.result.status,
                             output,
                             possible_duplicates: 0,
+                            output_unavailable: false,
                         },
                         args.generation,
                         args.reply_to,

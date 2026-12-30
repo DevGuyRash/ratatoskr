@@ -106,15 +106,19 @@ where
         .create_thread(space, canary.into())
         .await
         .unwrap();
-    eventually(&bob.endpoint, || async {
-        bob.endpoint
-            .thread_title(space, thread)
-            .await
-            .unwrap()
-            .as_deref()
-            == Some(canary)
-    })
-    .await;
+    // Bob can receive the announcement before Alice applies her own send.
+    for member in [&alice, &bob] {
+        eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .thread_title(space, thread)
+                .await
+                .unwrap()
+                .as_deref()
+                == Some(canary)
+        })
+        .await;
+    }
     let source = broker
         .log(space)
         .await

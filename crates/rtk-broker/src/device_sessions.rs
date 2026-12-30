@@ -84,8 +84,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_millis(lease(shared).as_millis() + 1_000);
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_millis(lease(shared).as_millis() + 1_000);
     loop {
         let mut tx = shared
             .journals
@@ -149,9 +149,11 @@ where
                 session
                     .ownership_until
                     .store(until.as_millis(), Ordering::Release);
+                tracing::debug!(target: "rtk_startup", elapsed = ?started.elapsed(), "device ownership acquired");
                 return Ok(());
             }
         }
+        tracing::debug!(target: "rtk_startup", "waiting for previous device owner");
         tokio::select! {
             () = shared.cancel.cancelled() => return Err(BrokerError::refused(Outcome::TargetUnavailable)),
             () = tokio::time::sleep_until(deadline) => return Err(BrokerError::Overloaded { retry_after: lease(shared) }),

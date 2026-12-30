@@ -25,6 +25,7 @@ async fn stale_authority_admits_a_protective_hold_but_not_a_retention_relaxation
         policy: None,
         confidentiality: Confidentiality::Sealed,
         discoverability: Discoverability::Private,
+        default_burn: None,
         retention: RetentionClass::new(DurationMs::from_hours(1), None),
         group: Default::default(),
         witness_k: None,
@@ -226,6 +227,66 @@ async fn another_administrator_finishes_an_abandoned_raise() {
     let published: Current = client.request(&Read { space }, WAIT).await.unwrap();
     assert_eq!(published.retention, retention);
     assert!(published.policy.generation > pending.policy.generation);
+    client.close().await;
+    world::shutdown(world).await;
+}
+
+/// PRD §8.2–§8.4: read the broker's policy before any message can supply a header.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn creation_publishes_the_ceiling_and_excludes_the_first_message_from_backup() {
+    use common::WAIT;
+    use rtk_broker::retention_policy::{Current, Read};
+    use rtk_types::BurnTrigger;
+    let world = world::world().await;
+    let endpoint = &world.alice.endpoint;
+    let retention = RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_secs(60)));
+    let space = endpoint
+        .create_named_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+            CreationOptions {
+                name: "brief".into(),
+                policy: None,
+                confidentiality: Confidentiality::Sealed,
+                discoverability: Discoverability::Private,
+                retention,
+                default_burn: Some(rtk_proto::HeaderBurnClass {
+                    triggers: rtk_types::BurnClass::new([BurnTrigger::AfterAck]),
+                    hide_until_floor: false,
+                }),
+                group: Default::default(),
+                witness_k: None,
+                kt_max_staleness: None,
+                verified_within: None,
+            },
+        )
+        .await
+        .unwrap();
+    endpoint.publish_space(&world.client, space).await.unwrap();
+    let current: Current = world.client.request(&Read { space }, WAIT).await.unwrap();
+    assert_eq!(current.policy.generation, Generation(1));
+    assert_eq!(current.retention, retention);
+    world.client.register_endpoint_state().await.unwrap();
+    world.client.flush();
+    let (_reader, client) = world::second_member(&world, space, 319).await;
+    let thread = endpoint.space_info(space).await.unwrap().main_thread;
+    let send = endpoint
+        .send_text(space, thread, "brief note".into())
+        .await
+        .unwrap();
+    let seq = world.client.wait_accepted(send, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(
+        !endpoint
+            .backup_history(Some(space))
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.seq == seq)
+    );
     client.close().await;
     world::shutdown(world).await;
 }

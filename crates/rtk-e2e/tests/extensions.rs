@@ -542,7 +542,21 @@ impl Endpoint {
         }
     }
     async fn grant(&self, input: ExtensionGrantRequest) -> RequestId {
-        completed(self.daemon.call::<ops::ExtGrant>(&input).await).request
+        let answer = completed(self.daemon.call::<ops::ExtGrant>(&input).await);
+        if matches!(input.capability, ExtensionCapability::Network { .. }) {
+            let json = serde_json::to_value(&answer).unwrap();
+            let disclosure = json["disclosure"].as_str().unwrap();
+            for phrase in [
+                "the request’s audience (all thread subscribers if the request names nobody)",
+                "address",
+                "content",
+                "outcome is open",
+                "more than",
+            ] {
+                assert!(disclosure.contains(phrase), "{disclosure}");
+            }
+        }
+        answer.grant.request
     }
     async fn invoke(
         &self,
@@ -636,7 +650,7 @@ async fn installing_grants_nothing_and_each_capability_needs_its_own_bound_grant
         let reply = e.daemon.call::<ops::ExtGrant>(&bad).await.reply;
         // Either the grant request itself is refused, or the executor refuses to use it.
         if let Reply::Completed { result } = reply {
-            let outcome = outcome_of(e.invoke(request, vec![result.request]).await);
+            let outcome = outcome_of(e.invoke(request, vec![result.grant.request]).await);
             assert!(
                 matches!(outcome, Outcome::PolicyDenied | Outcome::Malformed),
                 "a grant with a wrong {field} must not be used: {outcome}"
@@ -1053,7 +1067,7 @@ async fn every_budget_reaches_the_isolated_process_and_a_fault_stops_nothing_els
     }
     let installation = e.install_namespace("test.ok").await;
     let request = e.submit_to("test.ok.run", 200, serde_json::json!({})).await;
-    assert_eq!(e.ok(request, vec![]).await.value, 5);
+    assert_eq!(e.ok(request, vec![]).await.value, Some(5));
     completed(e.daemon.call::<ops::DaemonStatus>(&Empty {}).await);
     drop(installation);
 }
@@ -1241,7 +1255,19 @@ impl Endpoint {
     }
     async fn run_counter(&self, tag: u8, grants: Vec<RequestId>) -> Reply<ExtensionInvocation> {
         let request = self.submit(tag, serde_json::json!({})).await;
-        self.invoke(request, grants).await
+        let reply = self.invoke(request, grants).await;
+        if let Reply::Reported {
+            outcome: Outcome::JournalUnavailable,
+            ..
+        } = &reply
+        {
+            let log = self.daemon.process.as_ref().unwrap().stderr();
+            eprintln!(
+                "counter invocation {tag} daemon log\n{}",
+                String::from_utf8_lossy(&log)
+            );
+        }
+        reply
     }
 }
 
@@ -1828,6 +1854,17 @@ impl Endpoint {
         tag: u8,
         request: RequestId,
     ) -> Vec<RequestId> {
+        self.grants_for("test.net.pinned", installation, origin, tag, request)
+            .await
+    }
+    async fn grants_for(
+        &self,
+        operation: &str,
+        installation: &ExtensionInstallation,
+        origin: &str,
+        tag: u8,
+        request: RequestId,
+    ) -> Vec<RequestId> {
         let mut grants = Vec::new();
         for (offset, capability) in [
             (
@@ -1840,7 +1877,7 @@ impl Endpoint {
         ] {
             grants.push(
                 self.grant(self.grant_request_for(
-                    "test.net.pinned",
+                    operation,
                     installation,
                     tag + offset,
                     capability,
@@ -2130,25 +2167,38 @@ async fn an_effect_whose_process_was_killed_before_its_record_waits_in_the_recon
             .await;
     assert_eq!(settled["reply"]["outcome"], "durably-queued", "{settled}");
     assert!(inbox(&n.e.daemon).await.effects.is_empty());
-    // Why it was settled so is kept in the space, sealed, where its members read it.
-    let space = n.e.space;
-    let state = n.e.daemon.state.path().to_owned();
-    drop(n.e.daemon.process.take());
-    let runtime = rtkd_core::endpoint::EndpointRuntime::open(&state)
+    // Why it was settled so is kept in the space, sealed, where its members read it. The answer
+    // says that it is queued: a daemon that ends before it was sent sends it in its next life.
+    let given_up = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !noted(&mut n.e, request, "the sink shows the delivery").await {
+        assert!(
+            std::time::Instant::now() < given_up,
+            "the reconciler's note is not dropped"
+        );
+        n.e.daemon.restart().await;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Whether the space holds `note` as the reason `request` was settled. Ends the daemon to read it.
+async fn noted(e: &mut Endpoint, request: RequestId, note: &str) -> bool {
+    drop(e.daemon.process.take());
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(e.daemon.state.path())
         .await
         .unwrap();
-    let mut noted = false;
-    for entry in runtime.endpoint().history(space).await.unwrap() {
+    let endpoint = runtime.endpoint();
+    for entry in endpoint.history(e.space).await.unwrap() {
         if entry.kind == rtk_types::Kind::Control
-            && let Ok(held) = runtime.endpoint().visible_message(entry.message).await
+            && let Ok(held) = endpoint.visible_message(entry.message).await
             && let rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain { body, .. }) =
                 held.payload
-            && let Ok((of, note)) = rtk_codec::from_slice::<(RequestId, String)>(&body)
+            && let Ok(found) = rtk_codec::from_slice::<(RequestId, String)>(&body)
+            && found == (request, note.to_owned())
         {
-            noted |= of == request && note == "the sink shows the delivery";
+            return true;
         }
     }
-    assert!(noted, "the reconciler's note is not dropped");
+    false
 }
 
 /// PRD §16.4, §3.5: removing an extension ends its process and takes back what it declared, so
@@ -2263,7 +2313,7 @@ async fn the_error_watcher_reports_a_new_error_and_escalates_one_that_recurs() {
             )
             .await;
         match e.invoke(request, grants.clone()).await {
-            Reply::Completed { result } => result.value,
+            Reply::Completed { result } => result.value.expect("the guest ran"),
             Reply::Reported {
                 outcome, reason, ..
             } => panic!("{outcome}: {reason:?}"),
@@ -2379,6 +2429,8 @@ async fn each_space_gets_its_own_process_and_a_clean_shutdown_retires_the_declar
                 discoverability: rtk_types::Discoverability::Private,
                 required_capabilities: Vec::new(),
                 required_proven: Vec::new(),
+                keep_little: false,
+                default_burn: None,
                 retention: None,
                 policy: None,
                 profile: Default::default(),
@@ -2516,7 +2568,7 @@ async fn an_invocation_that_succeeds_beside_a_running_one_still_returns_its_resu
         Reply::Completed { result } => result,
         other => panic!("the short invocation must complete beside a running one: {other:?}"),
     };
-    assert_eq!((first.value, second.value), (4, 3));
+    assert_eq!((first.value, second.value), (Some(4), Some(3)));
     assert!(first.completion.is_some() && second.completion.is_some());
 }
 
@@ -2929,6 +2981,46 @@ impl Keyed {
             .await;
         self.e.invoke(request, grants).await
     }
+    async fn wait_for_unavailable_lookup(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while self.fake.counts().lookups == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the worker asked during the lookup outage");
+    }
+    async fn remove_after_pb3(&mut self) -> RequestId {
+        // While the old grant is live a normal miss permits the background
+        // runner to use its last send. Only expose a miss after removal.
+        self.fake.set_lookup_outage(true);
+        self.e
+            .daemon
+            .restart_with_failpoints("executor.pb3=error")
+            .await;
+        assert_eq!(up(&self.e.daemon).await.solo.space, self.e.space);
+        self.installation = self.e.install_namespace("test.net").await;
+        let (request, grants) = self
+            .e
+            .network_call(&self.installation, &self.origin, 10)
+            .await;
+        assert!(matches!(
+            self.e.invoke(request, grants).await,
+            Reply::Reported { .. }
+        ));
+        self.wait_for_unavailable_lookup().await;
+        assert_eq!(self.fake.counts().requests, 1);
+        let args = serde_json::json!({"space": self.e.space, "namespace": "test.net"}).to_string();
+        let (status, removed) = self
+            .e
+            .daemon
+            .cli(&["ext", "remove", "--args", &args], None)
+            .await;
+        assert!(status.success(), "{removed}");
+        assert_eq!(self.fake.counts().requests, 1, "{:?}", self.fake.requests());
+        self.fake.set_lookup_outage(false);
+        request
+    }
     async fn interrupt(&mut self, failpoint: &str) -> RequestId {
         self.e.daemon.restart_with_failpoints(failpoint).await;
         assert_eq!(up(&self.e.daemon).await.solo.space, self.e.space);
@@ -2952,6 +3044,16 @@ impl Keyed {
         expected: rtk_proto::ResultStatus,
         body: &[u8],
     ) -> rtk_types::MessageRef {
+        self.result_with_duplicates(request, expected, body, 0)
+            .await
+    }
+    async fn result_with_duplicates(
+        &self,
+        request: RequestId,
+        expected: rtk_proto::ResultStatus,
+        body: &[u8],
+        duplicates: u64,
+    ) -> rtk_types::MessageRef {
         use std::time::Duration;
         let query = RequestRef {
             space: self.e.space,
@@ -2968,6 +3070,7 @@ impl Keyed {
                         request: original,
                         status,
                         possible_duplicates,
+                        output_unavailable: false,
                         output: ValueView::Opaque { bytes },
                     }) = message.content
                     else {
@@ -2975,7 +3078,7 @@ impl Keyed {
                     };
                     assert_eq!(original, request);
                     assert_eq!(status, expected);
-                    assert_eq!(possible_duplicates, 0);
+                    assert_eq!(possible_duplicates, duplicates);
                     assert_eq!(bytes, body);
                     break message.message;
                 }
@@ -3440,6 +3543,8 @@ async fn interrupted_extension(
         assert_eq!(k.fake.counts().lookups, 0);
         assert_eq!(inspected["actions"][0]["space"], json!(space));
         assert_eq!(inspected["actions"][0]["request"], json!(request));
+        assert_eq!(inspected["actions"][0]["epoch"], 0);
+        assert_eq!(inspected["actions"][0]["review"], "outcome-unknown");
         // SQLite observes the receipt before activation. PostgreSQL
         // first looks it up after the new conversation is already live.
         let checks = if backend == common::Backend::Postgres {
@@ -3734,18 +3839,145 @@ async fn an_e2_effect_interrupted_after_its_outcome_only_needs_the_result() {
 
 /// PB2 is after the journal acknowledgement and before the one-call permit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_e2_effect_interrupted_before_start_is_absent_on_lookup() {
+async fn an_e2_effect_interrupted_before_start_continues_after_lookup() {
     let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
     let request = k.interrupt("executor.pb2=error").await;
     k.result(
         request,
-        rtk_proto::ResultStatus::Failed(Outcome::Failed),
-        &[],
+        rtk_proto::ResultStatus::Completed,
+        br#"{"outcome":1}"#,
     )
     .await;
     assert!(k.fake.counts().lookups > 0);
-    assert_eq!(k.fake.counts().requests, 0);
+    assert_eq!(k.fake.counts().requests, 1);
     assert!(k.unknown().await.effects.is_empty());
+}
+
+/// A crash after a transient failure spends the first permit even if
+/// the guest never saw a response. Only one more POST is prepaid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_e2_resumes_the_original_post_under_the_same_key() {
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.e.daemon
+        .restart_with_failpoints("executor.pb3=error")
+        .await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    k.installation = k.e.install_namespace("test.net").await;
+    k.fake.set_lookup_outage(true);
+    k.fake.queue(rtk_testkit::Disposition::FailBefore(503));
+    let (request, grants) = k.e.network_call(&k.installation, &k.origin, 10).await;
+    assert!(matches!(
+        k.e.invoke(request, grants).await,
+        Reply::Reported { .. }
+    ));
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let fresh = k.e.install_namespace("test.net").await;
+    assert!(fresh.generation > k.installation.generation);
+    k.wait_for_unavailable_lookup().await;
+    let restored = k.fake.set_lookup_outage(false);
+    k.result_with_duplicates(
+        request,
+        rtk_proto::ResultStatus::Completed,
+        br#"{"outcome":1}"#,
+        1,
+    )
+    .await;
+    // The worker can poll more than once during the forced lookup outage.
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    let requests = k.fake.requests();
+    let key = effect_key(&requests);
+    let same_lookup =
+        |event: &rtk_testkit::ExternalRequest| matches!(event, Lookup(found) if found == key);
+    assert!(restored > 1 && requests[1..restored].iter().all(same_lookup));
+    let after = &requests[restored..];
+    let polls = after.iter().take_while(|event| same_lookup(event)).count();
+    assert!(polls > 0 && matches!(after.get(polls),Some(Send(Some(again))) if again == key));
+    assert_eq!(
+        (k.fake.counts().requests, k.fake.counts().performed),
+        (2, 1)
+    );
+}
+
+/// §10.4 and §21.3. A new guest gets its own generation and grants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fresh_invocation_can_look_up_the_same_call_and_reports_a_forgotten_key() {
+    let mut k = Keyed::start(
+        rtk_testkit::ExternalMode::NonConforming,
+        None,
+        Budgets::default(),
+    )
+    .await;
+    let request = k.remove_after_pb3().await;
+    assert_eq!(k.fake.counts().performed, 1);
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    let next = k.e.install_namespace("test.net").await;
+    assert!(next.generation > k.installation.generation);
+    let grants = k.e.network_grants(&next, &k.origin, 20, request).await;
+    let before = k.fake.requests();
+    assert_eq!(k.fake.counts().requests, 1, "{before:?}");
+    completed_invocation(k.e.invoke(request, grants).await);
+    let history = k.fake.requests();
+    let key = effect_key(&before);
+    use rtk_testkit::ExternalRequest::{Lookup, Send};
+    assert!(
+        matches!(history.get(before.len()), Some(Lookup(found)) if found == key),
+        "{history:?}"
+    );
+    assert!(
+        history.iter().all(|request| match request {
+            Lookup(found) | Send(Some(found)) => found == key,
+            Send(None) => false,
+        }),
+        "{history:?}"
+    );
+    assert_eq!(k.fake.counts().requests, 2, "{history:?}");
+    assert_eq!(k.fake.counts().duplicates, 1, "{history:?}");
+    k.result_with_duplicates(
+        request,
+        rtk_proto::ResultStatus::Completed,
+        br#"{"outcome":2}"#,
+        1,
+    )
+    .await;
+}
+
+/// §16.4. A removed instance may still be asked about, but a miss
+/// cannot authorize another send, even across a daemon restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_an_interrupted_e2_extension_allows_lookup_only() {
+    use std::time::Duration;
+    let mut k = Keyed::start(KEEPS_KEYS, None, Budgets::default()).await;
+    k.fake.queue(rtk_testkit::Disposition::FailBefore(503));
+    k.remove_after_pb3().await;
+    let before = k.fake.counts().lookups;
+    k.e.daemon.restart().await;
+    assert_eq!(up(&k.e.daemon).await.solo.space, k.e.space);
+    tokio::time::timeout(Duration::from_secs(120), async {
+        while k.fake.counts().lookups < before + 2 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the open key is still checked");
+    assert_eq!(
+        (k.fake.counts().requests, k.fake.counts().performed),
+        (1, 0)
+    );
+    // While a look-up runs, the effect counts as in progress. It is never missing.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let inbox = k.unknown().await;
+            assert_eq!(inbox.effects.len() as u64 + inbox.in_progress, 1);
+            if inbox.in_progress == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the effect waits for a decision between two look-ups");
 }
 
 /// A missing key alone permits a same-key retry inside the invocation. A final
@@ -3975,3 +4207,14 @@ async fn broker_swaps_live_and_keeps_only_a_healthy_candidate() {
         Outcome::PolicyDenied
     );
 }
+
+#[path = "../../rtk-broker/tests/common/mod.rs"]
+mod common;
+#[path = "support/org_daemons.rs"]
+mod org_daemons;
+#[path = "support/provisioned.rs"]
+mod provisioned;
+#[path = "support/second_device.rs"]
+mod second_device;
+#[path = "support/whole_journey.rs"]
+mod whole_journey;

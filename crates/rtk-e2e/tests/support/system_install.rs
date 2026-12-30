@@ -622,8 +622,8 @@ pub fn guest() {
     };
     report.write(false);
     let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if name == "base" {
-            large_runtime(Box::pin(base(&mut report)));
+        if name == "base" || name == "personal" {
+            large_runtime(Box::pin(base(&mut report, name == "personal")));
         } else {
             large_runtime(Box::pin(part(&name, &mut report)));
         }
@@ -690,8 +690,81 @@ async fn part(name: &str, report: &mut Report) {
     }
 }
 
+/// §5.1. Exercise a full parent independently of the service's read-only mount.
+async fn full_parent(env: &common::Env) {
+    let above = Path::new("/run/full-parent");
+    let home = above.join("personal");
+    fs::create_dir(above).unwrap();
+    must(
+        Command::new("/usr/bin/mount")
+            .args(["-t", "tmpfs", "-o", "nr_inodes=2", "tmpfs"])
+            .arg(above),
+    );
+    fs::create_dir(&home).unwrap();
+    must(
+        Command::new("/usr/bin/mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&home),
+    );
+    assert_eq!(
+        fs::create_dir(above.join("probe")).unwrap_err().kind(),
+        std::io::ErrorKind::StorageFull
+    );
+    let state = home.join("broker");
+    rtk_sdk::local_broker::prepare(&state, env.org.anchor.clone(), rtk_testkit::free_port())
+        .unwrap();
+    let config = rtk_broker::BrokerConfig::load(&state.join("broker.toml")).unwrap();
+    let broker = rtk_broker::launch(&config, false).await.unwrap();
+    assert_eq!(broker.mode(), rtk_broker::ServingMode::Serving);
+    broker.shutdown().await;
+    // A direct restore command must reject a copied configuration before it
+    // touches the original, including when launched without SDK preparation.
+    let stale = home.join("copy/broker/broker.toml");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::copy(state.join("broker.toml"), &stale).unwrap();
+    let (status, _, why) = run(Command::new("/usr/bin/timeout")
+        .arg("20")
+        .arg(program("rtkd"))
+        .args(["broker", "--restored", "--config"])
+        .arg(&stale));
+    assert!(
+        !status.success() && why.contains("[state] dir") && why.contains(&*stale.to_string_lossy()),
+        "{why}"
+    );
+    let counters = fs::read_dir(&home)
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".ratatoskr-progress-")
+        })
+        .unwrap()
+        .path();
+    assert!(counters.join("primary").is_file());
+    chown(&counters, Some(OTHER), None).unwrap();
+    let refusal = rtk_broker::launch(&config, false)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        refusal.contains(&*counters.to_string_lossy())
+            && refusal.contains("private access")
+            && refusal.contains("--restored"),
+        "{refusal}"
+    );
+    chown(&counters, Some(0), None).unwrap();
+    let original = rtk_broker::launch(&config, false).await.unwrap();
+    assert_eq!(original.mode(), rtk_broker::ServingMode::Serving);
+    original.shutdown().await;
+    for path in [home.as_path(), above] {
+        must(Command::new("/usr/bin/umount").arg(path));
+    }
+}
+
 /// The installation, from nothing to services that earn SC-2.
-async fn base(report: &mut Report) {
+async fn base(report: &mut Report, personal: bool) {
     for (name, id) in [("operator", OPERATOR), ("other", OTHER), ("phone", PHONE)] {
         must(Command::new("/usr/bin/useradd").args([
             "--create-home",
@@ -792,6 +865,42 @@ async fn base(report: &mut Report) {
     );
     let endpoint_state = Service::Endpoint.state();
     let slack = Service::parse("bridge-slack").unwrap();
+    // Starting a personal broker creates real solo history. A new remote broker
+    // cannot replace that history, so exercise the two installations in separate guests.
+    if personal {
+        for service in [Service::Endpoint, slack] {
+            let name = service.name();
+            eventually("the installed personal broker", || {
+                let up = rtk(OPERATOR, &["--service", &name, "up"], b"");
+                let state = service.state();
+                let listening = fs::read_to_string(state.join("broker/port"))
+                    .ok()
+                    .and_then(|port| port.trim().parse::<u16>().ok())
+                    .is_some_and(|port| {
+                        std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok()
+                    });
+                let observed = fs::read_dir(state).unwrap().flatten().any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".ratatoskr-progress-")
+                        && entry.path().join("primary").is_file()
+                });
+                let ready = if service == Service::Endpoint {
+                    up["reply"]["status"] == "completed"
+                } else {
+                    up["reply"]["outcome"] == "separation-required"
+                };
+                (ready && listening && observed)
+                    .then_some(())
+                    .ok_or_else(|| format!("{name}: {up}"))
+            });
+        }
+        full_parent(&env).await;
+        report.step("a full parent leaves the writable volume usable and incorrect counter ownership is reported before serving");
+        report.step("the endpoint and bridge run their own brokers under ProtectSystem=strict, with counters in their writable state directories");
+        return;
+    }
     let bootstrap = |directory: &Path| -> rtkd_core::endpoint::PublicBootstrap {
         rtk_codec::from_slice(&fs::read(directory.join("endpoint-bootstrap.rce")).unwrap()).unwrap()
     };

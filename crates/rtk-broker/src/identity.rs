@@ -423,6 +423,13 @@ struct Announced {
 }
 
 impl Recoveries {
+    /// Was this precise journal entry accepted as a recovery by code (§9.3)?
+    pub(crate) fn recorded_at(&self, position: u64) -> bool {
+        self.announced
+            .iter()
+            .any(|event| event.position == position)
+    }
+
     /// The recovered device that `device` is in the set through, if any.
     pub(crate) fn through(&self, mut device: rtk_types::DeviceId) -> Option<rtk_types::DeviceId> {
         for _ in 0..=self.admitters.len() {

@@ -14,6 +14,31 @@ pub(super) struct ExtensionLookup {
     pub destination: [u8; 32],
     pub retention: DurationMs,
     pub shown: Option<Resolution>,
+    // In memory until PB1. The attempt log never owns the saved input.
+    #[serde(skip)]
+    pub replay: Option<Replay>,
+}
+
+// The control may outlive the request. Losing the request's effect key
+// must also make the saved body unreadable.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Replay {
+    pub source: RequestId,
+    pub remaining: u32,
+    pub nonce: [u8; 12],
+    #[serde(with = "serde_bytes")]
+    pub ciphertext: Vec<u8>,
+}
+
+pub(super) fn replay_key(key: &EffectKey, effect: EffectId) -> Result<rtk_crypto::AeadKey> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    rtk_crypto::hkdf_sha256(
+        effect.as_bytes(),
+        key.expose_secret(),
+        b"rtk-sdk.extension-replay/1",
+        bytes.as_mut(),
+    )?;
+    Ok(rtk_crypto::AeadKey::from_bytes(bytes))
 }
 
 impl ExtensionLookup {
@@ -23,6 +48,7 @@ impl ExtensionLookup {
             retention,
             destination,
             shown: None,
+            replay: None,
         }
     }
 
@@ -38,31 +64,13 @@ impl ExtensionLookup {
 
 pub(crate) const EXTENSION_TARGET_CONTROL: &str = "rtk-sdk.extension-target";
 
-fn target_key(space: SpaceId, executor: DeviceId, attempt: AttemptId) -> Vec<u8> {
+pub(super) fn target_key(space: SpaceId, executor: DeviceId, attempt: AttemptId) -> Vec<u8> {
     [
         space.as_bytes().as_slice(),
         executor.as_bytes(),
         attempt.as_bytes(),
     ]
     .concat()
-}
-
-/// Only the authenticated executor's copy can match the journal entry, and
-/// the replacement verifies the commitment before using it.
-pub(crate) fn receive_extension_target(
-    ctx: &Ctx<'_>,
-    space: SpaceId,
-    executor: DeviceId,
-    bytes: &[u8],
-) -> Result<()> {
-    if let Ok((attempt, target)) = rtk_codec::from_slice::<(AttemptId, [u8; 32])>(bytes) {
-        ctx.tx.put(
-            EXTENSION_TARGET_CONTROL,
-            &target_key(space, executor, attempt),
-            &target,
-        )?;
-    }
-    Ok(())
 }
 
 /// What showed how an attempt ended.
@@ -74,6 +82,14 @@ pub struct Shown {
     pub response: Option<ExternalResponse>,
     /// What was asked and what it said. It goes into the space, sealed, with the resolution.
     pub note: String,
+}
+
+/// Only an open question can supply replay input. A restore mark admits
+/// positive E2 evidence but neither a retry nor a token-only reconciliation.
+pub(super) enum Question {
+    Open,
+    Settled(Resolution),
+    LookupOnly,
 }
 
 impl EffectRunner {
@@ -106,12 +122,12 @@ impl EffectRunner {
     ) -> Result<bool> {
         let (space, request) = (asked.space, asked.request);
         let _guard = self.lock(space, request).await;
-        let Some((now, settled)) = self.question(client, space, request).await? else {
+        let Some((now, question)) = self.question(client, space, request).await? else {
             return Ok(false);
         };
         if now.attempt != asked.attempt
             || now.ext_key != asked.ext_key
-            || settled.is_some_and(|decision| decision != shown.resolution)
+            || matches!(question, Question::Settled(decision) if decision != shown.resolution)
         {
             return Ok(false);
         }
@@ -120,33 +136,41 @@ impl EffectRunner {
             if (shown.resolution == Resolution::ConfirmedDone) != shown.response.is_some() {
                 return Err(Outcome::Malformed.into());
             }
+            if matches!(question, Question::LookupOnly) {
+                let Some(response) = shown.response else {
+                    return Ok(false);
+                };
+                return self
+                    .record_extension_lookup(client, log, asked, response)
+                    .await;
+            }
             if shown.resolution == Resolution::ConfirmedNotDone {
                 // A forgotten key cannot prove absence. Count from the first attempt,
                 // including earlier sends and other holders, never the last retry.
-                let records = self.attempt_copies(log.effect, true).await?;
-                let now = self.endpoint.now();
-                if !records
-                    .iter()
-                    .any(|r| r.statement.attempt_id == asked.attempt)
-                    || records.iter().any(|r| {
-                        now < r.statement.time
-                            || now.saturating_since(r.statement.time) >= contract.retention
-                    })
+                if !self
+                    .within_retention(
+                        space,
+                        request,
+                        log.effect,
+                        contract.retention,
+                        Some(asked.attempt),
+                    )
+                    .await?
                 {
                     return Ok(false);
                 }
             }
             contract.shown = Some(shown.resolution);
-            log.response = shown.response;
+            log.show_answer(shown.response);
             self.save(&mut log).await?;
         } else if let Some(response) = shown.response {
             // First, so that whoever reads the effect as done finds what it returned.
-            log.response = Some(response);
+            log.show_answer(Some(response));
             self.save(&mut log).await?;
         }
         // The original decision stands. Recording a second resolution could
         // advance the attempt epoch twice for a single confirmed absence.
-        if settled.is_some() {
+        if matches!(question, Question::Settled(_)) {
             return Ok(true);
         }
         self.settle(
@@ -159,6 +183,87 @@ impl EffectRunner {
             None,
         )
         .await?;
+        Ok(true)
+    }
+
+    /// Close the request `asked` was given out for, where the journal shows that its effect
+    /// happened and nobody can say any more what it returned. Its result says exactly that. Says
+    /// whether the question was still that one.
+    pub async fn close_without_answer(
+        &self,
+        client: &BrokerClient,
+        asked: &EffectPermit,
+    ) -> Result<bool> {
+        let (space, request) = (asked.space, asked.request);
+        let _guard = self.lock(space, request).await;
+        let Some((now, Question::Settled(Resolution::ConfirmedDone))) =
+            self.question(client, space, request).await?
+        else {
+            return Ok(false);
+        };
+        let mut log = self.log(space, request).await?;
+        let Some(contract) = &mut log.extension else {
+            return Ok(false);
+        };
+        if now.attempt != asked.attempt || now.ext_key != asked.ext_key {
+            return Ok(false);
+        }
+        contract.shown = Some(Resolution::ConfirmedDone);
+        self.save(&mut log).await?;
+        Ok(true)
+    }
+
+    /// §19 step 4. Journal a provider's positive answer under this holder's
+    /// own fence, against the original signed attempt. No new attempt.
+    async fn record_extension_lookup(
+        &self,
+        client: &BrokerClient,
+        mut log: AttemptLog,
+        asked: &EffectPermit,
+        response: ExternalResponse,
+    ) -> Result<bool> {
+        let held = self.request_record(log.space, log.request).await?;
+        let contract = log.extension.as_ref().ok_or(Outcome::Fenced)?;
+        let target = contract.target();
+        let declaration = ExternalDeclaration {
+            durable_external_keys: true,
+            external_lookup: true,
+            external_retention: contract.retention,
+            duplicate_tolerant: false,
+        };
+        let classification = self.classification(&held.op, declaration).await?;
+        self.adopt_resolutions(&mut log).await?;
+        let record = log.record.clone().ok_or(Outcome::Fenced)?;
+        let mut machine = self
+            .machine(&log, classification, Some(record.statement.attempt_id))
+            .await?;
+        let signer = self.binding(record.statement.executor, &record).await?;
+        let action = machine.recover(
+            record,
+            None,
+            &signer,
+            &held.op,
+            self.args(log.space, log.request).await?.as_slice(),
+            target.as_str(),
+            false,
+            &self.effect_key(log.space, log.request).await?,
+        )?;
+        if action != RecoveryAction::Lookup(asked.ext_key) {
+            return Ok(false);
+        }
+        let details = self
+            .seal_details(client, Some(&held), &log, asked.attempt, &response)
+            .await?;
+        let checks = self.checks(&held, &log).await?;
+        let outcome = machine.record_lookup(
+            LookupResult::Found,
+            Some(details),
+            &checks,
+            self.endpoint.now(),
+        )?;
+        log.evidence_gap = true;
+        self.persist_outcome(client, &held, &mut log, &mut machine, outcome, response)
+            .await?;
         Ok(true)
     }
 
@@ -187,7 +292,7 @@ impl EffectRunner {
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }
-                log.response = None;
+                log.show_answer(None);
                 persist_log(ctx, &mut log)
             })
             .await
@@ -204,24 +309,28 @@ impl EffectRunner {
                 if standing(ctx, space, request)? != EffectStanding::Done {
                     return Ok(None);
                 }
-                Ok(read_log(ctx, &log_key(space, request))?.and_then(|log| log.response))
+                Ok(read_log(ctx, &log_key(space, request))?.and_then(|log| log.answer().cloned()))
             })
             .await
     }
 
     /// The caller holds the effect's lock.
-    async fn question(
+    pub(super) async fn question(
         &self,
         client: &BrokerClient,
         space: SpaceId,
         request: RequestId,
-    ) -> Result<Option<(EffectPermit, Option<Resolution>)>> {
+    ) -> Result<Option<(EffectPermit, Question)>> {
         let Some(log) = self.held_log(space, request).await? else {
             return Ok(None);
         };
         // Where an effect may be repeated, what became of its last attempt says nothing about the
         // ones before it.
-        let Some(record) = log.record.clone().filter(|_| log.duplicates == 0) else {
+        let Some(record) = log
+            .record
+            .clone()
+            .filter(|r| log.duplicates == 0 || r.statement.effect_class == EffectClass::E2)
+        else {
             return Ok(None);
         };
         let attempt = record.statement.attempt_id;
@@ -248,11 +357,19 @@ impl EffectRunner {
             })
             .await?;
         // Refresh the journal before accepting a settlement or a fresh answer.
-        if !open || !client.evidence_is_whole(space, request).await {
+        if !open {
+            return Ok(None);
+        }
+        let whole = client.evidence_is_whole(space, request).await;
+        let marked = log.extension.is_some() && self.marked(space, request).await?;
+        if !whole && !marked {
             return Ok(None);
         }
         let settled = if log.extension.is_some() {
-            if log.result.is_some() || log.evidence_gap || self.endpoint.broker_regressed() {
+            if log.result.is_some()
+                || (log.evidence_gap && !marked)
+                || self.endpoint.broker_regressed()
+            {
                 return Ok(None);
             }
             let held = self.request_record(space, request).await?;
@@ -267,11 +384,22 @@ impl EffectRunner {
                     .endpoint
                     .run({
                         let log = log.clone();
-                        move |ctx| covered(ctx, &log)
+                        move |ctx| {
+                            if marked {
+                                return may_confirm_lookup(ctx, space, request, attempt);
+                            }
+                            covered(ctx, &log)
+                        }
                     })
                     .await?
             {
                 return Ok(None);
+            }
+            if marked {
+                return Ok(self
+                    .permit_by_key(&log, attempt)
+                    .await?
+                    .map(|permit| (permit, Question::LookupOnly)));
             }
             self.endpoint
                 .run(move |ctx| recovered_decision(ctx, space, request, attempt))
@@ -306,13 +434,19 @@ impl EffectRunner {
             // decision also stands on its own, even if no body survives.
             let response = self
                 .endpoint
-                .run(move |ctx| recorded_response(ctx, space, &record.statement))
+                .run(move |ctx| {
+                    if decision == Resolution::ConfirmedDone {
+                        recorded_answer(ctx, space, &record.statement)
+                    } else {
+                        recorded_response(ctx, space, &record.statement)
+                    }
+                })
                 .await?;
             if response.is_some() || decision != Resolution::ConfirmedDone {
                 let mut log = log;
                 if let Some(contract) = &mut log.extension {
                     contract.shown = Some(decision);
-                    log.response = response;
+                    log.show_answer(response);
                     self.save(&mut log).await?;
                 }
                 return Ok(None);
@@ -321,7 +455,7 @@ impl EffectRunner {
         Ok(self
             .permit_by_key(&log, attempt)
             .await?
-            .map(|permit| (permit, settled)))
+            .map(|permit| (permit, settled.map_or(Question::Open, Question::Settled))))
     }
 
     /// The permit of this device's own latest attempt, whatever was recorded or decided about it,
@@ -344,24 +478,18 @@ impl EffectRunner {
         }
     }
 
-    async fn permit_by_key(
+    pub(super) async fn permit_by_key(
         &self,
         log: &AttemptLog,
         attempt: AttemptId,
     ) -> Result<Option<EffectPermit>> {
         let (space, request) = (log.space, log.request);
-        // Each `confirmed-not-done` before this attempt gave the effect a new key (§10.3). One
-        // about this attempt changes the key of the next.
+        let effect = log.effect;
         let epoch = self
             .endpoint
             .run(move |ctx| {
-                Ok(resolutions(ctx, space, request)?
-                    .iter()
-                    .filter(|record| {
-                        record.resolution == Resolution::ConfirmedNotDone
-                            && record.attempt_id != attempt
-                    })
-                    .count() as u64)
+                let mut machine = EffectMachine::new(effect, request, classify_operation(None)?)?;
+                attempt_round(ctx, space, request, &mut machine, Some(attempt))
             })
             .await?;
         let key = match self.effect_key(space, request).await {
@@ -370,12 +498,46 @@ impl EffectRunner {
             Err(SdkError::Outcome(Outcome::TargetBurned)) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let ext_key = ExtKey(rtk_crypto::ext_key(&key, &log.effect, epoch));
+        let ext_key = ExtKey(rtk_crypto::ext_key(&key, &effect, epoch));
         permit_of(log, ext_key).map(Some)
     }
 }
 
 impl EffectRunner {
+    /// Read the original adapter input only for a still-open question. The
+    /// runner checks its commitment again before admitting a new attempt.
+    pub async fn extension_replay(
+        &self,
+        client: &BrokerClient,
+        asked: &EffectPermit,
+    ) -> Result<Option<(Zeroizing<Vec<u8>>, RequestId, u32)>> {
+        let (space, request) = (asked.space, asked.request);
+        let _guard = self.lock(space, request).await;
+        let Some((current, Question::Open)) = self.question(client, space, request).await? else {
+            return Ok(None);
+        };
+        if current.attempt != asked.attempt || current.ext_key != asked.ext_key {
+            return Ok(None);
+        }
+        let log = self.log(space, request).await?;
+        let Some(contract) = &log.extension else {
+            return Ok(None);
+        };
+        let Some(replay) = self.saved_input(&log).await? else {
+            return Ok(None);
+        };
+        let key = self.effect_key(space, request).await?;
+        Ok(Some((
+            replay_key(&key, log.effect)?.open(
+                &rtk_crypto::AeadNonce(replay.nonce),
+                &contract.destination,
+                &replay.ciphertext,
+            )?,
+            replay.source,
+            replay.remaining,
+        )))
+    }
+
     /// Resume the latest E2 question under a live claim (§10.4). The executor
     /// that replaces a dead one can ask, but never inherits its authority to POST.
     /// A complete journal answer goes straight to the pending result pass and
@@ -397,19 +559,36 @@ impl EffectRunner {
             || held
                 .claim
                 .is_some_and(|c| c.device != me && c.expires() > self.endpoint.now())
-            || !client.evidence_is_whole(space, request).await
         {
             return Ok(None);
         }
+        let Ok(guard) = self.effect_lock(space, request).try_lock_owned() else {
+            return Ok(None);
+        };
+        let whole = client.evidence_is_whole(space, request).await;
+        let marked = self.marked(space, request).await?;
+        if !whole && !marked {
+            return Ok(None);
+        }
+        if !marked {
+            self.endpoint
+                .run(move |ctx| replay::reopen_reservation(ctx, space, request))
+                .await?;
+        }
+        drop(guard);
         let Some(attempt) = self.latest_attempt(space, request).await? else {
             return Ok(None);
         };
-        let Some((record, destination, generation)) = self
+        let Some((record, destinations, generation)) = self
             .endpoint
             .run(move |ctx| {
                 if !holds_reconcile(ctx, space)?
-                    || (lookup_needs_person(ctx, space, request, attempt)?
-                        && recovered_decision(ctx, space, request, attempt)?.is_none())
+                    || if marked {
+                        !may_confirm_lookup(ctx, space, request, attempt)?
+                    } else {
+                        lookup_needs_person(ctx, space, request, attempt)?
+                            && recovered_decision(ctx, space, request, attempt)?.is_none()
+                    }
                 {
                     return Ok(None);
                 }
@@ -434,39 +613,68 @@ impl EffectRunner {
                     .filter(|log| log.record.as_ref() == Some(&record));
                 // A restart invalidates the previous replay. Once refreshed,
                 // a matching saved response is enough for the result pass.
-                if let Some(log) = &own
+                if !marked
+                    && let Some(log) = &own
                     && extension_status(ctx, log)?.is_some()
                 {
                     return Ok(None);
                 }
                 let own = own.and_then(|log| log.extension.map(|c| c.destination));
-                let Some(destination) = own.or(ctx.tx.get::<[u8; 32]>(
-                    EXTENSION_TARGET_CONTROL,
-                    &target_key(space, r.executor, attempt),
-                )?) else {
-                    return Ok(None);
+                let target = |a: &AttemptRecord| {
+                    ctx.tx.get::<[u8; 32]>(
+                        EXTENSION_TARGET_CONTROL,
+                        &target_key(space, a.executor, a.attempt_id),
+                    )
                 };
+                // The holder may have stopped between the append and the control, and any of
+                // them may have named a wrong one. The commitment below picks the right one.
+                // Borrow only the destination, never a send budget.
+                let mut destinations: Vec<_> = own.into_iter().chain(target(r)?).collect();
+                for (_, prior) in ctx
+                    .tx
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
+                {
+                    let a = &prior.statement;
+                    if a.request_id == request
+                        && a.effect_id == effect
+                        && a.effect_class == r.effect_class
+                        && a.args_commitment == r.args_commitment
+                        && crate::evidence::holds(ctx, space, a.attempt_id)?
+                        && let Some(found) = target(a)?
+                    {
+                        verify_stored_attempt(ctx, &prior)?;
+                        destinations.push(found);
+                    }
+                }
+                if destinations.is_empty() {
+                    return Ok(None);
+                }
                 let generation =
                     crate::request::require(ctx.tx, space, request)?.last_generation(ctx.tx)?;
-                Ok(Some((record, destination, generation)))
+                Ok(Some((record, destinations, generation)))
             })
             .await?
         else {
             return Ok(None);
         };
-        let contract = ExtensionLookup::new(prefix, retention, destination);
         let key = self.effect_key(space, request).await?;
         let args = self.args(space, request).await?;
-        let expected = rtk_crypto::args_commitment(
-            &key,
-            &held.op,
-            args.as_slice(),
-            contract.target().as_str(),
-            &record.statement.effect_id,
-        )?;
-        if expected != record.statement.args_commitment.0 {
-            return Err(Outcome::PolicyDenied.into());
+        let mut matching = None;
+        for destination in destinations {
+            let contract = ExtensionLookup::new(prefix, retention, destination);
+            let commitment = rtk_crypto::args_commitment(
+                &key,
+                &held.op,
+                args.as_slice(),
+                contract.target().as_str(),
+                &record.statement.effect_id,
+            )?;
+            if commitment == record.statement.args_commitment.0 {
+                matching = Some(contract);
+                break;
+            }
         }
+        let contract = matching.ok_or(Outcome::PolicyDenied)?;
         if held
             .claim
             .is_none_or(|c| c.expires() <= self.endpoint.now())
@@ -500,14 +708,16 @@ impl EffectRunner {
         }
         let mut log = self.log(space, request).await?;
         if log.result.is_some()
-            || log.evidence_gap
+            || (log.evidence_gap && !marked)
             || self.latest_attempt(space, request).await? != Some(attempt)
         {
             return Ok(None);
         }
         if log.record.as_ref() != Some(&record) || log.extension.is_none() {
+            let known = self.attempt_copies(log.effect, true).await?;
             self.endpoint
                 .run(move |ctx| {
+                    inherit_attempt_history(ctx, &mut log, &known)?;
                     log.disclosure = None;
                     log.approvals.clear();
                     journaled_elsewhere(ctx, &mut log, record)?;
@@ -648,6 +858,14 @@ impl EffectRunner {
             return Ok(());
         };
         log.result = None;
+        // A final negative covers the entire key, including earlier sends.
+        if log
+            .extension
+            .as_ref()
+            .is_some_and(|c| c.shown == Some(Resolution::ConfirmedNotDone))
+        {
+            log.duplicates = 0;
+        }
         if !returning
             && let Some(outcome) = log
                 .outcome
@@ -656,11 +874,13 @@ impl EffectRunner {
         {
             self.ensure_outcome(client, &mut log, &outcome).await?;
         }
-        let body = log
-            .response
-            .as_ref()
-            .map_or_else(Vec::new, |response| response.body.clone());
-        self.queue_completion(generation, log, status, body).await?;
+        let output = match status {
+            ResultStatus::Completed => log.answer(),
+            ResultStatus::Failed(_) => log.response.as_ref(),
+        }
+        .map(|response| response.body.clone());
+        self.queue_completion(generation, log, status, output)
+            .await?;
         Ok(())
     }
 
@@ -669,7 +889,7 @@ impl EffectRunner {
         generation: Generation,
         mut log: AttemptLog,
         status: ResultStatus,
-        body: Vec<u8>,
+        output: Option<Vec<u8>>,
     ) -> Result<OutboxId> {
         if let Some(id) = log.result {
             return Ok(id);
@@ -684,8 +904,9 @@ impl EffectRunner {
                     log.thread,
                     rtk_proto::ResultPayload {
                         request: log.request,
+                        output_unavailable: status == ResultStatus::Completed && output.is_none(),
                         status,
-                        output: body,
+                        output: output.unwrap_or_default(),
                         possible_duplicates: log.duplicates,
                     },
                     Some(generation),
@@ -700,6 +921,9 @@ impl EffectRunner {
 }
 
 pub(super) fn can_queue_result(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
+    if crate::evidence::marked(ctx, log.space)?.contains(&log.request) {
+        return Ok(false);
+    }
     result_released(ctx, log, None)
 }
 
@@ -777,7 +1001,10 @@ fn confirmed_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
     Ok(record.statement.effect_class == EffectClass::E2
         && record.statement.request_id == log.request
         && record.statement.effect_id == log.effect
-        && (saved != Resolution::ConfirmedDone || log.response.is_some())
+        // Without a response only the one that was closed as lacking its answer is confirmed.
+        && (saved != Resolution::ConfirmedDone
+            || log.answer().is_some()
+            || contract.shown == Some(Resolution::ConfirmedDone))
         && holds_reconcile(ctx, log.space)?
         && ctx
             .tx
@@ -843,7 +1070,7 @@ pub(super) fn extension_status(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option
         {
             match outcome.statement.status {
                 OutcomeStatus::Done => Some(ResultStatus::Completed),
-                OutcomeStatus::FailedDefinite => Some(ResultStatus::Failed(Outcome::Failed)),
+                OutcomeStatus::FailedDefinite => Some(refusal(log)),
                 OutcomeStatus::Unknown => None,
             }
         }
@@ -868,6 +1095,30 @@ fn lookup_needs_person(
     Ok(lookup_held(ctx, space)? || inconclusive_replay(ctx, space, request, attempt)?)
 }
 
+/// An unfinished attempt or a PB4 success can be confirmed by lookup.
+/// A different decision still needs a person (§19 step 4, §20.1).
+fn may_confirm_lookup(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+) -> Result<bool> {
+    if !crate::evidence::complete(ctx, space)?
+        || !crate::evidence::holds(ctx, space, attempt)?
+        || lookup_held(ctx, space)?
+        || missing_attempt(
+            ctx,
+            space,
+            request,
+            crate::outbound::effect_id(ctx.tx, space, request)?,
+        )?
+    {
+        return Ok(false);
+    }
+    Ok(!contradicts(ctx, space, request, attempt, None)?
+        || recovered_decision(ctx, space, request, attempt)? == Some(Resolution::ConfirmedDone))
+}
+
 /// Only recover an answer that agrees with a decision in the current signed
 /// replay. A sealed resolution alone cannot authorize this path.
 fn recovered_decision(
@@ -884,9 +1135,10 @@ fn recovered_decision(
     };
     if ctx
         .tx
-        .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
+        .scan::<Signed<ReconciliationRecord>>(FORMER_DECISION, &log_key(space, request))?
         .iter()
-        .any(|(_, r)| {
+        .any(|(_, record)| {
+            let r = &record.statement;
             r.attempt_id == attempt
                 || r.attempt_id == NO_ATTEMPT
                 || r.resolution != Resolution::ConfirmedNotDone
@@ -917,6 +1169,24 @@ fn recovered_decision(
     Ok(Some(decision))
 }
 
+/// What the details sealed with an outcome say the effect returned: nothing where it was refused, or
+/// where a private call posted none.
+pub(super) fn recorded_answer(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    attempt: &AttemptRecord,
+) -> Result<Option<ExternalResponse>> {
+    let key = crate::evidence::outcome_key(space, attempt.attempt_id);
+    let done = ctx
+        .tx
+        .get::<Signed<OutcomeRecord>>(crate::evidence::OUTCOME, &key)?
+        .is_some_and(|outcome| outcome.statement.status == OutcomeStatus::Done);
+    if !done {
+        return Ok(None);
+    }
+    Ok(recorded_response(ctx, space, attempt)?.filter(|r| *r != ExternalResponse::none()))
+}
+
 /// Read only the sealed details referenced by this attempt's signed terminal
 /// outcome. An unknown response (for example a 503) is never the result.
 fn recorded_response(
@@ -936,10 +1206,7 @@ fn recorded_response(
         return Ok(None);
     }
     // A later holder may have journaled the answer it found by lookup.
-    if record.claim_generation < attempt.claim_generation
-        || (record.claim_generation == attempt.claim_generation
-            && record.executor != attempt.executor)
-    {
+    if !record.matches_attempt(attempt) {
         return Err(Outcome::Fenced.into());
     }
     let Some(seq) = record.details_seq else {
@@ -1088,7 +1355,7 @@ impl EffectRunner {
                 }
                 let allowed = holds_reconcile(ctx, space)?
                     && !crate::rejoin::restore_unresolved(ctx.tx, space)?
-                    && (committed || !contradicts(ctx, space, request, attempt)?);
+                    && (committed || !contradicts(ctx, space, request, attempt, None)?);
                 Ok((allowed, observed))
             })
             .await?;
@@ -1171,7 +1438,7 @@ impl EffectRunner {
             .run_changed(move |ctx| {
                 if read_log(ctx, &log_key(space, request))?.is_none_or(|l| l.revision != revision)
                     || !holds_reconcile(ctx, space)?
-                    || contradicts(ctx, space, request, attempt)?
+                    || contradicts(ctx, space, request, attempt, None)?
                 {
                     return Err(SdkError::OriginalUnknown("The local record changed during lookup. Ask the executor to compare its latest evidence before checking again."));
                 }
@@ -1233,7 +1500,7 @@ impl EffectRunner {
                     || saved.record.statement.effect_id != log.effect
                     || saved.record.statement.request_id != request
                     || saved.record.statement.reconciler != ctx.inner.device
-                    || saved.receipt.is_none() && contradicts(ctx, space, request, attempt)?
+                    || saved.receipt.is_none() && contradicts(ctx, space, request, attempt, None)?
                 {
                     return Err(Outcome::PolicyDenied.into());
                 }

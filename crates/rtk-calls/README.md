@@ -21,7 +21,7 @@ The daemon's optional `calls` feature (on by default; `rtkd --no-default-feature
 | `call.mute` of another device, `call.set_speaking_mode` | `space:admin` moderation, done once the sequencer accepted it. |
 | `call.record` | Propose recording; see below. |
 | `call.media_status` | The call, whether this endpoint has a connection to the forwarder and still hears it, whether its voice is `sending`, `muted`, `held` or `absent`, and the generation `call.set_speaking_mode` compares against. |
-| `call.audio_write`, `call.audio_read` | One 960-sample PCM16 capture frame, answered with what becomes of it; and the bounded playback queue. |
+| `call.audio_write`, `call.audio_read` | Queue one to ten 960-sample PCM16 capture frames and check the voice state. Read drains the bounded playback queue. |
 
 Install `rtk-calls-media` and `rtk-forwarder` beside `rtkd`, or name their directory with `calls.component_directory`. Two settings have no default, and `call.start` and `call.join` answer `target-unavailable` with the reason until they are set. `calls.measured_downlink_bps` is the operator's measured usable downlink: B4 derives the participant cap from a measurement. `calls.bind_ip` is the address of this host that the forwarder and media sockets bind and that a started call announces, so it must be one the other members reach; loopback serves calls between daemons on one host only, and a join whose address cannot reach the call's forwarder is refused. A join whose announced cap exceeds the joining endpoint's own measurement is `overloaded`; the speaking mode never changes to admit anyone. Changes take effect after a restart. On Windows both programs end in `.exe`.
 
@@ -30,6 +30,20 @@ Install `rtk-calls-media` and `rtk-forwarder` beside `rtkd`, or name their direc
 bind_ip = "192.0.2.7"            # example only: an address of this host the others reach
 measured_downlink_bps = 160000   # example only: use your own measurement
 ```
+
+### Speaking and listening on Linux and Windows
+
+Both systems exchange samples. Neither `rtk` nor `rtkd` opens a microphone or a loudspeaker. For live conversation you need a local audio client to capture and play the samples. An agent can produce and consume them directly through the local API. The commands below let you check each step with files. Run them in a shell or PowerShell, using a private working directory because the audio is plaintext.
+
+1. To start a hidden call, put `{"space":"SPACE","thread":"THREAD","hidden_speaking":true}` in `start.json` with the actual IDs. Run `rtk --json call start --args '@start.json'`. Take `reply.result.call.announcement` from the answer. For an existing call, take the item's `announcement` from `rtk --json call list`.
+2. Put that whole value under the single key `announcement` in `call.json`. Everyone who wants audio, including the starter, runs `rtk --json call join --args '@call.json'`. Check `rtk --json call media-status --args '@call.json'` for `connected` and `voice.state`.
+3. To send, copy the object into `capture.json` and add `samples`, a JSON array of signed 16-bit integers in mono at 48 kHz. Each 20 ms frame has 960 samples. Run `rtk --json call audio-write --args '@capture.json'`. Only `sending` queues speech. A full queue reports `overloaded`.
+4. At the other end run `rtk --json call audio-read --args '@call.json'`. Each entry in `reply.result.frames` has a sender, timestamp and samples to play. For continuous audio, keep feeding `call.audio_write` and draining `call.audio_read` in your client. Old playback frames are dropped if it falls behind.
+5. Run `rtk call leave --args '@call.json'` to leave or, as starter, `rtk call end --args '@call.json'` to end the call. Remove any plaintext samples you saved.
+
+The `cli_and_agent_exchange_audio` test in `rtkd-core/tests/calls.rs` checks this exchange with a generated tone. The `processes` tests exercise private recording, a failed recording during playback and loss and return of the forwarder. On Windows run the timing check separately on a quiet machine with `cargo test --locked -p rtk-calls --features test-support --test processes -- hidden_packet_timing_ --ignored --nocapture`. It compares arrival times on loopback. It cannot certify a physical audio setup or every scheduler and network.
+
+### Participation and policy
 
 **Hearing of a call.** The sequenced announcement enters every other member's inbox as a message ("started a call", and if somebody else forwards it, who and what they see), which is itself the reference `call.join` takes, and wakes those it asked for as far as their policy lets it. A start that rang and ended before anybody was woken wakes nobody. A recording is announced the same way when it starts. A member admitted during a call finds it in `call.list`.
 

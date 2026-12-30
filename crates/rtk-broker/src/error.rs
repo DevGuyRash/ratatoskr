@@ -15,6 +15,14 @@ pub enum BrokerError {
     /// An older primary cannot be served, even in read-only mode.
     #[error("{}", rtk_store::StoreError::IncompatiblePrimary)]
     IncompatiblePrimary,
+    /// An embedded sequencer must not run as another computer's copy (§4.4, §5.1).
+    #[error(
+        "This personal broker belongs to another machine. Running both copies can create conflicting histories. Restore the original machine identity or enroll a separate device in a fresh directory. --restored cannot transfer device keys."
+    )]
+    OtherMachine,
+    /// Another startup changed the partner recovery during inspection.
+    #[error("fenced: another start began or finished this recovery. Start again")]
+    RecoveryFenced,
     /// A typed refusal from a decision (policy, wake, sequencing, journal, storage).
     #[error("{0}")]
     Refused(Outcome),
@@ -71,6 +79,8 @@ impl HasOutcome for BrokerError {
             BrokerError::SuccessionHistory(gap) => gap.outcome(),
             BrokerError::MirrorGap { .. } => Outcome::JournalUnavailable,
             BrokerError::IncompatiblePrimary => Outcome::CapabilityAbsent,
+            BrokerError::OtherMachine => Outcome::PolicyDenied,
+            BrokerError::RecoveryFenced => Outcome::Fenced,
             BrokerError::Refused(outcome) => outcome.clone(),
             BrokerError::Overloaded { .. } => Outcome::Overloaded,
             BrokerError::Failed(_) | BrokerError::Config(_) => Outcome::Failed,

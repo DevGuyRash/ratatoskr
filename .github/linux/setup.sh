@@ -32,6 +32,24 @@ if ! compgen -G "/usr/lib/modules/$kernel/kernel/net/9p/9pnet_virtio.ko*" > /dev
 fi
 if [[ -e /dev/kvm ]]; then sudo chmod a+rw /dev/kvm; else echo "::warning::this machine has no /dev/kvm: the cells and the guest cannot start here"; fi
 sudo chmod a+r /boot/vmlinuz-*
+# ops_agents runs unprivileged. Give it two sibling subvolumes with the
+# top-level volume unmounted, as on a system with a separate /usr/local.
+if [[ ${RTK_SETUP_BTRFS:-} == true ]]; then
+  sudo apt-get install -y --no-install-recommends btrfs-progs
+  volume=$(mktemp -d "$RUNNER_TEMP/subvolumes.XXXXXXXX")
+  mkdir -p "$volume/top" "$volume/work/local" "$volume/home"
+  truncate -s 256M "$volume/disk"
+  mkfs.btrfs -q "$volume/disk"
+  sudo mount -o loop "$volume/disk" "$volume/top"
+  for name in local home; do
+    sudo btrfs subvolume create "$volume/top/$name"
+  done
+  sudo touch "$volume/top/local/marker"
+  sudo umount "$volume/top"
+  sudo mount -o loop,subvol=local "$volume/disk" "$volume/work/local"
+  sudo mount -o loop,subvol=home "$volume/disk" "$volume/home"
+  printf 'RTK_BTRFS_WORKSPACE=%s\n' "$volume/work" >> "$GITHUB_ENV"
+fi
 sudo cp "/boot/vmlinuz-$kernel" "/usr/lib/modules/$kernel/vmlinuz"
 for program in /usr/sbin/*; do
   [[ -e "/usr/bin/${program##*/}" ]] || sudo ln -s "$program" /usr/bin/

@@ -178,6 +178,13 @@ fn serve() -> ExitCode {
                 kind.name()
             );
         }
+        for (space, missing) in &broker.report.closed_spaces {
+            println!(
+                "space-closed space={space} missing={}: {}",
+                missing.0,
+                rtk_broker::SPACE_CLOSED
+            );
+        }
         for (kind, scope) in &broker.report.unwitnessed {
             println!("unwitnessed {} scope={scope:?}", kind.name());
         }

@@ -187,11 +187,15 @@ impl Machine {
         }
     }
     fn daemon(&self) -> Service {
+        self.daemon_with_stderr(Stdio::inherit())
+    }
+    fn daemon_with_stderr(&self, stderr: Stdio) -> Service {
         let child = self
             .command(rtk())
             .arg("--state-dir")
             .arg(&self.state)
             .args(["daemon", "run"])
+            .stderr(stderr)
             .stdin(Stdio::null())
             .spawn()
             .unwrap();
@@ -515,6 +519,8 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         &[
             "--at-rest-encryption",
             "LUKS2 on both volumes",
+            "--encryption-layer",
+            "volume",
             "--backup-retention-days",
             "13",
         ],
@@ -533,6 +539,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
         &json!({"space": space}).to_string(),
     ]);
     let storage = inventory["operator_statements"].to_string();
+    assert!(storage.contains("§19 storage: declared"), "{storage}");
     assert!(storage.contains("LUKS2 on both volumes"), "{storage}");
     assert!(
         storage.contains("up to 13 days after deletion"),
@@ -545,7 +552,9 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let explained = bob.done(&["explain", "message", &id]);
     let limits = explained["detail"]["message"]["disclosures"]["limits"].to_string();
     assert!(
-        limits.contains("LUKS2 on both volumes") && limits.contains("up to 13 days after deletion"),
+        limits.contains("§19 storage: declared")
+            && limits.contains("LUKS2 on both volumes")
+            && limits.contains("up to 13 days after deletion"),
         "{limits}"
     );
     say(&bob, &space, "hello back from the second machine");
@@ -809,6 +818,10 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
     hears(&bob, "before the restart");
     let (usable, answering) = keep(&["check", "--dir", &directory]);
     assert!(usable, "{answering}");
+    assert!(
+        answering.contains("§19 storage: unqualified"),
+        "{answering}"
+    );
     assert!(answering.contains("The broker answers at"), "{answering}");
     assert!(answering.contains("No independent witness"), "{answering}");
 

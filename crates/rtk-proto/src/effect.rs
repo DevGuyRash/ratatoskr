@@ -133,9 +133,10 @@ pub struct OutcomeRecord {
     pub effect_id: EffectId,
     /// The request.
     pub request_id: RequestId,
-    /// The executor's claim generation.
+    /// The claim generation that records this outcome. An E2 lookup
+    /// can finish an earlier holder's attempt under a later fence (§10.4).
     pub claim_generation: Generation,
-    /// The executing device.
+    /// The device recording and signing the outcome.
     pub executor: DeviceId,
     /// When the outcome was recorded.
     pub time: Timestamp,
@@ -151,6 +152,33 @@ pub struct OutcomeRecord {
 }
 
 impl OutcomeRecord {
+    /// Pair an authenticated, journal-fenced outcome with the attempt it
+    /// ends (§10.3–4). Only a successful E2 lookup can cross a claim fence.
+    pub fn matches_attempt(&self, attempt: &AttemptRecord) -> bool {
+        self.attempt_id == attempt.attempt_id
+            && self.effect_id == attempt.effect_id
+            && self.request_id == attempt.request_id
+            && self.matches_holder(
+                attempt.executor,
+                attempt.claim_generation,
+                attempt.effect_class,
+            )
+    }
+
+    /// Check the claim fields retained in a broker's attempt summary.
+    /// The caller must also match the attempt, request and effect IDs.
+    pub fn matches_holder(
+        &self,
+        executor: DeviceId,
+        generation: Generation,
+        class: EffectClass,
+    ) -> bool {
+        (self.claim_generation == generation && self.executor == executor)
+            || (self.claim_generation > generation
+                && class == EffectClass::E2
+                && self.status == OutcomeStatus::Done)
+    }
+
     /// Check the record's own invariants (§10.3, §7.10; Spec 09 §3.9): every explicitly recorded
     /// outcome references its sealed details message (the broker sees that the attempt finished,
     /// or that its result is uncertain, never what it returned), and a disclosure state is the one

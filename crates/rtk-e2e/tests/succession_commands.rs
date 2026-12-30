@@ -1616,7 +1616,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
             json!([alice.principal, bob.principal, identity.principal])
         };
         later = Some((key, identity.device));
-        let space = group(owner).await;
+        let space = succession::group_with_retention(owner, different).await;
         done(
             owner,
             &[
@@ -2628,6 +2628,14 @@ async fn fresh_journey(env: Env, loss: Loss) {
     }
     succession::send_after_growth(&a, &ka, alice.device, dest, "on the new writer").await;
     receives(&b, "on the new writer").await;
+    if different {
+        let view = done(&b, &["space", "get", dest]).await;
+        let label = view["label_text"].as_str().unwrap();
+        assert!(
+            label.contains("after one day") && label.contains("7 days"),
+            "{label}"
+        );
+    }
     succession::send_after_growth(&b, &kb, bob.device, dest, "answer in the new group").await;
     receives(&a, "answer in the new group").await;
     if offline {

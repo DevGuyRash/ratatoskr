@@ -20,6 +20,7 @@ pub fn reviewed(
         join_request_retention: "none".into(),
         call_metadata_retention: "none".into(),
         roles: [OperatorRole::KtWitness].into(),
+        encryption_layer: None,
         at_rest_encryption: "volume".into(),
         backup_retention_ms: Some(0),
         legal_demand_policy: "published".into(),

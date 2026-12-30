@@ -620,7 +620,7 @@ impl Endpoint {
         self.run_changed(|ctx| {
             crate::dispatch::settle_local(ctx)?;
             for record in crate::space::all(ctx.tx)? {
-                let _ = crate::burn_sync::settle(ctx, record.space)?;
+                let _ = crate::burn_sync::settle_overdue(ctx, record.space)?;
                 dependents(ctx, record.space, record.space.as_bytes())?;
             }
             Ok(())

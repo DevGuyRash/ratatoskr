@@ -2472,3 +2472,28 @@ async fn an_erased_appointment_still_protects_disputed_evidence() {
     drop(runtime);
     life.close().await;
 }
+
+/// §19. The local API must be able to return the sequencer's refusal intact,
+/// including when a read would consume a shared view.
+#[test]
+fn a_closed_space_is_reported_without_losing_the_reason() {
+    use rtk_api::OperationId::*;
+    for operation in [
+        Burn,
+        MessageRead,
+        MessageModerate,
+        QuorumArrange,
+        RequestForceClose,
+        Floor,
+        LinkCreate,
+        Paste,
+        WebhookRegister,
+        BridgeAttach,
+        NotifyAdd,
+    ] {
+        let answer =
+            rtkd_core::api::reported(operation, Outcome::BrokerRecordRegressed, None, None)
+                .unwrap();
+        assert_eq!(answer["reply"]["outcome"], "broker-record-regressed");
+    }
+}

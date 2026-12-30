@@ -142,6 +142,10 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    pub fn space(self) -> SpaceId {
+        self.space
+    }
+
     pub fn latest(self, tx: &Tx<'_>) -> Result<bool> {
         Ok(generation(tx, self.space)? == self.generation)
     }
@@ -362,6 +366,11 @@ pub(crate) fn answer(
     // A later routing failure says nothing about an earlier unanswered
     // attempt. Overload spends time but no ambiguous-attempt allowance.
     let retry = match outcome {
+        // The message waits as for any other loss, until the broker has its record again.
+        Outcome::BrokerRecordRegressed => {
+            crate::contradiction::told(ctx, entry.space)?;
+            crate::contradiction::lost(ctx.tx, entry.space)?
+        }
         Outcome::TargetUnavailable => {
             let retry = retry_unavailable(ctx, id)?;
             if !retry && unanswered_before(ctx, id)? {

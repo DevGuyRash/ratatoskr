@@ -19,6 +19,8 @@ pub struct Resumed {
     pub unwitnessed: usize,
     /// Verified authority and evidence entries returned by a partner, if requested.
     pub recovered: Option<[u64; 2]>,
+    /// Spaces that stay closed, each with the first position the backup lacks.
+    pub closed_spaces: Vec<(rtk_types::SpaceId, rtk_types::Seq)>,
 }
 
 /// Make the copy that `layout` describes the server itself. The caller has a person's word that the
@@ -109,6 +111,7 @@ pub async fn resume_with(
         recovered,
         unknown_members,
         unwitnessed: report.unwitnessed.len(),
+        closed_spaces: report.closed_spaces,
     })
 }
 
@@ -128,7 +131,7 @@ fn incomplete(report: &RestoreReport) -> Error {
     if !report.kt_complete {
         reason.push_str("\n  The transparency log could not be completed.");
     }
-    reason.push_str("\nThat takes journals in an object store and the latest copy of what the witnesses signed: restore the backup again with `rtkd server restore --witnessed` if you have one.");
+    reason.push_str("\nKeep this copy and the independent witnessed heads. Once the journals and transparency log are available, retry `rtkd server resume --dir DIR --original-is-gone` without --from-peer or --from-mirror.");
     Error::Explained {
         outcome: Outcome::JournalUnavailable,
         reason,

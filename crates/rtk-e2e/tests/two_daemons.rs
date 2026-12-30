@@ -8,16 +8,15 @@
 mod common;
 #[path = "../../rtk-calls/tests/common/forwarder.rs"]
 mod forwarder;
+#[path = "support/join.rs"]
+mod join;
 #[path = "support/provisioned.rs"]
 mod provisioned;
 mod support;
 
 use common::{Backend, Env};
 use rtk_api::{dto::*, ops};
-use rtk_types::{
-    Confidentiality, DeviceId, Discoverability, DurationMs, Outcome, PrincipalId, RequestId,
-    SpaceId,
-};
+use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, RequestId, SpaceId};
 use std::time::Duration;
 use support::{Daemon, Process, completed};
 
@@ -99,28 +98,7 @@ async fn transport_pair(
     }
     let (bob, alice) = (daemons.pop().unwrap(), daemons.pop().unwrap());
     let people = [up(&alice, &remote).await, up(&bob, &remote).await];
-    let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
-    policy.discoverability = Discoverability::Unlisted;
-    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
-    // A host-confidential space takes a request only once both sides compared a code.
-    policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
-    let space = SpaceCreateRequest {
-        name: "team".into(),
-        template: "template.community".parse().unwrap(),
-        confidentiality: Confidentiality::Sealed,
-        discoverability: Discoverability::Unlisted,
-        required_capabilities: vec!["call.sframe".parse().unwrap()],
-        required_proven: Vec::new(),
-        retention: None,
-        policy: Some(policy),
-        profile: CryptoProfile::Standard,
-        history_policy: HistoryPolicy::None,
-        archive_custodians: vec![],
-        witnesses: None,
-        kt_max_staleness: None,
-        verified_within: None,
-    };
-    let space = completed(alice.call::<ops::SpaceCreate>(&space).await).space;
+    let space = join::space(&alice, vec!["call.sframe".parse().unwrap()]).await;
     let pair = Pair {
         _env: env,
         _broker: broker,
@@ -141,53 +119,7 @@ impl Pair {
 
     /// `who` asks to join, Alice approves, and its daemon is a member.
     async fn joins(&self, who: &Daemon) {
-        let ask = JoinRequest {
-            space: Some(self.space),
-            link: None,
-            note: "it is me".into(),
-            accept_disclosure: false,
-            introduction: None,
-        };
-        // The space takes requests once Alice's daemon has published the key they are sealed to.
-        let request = std::cell::Cell::new(None);
-        until("the space takes requests to join", || async {
-            match who.call::<ops::Join>(&ask).await.reply {
-                Reply::Completed { result } => {
-                    request.set(Some(result.request));
-                    true
-                }
-                _ => false,
-            }
-        })
-        .await;
-        let request: RequestId = request.get().unwrap();
-        let approval = JoinDecisionRequest {
-            space: None,
-            request,
-            approve: true,
-            proposal: None,
-        };
-        until("Alice's daemon has the request", || async {
-            let reply = self.alice.call::<ops::JoinApprove>(&approval).await.reply;
-            matches!(
-                reply,
-                Reply::Reported {
-                    outcome: Outcome::DurablyQueued,
-                    ..
-                }
-            )
-        })
-        .await;
-        let asked = RequestRef {
-            space: self.space,
-            request,
-        };
-        until("the newcomer is admitted", || async {
-            let progress = completed(who.call::<ops::RequestGet>(&asked).await);
-            assert_eq!(progress.status.outcome, None, "{progress:?}");
-            progress.status.accepted
-        })
-        .await;
+        join::admit(&self.alice, who, self.space).await;
     }
 
     async fn view(&self, daemon: &Daemon) -> SpaceView {

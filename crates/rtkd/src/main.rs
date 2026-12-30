@@ -682,7 +682,6 @@ enum Command {
         #[arg(long, hide = true)]
         parent_pid: Option<u32>,
         /// Only managed brokers receive an otherwise unused lifetime pipe.
-        #[cfg(not(target_os = "linux"))]
         #[arg(long, hide = true, requires = "config")]
         parent_stdin: bool,
     },
@@ -1672,7 +1671,6 @@ fn execute(cli: Cli) -> Result<()> {
             config: Some(config),
             restored,
             announce_lan,
-            #[cfg(not(target_os = "linux"))]
             parent_stdin,
             ..
         } => {
@@ -1685,7 +1683,11 @@ fn execute(cli: Cli) -> Result<()> {
                     ));
                 }
                 runtime()?.block_on(async move {
-                    let config = rtk_broker::BrokerConfig::load(&config).map_err(service_error)?;
+                    let failed = |error: rtk_broker::BrokerError| {
+                        eprintln!("the broker does not start: {error}");
+                        service_error(error)
+                    };
+                    let config = rtk_broker::BrokerConfig::load(&config).map_err(failed)?;
                     if announce_lan && config.server.client_ca.is_none() {
                         // §5.1: a sequencer found on a local network is reached over mutual TLS.
                         return Err(Error::refused(
@@ -1697,10 +1699,7 @@ fn execute(cli: Cli) -> Result<()> {
                     let policy = live.as_ref().map(|policy| policy.extension());
                     let broker = rtk_broker::launch_with_metadata(&config, restored, policy)
                         .await
-                        .map_err(|error| {
-                            eprintln!("the broker does not start: {error}");
-                            service_error(error)
-                        })?;
+                        .map_err(failed)?;
                     if let Some(why) = &broker.copied {
                         eprintln!("{}", server::restored(&broker.report, why));
                     }
@@ -1717,9 +1716,6 @@ fn execute(cli: Cli) -> Result<()> {
                         None
                     };
                     let stop = async {
-                        #[cfg(target_os = "linux")]
-                        { shutdown_signal().await }
-                        #[cfg(not(target_os = "linux"))]
                         tokio::select! {
                             signal = shutdown_signal() => signal,
                             closed = rtk_broker::parent_closed(), if parent_stdin => closed,
@@ -1741,9 +1737,7 @@ fn execute(cli: Cli) -> Result<()> {
             }
             #[cfg(not(feature = "broker"))]
             {
-                let _ = (config, restored, announce_lan);
-                #[cfg(not(target_os = "linux"))]
-                let _ = parent_stdin;
+                let _ = (config, restored, announce_lan, parent_stdin);
                 Err(Error::refused(
                     Outcome::CapabilityAbsent,
                     "broker feature is disabled",
@@ -2274,10 +2268,18 @@ async fn run(
         platform::{ClassContext, HostProbe, Platform, class_report},
         supervisor::{RestartPolicy, Supervisor, SupervisorPlan},
     };
+    let started = std::time::Instant::now();
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
     // Before anything of it reaches the network.
     let _operator = rtkd_core::server::hold_operator(&state_dir)?;
+    #[cfg(feature = "broker")]
+    rtk_broker::place::check_embedded_machine(&state_dir.join("broker")).map_err(|error| {
+        Error::Explained {
+            outcome: error.outcome(),
+            reason: error.to_string(),
+        }
+    })?;
     rtkd_core::endpoint::EndpointRuntime::check_layout(&state_dir)?;
     if installed.is_some() {
         config.require_installed()?;
@@ -2351,7 +2353,8 @@ async fn run(
         Some(supervisor) => supervisor.role(role),
         None => Err(Error::refused(Outcome::Malformed, "unsupervised role")),
     };
-    let result = async {
+    let stopping = tokio::sync::Notify::new();
+    let serve = async {
         let (custodian_peer, mut peers) = match &remote {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             None if installed.is_some() => {
@@ -2425,17 +2428,27 @@ async fn run(
         let veiled_unavailable = lifecycle.prepare_custody(&custodian_peer, &endpoint).await;
         let classes = class_report(&report, veiled_unavailable || remote.is_some())?;
         if rtk_env::JsonLinesSink::requested() {
-            let sink = rtk_env::JsonLinesSink::create_run(&state_dir.join("endpoint-decisions.jsonl"), |path| rtk_crypto::private_fs::create(path))?;
+            let sink = rtk_env::JsonLinesSink::create_run(
+                &state_dir.join("endpoint-decisions.jsonl"),
+                |path| rtk_crypto::private_fs::create(path),
+            )?;
             endpoint.endpoint().trace_decisions(Arc::new(sink));
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows, feature = "remote-custodian"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            windows,
+            feature = "remote-custodian"
+        ))]
         let endpoint = match &custodian_peer {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-            rtkd_core::custody::CustodianPeer::Service(peer) => endpoint
-                .with_custodian(rtkd_core::custody::Separated::Service(peer.clone())),
+            rtkd_core::custody::CustodianPeer::Service(peer) => {
+                endpoint.with_custodian(rtkd_core::custody::Separated::Service(peer.clone()))
+            }
             #[cfg(feature = "remote-custodian")]
-            rtkd_core::custody::CustodianPeer::Remote(remote) => endpoint
-                .with_custodian(rtkd_core::custody::Separated::Remote(remote.clone())),
+            rtkd_core::custody::CustodianPeer::Remote(remote) => {
+                endpoint.with_custodian(rtkd_core::custody::Separated::Remote(remote.clone()))
+            }
             _ => endpoint,
         };
         endpoint
@@ -2459,10 +2472,7 @@ async fn run(
         };
         if authority == Ok(true) {
             // Its readiness is not awaited: the endpoint binds its API whether or not it starts.
-            peers.push((
-                ProcessRole::Authority,
-                supervised(ProcessRole::Authority)?,
-            ));
+            peers.push((ProcessRole::Authority, supervised(ProcessRole::Authority)?));
         }
         if enrollment_enabled {
             peers.push((ProcessRole::Broker, supervised(ProcessRole::Broker)?));
@@ -2561,7 +2571,9 @@ async fn run(
                     context.clone(),
                     custodian_peer.clone(),
                 )),
-                Some(rtkd_core::bridge_worker::BridgeWorker::start(context.clone())),
+                Some(rtkd_core::bridge_worker::BridgeWorker::start(
+                    context.clone(),
+                )),
                 Some(rtkd_core::webhooks::WebhookWorker::start(
                     context.clone(),
                     custodian_peer,
@@ -2601,10 +2613,14 @@ async fn run(
                         () = context.lifecycle.shutdown.cancelled() => return,
                         () = tokio::time::sleep(pause) => {}
                     }
-                    let Ok(runtime) = context.endpoint() else { return };
+                    let Ok(runtime) = context.endpoint() else {
+                        return;
+                    };
                     match runtime.resume_embedded_broker().await {
                         Ok(_) => break,
-                        Err(error) => tracing::debug!(%error, "the installation's broker did not start"),
+                        Err(error) => {
+                            tracing::debug!(%error, "the installation's broker did not start")
+                        }
                     }
                     pause = (pause * 2).min(std::time::Duration::from_secs(60));
                 }
@@ -2687,7 +2703,8 @@ async fn run(
         // the agent with itself (PRD §11.7). Wakes it receives stay due for the next. A shared
         // one stays: `rtk daemon run`, the user service and `rtk-mcp` keep it.
         let of_one_command = resume_embedded && !share_token;
-        let agents = if of_one_command || matches!(enroll, rtkd_core::endpoint::EnrollAs::Bridge(_)) {
+        let agents = if of_one_command || matches!(enroll, rtkd_core::endpoint::EnrollAs::Bridge(_))
+        {
             None
         } else {
             Some(rtkd_core::agent::AgentWorker::start(context.clone(), host).await?)
@@ -2698,7 +2715,9 @@ async fn run(
             rtkd_core::service::notify_ready()?;
             let runtime = context.endpoint()?;
             let stop = context.lifecycle.shutdown.clone();
-            Some(tokio::spawn(async move { runtime.attach_provisioned(stop).await }))
+            Some(tokio::spawn(async move {
+                runtime.attach_provisioned(stop).await
+            }))
         } else {
             None
         };
@@ -2711,6 +2730,7 @@ async fn run(
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?;
         let retention_endpoint = operator_runtime.endpoint().clone();
+        tracing::debug!(target: "rtk_startup", elapsed = ?started.elapsed(), "serving local API");
         let api_result = api
             .run(async {
                 let signal = shutdown_signal();
@@ -2761,6 +2781,7 @@ async fn run(
                         break;
                     }
                 }
+                stopping.notify_one();
             })
             .await;
         if let Some(agents) = agents {
@@ -2802,12 +2823,23 @@ async fn run(
             let _ = task.await;
         }
         context.gateway.shutdown().await;
-        operator_runtime.shutdown().await;
+        // Agents can still need the owner's broker while closing their sessions.
         context.agents.shutdown().await;
+        operator_runtime.shutdown().await;
         api_result?;
         signal_result.map_err(Error::from)
-    }
-    .await;
+    };
+    // The owning CLI gives the process five seconds. Share one deadline across
+    // API drain, workers, agent sessions and broker exit, leaving a second for
+    // the supervisor to reap its children and the runtime to drop. A durable
+    // retirement pass already admitted above finishes before the clock starts.
+    let result = tokio::select! {
+        result = serve => result,
+        () = async {
+            stopping.notified().await;
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        }, if resume_embedded => Err(Error::refused(Outcome::TimedOut, "daemon shutdown")),
+    };
     let cleanup = match supervisor {
         Some(supervisor) => supervisor.shutdown().await,
         None => Ok(()),

@@ -170,7 +170,7 @@ impl Custody {
     }
     /// The custodian as a daemon reaches a remote one (PRD §17.5), whose KT entry carries its
     /// statement: `elsewhere`, for which this process stands in, or on the daemon's own machine.
-    #[cfg(feature = "test-support")]
+    #[cfg(all(feature = "test-support", feature = "remote-custodian"))]
     #[allow(dead_code)]
     pub async fn remote(
         &self,

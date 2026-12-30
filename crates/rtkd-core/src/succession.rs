@@ -216,7 +216,9 @@ pub async fn appointment(
             serde_json::json!({
                 "space":plan.statement.space, "request":item.request, "attempt":item.attempt,
                 "class":item.class, "recorded":item.recorded, "resolution":item.resolution,
-                "review":if item.class == rtk_types::EffectClass::E3 { "outcome-unknown" }
+                "epoch":item.epoch, "claim_generation":item.claim_generation,
+                "review":if item.class == rtk_types::EffectClass::E3 ||
+                    item.resolution.is_none() && item.recorded.is_none_or(|status| status == rtk_proto::OutcomeStatus::Unknown) { "outcome-unknown" }
                     else { "Check with the original executor. Do not repeat the action." }
             })
         })

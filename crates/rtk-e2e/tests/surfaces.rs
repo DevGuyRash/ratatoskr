@@ -733,6 +733,15 @@ struct Broker {
     running: Option<rtk_sdk::local_broker::LocalSequencer>,
 }
 impl Broker {
+    fn copy_from(&self, source: &std::path::Path) {
+        copy(source, &self.directory);
+        let path = self.directory.join("broker.toml");
+        let mut config: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["state"]["dir"] = self.directory.to_str().unwrap().into();
+        std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    }
+
     async fn stop(&mut self) {
         self.running.take().unwrap().shutdown().await;
     }
@@ -782,7 +791,7 @@ async fn a_person_accepts_what_a_restored_broker_lost_and_work_goes_on() {
         running: None,
     };
     f.broker.shutdown().await;
-    copy(&f.dirs[0].path().join("broker"), &broker.directory);
+    broker.copy_from(&f.dirs[0].path().join("broker"));
     broker.start().await;
     let key = f.devices[1].clone();
     let bob = Member::start(f.dirs.pop().unwrap(), key, &address).await;
@@ -934,7 +943,7 @@ async fn a_message_in_the_place_of_a_burn_notice_names_the_broker() {
         running: None,
     };
     f.broker.shutdown().await;
-    copy(&f.dirs[0].path().join("broker"), &broker.directory);
+    broker.copy_from(&f.dirs[0].path().join("broker"));
     broker.start().await;
     let key = f.devices[1].clone();
     let mut bob = Member::start(f.dirs.pop().unwrap(), key, &address).await;

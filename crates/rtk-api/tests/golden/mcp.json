@@ -123,7 +123,7 @@
   },
   {
     "name": "ext_grant",
-    "description": "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation.",
+    "description": "Send one signed grant of a single extension capability, bound to an instance generation, space, principal and operation. With network access, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry while the outcome is open. These can contain more than the request.",
     "inputSchema": {
       "$defs": {
         "ExtensionCapability": {
@@ -348,7 +348,7 @@
           "type": "integer"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.ext.grant/3:request",
+      "$id": "urn:ratatoskr:cli.json.ext.grant/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send one signed `ext:grant:<capability>` request (PRD §16.4). It binds the capability to an\ninstance generation, a space, the principal who may use it, and one operation.",
@@ -423,7 +423,7 @@
   },
   {
     "name": "ext_invoke",
-    "description": "Execute a held extension request in the isolated extension process under separately verified grants.",
+    "description": "Execute a held extension request in the isolated extension process under separately verified grants. `answer_unavailable` says that its call took effect and that what the call returned is not known here.",
     "inputSchema": {
       "$defs": {
         "ExtensionInvokeRequest": {
@@ -459,7 +459,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.ext.invoke/2:request",
+      "$id": "urn:ratatoskr:cli.json.ext.invoke/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Execute the held request for an extension operation under the named grants.",
@@ -571,7 +571,7 @@
   },
   {
     "name": "ext_remove",
-    "description": "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog.",
+    "description": "Stop an extension in a space and take back what it declared; its module stays in the operator's catalog. Names the calls left open, which another device with the extension may still finish.",
     "inputSchema": {
       "$defs": {
         "ExtensionRemoveRequest": {
@@ -596,7 +596,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.ext.remove/1:request",
+      "$id": "urn:ratatoskr:cli.json.ext.remove/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Stop the extension of `namespace` in `space` and take back what it declared. The operator's\nmodule stays in the catalog of this machine.",
@@ -2651,7 +2651,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.quorum.arrange/3:request",
+      "$id": "urn:ratatoskr:cli.json.quorum.arrange/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Send a message that wakes its targets once enough members have acted.",
@@ -3704,6 +3704,104 @@
     "description": "Create a space from a template and explicit policy.",
     "inputSchema": {
       "$defs": {
+        "BurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "CapabilityId": {
           "maxLength": 128,
           "minLength": 1,
@@ -3828,12 +3926,27 @@
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnChoice"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Default triggers from the first message, as for thread creation."
+            },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
+            },
+            "keep_little": {
+              "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
+              "type": "boolean"
             },
             "kt_max_staleness": {
               "anyOf": [
@@ -4105,6 +4218,12 @@
           ],
           "type": "object"
         },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "VerifiedWithinPolicy": {
           "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
           "oneOf": [
@@ -4139,7 +4258,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.create/9:request",
+      "$id": "urn:ratatoskr:cli.json.space.create/11:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a space from a capability-identified template; policy is evaluated by the daemon.",
@@ -4154,12 +4273,27 @@
         "confidentiality": {
           "$ref": "#/$defs/Confidentiality"
         },
+        "default_burn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BurnChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Default triggers from the first message, as for thread creation."
+        },
         "discoverability": {
           "$ref": "#/$defs/Discoverability"
         },
         "history_policy": {
           "$ref": "#/$defs/HistoryPolicy",
           "default": "none"
+        },
+        "keep_little": {
+          "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
+          "type": "boolean"
         },
         "kt_max_staleness": {
           "anyOf": [
@@ -5368,6 +5502,104 @@
     "description": "Create a derived space with re-encrypted, attributed history.",
     "inputSchema": {
       "$defs": {
+        "BurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "CapabilityId": {
           "maxLength": 128,
           "minLength": 1,
@@ -5541,12 +5773,27 @@
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnChoice"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Default triggers from the first message, as for thread creation."
+            },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
+            },
+            "keep_little": {
+              "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
+              "type": "boolean"
             },
             "kt_max_staleness": {
               "anyOf": [
@@ -5822,6 +6069,12 @@
           ],
           "type": "object"
         },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "VerifiedWithinPolicy": {
           "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
           "oneOf": [
@@ -5856,7 +6109,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.space.fork/10:request",
+      "$id": "urn:ratatoskr:cli.json.space.fork/12:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create a derived space and re-encrypt selected source messages.",
@@ -6521,6 +6774,104 @@
     "description": "Instantiate a space template after policy checks.",
     "inputSchema": {
       "$defs": {
+        "BurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
+        "BurnTrigger": {
+          "oneOf": [
+            {
+              "enum": [
+                "view-once",
+                "after-ack",
+                "on-operational-close",
+                "on-dispute-close",
+                "on-space-close"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-n-reads": {
+                  "properties": {
+                    "n": {
+                      "format": "uint32",
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "n"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-n-reads"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "at-time": {
+                  "properties": {
+                    "at": {
+                      "$ref": "#/$defs/Timestamp"
+                    }
+                  },
+                  "required": [
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "at-time"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "after-duration": {
+                  "properties": {
+                    "after": {
+                      "$ref": "#/$defs/DurationMs"
+                    }
+                  },
+                  "required": [
+                    "after"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "after-duration"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "CapabilityId": {
           "maxLength": 128,
           "minLength": 1,
@@ -6645,12 +6996,27 @@
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnChoice"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Default triggers from the first message, as for thread creation."
+            },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
+            },
+            "keep_little": {
+              "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
+              "type": "boolean"
             },
             "kt_max_staleness": {
               "anyOf": [
@@ -6935,6 +7301,12 @@
           ],
           "type": "object"
         },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
         "VerifiedWithinPolicy": {
           "description": "How recently a member must have verified the space with another member before it sends content\nthere (PRD §7.7).",
           "oneOf": [
@@ -6969,7 +7341,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.template.apply/9:request",
+      "$id": "urn:ratatoskr:cli.json.template.apply/11:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Instantiate a template using the same create DTO as direct creation.",
@@ -7232,7 +7604,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.archive.read/6:request",
+      "$id": "urn:ratatoskr:cli.json.archive.read/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read this endpoint's archive of a space whose history policy is `archive`, in sequence order.",
@@ -7760,7 +8132,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.backup.read/6:request",
+      "$id": "urn:ratatoskr:cli.json.backup.read/7:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read the history restored from backups, in space and sequence order.",
@@ -9201,7 +9573,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.read/8:request",
+      "$id": "urn:ratatoskr:cli.json.message.read/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -9658,7 +10030,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.search/8:request",
+      "$id": "urn:ratatoskr:cli.json.message.search/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Local authorized message search. This is never people or contact discovery.",
@@ -9746,7 +10118,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.message.moderate/1:request",
+      "$id": "urn:ratatoskr:cli.json.message.moderate/2:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Hide a post of a transparent space from the broker's search and feed, or show it again, as a\nmoderator the broker's operator named (PRD §13.1). A member who holds `burn` removes a post\neverywhere with `burn` instead.",
@@ -9953,7 +10325,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox/8:request",
+      "$id": "urn:ratatoskr:cli.json.inbox/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -10056,7 +10428,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.inbox.watch/8:request",
+      "$id": "urn:ratatoskr:cli.json.inbox.watch/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Read or long-poll a bounded page. A stream uses exactly these parameters.",
@@ -10736,7 +11108,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.force-close/2:request",
+      "$id": "urn:ratatoskr:cli.json.request.force-close/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -11289,7 +11661,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.floor/2:request",
+      "$id": "urn:ratatoskr:cli.json.floor/3:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -11687,6 +12059,7 @@
                 "wake-downgraded: not-in-space",
                 "secret-use-denied",
                 "secret-use-denied: outside adapter",
+                "secret-use-denied: unlisted shlink version",
                 "secret-use-denied: rate-limit",
                 "outcome-unknown",
                 "outcome-unknown: evidence-gap",
@@ -12094,7 +12467,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.request.get/7:request",
+      "$id": "urn:ratatoskr:cli.json.request.get/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -13047,6 +13420,7 @@
                 "wake-downgraded: not-in-space",
                 "secret-use-denied",
                 "secret-use-denied: outside adapter",
+                "secret-use-denied: unlisted shlink version",
                 "secret-use-denied: rate-limit",
                 "outcome-unknown",
                 "outcome-unknown: evidence-gap",
@@ -14931,7 +15305,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.security.answer/4:request",
+      "$id": "urn:ratatoskr:cli.json.security.answer/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "One question of the §20 table. The answer is `rtk_labels::SecurityAnswer`.",
       "oneOf": [
@@ -17632,12 +18006,27 @@
             "confidentiality": {
               "$ref": "#/$defs/Confidentiality"
             },
+            "default_burn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BurnChoice"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Default triggers from the first message, as for thread creation."
+            },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
             },
             "history_policy": {
               "$ref": "#/$defs/HistoryPolicy",
               "default": "none"
+            },
+            "keep_little": {
+              "description": "Use a private sealed team, no history, zero floor, seven-day ceiling and deletion on acknowledgment or after one day. Conflicting settings are refused.",
+              "type": "boolean"
             },
             "kt_max_staleness": {
               "anyOf": [
@@ -18311,7 +18700,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.preflight/19:request",
+      "$id": "urn:ratatoskr:cli.json.preflight/20:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Full arguments of a proposed action; the daemon evaluates them without executing it.",
@@ -22890,7 +23279,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.create/7:request",
+      "$id": "urn:ratatoskr:cli.json.link.create/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Create an authorized link; secrets and generated credentials are delivered separately.",
@@ -23056,7 +23445,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.get/7:request",
+      "$id": "urn:ratatoskr:cli.json.link.get/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Address a link by its public non-credential ID.",
@@ -23116,7 +23505,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.list/7:request",
+      "$id": "urn:ratatoskr:cli.json.link.list/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -23221,7 +23610,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.open/9:request",
+      "$id": "urn:ratatoskr:cli.json.link.open/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -23340,7 +23729,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.link.redeem/9:request",
+      "$id": "urn:ratatoskr:cli.json.link.redeem/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Open by public ID with an existing local grant reference, never a credential in a URL.",
@@ -23750,7 +24139,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.paste/9:request",
+      "$id": "urn:ratatoskr:cli.json.paste/12:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "An authenticated paste built from a transient space and snapshot link.",
@@ -23954,7 +24343,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.locator.resolve/9:request",
+      "$id": "urn:ratatoskr:cli.json.locator.resolve/10:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Resolve uniformly; unknown or invisible targets both return not-visible.",
@@ -27215,7 +27604,7 @@
           ]
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.register/7:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.register/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register a specific webhook kind with its declared policy and effect scope.",
@@ -27361,7 +27750,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.get/7:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.get/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -27420,7 +27809,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.list/7:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.list/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -27518,7 +27907,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.verify/7:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.verify/8:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -27605,7 +27994,7 @@
           "type": "object"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.webhook.rotate/8:request",
+      "$id": "urn:ratatoskr:cli.json.webhook.rotate/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Rotate by existing secret handle or public key reference, never by secret value.",
@@ -27826,7 +28215,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.bridge.attach/4:request",
+      "$id": "urn:ratatoskr:cli.json.bridge.attach/5:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Attach a declared bridge; authors still need their own opt-in.",
@@ -28551,7 +28940,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notify.add/3:request",
+      "$id": "urn:ratatoskr:cli.json.notify.add/4:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Register the caller's own fixed-schema notices; mention/reply are explicit opt-ins.",
@@ -30807,7 +31196,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.notice.list/8:request",
+      "$id": "urn:ratatoskr:cli.json.notice.list/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
@@ -31236,7 +31625,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.burn/5:request",
+      "$id": "urn:ratatoskr:cli.json.burn/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "description": "Request burn with the canonical authorization; no deletion is claimed by this DTO.",
@@ -33300,7 +33689,7 @@
           "type": "string"
         }
       },
-      "$id": "urn:ratatoskr:cli.json.report.read/5:request",
+      "$id": "urn:ratatoskr:cli.json.report.read/6:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {

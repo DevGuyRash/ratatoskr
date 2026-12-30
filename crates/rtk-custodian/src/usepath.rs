@@ -760,6 +760,35 @@ impl Custodian {
         {
             prepared.network_allowed = self.destination_allowed(origin).await;
         }
+        #[cfg(feature = "adapter-http")]
+        if prepared.plan.is_some()
+            && prepared.network_allowed
+            && manifest.id == "shlink"
+            && matches!(prepared.params.get("hosting"), Some(rtk_secrets::policy::Parameter::Text(mode)) if mode=="shared-operator")
+            && let Destination::Origin {
+                origin,
+                identity_pin,
+            } = &prepared.clause.destination
+        {
+            let listed = match (
+                self.network(Some(*identity_pin)),
+                rtk_net::Origin::parse(origin),
+            ) {
+                (Some(network), Ok(origin)) => {
+                    rtk_links::shortener::listed(&network, &origin).await
+                }
+                _ => false,
+            };
+            if !listed {
+                prepared.plan = None;
+                prepared.plan_error = Some(Error::new(
+                    Outcome::SecretUseDenied {
+                        reason: Some(rtk_types::SecretUseDeniedReason::UnlistedShlink),
+                    },
+                    "Shlink version unavailable or unlisted for shared use",
+                ));
+            }
+        }
         prepared.adapter = Some(bound);
         Ok(prepared)
     }

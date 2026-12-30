@@ -150,8 +150,10 @@ where
     }
     visibility.established().await;
     for space in &query.spaces {
-        let (through, _) = crate::space::observe(shared, *space, at).await?;
-        logs.push((*space, through));
+        let observed = crate::space::observe(shared, *space, at).await?;
+        if let Some(through) = observed.through {
+            logs.push((*space, through));
+        }
     }
     let mut after = BTreeMap::new();
     for cursor in &query.cursors {

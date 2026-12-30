@@ -10,6 +10,8 @@ If the restored service lost part of a group’s record, follow the loss acknowl
 
 Never restore a snapshot in place during succession. A [detected copy](../../crates/rtk-broker/src/place.rs) or declared restore prevents signing a retirement or starting an installation. An undetected in-place rollback can forget an earlier decision, so exchange and compare the signed installation records and retirement receipts even when the new space IDs differ.
 
+Finish any return from a partner by starting the original server once. Wait for the evidence marks to be journaled and resolve the reported gaps for the conversation before stopping that server. A space closed because messages are missing cannot move intact. For stores previously used by a personal server, retain the original progress records and any configured `progress_dir`. A newer counter outside the restored directory also stops succession.
+
 Use a standalone server, single coordinator, original SQLite or PostgreSQL stores, live E1 durability, local sealed attachments and a signed audit log. Give each daemon the server's remote provision. Keep the same WSS address, TLS trust and organizational trust through replacement. The storage may contain the participants' private notebooks too. The replacement serves only the appointed space. Other conversations, object journals, external witnessing, federation and operator inclusion proofs are outside this procedure.
 
 1. The operator prepares a replacement configuration using the same state directory and stores. Under `[state]` add `successor = 2` and omit `bootstrap_kt`. Use a different positive number for each candidate. Run `rtk operator succession --config replacement.toml` to prepare its key in `sequencer-2` and give the printed broker ID to the creator through a trusted channel. Keep that key available independently of the old signing key.
@@ -185,7 +187,7 @@ On the organizer’s agreeing device run `rtk space recover --args @FILE` with `
 
 ### Checking an interrupted outside call
 
-The operator's appointment check also returns `actions` and a signed `work` text after checking the original execution journal through the appointed head. Give the text privately to the original executor. Its report carries identifiers and coarse outcomes. Keep the original journal, including all the signed details that remain there.
+The operator's appointment check also returns `actions` and a signed `work` text after checking the original execution journal through the appointed head. Give the text privately to the original executor. Its report carries the attempt epoch, claim generation, identifiers and coarse outcomes. An unresolved call remains `outcome-unknown`. Keep the original journal, including all the signed details that remain there.
 
 On that device run `rtk space recover --args @FILE` with `{"step":"reconcile","space":"SOURCE_ID","request":"REQUEST_ID","work":"…"}`. Save the certificate there first with `certify` if necessary. For an open E2 extension call the device checks the original signed attempt, executor, authority, operation, lookup service, argument commitment and attempt epoch. It can ask the original service by the original key. Completion records positive evidence on this device under the original attempt. A second try finds that observation. A cut before that local commit can repeat the question. This path cannot issue the action or allow another attempt. An unavailable receipt or unplaced E3 action remains unknown. An earlier recorded outcome is still visible in the operator report.
 

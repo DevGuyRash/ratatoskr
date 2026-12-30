@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
 const MAX_PLAN: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const SUBMOUNT: &str = "a mount under the runtime or workspace could not be isolated";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +21,7 @@ pub struct SandboxRequest {
     /// Explicit non-secret environment only. No variables from the launcher are inherited.
     pub environment: BTreeMap<String, String>,
     /// Optional operator-approved workspace. No daemon state, keys or sockets may be stored here.
-    /// It is the only persistent writable mount, exposed as /workspace.
+    /// This tree, including its own filesystems, is the only persistent writable area.
     pub workspace: Option<PathBuf>,
     /// Further executables bound read-only at /tools/<name>. The caller puts /tools on PATH.
     #[serde(default)]
@@ -191,6 +193,9 @@ pub fn reexec_entry() -> Result<Option<i32>> {
                 // The parent reads a bounded typed failure; no OS/parser error can echo a value.
                 let layer = match &error {
                     Error::Refused { context, .. } => *context,
+                    Error::Explained { reason, .. } if reason.starts_with(SUBMOUNT) => {
+                        reason.as_str()
+                    }
                     _ => "sandbox I/O",
                 };
                 let _ = linux::reply(&Reply {
@@ -413,9 +418,14 @@ mod linux_or_unix {
                         let _ = child.kill();
                         child.wait()?;
                         tracing::warn!(target: "rtk_service", layer = %response.layer, "sandbox setup");
+                        let reason = if response.layer.starts_with(SUBMOUNT) {
+                            SUBMOUNT
+                        } else {
+                            "sandbox setup"
+                        };
                         Err(Error::refused(
                             response.outcome.unwrap_or(Outcome::CapabilityAbsent),
-                            "sandbox setup",
+                            reason,
                         ))
                     }
                     Err(error) => {
@@ -676,6 +686,18 @@ mod linux {
             ),
             "private root tmpfs",
         )?;
+        // A workspace containing the temporary directory must not recursively
+        // copy the cell under construction into itself.
+        layer(
+            mount(
+                None::<&str>,
+                root,
+                None::<&str>,
+                MsFlags::MS_UNBINDABLE,
+                None::<&str>,
+            ),
+            "exclude private root from binds",
+        )?;
         // Bind only system runtime files and the one executable, never /home, /run, /etc or host /proc.
         for name in ["usr", "dev", "proc", "tmp", "tools", "workspace", ".old"] {
             fs::create_dir(root.join(name))?;
@@ -727,6 +749,7 @@ mod linux {
             "pivot private root",
         )?;
         std::env::set_current_dir("/")?;
+        protect_submounts()?;
         layer(umount2("/.old", MntFlags::MNT_DETACH), "detach host root")?;
         fs::remove_dir("/.old")?;
         let writable = plan.request.as_ref().is_some_and(|r| r.workspace.is_some());
@@ -808,34 +831,168 @@ mod linux {
         Err(Error::Io(error))
     }
     fn bind(source: &Path, target: &Path, readonly: bool) -> Result<()> {
+        // In a less privileged namespace inherited submounts are locked to their
+        // parent. Omitting them would reveal whatever the host mounted over.
+        let mut flags = MsFlags::MS_BIND;
+        if layer(target.metadata(), "bind target")?.is_dir() {
+            flags |= MsFlags::MS_REC;
+        }
         layer(
-            mount(
-                Some(source),
-                target,
-                None::<&str>,
-                MsFlags::MS_BIND,
-                None::<&str>,
-            ),
+            mount(Some(source), target, None::<&str>, flags, None::<&str>),
             "bind mount",
         )?;
         if readonly {
-            let mut flags =
-                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | MsFlags::MS_NOSUID;
-            // What the source's mount forbids stays forbidden: in a user namespace the kernel
-            // refuses a remount that leaves it out.
-            let source = layer(statvfs(target), "mount flags")?.flags();
-            if source.contains(FsFlags::ST_NODEV) {
-                flags |= MsFlags::MS_NODEV;
-            }
-            if source.contains(FsFlags::ST_NOEXEC) {
-                flags |= MsFlags::MS_NOEXEC;
-            }
-            layer(
-                mount(None::<&str>, target, None::<&str>, flags, None::<&str>),
-                "read-only bind",
-            )?;
+            remount(target, MsFlags::MS_RDONLY, "read-only bind")?;
         }
         Ok(())
+    }
+    fn remount(target: &Path, mut flags: MsFlags, reason: &'static str) -> Result<()> {
+        flags |= MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_NOSUID;
+        // A bind remount replaces mount flags. Keep the source's restrictions.
+        let source = layer(statvfs(target), reason)?.flags();
+        if source.contains(FsFlags::ST_RDONLY) {
+            flags |= MsFlags::MS_RDONLY;
+        }
+        if source.contains(FsFlags::ST_NODEV) {
+            flags |= MsFlags::MS_NODEV;
+        }
+        if source.contains(FsFlags::ST_NOEXEC) {
+            flags |= MsFlags::MS_NOEXEC;
+        }
+        layer(
+            mount(None::<&str>, target, None::<&str>, flags, None::<&str>),
+            reason,
+        )
+    }
+
+    // A bind remount changes one mount only. Work on the copies in the private
+    // root, while /.old still lets us distinguish a partition from a second
+    // name for another host tree (possibly the daemon's own state).
+    fn protect_submounts() -> Result<()> {
+        use std::{collections::BTreeSet, os::unix::ffi::OsStrExt};
+
+        let table = layer(fs::read("/proc/self/mountinfo"), SUBMOUNT)?;
+        let mut host: BTreeMap<_, Vec<&Path>> = BTreeMap::new();
+        let mut nested = Vec::new();
+        let mut covered = BTreeSet::new();
+        for line in table.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            let mut fields = line.split(|&b| b == b' ');
+            let [
+                Some(id),
+                Some(parent),
+                Some(device),
+                Some(root),
+                Some(name),
+                Some(options),
+            ] = std::array::from_fn(|_| fields.next())
+            else {
+                return Err(Error::absent(SUBMOUNT));
+            };
+            // mountinfo escapes neither slashes nor component boundaries.
+            let root = Path::new(std::ffi::OsStr::from_bytes(root));
+            if name == b"/.old" || name.starts_with(b"/.old/") {
+                host.entry(device).or_default().push(root);
+            } else if [
+                "/usr/",
+                "/bin/",
+                "/sbin/",
+                "/lib/",
+                "/lib64/",
+                "/workspace/",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix.as_bytes()))
+            {
+                covered.insert((parent, name));
+                nested.push((id, device, root, name, options));
+            }
+        }
+        for (id, device, root, name, options) in nested {
+            // A mounted automounter has a child at its own mount point.
+            if covered.contains(&(id, name)) {
+                continue;
+            }
+            let bytes = mount_path(name)?;
+            let path = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+            // Require the original and no other overlapping host root. Sibling
+            // btrfs subvolumes can share the same device number.
+            let mut overlaps = host
+                .get(device)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|other| root.starts_with(other) || other.starts_with(root));
+            if overlaps.next() != Some(root)
+                || overlaps.next().is_some()
+                || protect_mount(path, id, options).is_err()
+            {
+                // Escape control characters and bound the diagnostic for the setup reply.
+                let mut detail = format!("{SUBMOUNT} at {path:?}");
+                if detail.len() > 1800 {
+                    detail.truncate(detail.floor_char_boundary(1800));
+                    detail.push('…');
+                }
+                return Err(Error::Explained {
+                    outcome: Outcome::CapabilityAbsent,
+                    reason: detail,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn protect_mount(path: &Path, id: &[u8], options: &[u8]) -> Result<()> {
+        use rustix::fs::{AtFlags, Mode, OFlags, StatxFlags, open, statx};
+        use std::os::fd::AsRawFd;
+        // Pin the exact mount. A concurrent rename must never let a
+        // successful remount of a different path count.
+        let fd = layer(
+            open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()),
+            SUBMOUNT,
+        )?;
+        let info = layer(
+            statx(&fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID),
+            SUBMOUNT,
+        )?;
+        if info.stx_mnt_id.to_string().as_bytes() != id {
+            return Err(Error::absent(SUBMOUNT));
+        }
+        let mut flags = MsFlags::MS_NODEV;
+        if !path.starts_with("/workspace") {
+            flags |= MsFlags::MS_RDONLY;
+        }
+        if options
+            .split(|&b| b == b',')
+            .any(|flag| flag == b"nosymfollow")
+        {
+            flags |= MsFlags::from_bits_retain(nix::libc::MS_NOSYMFOLLOW);
+        }
+        let target = format!("/proc/self/fd/{}", fd.as_raw_fd());
+        remount(Path::new(&target), flags, SUBMOUNT)
+    }
+
+    // Linux mountinfo escapes whitespace and backslashes, even in non-UTF-8 paths.
+    fn mount_path(mut name: &[u8]) -> Result<Vec<u8>> {
+        let mut path = Vec::with_capacity(name.len());
+        while let Some((&byte, rest)) = name.split_first() {
+            name = rest;
+            if byte == b'\\' {
+                let Some((escape, rest)) = name.split_at_checked(3) else {
+                    return Err(Error::absent(SUBMOUNT));
+                };
+                path.push(match escape {
+                    b"040" => b' ',
+                    b"011" => b'\t',
+                    b"012" => b'\n',
+                    b"134" => b'\\',
+                    _ => return Err(Error::absent(SUBMOUNT)),
+                });
+                name = rest;
+            } else {
+                path.push(byte);
+            }
+        }
+        Ok(path)
     }
     fn restrict(reads: &[PathBuf], workspace: bool) -> Result<Option<u32>> {
         let abi = ABI::V5;

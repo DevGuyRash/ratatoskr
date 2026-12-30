@@ -67,6 +67,9 @@ pub(crate) fn derived(
     body: Option<&SealedBody>,
 ) -> Result<()> {
     let message = record.reference();
+    if let Some(body) = body {
+        crate::effect::replay::burned(tx, &body.payload);
+    }
     crate::attachment::clear_cache(tx, message)?;
     crate::search::remove(tx, message)?;
     crate::archive::burn(tx, message)?;
@@ -113,6 +116,7 @@ pub(crate) fn derived(
                 tx.delete("proposal-request", &key)?;
             }
         }
+        crate::effect::replay::changed(tx, message.space, header.request_id);
         request.op.clear();
         crate::request::store(tx, &request)?;
         tx.clear_secret(

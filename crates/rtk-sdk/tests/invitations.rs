@@ -2297,6 +2297,7 @@ async fn an_invitee_checks_what_it_is_told_and_decides_where_it_can() {
             policy: Some(policy),
             confidentiality: rtk_types::Confidentiality::Sealed,
             discoverability: rtk_types::Discoverability::Private,
+            default_burn: None,
             retention: None,
             group: Default::default(),
             witness_k: None,
@@ -2934,6 +2935,7 @@ async fn a_device_that_cannot_join_does_not_answer_for_the_others() {
                 policy: None,
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: None,
                 group: rtk_mls::GroupPolicy {
                     required: [locator.clone()].into(),

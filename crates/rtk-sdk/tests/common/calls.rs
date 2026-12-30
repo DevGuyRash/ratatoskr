@@ -664,6 +664,7 @@ pub fn calls_space(name: &str) -> rtk_sdk::space_management::CreationOptions {
         policy: None,
         confidentiality: rtk_types::Confidentiality::Sealed,
         discoverability: rtk_types::Discoverability::Private,
+        default_burn: None,
         retention: None,
         group: rtk_mls::GroupPolicy {
             required: ["call.sframe".parse().unwrap()].into(),

@@ -598,7 +598,7 @@ async fn explain(
             }
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
-                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked, "undelivered": view.undelivered.iter().rev().take(128).map(|job| serde_json::json!({"state": job.state, "at": job.at})).collect::<Vec<_>>()}),
+                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked, "last_ping_possible_duplicates": view.last_ping_possible_duplicates, "undelivered": view.undelivered.iter().rev().take(128).map(|job| serde_json::json!({"state": job.state, "at": job.at})).collect::<Vec<_>>()}),
             );
             result
                 .unknown
@@ -1378,6 +1378,11 @@ async fn explain_endpoint(
         rtk_api::dto::ExplainResult {
             unknown: {
                 let mut missing = Vec::new();
+                if let Some(lost) = trace.reports_missing_through {
+                    missing.push(format!(
+                        "delivery reports in this space are incomplete through report {lost}"
+                    ));
+                }
                 if trace.roles.is_none() {
                     missing.push("role version at sequencing".into());
                 }
@@ -1950,6 +1955,7 @@ fn evaluated_preflight(
         ceremony_required: report.effect.ceremony_required,
         unavailable,
         andons: Vec::new(),
+        absence_warning: None,
         space_creation: None,
         template_policy: None,
     })
@@ -1982,6 +1988,11 @@ async fn preflight_other(
             .map_err(domain)?;
         let mut editable = create.clone();
         editable.policy = preview.policy;
+        editable.keep_little = false;
+        editable.default_burn = preview.default_burn.map(|burn| BurnChoice {
+            triggers: burn.triggers.triggers().to_vec(),
+            hide_until_floor: burn.hide_until_floor,
+        });
         editable.retention = preview.retention;
         editable.required_capabilities = preview.group.required.into_iter().collect();
         editable.kt_max_staleness = preview.kt_max_staleness;
@@ -2015,6 +2026,7 @@ async fn preflight_other(
             unavailable: vec![],
             andons: vec![],
             template_policy: editable.policy.clone(),
+            absence_warning: create.keep_little.then(|| KEEP_LITTLE_WARNING.to_owned()),
             space_creation: Some(editable),
         };
         return crate::api::completed(operation, result);

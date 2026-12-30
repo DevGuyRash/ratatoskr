@@ -151,24 +151,39 @@ pub fn compare_epoch_authenticators(
     Ok(())
 }
 
+/// The journal whose head the checkpoint commits to (§19). Scopes alone can coincide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JournalKind {
+    Authority,
+    Evidence,
+    Audit,
+}
+
 /// A journal head anchored by an authenticated witnessed log checkpoint. These historical
 /// cosignatures remain useful at restore after their admission-freshness window has elapsed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WitnessedJournalHead {
+    pub kind: JournalKind,
     pub journal_head: JournalHead,
     pub checkpoint: crate::CheckpointNote,
     pub kt_index: u64,
     #[serde(with = "serde_bytes")]
     pub inclusion_proof: Vec<u8>,
 }
-pub fn encode_journal_head(head: &JournalHead) -> Result<Vec<u8>, KtError> {
-    Ok(rtk_codec::to_vec(&("ratatoskr.kt.journal-head", head))?)
+pub fn encode_journal_head(kind: JournalKind, head: &JournalHead) -> Result<Vec<u8>, KtError> {
+    Ok(rtk_codec::to_vec(&(
+        "ratatoskr.kt.journal-head",
+        kind,
+        head,
+    ))?)
 }
 
 /// Authenticate the historical high-water mark, then compare both position and generation.
 /// A fence can advance before any append; an unchanged position must retain its hash (PRD §19, C3).
 /// Journal replay/chain verification and the peer transport are rtk-store/rtk-broker's.
 pub fn check_journal_mirror(
+    kind: JournalKind,
     last: &WitnessedJournalHead,
     current: &JournalHead,
     policy: &crate::WitnessPolicy,
@@ -178,14 +193,15 @@ pub fn check_journal_mirror(
 ) -> Result<(), KtError> {
     policy.validate()?;
     let note = &last.checkpoint;
-    if note.head().origin != origin
+    if last.kind != kind
+        || note.head().origin != origin
         || note.verify_log_signature(log_key).is_err()
         || policy.count_independent(note, now, rtk_types::DurationMs::from_millis(u64::MAX))
             < usize::from(policy.k)
         || crate::verify_inclusion(
             note.head(),
             last.kt_index,
-            &encode_journal_head(&last.journal_head)?,
+            &encode_journal_head(kind, &last.journal_head)?,
             &last.inclusion_proof,
         )
         .is_err()

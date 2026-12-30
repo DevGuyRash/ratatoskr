@@ -220,6 +220,7 @@ fn revocation() -> RevocationReport {
 fn all_items() -> Vec<Item> {
     vec![
         Item::Request(RequestReport {
+            reconciliations: Vec::new(),
             possible_duplicates: 0,
             id: attempt().record.request_id,
             state: rtk_delivery::RequestState::Submitted,
@@ -442,6 +443,7 @@ fn all_seventeen_kinds_have_typed_traces() {
 #[test]
 fn request_reports_effect_stance_journal_gap_wake_and_burn_authorization() {
     let item = Item::Request(RequestReport {
+        reconciliations: Vec::new(),
         possible_duplicates: 0,
         id: attempt().record.request_id,
         state: rtk_delivery::RequestState::Submitted,
@@ -533,6 +535,7 @@ fn requests_show_budget_settlement_and_authority_for_each_delegation() {
         now(),
         Visibility::Object,
         &Item::Request(RequestReport {
+            reconciliations: Vec::new(),
             possible_duplicates: 0,
             id: attempt.request_id,
             state: RequestState::Submitted,

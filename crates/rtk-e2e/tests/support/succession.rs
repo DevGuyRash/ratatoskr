@@ -122,6 +122,11 @@ pub fn returning_config(state: &std::path::Path, address: &str) -> String {
 }
 
 pub async fn group(a: &Daemon) -> rtk_types::SpaceId {
+    group_with_retention(a, false).await
+}
+
+pub async fn group_with_retention(a: &Daemon, short: bool) -> rtk_types::SpaceId {
+    use rtk_types::{BurnTrigger, DurationMs, RetentionClass};
     let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
     policy.discoverability = Discoverability::Unlisted;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
@@ -134,7 +139,16 @@ pub async fn group(a: &Daemon) -> rtk_types::SpaceId {
             discoverability: Discoverability::Unlisted,
             required_capabilities: vec![],
             required_proven: vec![],
-            retention: None,
+            keep_little: false,
+            default_burn: short.then(|| rtk_api::dto::BurnChoice {
+                triggers: vec![BurnTrigger::AfterDuration {
+                    after: DurationMs::from_days(1),
+                }],
+                hide_until_floor: false,
+            }),
+            retention: short.then(|| {
+                RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))).unwrap()
+            }),
             policy: Some(policy),
             profile: CryptoProfile::Standard,
             history_policy: HistoryPolicy::None,

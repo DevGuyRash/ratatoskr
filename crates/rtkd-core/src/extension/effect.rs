@@ -11,7 +11,7 @@
 //! An effect is E3 unless the signed manifest names the outcome lookup of an E2 operation (§10.2).
 //! The runner then looks an ambiguous outcome up by its key, and sends again under the same key
 //! only when the sink answers that it never acted on it. What is open when the invocation ends is
-//! asked by `crate::reconciler`, which never sends.
+//! asked by `crate::reconciler`, which can finish the same prepaid E2 call.
 use rtk_proto::{OutcomeStatus, Resolution};
 use rtk_sdk::{
     BrokerClient, CallResult, Disclosure, EffectOutcome, EffectPermit, EffectRunner, EffectTarget,
@@ -122,29 +122,129 @@ async fn asked(http: &HttpSystem, permit: &EffectPermit) -> Answer {
     }
 }
 
-/// Only the key leaves the endpoint after the invocation has ended (§16.4).
+/// What the system an extension called says about one attempt.
+pub(crate) enum Looked {
+    Shown(Shown),
+    /// It does not know the key, now.
+    Missing,
+    Unanswered,
+}
+
+/// Read only. A retired request cannot resume, even on an ordinary miss.
 pub(crate) async fn looked_up(
-    network: &rtk_net::Network,
+    service: &super::service::Extensions,
     operation: &OperationDescriptor,
     permit: &EffectPermit,
-    never_started: bool,
-) -> Option<Shown> {
-    let prefix = operation.outcome_lookup.as_deref()?;
+) -> Looked {
+    let Some(prefix) = operation.outcome_lookup.as_deref() else {
+        return Looked::Unanswered;
+    };
     let limit = rtk_types::defaults::RESPONSE_BODY_READ_MAX as usize;
-    match asked(&http(network, operation, prefix, 0, limit), permit).await {
-        Answer::Done(response) => Some(Shown {
+    match asked(&http(&service.network, operation, prefix, 0, limit), permit).await {
+        Answer::Done(response) => Looked::Shown(Shown {
             resolution: Resolution::ConfirmedDone,
             response: Some(response),
             note: "the system the extension called shows that it acted on this call's key".into(),
         }),
-        Answer::Missing if !never_started => None,
-        Answer::Absent | Answer::Missing => Some(Shown {
+        Answer::Missing => Looked::Missing,
+        Answer::Absent => Looked::Shown(Shown {
             resolution: Resolution::ConfirmedNotDone,
             response: None,
             note: "the extension's call did not take effect".into(),
         }),
-        Answer::Unknown => None,
+        Answer::Unknown => Looked::Unanswered,
     }
+}
+
+// No guest runs here. Revalidate the original signed network grant and
+// request, then let the runner verify the exact input against the attempt.
+pub(super) async fn resume(
+    endpoint: &Endpoint,
+    client: &BrokerClient,
+    service: &super::service::Extensions,
+    operation: &OperationDescriptor,
+    permit: &EffectPermit,
+) -> Result<(), Outcome> {
+    let runner = EffectRunner::new(endpoint.clone());
+    let Some((input, source, sends)) = runner
+        .extension_replay(client, permit)
+        .await
+        .map_err(|e| e.outcome())?
+    else {
+        return Ok(());
+    };
+    if sends == 0 || sends >= E2_SENDS {
+        return Ok(());
+    }
+    let (scope, network_call, original): (
+        InvocationScope,
+        rtk_wasm::NetworkRequest,
+        OperationDescriptor,
+    ) = rtk_codec::from_slice(&input).map_err(|_| Outcome::Malformed)?;
+    let verified = endpoint
+        .verified_request(permit.space, permit.request)
+        .await
+        .map_err(|e| e.outcome())?;
+    let held = endpoint
+        .verified_request(permit.space, source)
+        .await
+        .map_err(|e| e.outcome())?;
+    let grant: rtk_wasm::Grant =
+        rtk_codec::from_slice(&held.arguments).map_err(|_| Outcome::Malformed)?;
+    if original != *operation
+        || operation.effective_class() != EffectClass::E2
+        || scope.space != permit.space
+        || scope.request != permit.request
+        || scope.principal != verified.requester
+        || scope.operation != operation.name
+        || verified.operation != operation.name.to_string()
+        || verified.effect_class != EffectClass::E2
+        || held.operation != "ext:grant:network"
+        || grant.space != scope.space
+        || grant.principal != scope.principal
+        || grant.operation != scope.operation
+        || grant.invocation.is_some_and(|id| id != scope.request)
+    {
+        return Err(Outcome::PolicyDenied);
+    }
+    // The request and exact network call survive a change of executor.
+    // Instance and generation belong to the signed grant, not the target.
+    let call = EffectCall {
+        context: rtk_wasm::EffectContext {
+            instance: grant.instance,
+            generation: grant.generation,
+            scope: scope.clone(),
+            class: original.effective_class(),
+            stance: original.effective_stance(),
+        },
+        network: network_call,
+    };
+    let admitted = Admitted {
+        instance: grant.instance,
+        generation: grant.generation,
+        scope,
+        message: verified.message,
+        operation: original,
+        grants: vec![AdmittedGrant {
+            source,
+            capability: grant.capability,
+            expires_at: grant.expires_at,
+        }],
+    };
+    let _lifecycle = service
+        .continuation(endpoint, client, permit, &admitted)
+        .await
+        .map_err(|error| error.outcome())?;
+    run(
+        endpoint,
+        client,
+        &service.network,
+        &admitted,
+        call,
+        Some((permit, sends)),
+    )
+    .await?;
+    Ok(())
 }
 
 struct NetworkSystem<'a> {
@@ -155,6 +255,9 @@ struct NetworkSystem<'a> {
     origin: String,
     target: String,
     body: Zeroizing<Vec<u8>>,
+    replay: Option<(Zeroizing<Vec<u8>>, RequestId, u32)>,
+    // Consume the preceding GET once, while recovering that exact attempt.
+    missing: AtomicBool,
     /// How often this run may still send.
     sends: AtomicU32,
     /// An earlier send under this key has no known outcome: the system was asked and had not acted
@@ -167,6 +270,11 @@ impl ExternalSystem for NetworkSystem<'_> {
     }
     fn extension_lookup(&self) -> Option<&str> {
         self.admitted.operation.outcome_lookup.as_deref()
+    }
+    fn extension_replay(&self) -> Option<(&[u8], RequestId, u32)> {
+        self.replay
+            .as_ref()
+            .map(|(input, source, sends)| (input.as_slice(), *source, *sends))
     }
     fn target(&self) -> &str {
         &self.target
@@ -188,8 +296,15 @@ impl ExternalSystem for NetworkSystem<'_> {
                 left.checked_sub(1)
             })
             .is_ok();
-        // The body is the guest's; the attempt commits to the request's own arguments and target.
-        let result = if may_send {
+        // The runner just checked the committed approval. Planning it again
+        // here would require a second approval for the same permit.
+        let result = if may_send
+            && self.admitted.holds(
+                &Capability::Network {
+                    origin: self.origin.clone(),
+                },
+                self.endpoint.now(),
+            ) {
             self.http.call(permit, operation, &self.body).await
         } else {
             CallResult::NotSent
@@ -217,7 +332,12 @@ impl ExternalSystem for NetworkSystem<'_> {
         }
     }
     async fn lookup(&self, permit: &EffectPermit) -> LookupAnswer {
-        match asked(&self.http, permit).await {
+        let answer = if self.missing.swap(false, Ordering::Relaxed) {
+            Answer::Missing
+        } else {
+            asked(&self.http, permit).await
+        };
+        match answer {
             Answer::Done(response) => LookupAnswer::Found(response),
             // "Not acted on" is what permits another send. Where none is left, or the invocation
             // lost its authority to send meanwhile, the outcome stays open: for the reconciler,
@@ -284,7 +404,7 @@ pub(crate) async fn perform(
     admitted: &Admitted,
     call: EffectCall,
 ) -> EffectAnswer {
-    match run(endpoint, client, network, admitted, call).await {
+    match run(endpoint, client, network, admitted, call, None).await {
         Ok(execution) => EffectAnswer::Executed(execution),
         Err(outcome) => EffectAnswer::Refused(outcome),
     }
@@ -296,6 +416,7 @@ async fn run(
     network: &rtk_net::Network,
     admitted: &Admitted,
     call: EffectCall,
+    resume: Option<(&EffectPermit, u32)>,
 ) -> Result<GatewayExecution, Outcome> {
     let context = &call.context;
     if context.instance != admitted.instance
@@ -338,13 +459,29 @@ async fn run(
         .max(1) as usize;
     let body = Zeroizing::new(call.network.body.clone());
     let sends = if admitted.operation.outcome_lookup.is_some() {
-        E2_SENDS
+        resume.map_or(E2_SENDS, |(_, left)| left)
     } else {
         // The runner repeats an E3 effect only where the operation allows duplicates, and bounds
         // that itself.
         u32::MAX
     };
+    let replay = if admitted.operation.outcome_lookup.is_some() {
+        let source = admitted.grants.iter().find(|g| matches!(&g.capability, Capability::Network { origin: granted } if granted == &origin)
+            && endpoint.now() < g.expires_at).ok_or(Outcome::PolicyDenied)?.source;
+        Some((
+            Zeroizing::new(
+                rtk_codec::to_vec(&(&call.context.scope, &call.network, &admitted.operation))
+                    .map_err(|_| Outcome::Malformed)?,
+            ),
+            source,
+            sends,
+        ))
+    } else {
+        None
+    };
     let system = NetworkSystem {
+        replay,
+        missing: AtomicBool::new(resume.is_some()),
         http: http(
             network,
             &admitted.operation,
@@ -358,7 +495,7 @@ async fn run(
         target: call.network.destination.clone(),
         body,
         sends: AtomicU32::new(sends),
-        earlier_open: AtomicBool::new(false),
+        earlier_open: AtomicBool::new(resume.is_some()),
     };
     let runner = EffectRunner::new(endpoint.clone());
     // A sink that forgets its keys before this endpoint's retries and redrives end is not E2
@@ -375,15 +512,20 @@ async fn run(
     }
     let space = admitted.scope.space;
     let request = admitted.scope.request;
-    let result = runner
-        .run(client, space, request, &system)
-        .await
-        .map_err(|error| error.outcome())?;
+    let result = if let Some((asked, _)) = resume {
+        runner.resume_extension(client, asked, &system).await
+    } else {
+        runner.run(client, space, request, &system).await
+    }
+    .map_err(|error| error.outcome())?;
     let (status, outcome, output) = match result {
         EffectOutcome::Done { response, .. } => {
             (OutcomeStatus::Done, None, Zeroizing::new(response.body))
         }
-        EffectOutcome::FailedDefinite { .. } => (
+        EffectOutcome::FailedDefinite {
+            earlier_open: false,
+            ..
+        } => (
             OutcomeStatus::FailedDefinite,
             Some(Outcome::Failed),
             Zeroizing::new(Vec::new()),
@@ -393,7 +535,12 @@ async fn run(
             Some(Outcome::OutcomeUnknown { reason }),
             Zeroizing::new(Vec::new()),
         ),
-        EffectOutcome::Recovered { .. } | EffectOutcome::Abandoned => (
+        // It happened, and there is no response to pass to the guest: neither an empty one nor a
+        // failure. `invoke` tells its caller what the closed request says.
+        EffectOutcome::DoneWithoutAnswer { .. } | EffectOutcome::Recovered { .. } => {
+            return Err(Outcome::OutcomeUnknown { reason: None });
+        }
+        EffectOutcome::FailedDefinite { .. } | EffectOutcome::Abandoned => (
             OutcomeStatus::Unknown,
             Some(Outcome::OutcomeUnknown { reason: None }),
             Zeroizing::new(Vec::new()),
@@ -405,7 +552,7 @@ async fn run(
         .journaled_attempt(space, request)
         .await
         .map_err(|error| error.outcome())?
-        .ok_or(Outcome::JournalUnavailable)?
+        .ok_or_else(|| outcome.clone().unwrap_or(Outcome::JournalUnavailable))?
         .statement;
     Ok(GatewayExecution {
         attempt,

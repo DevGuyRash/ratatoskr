@@ -428,6 +428,7 @@ pub struct OriginalAttempt {
     pub attempt: rtk_types::AttemptId,
     pub class: rtk_types::EffectClass,
     pub executor: DeviceId,
+    pub claim_generation: rtk_types::Generation,
     pub digest: [u8; 32],
     pub epoch: u64,
     pub recorded: Option<rtk_proto::OutcomeStatus>,
@@ -442,6 +443,7 @@ impl OriginalAttempt {
             && self.attempt == r.attempt_id
             && self.class == r.effect_class
             && self.executor == r.executor
+            && self.claim_generation == r.claim_generation
             && self.digest == attempt_digest(record)?)
     }
 }
@@ -490,6 +492,7 @@ pub(crate) async fn original_work(
                         attempt: r.attempt_id,
                         class: r.effect_class,
                         executor: r.executor,
+                        claim_generation: r.claim_generation,
                         digest: attempt_digest(record)?,
                         epoch: *epochs.get(&r.effect_id).unwrap_or(&0),
                         recorded: None,
@@ -503,7 +506,7 @@ pub(crate) async fn original_work(
                         .ok_or_else(fenced)?;
                     let item = &mut attempts[*index];
                     if item.request != r.request_id
-                        || item.executor != r.executor
+                        || !r.matches_holder(item.executor, item.claim_generation, item.class)
                         || item.recorded.replace(r.status).is_some()
                     {
                         return Err(fenced());

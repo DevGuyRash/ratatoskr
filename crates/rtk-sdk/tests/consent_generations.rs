@@ -1204,6 +1204,7 @@ async fn widened_by_an_external_controller(
         let mut policy = template.policy.clone();
         policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
         let options = rtk_sdk::space_management::CreationOptions {
+            default_burn: None,
             name: "widened".into(),
             policy: Some(policy),
             confidentiality: rtk_types::Confidentiality::Sealed,

@@ -518,9 +518,13 @@ pub(crate) fn remember_storage(
     statement: &rtk_kt::OperatorStatement,
 ) -> Result<()> {
     ctx.tx.put(
-        "broker-storage",
+        "broker-storage-v2",
         &ctx.inner.trust.broker.to_bytes(),
-        &(&statement.at_rest_encryption, statement.backup_retention_ms),
+        &(
+            statement.encryption_layer,
+            &statement.at_rest_encryption,
+            statement.backup_retention_ms,
+        ),
     )
 }
 
@@ -530,7 +534,10 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
     let sequencer = crate::sequencer::key(ctx, space)?;
     let direct = ctx
         .tx
-        .get::<(String, Option<u64>)>("broker-storage", &home.to_bytes())?;
+        .get::<(Option<rtk_kt::EncryptionLayer>, String, Option<u64>)>(
+            "broker-storage-v2",
+            &home.to_bytes(),
+        )?;
     let mut facts = Vec::new();
     let brokers = if home == sequencer {
         vec![("home broker and sequencer", home)]
@@ -540,9 +547,9 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
     for (role, key) in brokers {
         let observed;
         let statement = if key == home
-            && let Some((method, retention)) = &direct
+            && let Some((layer, method, retention)) = &direct
         {
-            Some((method.as_str(), *retention))
+            Some((*layer, method.as_str(), *retention))
         } else {
             // No ordering is authenticated for relayed statements. A conflict is unknown.
             observed = observations(ctx, space)?;
@@ -550,39 +557,20 @@ pub(crate) fn storage_facts(ctx: &crate::endpoint::Ctx<'_>, space: SpaceId) -> R
             let first = statements.next();
             first.filter(|_| statements.next().is_none()).map(|s| {
                 (
+                    s.statement.encryption_layer,
                     s.statement.at_rest_encryption.as_str(),
                     s.statement.backup_retention_ms,
                 )
             })
         };
-        let encryption = statement
-            .map(|(method, _)| method.trim())
-            .filter(|v| {
-                !matches!(
-                    *v,
-                    "" | "not declared by the operator" | "operating system storage"
-                )
-            })
-            .filter(|v| !v.chars().any(char::is_control))
-            .unwrap_or("unknown");
-        let backup = match statement.and_then(|(_, retention)| retention) {
-            Some(ms) if ms.is_multiple_of(86_400_000) => format!(
-                "broker backups may retain ciphertext for up to {} days after deletion",
-                ms / 86_400_000
-            ),
-            Some(ms) => format!(
-                "broker backups may retain ciphertext for up to {ms} milliseconds after deletion"
-            ),
-            None => "backup retention after deletion: unknown".into(),
-        };
+        let (layer, method, retention) = statement.unwrap_or_default();
+        let storage = rtk_kt::StorageDeclaration::new(layer, method, retention);
         let source = if statement.is_some() {
             "last known signed declaration, advisory"
         } else {
             "no unambiguous declaration held"
         };
-        facts.push(format!(
-            "{role} ({source}) — metadata encryption at rest: {encryption}. {backup}."
-        ));
+        facts.push(format!("{role} ({source}) — {storage}"));
     }
     Ok(facts)
 }

@@ -146,7 +146,16 @@ fn host(arguments: &[&str]) {
     let failed = finished.iter().filter(|part| part.is_err()).count();
     assert_eq!(failed, 0, "{failed} parts of the proof failed");
     reports.extend(finished.into_iter().map(Result::unwrap));
+    // This executable is its own harness. Report only the guest proofs verified
+    // by ran() in this invocation, excluding skipped guests and cached bases.
+    let summary = || {
+        println!(
+            "test result: ok. {} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            reports.len()
+        );
+    };
     if !named.is_empty() {
+        summary();
         println!("test system_install ... only {parts:?} passed; SC-2 is unproven in this run");
         println!(
             "test result: ok. {} passed; 0 failed; 0 ignored",
@@ -183,6 +192,7 @@ fn host(arguments: &[&str]) {
         proof["steps"].as_array().map_or(0, Vec::len),
         proof_file.display()
     );
+    summary();
 }
 
 /// Put `built` at `to` without its symbols. They are nearly half of it, and the guest reads, hashes

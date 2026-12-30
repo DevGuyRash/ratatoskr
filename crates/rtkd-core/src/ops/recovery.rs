@@ -146,11 +146,13 @@ async fn status(
             .into_iter()
             .map(|(of, acknowledged_at)| BrokerRegressionView {
                 guidance: match (of.space, acknowledged_at) {
+                    (Some(_), None) if of.only_told() => "PRD §19: the server says that it was restored from a backup and lost messages of this space. This device has nothing the server lacks, but another member may. Nobody can write there, and what the server still has can be read. Other spaces go on, but no work with outside effects starts. Ask whoever runs the server whether there is a newer backup. If the record is lost for good, take the loss with `rtk space recover --args '{\"step\":\"acknowledge-regression\",\"space\":\"SPACE\"}'` and go on with the members in a new space. What this device holds of this one stays readable here.",
                     // The server showed nothing of the space at all.
                     (Some(_), None) if of.broker == 0 => &nothing_known,
-                    (Some(_), None) => "PRD §4.6, §19: the server's record of this space ends before what this device holds, as after a restore from a backup. Nothing is sent in this space. Other spaces go on, but no work with outside effects starts. Ask whoever runs the server whether the record comes back. If it does, this space goes on by itself. If it is lost for good, take the loss with `rtk space recover --args '{\"step\":\"acknowledge-regression\",\"space\":\"SPACE\"}'` and go on with the members in a new space. What this device holds of this one stays readable here.",
+                    (Some(_), None) => "PRD §4.6, §19: the server reported a shorter record of this space than this device had seen, as after a restore from a backup. Nothing is sent in this space, and new messages of others are not shown there. Other spaces go on, but no work with outside effects starts. Ask whoever runs the server whether the record comes back. This space resumes automatically only if this device can verify the missing entries. If the record is lost for good or this device saw only its signed length, take the loss with `rtk space recover --args '{\"step\":\"acknowledge-regression\",\"space\":\"SPACE\"}'` and go on with the members in a new space. What this device holds of this one stays readable here.",
                     (None, None) => DEVICE_LOSS,
-                    (Some(_), Some(_)) => "PRD §19: this space can't go on here. What is sent in it waits on this device until the server has its record again. Other spaces go on. To go on without it, start a new space with its members: `rtk dm PRINCIPAL` for a conversation of two, `rtk space create` for a group. Then say again what the others may have missed.",
+                    (Some(_), Some(_)) if of.only_told() => "You accepted the loss the server reported. Unread messages the server still has can still arrive. What you write waits on this device while the space is closed. Other spaces go on. To continue the conversation now, start a new space with its members.",
+                    (Some(_), Some(_)) => "PRD §19: this space can't go on here. Until this device can verify that the original record is back, what you write there waits on it, and new messages of others are not shown there. Other spaces go on. To go on without it, start a new space with its members: `rtk dm PRINCIPAL` for a conversation of two, `rtk space create` for a group. Then say again what the others may have missed.",
                     (None, Some(_)) => "PRD §4.6: the broker is told of this device's present state when it is attached again.",
                 }
                 .into(),
@@ -467,7 +469,7 @@ async fn recover(
             });
             runner
                 .check_original(space, request, work, contract, async |permit| {
-                    extensions?.looked_up(entry?, permit, false).await
+                    extensions?.original_receipt(entry?, permit).await
                 })
                 .await
                 .map_err(fresh_error)?;

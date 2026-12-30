@@ -233,14 +233,19 @@ async fn keep(
         }
     }
     if over.is_none() && enabled::stands(endpoint, record).await.map_err(refused)? {
+        rtk_env::failpoint!("bridge.worker.standing")
+            .map_err(|_| rtk_bridges::Error(rtk_types::Outcome::TargetUnavailable))?;
         record.stood = true;
         if !attach::never_came(endpoint, &registration).await? {
-            return attach::note_from_before(endpoint, &registration).await;
+            return Ok(());
         }
         // The journal can answer before this endpoint has caught up with
         // the bridge's declaration. A failed read leaves it for the next pass.
         client.read_through(space, TICK).await.map_err(refused)?;
-        if attach::has_come(endpoint, &registration).await? {
+        if attach::has_come(endpoint, &registration).await?
+            || endpoint.state_confirmation(space).await.map_err(refused)?
+                != rtk_sdk::StateConfirmation::Confirmed
+        {
             return Ok(());
         }
         record.stood = false;
@@ -259,7 +264,7 @@ async fn keep(
 const ENDED: &str = "This attachment ended by itself: it ran out, you lost the right to attach bridges, or the bridge left the space. Attach the bridge again to go on using it.";
 const NO_OPERATOR: &str = "The bridge's own certificate does not say who operates it, and the approvers were shown an operator. So the attachment does not count, and nothing was carried over it. Either attach it again with the operator left empty: then it counts as operated by whoever runs your server. Or give the bridge an identity that names its operator, as one enrolled as a service has, and attach that.";
 const NOT_TAKEN: &str = "The space did not take this attachment, and nothing was ever carried over it. Its approval was no longer good by the time the bridge could join, or the bridge was taken out of the space before that. An approval counts for ten minutes, and an approver who left does not count. Ask for it again with the bridge's service running. If the service refuses to join, its own log says why.";
-const NEVER_CAME: &str = "The bridge was let into the space, but its service has said nothing there for a day, and it can no longer join. Nothing was carried over this attachment. Start the bridge's service and attach it again.";
+const NEVER_CAME: &str = "The bridge was let into the space, but its service has said nothing there for a day since the attachment was announced. Start the bridge's service and attach it again.";
 
 /// Take the bridge of `record` out again, if it is in for an attachment that ended. Of one that the
 /// space never held no other member knows, and the bridge may not have come in to know it itself. What

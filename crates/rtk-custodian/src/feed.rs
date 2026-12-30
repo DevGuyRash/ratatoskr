@@ -332,8 +332,9 @@ impl Custodian {
                 if progress.key != key || progress.next.nonce != page.nonce {
                     return Err(Outcome::PolicyInputStale.into());
                 }
-                if let Some(at) = read {
-                    let log = page.logs.first().ok_or(Outcome::SignatureInvalid)?.1;
+                // A closed space still supplies a complete revocation journal.
+                // Only a log length can renew the time of the last proven read.
+                if let (Some(at), Some(&(_, log))) = (read, page.logs.first()) {
                     if log < progress.log
                         || progress.read.is_some_and(|old| at < old)
                         || at.is_ahead_of(now)

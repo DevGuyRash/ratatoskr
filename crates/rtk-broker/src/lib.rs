@@ -92,6 +92,7 @@ pub mod mirror;
 pub mod mls;
 mod object_store;
 mod org_root;
+mod partner_return;
 mod peer_trust;
 #[cfg(feature = "postgres")]
 pub mod pg;
@@ -125,7 +126,7 @@ pub use context::Caller;
 pub type DeviceAddress = (rtk_types::PrincipalId, rtk_types::DeviceId);
 pub use directory::Directory;
 pub use error::{BrokerError, BrokerResult};
-pub use journal::{RestoreReport, ServingMode, WitnessedHeads};
+pub use journal::{RestoreReport, SPACE_CLOSED, ServingMode, WitnessedHeads};
 pub use keys::{BrokerKeys, export_journal_key};
 pub use kt::{KtLog, logged_principals};
 pub use launch::{

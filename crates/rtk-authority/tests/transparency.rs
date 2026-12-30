@@ -26,6 +26,9 @@ impl PrimaryStore for ObservedPrimary {
     async fn ensure_space(&self, space: SpaceId) -> StoreResult<()> {
         self.inner.ensure_space(space).await
     }
+    async fn generation(&self, space: SpaceId) -> StoreResult<Generation> {
+        self.inner.generation(space).await
+    }
     async fn advance_generation(
         &self,
         space: SpaceId,

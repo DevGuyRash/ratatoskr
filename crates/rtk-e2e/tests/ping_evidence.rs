@@ -112,6 +112,7 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
             action: PingHookAction::Inspect(registration),
         };
         let first = rtk_proto::ReceiptSubject::Ping {
+            possible_duplicates: Some(1),
             registration,
             event: posts[1].headers["webhook-id"].to_str().unwrap().into(),
         };
@@ -122,6 +123,7 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
         send_text(&mut client, space, 0, b"one new delivery").await;
         let all = origin.sink.wait_for(3, WAIT).await;
         let expected = rtk_proto::ReceiptSubject::Ping {
+            possible_duplicates: Some(0),
             registration,
             event: all[2].headers["webhook-id"].to_str().unwrap().into(),
         };
@@ -179,6 +181,7 @@ async fn a_ping_waits_for_evidence_and_journals_each_retry() {
         let next_id = &resumed[4].headers["webhook-id"];
         assert_ne!(next_id, burned_id);
         let next = rtk_proto::ReceiptSubject::Ping {
+            possible_duplicates: Some(0),
             registration,
             event: next_id.to_str().unwrap().into(),
         };

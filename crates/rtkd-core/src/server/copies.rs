@@ -551,7 +551,14 @@ fn copy(from: &Path, to: &Path, without: &dyn Fn(&str) -> bool) -> Result<()> {
         let text = name.to_string_lossy();
         let kind = entry.file_type()?;
         let (source, target) = (entry.path(), to.join(&name));
-        if without(&text) {
+        // These describe a particular restore, never a later copy of the server.
+        if without(&text)
+            || (from.ends_with("broker")
+                && matches!(
+                    &*text,
+                    rtk_broker::mirror::RETURN_REPORT | rtk_broker::mirror::GAP_REPORT
+                ))
+        {
             continue;
         }
         // The new directory already says what it is.

@@ -194,6 +194,9 @@ pub enum MessageContent {
         status: rtk_proto::ResultStatus,
         /// Retries that may have repeated an earlier effect (§10.2).
         possible_duplicates: u64,
+        /// It was done, and what it returned is not available where the request was closed.
+        /// `output` then says nothing: it is not an empty answer, and not a failure.
+        output_unavailable: bool,
         output: ValueView,
     },
     /// What its author says of work on a request; the note is the message's text.

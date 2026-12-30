@@ -67,6 +67,7 @@ async fn team_with(pki: Pki, seed: u64, unseparated: bool) -> Team {
         policy: Some(policy),
         confidentiality: rtk_types::Confidentiality::Sealed,
         discoverability: rtk_types::Discoverability::Private,
+        default_burn: None,
         retention: None,
         group: Default::default(),
         witness_k: None,
@@ -3070,6 +3071,77 @@ async fn a_member_that_cannot_judge_a_posture_blames_nobody() {
         assert_eq!(t.state(member).await, SpaceState::Active);
     }
     t.close(vec![c, d]).await;
+}
+
+/// A manual invitation does not carry over a member's earlier speech. The
+/// Welcome must agree with the checkpoint in both directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hand_invitation_starts_a_new_stay_at_the_checkpoint() {
+    for position in [None, Some(0), Some(u64::MAX)] {
+        let t = team(10_131).await;
+        let (carol, c) = carol_of(&t, 10_133).await;
+        t.admit(&carol).await;
+        t.confirmed(&carol).await;
+        let thread = carol
+            .endpoint
+            .space_info(t.space)
+            .await
+            .unwrap()
+            .main_thread;
+        let said = carol
+            .endpoint
+            .send_text(t.space, thread, "before".into())
+            .await
+            .unwrap();
+        c.wait_accepted(said, WAIT).await.unwrap();
+        let alice = &t.alice.endpoint;
+        let heard = || async {
+            alice
+                .heard_bridge_this_stay(t.space, carol.principal)
+                .await
+                .unwrap()
+        };
+        eventually(alice, heard).await;
+        c.close().await;
+        let removal = alice.remove_device(t.space, carol.device).await.unwrap();
+        t.a.wait_accepted(removal, WAIT).await.unwrap();
+        let from = t.info_cursor(&carol).await;
+        for item in t.broker.log(t.space).await {
+            if item.annotation.statement.seq > from {
+                carol.endpoint.process_delivery(item).await.unwrap();
+            }
+        }
+        assert_eq!(t.state(&carol).await, SpaceState::Removed);
+        if let Some(position) = position {
+            alice
+                .falsify_state(
+                    t.space,
+                    FalseState {
+                        at_add: Some((carol.device, position)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let c = t.connect(&carol).await;
+        let (_, welcome) = t.welcome(&carol, t.invitation(&carol).await).await;
+        assert!(!heard().await);
+        let accepted = carol.endpoint.accept_welcome(welcome).await;
+        if position.is_some() {
+            assert_eq!(accepted.unwrap_err().outcome(), Outcome::HeaderMismatch);
+        } else {
+            accepted.unwrap();
+            assert!(
+                !carol
+                    .endpoint
+                    .heard_bridge_this_stay(t.space, carol.principal)
+                    .await
+                    .unwrap()
+            );
+        }
+        t.close(vec![c]).await;
+    }
 }
 
 /// Carol is removed and invited again (§4.3). The device she had joins as a new member does: with

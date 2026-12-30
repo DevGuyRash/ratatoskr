@@ -129,7 +129,7 @@ windows-sys.workspace = true
 nix = { workspace = true, features = ["mount", "sched", "resource"] }
 landlock.workspace = true
 seccompiler.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 rtk-custodian = { workspace = true, features = ["adapter-ci", "cell-test-backend", "remote-custodian"] }

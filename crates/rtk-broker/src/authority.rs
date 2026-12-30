@@ -52,11 +52,13 @@ where
     J: JournalStore + Clone + 'static,
 {
     let lease = shared.leases.acquire(scope, fenced).await?;
-    if scope == crate::kt::scope(&shared.keys)?
-        && let Err(error) = crate::tenure::note(&shared.state_directory, lease.generation)
-    {
+    let own_log = scope == crate::kt::scope(&shared.keys)?;
+    if own_log && let Err(error) = crate::tenure::note(&shared.state_directory, lease.generation) {
         shared.leases.release(scope);
         return Err(error);
+    }
+    if own_log {
+        crate::mirror::boundary("generation_file")?;
     }
     if let Err(error) = shared
         .journals
@@ -67,6 +69,12 @@ where
         // A lease the journal does not know would be fenced at every later append.
         shared.leases.release(scope);
         return Err(error.into());
+    }
+    if own_log {
+        tracing::info!(
+            generation = lease.generation.0,
+            "authority journal accepted this server's generation"
+        );
     }
     Ok(lease)
 }
@@ -723,6 +731,7 @@ pub(crate) async fn commit_secret<P, J>(
     lease: SequencerLease,
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: AuthorityEvent,
+    notice: Option<crate::journal::NoticeSlot>,
 ) -> BrokerResult<crate::wire::SecretRevocationAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -776,9 +785,18 @@ where
             )?),
             crate::journal::AuthorityData {
                 credential: Some(credential.clone()),
+                // While closed there is no slot, but the decision already
+                // has a time. A later restore must not date it anew.
+                sequenced_at: notice.is_none().then(|| shared.now()),
+                notice,
                 ..Default::default()
             },
-            |_| Box::pin(async { Ok(()) }),
+            move |tx| {
+                Box::pin(async move {
+                    crate::journal::notice_state(tx, notice.map(|slot| slot.seq)).await?;
+                    Ok(())
+                })
+            },
         )
         .await?;
     Ok(crate::wire::SecretRevocationAck::Committed {

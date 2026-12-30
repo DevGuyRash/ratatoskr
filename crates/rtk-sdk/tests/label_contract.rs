@@ -52,6 +52,7 @@ async fn known_host_identity_case(operator: bool) {
                         join_request_retention: "30 days".into(),
                         call_metadata_retention: "none".into(),
                         roles: BTreeSet::new(),
+                        encryption_layer: None,
                         at_rest_encryption: "encrypted disk".into(),
                         backup_retention_ms: None,
                         legal_demand_policy: "published".into(),
@@ -570,6 +571,7 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
         join_request_retention: "30 days".into(),
         call_metadata_retention: "none".into(),
         roles: BTreeSet::from([rtk_kt::OperatorRole::Proxy]),
+        encryption_layer: None,
         at_rest_encryption: "encrypted disk".into(),
         backup_retention_ms: None,
         legal_demand_policy: "published".into(),
@@ -607,7 +609,11 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
             assert!(info.label_text.contains("host operates credential proxy"));
             let inventory = alice.endpoint.space_inventories(space).await.unwrap();
             let facts = inventory.operator_statements.join(" ");
-            assert!(facts.contains("encryption at rest: none"), "{facts}");
+            assert!(facts.contains("§19 storage: unqualified"), "{facts}");
+            assert!(
+                facts.contains(r#"encryption layer unknown, method "none""#),
+                "{facts}"
+            );
             assert!(facts.contains("up to 0 days after deletion"), "{facts}");
             assert!(!facts.contains("encrypted disk"), "{facts}");
             assert!(
@@ -914,6 +920,7 @@ fn proxy_statement() -> rtk_kt::OperatorStatement {
         join_request_retention: "30 days".into(),
         call_metadata_retention: "none".into(),
         roles: BTreeSet::from([rtk_kt::OperatorRole::Proxy]),
+        encryption_layer: None,
         at_rest_encryption: "encrypted disk".into(),
         backup_retention_ms: None,
         legal_demand_policy: "published".into(),

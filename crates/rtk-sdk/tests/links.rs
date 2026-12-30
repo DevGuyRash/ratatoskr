@@ -102,6 +102,21 @@ async fn a_deposed_sequencer_cannot_authorize_a_grant() {
         endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
+    // Both a successful fence without issuance and an unrelated control
+    // precede collection. Neither is a grant.
+    let scope = rtk_proto::Scope::Space(space);
+    let mut chain = rtk_retention::audit::AuditLog::new(scope);
+    let issued: Vec<_> = world
+        .broker
+        .audit_records(scope, 1)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| chain.apply(r, &world.broker.verifying_key()).unwrap())
+        .filter(|e| e.kind == rtk_retention::audit::AuditKind::GrantIssued)
+        .collect();
+    assert_eq!(issued.len(), 1);
+    assert_eq!(issued[0].actor, Some(world.alice.device));
     world
         .primary
         .advance_generation(
@@ -4076,10 +4091,13 @@ mod shortener {
         key: &'static str,
         /// Answer a create with another alias, as a hostile or broken shortener would.
         wrong_alias: bool,
+        shared: bool,
         /// Lose every create's answer after the shortener acted.
         lose_answer: bool,
         creates: Mutex<u32>,
         deletes: Mutex<u32>,
+        /// A DELETE with no answer, followed by a refusal before sending its retry.
+        refuse_repeat: bool,
     }
 
     impl Custody {
@@ -4112,7 +4130,21 @@ mod shortener {
             expires: Timestamp,
             permit: &EffectPermit,
         ) -> Result<Finish, CallResult> {
-            let clause = self.clause(name);
+            let mut clause = self.clause(name);
+            let mut params = params;
+            if self.shared {
+                let origin = rtk_net::Origin::parse(&self.origin).unwrap();
+                if !rtk_links::shortener::listed(&self.network, &origin).await {
+                    return Err(CallResult::NotSent);
+                }
+                clause.parameters.insert(
+                    "hosting".into(),
+                    rtk_secrets::policy::ParameterRule::Enumeration(
+                        ["shared-operator".into()].into(),
+                    ),
+                );
+                params.insert("hosting".into(), Parameter::Text("shared-operator".into()));
+            }
             let input = PlanInput {
                 model_reservation: None,
                 operation: Adapter.manifest().operation(name).unwrap(),
@@ -4242,7 +4274,22 @@ mod shortener {
                     body: ShortReleased { short_url: url }.body().unwrap(),
                 })
             } else {
-                *self.deletes.lock().unwrap() += 1;
+                let attempt = {
+                    let mut deletes = self.deletes.lock().unwrap();
+                    *deletes += 1;
+                    *deletes
+                };
+                if self.refuse_repeat {
+                    let response = ExternalResponse {
+                        status: None,
+                        body: Vec::new(),
+                    };
+                    return if attempt == 1 {
+                        CallResult::Ambiguous(response)
+                    } else {
+                        CallResult::Refused(response)
+                    };
+                }
                 let args: UnshortenArgs = rtk_codec::from_slice(args).unwrap();
                 let params = BTreeMap::from([
                     (
@@ -4347,10 +4394,12 @@ mod shortener {
                 caller: self.world.alice.principal,
                 now: self.world.pki.now(),
                 key: "author-one",
+                shared: false,
                 wrong_alias,
                 lose_answer,
                 creates: Mutex::new(0),
                 deletes: Mutex::new(0),
+                refuse_repeat: false,
             }
         }
 
@@ -4410,9 +4459,118 @@ mod shortener {
         }
     }
 
+    #[test]
+    fn a_refused_delete_retry_keeps_the_original_request_open() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, refused_delete_retry);
+    }
+
+    async fn refused_delete_retry() {
+        let shop = Shop::start().await;
+        let mut custody = shop.custody(false, false);
+        custody.refuse_repeat = true;
+        let client = &shop.world.client;
+        let created = shop.created(shop.input(LinkLevel::L1)).await;
+        let link = created.summary.declaration.link;
+        let short = client.shorten_link(link, &custody).await.unwrap();
+        client.revoke_link(shop.space, link).await.unwrap();
+
+        // The real lookup still sees the old destination. A pre-call refusal of
+        // the repeat cannot say whether the first deletion reached the server.
+        let error = client.unshorten_link(link, &custody).await.unwrap_err();
+        assert_eq!(error.outcome(), Outcome::OutcomeUnknown { reason: None });
+        assert_eq!(*custody.deletes.lock().unwrap(), 2);
+        let endpoint = &shop.world.alice.endpoint;
+        let open = endpoint.open_shortenings().await.unwrap();
+        let [call] = open.as_slice() else {
+            panic!("expected one pending deletion, got {open:?}");
+        };
+        assert_eq!(call.deletes.as_ref(), Some(&short));
+        assert_eq!(
+            rtk_sdk::EffectRunner::new(endpoint.clone())
+                .attempts(shop.space, call.request)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(!endpoint.keep_settled_shortening(call).await.unwrap());
+        assert_eq!(endpoint.open_shortenings().await.unwrap(), open);
+        shutdown(shop.world).await;
+    }
+
+    #[test]
+    fn a_short_url_is_removed_after_the_shortener_was_away_past_the_deadline() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, away_past_deadline);
+    }
+
+    async fn away_past_deadline() {
+        let clock = rtk_env::ManualClock::new(rtk_env::Clock::now(&rtk_env::SystemClock));
+        let pki = broker_pki_at(std::sync::Arc::new(clock.clone()));
+        let member = Member::enroll(&pki, 977, PrincipalKind::Human).await;
+        let world = connect_world(pki, member).await;
+        let (space, message) = space_with_message(&world, "shorten me").await;
+        let fake = ShortenerFake::start(&world.ca, world.pki.now()).await;
+        let shop = Shop {
+            world,
+            fake,
+            space,
+            message,
+        };
+        let mut custody = shop.custody(false, false);
+        custody.shared = true;
+        shop.fake.set_version("4.5.0");
+        let client = &shop.world.client;
+        let created = shop.created(shop.input(LinkLevel::L1)).await;
+        let link = created.summary.declaration.link;
+        let short = client.shorten_link(link, &custody).await.unwrap();
+        client.revoke_link(space, link).await.unwrap();
+        shop.fake.set_version("unlisted");
+        assert_eq!(
+            client
+                .unshorten_link(link, &custody)
+                .await
+                .unwrap_err()
+                .outcome(),
+            Outcome::TargetUnavailable
+        );
+        assert_eq!(*custody.deletes.lock().unwrap(), 0);
+
+        clock.advance(DurationMs::from_mins(11));
+        // Refresh the test authority as well as the service after the outage.
+        let endpoint = &shop.world.alice.endpoint;
+        endpoint.apply_feeds(shop.world.pki.feeds(2)).await.unwrap();
+        shop.fake
+            .set_version(rtk_links::shortener::SHARED_VERSIONS[0]);
+        client.unshorten_link(link, &custody).await.unwrap();
+        assert_eq!(*custody.deletes.lock().unwrap(), 1);
+        assert_eq!(
+            custody
+                .network
+                .send(
+                    rtk_net::HttpRequest::new(
+                        http::Method::GET,
+                        Destination::parse(short.as_str()).unwrap(),
+                        Zeroizing::new(Vec::new())
+                    ),
+                    Limits::default(),
+                    rtk_net::SendProgress::default()
+                )
+                .await
+                .unwrap()
+                .status,
+            404
+        );
+        assert_eq!(endpoint.link_short_url(link).await.unwrap(), None);
+        shutdown(shop.world).await;
+    }
+
     /// §23.3 NG-06. A browser may keep the final URL even after the shortener removes its alias.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_cached_shortener_destination_cannot_serve_a_burned_snapshot() {
+    #[test]
+    fn a_cached_shortener_destination_cannot_serve_a_burned_snapshot() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, cached_destination);
+    }
+
+    async fn cached_destination() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         let created = shop.created(shop.input(LinkLevel::L1)).await;
@@ -4466,8 +4624,12 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
+    #[test]
+    fn a_link_is_shortened_by_its_endpoint_and_the_short_name_goes_with_its_revocation() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, revocation);
+    }
+
+    async fn revocation() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         let created = shop.created(shop.input(LinkLevel::L1)).await;
@@ -4487,7 +4649,10 @@ mod shortener {
         assert_eq!(alice.link_short_url(link).await.unwrap(), None);
 
         // The endpoint shortens the live link through its custodian, once.
-        let custody = shop.custody(false, false);
+        let mut custody = shop.custody(false, false);
+        let version = "4.5.0";
+        shop.fake.set_version(version);
+        custody.shared = true;
         let short = shop
             .world
             .client
@@ -4543,6 +4708,7 @@ mod shortener {
             Outcome::PolicyDenied
         );
         assert!(alice.links_to_unshorten().await.unwrap().is_empty());
+        shop.fake.set_version("unlisted");
         shop.world
             .client
             .revoke_link(shop.space, link)
@@ -4556,6 +4722,24 @@ mod shortener {
             404
         );
         assert_eq!(alice.links_to_unshorten().await.unwrap(), vec![link]);
+        {
+            let before = shop.fake.authenticated_requests();
+            assert_eq!(
+                shop.world
+                    .client
+                    .unshorten_link(link, &custody)
+                    .await
+                    .unwrap_err()
+                    .outcome(),
+                Outcome::TargetUnavailable
+            );
+            assert_eq!(shop.fake.authenticated_requests(), before);
+            assert_eq!(
+                shop.row(&custody, short.as_str()).await["longUrl"],
+                created.summary.public_url.as_str()
+            );
+            shop.fake.set_version(version);
+        }
         shop.world
             .client
             .unshorten_link(link, &custody)
@@ -4576,8 +4760,12 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_ambiguous_shortening_is_outcome_unknown_and_the_link_stays_valid() {
+    #[test]
+    fn an_ambiguous_shortening_is_outcome_unknown_and_the_link_stays_valid() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, ambiguous_creation);
+    }
+
+    async fn ambiguous_creation() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         for (wrong_alias, lose_answer) in [(true, false), (false, true)] {
@@ -4617,8 +4805,12 @@ mod shortener {
         shutdown(shop.world).await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn tickets_other_levels_and_malformed_shorteners_are_refused_before_anything_exists() {
+    #[test]
+    fn tickets_other_levels_and_malformed_shorteners_are_refused_before_anything_exists() {
+        rtk_testkit::shortener::run_shortener(rtk_env::STACK, refused_shorteners);
+    }
+
+    async fn refused_shorteners() {
         let shop = Shop::start().await;
         let alice = &shop.world.alice.endpoint;
         let prepare = |input: LinkCreate| {

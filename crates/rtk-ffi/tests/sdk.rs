@@ -877,6 +877,7 @@ fn embedded_views_distinguish_the_author_from_the_member_who_shared() {
                     policy: None,
                     confidentiality: rtk_types::Confidentiality::Sealed,
                     discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
                     retention: None,
                     group: rtk_mls::GroupPolicy {
                         history: rtk_mls::HistoryPolicy::ReShare,

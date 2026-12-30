@@ -22,6 +22,7 @@ fn main() {
             if child {
                 runtime.block_on(broker(&args));
             } else {
+                runtime.block_on(embedded_shutdown());
                 runtime.block_on(members());
                 runtime.block_on(sibling_revocation());
             }
@@ -29,6 +30,22 @@ fn main() {
         .unwrap()
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn embedded_shutdown() {
+    use rtkd_core::endpoint::EndpointRuntime;
+
+    let state = tempfile::tempdir().unwrap();
+    let runtime = EndpointRuntime::open(state.path()).await.unwrap();
+    let key = runtime.endpoint().device_key();
+    runtime.start_embedded_broker().await.unwrap();
+    let status = runtime.sequencer().await.unwrap().status();
+    runtime.shutdown().await;
+    // Observe the driver's end before dropping the runtime could abort it.
+    assert!(status.has_changed().is_err(), "embedded driver still alive");
+    drop(runtime);
+    let reopened = EndpointRuntime::open(state.path()).await.unwrap();
+    assert_eq!(reopened.endpoint().device_key(), key);
 }
 
 async fn sibling_revocation() {
@@ -161,17 +178,9 @@ async fn broker(args: &[String]) {
     )
     .await
     .unwrap();
-    // BrokerSession normally kills and reaps this child. EOF covers an abrupt parent exit.
-    #[cfg(not(target_os = "linux"))]
-    {
-        assert!(args.iter().any(|arg| arg == "--parent-stdin"));
-        rtk_broker::parent_closed().await.unwrap();
-    }
-    #[cfg(target_os = "linux")]
-    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .unwrap()
-        .recv()
-        .await;
+    // The real daemon closes the lifetime pipe after retiring the session.
+    assert!(args.iter().any(|arg| arg == "--parent-stdin"));
+    rtk_broker::parent_closed().await.unwrap();
     broker.shutdown().await;
 }
 fn completed<T: std::fmt::Debug>(response: Response<T>) -> T {

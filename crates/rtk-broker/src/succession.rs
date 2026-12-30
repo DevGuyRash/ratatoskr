@@ -734,6 +734,10 @@ pub async fn propose<P: JournalApplier, J: JournalStore>(
     space: SpaceId,
     successor: VerifyingKey,
 ) -> BrokerResult<Proposal> {
+    let recovery = crate::partner_return::Start::read(primary, evidence).await?;
+    if recovery.pending().is_some() || recovery.failure().is_some() {
+        return Err(BrokerError::refused(Outcome::JournalUnavailable));
+    }
     Ok(checkpoint(
         primary,
         authority,
@@ -768,6 +772,11 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         _ => None,
     };
     let scope = Scope::Space(space);
+    if !rtk_store::evidence_marks(primary, space).await?.is_empty() {
+        return Err(BrokerError::refused(Outcome::OutcomeUnknown {
+            reason: Some(rtk_types::UnknownReason::EvidenceGap),
+        }));
+    }
     let mut auth = authority.head(scope).await?;
     let mut proof = evidence.head(scope).await?;
     if let Some(pending) = pending {
@@ -802,6 +811,11 @@ async fn checkpoint<P: JournalApplier, J: JournalStore>(
         return Err(fenced());
     }
     let source = source(&mut tx).await?;
+    // A complete pair of journals need not include every ordered message.
+    // Installation reads this state again under the transfer lock.
+    if source.state.gap.is_some() {
+        return Err(BrokerError::refused(Outcome::BrokerRecordRegressed));
+    }
     if let Some(bytes) = tx.get(retired_key()).await?
         && decode::<BTreeSet<BrokerId>>(&bytes)?.contains(&BrokerId::from_key(&successor))
     {

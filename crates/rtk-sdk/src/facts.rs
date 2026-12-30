@@ -2243,7 +2243,7 @@ pub(crate) fn verify_tombstone_with(
             // The statement precedes the burn in the log. Until this endpoint has it, the burn
             // waits. Once the log has passed the burn without one that counts, nothing authorizes
             // it (§8.6).
-            match crate::space_close::load(ctx.tx, space)? {
+            match crate::space_close::proof(ctx.tx, space)? {
                 Some(closure) => closure,
                 None => {
                     return Err(missing(
@@ -2647,7 +2647,7 @@ pub(crate) fn apply_burn_feed(
     space: SpaceId,
     entries: &[BurnFeedEntry],
     head: &Signed<rtk_retention::feed::BurnFeedHead>,
-) -> Result<()> {
+) -> Result<bool> {
     crate::space::load(ctx.tx, space)?;
     let mut feed: rtk_retention::feed::BurnFeed = ctx
         .tx
@@ -2692,8 +2692,9 @@ pub(crate) fn apply_burn_feed(
             record_burn_notice_only(ctx, &notice)?;
         }
     }
-    feed.finish_sync(head, &crate::sequencer::key(ctx, space)?, ctx.now)?;
-    ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)
+    crate::burn_sync::finish(ctx, &mut feed, head)?;
+    ctx.tx.put(kind::BURN_FEED, space.as_bytes(), &feed)?;
+    Ok(feed.catch_up_ready())
 }
 
 /// After a restart every space's burn feed needs a newly verified head before it gates

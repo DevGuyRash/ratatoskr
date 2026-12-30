@@ -353,8 +353,15 @@ pub struct Regression {
     pub space: Option<SpaceId>,
     /// How far this device got: a position of the space, or its own state generation.
     pub held: u64,
-    /// How far the broker's record goes.
+    /// How far the broker's record goes. As far as `held` where the broker itself says that it
+    /// lost messages, and this device has nothing that shows which.
     pub broker: u64,
+}
+impl Regression {
+    /// Whether only the broker says so, and nothing this device has shows it.
+    pub fn only_told(&self) -> bool {
+        self.held == self.broker
+    }
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Regressed {
@@ -368,6 +375,50 @@ fn regression_key(space: Option<SpaceId>) -> Vec<u8> {
 /// device's outbox there: each new message would take a position it already holds.
 pub(crate) fn lost(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     tx.exists(REGRESSION, &regression_key(Some(space)))
+}
+/// Whether the broker's record of `space` is shorter than what this device has. What the broker
+/// shows there may then be of another history.
+pub(crate) fn short(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(tx
+        .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
+        .is_some_and(|regressed| !regressed.of.only_told()))
+}
+/// The broker says itself that it lost messages of `space` and takes nothing new there. That is no
+/// contradiction, and this device may have nothing the broker lacks: what the broker still has is
+/// read on. Returns the report that holds this device's work, if any.
+pub(crate) fn told(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Regression>> {
+    let key = regression_key(Some(space));
+    if let Some(known) = ctx.tx.get::<Regressed>(REGRESSION, &key)? {
+        return Ok(known.acknowledged.is_none().then_some(known.of));
+    }
+    let record = space::load(ctx.tx, space)?;
+    if record.state != SpaceState::Active {
+        return Ok(None);
+    }
+    let held = crate::burn_sync::signed_length(ctx.tx, space)?.max(record.cursor);
+    let of = Regression {
+        space: Some(space),
+        held: held.0,
+        broker: held.0,
+    };
+    ctx.tx.put(
+        REGRESSION,
+        &key,
+        &Regressed {
+            of,
+            acknowledged: None,
+        },
+    )?;
+    ctx.regression_change.set(Some(true));
+    Ok(Some(of))
+}
+/// The broker signs a length of `space` again, so what it only [`told`] is over.
+pub(crate) fn reopened(ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+    if lost(ctx.tx, space)? && !short(ctx.tx, space)? {
+        caught_up(ctx, Some(space))?;
+        ctx.regression_change.set(Some(held(ctx.tx)?));
+    }
+    Ok(())
 }
 /// Refuse what would take a position in `space` while the broker's record of it is short.
 pub(crate) fn require_whole(tx: &Tx<'_>, space: SpaceId) -> Result<()> {
@@ -383,10 +434,11 @@ pub(crate) fn given_up(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
         .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
         .is_some_and(|regressed| regressed.acknowledged.is_some()))
 }
-/// Where the broker's record of `space` was found to end, while that is short.
+/// Where the broker's record of `space` was found to end, while that is [`short`].
 pub(crate) fn lost_from(tx: &Tx<'_>, space: SpaceId) -> Result<Option<u64>> {
     Ok(tx
         .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
+        .filter(|regressed| !regressed.of.only_told())
         .map(|regressed| regressed.of.broker))
 }
 /// Whether E2 and E3 work through the broker is held: a regression nobody acknowledged is left.
@@ -403,25 +455,26 @@ pub(crate) fn device_lost(tx: &Tx<'_>) -> Result<bool> {
         .get::<Regressed>(REGRESSION, &regression_key(None))?
         .is_some_and(|regressed| regressed.acknowledged.is_none()))
 }
-/// The broker's record is older than this device's own. Whether that holds this device's work: it
-/// does until its human acknowledges the loss.
-pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
+/// Record the loss and return the report that still holds this device's work, if any.
+pub(crate) fn regressed(ctx: &Ctx<'_>, mut of: Regression) -> Result<Option<Regression>> {
     let key = regression_key(of.space);
-    // A space that stopped already says more than this would.
-    if let Some(space) = of.space
-        && space::load(ctx.tx, space)?.state != SpaceState::Active
-    {
-        return Ok(false);
+    if let Some(space) = of.space {
+        let record = space::load(ctx.tx, space)?;
+        if record.state != SpaceState::Active {
+            return Ok(None);
+        }
+        of.held = of.held.max(record.cursor.0);
     }
-    let known = ctx.tx.get::<Regressed>(REGRESSION, &key)?;
-    // Nothing more is missing than was known. What others wrote since is no part of what was lost,
-    // so the entry keeps where the record ended. A space stands still meanwhile; this device's own
-    // generation does not.
-    if let Some(known) = known
-        && of.broker >= known.of.broker
-        && (of.space.is_none() || of.held == known.of.held)
-    {
-        return Ok(known.acknowledged.is_none());
+    if let Some(known) = ctx.tx.get::<Regressed>(REGRESSION, &key)? {
+        // Cursor replay and signed burn heads can report the same loss in either
+        // order. Keep the whole missing interval, even after the log grows again.
+        if of.space.is_some() {
+            of.held = of.held.max(known.of.held);
+        }
+        if of.broker >= known.of.broker && (of.space.is_none() || of.held == known.of.held) {
+            return Ok(known.acknowledged.is_none().then_some(known.of));
+        }
+        of.broker = of.broker.min(known.of.broker);
     }
     ctx.tx.put(
         REGRESSION,
@@ -431,7 +484,8 @@ pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
             acknowledged: None,
         },
     )?;
-    Ok(true)
+    ctx.regression_change.set(Some(true));
+    Ok(Some(of))
 }
 /// The broker's record of `space` was read to its end after a loss. Whether that settles the loss:
 /// every position from where the record had ended up to this device's cursor has to hold what this
@@ -439,22 +493,31 @@ pub(crate) fn regressed(ctx: &Ctx<'_>, of: Regression) -> Result<bool> {
 /// meanwhile. As long as one position is open the space stays held: a record that is only as long
 /// as before can be another one. A space that stopped waits for nothing.
 pub(crate) fn recovered(ctx: &mut Ctx<'_>, space: SpaceId, again: &BTreeSet<Seq>) -> Result<bool> {
-    if let Some(end) = lost_from(ctx.tx, space)?
-        && !settled_since(ctx, space, end, again)?
-        && space::load(ctx.tx, space)?.state == SpaceState::Active
+    if let Some(loss) = ctx
+        .tx
+        .get::<Regressed>(REGRESSION, &regression_key(Some(space)))?
     {
-        return Ok(false);
+        let record = space::load(ctx.tx, space)?;
+        // A signed head can cover positions we never applied. Length alone
+        // cannot prove that replacements there are the missing messages.
+        if record.state == SpaceState::Active
+            && (loss.of.held > record.cursor.0
+                || !settled_since(ctx, &record, loss.of.broker, again)?)
+        {
+            return Ok(false);
+        }
     }
     caught_up(ctx, Some(space))?;
+    ctx.regression_change.set(Some(held(ctx.tx)?));
     Ok(true)
 }
 fn settled_since(
     ctx: &mut Ctx<'_>,
-    space: SpaceId,
+    record: &space::SpaceRecord,
     end: u64,
     again: &BTreeSet<Seq>,
 ) -> Result<bool> {
-    let record = space::load(ctx.tx, space)?;
+    let space = record.space;
     // What came before this device's stay is none of its record.
     let first = end.saturating_add(1).max(record.joined_at.0);
     let burns = crate::receive::burns_from(ctx.tx, space, Seq(first))?;
@@ -630,63 +693,60 @@ impl Endpoint {
         proposal: ProposalId,
         confirmation: Signed<CeremonyConfirmation>,
     ) -> Result<CeremonyLabel> {
-        let (label, held) = self
-            .run_changed(move |ctx| {
-                let pending = crate::ceremony::pending(ctx.tx, proposal)?
-                    .ok_or(SdkError::Outcome(Outcome::NotFound))?;
-                let shown = crate::ceremony::decision(&pending)?;
-                let (what, separation) = match &shown {
-                    TypedDecision::AcknowledgeContradiction(d) => (
-                        Some(Acknowledge::Contradiction(d.space)),
-                        separation(ctx, Some(d.space))?,
-                    ),
-                    TypedDecision::AcknowledgeEvidenceGap(d) => (
-                        Some(Acknowledge::EvidenceGap(d.space, d.request)),
-                        // What may have happened outside cannot be taken back, and an agent may sit
-                        // in the same shell. Without this only the requests in the gap wait.
-                        crate::Separation::Required,
-                    ),
-                    TypedDecision::AcknowledgeRegression(d) => (
-                        Some(Acknowledge::Regression(d.space)),
-                        separation(ctx, d.space)?,
-                    ),
-                    TypedDecision::Reinitialize(_) => (None, crate::Separation::Required),
-                    _ => return Err(Outcome::PolicyDenied.into()),
-                };
-                let label =
-                    crate::ceremony::complete_own(ctx, &pending, &confirmation, separation)?;
-                if let Some(what) = what
-                    && decision(ctx, what)? != shown
-                {
-                    return Err(Outcome::PolicyInputStale.into());
+        self.run_changed(move |ctx| {
+            let pending = crate::ceremony::pending(ctx.tx, proposal)?
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let shown = crate::ceremony::decision(&pending)?;
+            let (what, separation) = match &shown {
+                TypedDecision::AcknowledgeContradiction(d) => (
+                    Some(Acknowledge::Contradiction(d.space)),
+                    separation(ctx, Some(d.space))?,
+                ),
+                TypedDecision::AcknowledgeEvidenceGap(d) => (
+                    Some(Acknowledge::EvidenceGap(d.space, d.request)),
+                    // What may have happened outside cannot be taken back, and an agent may sit
+                    // in the same shell. Without this only the requests in the gap wait.
+                    crate::Separation::Required,
+                ),
+                TypedDecision::AcknowledgeRegression(d) => (
+                    Some(Acknowledge::Regression(d.space)),
+                    separation(ctx, d.space)?,
+                ),
+                TypedDecision::Reinitialize(_) => (None, crate::Separation::Required),
+                _ => return Err(Outcome::PolicyDenied.into()),
+            };
+            let label = crate::ceremony::complete_own(ctx, &pending, &confirmation, separation)?;
+            if let Some(what) = what
+                && decision(ctx, what)? != shown
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            match shown {
+                TypedDecision::AcknowledgeContradiction(d) => {
+                    ctx.tx
+                        .put(CONTRADICTION_SEEN, d.space.as_bytes(), &(d.digest, ctx.now))?;
                 }
-                match shown {
-                    TypedDecision::AcknowledgeContradiction(d) => {
-                        ctx.tx
-                            .put(CONTRADICTION_SEEN, d.space.as_bytes(), &(d.digest, ctx.now))?;
-                    }
-                    TypedDecision::AcknowledgeEvidenceGap(d) => {
-                        ctx.tx
-                            .put(GAP_SEEN, &gap_key(d.space, d.request), &ctx.now)?;
-                    }
-                    TypedDecision::AcknowledgeRegression(of) => ctx.tx.put(
-                        REGRESSION,
-                        &regression_key(of.space),
-                        &Regressed {
-                            of,
-                            acknowledged: Some(ctx.now),
-                        },
-                    )?,
-                    TypedDecision::Reinitialize(decision) => {
-                        crate::reinitialize::agree(ctx, decision, pending.expiry)?;
-                    }
-                    _ => return Err(Outcome::PolicyDenied.into()),
+                TypedDecision::AcknowledgeEvidenceGap(d) => {
+                    ctx.tx
+                        .put(GAP_SEEN, &gap_key(d.space, d.request), &ctx.now)?;
                 }
-                ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
-                Ok((label, held(ctx.tx)?))
-            })
-            .await?;
-        self.set_regressed(held);
-        Ok(label)
+                TypedDecision::AcknowledgeRegression(of) => ctx.tx.put(
+                    REGRESSION,
+                    &regression_key(of.space),
+                    &Regressed {
+                        of,
+                        acknowledged: Some(ctx.now),
+                    },
+                )?,
+                TypedDecision::Reinitialize(decision) => {
+                    crate::reinitialize::agree(ctx, decision, pending.expiry)?;
+                }
+                _ => return Err(Outcome::PolicyDenied.into()),
+            }
+            ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
+            ctx.regression_change.set(Some(held(ctx.tx)?));
+            Ok(label)
+        })
+        .await
     }
 }

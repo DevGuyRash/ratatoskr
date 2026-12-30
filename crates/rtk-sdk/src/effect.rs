@@ -54,9 +54,10 @@ use crate::request::RequestRecord;
 use crate::space;
 use crate::store::kind;
 
+pub(crate) mod replay;
 mod settlement;
+pub(crate) use settlement::EXTENSION_TARGET_CONTROL;
 pub use settlement::Shown;
-pub(crate) use settlement::{EXTENSION_TARGET_CONTROL, receive_extension_target};
 
 /// What the deployment declares about an external system (§10.2): only a system that keeps
 /// idempotency keys durably, offers lookup by key and retains keys longer than every retry
@@ -138,6 +139,8 @@ pub enum LookupAnswer {
     NotFound,
     /// A retained artifact expired or was erased, supported by the system's retention evidence.
     Burned,
+    /// A refused lookup says nothing about an earlier attempt.
+    Refused(Outcome),
     /// The lookup itself failed.
     Unknown,
 }
@@ -211,6 +214,10 @@ pub trait ExternalSystem: Send + Sync {
     /// Signed lookup prefix for a public extension result that the daemon must finish
     /// even after the invocation ends (§16.4). Other adapters own their own completion.
     fn extension_lookup(&self) -> Option<&str> {
+        None
+    }
+    /// Exact E2 input, authorizing request and prepaid sends including this one.
+    fn extension_replay(&self) -> Option<(&[u8], RequestId, u32)> {
         None
     }
     /// Whether what a call returns is for its caller alone, as what a credential reads is (§7.11
@@ -349,8 +356,8 @@ impl ExternalSystem for HttpSystem {
 /// How an effect ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EffectOutcome {
-    /// A completed effect recovered from the authenticated journal. Its original sealed
-    /// response/result may be unavailable after restoration; no external call is repeated.
+    /// An effect the authenticated journal shows as done, in a space where this endpoint can send
+    /// nothing, so its request has no result from here. No external call is repeated.
     Recovered {
         /// The authenticated original outcome, including its details sequence reference.
         record: Signed<OutcomeRecord>,
@@ -362,12 +369,21 @@ pub enum EffectOutcome {
         /// The sequenced result message.
         result: MessageRef,
     },
-    /// A definite failure, recorded; the request's failed result is sequenced.
-    FailedDefinite {
-        /// The external response.
-        response: ExternalResponse,
+    /// It happened, and nothing here says what it returned. That is neither an empty answer nor a
+    /// failure, and the request's result says so too.
+    DoneWithoutAnswer {
         /// The sequenced result message.
         result: MessageRef,
+    },
+    /// The last attempt was definitely refused, either live or in the authenticated journal.
+    FailedDefinite {
+        /// The external response, empty when only the journal record survived.
+        response: ExternalResponse,
+        /// The sequenced result, absent when recovery cannot post in this space.
+        result: Option<MessageRef>,
+        /// An earlier attempt may have acted (§10.2), so the effect as a whole did not certainly
+        /// fail. Any posted result says that its outcome is unknown.
+        earlier_open: bool,
     },
     /// The outcome cannot be determined: `outcome-unknown` (or `outcome-unknown: evidence-gap`),
     /// handed to the reconciler. The effect is never retried silently.
@@ -435,23 +451,45 @@ struct AttemptLog {
     /// The outcome record of the current attempt and whether its append was acknowledged.
     outcome: Option<Signed<OutcomeRecord>>,
     outcome_acked: bool,
-    /// The observed external response.
+    /// The observed external response: what the effect returned only where [`Self::answer`] says so.
     response: Option<ExternalResponse>,
+    /// `response` was shown for this effect by the outside system or its details, after a call
+    /// that may have left another one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    answer_shown: bool,
     /// The original extension contract survives a catalog replacement. Never send a
     /// past attempt's key to a new lookup service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extension: Option<settlement::ExtensionLookup>,
     /// The result message.
     result: Option<OutboxId>,
+    /// First attempt under this key, including an earlier holder's (§10.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_started: Option<Timestamp>,
     /// Possible and reported duplicates (§10.2 duplicate accounting).
     duplicates: u64,
     /// The evidence of earlier attempts is incomplete: never executed again until reconciled.
     evidence_gap: bool,
-    /// The reconciler's resolutions, in order.
+    /// Current resolutions for choosing the final decision about each attempt.
     resolutions: Vec<Signed<ReconciliationRecord>>,
 }
 
 impl AttemptLog {
+    /// What the effect returned. The adapter decided that by the statuses its operation declares
+    /// as completion, when it called or looked up. What an uncertain or refused call left behind,
+    /// a 503 or an undeclared 202, is no answer, whatever a person decides afterwards.
+    fn answer(&self) -> Option<&ExternalResponse> {
+        let done = self
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.statement.status == OutcomeStatus::Done);
+        self.response.as_ref().filter(|_| self.answer_shown || done)
+    }
+
+    fn show_answer(&mut self, response: Option<ExternalResponse>) {
+        self.answer_shown = response.is_some();
+        self.response = response;
+    }
     /// Whether the call of `attempt` provably never left this executor.
     fn never_left(&self, attempt: AttemptId) -> bool {
         self.not_sent == Some(attempt) || self.unsent.contains(&attempt)
@@ -538,6 +576,55 @@ fn disclosed_space(object: Option<&DisclosedObject>, carrier: SpaceId) -> SpaceI
     }
 }
 
+/// §10.3. Restore the round that determines the outside key. A decision
+/// changes the key of the *next* attempt. Only the signed epoch orders
+/// these decisions across devices, never the recorder's clock or the ID.
+fn attempt_round(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    machine: &mut EffectMachine,
+    for_attempt: Option<AttemptId>,
+) -> Result<u64> {
+    // A decision can arrive both with its receipt and on a later replay,
+    // after the signer lost authority. It advanced the key exactly once.
+    let prefix = log_key(space, request);
+    let mut records = ctx
+        .tx
+        .scan::<Signed<ReconciliationRecord>>(kind::RECONCILIATION, &prefix)?;
+    records.extend(
+        ctx.tx
+            .scan::<Signed<ReconciliationRecord>>(FORMER_DECISION, &prefix)?,
+    );
+    let mut epochs = Vec::new();
+    for (_, record) in records {
+        if record.statement.resolution != Resolution::ConfirmedNotDone {
+            continue;
+        }
+        let device = record.statement.reconciler;
+        let key = crate::evidence::historical_signer(ctx, device, &record)?;
+        epochs.push(EpochResolution {
+            record,
+            binding: SignerBinding { device, key },
+            decision: ReconcilerDecision::Authorized,
+        });
+    }
+    epochs.sort_by_key(|entry| entry.record.statement.next_attempt_epoch);
+    epochs.dedup_by(|a, b| a.record == b.record);
+    if let Some(attempt) = for_attempt
+        && let Some(index) = epochs
+            .iter()
+            .position(|entry| entry.record.statement.attempt_id == attempt)
+    {
+        // Validate even the decisions after this attempt, but recover it
+        // with only the decisions that preceded it.
+        machine.clone().restore_epochs(&epochs)?;
+        epochs.truncate(index);
+    }
+    machine.restore_epochs(&epochs)?;
+    Ok(machine.attempt_epoch())
+}
+
 /// SDK-owned adapters verify the durable call state as well as the argument commitment;
 /// calling their public trait method directly cannot manufacture a journaled authorization.
 pub(crate) fn verify_local_permit(
@@ -582,12 +669,9 @@ pub(crate) fn verify_local_permit(
         return Err(Outcome::Fenced.into());
     }
     let secret = crate::request::effect_key(ctx.tx, permit.space, permit.request)?;
-    let epoch = log
-        .resolutions
-        .iter()
-        .filter(|r| r.statement.resolution == Resolution::ConfirmedNotDone)
-        .count() as u64;
-    if rtk_crypto::ext_key(&secret, &permit.effect, epoch) != permit.ext_key.0
+    let mut machine = EffectMachine::new(permit.effect, permit.request, classify_operation(None)?)?;
+    attempt_round(ctx, permit.space, permit.request, &mut machine, None)?;
+    if machine.external_key(&secret) != permit.ext_key
         || rtk_crypto::args_commitment(&secret, op, args, target, &permit.effect)?
             != record.statement.args_commitment.0
     {
@@ -730,6 +814,10 @@ fn persist_log(ctx: &Ctx<'_>, log: &mut AttemptLog) -> Result<()> {
     if tx.exists(RECONCILE_PENDING, &key)? {
         tx.delete(RECONCILE_PENDING, &key)?;
     }
+    if log.extension.is_some() {
+        replay::changed(ctx.tx, log.space, log.request);
+    }
+    replay::reserve(ctx, log)?;
     tx.put(kind::ATTEMPT, &key, log)?;
     if log.record_acked
         && let Some(record) = &log.record
@@ -965,8 +1053,10 @@ impl EffectRunner {
                         outcome: None,
                         outcome_acked: false,
                         response: None,
+                        answer_shown: false,
                         extension: None,
                         result: None,
+                        key_started: None,
                         duplicates: 0,
                         evidence_gap: false,
                         resolutions: Vec::new(),
@@ -1166,25 +1256,48 @@ impl EffectRunner {
             .await
     }
 
-    /// A machine for this effect with every committed reconciliation's epoch replayed.
+    /// Whether the journal shows that an attempt before the current one acted, though a person had
+    /// closed it as not done. A refusal of the current one is then no failure of the effect.
+    async fn acted_before(&self, log: &AttemptLog) -> Result<bool> {
+        let (space, effect) = (log.space, log.effect);
+        let current = log.record.as_ref().map(|r| r.statement.attempt_id);
+        self.endpoint
+            .run(move |ctx| {
+                for (_, record) in ctx
+                    .tx
+                    .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?
+                {
+                    let attempt = record.statement.attempt_id;
+                    let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+                        crate::evidence::OUTCOME,
+                        &crate::evidence::outcome_key(space, attempt),
+                    )?;
+                    if current != Some(attempt)
+                        && outcome.is_some_and(|o| o.statement.status == OutcomeStatus::Done)
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+    }
+
+    /// Recover a particular attempt, or replay all rounds for a new one.
     async fn machine(
         &self,
         log: &AttemptLog,
         classification: rtk_delivery::EffectClassification,
+        for_attempt: Option<AttemptId>,
     ) -> Result<EffectMachine> {
-        let mut machine = EffectMachine::new(log.effect, log.request, classification)?;
-        let mut epochs = Vec::new();
-        for record in &log.resolutions {
-            if record.statement.resolution == Resolution::ConfirmedNotDone {
-                epochs.push(EpochResolution {
-                    record: record.clone(),
-                    binding: self.binding(record.statement.reconciler, record).await?,
-                    decision: ReconcilerDecision::Authorized,
-                });
-            }
-        }
-        machine.restore_epochs(&epochs)?;
-        Ok(machine)
+        let (space, request, effect) = (log.space, log.request, log.effect);
+        self.endpoint
+            .run(move |ctx| {
+                let mut machine = EffectMachine::new(effect, request, classification)?;
+                attempt_round(ctx, space, request, &mut machine, for_attempt)?;
+                Ok(machine)
+            })
+            .await
     }
 
     /// Run the effect of a held, claimed request, or resume it after a crash: the local attempt
@@ -1201,7 +1314,18 @@ impl EffectRunner {
         // state off each caller's poll stack instead of requiring a larger runtime stack.
         // Retention has its own explicit/daemon owner. Cleanup failure after an acknowledged
         // external call must not replace that effect's durable outcome with an unrelated error.
-        Box::pin(self.execute(client, space, request, system)).await
+        Box::pin(self.execute(client, space, request, system, None)).await
+    }
+
+    /// Continue only the question just looked up, never a later decision or
+    /// another invocation. Keep the lock through the new journal reservation.
+    pub async fn resume_extension<S: ExternalSystem>(
+        &self,
+        client: &BrokerClient,
+        asked: &EffectPermit,
+        system: &S,
+    ) -> Result<EffectOutcome> {
+        Box::pin(self.execute(client, asked.space, asked.request, system, Some(asked))).await
     }
 
     async fn execute<S: ExternalSystem>(
@@ -1210,10 +1334,29 @@ impl EffectRunner {
         space: SpaceId,
         request: RequestId,
         system: &S,
+        resume: Option<&EffectPermit>,
     ) -> Result<EffectOutcome> {
         let _guard = self.lock(space, request).await;
         if self.endpoint.retired_destination(space).await?.is_some() {
             return Err(Outcome::Fenced.into());
+        }
+        if let Some(asked) = resume {
+            let Some((current, settlement::Question::Open)) =
+                self.question(client, space, request).await?
+            else {
+                return Err(Outcome::Fenced.into());
+            };
+            let Some((_, source, sends)) = system.extension_replay() else {
+                return Err(Outcome::PolicyDenied.into());
+            };
+            let saved = self.saved_input(&self.log(space, request).await?).await?;
+            if current.attempt != asked.attempt
+                || current.ext_key != asked.ext_key
+                || sends == 0
+                || !saved.is_some_and(|r| r.source == source && r.remaining == sends)
+            {
+                return Err(Outcome::Fenced.into());
+            }
         }
         if self.endpoint.broker_regressed()
             || self
@@ -1227,21 +1370,68 @@ impl EffectRunner {
         if held.history_only {
             return Err(SdkError::Outcome(Outcome::BundleStale));
         }
+        // Bind this execution plan to the log revision observed before
+        // consulting the adapter, which can block while another runner commits.
         let mut log = self.log(space, request).await?;
-        let complete = self
-            .endpoint
-            .run({
-                let log = log.clone();
-                move |ctx| covered(ctx, &log)
-            })
-            .await?;
+        let classification = self.classification(&held.op, system.declaration()).await?;
+        if !matches!(classification.class(), EffectClass::E2 | EffectClass::E3) {
+            return Err(SdkError::Outcome(Outcome::PolicyDenied));
+        }
+        // A replacement needs both the independent journal and the
+        // primary's restore decision before acting on a recovered outcome.
+        // Keep the replay through covered: the next replay clears its proof.
+        let first_holder = log.claim_generation == Generation(1);
+        let replay = if first_holder {
+            None
+        } else {
+            client.whole_evidence(space, request).await
+        };
+        let marked = self.marked(space, request).await?;
+        if marked && classification.class() != EffectClass::E2 {
+            return Ok(EffectOutcome::unknown(true));
+        }
+        // A signed gap permits only the lookup path, even on the first
+        // holder with its own copy of an outcome or an unsent attempt.
+        let synchronized = (first_holder || replay.is_some()) && !marked;
+        if !synchronized {
+            log.evidence_gap = true;
+        }
+        let complete = synchronized
+            && self
+                .endpoint
+                .run({
+                    let log = log.clone();
+                    move |ctx| covered(ctx, &log)
+                })
+                .await?;
+        drop(replay);
         if complete {
             log.evidence_gap = false;
-            for record in self.attempt_copies(log.effect, true).await? {
+            let mut records = self.attempt_copies(log.effect, true).await?;
+            if records.len() > 1 {
+                // A third holder may have no local log at all. Count earlier
+                // attempts before deciding whether to look up, finish or retry.
+                (log, records) = self
+                    .endpoint
+                    .run(move |ctx| {
+                        inherit_attempt_history(ctx, &mut log, &records)?;
+                        Ok((log, records))
+                    })
+                    .await?;
+            }
+            for record in records {
                 let attempt = record.statement.attempt_id;
+                let own = log.record.clone();
                 let outcome: Option<Signed<OutcomeRecord>> = self
                     .endpoint
-                    .run(move |ctx| verified_outcome(ctx, space, attempt))
+                    .run(move |ctx| {
+                        // Only how the latest attempt ended says how the effect did. An earlier one
+                        // may have been closed and deliberately followed by another (§10.2).
+                        if !is_latest(ctx, space, request, attempt, own.as_ref())? {
+                            return Ok(None);
+                        }
+                        verified_outcome(ctx, space, attempt)
+                    })
                     .await?;
                 if let Some(outcome) = outcome {
                     if outcome.statement.effect_id != log.effect
@@ -1251,17 +1441,34 @@ impl EffectRunner {
                         return Err(Outcome::PolicyDenied.into());
                     }
                     if outcome.statement.status != OutcomeStatus::Unknown {
+                        if log.outcome.as_ref() != Some(&outcome) {
+                            log.response = None;
+                        }
                         log.record = Some(record);
                         log.record_acked = true;
                         log.outcome = Some(outcome.clone());
                         log.outcome_acked = true;
-                        self.save(&mut log).await?;
                         let operational = self
                             .endpoint
                             .run(move |ctx| Ok(space::load(ctx.tx, space)?.is_operational()))
                             .await?;
+                        if !operational
+                            && outcome.statement.status == OutcomeStatus::FailedDefinite
+                            && self.acted_before(&log).await?
+                        {
+                            log.duplicates = log.duplicates.max(1);
+                        }
+                        self.save(&mut log).await?;
                         if !operational {
-                            return Ok(EffectOutcome::Recovered { record: outcome });
+                            return Ok(match outcome.statement.status {
+                                OutcomeStatus::Done => EffectOutcome::Recovered { record: outcome },
+                                OutcomeStatus::FailedDefinite => EffectOutcome::FailedDefinite {
+                                    response: log.response.unwrap_or_else(ExternalResponse::none),
+                                    result: None,
+                                    earlier_open: log.duplicates > 0,
+                                },
+                                OutcomeStatus::Unknown => EffectOutcome::unknown(false),
+                            });
                         }
                         break;
                     }
@@ -1269,31 +1476,52 @@ impl EffectRunner {
             }
         }
         self.adopt_resolutions(&mut log).await?;
-        let classification = self.classification(&held.op, system.declaration()).await?;
-        if !matches!(classification.class(), EffectClass::E2 | EffectClass::E3) {
-            return Err(SdkError::Outcome(Outcome::PolicyDenied));
-        }
-        let mut machine = self.machine(&log, classification).await?;
         let effect_key = self.effect_key(space, request).await?;
-        // A replacement knows the signed lookup service but cannot reconstruct
-        // the guest's URL. Bind it by a keyed identifier, never publish the URL.
-        let extension = system
-            .extension_lookup()
-            .map(|prefix| -> Result<_> {
-                let target = rtk_crypto::args_commitment(
+        // Bind the exact guest input and its prepaid allowance, including for
+        // re-invocations. A replacement cannot substitute a different body.
+        let extension = if let Some(prefix) = system.extension_lookup() {
+            let replay = system.extension_replay();
+            let destination = match replay {
+                Some((input, ..)) => rtk_crypto::args_commitment(
+                    &effect_key,
+                    "extension.replay",
+                    input,
+                    system.target(),
+                    &log.effect,
+                )?,
+                None => rtk_crypto::args_commitment(
                     &effect_key,
                     "extension.target",
                     &(),
                     system.target(),
                     &log.effect,
-                )?;
-                Ok(settlement::ExtensionLookup::new(
-                    prefix,
-                    system.declaration().external_retention,
-                    target,
-                ))
-            })
-            .transpose()?;
+                )?,
+            };
+            let mut contract = settlement::ExtensionLookup::new(
+                prefix,
+                system.declaration().external_retention,
+                destination,
+            );
+            if let Some((input, source, sends)) = replay {
+                let nonce = self
+                    .endpoint
+                    .run(|ctx| Ok(rtk_crypto::AeadNonce::random(ctx.rng)))
+                    .await?;
+                contract.replay = Some(settlement::Replay {
+                    nonce: nonce.0,
+                    source,
+                    remaining: sends,
+                    ciphertext: settlement::replay_key(&effect_key, log.effect)?.seal(
+                        &nonce,
+                        &destination,
+                        input,
+                    )?,
+                });
+            }
+            Some(contract)
+        } else {
+            None
+        };
         let target = extension
             .as_ref()
             .map_or_else(|| system.target().to_owned(), |contract| contract.target());
@@ -1361,6 +1589,21 @@ impl EffectRunner {
             }
         }
 
+        // Select the round after taking over the latest attempt. A former
+        // decision advances the next round but does not settle this one.
+        let decision = deciding(&log).cloned();
+        let recovering = log
+            .record
+            .as_ref()
+            .map(|r| r.statement.attempt_id)
+            .filter(|id| marked || (decision.is_none() && log.not_sent != Some(*id)));
+        let mut machine = self.machine(&log, classification, recovering).await?;
+        if classification.class() == EffectClass::E2
+            && decision.is_none()
+            && let Some(first) = log.key_started
+        {
+            machine.limit_key_window(first);
+        }
         let mut run = Run {
             runner: self,
             client,
@@ -1375,10 +1618,9 @@ impl EffectRunner {
 
         let step = async {
             // A reconciler's resolution decides first.
-            if let Some(resolution) = deciding(&log).cloned() {
+            if !marked && let Some(resolution) = decision {
                 match resolution.statement.resolution {
                     Resolution::ConfirmedDone => {
-                        log.response.get_or_insert_with(ExternalResponse::none);
                         return run.finish(log, ResultStatus::Completed).await;
                     }
                     Resolution::Abandoned => {
@@ -1390,12 +1632,17 @@ impl EffectRunner {
                             .as_ref()
                             .is_some_and(|c| c.shown == Some(Resolution::ConfirmedNotDone)) =>
                     {
+                        // A final negative covers the entire key, including earlier sends.
+                        log.duplicates = 0;
                         return run.finish(log, ResultStatus::Failed(Outcome::Failed)).await;
                     }
                     Resolution::ConfirmedNotDone => {
                         // One deliberate re-run under the next attempt epoch (§10.2): the resolved
                         // attempt and its evidence gap are settled by the reconciler's record.
                         log.record = None;
+                        log.key_started = None;
+                        log.duplicates = 0;
+                        log.response = None;
                         log.disclosure = None;
                         log.approvals.clear();
                         log.record_acked = false;
@@ -1411,7 +1658,7 @@ impl EffectRunner {
             }
 
             // A recorded outcome: finish its append, then act on it.
-            if let Some(outcome) = log.outcome.clone() {
+            if !marked && let Some(outcome) = log.outcome.clone() {
                 self.ensure_outcome(client, &mut log, &outcome).await?;
                 return match outcome.statement.status {
                     OutcomeStatus::Done => run.finish(log, ResultStatus::Completed).await,
@@ -1424,11 +1671,11 @@ impl EffectRunner {
 
             if let Some(record) = log.record.clone() {
                 // An attempt whose append was not acknowledged: resend the same event.
-                if !log.record_acked {
+                if !marked && !log.record_acked {
                     return run.journal_and_call(log, machine).await;
                 }
                 // The call provably never left: a new attempt under the same key is not ambiguous.
-                if log.not_sent == Some(record.statement.attempt_id) {
+                if !marked && log.not_sent == Some(record.statement.attempt_id) {
                     return run.attempt(log, machine).await;
                 }
                 // Journaled with no outcome: the machine decides (§10.3 recovery).
@@ -1467,8 +1714,26 @@ impl EffectRunner {
                 copies.retain(|record| record.statement.args_commitment.0 == expected);
             }
             if !copies.is_empty() {
+                let copies = self
+                    .endpoint
+                    .run(move |ctx| {
+                        Ok(ordered_attempts(ctx, space, request, &copies)?
+                            .into_iter()
+                            .cloned()
+                            .collect::<Vec<_>>())
+                    })
+                    .await?;
                 let args = self.args(space, request).await?;
                 let mut action = RecoveryAction::Reconcile;
+                // With no local attempt the ordered copies supply the one
+                // whose recovery action we will use.
+                if machine.attempt_epoch() > 0
+                    && let Some(latest) = copies.last()
+                {
+                    machine = self
+                        .machine(&log, classification, Some(latest.statement.attempt_id))
+                        .await?;
+                }
                 for record in &copies {
                     let signer = self.binding(record.statement.executor, record).await?;
                     // Only the authenticated complete replay can establish completeness.
@@ -1528,6 +1793,85 @@ impl EffectRunner {
         Ok(outcome)
     }
 
+    async fn marked(&self, space: SpaceId, request: RequestId) -> Result<bool> {
+        self.endpoint
+            .run(move |ctx| Ok(crate::evidence::marked(ctx, space)?.contains(&request)))
+            .await
+    }
+
+    /// Seal the outcome details as a sequenced space message; its sequence is the record's
+    /// reference.
+    async fn seal_details(
+        &self,
+        client: &BrokerClient,
+        audience: Option<&RequestRecord>,
+        log: &AttemptLog,
+        attempt_id: AttemptId,
+        response: &ExternalResponse,
+    ) -> Result<Seq> {
+        let mut compose = Compose::new(
+            log.space,
+            log.thread,
+            Payload::Control(ControlPayload::OutcomeDetails {
+                attempt_id,
+                details: rtk_codec::to_vec(response)?,
+            }),
+        );
+        // Where the call was private there is no answer in it, and everybody reads how it ended.
+        if let Some(request) = audience {
+            compose.audience = request.audience();
+        }
+        let id = self.endpoint.send(compose).await?;
+        client.wait_accepted(id, WAIT).await
+    }
+
+    /// PB4 is shared by the call and a later positive E2 lookup (§19 step 4).
+    async fn persist_outcome(
+        &self,
+        client: &BrokerClient,
+        held: &RequestRecord,
+        log: &mut AttemptLog,
+        machine: &mut EffectMachine,
+        outcome: OutcomeRecord,
+        response: ExternalResponse,
+    ) -> Result<AttemptState> {
+        let signed = Signed::sign(outcome, self.endpoint.keys().signing())?;
+        let checks = self.checks(held, log).await?;
+        let event = machine.record_outcome(
+            signed.clone(),
+            &self.binding_of_self(),
+            &checks,
+            self.endpoint.now(),
+        )?;
+        log.outcome = Some(signed);
+        log.outcome_acked = false;
+        log.response = Some(response);
+        log.answer_shown = false;
+        self.save(log).await?;
+        let dedup = event.dedup_key()?;
+        let (journaled, _) = self.append(client, log.space, event).await?;
+        let state = machine.journal_result(dedup, journaled)?;
+        log.outcome_acked = true;
+        self.save(log).await?;
+        rtk_env::failpoint!("executor.pb4")?;
+        if state == AttemptState::Done
+            && log.evidence_gap
+            && self.marked(log.space, log.request).await?
+        {
+            // No result until a new signed snapshot confirms that the broker
+            // applied this lookup and retired the restore mark.
+            if !client.evidence_is_whole(log.space, log.request).await {
+                return Err(Outcome::OutcomeUnknown {
+                    reason: Some(UnknownReason::EvidenceGap),
+                }
+                .into());
+            }
+            log.evidence_gap = false;
+            self.save(log).await?;
+        }
+        Ok(state)
+    }
+
     /// Resume the exact signed PB4 append before publishing its result.
     async fn ensure_outcome(
         &self,
@@ -1583,7 +1927,8 @@ impl EffectRunner {
             }
         }
         if changed {
-            log.resolutions.sort_by_key(|r| r.statement.time);
+            log.resolutions
+                .sort_by_key(|r| r.statement.next_attempt_epoch.unwrap_or(u64::MAX));
             self.save(log).await?;
         }
         Ok(())
@@ -1624,9 +1969,7 @@ impl EffectRunner {
                     // Authenticated journal records supersede non-authoritative copies.
                     all.insert(key, copy);
                 }
-                let mut verified: Vec<_> = all.into_values().collect();
-                verified.sort_by_key(|record| record.statement.time);
-                Ok(verified)
+                Ok(all.into_values().collect())
             })
             .await
     }
@@ -1933,11 +2276,8 @@ impl EffectRunner {
                         crate::evidence::OUTCOME,
                         &crate::evidence::outcome_key(space, attempt.statement.attempt_id),
                     )? {
-                        // The outcome is this endpoint's own record, keyed by the attempt it ends
-                        // and verified when it was stored.
                         if record.statement.request_id != request
-                            || record.statement.effect_id != attempt.statement.effect_id
-                            || record.statement.executor != attempt.statement.executor
+                            || !record.statement.matches_attempt(&attempt.statement)
                         {
                             return Err(crate::store::corrupt("outcome record"));
                         }
@@ -2003,8 +2343,9 @@ impl EffectRunner {
         if self.endpoint.inner.registry.resolve(&held.op).effect_class == EffectClass::E1 {
             return Err(SdkError::Outcome(Outcome::CapabilityAbsent));
         }
-        let whole = client.evidence_is_whole(space, request).await;
         let _guard = self.lock(space, request).await;
+        let replay = client.whole_evidence(space, request).await;
+        let whole = replay.is_some();
         let attempt = self.latest_attempt(space, request).await?;
         self.endpoint
             .run_changed({
@@ -2048,6 +2389,7 @@ impl EffectRunner {
                 }
             })
             .await??;
+        drop(replay);
         self.settle(client, space, request, attempt, resolution, note, None)
             .await
     }
@@ -2173,35 +2515,30 @@ impl EffectRunner {
             .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
             .await?;
         let attempt_id = attempt.unwrap_or(NO_ATTEMPT);
-        let previous: Vec<Signed<ReconciliationRecord>> = self
+        // The machine checks the record against the effect it resolves.
+        let descriptor = self.endpoint.inner.registry.resolve(&held.op);
+        let settings = self.endpoint.operational_defaults().await?;
+        let classification = classify_operation(Some(EffectDeclaration {
+            class: Some(descriptor.effect_class),
+            stance: descriptor.e3_stance,
+            duplicate_tolerant: descriptor.e3_stance == E3Stance::AtLeastOnce,
+            internal_transaction_dedup_fence: false,
+            synchronous_durability: false,
+            durable_external_keys: false,
+            external_lookup: false,
+            external_retention: DurationMs::ZERO,
+            retry_horizon: settings.retry_horizon,
+            redrive_horizon: settings.redrive_window,
+            clock_skew: settings.signature_freshness,
+        }))?;
+        let (mut machine, epoch) = self
             .endpoint
             .run(move |ctx| {
-                ctx.tx
-                    .scan::<Signed<ReconciliationRecord>>(
-                        kind::RECONCILIATION,
-                        &log_key(space, request),
-                    )?
-                    .into_iter()
-                    .map(|(_, record)| {
-                        record
-                            .verify(
-                                &crate::receive::verdict(crate::evidence::historical_signer(
-                                    ctx,
-                                    record.statement.reconciler,
-                                    &record,
-                                ))?
-                                .map_err(|_| crate::store::corrupt("reconciliation signer"))?,
-                            )
-                            .map_err(|_| crate::store::corrupt("reconciliation record"))?;
-                        Ok(record)
-                    })
-                    .collect::<Result<Vec<_>>>()
+                let mut machine = EffectMachine::new(effect, request, classification)?;
+                let epoch = attempt_round(ctx, space, request, &mut machine, None)?;
+                Ok((machine, epoch))
             })
             .await?;
-        let epoch = previous
-            .iter()
-            .filter(|r| r.statement.resolution == Resolution::ConfirmedNotDone)
-            .count() as u64;
         let now = self.endpoint.now();
         let decided = ceremony
             .as_ref()
@@ -2220,37 +2557,6 @@ impl EffectRunner {
             },
             self.endpoint.keys().signing(),
         )?;
-        // The machine checks the record against the effect it resolves.
-        let descriptor = self.endpoint.inner.registry.resolve(&held.op);
-        let settings = self.endpoint.operational_defaults().await?;
-        let classification = classify_operation(Some(EffectDeclaration {
-            class: Some(descriptor.effect_class),
-            stance: descriptor.e3_stance,
-            duplicate_tolerant: descriptor.e3_stance == E3Stance::AtLeastOnce,
-            internal_transaction_dedup_fence: false,
-            synchronous_durability: false,
-            durable_external_keys: false,
-            external_lookup: false,
-            external_retention: DurationMs::ZERO,
-            retry_horizon: settings.retry_horizon,
-            redrive_horizon: settings.redrive_window,
-            clock_skew: settings.signature_freshness,
-        }))?;
-        let mut machine = EffectMachine::new(effect, request, classification)?;
-        let mut epochs = Vec::new();
-        for previous in previous
-            .iter()
-            .filter(|r| r.statement.resolution == Resolution::ConfirmedNotDone)
-        {
-            epochs.push(EpochResolution {
-                record: previous.clone(),
-                binding: self
-                    .binding(previous.statement.reconciler, previous)
-                    .await?,
-                decision: ReconcilerDecision::Authorized,
-            });
-        }
-        machine.restore_epochs(&epochs)?;
         let key = match self.effect_key(space, request).await {
             Ok(key) => key,
             // A burn took the request's content and with it the key of a further call, which a
@@ -2319,6 +2625,15 @@ fn latest_of<'a>(
     request: RequestId,
     records: impl IntoIterator<Item = &'a Signed<AttemptRecord>>,
 ) -> Result<Option<&'a Signed<AttemptRecord>>> {
+    Ok(ordered_attempts(ctx, space, request, records)?.pop())
+}
+
+fn ordered_attempts<'a>(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    records: impl IntoIterator<Item = &'a Signed<AttemptRecord>>,
+) -> Result<Vec<&'a Signed<AttemptRecord>>> {
     let settled: BTreeSet<AttemptId> = resolutions(ctx, space, request)?
         .iter()
         .map(|resolution| resolution.attempt_id)
@@ -2340,7 +2655,7 @@ fn latest_of<'a>(
         ordered.push((order, record));
     }
     ordered.sort_by_key(|(order, _)| *order);
-    Ok(ordered.pop().map(|(_, record)| record))
+    Ok(ordered.into_iter().map(|(_, record)| record).collect())
 }
 
 fn holds_reconcile(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
@@ -2432,19 +2747,31 @@ fn inconclusive_replay(
     {
         return Ok(true);
     }
-    contradicts(ctx, space, request, attempt)
+    contradicts(ctx, space, request, attempt, None)
 }
 
+/// Whether deciding about `attempt` goes against what is on record here. Where the decision is
+/// known, `resolution` says it: one that says the same as the answer this device holds confirms it.
 fn contradicts(
     ctx: &Ctx<'_>,
     space: SpaceId,
     request: RequestId,
     attempt: AttemptId,
+    resolution: Option<Resolution>,
 ) -> Result<bool> {
     let definite =
         |outcome: &Signed<OutcomeRecord>| outcome.statement.status != OutcomeStatus::Unknown;
+    let confirmed = |outcome: &Signed<OutcomeRecord>| {
+        resolution.is_some()
+            && outcome.statement.attempt_id == attempt
+            && crate::evidence::outcome_decision(outcome.statement.status) == resolution
+    };
     if let Some(log) = read_log(ctx, &log_key(space, request))?
-        && (log.evidence_gap || log.outcome.as_ref().is_some_and(definite))
+        && (log.evidence_gap
+            || log
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| definite(outcome) && !confirmed(outcome)))
     {
         return Ok(true);
     }
@@ -2479,9 +2806,9 @@ fn decisions(
     let mut decided = resolutions(ctx, space, request)?;
     decided.extend(
         ctx.tx
-            .scan::<ReconciliationRecord>(FORMER_DECISION, &log_key(space, request))?
+            .scan::<Signed<ReconciliationRecord>>(FORMER_DECISION, &log_key(space, request))?
             .into_iter()
-            .map(|(_, record)| record),
+            .map(|(_, record)| record.statement),
     );
     Ok(decided)
 }
@@ -2495,10 +2822,11 @@ pub(crate) fn record_former_decision(
     space: SpaceId,
     record: &Signed<ReconciliationRecord>,
 ) -> Result<()> {
-    let record = &record.statement;
-    let mut key = log_key(space, record.request_id);
-    key.extend_from_slice(record.attempt_id.as_bytes());
-    key.extend_from_slice(&record.time.as_millis().to_be_bytes());
+    let decision = &record.statement;
+    let mut key = log_key(space, decision.request_id);
+    key.extend_from_slice(decision.attempt_id.as_bytes());
+    key.extend_from_slice(&decision.time.as_millis().to_be_bytes());
+    replay::changed(ctx.tx, space, decision.request_id);
     ctx.tx.put(FORMER_DECISION, &key, record)
 }
 
@@ -2592,7 +2920,13 @@ pub(crate) fn apply_reconciliation(
             .as_ref()
             != Some(record)
         && (decision.attempt_id == NO_ATTEMPT
-            || contradicts(ctx, space, decision.request_id, decision.attempt_id)?)
+            || contradicts(
+                ctx,
+                space,
+                decision.request_id,
+                decision.attempt_id,
+                Some(decision.resolution),
+            )?)
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -2602,6 +2936,7 @@ pub(crate) fn apply_reconciliation(
         record.statement.request_id,
         record.statement.resolution,
     )?;
+    replay::changed(ctx.tx, space, decision.request_id);
     ctx.tx.put(kind::RECONCILIATION, &storage, record)?;
     crate::label_state::record_event(ctx, space, &EvidenceEvent::Reconciliation(record.clone()))
 }
@@ -2641,6 +2976,7 @@ pub(crate) fn receive_attempt_copy(
     let principal = crate::facts::principal_of(ctx.tx, sender)?
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     crate::facts::sent(ctx, principal, sender, attempt)?;
+    replay::changed(ctx.tx, space, record.request_id);
     record_attempt(ctx, kind::ATTEMPT_COPY, attempt)?;
     if let Some(id) = record.disclosure_ref {
         let storage = [space.as_bytes().as_slice(), id.as_bytes()].concat();
@@ -2666,11 +3002,15 @@ fn deciding(log: &AttemptLog) -> Option<&Signed<ReconciliationRecord>> {
     let last_of = |attempt: AttemptId| {
         log.resolutions
             .iter()
-            .rfind(|resolution| resolution.statement.attempt_id == attempt)
+            .filter(|resolution| resolution.statement.attempt_id == attempt)
+            .max_by_key(|resolution| resolution.statement.time)
     };
     let own = match current {
         Some(attempt) => last_of(attempt),
-        None => log.resolutions.last(),
+        None => log
+            .resolutions
+            .last()
+            .and_then(|r| last_of(r.statement.attempt_id)),
     };
     // What this log itself saw happen needs nobody's word.
     let known = log
@@ -2711,8 +3051,24 @@ fn covered(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<bool> {
     Ok(true)
 }
 
-/// Let `log` go on from the latest attempt of its effect if that is another one than its own, and
-/// this log has no outcome. A resolution that names it then decides. Without one nothing here says
+/// Whether the journal, and `own`, which it may not have yet, hold no later attempt of the effect.
+fn is_latest(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    attempt: AttemptId,
+    own: Option<&Signed<AttemptRecord>>,
+) -> Result<bool> {
+    let effect = crate::outbound::effect_id(ctx.tx, space, request)?;
+    let journaled = ctx
+        .tx
+        .scan::<Signed<AttemptRecord>>(crate::evidence::ATTEMPT, effect.as_bytes())?;
+    let known = journaled.iter().map(|(_, record)| record).chain(own);
+    Ok(latest_of(ctx, space, request, known)?.is_some_and(|r| r.statement.attempt_id == attempt))
+}
+
+/// Let `log` go on from the latest attempt of its effect if that is another one than its own. Where
+/// this log has an outcome, only the journal can show that there is a later one. A resolution that names it then decides. Without one nothing here says
 /// whether its call was made, so it is treated as after a crash behind the call (§10.3). Whether it
 /// did.
 fn take_over_latest(
@@ -2726,10 +3082,13 @@ fn take_over_latest(
         .is_some_and(|outcome| outcome.statement.status != OutcomeStatus::Unknown);
     let own = log.record.clone();
     let latest = latest_of(ctx, log.space, log.request, known.iter().chain(&own))?.cloned();
-    let Some(latest) = latest.filter(|_| !ended) else {
+    let Some(latest) = latest else {
         return Ok(false);
     };
     let attempt = latest.statement.attempt_id;
+    if ended && attempt_position(ctx, log.space, attempt)?.is_none() {
+        return Ok(false);
+    }
     if own.is_some_and(|own| own.statement.attempt_id == attempt) {
         return Ok(false);
     }
@@ -2737,6 +3096,113 @@ fn take_over_latest(
     log.approvals.clear();
     journaled_elsewhere(ctx, log, latest)?;
     Ok(true)
+}
+
+fn attempt_position(ctx: &Ctx<'_>, space: SpaceId, attempt: AttemptId) -> Result<Option<Seq>> {
+    ctx.tx.get(
+        "attempt-position",
+        &crate::evidence::outcome_key(space, attempt),
+    )
+}
+
+fn last_closed_position(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Seq>> {
+    let mut last_closed = None;
+    for resolution in decisions(ctx, space, request)? {
+        if resolution.resolution == Resolution::ConfirmedNotDone {
+            last_closed = last_closed.max(attempt_position(ctx, space, resolution.attempt_id)?);
+        }
+    }
+    Ok(last_closed)
+}
+
+impl EffectRunner {
+    async fn within_retention(
+        &self,
+        space: SpaceId,
+        request: RequestId,
+        effect: EffectId,
+        retention: DurationMs,
+        required: Option<AttemptId>,
+    ) -> Result<bool> {
+        let records = self.attempt_copies(effect, true).await?;
+        self.endpoint
+            .run(move |ctx| {
+                let closed = last_closed_position(ctx, space, request)?;
+                let mut present = required.is_none();
+                for record in records {
+                    let a = record.statement;
+                    if let Some(position) = attempt_position(ctx, space, a.attempt_id)?
+                        && Some(position) <= closed
+                    {
+                        continue;
+                    }
+                    if ctx.now < a.time || ctx.now.saturating_since(a.time) >= retention {
+                        return Ok(false);
+                    }
+                    present |= required == Some(a.attempt_id);
+                }
+                Ok(present)
+            })
+            .await
+    }
+}
+
+/// §10.4 and §21.3. Another executor cannot tell which journaled
+/// permits were unused. Within one key epoch, every attempt after the
+/// first may have duplicated an earlier send. Keep a local count while
+/// the latest attempt is our own, journaled or only reserved (we know our
+/// unused permits), but never one below what others sent before it.
+fn inherit_attempt_history(
+    ctx: &Ctx<'_>,
+    log: &mut AttemptLog,
+    records: &[Signed<AttemptRecord>],
+) -> Result<()> {
+    let Some(latest) = latest_of(ctx, log.space, log.request, records)? else {
+        return Ok(());
+    };
+    let class = latest.statement.effect_class;
+    let last_closed = last_closed_position(ctx, log.space, log.request)?;
+    let own = log.record.as_ref();
+    let newest = latest_of(ctx, log.space, log.request, records.iter().chain(own))?;
+    let own_is_newest = own.is_some() && newest == own;
+    let me = ctx.inner.device;
+    let mut sends = 0_u64;
+    let mut others = 0_u64;
+    let mut first = None;
+    for record in records {
+        let attempt = &record.statement;
+        if attempt.request_id == log.request
+            && attempt.effect_id == log.effect
+            && attempt.effect_class == class
+            && let Some(seq) = attempt_position(ctx, log.space, attempt.attempt_id)?
+            && Some(seq) > last_closed
+        {
+            let start = (seq, attempt.time);
+            first = Some(first.map_or(start, |old| start.min(old)));
+            sends += 1;
+            others += u64::from(attempt.executor != me);
+        }
+    }
+    if class == EffectClass::E2
+        && let Some((_, at)) = first
+    {
+        log.key_started = Some(if last_closed.is_some() {
+            at
+        } else {
+            log.key_started.map_or(at, |prior| prior.min(at))
+        });
+    }
+    let inherited = sends.saturating_sub(1);
+    if own_is_newest {
+        if last_closed.is_some() && log.record_acked {
+            log.duplicates = log.duplicates.min(inherited);
+        }
+        log.duplicates = log.duplicates.max(others);
+    } else {
+        // Another holder went on after our reservation, which never left.
+        log.duplicates = inherited;
+    }
+    Ok(())
 }
 
 /// Make `record` the current attempt of `log`: journaled, with the outcome the journal shows, and
@@ -2813,6 +3279,7 @@ pub(crate) fn adopt_journaled_attempts(ctx: &Ctx<'_>, only: Option<SpaceId>) -> 
             }
         }
         if !same {
+            inherit_attempt_history(ctx, &mut log, &journaled)?;
             log.disclosure = None;
             log.approvals.clear();
         }
@@ -2938,6 +3405,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                             self.runner
                                 .classification(&self.held.op, self.system.declaration())
                                 .await?,
+                            None,
                         )
                         .await?;
                     step = self.attempt(*log, machine).await?;
@@ -2989,6 +3457,23 @@ impl<S: ExternalSystem> Run<'_, S> {
         }
         if old {
             return Err(Outcome::EpochStale.into());
+        }
+        // Reserve before PB1. A later holder cannot prove that a journaled
+        // attempt never left. A fresh invocation has its own prepaid budget.
+        if let Some(contract) = &mut self.extension
+            && let Some(replay) = &mut contract.replay
+        {
+            let Some(left) = replay.remaining.checked_sub(1) else {
+                return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
+            };
+            replay.remaining = left;
+            if !self
+                .runner
+                .within_retention(space, request, log.effect, contract.retention, None)
+                .await?
+            {
+                return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
+            }
         }
         // Stale authority (or a restore not yet resynchronized) starts no new E2/E3 attempt.
         let held = self.held.clone();
@@ -3056,18 +3541,32 @@ impl<S: ExternalSystem> Run<'_, S> {
             &checks,
             now,
         )?;
-        if machine.classification().class() == EffectClass::E3
-            && machine.classification().stance() == E3Stance::AtLeastOnce
-            && log.record_acked
-            && log
-                .record
-                .as_ref()
-                .is_some_and(|previous| log.not_sent != Some(previous.statement.attempt_id))
+        if log.record_acked
+            && log.record.as_ref().is_some_and(|previous| {
+                let previous = &previous.statement;
+                log.not_sent != Some(previous.attempt_id)
+                    && match machine.classification().class() {
+                        // Another holder cannot exclude a POST, even on a miss.
+                        // Only our own durable PB2 state proves we never started.
+                        EffectClass::E2 => {
+                            previous.executor != self.endpoint().device()
+                                || log.call_started == Some(previous.attempt_id)
+                        }
+                        EffectClass::E3 => {
+                            machine.classification().stance() == E3Stance::AtLeastOnce
+                        }
+                        EffectClass::E1 => false,
+                    }
+            })
         {
             // Count each possible duplicate with the new attempt's CAS, exactly once.
             // Recreating a machine or resending this attempt after PB1 must not reset or
             // increment the durable total (§10.2).
             log.duplicates = log.duplicates.saturating_add(1);
+        }
+        if machine.classification().class() == EffectClass::E2 {
+            log.key_started
+                .get_or_insert_with(|| log.record.as_ref().map_or(now, |r| r.statement.time));
         }
         log.extension = self.extension.clone();
         log.record = Some(signed);
@@ -3174,9 +3673,50 @@ impl<S: ExternalSystem> Run<'_, S> {
                 Ok(saved.revision)
             })
             .await?;
+        rtk_env::failpoint!("executor.before_attempt_copy")?;
         self.emit_attempt_copy(&log, record).await?;
         rtk_env::failpoint!("executor.pb2")?;
+        self.require_undecided(&mut log, &machine).await?;
         Box::pin(self.call(log, machine)).await
+    }
+
+    /// A decision about an earlier attempt can enter the journal while its successor is being
+    /// prepared. It changes the outside key, or ends the effect, and this attempt knows neither:
+    /// whoever takes over would look for it under the next key and send again (§10.2). So nothing
+    /// leaves before the journal, read again behind this attempt, shows none. The broker takes no
+    /// later decision about an attempt this one replaced. A `repeatable` effect has no outside key
+    /// and may be repeated without knowing, so there only a decision that is shown counts.
+    async fn require_undecided(&self, log: &mut AttemptLog, machine: &EffectMachine) -> Result<()> {
+        if log.claim_generation == Generation(1) && log.attempts.len() < 2 {
+            return Ok(());
+        }
+        let known = log.resolutions.len();
+        let whole = self.client.evidence_is_whole(log.space, log.request).await;
+        self.runner.adopt_resolutions(log).await?;
+        let repeatable = machine.classification().stance() == E3Stance::AtLeastOnce;
+        // A former reconciler's decision advances the round without becoming
+        // a current resolution in this log.
+        let changed = log.resolutions.len() != known
+            || self
+                .runner
+                .machine(log, machine.classification(), None)
+                .await?
+                .attempt_epoch()
+                != machine.attempt_epoch();
+        if (whole || repeatable) && !changed {
+            return Ok(());
+        }
+        // An extension's open question ends by asking its service, which finds nothing.
+        if log.extension.is_none() {
+            log.not_sent = log.record.as_ref().map(|r| r.statement.attempt_id);
+        }
+        self.runner.save(log).await?;
+        Err(if changed {
+            Outcome::PolicyInputStale
+        } else {
+            Outcome::JournalUnavailable
+        }
+        .into())
     }
 
     /// The sealed `attempt` control message in this executor's sender chain (§10.3).
@@ -3185,7 +3725,10 @@ impl<S: ExternalSystem> Run<'_, S> {
         log: &AttemptLog,
         record: Signed<AttemptRecord>,
     ) -> Result<()> {
-        let attempt = record.statement.attempt_id;
+        let window = log
+            .extension
+            .as_ref()
+            .map(|c| replay::Window::new(log, &record.statement, c.retention));
         self.endpoint()
             .send(Compose::new(
                 log.space,
@@ -3205,13 +3748,18 @@ impl<S: ExternalSystem> Run<'_, S> {
                 ))
                 .await?;
         }
-        if let Some(contract) = &log.extension {
+        if let (Some(contract), Some(window)) = (&log.extension, window) {
             let mut copy = Compose::new(
                 log.space,
                 log.thread,
                 Payload::Control(ControlPayload::Domain {
                     name: EXTENSION_TARGET_CONTROL.into(),
-                    body: rtk_codec::to_vec(&(attempt, contract.destination))?,
+                    body: rtk_codec::to_vec(&(
+                        2u8,
+                        window,
+                        contract.destination,
+                        self.runner.saved_input(log).await?,
+                    ))?,
                 }),
             );
             copy.audience = self.held.audience();
@@ -3265,11 +3813,28 @@ impl<S: ExternalSystem> Run<'_, S> {
             .await?;
         let permit = permit_of(&log, permit.ext_key)?;
         let args = self.runner.args(log.space, log.request).await?;
+        rtk_env::failpoints::rendezvous("executor.before_external_call").await;
+        if !machine.key_window_open(self.endpoint().now()) {
+            // The durable permit and argument read can outlast the key.
+            // Leave the earlier send open to lookup, never infer absence.
+            return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
+        }
         let result = self
             .system
             .call(&permit, &self.held.op, args.as_slice())
             .await;
         rtk_env::failpoint!("executor.pb3")?;
+        // A new invocation can resume PB1 without doing the earlier lookup
+        // again. A refusal settles only this send, not the open effect.
+        let result = match result {
+            CallResult::Refused(response) if log.extension.is_some() && log.duplicates > 0 => {
+                CallResult::Ambiguous(response)
+            }
+            CallResult::NotSent if log.extension.is_some() && log.duplicates > 0 => {
+                CallResult::Ambiguous(ExternalResponse::none())
+            }
+            other => other,
+        };
         match result {
             // An extension cannot carry its invocation grant into a later run.
             // Only the first holder's sole attempt proves that nothing left.
@@ -3318,30 +3883,21 @@ impl<S: ExternalSystem> Run<'_, S> {
         }
     }
 
-    /// Seal the outcome details as a sequenced space message; its sequence is the record's
-    /// reference.
     async fn seal_details(
         &self,
         log: &AttemptLog,
         attempt_id: AttemptId,
         response: &ExternalResponse,
     ) -> Result<Seq> {
-        let mut compose = Compose::new(
-            log.space,
-            log.thread,
-            Payload::Control(ControlPayload::OutcomeDetails {
+        self.runner
+            .seal_details(
+                self.client,
+                (!self.system.private()).then_some(&self.held),
+                log,
                 attempt_id,
-                details: rtk_codec::to_vec(
-                    &self.posted_response(&self.retained_response(response)),
-                )?,
-            }),
-        );
-        // Where the call was private there is no answer in it, and everybody reads how it ended.
-        if !self.system.private() {
-            compose.audience = self.held.audience();
-        }
-        let id = self.endpoint().send(compose).await?;
-        self.client.wait_accepted(id, WAIT).await
+                &self.posted_response(&self.retained_response(response)),
+            )
+            .await
     }
 
     /// PB4: the sealed details, then the coarse outcome record, journal-first.
@@ -3369,27 +3925,21 @@ impl<S: ExternalSystem> Run<'_, S> {
         outcome: OutcomeRecord,
         response: ExternalResponse,
     ) -> Result<RunStep> {
-        let signed = Signed::sign(outcome, self.endpoint().keys().signing())?;
-        let checks = self.runner.checks(&self.held, &log).await?;
-        let event = machine.record_outcome(
-            signed.clone(),
-            &self.runner.binding_of_self(),
-            &checks,
-            self.endpoint().now(),
-        )?;
-        log.outcome = Some(signed.clone());
-        log.outcome_acked = false;
-        log.response = Some(self.retained_response(&response));
+        let retained = self.retained_response(&response);
         if self.artifact_response() {
             self.artifact = Some(response);
         }
-        self.runner.save(&mut log).await?;
-        let dedup = event.dedup_key()?;
-        let (journaled, _) = self.runner.append(self.client, log.space, event).await?;
-        let state = machine.journal_result(dedup, journaled)?;
-        log.outcome_acked = true;
-        self.runner.save(&mut log).await?;
-        rtk_env::failpoint!("executor.pb4")?;
+        let state = self
+            .runner
+            .persist_outcome(
+                self.client,
+                &self.held,
+                &mut log,
+                &mut machine,
+                outcome,
+                retained,
+            )
+            .await?;
         match state {
             AttemptState::Done => self.finish(log, ResultStatus::Completed).await,
             AttemptState::FailedDefinite => {
@@ -3516,7 +4066,6 @@ impl<S: ExternalSystem> Run<'_, S> {
         mut machine: EffectMachine,
         ext_key: ExtKey,
     ) -> Result<RunStep> {
-        let now = self.endpoint().now();
         let permit = match log.record.as_ref() {
             Some(_) => permit_of(&log, ext_key)?,
             None => EffectPermit {
@@ -3531,7 +4080,9 @@ impl<S: ExternalSystem> Run<'_, S> {
                 disclosure: None,
             },
         };
-        match self.system.lookup(&permit).await {
+        let answer = self.system.lookup(&permit).await;
+        let now = self.endpoint().now();
+        match answer {
             LookupAnswer::Found(response) if log.record.is_some() => {
                 let attempt = permit.attempt;
                 let details = self.seal_details(&log, attempt, &response).await?;
@@ -3551,10 +4102,19 @@ impl<S: ExternalSystem> Run<'_, S> {
                 if machine.lookup_result(LookupResult::NotFound, evidence_complete, now)?
                     == AttemptState::RetryReady
                 {
-                    // Not done, and still within the key's retention: retry under the same key.
+                    // The miss applies to the key we asked about. Only the
+                    // new attempt takes a later round, if one was recorded.
                     let mut log = log;
                     log.outcome = None;
                     log.outcome_acked = false;
+                    let next = self
+                        .runner
+                        .machine(&log, machine.classification(), None)
+                        .await?;
+                    if next.attempt_epoch() > machine.attempt_epoch() {
+                        machine = next;
+                        log.key_started = Some(now);
+                    }
                     Box::pin(self.attempt(log, machine)).await
                 } else {
                     Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
@@ -3562,15 +4122,35 @@ impl<S: ExternalSystem> Run<'_, S> {
                     )))
                 }
             }
-            LookupAnswer::Unknown => Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
-                log.evidence_gap,
-            ))),
+            LookupAnswer::Unknown | LookupAnswer::Refused(_) => Ok(std::ops::ControlFlow::Break(
+                EffectOutcome::unknown(log.evidence_gap),
+            )),
             LookupAnswer::Burned => Err(Outcome::TargetBurned.into()),
         }
     }
 
     /// PB5: send the request's result, fenced by the claim, and wait for the broker to accept it.
     async fn finish(&mut self, log: AttemptLog, status: ResultStatus) -> Result<RunStep> {
+        // PB4 may have completed on another device, or a person confirmed it. A missing or private
+        // answer is different from a real, empty response.
+        let mut log = log;
+        if status == ResultStatus::Completed && log.answer().is_none() && !self.artifact_response()
+        {
+            let answer = self.answer_elsewhere(&log).await?;
+            log.show_answer(answer);
+        }
+        if self.runner.acted_before(&log).await? {
+            log.duplicates = log.duplicates.max(1);
+        }
+        let status = match status {
+            ResultStatus::Failed(_) => refusal(&log),
+            completed => completed,
+        };
+        if status == ResultStatus::Completed && log.answer().is_none() {
+            log.response = None;
+        }
+        let missing = log.response.is_none();
+        let earlier_open = log.duplicates > 0;
         let receipt = log.response.clone().unwrap_or_else(ExternalResponse::none);
         let response = if let Some(response) = self.artifact.take() {
             response
@@ -3582,12 +4162,14 @@ impl<S: ExternalSystem> Run<'_, S> {
                     self.runner
                         .classification(&self.held.op, self.system.declaration())
                         .await?,
+                    log.record.as_ref().map(|r| r.statement.attempt_id),
                 )
                 .await?;
             let permit = permit_of(&log, machine.external_key(&self.effect_key))?;
             match self.system.lookup(&permit).await {
                 LookupAnswer::Found(response) => response,
                 LookupAnswer::Burned => return Err(Outcome::TargetBurned.into()),
+                LookupAnswer::Refused(outcome) => return Err(outcome.into()),
                 LookupAnswer::NotFound | LookupAnswer::Unknown => {
                     return Err(Outcome::TargetUnavailable.into());
                 }
@@ -3595,19 +4177,64 @@ impl<S: ExternalSystem> Run<'_, S> {
         } else {
             receipt.clone()
         };
-        let posted = self.posted_response(&receipt);
+        // An output is posted only where it is one: what a private call returned stays here.
+        let output = (!missing && !self.system.private()).then_some(receipt.body);
         let id = self
             .runner
-            .queue_completion(log.claim_generation, log, status.clone(), posted.body)
+            .queue_completion(log.claim_generation, log, status.clone(), output)
             .await?;
         rtk_env::failpoint!("executor.pb5")?;
         self.client.wait_accepted(id, WAIT).await?;
         let result = self.endpoint().sent_ref(id).await?;
         Ok(std::ops::ControlFlow::Break(match status {
+            ResultStatus::Completed if missing && !self.artifact_response() => {
+                EffectOutcome::DoneWithoutAnswer { result }
+            }
             ResultStatus::Completed => EffectOutcome::Done { response, result },
-            ResultStatus::Failed(_) => EffectOutcome::FailedDefinite { response, result },
+            ResultStatus::Failed(_) => EffectOutcome::FailedDefinite {
+                response,
+                result: Some(result),
+                earlier_open,
+            },
         }))
     }
+
+    /// What an effect that happened returned, where this log does not hold it: from the details
+    /// sealed with its outcome, else from the outside system, asked once by the effect's own key.
+    async fn answer_elsewhere(&self, log: &AttemptLog) -> Result<Option<ExternalResponse>> {
+        let Some(attempt) = log.record.clone().filter(|_| !self.system.private()) else {
+            return Ok(None);
+        };
+        let (space, id) = (log.space, attempt.statement.attempt_id);
+        let e2 = attempt.statement.effect_class == EffectClass::E2;
+        let recorded = self
+            .endpoint()
+            .run(move |ctx| settlement::recorded_answer(ctx, space, &attempt.statement))
+            .await?;
+        if recorded.is_some() || !e2 || !self.system.declaration().external_lookup {
+            return Ok(recorded);
+        }
+        let Some(permit) = self.runner.permit_by_key(log, id).await? else {
+            return Ok(None);
+        };
+        Ok(match self.system.lookup(&permit).await {
+            LookupAnswer::Found(response) => Some(response),
+            LookupAnswer::NotFound
+            | LookupAnswer::Unknown
+            | LookupAnswer::Burned
+            | LookupAnswer::Refused(_) => None,
+        })
+    }
+}
+
+/// What a request is told whose last attempt was definitely refused. While an earlier one may have
+/// acted, nobody knows how its effect ended (§10.2).
+fn refusal(log: &AttemptLog) -> ResultStatus {
+    ResultStatus::Failed(if log.duplicates > 0 {
+        Outcome::OutcomeUnknown { reason: None }
+    } else {
+        Outcome::Failed
+    })
 }
 
 const RECONCILE_PENDING: &str = "effect-reconcile-pending";
@@ -3662,7 +4289,7 @@ fn standing(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<EffectS
 }
 
 fn pending_reconciliation(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<bool>> {
-    if log.resolutions.last().is_some_and(|resolution| {
+    if log.resolutions.iter().any(|resolution| {
         log.record
             .as_ref()
             .is_none_or(|record| resolution.statement.attempt_id == record.statement.attempt_id)
@@ -3693,34 +4320,67 @@ fn pending_reconciliation(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<bool
 pub(crate) fn execution_summary(
     ctx: &Ctx<'_>,
     held: &RequestRecord,
-) -> Result<(u64, Option<Outcome>)> {
-    let local = read_log(ctx, &log_key(held.space, held.request_id()))?;
+) -> Result<rtk_explain::explain::RequestReport> {
+    let id = held.request_id();
+    let local = read_log(ctx, &log_key(held.space, id))?;
+    let mut reconciliations: Vec<_> = resolutions(ctx, held.space, id)?
+        .into_iter()
+        .map(|decision| rtk_explain::explain::ReconciliationReport {
+            attempt: (decision.attempt_id != NO_ATTEMPT).then_some(decision.attempt_id),
+            at: decision.time,
+            resolution: decision.resolution,
+        })
+        .collect();
+    reconciliations.sort_by_key(|r| r.at);
     let mut duplicates = local.as_ref().map_or(0, |log| log.duplicates);
-    if let Some((_, reference)) = held.result.as_ref() {
-        if let Some(message) = crate::receive::message(ctx.tx, held.space, reference.seq)?
-            && message.has_content()
-        {
-            let body = crate::receive::held_body(ctx.tx, &message)?;
-            let Payload::Result(result) = &body.payload else {
-                return Err(crate::store::corrupt("request result"));
-            };
-            if result.request != held.request_id() {
-                return Err(crate::store::corrupt("request result id"));
-            }
-            duplicates = duplicates.max(result.possible_duplicates);
+    if let Some((_, reference)) = held.result.as_ref()
+        && let Some(message) = crate::receive::message(ctx.tx, held.space, reference.seq)?
+        && message.has_content()
+    {
+        let body = crate::receive::held_body(ctx.tx, &message)?;
+        let Payload::Result(result) = &body.payload else {
+            return Err(crate::store::corrupt("request result"));
+        };
+        if result.request != held.request_id() {
+            return Err(crate::store::corrupt("request result id"));
         }
-        return Ok((duplicates, None));
+        duplicates = duplicates.max(result.possible_duplicates);
     }
-    let unknown = match local {
-        Some(log) => pending_reconciliation(ctx, &log)?,
-        None => None,
-    };
-    Ok((
-        duplicates,
-        unknown.map(|gap| Outcome::OutcomeUnknown {
+    // The signed decision can arrive before the local runner next adopts
+    // it. Only a decision for this attempt settles its pending status.
+    let final_outcome = if crate::evidence::marked(ctx, held.space)?.contains(&id) {
+        Some(Outcome::OutcomeUnknown {
+            reason: Some(UnknownReason::EvidenceGap),
+        })
+    } else if let Some((status, _)) = &held.result {
+        match status {
+            ResultStatus::Failed(outcome) => Some(outcome.clone()),
+            ResultStatus::Completed => None,
+        }
+    } else if let Some(log) = local
+        && !reconciliations.iter().any(|r| {
+            log.record
+                .as_ref()
+                .is_none_or(|a| r.attempt == Some(a.statement.attempt_id))
+        })
+    {
+        pending_reconciliation(ctx, &log)?.map(|gap| Outcome::OutcomeUnknown {
             reason: gap.then_some(UnknownReason::EvidenceGap),
-        }),
-    ))
+        })
+    } else {
+        None
+    };
+    Ok(rtk_explain::explain::RequestReport {
+        id,
+        state: if held.result.is_some() {
+            rtk_delivery::RequestState::OperationallyClosed
+        } else {
+            rtk_delivery::RequestState::Submitted
+        },
+        possible_duplicates: duplicates,
+        final_outcome,
+        reconciliations,
+    })
 }
 
 /// How an effect stands for somebody who asks whether it happened (§20).
@@ -3732,6 +4392,30 @@ enum Standing {
     Unknown {
         gap: bool,
     },
+    /// This device was answered, and the journal did not take the answer: nobody else knows it.
+    Answered,
+}
+
+/// The answer to this device's call that the journal has not taken.
+fn held_answer(ctx: &Ctx<'_>, log: &AttemptLog) -> Result<Option<rtk_labels::ux::HeldAnswer>> {
+    use rtk_labels::ux::HeldAnswer;
+    let Some(outcome) = log.outcome.as_ref().filter(|_| !log.outcome_acked) else {
+        return Ok(None);
+    };
+    let answer = match outcome.statement.status {
+        OutcomeStatus::Done => HeldAnswer::Done,
+        OutcomeStatus::FailedDefinite => HeldAnswer::Refused,
+        OutcomeStatus::Unknown => return Ok(None),
+    };
+    // It may have been taken without this device learning so, or its request closed otherwise.
+    let journaled: Option<Signed<OutcomeRecord>> = ctx.tx.get(
+        crate::evidence::OUTCOME,
+        &crate::evidence::outcome_key(log.space, outcome.statement.attempt_id),
+    )?;
+    let settled = journaled.is_some_and(|o| o.statement.status != OutcomeStatus::Unknown)
+        || crate::request::load(ctx.tx, log.space, log.request)?
+            .is_some_and(|held| held.result.is_some());
+    Ok((!settled).then_some(answer))
 }
 
 /// Where this device's own attempt stands. A process killed between the call and its record
@@ -3757,6 +4441,13 @@ fn local_standing(ctx: &Ctx<'_>, log: &AttemptLog, running: bool) -> Result<Stan
         return Ok(Standing::Settled);
     };
     let attempt = record.statement.attempt_id;
+    if held_answer(ctx, log)?.is_some() {
+        return Ok(if running {
+            Standing::Running
+        } else {
+            Standing::Answered
+        });
+    }
     if log.result.is_some() || log.outcome.is_some() || log.not_sent == Some(attempt) {
         return Ok(Standing::Settled);
     }
@@ -3891,8 +4582,43 @@ impl Endpoint {
                 // The attempt each local log speaks for. A log says nothing about a later attempt
                 // of another executor, which took the request over (§10.4).
                 let replayed = crate::evidence::complete(ctx, id)?;
+                let marked = crate::evidence::marked(ctx, id)?;
+                // A restore mark names the request even if the journal was
+                // later repaired or the attempt itself remains missing.
+                for request in &marked {
+                    let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
+                        continue;
+                    };
+                    let records = known.get(request).map_or(&[][..], Vec::as_slice);
+                    // The mark hides nothing this device was told, also about an attempt that
+                    // the restored journal has lost.
+                    let log = read_log(ctx, &log_key(id, *request))?;
+                    let own = log.as_ref().and_then(|log| log.record.as_ref());
+                    let latest = latest_of(ctx, id, *request, records.iter().chain(own))?;
+                    let held_answer = match &log {
+                        Some(log) if latest.is_some() && latest == own => held_answer(ctx, log)?,
+                        _ => None,
+                    };
+                    let attempt = latest.map(|r| &r.statement);
+                    inbox.effects.push(rtk_labels::ux::UnknownEffect {
+                        space: id,
+                        request: *request,
+                        operation: held.op,
+                        attempt: attempt.map(|r| r.attempt_id),
+                        effect_class: attempt.map(|r| r.effect_class),
+                        executor: attempt.map(|r| r.executor),
+                        attempted_at: attempt.map(|r| r.time),
+                        evidence_gap: true,
+                        call_started: None,
+                        held_answer,
+                        may_reconcile,
+                    });
+                }
                 let mut own = BTreeSet::new();
                 for (_, log) in ctx.tx.scan::<AttemptLog>(kind::ATTEMPT, id.as_bytes())? {
+                    if marked.contains(&log.request) {
+                        continue;
+                    }
                     own.extend(
                         log.record
                             .as_ref()
@@ -3907,7 +4633,7 @@ impl Endpoint {
                         .and_then(Weak::upgrade)
                         .is_some_and(|lock| lock.try_lock().is_err());
                     let gap = match local_standing(ctx, &log, running)? {
-                        Standing::Settled
+                        Standing::Settled | Standing::Answered
                             if include_missing_results
                                 && !running
                                 && log.extension.is_some()
@@ -3926,6 +4652,8 @@ impl Endpoint {
                             continue;
                         }
                         Standing::Unknown { gap } => gap,
+                        Standing::Answered if include_missing_results => continue,
+                        Standing::Answered => false,
                     };
                     let attempt = log.record.as_ref().map(|record| &record.statement);
                     inbox.effects.push(rtk_labels::ux::UnknownEffect {
@@ -3948,6 +4676,7 @@ impl Endpoint {
                         call_started: attempt
                             .filter(|attempt| attempt.executor == ctx.inner.device)
                             .map(|attempt| log.call_started == Some(attempt.attempt_id)),
+                        held_answer: held_answer(ctx, &log)?,
                         may_reconcile,
                     });
                 }
@@ -3955,6 +4684,9 @@ impl Endpoint {
                     continue;
                 }
                 for (request, records) in &known {
+                    if marked.contains(request) {
+                        continue;
+                    }
                     let Some(held) = crate::request::load(ctx.tx, id, *request)? else {
                         continue;
                     };
@@ -4032,6 +4764,7 @@ impl Endpoint {
                             attempted_at: Some(attempt.time),
                             evidence_gap: gap,
                             call_started: None,
+                            held_answer: None,
                             may_reconcile,
                         });
                     }

@@ -73,7 +73,8 @@ pub struct FeedSnapshot {
     pub revoked_secrets: Vec<RevokedSecret>,
     /// Burn-feed notices journaled in the queried spaces after the cursors (§8.5).
     pub burns: Vec<BurnNotice>,
-    /// The last sequenced position of each queried space's log, read after the time the signed
+    /// The last sequenced positions in query order, omitting spaces closed by restore.
+    /// Each position is read after the time the signed
     /// heads carry: who has applied the log up to there has missed no removal and no rotation
     /// sequenced by that time (§3.9, §4.7).
     pub logs: Vec<(SpaceId, Seq)>,
@@ -139,13 +140,14 @@ pub fn verified<'a>(
         signed
             .verify(sequencer)
             .map_err(|_| Outcome::SignatureInvalid)?;
-        if snapshot
-            .logs
-            .iter()
-            .map(|(space, _)| space)
-            .ne(&query.spaces)
-        {
-            return Err(Outcome::SignatureInvalid);
+        // A missing length gives no credit for reading a log to its end.
+        // Each supplied length must name a distinct space in query order.
+        let mut remaining = query.spaces.iter();
+        let mut seen = std::collections::BTreeSet::new();
+        for (space, _) in &snapshot.logs {
+            if !seen.insert(space) || !remaining.any(|asked| asked == space) {
+                return Err(Outcome::SignatureInvalid);
+            }
         }
     } else if snapshot.cursors == query.cursors {
         return Err(Outcome::PolicyInputStale);

@@ -63,6 +63,7 @@ fn operator_statement(pki: &common::Pki) -> rtk_kt::SignedOperatorStatement {
             join_request_retention: "30 days".into(),
             call_metadata_retention: "none".into(),
             roles: Default::default(),
+            encryption_layer: None,
             at_rest_encryption: "encrypted disk".into(),
             backup_retention_ms: None,
             legal_demand_policy: "published".into(),

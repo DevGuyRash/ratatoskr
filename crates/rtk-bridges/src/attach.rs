@@ -742,9 +742,6 @@ async fn let_in(
     };
     let _: rtk_broker::wire::Accepted = client.request(&submit, WAIT).await.map_err(mapped)?;
     boundary("bridge.attach.welcomed")?;
-    // Only the expiry clock starts here. Activity counts from the Add,
-    // since the service may already have collected a retried Welcome.
-    held.put(WELCOMED, endpoint.now()).await?;
     held.mark_admitted().await?;
     endpoint
         .forget_native_admission(invitation)
@@ -752,54 +749,27 @@ async fn let_in(
         .map_err(mapped)
 }
 
-/// When the broker acknowledged the bridge's Welcome.
-const WELCOMED: &str = "attachment-welcomed";
+/// First observation of a standing attachment by the worker. The bridge may
+/// have taken the Welcome and still be waiting to learn what to declare.
+const STANDING_SINCE: &str = "attachment-standing-since";
 
-/// Whoever attached a bridge with a version before this one did not write down whom the attachment let
-/// in. Its bridge is in and the attachment stands: note that it was for this one. Once is enough. Should
-/// this device lose later what it knew, somebody else may have let the agent in since.
-pub async fn note_from_before(
-    endpoint: &rtk_sdk::Endpoint,
-    registration: &Registration,
-) -> Result<()> {
-    if registration.get::<Timestamp>(WELCOMED).await?.is_some()
-        || found_inside(registration).await?
-        || registration.get(NOTED).await? == Some(true)
-    {
-        return Ok(());
-    }
-    let bridge = registration
-        .bridge()
-        .await?
-        .ok_or(Error(Outcome::NotFound))?;
-    let (space, id) = (registration.config().space, registration.config().id);
-    endpoint
-        .note_let_in(space, id, bridge)
-        .await
-        .map_err(mapped)?;
-    registration.put(NOTED, true).await
-}
-const NOTED: &str = "attachment-noted";
-
-/// Whether the Welcome has expired without this device hearing from the bridge.
+/// Called only for a standing attachment. Allow a full day from the first
+/// such pass, including when another attachment brought the bridge in.
 /// Before detaching, read through the space and check [`has_come`] again.
 pub async fn never_came(endpoint: &rtk_sdk::Endpoint, registration: &Registration) -> Result<bool> {
-    let Some(welcomed) = registration.get::<Timestamp>(WELCOMED).await? else {
+    let now = endpoint.now();
+    let Some(since) = registration.get::<Timestamp>(STANDING_SINCE).await? else {
+        registration.put(STANDING_SINCE, now).await?;
         return Ok(false);
     };
-    let kept = rtk_broker::wire::BRIDGE_HANDOFF_KEPT;
     Ok(
-        endpoint.now() >= welcomed.saturating_add(kept)
+        now.saturating_since(since) >= rtk_broker::wire::BRIDGE_HANDOFF_KEPT
             && !has_come(endpoint, registration).await?,
     )
 }
 
-/// Whether the bridge of `registration`, whose attachment stands, is in the space with a device that
-/// joined: it said something since it was let in, or was in before.
+/// Whether any device spoke during this uninterrupted membership.
 pub async fn has_come(endpoint: &rtk_sdk::Endpoint, registration: &Registration) -> Result<bool> {
-    if registration.get::<Timestamp>(WELCOMED).await?.is_none() {
-        return registration.admitted().await;
-    }
     let bridge = registration
         .bridge()
         .await?

@@ -136,6 +136,8 @@ On one machine nothing keeps an agent from the keys of whoever controls it, so w
 
 Agents of your installation join at once. A person is asked first, as above, and on their separated device if they have one, whatever the space accepts. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
 
+Use [`rtk space create --name handover --keep-little`](crates/rtk-cli/README.md#keep-little) to burn messages after every recipient acknowledges or after one day, whichever comes first. Anyone away for more than a day misses the message forever. Anyone away for more than a week must be let in again. Add `--preview` to see the policy first. Metadata and storage remnants can outlast the messages.
+
 ### Keep it running
 
 **Until there is a signed release, keep `rtk daemon run` running,** or use `--start-daemon` for a single command. `rtk install` refuses a build of your own, because nobody signed it, and says so.
@@ -145,9 +147,16 @@ A signed release will run as your own service: it starts when you log in and nee
 ### Reopen, share or stop
 
 - **Reopen** the same installation with `rtk daemon run`. The embedded broker reconnects when its enrollment, database and both journals are present. If the session stays offline, check the state directory and journals before creating another identity.
+- **Using a second computer** requires a separate device. Keep the original running and [link the new one](docs/operations.md#a-second-computer-for-the-same-person) where supported. Copying the state directory copies the broker too. A different machine ID stops that copy. If both computers have the same machine ID and separate storage, neither can tell whether the other is running. Never use both copies. They can assign the same position to different messages and disagree about removals.
+- **Moving a personal server.** Stop it first. For a complete replacement, move the original away, then start the replacement normally. Keep the old installation offline. A backup with a saved owner path refuses to start if it finds the same broker in another folder there. Older backups under a different parent may have no such path. A replacement under another parent cannot reliably retire the old folder.
+- **Restoring older files** can undo removals and forget work already done. If anything may be missing, stop both copies and set `[state] dir` in `DIR/broker/broker.toml` to the absolute path of **that copy’s** `DIR/broker`. Run `rtkd broker --config DIR/broker/broker.toml --restored` once, stop it and restart normally. Newer counters also trigger restore protection. With local journals messages can flow, but authority changes and E2/E3 work stay blocked permanently. Without complete independent journals, start a new server and invite everyone again to regain those operations.
+- **Keep counters outside backups.** The broker prefers a private `.ratatoskr-progress-…` directory beside the installation and falls back inside it when the parent cannot be written. When the parent becomes writable again the broker uses it again, carrying forward newer counters. For whole-home backups set `progress_dir` in `broker/storage.toml` to a writable absolute directory outside the backup before first use. If changing locations, stop the broker and move its counters too. Restoring or losing every newer observation defeats local detection.
+- **Run only one copy.** Copies sharing a counter directory share its lock. The additional identity lock covers one Linux network namespace or, elsewhere, a shared temporary directory while its lock file exists. Containers with separate networks and volumes, different temporary directories or removal of a live lock file can defeat that protection.
 - **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of every identity in it. A later version may not be able to open it ([release notes](docs/RELEASE-NOTES.md#before-you-start)).
 - **Know what an agent can reach.** Every program of your account can read this directory. Agents that share it are kept apart by their tokens, not from each other's files or from your controller key, and `rtk up` reports this as `CC-3` and `SC-3`. A launcher that hands out tokens itself supplies `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN`. Keep credentials out of chat, command arguments, manifests and version control. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
-- **Stop** the daemon with Ctrl-C. Use `rtk --help` and `rtk <command> --help` to inspect operations.
+- **Stop** the daemon with Ctrl-C and let it exit. The embedded broker releases the device session so you can restart immediately. The same applies when a command started with `--start-daemon` finishes. After a crash, the broker may still wait for the previous session's lease of up to five seconds. It must check whether another copy of the device is live.
+
+If reopening seems slow, set `RUST_LOG=rtk_startup=debug` for `rtk daemon run`. The timings on standard error show how long the broker took to claim the device, how long the two authentication exchanges took and when the daemon began serving the local API. The claim happens during the second exchange. Each “waiting for previous device owner” line marks a 250 ms retry. A `device-duplicate` refusal means two copies were live. Restarting will not clear it. Stop using the copies and revoke the duplicated device. Use `rtk --help` and `rtk <command> --help` to inspect operations.
 
 ## Run a server for your team
 
@@ -205,6 +214,10 @@ rtk-mcp --https --listen "$LISTEN_ADDR" --tls-cert "$CHAIN" --tls-key "$KEY" \
 ```
 
 Require active tokens with matching issuer and audience, an unexpired `exp` and scopes for the exact allowed tool names. For a private introspection service, use its literal IP and `--oauth-ca` with a DER root. Check [MCP transports](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports), [MCP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and [OAuth introspection](https://www.rfc-editor.org/rfc/rfc7662.html) for protocol details.
+
+## Share a short link
+
+You can use your own Shlink server or [one shared by an operator](docs/operations.md#run-a-shared-shlink-server). If its health check fails at creation, the original link works and the daemon does not try to shorten it again. Create a new link if you need a short URL. After revocation, use `rtk link get <link>` on the creating device to check for outstanding removal and see what to do.
 
 ## Connect a webhook
 

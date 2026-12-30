@@ -625,3 +625,29 @@ async fn admission_storage_failures_roll_back_and_the_same_carrier_can_retry() {
         .unwrap();
     a.close().await;
 }
+
+/// Revision four allowed saved extension inputs without retirement metadata.
+#[tokio::test]
+async fn an_endpoint_with_untracked_extension_inputs_needs_a_migration() {
+    let pki = common::system_pki();
+    let member = Member::enroll(&pki, 10963, PrincipalKind::Human).await;
+    rtk_sdk::Endpoint::check_layout(&member.db).unwrap();
+    let db = rusqlite::Connection::open(&member.db).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE sdk_records SET value=?1 WHERE kind='singleton' AND key=?2",
+            rusqlite::params![
+                rtk_codec::to_vec(&0x5254_4b04_u32).unwrap(),
+                b"sdk-record-version".as_slice()
+            ],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        rtk_sdk::Endpoint::check_layout(&member.db)
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+}

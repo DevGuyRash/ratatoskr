@@ -693,6 +693,7 @@ fn ask_again(ctx: &mut Ctx<'_>, entry: &InboxEntry) -> Result<Option<InboxState>
                 request,
                 status: rtk_proto::ResultStatus::Failed(Outcome::EpochStale),
                 output: Vec::new(),
+                output_unavailable: false,
                 possible_duplicates: 0,
             };
             let thread = held.header.statement.thread;
@@ -736,6 +737,20 @@ fn to_ask_again(
         && crate::request_lifecycle::load(ctx, &held)?.state()
             == rtk_delivery::RequestState::Submitted;
     Ok(open.then_some(held))
+}
+/// Whether `entry` is a request from before this device was let in again that has its result by now.
+/// It waited only for that ([`returned`]), and is no work any more.
+fn answered_before(ctx: &Ctx<'_>, entry: &InboxEntry) -> Result<bool> {
+    let message = entry.message;
+    if entry.kind != Kind::Request || !crate::safety::asked_before(ctx, message)? {
+        return Ok(false);
+    }
+    let Some(held) = receive::message(ctx.tx, message.space, message.seq)? else {
+        return Ok(false);
+    };
+    let request = held.header.statement.request_id;
+    Ok(crate::request::load(ctx.tx, message.space, request)?
+        .is_some_and(|held| held.result.is_some()))
 }
 /// This device was let into `space` again. The gate answers for each open request there that has to be
 /// asked again, also one its agent had already: nobody waits for what does not go on.
@@ -1187,10 +1202,13 @@ fn gate(
         return Ok(Gate::Settled(InboxState::InboxOnly));
     }
     // People may still read what they were asked, and decide.
-    if is_agent(ctx)?
-        && let Some(state) = ask_again(ctx, entry)?
-    {
-        return Ok(Gate::Settled(state));
+    if is_agent(ctx)? {
+        if let Some(state) = ask_again(ctx, entry)? {
+            return Ok(Gate::Settled(state));
+        }
+        if !explicit && answered_before(ctx, entry)? {
+            return Ok(Gate::Settled(InboxState::InboxOnly));
+        }
     }
     if !explicit {
         if !crate::handling::dispatch_ready(ctx, entry.message)? {

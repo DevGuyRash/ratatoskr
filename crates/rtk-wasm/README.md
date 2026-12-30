@@ -92,6 +92,8 @@ These tests provide implementation evidence for this crate and its integration s
 
 ## Integration
 
+When granting network access, remember that an extension can send more than the request contained. While the outcome is open, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry. A replacement uses the original external key and only the remaining send allowance. The broker retains the sealed control under the space’s ordinary ciphertext retention rules.
+
 `rtkd-core::extension` assembles this crate for the shipped daemon (PRD §16). The operator provisions signed, hash-pinned modules in `extensions.rce` under the state directory (for an endpoint) or `metadata-extension.rce` (for a broker); nothing a request, a guest or an API caller supplies can install code, name a signer, or widen a budget. `ext.install` starts one `rtkd ext-host` process per (space, namespace), declares the module as a plaintext recipient together with its egress endpoints, and only then tells the child it is declared. Each capability needs its own signed `ext:grant:<capability>` request, made by a principal who holds the matching right and bound to the instance generation, space, principal and operation; `ext.invoke` re-verifies every request and grant at the moment of use. Every instance's committed state and generation are recorded in the endpoint database so that a restart resumes the state under a fresh generation and retires any declaration the dead process left behind.
 
 An E3 operation still needs the recipient’s dispatch consent (PRD §12.9).

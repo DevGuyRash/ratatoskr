@@ -374,6 +374,67 @@ fn intact_refusals_show_the_fresh_recovery_entry_point() {
 }
 
 #[test]
+fn no_intact_offer_or_installation_after_a_restore_closed_the_space() {
+    run_journey(|| async {
+        let mut world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let a = Seat::new(&world.env, &world.pki, &first, 9262).await;
+        let owner = &a.member.endpoint;
+        let space = owner
+            .create_space(
+                world.pki.template(rtk_policy::SpaceTemplate::Team),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        a.client.register_endpoint_state().await.unwrap();
+        name_successor(&a, space).await;
+        let seq = a.say(space, "before backup").await;
+        a.sees(space, seq, &["before backup"]).await;
+        let older = common::older_primary(&world.env).await;
+        let lost = a.say(space, "missing from backup").await;
+        let end = rtk_broker::wire::RevokeSubmit {
+            id: rtk_proto::RevocationId::from_bytes([8; 16]),
+            target: rtk_proto::RevocationTarget::Secret {
+                space,
+                handle: rtk_types::SecretHandleId::from_bytes([7; 16]),
+            },
+            compromised_since: None,
+            requested_at: owner.now(),
+        };
+        let answer: rtk_broker::wire::SecretRevocationAck =
+            a.client.request(&end, sdk::WAIT).await.unwrap();
+        assert!(matches!(
+            answer,
+            rtk_broker::wire::SecretRevocationAck::Committed { .. }
+        ));
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().cursor > lost
+        })
+        .await;
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let vote = a.vote(&proposal).await;
+        let decision = Appointment {
+            continuity: None,
+            statement: vote.statement.decision.clone(),
+            votes: vec![vote],
+        };
+        // The journals still have the revocation, but no record that
+        // could reconstruct the intervening ordinary message.
+        world.primary = SqlitePrimaryStore::open(world.env.path(&older.primary)).unwrap();
+        let failed = world.start(SECOND, Some(decision)).await.err().unwrap();
+        assert_eq!(failed.outcome(), Outcome::BrokerRecordRegressed);
+        assert_eq!(
+            world.propose(space, SECOND).await.unwrap_err().outcome(),
+            Outcome::BrokerRecordRegressed
+        );
+    });
+}
+
+#[test]
 fn conflicts_before_and_after_voting() {
     run_journey(|| async {
         conflict_at_vote(false, false).await;
@@ -690,6 +751,7 @@ async fn conflict_at_vote(already_voted: bool, replace: bool) {
         panic!("the stored text");
     };
     let annotation = rtk_proto::DeliveryAnnotation {
+        claim_exhausted: false,
         readmitted: None,
         space,
         seq,
@@ -2447,6 +2509,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     )));
     let late = rtk_proto::Signed::sign(
         rtk_proto::DeliveryAnnotation {
+            claim_exhausted: false,
             readmitted: None,
             space,
             seq: Seq(tip.0 + 1),

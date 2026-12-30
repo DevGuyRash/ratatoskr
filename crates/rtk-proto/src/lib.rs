@@ -101,6 +101,11 @@ pub mod compat {
         }
     }
 
+    /// Whether a newer mark holds its default.
+    pub fn is_unset(value: &bool) -> bool {
+        !*value
+    }
+
     /// Whether a newer counter holds its default.
     pub fn is_zero(value: &u64) -> bool {
         *value == 0
@@ -190,7 +195,7 @@ pub use error::ProtoError;
 pub use frame::{
     AttemptAck, AttemptAppend, CursorEnd, CursorRead, Deliver, Denial, Frame, FrameBody,
     FrameTransport, JoinedDelivery, MAX_FRAME_LEN, MemoryTransport, Overloaded, Receipts, Refused,
-    SendAccepted, SendMessage, TransportError, caps, ops,
+    SendAccepted, SendAudit, SendMessage, TransportError, caps, ops,
 };
 pub use header::{
     AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink,

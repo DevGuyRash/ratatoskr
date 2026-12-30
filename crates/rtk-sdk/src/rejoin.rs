@@ -502,7 +502,7 @@ impl Endpoint {
             for space in space::all(ctx.tx)? {
                 if crate::sequencer::partner(ctx.tx, space.space)?.is_none()
                     && reads_feeds(ctx, &space)?
-                    && ctx.tx.exists("burn-sync-error", space.space.as_bytes())?
+                    && crate::burn_sync::unread(ctx.tx, space.space)?
                 {
                     return Err(SdkError::Outcome(Outcome::PolicyInputStale));
                 }
@@ -886,7 +886,7 @@ impl Endpoint {
             return Ok(());
         }
         self.run(move |ctx| {
-            if ctx.tx.exists("burn-sync-error", space.as_bytes())? {
+            if crate::burn_sync::unread(ctx.tx, space)? {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }
             if ctx.tx.get::<bool>(PARTNER_HELD, space.as_bytes())? == Some(true) {

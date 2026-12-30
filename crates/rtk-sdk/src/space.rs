@@ -3022,6 +3022,44 @@ pub(crate) fn view(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInfo> {
     describe(ctx, space, false)
 }
 
+fn interval(value: DurationMs) -> String {
+    let ms = value.as_millis();
+    if ms == 0 {
+        return "zero".into();
+    }
+    for (unit, name) in [
+        (86_400_000, "day"),
+        (3_600_000, "hour"),
+        (60_000, "minute"),
+        (1_000, "second"),
+        (1, "millisecond"),
+    ] {
+        if ms.is_multiple_of(unit) {
+            let n = ms / unit;
+            return if n == 1 {
+                format!("one {name}")
+            } else {
+                format!("{n} {name}s")
+            };
+        }
+    }
+    unreachable!("every interval is a whole number of milliseconds")
+}
+
+fn burn_condition(trigger: &rtk_types::BurnTrigger) -> String {
+    use rtk_types::BurnTrigger::*;
+    match trigger {
+        AfterAck => "when every recipient endpoint acknowledges".into(),
+        AfterDuration { after } => format!("after {} from sequencing", interval(*after)),
+        AtTime { at } => format!("at Unix time {} milliseconds", at.as_millis()),
+        ViewOnce => "after one view".into(),
+        AfterNReads { n } => format!("after {n} read attempts"),
+        OnOperationalClose => "when the request closes".into(),
+        OnDisputeClose => "when the dispute closes".into(),
+        OnSpaceClose => "when the space closes".into(),
+    }
+}
+
 fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo> {
     let record = load(ctx.tx, space)?;
     rtk_env::failpoint!(&format!("endpoint.describe.{space}"))?;
@@ -3070,6 +3108,29 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
+    if !record.policy.default_burn.triggers.is_none() {
+        let policy = &record.policy;
+        let ceiling = policy
+            .retention_ceiling
+            .map_or_else(|| "none".to_owned(), interval);
+        let triggers = policy
+            .default_burn
+            .triggers
+            .triggers()
+            .iter()
+            .map(burn_condition)
+            .collect::<Vec<_>>()
+            .join(" or ");
+        label_text.push_str(&format!(
+            "\nBy default the sending device marks messages to burn {triggers}, whichever comes first. The server follows each message’s header and the space limits. Minimum retention is {}, maximum is {ceiling} from sequencing. Threads can override the default. Messages with burn triggers are excluded from history backups and archives.",
+            interval(policy.retention_floor)
+        ));
+        label_text.push_str(" Offline devices can miss messages and may need readmission if space controls expire. Metadata, old storage pages and outside copies may last indefinitely. Deletion receipts are claims. Key erasure also needs epoch changes and every key copy gone.");
+        for line in crate::operator_labels::storage_facts(ctx, space)? {
+            label_text.push('\n');
+            label_text.push_str(&line);
+        }
+    }
     for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
         label_text.push('\n');
         label_text.push_str(&line);
@@ -3824,12 +3885,23 @@ fn admission_consent_at(
         }
     }
     let direct = matches!(invitation.group.membership, MembershipLock::Pair(..));
+    // Only an invitation already checked against this device's own
+    // appointment can carry consent rules across a change of space ID.
+    let source = if let Some(plan) = &invitation.policy.recovery
+        && crate::succession::invited(ctx, invitation)?
+    {
+        Some(load(ctx.tx, plan.source)?)
+    } else {
+        None
+    };
     let (action, mut world) = admission_world(
         ctx,
-        invitation.space,
+        source.as_ref().map_or(invitation.space, |old| old.space),
         invitation.inviter,
-        &invitation.policy,
-        &invitation.group,
+        source
+            .as_ref()
+            .map_or(&invitation.policy, |old| &old.policy),
+        source.as_ref().map_or(&invitation.group, |old| &old.group),
         at,
     )?;
     world.shared_space = shares_a_space;
@@ -5640,7 +5712,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
         commit_seq,
         (statement.inviter_device, statement.inviter),
         &inviter_key,
-        &welcome.state,
+        (&welcome.state, &welcome.checkpoint.statement.chain_heads),
         behind.as_ref(),
     );
     ctx.now = local_now;
@@ -5765,11 +5837,11 @@ pub(crate) fn commit_accepted(
                 Ok(Group::from_space(space).info(p, v)?)
             })?;
             let data = admission_data(ctx.tx, space, consent.statement.key_package_ref, me.device)?;
-            if let Some(id) = data.bridge
-                && replaces.is_none()
+            let device = data.certificate.statement.device;
+            if replaces.is_none()
+                && let Some(binding) =
+                    crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
             {
-                let device = data.certificate.statement.device;
-                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
                 crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             if let Some(redemption) = &data.redemption {
@@ -6064,11 +6136,11 @@ pub(crate) fn record_commit(
                 added.key_package_ref,
                 summary.committer.device,
             )?;
-            if let Some(id) = data.bridge
-                && !readmitted.contains(&added.certificate.device)
+            let device = added.certificate.device;
+            if !readmitted.contains(&added.certificate.device)
+                && let Some(binding) =
+                    crate::let_in::Binding::at_add(ctx.tx, space, device, data.bridge)?
             {
-                let device = added.certificate.device;
-                let binding = crate::let_in::Binding::at_add(ctx.tx, space, device, id)?;
                 crate::let_in::bind(ctx.tx, space, device, binding)?;
             }
             crate::governance::arrived(

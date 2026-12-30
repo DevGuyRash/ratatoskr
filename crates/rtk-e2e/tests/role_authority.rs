@@ -53,6 +53,8 @@ async fn a_role_confers_call_rights_through_the_shipped_daemon_alone() {
                 discoverability: Discoverability::Private,
                 required_capabilities: vec![],
                 required_proven: Vec::new(),
+                keep_little: false,
+                default_burn: None,
                 retention: None,
                 policy: None,
                 profile: CryptoProfile::Standard,

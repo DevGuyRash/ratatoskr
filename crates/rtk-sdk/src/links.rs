@@ -43,8 +43,8 @@ pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
 pub(crate) use shortener::register_operations;
 pub use shortener::{
-    MAX_TAG_BYTES, MAX_TAGS, OpenShortening, SHORTEN, ShortReleased, ShortUrl, ShortenArgs,
-    ShortenSpec, UNSHORTEN, UnshortenArgs, short_share_url,
+    MAX_TAG_BYTES, MAX_TAGS, OpenShortening, SHORTEN, ShortCleanup, ShortReleased, ShortUrl,
+    ShortenArgs, ShortenSpec, UNSHORTEN, UnshortenArgs, short_share_url,
 };
 
 const RECORD: &str = "link-record";
@@ -2027,12 +2027,15 @@ impl BrokerClient {
             }
         };
         match outcome {
-            crate::EffectOutcome::Done { .. } => {}
+            crate::EffectOutcome::Done { .. } | crate::EffectOutcome::DoneWithoutAnswer { .. } => {}
             crate::EffectOutcome::Recovered { record }
                 if record.statement.status == rtk_proto::OutcomeStatus::Done => {}
             crate::EffectOutcome::OutcomeUnknown { reason } => {
                 return Err(Outcome::OutcomeUnknown { reason }.into());
             }
+            crate::EffectOutcome::FailedDefinite {
+                earlier_open: true, ..
+            } => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
             crate::EffectOutcome::FailedDefinite { response, .. } => {
                 let text = std::str::from_utf8(&response.body)
                     .map_err(|_| SdkError::from(Outcome::PolicyDenied))?;
@@ -2577,6 +2580,7 @@ impl Endpoint {
                     policy: None,
                     confidentiality: Confidentiality::Sealed,
                     discoverability: Discoverability::Private,
+                    default_burn: None,
                     retention: Some(retention),
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,

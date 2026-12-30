@@ -240,6 +240,8 @@ pub(crate) struct Ctx<'a> {
     pub rng: &'a mut dyn Rng,
     /// Publish a startup transition only after its corresponding database transaction commits.
     pub startup_change: std::cell::Cell<Option<StartupState>>,
+    /// Update the E2/E3 hold in commit order, even if the caller stops waiting.
+    pub regression_change: &'a std::cell::Cell<Option<bool>>,
     pub delegate: Option<Arc<crate::DelegateContext>>,
     /// Set where this endpoint passes over what may be a control of a space's state for a reason of
     /// its own: it could not read it, or does not know the key it was signed with. Other members may
@@ -1210,7 +1212,10 @@ impl Endpoint {
             self.run_changed(move |ctx| crate::space::contradict(ctx, space))
                 .await?;
         }
-        applied
+        if !applied? {
+            return Err(Outcome::BrokerRecordRegressed.into());
+        }
+        Ok(())
     }
 
     /// The D1 pairing gate: pairing codes are unavailable in this build (§22.3), with the
@@ -1243,6 +1248,7 @@ impl Inner {
         let now = self.clock.now();
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
+        let regression_change = std::cell::Cell::new(None);
         let result = self.db.transaction(preview.is_some(), |tx| {
             if self.is_duplicate(tx)? {
                 return Err(Outcome::DeviceDuplicate.into());
@@ -1255,6 +1261,7 @@ impl Inner {
                 clock: now,
                 rng: &mut **rng,
                 startup_change: std::cell::Cell::new(None),
+                regression_change: &regression_change,
                 delegate: None,
                 v_quorum: None,
                 unjudged: std::cell::Cell::new(false),
@@ -1270,10 +1277,12 @@ impl Inner {
             // Bounded cleanup participates in ordinary endpoint activity, including reads
             // after an offline interval. No expired backup remains an idempotency response.
             crate::backup::purge_expired(&mut ctx)?;
+            crate::effect::replay::expire(&ctx)?;
             let value = apply(&mut ctx);
             // Also catch up a generation committed by an earlier transaction whose reply was
             // lost. Reading it does not retry that transaction's mutation.
             if value.is_ok() {
+                crate::effect::replay::finish(&ctx)?;
                 durable_generation.set(
                     tx.get::<LocalDevice>(kind::SINGLETON, LOCAL)?
                         .map(|v| v.generation),
@@ -1282,7 +1291,6 @@ impl Inner {
             startup_change.set(ctx.startup_change.get());
             value
         });
-        drop(rng);
         let committed = result.is_ok()
             || matches!(
                 &result,
@@ -1290,6 +1298,21 @@ impl Inner {
                     rtk_store::StoreError::CommittedCheckpointPending
                 ))
             );
+        if preview.is_none()
+            && let Some(hold) = regression_change.get()
+        {
+            if committed {
+                self.regressed
+                    .store(hold, std::sync::atomic::Ordering::Release);
+            } else if matches!(
+                &result,
+                Err(SdkError::Store(rtk_store::StoreError::CommitUnknown))
+            ) {
+                self.regressed
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        drop(rng);
         if committed && let Some(generation) = durable_generation.get() {
             catch_up_counter(self.keystore.as_ref(), generation).map_err(|_| {
                 // The database already committed; a keystore failure cannot undo the write.

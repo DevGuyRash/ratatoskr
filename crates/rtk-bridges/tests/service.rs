@@ -729,7 +729,9 @@ async fn a_bridge_that_was_let_in_and_never_came_is_known() {
         assert!(drive(&s, &s.attacher).await.unwrap());
         if comes {
             assert!(s.bridge.serve_handoffs(s.space).await.unwrap().joined);
-            s.settled().await;
+        }
+        s.settled().await;
+        if comes {
             s.adopted().await;
         }
         let never = async || {
@@ -737,6 +739,7 @@ async fn a_bridge_that_was_let_in_and_never_came_is_known() {
                 .await
                 .unwrap()
         };
+        assert!(!never().await);
         clock.advance(rtk_types::DurationMs::from_hours(23));
         assert!(!never().await, "its Welcome still waits");
         clock.advance(rtk_types::DurationMs::from_hours(2));
@@ -1035,6 +1038,7 @@ async fn activity_before_the_attacher_resumes_counts_as_joining() {
     assert!(drive(&s, &s.attacher).await.unwrap());
     s.settled().await;
     assert!(attach::has_come(alice, &s.attacher).await.unwrap());
+    assert!(!attach::never_came(alice, &s.attacher).await.unwrap());
     clock.advance(rtk_types::DurationMs::from_hours(25));
     assert!(!attach::never_came(alice, &s.attacher).await.unwrap());
 }

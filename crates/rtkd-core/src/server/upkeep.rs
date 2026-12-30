@@ -193,6 +193,18 @@ pub async fn check(layout: &Layout) -> Result<(Connection, Vec<Finding>)> {
             ),
         );
     }
+    let statement = rtk_broker::operator_statement(&config.operator);
+    let storage = statement.storage();
+    if storage.qualified() {
+        found(State::Good, format!("{storage} Operator declaration only."));
+    } else {
+        found(
+            State::Notable,
+            format!(
+                "{storage} To claim §19 storage protection, set encryption_layer to volume or storage-layer, specify the actual method in at_rest_encryption and set backup_retention_days. Use none for no encryption."
+            ),
+        );
+    }
     let undeclared = std::fs::read_to_string(layout.broker_configuration())?
         .matches(super::UNDECLARED)
         .count();

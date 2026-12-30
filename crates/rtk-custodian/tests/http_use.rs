@@ -4712,46 +4712,57 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
         assert_eq!(query.device, rtk_types::DeviceId::from_bytes([AGENT; 16]));
         query
     };
-    let page = |q: &FeedQuery, signer: &SigningKey, position, complete: bool, revoked_secrets| {
-        let head = FeedHead {
-            position,
-            hash: [4; 32],
-        };
-        let at = world.env.now();
-        let snapshot = FeedSnapshot {
-            home: None,
-            nonce: q.nonce,
-            device: q.device,
-            spaces: q.spaces.clone(),
-            after: q.cursors.clone(),
-            cursors: vec![FeedCursor {
-                scope: Scope::Space(space()),
+    let snapshot =
+        |q: &FeedQuery, signer: &SigningKey, position, complete: bool, revoked_secrets, logs| {
+            let head = FeedHead {
                 position,
-                hash: EntryHash([3; 32]),
-            }],
-            feeds: complete.then(|| {
-                Signed::sign(
-                    AuthorityFeeds {
-                        revocation_head: Some((head, at)),
-                        burn_head: Some((head, at)),
-                        revoked_tokens: vec![],
-                        tombstones: vec![],
-                        kt_head: None,
-                        kt_at: None,
-                    },
-                    signer,
-                )
-                .unwrap()
-            }),
-            revoked_secrets,
-            burns: vec![],
-            logs: vec![(space(), rtk_types::Seq(5))],
+                hash: [4; 32],
+            };
+            let at = world.env.now();
+            let snapshot = FeedSnapshot {
+                home: None,
+                nonce: q.nonce,
+                device: q.device,
+                spaces: q.spaces.clone(),
+                after: q.cursors.clone(),
+                cursors: vec![FeedCursor {
+                    scope: Scope::Space(space()),
+                    position,
+                    hash: EntryHash([3; 32]),
+                }],
+                feeds: complete.then(|| {
+                    Signed::sign(
+                        AuthorityFeeds {
+                            revocation_head: Some((head, at)),
+                            burn_head: Some((head, at)),
+                            revoked_tokens: vec![],
+                            tombstones: vec![],
+                            kt_head: None,
+                            kt_at: None,
+                        },
+                        signer,
+                    )
+                    .unwrap()
+                }),
+                revoked_secrets,
+                burns: vec![],
+                logs,
+            };
+            GateCall::ApplyFeed {
+                admission: None,
+                handle,
+                snapshot: rtk_codec::to_vec(&Signed::sign(snapshot, signer).unwrap()).unwrap(),
+            }
         };
-        GateCall::ApplyFeed {
-            admission: None,
-            handle,
-            snapshot: rtk_codec::to_vec(&Signed::sign(snapshot, signer).unwrap()).unwrap(),
-        }
+    let page = |q: &FeedQuery, signer: &SigningKey, position, complete, ends| {
+        snapshot(
+            q,
+            signer,
+            position,
+            complete,
+            ends,
+            vec![(space(), rtk_types::Seq(5))],
+        )
     };
     let stale = async || {
         assert_eq!(
@@ -4827,7 +4838,15 @@ async fn a_carrier_cannot_renew_or_skip_the_custodians_revocation_feed() {
     let last = ask().await;
     assert_eq!(last.cursors[0].position, 2);
     assert!(matches!(
-        answer_gate(c, page(&last, &broker, 3, true, vec![end])).await,
+        answer_gate(c, snapshot(&last, &broker, 3, true, vec![], vec![])).await,
+        GateAnswer::Done
+    ));
+    // A closed log grants no new read credit, but its journal still ends the secret.
+    stale().await;
+    let closed = ask().await;
+    assert_eq!(closed.cursors[0].position, 3);
+    assert!(matches!(
+        answer_gate(c, snapshot(&closed, &broker, 4, true, vec![end], vec![])).await,
         GateAnswer::Done
     ));
     assert!(c.explain(handle).await.unwrap().revoked);

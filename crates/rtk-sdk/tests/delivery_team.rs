@@ -30,6 +30,7 @@ async fn a_retention_floor_still_allows_work_to_be_claimed() {
                 policy: None,
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: Some(rtk_types::RetentionClass::new(floor, None).unwrap()),
                 group: Default::default(),
                 witness_k: None,
@@ -2748,6 +2749,7 @@ async fn fork_copy(team: &Team, reference: rtk_types::MessageRef, floor: u64) ->
                 policy: None,
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: (floor > 0).then(|| {
                     rtk_types::RetentionClass::new(
                         DurationMs::from_secs(floor),

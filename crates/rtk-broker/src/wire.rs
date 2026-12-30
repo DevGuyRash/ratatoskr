@@ -253,6 +253,9 @@ pub enum Report {
 /// A page of the reports kept for the calling device; empty when none is left.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptReports {
+    /// Highest report number evicted without acknowledgment. Never advances on an ACK.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_through: Option<u64>,
     /// The space.
     pub space: SpaceId,
     /// The reports, oldest first.

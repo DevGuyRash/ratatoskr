@@ -1321,7 +1321,7 @@ pub(crate) fn take(ctx: &mut Ctx<'_>, item: Sequenced) -> Result<Taken> {
         }
         // While the broker's record is short, what it sequences next follows a history this device
         // may not share. It is read once the two are found to be one.
-        _ if crate::contradiction::lost(ctx.tx, statement.space)? => return Ok(Taken::Held),
+        _ if crate::contradiction::short(ctx.tx, statement.space)? => return Ok(Taken::Held),
         _ if statement.seq.0 - record.cursor.0 > MAX_AHEAD => {
             ctx.tx.put(DROPPED, statement.space.as_bytes(), &())?;
             return Ok(Taken::Held);
@@ -1644,7 +1644,7 @@ fn drain_space(
 ) -> Result<(bool, bool)> {
     let (mut applied, mut learned) = (false, false);
     // Nothing is applied on a record of the broker's that may be of another history.
-    if crate::contradiction::lost(ctx.tx, space)? {
+    if crate::contradiction::short(ctx.tx, space)? {
         return Ok((applied, learned));
     }
     loop {
@@ -2041,7 +2041,7 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
 /// Whether `header` is signed by its sender `device` of `principal`: with the device's current
 /// key, or, for a device that rotated its key (§4.5), with the key its leaf held when it sent
 /// the header (`before`, for a commit, or the leaf's key at this endpoint's epoch).
-fn sender_signed(
+pub(crate) fn sender_signed(
     ctx: &mut Ctx<'_>,
     header: &SignedHeader,
     principal: PrincipalId,
@@ -3380,6 +3380,16 @@ pub(crate) fn judge_again(
 /// content go, and quoting replies held here lose their excerpt of it; the metadata row stays
 /// for references (§8.5, §8.10, §6.7).
 pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    erase_copy(ctx, space, seq, true)
+}
+
+/// §8.1. Expiring an internal retry buffer is local housekeeping. Only
+/// message burns issue a signed deletion claim and drive an epoch update.
+pub(crate) fn retire_retry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    erase_copy(ctx, space, seq, false)
+}
+
+fn erase_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq, burn: bool) -> Result<()> {
     let key = seq_key(space, seq);
     if let Some(mut record) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?
         && record.status != MessageStatus::Burned
@@ -3400,7 +3410,10 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         crate::quorum::forget(ctx, record.reference())?;
         crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
-        if original.has_content() && original.header.statement.sender_device != ctx.inner.device {
+        if burn
+            && original.has_content()
+            && original.header.statement.sender_device != ctx.inner.device
+        {
             let claim = device_receipt(ctx, ReceiptKind::Burned, record.reference())?;
             crate::dispatch::queue_receipt(ctx, claim)?;
         }
@@ -3428,7 +3441,8 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
                         .is_some_and(|copy| copy.burned_globally())
             }
         };
-        if initiates_update
+        if burn
+            && initiates_update
             && let Some(mut space_record) = space::find(ctx.tx, space)?
             && space_record.is_followed()
             && space_record

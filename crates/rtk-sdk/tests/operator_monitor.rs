@@ -80,6 +80,7 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         join_request_retention: "none".into(),
         call_metadata_retention: "none".into(),
         roles: [OperatorRole::Custodian].into(),
+        encryption_layer: None,
         at_rest_encryption: "volume encryption".into(),
         backup_retention_ms: None,
         legal_demand_policy: "published policy".into(),
@@ -123,7 +124,7 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         .unwrap()
         .operator_statements
         .join(" ");
-    assert!(facts.contains("encryption at rest: volume encryption"));
+    assert!(facts.contains(r#"encryption layer unknown, method "volume encryption""#));
     assert!(facts.contains("backup retention after deletion: unknown"));
     assert!(
         alice

@@ -311,16 +311,33 @@ where
                 generation: Generation(1),
                 policy,
             };
+            // The old policy is frozen. Publish its retention envelope in
+            // generation one, including on a restart during the switch.
+            let retention = journals
+                .authority_state(Scope::Space(source), crate::retention_policy::key())
+                .await?
+                .map(|bytes| decode::<(Generation, rtk_types::RetentionClass)>(&bytes))
+                .transpose()?
+                .map(|(_, class)| class);
             journals
-                .commit_authority(lease, &event, |tx| {
-                    Box::pin(async move {
-                        tx.require_e1().await?;
-                        if tx.head().position != 0 {
-                            return Err(rtk_store::StoreError::Fenced);
-                        }
-                        Ok(())
-                    })
-                })
+                .commit_authority_data(
+                    lease,
+                    &event,
+                    event.dedup_key()?,
+                    crate::journal::AuthorityData {
+                        retention,
+                        ..Default::default()
+                    },
+                    |tx| {
+                        Box::pin(async move {
+                            tx.require_e1().await?;
+                            if tx.head().position != 0 {
+                                return Err(rtk_store::StoreError::Fenced);
+                            }
+                            Ok(())
+                        })
+                    },
+                )
                 .await?;
         }
     }

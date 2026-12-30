@@ -62,6 +62,7 @@ on_both! {
     a_private_space_answers_an_outsider_as_none_and_readmissions_have_their_own_rate => hidden_space;
     the_broker_orders_commits_and_routes_welcomes => delivery_service;
     a_rotation_commit_moves_only_its_committers_own_key => key_rotation;
+    a_closed_space_refuses_new_ingest_and_new_bindings => closed_ingest;
     host_terminated_events_wait_for_their_member_across_a_restart => host_ingest;
 }
 
@@ -2890,7 +2891,15 @@ async fn key_rotation(env: Env) {
 /// PRD §17.3 I-2: an authentic event is stored before it is acknowledged, waits for the device that
 /// registered through a restart, and is gone once that device has sealed it. The secret outlives
 /// the restart too, though it is stored nowhere, and a removed registration takes nothing.
+async fn closed_ingest(env: Env) {
+    ingest_in(env, true).await;
+}
+
 async fn host_ingest(env: Env) {
+    ingest_in(env, false).await;
+}
+
+async fn ingest_in(env: Env, closed: bool) {
     use rtk_broker::wire::{
         IngestHook, IngestHookAction as Action, IngestHookStatus, WebhookRemove, WebhookRemoved,
     };
@@ -2908,16 +2917,19 @@ async fn host_ingest(env: Env) {
     let (space, _) = space_with_policy(&mut owner, policy, &mut [&mut member]).await;
     let id = rtk_types::RegistrationId::from_bytes(random16());
     let ask = |action| IngestHook { space, action };
-    let declare = ask(Action::Declare {
-        registration: id,
-        sender: rtk_webhooks::ingest::Sender::from_capability(
-            "rtk.cap.webhook.ingest.standard-webhooks-v1/1",
-        )
-        .unwrap(),
-        origin: "https://localhost".into(),
-        key: None,
-        expires: now().saturating_add(DurationMs::from_hours(1)),
-    });
+    let declaration = |registration| {
+        ask(Action::Declare {
+            registration,
+            sender: rtk_webhooks::ingest::Sender::from_capability(
+                "rtk.cap.webhook.ingest.standard-webhooks-v1/1",
+            )
+            .unwrap(),
+            origin: "https://localhost".into(),
+            key: None,
+            expires: now().saturating_add(DurationMs::from_hours(1)),
+        })
+    };
+    let declare = declaration(id);
     assert_eq!(refused(&member.call(&declare).await), Outcome::PolicyDenied);
     let declared = open_or_refusal::<IngestHookStatus>(&owner.call(&declare).await).unwrap();
     let secret = declared.secret.expect("shown when it is made");
@@ -2959,6 +2971,63 @@ async fn host_ingest(env: Env) {
     broker.stop().await;
     owner.abort();
     member.abort();
+
+    if closed {
+        let backup = older_primary(&env).await;
+        let broker = env.start(Start::default()).await;
+        let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+        let lost = send_text(&mut owner, space, 1, b"lost")
+            .await
+            .annotation
+            .statement
+            .seq;
+        let sent = send_text(&mut owner, space, 1, b"deleted").await;
+        delete_message(&mut owner, &sent).await;
+        owner.close().await;
+        broker.stop().await;
+        let other = rtk_types::RegistrationId::from_bytes(random16());
+        let next = event(&secret, "evt-2", "running again");
+        for restart in [false, true] {
+            let broker = env
+                .start_with(&backup, env.seed, Start::default(), None)
+                .await;
+            assert_eq!(broker.report.closed_spaces, [(space, lost)]);
+            let https = Https::new(broker.addr, &env.ca);
+            let mut owner = Client::connect(broker.addr, &env.ca, &owner_id).await;
+            if !restart {
+                assert_eq!(post(&https, &first, "the pump stopped").await, 200);
+                assert_eq!(
+                    refused(&owner.call(&declaration(other)).await),
+                    Outcome::BrokerRecordRegressed
+                );
+                let taken =
+                    open_or_refusal::<IngestHookStatus>(&owner.call(&ask(Action::Take(id))).await)
+                        .unwrap()
+                        .event
+                        .unwrap();
+                assert_eq!(taken.body, b"the pump stopped");
+                open_or_refusal::<IngestHookStatus>(
+                    &owner
+                        .call(&ask(Action::Sealed {
+                            registration: id,
+                            event: taken.key,
+                        }))
+                        .await,
+                )
+                .unwrap();
+            }
+            let binding = owner.call(&ask(Action::Inspect(other))).await;
+            let status = post(&https, &next, "running again").await;
+            let empty =
+                open_or_refusal::<IngestHookStatus>(&owner.call(&ask(Action::Take(id))).await)
+                    .unwrap();
+            assert_eq!((status, empty.event.is_none()), (503, true));
+            assert_eq!(refused(&binding), Outcome::NotFound);
+            owner.close().await;
+            broker.stop().await;
+        }
+        return;
+    }
 
     let broker = env.start(Start::default()).await;
     let https = Https::new(broker.addr, &env.ca);
@@ -3030,47 +3099,64 @@ async fn exports(env: Env) {
         EvidenceEvent, OutcomeRecord, OutcomeStatus, Signed,
     };
     use rtk_retention::audit::{AuditKind, AuditSubject};
-    let broker = env.start(Start::default()).await;
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let broker = env
+        .start(Start {
+            clock: Some(clock.clone()),
+            ..Start::default()
+        })
+        .await;
     let id = env.org.identity();
     let mut client = Client::connect(broker.addr, &env.ca, &id).await;
     let mut owner = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
     let (space, _) = space_with(&mut owner, &mut [&mut client]).await;
-    owner.close().await;
     let mut expected = 0;
-    for (path, status, state, exported) in [
+    for (class, path, status, state, exported) in [
         (
+            EffectClass::E3,
             DisclosurePath::Webhook,
             OutcomeStatus::FailedDefinite,
             DisclosureState::Rejected,
             false,
         ),
         (
+            EffectClass::E3,
             DisclosurePath::Webhook,
             OutcomeStatus::Unknown,
             DisclosureState::Possible,
             false,
         ),
         (
+            EffectClass::E3,
             DisclosurePath::Projection,
             OutcomeStatus::Done,
             DisclosureState::Acknowledged,
             false,
         ),
         (
+            EffectClass::E3,
             DisclosurePath::Webhook,
             OutcomeStatus::Done,
             DisclosureState::Acknowledged,
             true,
         ),
         (
+            EffectClass::E3,
             DisclosurePath::Bridge("mirror".into()),
             OutcomeStatus::Done,
             DisclosureState::Acknowledged,
             true,
         ),
+        (
+            EffectClass::E2,
+            DisclosurePath::Webhook,
+            OutcomeStatus::Done,
+            DisclosureState::Acknowledged,
+            true,
+        ),
     ] {
-        let request = request_and_claim(&mut client, space, EffectClass::E3).await;
-        let mut append = attempt(&id, space, request, Generation(1), EffectClass::E3);
+        let request = request_and_claim(&mut client, space, class).await;
+        let mut append = attempt(&id, space, request, Generation(1), class);
         let EvidenceEvent::Attempt(a) = &append.event else {
             unreachable!()
         };
@@ -3113,12 +3199,23 @@ async fn exports(env: Env) {
                 .count()
         };
         assert_eq!(count(broker.audited(space).await), expected);
+        let (signer, generation) = if class == EffectClass::E2 {
+            clock.advance(DurationMs::from_millis(
+                Limits::default().claim_lease_ms + 1,
+            ));
+            let claim = Spec::claim(request, StateChange::Claim, Generation(2));
+            open_or_refusal::<SendAccepted>(&send(&mut owner, space, &claim, b"lookup").await)
+                .unwrap();
+            (&mut owner, Generation(2))
+        } else {
+            (&mut client, Generation(1))
+        };
         let outcome = OutcomeRecord {
             attempt_id: record.attempt_id,
             effect_id: record.effect_id,
             request_id: request,
-            claim_generation: Generation(1),
-            executor: id.device,
+            claim_generation: generation,
+            executor: signer.id.device,
             time: now(),
             status,
             details_seq: Some(Seq(1)),
@@ -3126,16 +3223,31 @@ async fn exports(env: Env) {
         };
         let result = AttemptAppend {
             space,
-            event: EvidenceEvent::Outcome(Signed::sign(outcome, &id.key).unwrap()),
+            event: EvidenceEvent::Outcome(Signed::sign(outcome, &signer.id.key).unwrap()),
         };
         for _ in 0..2 {
-            open_or_refusal::<AttemptAck>(&client.call(&result).await).unwrap();
+            open_or_refusal::<AttemptAck>(&signer.call(&result).await).unwrap();
         }
         expected += usize::from(exported);
         assert_eq!(count(broker.audited(space).await), expected);
     }
+    owner.close().await;
     client.close().await;
     broker.stop().await;
+    let restarted = env
+        .start(Start {
+            clock: Some(clock),
+            ..Start::default()
+        })
+        .await;
+    let audit = restarted.audited(space).await;
+    let exports: Vec<_> = audit
+        .iter()
+        .filter(|e| e.kind == AuditKind::Declassified)
+        .collect();
+    assert_eq!(exports.len(), expected);
+    assert!(exports.iter().all(|e| e.actor == Some(id.device)));
+    restarted.stop().await;
 }
 
 /// §10.2 and §20.1. The same authorized caller can resolve an ordinary unknown,
@@ -3178,51 +3290,52 @@ async fn reconcile_evidence(env: Env) {
     );
     open_or_refusal::<AttemptAck>(&owner.call(&append).await).unwrap();
 
-    let confirm = |previous: Option<Resolution>, on: &Identity| {
-        let proposal = Proposal {
-            id: rtk_types::ProposalId::from_bytes(random16()),
-            class: CeremonyClass::AcknowledgeEvidenceGap,
-            principal: id.principal,
-            created_at: time,
-            expiry: time.saturating_add(DurationMs::from_hours(1)),
-            decision: Vec::new(),
-        };
-        let replaces = if previous.is_some() {
-            "This replaces the previous decision of abandoned.\n"
-        } else {
-            ""
-        };
-        let text = format!(
-            "Request {request} in space {space} is outcome-unknown: evidence-gap. The record of what was attempted for it is incomplete or was already decided about, so nobody can tell from it whether its effect happened.\nThe latest attempt on record here is {attempt_id}.\nRecord that it happened? It will not be run again.\n{replaces}Proposal {}; decide before {}.\n",
-            proposal.id,
-            proposal.expiry.rfc3339()
-        );
-        let confirmation = Signed::sign(
-            CeremonyConfirmation {
-                proposal: proposal.id,
-                class: proposal.class,
-                decision: CeremonyDecision::Confirm,
-                channel: CeremonyChannel::SeparateDevice,
-                device: on.device,
-                confirmed_at: time,
-                rendered: rtk_proto::rendered_digest(&proposal, &text).unwrap(),
-            },
-            &on.key,
-        )
-        .unwrap();
-        ReconciliationRecord {
-            resolution: Resolution::ConfirmedDone,
-            ceremony: Some(Box::new(ReconciliationCeremony {
-                // The declaration is opaque at this tier. SDK tests verify its signer.
-                posture: Some(vec![1].into()),
+    let confirm_record =
+        |record: &ReconciliationRecord, previous: Option<Resolution>, on: &Identity| {
+            let proposal = Proposal {
+                id: rtk_types::ProposalId::from_bytes(random16()),
+                class: CeremonyClass::AcknowledgeEvidenceGap,
+                principal: id.principal,
                 created_at: time,
-                expiry: proposal.expiry,
-                confirmation,
+                expiry: time.saturating_add(DurationMs::from_hours(1)),
+                decision: Vec::new(),
+            };
+            let text = rtk_proto::GapResolution {
+                space,
+                request: record.request_id,
+                attempt: (record.attempt_id != rtk_types::AttemptId::from_bytes([0; 16]))
+                    .then_some(record.attempt_id),
+                resolution: Resolution::ConfirmedDone,
                 previous,
-            })),
-            ..token.clone()
-        }
-    };
+            }
+            .render(proposal.id, proposal.expiry);
+            let confirmation = Signed::sign(
+                CeremonyConfirmation {
+                    proposal: proposal.id,
+                    class: proposal.class,
+                    decision: CeremonyDecision::Confirm,
+                    channel: CeremonyChannel::SeparateDevice,
+                    device: on.device,
+                    confirmed_at: time,
+                    rendered: rtk_proto::rendered_digest(&proposal, &text).unwrap(),
+                },
+                &on.key,
+            )
+            .unwrap();
+            ReconciliationRecord {
+                resolution: Resolution::ConfirmedDone,
+                ceremony: Some(Box::new(ReconciliationCeremony {
+                    // The declaration is opaque at this tier. SDK tests verify its signer.
+                    posture: Some(vec![1].into()),
+                    created_at: time,
+                    expiry: proposal.expiry,
+                    confirmation,
+                    previous,
+                })),
+                ..record.clone()
+            }
+        };
+    let confirm = |previous, on: &Identity| confirm_record(&token, previous, on);
     let concurrent = confirm(None, &id);
     let ack = submit(&mut owner, token.clone()).await.unwrap();
     assert!(ack.reconciliation.is_some());
@@ -3287,12 +3400,71 @@ async fn reconcile_evidence(env: Env) {
             .reconciliation
             .is_some()
     );
+    // A proposal about a missing attempt is current only until the first append.
+    for (attempt_first, missing_after_restore) in [(false, false), (true, true), (true, false)] {
+        let request = request_and_claim(&mut owner, space, EffectClass::E3).await;
+        let first = attempt(&id, space, request, Generation(1), EffectClass::E3);
+        let EvidenceEvent::Attempt(event) = &first.event else {
+            unreachable!()
+        };
+        let record = ReconciliationRecord {
+            attempt_id: rtk_types::AttemptId::from_bytes(if missing_after_restore {
+                random16()
+            } else {
+                [0; 16]
+            }),
+            request_id: request,
+            effect_id: event.record().statement.effect_id,
+            ..token.clone()
+        };
+        let decision = confirm_record(&record, None, &phone);
+        if attempt_first {
+            open_or_refusal::<AttemptAck>(&owner.call(&first).await).unwrap();
+        }
+        let answer = submit(&mut owner, decision).await;
+        if attempt_first && !missing_after_restore {
+            assert_eq!(answer.unwrap_err(), Outcome::PolicyInputStale);
+        } else {
+            assert!(answer.unwrap().reconciliation.is_some());
+        }
+    }
+
     let mut reversal = token;
     reversal.time = time.saturating_add(DurationMs::from_secs(1));
     assert_eq!(
         submit(&mut owner, reversal).await.unwrap_err(),
         Outcome::PolicyDenied
     );
+
+    // §10.2. Whoever decides about the first of two attempts has not seen the second, which may
+    // have gone out under the same outside key.
+    let repeated = request_and_claim(&mut owner, space, EffectClass::E3).await;
+    let mut decisions = Vec::new();
+    for _ in 0..2 {
+        let append = attempt(&id, space, repeated, Generation(1), EffectClass::E3);
+        let EvidenceEvent::Attempt(a) = &append.event else {
+            unreachable!()
+        };
+        decisions.push(ReconciliationRecord {
+            attempt_id: a.record().statement.attempt_id,
+            request_id: repeated,
+            effect_id: a.record().statement.effect_id,
+            resolution: Resolution::ConfirmedNotDone,
+            reconciler: id.device,
+            time: now(),
+            next_attempt_epoch: Some(1),
+            ceremony: None,
+        });
+        open_or_refusal::<AttemptAck>(&owner.call(&append).await).unwrap();
+    }
+    let latest = decisions.pop().unwrap();
+    assert_eq!(
+        submit(&mut owner, decisions.pop().unwrap())
+            .await
+            .unwrap_err(),
+        Outcome::PolicyInputStale
+    );
+    submit(&mut owner, latest).await.unwrap();
     member.close().await;
     owner.close().await;
     broker.stop().await;

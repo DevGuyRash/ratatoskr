@@ -111,6 +111,8 @@ async fn a_person_with_two_daemons_views_a_view_once_message_once() {
         discoverability: Discoverability::Unlisted,
         required_capabilities: vec![],
         required_proven: Vec::new(),
+        keep_little: false,
+        default_burn: None,
         retention: None,
         policy: Some(policy),
         profile: CryptoProfile::Standard,
