@@ -593,6 +593,7 @@ async fn restart_erases_only_the_last_view_and_its_report_opening() {
             false,
             DurationMs::from_mins(30),
             t.pki.now().saturating_add(DurationMs::from_hours(1)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();

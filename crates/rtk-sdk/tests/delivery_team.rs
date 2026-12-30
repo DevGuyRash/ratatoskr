@@ -4118,7 +4118,7 @@ async fn a_role_request_wakes_one_worker_and_the_other_can_take_over() {
         }))
         .await
         .unwrap();
-    quiet.declare_availability(true, true).await.unwrap();
+    quiet.declare_availability(true, true, None).await.unwrap();
     eventually(sender, || async {
         sender
             .member_availability(space)
