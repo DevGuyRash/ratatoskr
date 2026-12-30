@@ -290,7 +290,7 @@ async fn deployment(
     moderator: Option<usize>,
     enrollment: &(EnrollAs, bool),
 ) -> (Vec<Daemon>, Process, String) {
-    deployment_with_faults(env, configs, introduced, moderator, enrollment, None).await
+    deployment_with_faults(env, configs, introduced, moderator, enrollment, None, "").await
 }
 
 pub async fn restricted_team(
@@ -305,6 +305,20 @@ pub async fn restricted_team(
         None,
         &(EnrollAs::Agent, true),
         Some(faults),
+        "",
+    )
+    .await
+}
+
+pub async fn strangers_with_rates(env: &Env, rates: &str) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &[""],
+        false,
+        None,
+        &(EnrollAs::Agent, true),
+        None,
+        rates,
     )
     .await
 }
@@ -316,6 +330,7 @@ async fn deployment_with_faults(
     moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
     faults: Option<&str>,
+    broker_extra: &str,
 ) -> (Vec<Daemon>, Process, String) {
     let mut states: Vec<tempfile::TempDir> = Vec::new();
     let mut identities = Vec::new();
@@ -364,7 +379,13 @@ async fn deployment_with_faults(
     let broker_key = rtk_broker::BrokerKeys::load_or_create(&broker_state, "rtk.broker.kt")
         .unwrap()
         .verifying_key();
-    let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &[&anchor], "");
+    let broker_config = write_config_for(
+        env,
+        &broker_state,
+        &Stores::main(env),
+        &[&anchor],
+        broker_extra,
+    );
     if let Some(index) = moderator {
         let who = identities[index].credential.statement.principal_id;
         let named = format!("[operator]\nmoderators = [\"{who}\"]\n");
