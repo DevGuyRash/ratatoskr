@@ -35,7 +35,7 @@ async fn open_entry(
             ),
         )
     };
-    let (mut stream, frame) = tokio::time::timeout(Duration::from_secs(30), async {
+    let (stream, frame) = tokio::time::timeout(Duration::from_secs(30), async {
         let mut stream =
             rtkd_core::custody::connect_entry(state)
                 .await
