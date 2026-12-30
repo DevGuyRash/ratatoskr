@@ -84,6 +84,16 @@ impl<J: JournalStore> JournalStore for Opened<J> {
             .advance_generation(scope, generation, holder)
             .await
     }
+    async fn advance_with_head(
+        &self,
+        scope: Scope,
+        generation: Generation,
+        holder: BrokerId,
+    ) -> StoreResult<Option<JournalHead>> {
+        self.store()?
+            .advance_with_head(scope, generation, holder)
+            .await
+    }
     async fn append_cas(
         &self,
         scope: Scope,
