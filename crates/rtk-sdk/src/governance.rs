@@ -1772,6 +1772,27 @@ pub(crate) fn continues(
     if !remembers(old) || !remembers(held) {
         return Ok(false);
     }
+    // A role can have loosened since it restricted a loan. Only a new
+    // capability starts without the old one's accumulated limits (§12.2).
+    let keeps_limits = |prior: &SpacePolicy| {
+        prior.grants.iter().all(|signed| {
+            let grant = &signed.statement;
+            let Some(id) = grant.revocation.first() else {
+                return true;
+            };
+            first_expiry(grant) < at
+                || prior.grant_wake_bounds.get(id).is_none_or(|bound| {
+                    ended(id)
+                        || new
+                            .grant_wake_bounds
+                            .get(id)
+                            .is_some_and(|next| next.tightens(bound))
+                })
+        })
+    };
+    if !keeps_limits(old) || !keeps_limits(held) {
+        return Ok(false);
+    }
     // Snapshots are the creator's alone, and were checked to be. Whoever joined since has a
     // member's default rights until a document says otherwise.
     // What anybody revoked shows nothing, whether this device read it or the state says it.
