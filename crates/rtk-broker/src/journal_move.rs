@@ -97,10 +97,16 @@ async fn clusters(
     config: &BrokerConfig,
     targets: [&JournalTarget; 2],
 ) -> BrokerResult<[rtk_store_pg::PostgresJournalStore; 2]> {
-    let crate::config::StoreConfig::Postgres { conninfo, ca, .. } = &config.store else {
+    let crate::config::StoreConfig::Postgres {
+        conninfo,
+        ca,
+        client,
+        ..
+    } = &config.store
+    else {
         return Err(BrokerError::Config(crate::launch::NEEDS_POSTGRES.into()));
     };
-    let pool = crate::pg::pool(conninfo, &config.state_path(ca), 2)?;
+    let pool = crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 2).await?;
     let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
     let [authority, evidence] = crate::launch::pg_journals(config, targets, &primary).await?;
     Ok([authority?, evidence?])

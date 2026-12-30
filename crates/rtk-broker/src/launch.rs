@@ -383,8 +383,14 @@ impl BrokerConfig {
                 }
             }
             #[cfg(feature = "postgres")]
-            StoreConfig::Postgres { conninfo, ca, .. } => {
-                let pool = crate::pg::pool(conninfo, &self.state_path(ca), 1)?;
+            StoreConfig::Postgres {
+                conninfo,
+                ca,
+                client,
+                ..
+            } => {
+                let pool =
+                    crate::pg::open(&self.state.dir, conninfo, ca, client.as_ref(), 1).await?;
                 rtk_store_pg::PostgresPrimaryStore::check_layout(&pool).await?;
             }
             #[cfg(not(feature = "postgres"))]
@@ -540,27 +546,27 @@ async fn launch_stores(
             StoreConfig::Postgres {
                 conninfo,
                 ca,
+                client,
                 spaces,
             },
             targets,
         ) => {
             let restored = copied.is_some();
-            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
+            let pool = async |size| {
+                crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), size).await
+            };
             let weights = spaces
                 .iter()
                 .map(|entry| (entry.space, entry.weight))
                 .collect();
-            let primary = rtk_store_pg::PostgresPrimaryStore::with_weights(pool, weights).await?;
+            let primary =
+                rtk_store_pg::PostgresPrimaryStore::with_weights(pool(16).await?, weights).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
                     let journals = crate::object_store::serving_journals(
                         config,
                         store,
-                        Arc::new(rtk_store_pg::PostgresObjectIndex(crate::pg::pool(
-                            conninfo,
-                            &config.state_path(ca),
-                            4,
-                        )?)),
+                        Arc::new(rtk_store_pg::PostgresObjectIndex(pool(4).await?)),
                         restored,
                         Arc::new(SystemClock),
                     )
@@ -765,20 +771,23 @@ pub(crate) async fn pg_journals(
     targets: [&JournalTarget; 2],
     primary: &rtk_store_pg::PostgresPrimaryStore,
 ) -> BrokerResult<[BrokerResult<rtk_store_pg::PostgresJournalStore>; 2]> {
-    let pool = |target: &JournalTarget| {
-        let JournalTarget::Postgres { conninfo, ca } = target else {
+    let open = async |target: &JournalTarget| {
+        let JournalTarget::Postgres {
+            conninfo,
+            ca,
+            client,
+        } = target
+        else {
             return Err(BrokerError::Config(
                 "both journals must use the same backend".into(),
             ));
         };
-        crate::pg::pool(conninfo, &config.state_path(ca), 8)
-    };
-    let open = async |pool| {
+        let pool = crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 8).await?;
         rtk_store_pg::PostgresJournalStore::from_pool(pool, primary)
             .await
             .map_err(BrokerError::from)
     };
-    Ok([open(pool(targets[0])?).await, open(pool(targets[1])?).await])
+    Ok([open(targets[0]).await, open(targets[1]).await])
 }
 
 async fn start<P, J>(
@@ -834,9 +843,10 @@ where
         LeaseConfig::Postgres {
             conninfo,
             ca,
+            client,
             ttl_ms,
         } => {
-            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 4)?;
+            let pool = crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 4).await?;
             Leases::postgres(
                 holder,
                 clock.clone(),

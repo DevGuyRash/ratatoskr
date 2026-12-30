@@ -213,7 +213,8 @@ fn refuse_password(conninfo: &str) -> BrokerResult<()> {
     let lowered = conninfo.to_ascii_lowercase();
     if lowered.contains("password") || lowered.contains(":@") || lowered.contains("passfile") {
         return Err(BrokerError::Config(
-            "a database connection string must not carry a password; use TLS client certificates"
+            "a database connection string must not carry a password. Name a TLS client certificate \
+             beside it: client = { tls_cert = \"broker.pem\", tls_key = \"broker.key\" }"
                 .into(),
         ));
     }
@@ -320,6 +321,17 @@ fn default_weight() -> std::num::NonZeroU16 {
     std::num::NonZeroU16::MIN
 }
 
+/// The TLS certificate a PostgreSQL server knows the broker by, in place of a password. Both files
+/// are read for each connection, so they can be renewed in place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCertificate {
+    /// The certificate chain (PEM).
+    pub tls_cert: PathBuf,
+    /// The owner-only PKCS#8 private key (PEM).
+    pub tls_key: PathBuf,
+}
+
 /// The primary store.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "backend", rename_all = "kebab-case", deny_unknown_fields)]
@@ -338,6 +350,9 @@ pub enum StoreConfig {
         conninfo: String,
         /// The CA certificate (PEM) the server's certificate must chain to.
         ca: PathBuf,
+        /// The certificate the broker shows that server.
+        #[serde(default)]
+        client: Option<ClientCertificate>,
         /// Relative shares of sequenced writer admission (§15.2).
         #[serde(default)]
         spaces: Vec<SpaceStore>,
@@ -452,6 +467,9 @@ pub enum JournalTarget {
         conninfo: String,
         /// The CA certificate (PEM).
         ca: PathBuf,
+        /// The certificate the broker shows that server.
+        #[serde(default)]
+        client: Option<ClientCertificate>,
     },
 }
 
@@ -485,6 +503,9 @@ pub enum LeaseConfig {
         conninfo: String,
         /// The CA certificate (PEM).
         ca: PathBuf,
+        /// The certificate the broker shows that server.
+        #[serde(default)]
+        client: Option<ClientCertificate>,
         /// How long an unrenewed lease stays valid.
         #[serde(default = "default_lease_ttl")]
         ttl_ms: u64,

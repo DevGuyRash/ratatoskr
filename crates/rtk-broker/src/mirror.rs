@@ -1048,10 +1048,17 @@ pub async fn recover(config: &crate::BrokerConfig, source: Source<'_>) -> Broker
             authority: a @ JournalTarget::Postgres { .. },
             evidence: e @ JournalTarget::Postgres { .. },
         } => {
-            let crate::config::StoreConfig::Postgres { conninfo, ca, .. } = &config.store else {
+            let crate::config::StoreConfig::Postgres {
+                conninfo,
+                ca,
+                client,
+                ..
+            } = &config.store
+            else {
                 return Err(invalid());
             };
-            let pool = crate::pg::pool(conninfo, &config.state_path(ca), 16)?;
+            let pool =
+                crate::pg::open(&config.state.dir, conninfo, ca, client.as_ref(), 16).await?;
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
             let [a, e] = crate::launch::pg_journals(config, [a, e], &primary).await?;
             restore(&keys, &heads, source, [a?, e?], &pending).await?;

@@ -99,6 +99,10 @@ name = "journal_cluster"
 required-features = ["postgres"]
 
 [[test]]
+name = "pg_certificates"
+required-features = ["postgres"]
+
+[[test]]
 name = "fencing"
 required-features = ["postgres"]
 

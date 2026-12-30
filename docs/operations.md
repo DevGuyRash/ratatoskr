@@ -748,17 +748,22 @@ To move the operator after a node stops, stop its daemon, install the surviving 
 backend = "postgres"
 conninfo = "host=db1,db2,db3 dbname=ratatoskr user=broker target_session_attrs=read-write"
 ca = "primary-ca.pem"
+client = { tls_cert = "primary-client.pem", tls_key = "primary-client.key" }
 
 [journal.authority]
 backend = "postgres"
 conninfo = "host=journal1,journal2,journal3 dbname=authority user=journal target_session_attrs=read-write"
 ca = "journal-ca.pem"
+client = { tls_cert = "journal-client.pem", tls_key = "journal-client.key" }
 
 [journal.evidence]
 backend = "postgres"
 conninfo = "host=journal1,journal2,journal3 dbname=evidence user=journal target_session_attrs=read-write"
 ca = "journal-ca.pem"
+client = { tls_cert = "journal-client.pem", tls_key = "journal-client.key" }
 ```
+
+**The broker shows each server a TLS client certificate** and never a password. Issue one per cluster from a CA of that cluster, so that neither opens the other, with the database user as its common name and an unencrypted PKCS#8 key that only the broker's account can read. On the server, name that CA in `ssl_ca_file` and let the user in with a line such as `hostssl ratatoskr broker 192.0.2.0/24 cert` in `pg_hba.conf`. The broker reads both files for each new connection, so you can replace them while it runs. A certificate that the server refuses stops the start and says why. The `[lease]` table for PostgreSQL and the authority service's database settings take the same `client`.
 
 The broker compares the identities of the two clusters and reads whether commits wait for a quorum. If the journals are in the primary's own cluster, or commits there wait for nobody, it serves and warns at each start: after a restore of the database such journals prove nothing, and work with outside effects stays closed. It cannot see whether two clusters share a disk, a password or a backup repository. That is yours to keep apart.
 

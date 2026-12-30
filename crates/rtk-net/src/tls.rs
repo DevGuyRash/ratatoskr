@@ -119,7 +119,7 @@ impl TlsIdentity {
     /// refuse insecure permissions before reading key bytes.
     pub fn from_files(chain: &std::path::Path, key: &std::path::Path) -> std::io::Result<Self> {
         use std::io::{self, Read};
-        let read = |path: &std::path::Path, private: bool| {
+        let open = |path: &std::path::Path, private: bool| {
             let mut options = std::fs::OpenOptions::new();
             options.read(true);
             #[cfg(unix)]
@@ -168,8 +168,20 @@ impl TlsIdentity {
             }
             Ok(bytes)
         };
-        Self::from_pem(&read(chain, false)?, &read(key, true)?)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid TLS identity"))
+        let read = |path: &std::path::Path, private| {
+            open(path, private)
+                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+        };
+        Self::from_pem(&read(chain, false)?, &read(key, true)?).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} and {} are not a PEM certificate and its PKCS#8 key",
+                    chain.display(),
+                    key.display()
+                ),
+            )
+        })
     }
 
     /// Decode a PEM certificate chain and unencrypted PKCS#8 key with the same
@@ -197,13 +209,13 @@ impl TlsIdentity {
             return Err(Error::new(ErrorKind::InvalidTlsConfiguration));
         }
         let identity = Self { chain, key };
-        rustls::sign::CertifiedKey::from_der(
-            identity.chain.clone(),
-            identity.key_der(),
-            &provider(),
-        )
-        .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))?;
+        identity.certified()?;
         Ok(identity)
+    }
+    /// The certificate with its key loaded for signing, for a TLS client of another protocol.
+    pub fn certified(&self) -> Result<rustls::sign::CertifiedKey> {
+        rustls::sign::CertifiedKey::from_der(self.chain.clone(), self.key_der(), &provider())
+            .map_err(|_| Error::new(ErrorKind::InvalidTlsConfiguration))
     }
     fn key_der(&self) -> PrivateKeyDer<'static> {
         PrivatePkcs8KeyDer::from(self.key.to_vec()).into()
