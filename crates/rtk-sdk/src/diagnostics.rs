@@ -10,6 +10,7 @@ pub struct RoleObservation {
 }
 
 pub struct MessageTrace {
+    pub sender_device: rtk_types::DeviceId,
     pub roles: Option<Vec<RoleObservation>>,
     pub entry: HistoryEntry,
     pub generation: Generation,
@@ -450,6 +451,7 @@ impl Endpoint {
                 })
                 .transpose()?;
             let trace = MessageTrace {
+                sender_device: held.header.statement.sender_device,
                 roles,
                 wake_outcome: if own {
                     crate::outbox::wake_outcome(

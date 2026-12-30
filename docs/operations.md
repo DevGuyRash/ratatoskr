@@ -577,6 +577,8 @@ Three things concern whoever runs the installation:
 
 Use `rtk request get --args` with the same `space` and `request`. Before the sequencer answers, the status can be `durably-queued` and the request has no message reference. At its deadline a silent request reports `timed-out (state unknown)`. Use `rtk explain request` for the lifecycle and any uncertain effect. Check again for a late result. Retrying with the original idempotency key keeps the same request.
 
+The request explanation lists inherited constraints and the latest claiming device’s current declaration. X0 means advisory with no bound on constraints, budget or taint enforcement. An unknown declaration establishes no bound either. Message explanations show the sender’s declaration separately. Lineage records provenance and supplies no security guarantee.
+
 ## Cancel a workflow step
 
 Use `rtk request cancel` on the step to stop it, its child requests and steps that depend on it. This also reaches steps submitted independently before you created the workflow. Compensation steps remain available for undoing work. Use `safety.get` for each affected request to distinguish a requested stop from a confirmed stop.

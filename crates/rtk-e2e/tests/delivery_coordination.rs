@@ -525,6 +525,13 @@ async fn cancellation_reports_are_fenced_and_force_close_retains_undone_cleanup(
             .await,
     );
     let detail = explanation.detail.unwrap();
+    assert!(detail["request"]["constraints"].is_array());
+    assert!(
+        detail["request"]["executor"]["lineage"]
+            .as_str()
+            .unwrap()
+            .contains("no security guarantee")
+    );
     assert_eq!(detail["request"]["state"], "OperationallyClosed");
     assert_eq!(detail["request"]["force_close"], serde_json::json!(report));
 }
