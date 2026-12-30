@@ -103,6 +103,8 @@ pub struct DaemonConfig(RawConfig);
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    propose_after_contradiction: bool,
     calls: CallConfig,
     install: InstallType,
     socket_directory: Option<PathBuf>,
@@ -667,7 +669,10 @@ impl DaemonConfig {
     pub fn operational(&self) -> &rtk_types::OperationalDefaults {
         &self.0.operational
     }
-    /// The operator's consent lists for this installation's agents, active on the next start.
+    pub(crate) fn propose_after_contradiction(&self) -> bool {
+        self.0.propose_after_contradiction
+    }
+    /// The operator's consent lists for this installation’s agents, active on the next start.
     pub fn consent(&self) -> &ConsentConfig {
         &self.0.consent
     }

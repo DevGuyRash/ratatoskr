@@ -87,6 +87,29 @@ mod de;
 mod error;
 mod ser;
 
+/// PRD §5 and architecture §4.2. A formerly required field may be omitted.
+/// Use with `default` and `skip_serializing_if = "Option::is_none"` to preserve
+/// the original bytes of a present field without adding an option tag.
+pub mod present {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error as _};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Option<T>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .as_ref()
+            .ok_or_else(|| S::Error::custom("missing field"))?
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<T>, D::Error> {
+        T::deserialize(deserializer).map(Some)
+    }
+}
+
 use serde::{Deserialize, Serialize};
 
 pub use de::{read_bytes, read_uvarint};

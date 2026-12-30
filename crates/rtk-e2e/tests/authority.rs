@@ -1059,6 +1059,7 @@ async fn opaque_serves_backup_retrieval_and_scoped_web_sessions_and_nothing_else
             .then(|| b"user-held encrypted backup".to_vec());
         let authorization = Signed::sign(
             OpaqueRegistrationUpload {
+                previous: 0,
                 purpose,
                 principal: human.principal,
                 device,
@@ -1373,6 +1374,25 @@ async fn register_opaque(
     use rtk_crypto::OpaqueClientRegistration;
     use rtkd_core::roles::OpaqueOperation;
     let expiry = || SystemClock.now().saturating_add(DurationMs::from_mins(5));
+    let previous = if backup.is_some() {
+        let query = rtk_authority::BackupControl {
+            principal: human.principal,
+            device: human.device,
+            expiry: expiry(),
+            remove: None,
+        };
+        let (AuthorityResponse::BackupStatus(status), _) = daemon
+            .call(AuthorityRequest::Opaque(OpaqueOperation::Backup(
+                Signed::sign(query, &human.device_key).unwrap(),
+            )))
+            .await?
+        else {
+            panic!("expected backup status")
+        };
+        status.generation
+    } else {
+        0
+    };
     let (client, request) = OpaqueClientRegistration::start(&mut org.rng, passphrase).unwrap();
     let registration = Signed::sign(
         OpaqueRegistration {
@@ -1396,6 +1416,7 @@ async fn register_opaque(
     let (upload, _) = client.finish(&mut org.rng, passphrase, &response).unwrap();
     let authorization = Signed::sign(
         OpaqueRegistrationUpload {
+            previous,
             purpose,
             principal: human.principal,
             device: human.device,

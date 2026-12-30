@@ -222,7 +222,7 @@ where
     };
     bob.endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(1),
             common::release::update(1, pki.now(), &[1, 2]),
             0,
         )

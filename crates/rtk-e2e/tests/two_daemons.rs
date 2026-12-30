@@ -1067,7 +1067,10 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
             Outcome::DurablyQueued
         );
         pair.reads(&pair.alice, "an answer").await;
-        for viewer in [&pair.alice, &pair.bob] {
+        for (viewer, own) in [
+            (&pair.alice, pair.people[0].1),
+            (&pair.bob, pair.people[1].1),
+        ] {
             let view = pair.view(viewer).await;
             for (principal, device) in pair.people {
                 let member = view
@@ -1077,6 +1080,8 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
                     .unwrap();
                 assert_eq!(member.principal, principal);
                 assert_eq!(member.endpoint_reach, rtk_types::ReachClass::R3);
+                let row = serde_json::to_value(member).unwrap();
+                assert_eq!(row["comparison"].is_string(), device != own);
             }
         }
     }
@@ -1539,4 +1544,31 @@ fn scan_image(path: &std::path::Path) -> std::path::PathBuf {
     let text = path.with_extension("txt");
     std::fs::write(&text, scan).unwrap();
     text
+}
+
+/// §7.7. No age policy or queued content is needed to request an exchange.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checkpoint_asks_the_other_daemon_for_a_comparison() {
+    let pair = pair().await;
+    pair.bob_joins().await;
+    let request = serde_json::to_string(&CheckpointRequest { space: pair.space }).unwrap();
+    let (status, output) = pair
+        .alice
+        .cli_human(&["checkpoint", "--args", &request])
+        .await;
+    assert!(status.success(), "{output}");
+    assert!(output.contains("Safety number "));
+    for (viewer, peer) in [
+        (&pair.alice, pair.people[1].1),
+        (&pair.bob, pair.people[0].1),
+    ] {
+        until("both devices received a signed peer view", || async {
+            pair.view(viewer)
+                .await
+                .member_classes
+                .iter()
+                .any(|row| row.device == peer && row.comparison == Some(VerificationView::Verified))
+        })
+        .await;
+    }
 }

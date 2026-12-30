@@ -2,6 +2,8 @@
 //! the kernel shows it as another machine: a mount namespace of its own with another machine
 //! identity and boot identity, which is all `rtkd` can tell two machines apart by.
 #![allow(dead_code)]
+#[path = "recovery_client.rs"]
+pub mod recovery_client;
 use rtk_crypto::{FileKeyStore, KeyStore, MachineId, MachineKey, SigningKey, Unlock};
 use std::{
     io::Write,
@@ -205,7 +207,28 @@ impl SecondDevice {
 
     /// The device answers the daemon's invitation: the `rtk` arguments that admit it.
     pub fn join(&self, rtkd: &Path, invitation: &serde_json::Value) -> [String; 5] {
-        let answer = self.step(rtkd, "join", invitation["handover"].as_str().unwrap());
+        let input = invitation["handover"].as_str().unwrap();
+        let answer = if rtkd_core::second_device::invitation(input)
+            .unwrap()
+            .statement
+            .installed
+        {
+            let mut client = recovery_client::Client::start(self.command(
+                rtkd,
+                &[
+                    "device",
+                    "join",
+                    "--state-dir",
+                    self.state.to_str().unwrap(),
+                ],
+            ));
+            client.say(input);
+            let (sheet, answer) = client.writes_down();
+            let _ = self.code.set(sheet["code"].as_str().unwrap().to_owned());
+            answer
+        } else {
+            self.step(rtkd, "join", input)
+        };
         let text = |field: &str| answer[field].as_str().unwrap().to_owned();
         [
             "enroll".into(),

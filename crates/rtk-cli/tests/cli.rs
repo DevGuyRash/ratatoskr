@@ -28,11 +28,16 @@ fn json_help_and_version_keep_clap_output() {
         .join(" ");
     assert!(help_text.contains("watches bound setup and each idle read"));
 
+    let expected: String = rtk_crypto::sha256(&std::fs::read(&binary).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     let version = Command::new(binary)
         .args(["--json", "--version"])
         .output()
         .unwrap();
     assert_eq!(version.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&version.stdout).contains(&expected));
     assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
 }
 

@@ -43,6 +43,10 @@ pub(crate) async fn open(
     }
     *open = None;
     let opened = Arc::new(open_local(runtime, state_dir).await?);
+    // A space that is unable to send must never prevent revocation or recovery.
+    if let Err(error) = share_renames(runtime, &opened).await {
+        tracing::warn!(target: "rtk_service", %error, "local rename notices await publication");
+    }
     *open = Some(opened.clone());
     Ok(opened)
 }
@@ -66,12 +70,12 @@ pub(crate) async fn adopt(runtime: &EndpointRuntime) -> Result<()> {
     if state.join("remote-broker.rce").try_exists()? {
         return Ok(());
     }
-    // An installation's further agents are in the org of its first one, which alone holds the root.
-    let root = runtime
+    // Only the founder holds the identity authority.
+    let authority = runtime
         .identity_keys()?
-        .signing_key(crate::endpoint::ROOT_KEY)
+        .signing_key(crate::endpoint::AUTHORITY_KEY)
         .map_err(domain)?;
-    if root.is_none() {
+    if authority.is_none() {
         return Ok(());
     }
     open(runtime, &state).await.map(|_| ())
@@ -146,44 +150,18 @@ fn under_root(
     Ok(next)
 }
 
-async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<LocalAuthority> {
-    let directory = state_dir.join("identity-authority");
+/// Root-signed configuration. An offline founder prepares the next one before
+/// disconnecting the root, including when the authority has never run here.
+pub(crate) async fn configuration(
+    runtime: &EndpointRuntime,
+    root_key: &SigningKey,
+) -> Result<Signed<OrgConfiguration>> {
+    let directory = runtime.state_directory().join("identity-authority");
     rtk_ipc::ensure_secure_socket_dir(&directory)?;
     let keys = runtime.identity_keys()?;
-    let root_key = keys
-        .signing_key(crate::endpoint::ROOT_KEY)
-        .map_err(domain)?
-        .ok_or_else(|| Error::denied("local authority root"))?;
-    // Absent once the principal's controllers are on another device: the authority is configured
-    // and has adopted the principal by then.
-    let [working, recovery] = crate::second_device::CONTROLLER_KEYS;
-    let operator = || {
-        runtime
-            .identity_keys()?
-            .signing_key(working)
-            .map_err(domain)?
-            .ok_or_else(|| {
-                Error::refused(Outcome::SeparationRequired, "local authority controller")
-            })
-    };
+    let [_, recovery] = crate::second_device::CONTROLLER_KEYS;
     let identity = runtime.endpoint().identity().await.map_err(domain)?;
     let org = identity.credential.statement.org;
-    let generation = runtime.broker_anchor().await?.generation;
-    let mut root = rtk_identity::OrgRoot::new(org, root_key.verifying_key())
-        .pinned(generation, None)
-        .map_err(domain)?;
-    root.pin_namespace(
-        &Signed::sign(
-            rtk_identity::OrgNamespace {
-                org,
-                domain: "local.invalid".into(),
-                root_generation: generation,
-            },
-            &root_key,
-        )
-        .map_err(domain)?,
-    )
-    .map_err(domain)?;
     let seeds = runtime
         .endpoint()
         .local_authority_seeds()
@@ -192,7 +170,7 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
     let config: Signed<OrgConfiguration> = match std::fs::read(directory.join(CONFIGURATION)) {
         Ok(bytes) => {
             let held: Signed<OrgConfiguration> = rtk_codec::from_slice(&bytes).map_err(domain)?;
-            under_root(held, &directory, &root_key, &identity.authority)?
+            under_root(held, &directory, root_key, &identity.authority)?
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let config = Signed::sign(
@@ -200,7 +178,7 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
                     version: 1,
                     org,
                     namespace: "local.invalid".into(),
-                    operators: vec![operator()?.verifying_key()],
+                    operators: vec![operator(runtime)?.verifying_key()],
                     feed_readers: vec![],
                     security_owners: vec![runtime.principal()],
                     org_recovery_controller: keys
@@ -219,7 +197,7 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
                     .map_err(domain)?
                     .public_key(),
                 },
-                &root_key,
+                root_key,
             )
             .map_err(domain)?;
             save(&directory, &config)?;
@@ -236,7 +214,7 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
                 authority: identity.authority.clone(),
                 ..config.statement
             },
-            &root_key,
+            root_key,
         )
         .map_err(domain)?;
         save(&directory, &renewed)?;
@@ -244,6 +222,47 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
     } else {
         config
     };
+    Ok(config)
+}
+
+fn operator(runtime: &EndpointRuntime) -> Result<SigningKey> {
+    let [working, _] = crate::second_device::CONTROLLER_KEYS;
+    runtime
+        .identity_keys()?
+        .signing_key(working)
+        .map_err(domain)?
+        .ok_or_else(|| Error::refused(Outcome::SeparationRequired, "local authority controller"))
+}
+
+async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<LocalAuthority> {
+    let directory = state_dir.join("identity-authority");
+    rtk_ipc::ensure_secure_socket_dir(&directory)?;
+    let keys = runtime.identity_keys()?;
+    let identity = runtime.endpoint().identity().await.map_err(domain)?;
+    let org = identity.credential.statement.org;
+    let anchor = runtime.broker_anchor().await?;
+    let generation = anchor.generation;
+    let mut root = rtk_identity::OrgRoot::new(org, anchor.root)
+        .pinned(generation, None)
+        .map_err(domain)?;
+    let (namespace, config) = if let Some(online) = crate::founded_root::online(state_dir)? {
+        (online.namespace, online.configuration)
+    } else {
+        let key = keys
+            .signing_key(crate::endpoint::ROOT_KEY)
+            .map_err(domain)?
+            .ok_or_else(|| Error::denied("local authority root"))?;
+        (
+            crate::founded_root::sign_domain(org, generation, "local.invalid", &key)?,
+            configuration(runtime, &key).await?,
+        )
+    };
+    root.pin_namespace(&namespace).map_err(domain)?;
+    let seeds = runtime
+        .endpoint()
+        .local_authority_seeds()
+        .await
+        .map_err(domain)?;
     for former in former_authorities(&directory)? {
         root.recertify(former).map_err(domain)?;
     }
@@ -252,7 +271,7 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
     let lease = rtk_store::SequencerLease::new(
         // The root names the holder, so another root is another generation.
         Generation(generation.saturating_add(1)),
-        rtk_proto::BrokerId::from_bytes(root_key.verifying_key().to_bytes()),
+        rtk_proto::BrokerId::from_bytes(anchor.root.to_bytes()),
     );
     journal
         .advance_generation(rtk_store::Scope::Org(org), lease.generation, lease.holder)
@@ -343,7 +362,7 @@ async fn open_local(runtime: &EndpointRuntime, state_dir: &Path) -> Result<Local
         authority
             .adopt_with_codes(command(
                 authority.configuration().org,
-                &operator()?,
+                &operator(runtime)?,
                 (record, facts.recovery_changes),
                 runtime.endpoint().now(),
             )?)
@@ -392,6 +411,18 @@ async fn sign_handle(
         .sign(request.statement_class(), request)
         .map_err(domain)?;
     Ok((controller.verifying_key(), signature))
+}
+
+async fn share_renames(runtime: &EndpointRuntime, authority: &LocalAuthority) -> Result<()> {
+    let id = rtk_kt::LookupIdentifier::Principal(runtime.principal());
+    if let rtk_kt::LookupResult::Found(proof) = authority.kt_lookup(id).await.map_err(domain)? {
+        runtime
+            .endpoint()
+            .share_local_renames(proof.entry)
+            .await
+            .map_err(domain)?;
+    }
+    Ok(())
 }
 
 pub(crate) async fn handle(
@@ -467,6 +498,9 @@ pub(crate) async fn handle(
             .publish_forward(forward, vec![signature])
             .await
             .map_err(domain)?;
+    }
+    if event.old.is_some() {
+        share_renames(runtime, &authority).await?;
     }
     event
         .new

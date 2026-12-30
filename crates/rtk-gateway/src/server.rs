@@ -282,6 +282,8 @@ impl Gateway {
         if parts.method == Method::GET && path == "/openapi.json" {
             let mut api = api::openapi();
             api["info"]["title"] = serde_json::json!("Ratatoskr gateway");
+            api["info"]["x-evidence"] =
+                serde_json::json!(rtk_sdk::services::env::evidence_reference());
             api["info"]["version"] = serde_json::json!(env!("CARGO_PKG_VERSION"));
             api["info"]["description"] = serde_json::json!(
                 "HTTPS gateway. Encryption ends at its declared operator. Every operation requires a scoped delegate credential; unsupported reach operations return unsupported-for-reach-class."
@@ -301,7 +303,7 @@ impl Gateway {
         if parts.method == Method::GET && path == "/.well-known/agent-card.json" {
             return Ok(json_response(
                 200,
-                serde_json::json!({"name":"Ratatoskr gateway","description":"Declared plaintext A2A recipient; delegated request/result operations, no authority from prose.","url":format!("{}/a2a",self.origin),"version":env!("CARGO_PKG_VERSION"),"protocolVersion":"0.3.0","capabilities":{"streaming":false},"securitySchemes":{"delegate":{"type":"http","scheme":"bearer"}},"security":[{"delegate":[]}],"defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],"skills":[{"id":"request-result","name":"Delegated requests and results","description":"Explicit Ratatoskr operations under caller authority","tags":["communication"]}],"operator":self.declaration.operator,"infrastructure":self.declaration.infrastructure}),
+                serde_json::json!({"name":"Ratatoskr gateway","description":"Declared plaintext A2A recipient; delegated request/result operations, no authority from prose.","url":format!("{}/a2a",self.origin),"evidence":rtk_sdk::services::env::evidence_reference(),"version":env!("CARGO_PKG_VERSION"),"protocolVersion":"0.3.0","capabilities":{"streaming":false},"securitySchemes":{"delegate":{"type":"http","scheme":"bearer"}},"security":[{"delegate":[]}],"defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],"skills":[{"id":"request-result","name":"Delegated requests and results","description":"Explicit Ratatoskr operations under caller authority","tags":["communication"]}],"operator":self.declaration.operator,"infrastructure":self.declaration.infrastructure}),
             ));
         }
         if path.starts_with("/l/") && matches!(parts.method, Method::GET | Method::POST) {
@@ -945,7 +947,7 @@ impl Gateway {
             .unwrap_or(serde_json::Value::Null);
         let result = match message["method"].as_str() {
             Some("initialize") => {
-                serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"rtk-gateway","version":env!("CARGO_PKG_VERSION")}})
+                serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"rtk-gateway","evidence":rtk_sdk::services::env::evidence_reference(),"version":env!("CARGO_PKG_VERSION")}})
             }
             Some("ping") => serde_json::json!({}),
             Some("notifications/initialized") => {

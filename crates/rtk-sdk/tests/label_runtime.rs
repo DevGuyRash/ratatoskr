@@ -1560,7 +1560,16 @@ async fn org_managed_admission_conservatively_records_the_enrollment_path() {
         .iter()
         .find(|m| m.certificate.device == bob.device)
         .unwrap();
-    assert!(member.admission.enrollment_host_operated);
+    assert!(!member.admission.enrollment_host_operated);
+    assert!(
+        alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .label_text
+            .contains("enrollment (independence from host unknown)")
+    );
     let info = alice.endpoint.space_info(space).await.unwrap();
     assert_ne!(
         info.label,

@@ -71,6 +71,8 @@ pub struct Pki {
     /// By how many days the clock of a device enrolled now runs ahead when it dates its first
     /// certificate, the one document of an enrollment nobody can make again.
     pub certified_ahead: std::sync::atomic::AtomicU64,
+    /// Whether a newly enrolled device runs code served by its host (§3.4).
+    pub host_serves_code: std::sync::atomic::AtomicBool,
 }
 
 impl Pki {
@@ -245,6 +247,7 @@ impl Pki {
             clock,
             pool,
             certified_ahead: std::sync::atomic::AtomicU64::new(0),
+            host_serves_code: Default::default(),
         }
     }
 
@@ -663,6 +666,12 @@ impl NewDevice {
     }
 }
 
+enum EnrollmentOrigin {
+    Legacy,
+    New,
+    Reissued,
+}
+
 impl Member {
     /// Create a device and run the client side of enrollment: the device generates its key,
     /// proves possession for a single-use ticket, self-signs its first-device certificate, and
@@ -737,7 +746,16 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
     ) -> Member {
-        Self::enroll_identity(pki, seed, kind, feeds, custody, org_managed, true).await
+        Self::enroll_identity(
+            pki,
+            seed,
+            kind,
+            feeds,
+            custody,
+            org_managed,
+            EnrollmentOrigin::New,
+        )
+        .await
     }
 
     /// Reproduce a stored signature made before IDs were derived from the home.
@@ -749,9 +767,24 @@ impl Member {
             pki.feeds(1),
             KeyCustody::PrincipalHeld,
             false,
-            false,
+            EnrollmentOrigin::Legacy,
         )
         .await
+    }
+
+    pub async fn reissued(pki: &Pki, seed: u64) -> Member {
+        let member = Self::enroll_identity(
+            pki,
+            seed,
+            PrincipalKind::Human,
+            pki.feeds(1),
+            KeyCustody::PrincipalHeld,
+            false,
+            EnrollmentOrigin::Reissued,
+        )
+        .await;
+        configure_default_consent(pki, &member.endpoint, member.principal).await;
+        member
     }
 
     async fn enroll_identity(
@@ -761,10 +794,10 @@ impl Member {
         feeds: Signed<AuthorityFeeds>,
         custody: KeyCustody,
         org_managed: bool,
-        home_bound: bool,
+        origin: EnrollmentOrigin,
     ) -> Member {
         let mut member =
-            Self::unpublished(pki, seed, kind, custody, org_managed, None, home_bound).await;
+            Self::unpublished(pki, seed, kind, custody, org_managed, None, origin).await;
         let endpoint = &member.endpoint;
         let certificate = endpoint.identity().await.unwrap().certificate.statement;
         member.facts.kt.push(pki.kt(certificate));
@@ -787,7 +820,16 @@ impl Member {
         org_managed: bool,
         kt: Option<rtk_sdk::KtTrust>,
     ) -> Member {
-        Self::unpublished(pki, seed, kind, custody, org_managed, kt, true).await
+        Self::unpublished(
+            pki,
+            seed,
+            kind,
+            custody,
+            org_managed,
+            kt,
+            EnrollmentOrigin::New,
+        )
+        .await
     }
 
     async fn unpublished(
@@ -797,7 +839,7 @@ impl Member {
         custody: KeyCustody,
         org_managed: bool,
         kt: Option<rtk_sdk::KtTrust>,
-        home_bound: bool,
+        origin: EnrollmentOrigin,
     ) -> Member {
         let dir = tempfile::tempdir().unwrap();
         let keystore = Arc::new(MemoryKeyStore::new());
@@ -825,21 +867,21 @@ impl Member {
         .unwrap();
         let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
         let claim = ticket.redeem(&token, &proof, now).unwrap();
+        let served = &pki.host_serves_code;
+        let class = if served.load(std::sync::atomic::Ordering::Relaxed) {
+            ClientClass::HostTrusting
+        } else {
+            ClientClass::Native
+        };
         let nonce = rand16(&mut rng);
+        let home_bound = !matches!(origin, EnrollmentOrigin::Legacy);
         let principal = if home_bound {
             PrincipalCredential::id_for_home(pki.org, nonce)
         } else {
             PrincipalId::from_bytes(nonce)
         };
         let mut template = ticket
-            .certificate_template(
-                &claim,
-                principal,
-                ClientClass::Native,
-                custody,
-                now,
-                Some(claim.device),
-            )
+            .certificate_template(&claim, principal, class, custody, now, Some(claim.device))
             .unwrap();
         template.issued_at = template.issued_at.saturating_add(DurationMs::from_days(
             pki.certified_ahead
@@ -858,6 +900,7 @@ impl Member {
         let credential = Signed::sign(
             PrincipalCredential {
                 enrollment_passkey: None,
+                reissued: matches!(origin, EnrollmentOrigin::Reissued),
                 home_nonce: home_bound.then_some(nonce),
                 principal_id: principal,
                 kind,

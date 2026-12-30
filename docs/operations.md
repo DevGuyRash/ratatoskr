@@ -60,6 +60,8 @@ A replacement E2 executor refreshes execution evidence under its own claim befor
 
 Each space keeps the latest 8,192 unacknowledged receipts and denials for each sending device. The device reads pages of 128 and acknowledges each page after storing it. If older reports were evicted, `rtk explain message` warns the sender about the gap for that space. It cannot identify which messages lost reports. During normal service both signed deletion claims survive replay of the complete authority journal. While a restored embedded broker serves messages with an evidence gap, it can only store incoming claims on the primary. Ping inspection gives the latest signed acceptance and `last_ping_possible_duplicates`, the number of earlier attempts of that event which may also have reached the sink. A missing count means the receipt predates counting or there is no receipt.
 
+A package with a signed public pool configures those witnesses automatically. The broker registers its log keys with them. After starting the server, run `rtkd server check --dir /srv/ratatoskr/server` and wait for a quorum before inviting members. Without a public list, [add independent witnesses](#add-independent-witnesses) yourself. An invalid public list stops setup. The embedded broker in `rtk up` stays member-operated.
+
 `init` makes everything and starts nothing. It prints the fingerprint of the connection file, which you need below. Then let systemd run the server. Put this in `/etc/systemd/system/ratatoskr.service`:
 
 ```ini
@@ -89,7 +91,7 @@ sudo systemctl enable --now ratatoskr
 |---|---|
 | `connection.toml` | What you hand out. Everything in it is public. |
 | `broker/` | The broker's configuration `broker.toml`, its keys, certificate and databases |
-| `operator/` | Your own daemon: your identity and the organization's root and identity authority. Use it with `rtk --state-dir /srv/ratatoskr/server/operator` |
+| `operator/` | Your daemon holds your identity and the online authority key. Move the organization's root offline after setup. Use it with `rtk --state-dir /srv/ratatoskr/server/operator` |
 
 **Whoever can read this directory, or a copy of it, is your organization.** `broker.toml` holds no secret. Edit it to declare how long you keep logs, how you encrypt disks and how you answer legal demands. Until you do, members read "not declared by the operator".
 
@@ -141,7 +143,7 @@ rtk --start-daemon enroll --ticket @invitation
 rtk daemon run
 ```
 
-The machine makes its own keys, and the claim travels through the broker to your daemon. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
+The machine makes its own keys, and the claim travels through the broker to your daemon. The new device and the operator daemon can connect to different nodes of [one cluster](#enrollment-on-a-cluster). Raft nodes relay the claim and answer over their pinned peer connections. With the PostgreSQL coordinator the nodes exchange encrypted requests and answers through the lease database, even without peer connections. The device waits up to 25 seconds by default. If a connection breaks, repeat the same command on the same machine with the same invitation. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
@@ -204,6 +206,42 @@ If `rtk consent review` reports a change this device cannot read, bring another 
 
 If no copy survives, run `rtk consent reset` to preview a new list. It keeps known denials, asks about first contact and admission, and denies the other actions. A block known only to a lost device cannot be reconstructed. Review the proposed rules and the devices that will miss them. Repeat with `--code CODE` to sign on this machine or follow the instructions for signing on a separate device. A single controller signature starts the objection window. Check the resulting rules with `rtk consent ls`.
 
+#### With organization sign-in (OIDC)
+
+After checking the connection file and running `rtk connect`, use the same fresh state directory on your own computer.
+
+```sh
+rtkd device enroll --state-dir ~/.local/state/ratatoskr --oidc
+```
+
+Open the printed address in a browser on that computer. Check that you recognize your organization's sign-in page before entering anything. Never forward this URL. Return to the terminal, read which keys you are about to make, confirm, then use the local passkey page as described above. Write down the recovery code. Sign-in creates a new identity each time you enroll a first device. For a second device or a lost one, use linking or recovery.
+
+An agent on another computer connected to the same organization can start this for you through the daemon's `enroll` operation. This requires a connection file on that computer and is unavailable on the operator’s own installation. The agent receives a signed `handover`, instructions and the same privacy notice you see before the address. Save just the handover in a file named `start` on your own connected computer and add `--handover start` to the command above. You still sign in and confirm there. The agent never needs the URL, a code or your passkey.
+
+```sh
+rtk --start-daemon enroll --args '{"new_device":false,"display_name":"","link":{"step":"org-sign-in"}}'
+```
+
+Each start lasts ten minutes and works once. Restarting the operator daemon invalidates outstanding starts. A decline returned by the provider ends the command. If the page does not load or return you to the client, stop with Ctrl-C. For `target-unavailable` check connectivity. For `not-admitted` check the clock and provider settings. Repeat the command without a handover on the same computer. A sealed ticket allows ten minutes for a new admission. If the organization already admitted this device and the reply was lost, retry even after that deadline. The same device can retrieve the original identity and recovery code until you confirm writing it down. If the ticket expired unused, sign in again. For `capability-absent` ask the operator to configure sign-in or issue a human invitation.
+
+**Operator setup.** Register a dedicated public native client for authorization code flow with S256 PKCE, an IPv4 loopback redirect `http://127.0.0.1:PORT/oidc` with a dynamically assigned port, and RS256 ID tokens. The provider must honor `prompt=login` and `max_age=0` and include `auth_time` in the token. The authority checks that both authentication and token issuance occurred since this enrollment started, allowing 60 seconds of clock skew. The same tolerance applies to a future `nbf`. Expiration is strict. Restrict access to eligible members at the provider. Everyone who can sign in for this client can enroll, including someone expelled from Ratatoskr if you leave them eligible. Remove access there before expelling them here. Changing provider access alone leaves existing devices enrolled.
+
+Put the following public settings in `operator/oidc.json` inside the server directory, readable by the operator daemon. Use the exact issuer and HTTPS endpoints from the provider, without queries or fragments. Replace the example key with the provider's signing public key in base64 PKCS#1 DER form. Update it on rotation. Removing the file disables new sign-ins. The daemon reads it on each request.
+
+```json
+{
+  "issuer": "https://login.example.org",
+  "authorization_endpoint": "https://login.example.org/authorize",
+  "token_endpoint": "https://login.example.org/token",
+  "client_id": "members",
+  "rs256": "REPLACE_WITH_PUBLIC_KEY"
+}
+```
+
+Request only a pairwise subject and the required protocol claims for this client. The device asks for `openid` alone and sends only the ID token encrypted to the organization's identity authority. That authority can read every claim the provider puts in it, then discards it. The provider learns when you enroll. The broker sees the enrollment exchange and its timing. The provider receives a nonce calculated from two public keys visible to the broker. Together they can match your provider account to the new principal. Neither the access token nor the browser code goes to the broker or authority.
+
+The token endpoint must support TLS 1.3. For a private provider, install `oidc-route.json` locally in the enrolling state directory with `origin` set to the exact HTTPS token origin, `addresses` an array of approved IP strings and `ca` the base64 DER CA certificate. An empty array uses public DNS and an empty string uses public roots. The browser must also trust the sign-in site.
+
 ### By a link instead
 
 With a link nothing is carried back and forth: you compare a short code with whoever used it, and say yes. It needs a second device of yours that your agents cannot reach, and a team space in which you may invite.
@@ -224,7 +262,21 @@ rtk --state-dir /srv/ratatoskr/server/operator handle issue \
 rtk dm ada@example.org                                                  # anywhere
 ```
 
+When you use a handle with `handle resolve`, `dm` or an invitation, the daemon uses its public-fetch relay settings for the exact name and its log checkpoint. A failed relay stops the lookup. The relay configuration must cover the target broker, including for a partner name. For direct reads the daemon prints “The host sees the fetch IP.” to its standard error before sending. Opening a conversation still identifies you to your broker.
+
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
+
+On the server, run `rtk handle reserve --args '{"handle":"office@example.org"}'` as the domain operator to keep an unused name and its lookalikes unavailable. Reservations remain private to the issuer. Lookup gives the same answer as for any unissued name.
+
+To authorize a forward, the member runs `rtk handle approve --args '{"principal":"principal:…","from":"old@example.org","to":"new@example.org","forward_until":…}'` with an absolute Unix time in milliseconds up to 90 days ahead. Give the returned result privately to the operator as the arguments to `rtk handle rename`. Changing the names or deadline invalidates the signature. The operator can rename without approval by omitting the deadline. A retired name always reports `handle-retired`. While a forward is live the reason includes the principal ID, organization and deadline. Check the destination and address it explicitly.
+
+Read `handle_changes` in `rtk space get SPACE` or `rtk space list` for changes of a current member’s name since this device joined. Each event shows the principal, both full names, time and who initiated it. “Renamed by” names the organization. These events arrive when the endpoint learns the change from the witnessed home log. They require no list of shared spaces at the issuing server. For an installation without a domain, members receive a sealed notice from the principal about its own `@local.invalid` name instead.
+
+### Linking names across organizations
+
+Each organization issues its own principal and handle. On a member device that trusts both home logs, run `rtk handle successor --args @request.json`. Set `action` to `sign`, give the old and new names in `from` and `to`, their IDs in `from_principal` and `to_principal`, and an absolute `expiry` in Unix milliseconds. Omit `forward_until` to share only a statement. To allow a forward, set it to a time no later than expiry or 90 days from the first signature.
+
+Pass the returned `request` privately to the other controller. Check the two names, IDs and times before signing the same request on the other device. A reader can set `action` to `verify` on the returned request and check the statement with the same command. This grants no rights and transfers no memberships. To publish a live forward, the old domain operator sets `action` to `publish` on the two-signature request. This retires the old name permanently. Information published in log history can outlast the forwarding deadline.
 
 ### Check a key
 
@@ -316,7 +368,15 @@ From then on the server takes nothing from this member any more and gives them n
 
 **In their spaces** the daemon of any member removes them by itself, within minutes of being online, also where that member may remove nobody else, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. That holds for the only administrator of a space too. Nobody administers it afterwards, so open a new one where you want to invite people. A direct space with them has nobody left on the other side, and `rtk dm` opens a new one once they are back. The same happens to a device that its owner revokes with `rtk device revoke`.
 
-**Every agent is a member of its own.** Expelling a person does not expel their agents, and expelling one agent leaves the others. Expel each of them, and cancel invitations you gave that person and nobody has used. No command lists the members of your organization, so keep a list of whom you invited and the principal each one got.
+**Every agent is a member of its own.** Expelling a person does not expel their agents, and expelling one agent leaves the others. Expel each of them, and cancel invitations you gave that person and nobody has used. To see whom you can remove, run this on the server.
+
+```sh
+rtk --state-dir /srv/ratatoskr/server/operator org-root members
+```
+
+For a separate identity authority use `rtkd org-root members` instead. On a server initialized with `rtkd server init`, only the operator daemon that issued the invitations can show the list. It includes its own principal. Check the principal ID and first device with the member before expelling anyone. A local agent name or a handle may be missing. A warning means the credential changed or the operator lacks the original enrollment record. Unused invitations and expelled or replaced principals are absent. During removal or while a restored operator reads the journals and waits for missing credentials, `policy-input-stale` means the list is incomplete. Leave the daemon running, let the members reconnect and try again.
+
+The command shows 50 entries by default. With `--json`, read `reply.result.items`. If `next_cursor` is present and non-null, repeat with `--args '{"limit":50,"cursor":"CURSOR"}'`, substituting the entire returned cursor. If membership changed, discard the earlier pages and start again without a cursor. An agent with the operator's local API access calls `org-root.members` with the same arguments. An ordinary member gets `not-admitted` and a managed agent without operator rights gets `policy-denied`.
 
 ## Share a file by link
 
@@ -349,6 +409,15 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 
 Credentials (30 days) are renewed when 10 days are left.
 
+### Keep a founder's root offline
+
+1. After founding with `rtk up` or `rtkd server init`, finish any initial signer and partner setup. Stop the founder and its server. Use the founder's state directory for STATE (the server's `operator` directory for a server). Connect encrypted removable storage on the founder's machine. Choose a private directory KEYS on it, outside STATE and the server backup tree.
+2. Run `rtkd org-root renew --state-dir STATE --key-dir KEYS` as the founder. Check the organization and fingerprints before confirming. The first run saves the original root in KEYS and removes it from the daemon key store. Protect earlier backups that still contain the root. Keep the whole KEYS directory together, including its machine key. The store is bound to this machine.
+3. Record the renewal deadline. Disconnect the storage and keep it locked away. Restart the server and founder. The online key signs routine credentials without the root. Give new members the updated connection file. A separately operated broker needs the updated authority certificates too.
+4. Repeat steps 1 through 3 with the same KEYS before the one-year deadline. Each renewal replaces the online key under the same root. Run `rtk daemon status` for the expiry warning and command during the last eight days. If the certificate lapses, use the same command before reconnecting. If the command was interrupted, leave the founder stopped and repeat it with the same storage.
+
+This procedure needs a trusted founder machine while the drive is connected. For a root that never connects to that machine, use a separately hosted identity authority. The founder commands that require a locally held root, including root rotation and signing partner changes, are unavailable once it has been taken offline.
+
 **Keep every computer's clock within a minute of the server's.** With a smaller difference, joining the organization takes up to a minute longer, and [a few steps](FOLLOWUPS.md#clocks-and-long-absence) have to be done again a little later. More than a minute behind the server, or more than five minutes ahead of it, whatever needs the server's latest news is refused with `policy-input-stale`. A fresh reply can identify a clock error. On a stale read, check `rtk daemon status` for the last measured difference of more than a minute, including when this computer is one to five minutes ahead. The daemon measures it on connection and on dated replies to its own challenges. Before a secure connection succeeds, a certificate failure can also mean that this computer has the wrong date. Set the clock right and repeat the command.
 
 **Keep the server's clock right,** and check it before `rtkd server init`. If somebody changes their devices or keys while it is more than an hour off, and changes them again after it was set right, their identity can stop working, and nothing repairs it ([details](FOLLOWUPS.md#clocks-and-long-absence)).
@@ -362,6 +431,12 @@ A draft is available only to its uploading device for at most 14 days from the f
 Use a single consistent private volume for the active `blobs` tree on every node sharing a PostgreSQL primary. It must support locking, durable rename and synchronous visibility of writes and removals. Two running brokers never share an identity: the older one closes. A broker with another identity can enforce holds and remove drafts, but cannot read which message uses a file. It serves those files only after a succession has handed them over. Do not serve stale replicas or start an empty volume as a replacement. A node that cannot verify current authority must stop transfers and cleanup. Restrict access to `blobs/keys` to serving nodes. Do not snapshot this directory into routine backups. The server rotates the private sealing key every 21 days. Its validity ends 28 days from the start of the slot. Instructions can travel for seven days from sealing. Retirement follows seven days after expiry. A final move carries the active rotation. Keep the old machine fenced and retire the old copy.
 
 Restore the primary with its messages and encrypted file registers together. Restore the chunk volume and replay both journals before serving or removing files. Do not restore a second list of associations. The broker closes old view attempts, checks surviving chunks and withholds drafts, cards and uses it cannot establish. A file accepted since the backup can be lost even if its bytes survive. A fresh upload must use fresh encryption. Check the restore report for withheld and missing counts and deferred cleanup. Keep withheld bytes through the greatest retention floor since the backup measured from fencing, or from restore start if there was no earlier fence. The broker logs `cleanup of withheld files deferred` with the date when it starts and whenever the date changes, and `withheld files released` once they can go. Longer duties still apply. Broker backups may retain ciphertext and file associations for up to the declared backup period after removal. Keep the broker seed separate from database access. A readable server backup can expose those associations.
+
+### Check a device after restoring a backup
+
+Run `rtk daemon status` and read `device_checkpoint`. Compare `local` with `broker` (the last startup comparison) and `member` (the highest signed count returned by another reader). A missing count means no evidence. Each reader saves a signed count for its peers and returns it through the server. The daemon checks cached replies at startup and keeps asking while connected. If nobody saw the newer count or the server withholds replies, two matching backups can still conceal a loss.
+
+When `regressed` is true, the server has lost device history. Work with outside effects stops. Check with the server operator before accepting the loss. Read `rtk space recovery --args '{"space":"SPACE"}'`, then use `rtk space recover --args '{"step":"acknowledge-regression"}'` and review the proposal with `rtk confirm`. Reconnect with `rtk up`.
 
 ### Back up
 
@@ -515,11 +590,43 @@ If a final backup or a restore is interrupted, type the same command again. It g
 
 Keep the address that is in the connection file, because members look for the server there. Certificates you gave with `--tls-cert` have to be at the same path on the new machine. An agent that works on the server itself is bound to its machine: expel it and invite a new one.
 
+### Enrollment on a cluster
+
+Give every broker its own state directory, `broker.seed`, address and TLS configuration. All nodes must use the same primary, authority and evidence stores, organization anchors, witness policy and lease coordinator. Use either Raft with the same member list and pinned peer links, or PostgreSQL with the same lease database. A standalone broker needs no extra key.
+
+Before the first start of a new cluster, create one private file with `(umask 077 && openssl rand 32 > cluster.seed)` in an empty directory. Transfer that same file privately to each node’s state directory and keep a protected backup. It supplies the server’s transparency signer, VRF, member-operated co-signer, private member journal anchors and PostgreSQL enrollment relay key. Keep the object journal key separate. Never copy a node’s `broker.seed` to another node.
+
+Provision the operator’s initial log entry once. For Raft you can do this before the election by starting only the first broker with the shared stores, `cluster.seed`, the operator’s `bootstrap_kt` file and the single coordinator. Stop it, remove the bootstrap setting and configure the cluster before starting the nodes. The nodes replay one ordered log from the authority journal. They refuse admissions if they cannot verify it. Different histories from older development builds cannot be joined. Set up a new cluster with empty stores and fresh pins in that case.
+
+To move the operator after a node stops, stop its daemon, install the surviving node’s connection file with `rtk connect` after checking its fingerprint, then restart the same daemon with its existing state. The endpoint and broker key change. The organization, log key and VRF stay pinned. Allow the old leases to expire and Raft to elect a leader. A partition without a majority cannot grant a new Raft lease. If an enrollment was interrupted, repeat it with the original invitation on the original device.
+
 ### Several brokers over one PostgreSQL database
 
 `rtkd server` sets up one broker with its databases on its own disk. If you run several brokers over a shared PostgreSQL database and put that database back from a backup, start **every** broker with `rtkd broker --config FILE --restored`. Each one knows only what was started on its own machine.
 
+## Compare a space with another member
+
+When a log checkpoint and other members are available, `rtk checkpoint` also queues a sealed request for their views. Check `rtk space get SPACE_ID` for replies. A request can be delayed by the network or by a peer limiting repeated requests. Group members also exchange copies over their shared direct conversation when every device in it belongs to the group.
+
+In `rtk space get SPACE_ID` and `rtk space list`, look under `member_classes` for the `comparison` next to each device. Your own row has no comparison. A peer you have never compared with is `unchecked`, even if another peer agrees. A new epoch or an expired comparison makes an earlier agreement `stale`. The separate space-wide state also covers the confirmation of a newcomer’s starting state.
+
+Each of you runs `rtk checkpoint --args '{"space":"SPACE_ID"}'` with the same space ID. Call each other on a separate trusted channel. Check the space and epoch first. If the epochs differ, let both devices catch up and try again. Read all eight groups of digits to each other. If they differ at the same epoch, stop using the space and keep both signed checkpoints for investigation. A match checks the shared MLS epoch. It does not attest to log freshness or message delivery. The number also works offline. With `--json`, use `Checkpoint::safety_number` on the decoded signed statement.
+
+### Require another comparison before sending
+
+In the full template policy supplied to `space.create` or `space.update`, set `"checkpoint_before":["approval","secret","billing.transfer"]` to require a separate exchange before each approval, secret message or request whose operation is exactly `billing.transfer`. Use the content kind `request` for every request or `text` for every text message. An empty list clears this rule. Until a peer signs a matching view that covers the new question, the send waits with `verification-stale`, even when the previous agreement is recent. A space without another member cannot complete such a send. The rule covers sending content, so maintenance controls can still get through.
+
+### Prepare recovery after a member contradicts itself
+
+The default is manual. To prepare a replacement automatically when a person confirms `acknowledge-contradiction`, put `propose_after_contradiction = true` at the top of `daemon.toml` and restart that daemon. Choose one proposer among the members. When a member’s own signatures prove the conflict, the proposer’s device prepares a plan excluding the proven offenders and carrying no history. A broker conflict still needs a new sequencer. For an unattributed dispute, people choose who goes on.
+
+Read the proposal ID in `rtk space recovery SPACE_ID`. Get the invitations with `rtk space recover --args '{"step":"propose","space":"SPACE_ID"}'`. If preparation could not finish, that command tries again. Review and confirm the plan separately. Each survivor must agree before completion. The original space stays stopped.
+
 ## Add independent witnesses
+
+When witness contact fails, `rtk space get` shows a previously verified comparison as `stale` immediately. New admissions to a host-confidential space stop immediately. Existing members can still send until the last agreement ages past the space’s verification window. After that, messages wait for witness contact and a fresh comparison. A contradiction stops sending immediately.
+
+New spaces record the configured independent witness keys and threshold when created. To choose a subset, run `rtk space create --name project --witnesses @selection.json`. The file contains `{"witnesses":["KEY_ONE","KEY_TWO"],"threshold":2}` with each placeholder replaced by the 64 hexadecimal digits of a configured public key. Changing a connection file cannot substitute different keys in existing spaces. While the old witnesses are still available, use `space.update` with `witnesses` to change the group policy.
 
 Until independent parties watch the log, members rely on you alone to list every device truthfully, so their spaces are labeled *sealed* and never *host-confidential*. A witness is a small server that another party runs on infrastructure of its own. At least two have to agree, and none may be yours.
 
@@ -633,7 +740,7 @@ A server that passes requests on between two others checks each sender itself, s
 **What happens when a writer stops?** The durable journal append commits the decision. If it never landed, retry with the same request identifier. If it landed but the primary transaction failed, the server finishes it automatically. The primary records the change, its journal position and any removal notification together. Delivery starts after that transaction commits.
 
 - **One server**, including an embedded server, checks for unfinished entries and closes affected idle sessions while running. After a stop it checks the full journals at startup. Restoring a backup still requires proof of completeness. A local journal alone cannot supply that proof.
-- **Several servers sharing PostgreSQL** can each finish a principal or organization entry under the primary lock, without waiting for lease expiry or changing generations. This includes progress for another server's transparency journal. Only its owner publishes to that log or advances its generation. A returning writer checks its generation as usual and recovers its own log. PostgreSQL ends a store transaction left idle for ten seconds, including one held by a frozen process. While waiting for journal reads or appends, the same task sends a statement every three seconds so a slow catch-up can finish. A frozen task sends nothing.
+- **Several servers sharing PostgreSQL** can each finish a principal or organization entry under the primary lock, without waiting for lease expiry or changing generations. The transparency log has one writer at a time. Every node checks the shared journal and applies missing publications before using the log. Each node keeps its own generation for detecting a restored copy. PostgreSQL ends a store transaction left idle for ten seconds, including one held by a frozen process. While waiting for journal reads or appends, the same task sends a statement every three seconds so a slow catch-up can finish. A frozen task sends nothing.
 - **Space changes and execution evidence** go through the space's actor, which refreshes its view. Succession needs the space lease and all storage fences. A PostgreSQL lease normally expires after ten seconds. With **Raft**, new leases also need a reachable majority. Replaying an existing principal removal requires no new lease.
 - **SQL journals** record changed scopes in the append transaction. **Object journals** record the highest pending position per journal and scope in the shared primary before updating the head. Idle recovery polls read only that index. PostgreSQL uses up to four additional connections to the primary. If the primary cannot record the position, the writer stops before committing the head. After an outage the server resumes checking pending positions. A failed head update can leave an extra candidate until the next append at that position. Only a committed head can be applied. Startup still checks the full scope registry on both kinds of store.
 - **Partners** resume from saved positions, replay applied history and then follow new applications. Each incoming link queues at most 256 authority frames and 8 MiB of encoded data, plus the event being processed and the frame waiting for room. Each sending partner also has a separate limit across the receiving deployment of 256 verified requests awaiting a writer and 8 MiB of payload. A full queue delays that partner and its checkpoint. A stalled link can reset after 40 seconds and replay on reconnection.
@@ -678,6 +785,20 @@ A reviewed twin read requires two different authorization codes for the same sub
 
 If either response is lost, keep the original attempt. The custodian can return a completed pair or request closure of both issuer keys, retaining each confirmed closure across interruptions. A partial result never activates a pair. The issuer must answer for both keys before closure is complete.
 
+## Replacing a credential
+
+Give `secret put` the same handle in `rotates`. Generating or exchanging a new independent value adds a term to the recovery sum. At the live value limit, retire the old credential at the issuer or include `accept-unevidenced-recovery` in the policy acknowledgments. Check the current recovery sum and live count on the confirming device before accepting this exception. A changed sum requires a new decision.
+
+To keep the same partitioned limit across rotations, set `policy.budget` to `{"mode":"carry"}`. Keep the same recipients and custodian keys. Each custodian deducts prior uses and transfers from its original slice, including spending while approval was pending. An explicit new allocation starts fresh. Sequenced counts cannot carry across policy digests.
+
+### Revoking a replaced key
+
+On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","generation":1}'` to record a report about a frozen generation. It stays in the sum as “claimed revoked”. For an exchange with a [settlement endpoint](#when-an-exchange-ends-without-an-answer), add `"client_id":"PUBLIC_CLIENT_ID"` to ask that issuer to revoke the old credential. This closes both keys of an exchanged pair. Only an authenticated answer for the original issuance or an enforced issuer expiry removes a term. A failed request can be retried. Check the count in the result and the remaining terms with `rtk secret get --args '{"handle":"HANDLE"}'` or `rtk explain secret HANDLE`. The new generation stays in use.
+
+## Ending a shared credential
+
+Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.
+
 ## When an exchange ends without an answer
 
 An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows. After installation the daemon acknowledges the sealed answer so custody can discard its recovery copy. The attempt and its spent key remain on record. Losing that acknowledgement cannot redeem the code again.
@@ -707,7 +828,6 @@ If the check fails at creation, share the original link or make a new one after 
 Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest, with what to do by hand.
 
 - **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. A space cannot move to another server either.
-- **No command lists your organization's members.** Keep a list of whom you invited and the principal each one got.
 - **People on the servers of two organizations cannot share a space.**
 - **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
@@ -715,6 +835,12 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 ### Moderate directory cards
 
 To hide a listing on this broker, add a top-level `suppressed_cards = [{ principal = "PRINCIPAL_ID" }, { space = "SPACE_ID" }]` before the first table in the broker TOML. Substitute the IDs to suppress and omit any unwanted entries. Restart the broker. Suppression follows the subject through edits, relisting and journal replay. Remove the entry and restart to show the latest card if still listed. Owners still see their listing policy and signed card. Public join-card reads stop and transparent feeds omit the card title and description. Exact handles, membership, feed posts and previously obtained copies are unaffected.
+
+### Check a public verifier
+
+Run `rtkd release show --channel FILE` on the packaged channel. Compare each reviewed verifier key and operator with the signed declaration from `rtkd verifier-key`. That declaration says what the service sees and commits to its availability. Put the public keys of the pool members in the top-level `pool_verifiers` array of the plan for `rtkd verifier-init`, using the exact `statement.key` values from their declarations. Use the same plan for `verifier-install` and the same package on all machines. Other members are peer organizations you choose and check yourself.
+
+The installer checks the signed public list, curation history, operator facts, availability and visibility statement. Do not count the same operator for both witnessing and verification. Check `checked_pool_verifiers` and the live signature count with `rtkd verifier-check`. A change of membership requires `rtkd verifier-change`. This build has no qualified hardware counter driver.
 
 ### Custodian commit recovery and verifier time (§7.11)
 

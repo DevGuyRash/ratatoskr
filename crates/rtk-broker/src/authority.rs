@@ -35,7 +35,7 @@ where
         return Ok(lease);
     }
     let fenced = shared.journals.authority.head(scope).await?.generation;
-    if scope == crate::kt::scope(&shared.keys)? {
+    if scope == crate::tenure::scope(&shared.keys)? {
         crate::tenure::require_last(&shared.state_directory, fenced)?;
     }
     take(shared, scope, fenced).await
@@ -52,12 +52,13 @@ where
     J: JournalStore + Clone + 'static,
 {
     let lease = shared.leases.acquire(scope, fenced).await?;
-    let own_log = scope == crate::kt::scope(&shared.keys)?;
-    if own_log && let Err(error) = crate::tenure::note(&shared.state_directory, lease.generation) {
+    let own_tenure = scope == crate::tenure::scope(&shared.keys)?;
+    if own_tenure && let Err(error) = crate::tenure::note(&shared.state_directory, lease.generation)
+    {
         shared.leases.release(scope);
         return Err(error);
     }
-    if own_log {
+    if own_tenure {
         crate::mirror::boundary("generation_file")?;
     }
     if let Err(error) = shared
@@ -70,7 +71,7 @@ where
         shared.leases.release(scope);
         return Err(error.into());
     }
-    if own_log {
+    if own_tenure {
         tracing::info!(
             generation = lease.generation.0,
             "authority journal accepted this server's generation"
@@ -309,7 +310,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     use crate::wire::RemovalGround;
-    let Some(entry) = shared.kt.entry(principal)? else {
+    let Some(entry) = crate::kt::held(shared, principal).await? else {
         return Ok(());
     };
     let Some(set) = entry.controller_set else {

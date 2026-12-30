@@ -106,6 +106,25 @@ pub struct Recovery {
     pub probability: f64,
     pub guarantee_available: bool,
 }
+/// The creator's pre-replacement observation, signed with the policy. RCE
+/// carries the exact floating-point representation as an integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryDisclosure {
+    pub probability_bits: u64,
+    pub live: u64,
+    pub guarantee_available: bool,
+}
+
+impl Recovery {
+    pub fn disclosure(&self) -> RecoveryDisclosure {
+        RecoveryDisclosure {
+            probability_bits: self.probability.to_bits(),
+            live: self.unevidenced_live_values as u64,
+            guarantee_available: self.guarantee_available,
+        }
+    }
+}
+
 impl LineageRegistry {
     /// Revoke or burn a handle this custodian created (registered here) but does not hold, for
     /// example an activated import whose envelope its creator's endpoint still carries. It is
@@ -524,6 +543,24 @@ impl LineageRegistry {
         }
         Ok(r)
     }
+    /// Only a replaced lineage can be retired through the creator's replacement operation.
+    pub fn replaced(&self, version: VersionId, slot: SecretHandleId, creator: PrincipalId) -> bool {
+        self.versions.get(&version).is_some_and(|v| {
+            v.slot == slot
+                && v.principal == creator
+                && !v.active
+                && self
+                    .current
+                    .get(&slot)
+                    .and_then(|id| self.version(*id))
+                    .is_some_and(|current| current.lineage != v.lineage)
+                && self
+                    .ledgers
+                    .get(&v.lineage)
+                    .is_some_and(|l| l.status() == LedgerStatus::Frozen)
+        })
+    }
+
     /// Cleanup is never charged and is allowed when all leakage budgets are exhausted.
     pub fn record_death(
         &mut self,

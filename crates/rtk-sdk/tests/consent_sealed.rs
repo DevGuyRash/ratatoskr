@@ -570,6 +570,7 @@ async fn whoever_lost_every_device_starts_their_rules_anew() {
     let mut rng = SeededRng::from_u64(8_483);
     let next = RecoveryCode::generate(&mut rng);
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal,
         old_key: Some(code.verifying_key()),
         new_key: next.verifying_key(),

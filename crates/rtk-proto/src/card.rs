@@ -3,33 +3,12 @@
 //! tier class of the declared availability; quiet hours and the dormant-capable declaration stay
 //! in the sealed in-space projection.
 
+use rtk_codec::present;
 use rtk_crypto::{StatementClass, X25519Public};
 use rtk_types::{CapabilityId, ConfidentialityLabel, PrincipalId, SpaceId, Timestamp, WakeTier};
 use serde::{Deserialize, Serialize};
 
 use crate::sign::{Statement, classes};
-
-// Keep the original bytes (and signatures) for fields formerly always supplied.
-// An absent declaration omits the key. A present one has no Option tag.
-mod present {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error as _};
-
-    pub fn serialize<T: Serialize, S: Serializer>(
-        value: &Option<T>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        value
-            .as_ref()
-            .ok_or_else(|| S::Error::custom("missing card field"))?
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<T>, D::Error> {
-        T::deserialize(deserializer).map(Some)
-    }
-}
 
 /// What the card describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -88,8 +67,6 @@ pub struct EgressSummary {
 /// The availability the directory entry shows: declared policy, never measured state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardAvailability {
-    /// Whether introductions are accepted.
-    pub accepts_introductions: bool,
     /// No claim when the controller has not selected a tier.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
     pub wake_tier: Option<WakeTier>,

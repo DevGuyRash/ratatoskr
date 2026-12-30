@@ -19,6 +19,13 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
         withdrawn: false,
     },
     CapabilityDef {
+        id: "ceremony.frontend",
+        kind: Optional,
+        semantics: "Separate frontend confirmations require a reviewed build and a usability evaluation of its wording and flows (§20.1).",
+        bounds: &[],
+        withdrawn: false,
+    },
+    CapabilityDef {
         id: "identity.device-code",
         kind: Optional,
         semantics: "Headless device-code enrollment with separate human approval (§4.2). Codes have 40 bits and expire after 10 minutes. Each requester may start five per minute and hold five pending.",

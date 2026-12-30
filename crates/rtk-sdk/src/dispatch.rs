@@ -1651,21 +1651,13 @@ pub(crate) fn queue_receipt(ctx: &Ctx<'_>, receipt: Signed<rtk_proto::Receipt>) 
     ctx.tx.put(kind::RECEIPT_OUT, &id, &receipt)
 }
 
-/// Whether agent automation in a space is paused: a warning never coexists with unrestricted
-/// automation (§20). The space is contradicted, its membership grew since this device last
-/// acknowledged it (the change is shown first), or this endpoint's KT view is stale.
-pub(crate) fn automation_paused(
-    tx: &Tx<'_>,
-    now: rtk_types::Timestamp,
-    record: &SpaceRecord,
-) -> Result<bool> {
-    let kt_stale = facts::marks(tx)?
-        .kt_at
-        .is_none_or(|at| !at.is_fresh(now, record.policy.kt_max_staleness));
-    Ok(record.state == SpaceState::Contradicted
-        || crate::contradiction::lost(tx, record.space)?
+/// All automation entry points use the same live §20 decision, including before
+/// the first message that would record a changed label in history.
+pub(crate) fn automation_paused(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+    Ok(!record.is_operational()
+        || crate::contradiction::lost(ctx.tx, record.space)?
         || record.membership_generation > record.acknowledged_generation
-        || kt_stale)
+        || crate::label_state::lost_protection(ctx, record)?)
 }
 
 /// Pending entries one transaction gates at most, and reads per page of the pending index.
@@ -1793,7 +1785,7 @@ pub(crate) fn component(
     // (§20), and nothing is consumed meanwhile.
     if is_agent(ctx)?
         && let Some(record) = space::find(ctx.tx, message.space)?
-        && (automation_paused(ctx.tx, ctx.now, &record)?
+        && (automation_paused(ctx, &record)?
             || crate::andon::on_own_work(ctx, record.space)?.engaged())
     {
         return Ok(Err(Outcome::PolicyDenied));
@@ -1935,8 +1927,11 @@ impl Endpoint {
     /// Whether agent automation in `space` is paused until its warning is resolved or the
     /// change is acknowledged (§20): contradicted, unacknowledged growth, or stale KT.
     pub async fn automation_paused(&self, space: SpaceId) -> Result<bool> {
-        self.run(move |ctx| automation_paused(ctx.tx, ctx.now, &space::load(ctx.tx, space)?))
-            .await
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            automation_paused(ctx, &record)
+        })
+        .await
     }
 
     /// The tool gate (§6.4, §12.6): a tool call is authorized only by the authority of the typed
@@ -1961,7 +1956,7 @@ impl Endpoint {
             let record = space::load(ctx.tx, executing.space)?;
             // A warning pauses automation; a stop-execution andon interrupts running work at its
             // next tool call (§20, §14.5).
-            if automation_paused(ctx.tx, ctx.now, &record)?
+            if automation_paused(ctx, &record)?
                 || crate::andon::on_own_work(ctx, record.space)?.stop_execution
             {
                 return Ok(Err(Outcome::PolicyDenied));

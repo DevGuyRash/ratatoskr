@@ -83,6 +83,8 @@ pub enum VerifiedWithinPolicy {
 /// the declaration and do not establish the remote platform or its current availability.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MemberClassView {
+    /// Status of the comparison with this device. Null for the local device.
+    pub comparison: Option<VerificationView>,
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     #[schemars(with = "Via<DeviceId>")]
@@ -96,9 +98,23 @@ pub struct MemberClassView {
     pub declared_wake_tier: Option<WakeTier>,
 }
 
+/// A member kept the same principal through this rename (§25 F4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HandleChangeView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub from: String,
+    pub to: String,
+    pub initiator: String,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+}
+
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handle_changes: Vec<HandleChangeView>,
     #[serde(default)]
     pub member_classes: Vec<MemberClassView>,
     /// Full applied template policy (§6.15). Older daemons omit it.
@@ -1112,6 +1128,9 @@ pub struct BurnRequest {
 /// the latest.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BurnResult {
+    /// When this burn ends a credential the caller gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice: Option<String>,
     /// The message's disclosure ledger and limits of deletion, when readable here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disclosures: Option<rtk_labels::ux::DisclosureAnswer>,

@@ -211,6 +211,14 @@ fn decode(
     key: Zeroizing<Vec<u8>>,
     now: Timestamp,
 ) -> Result<RestoredBackup> {
+    let bytes = plaintext(&envelope, key, now)?;
+    unpack(&envelope, &bytes)
+}
+fn plaintext(
+    envelope: &BackupEnvelope,
+    key: Zeroizing<Vec<u8>>,
+    now: Timestamp,
+) -> Result<Zeroizing<Vec<u8>>> {
     if envelope.expires() <= now {
         return Err(Outcome::TargetBurned.into());
     }
@@ -222,12 +230,14 @@ fn decode(
             .try_into()
             .map_err(|_| SdkError::Outcome(Outcome::Malformed))?,
     ));
-    let bytes = key.open(
+    Ok(key.open(
         &AeadNonce(envelope.nonce),
-        &bound(&envelope)?,
+        &bound(envelope)?,
         &envelope.ciphertext,
-    )?;
-    let mut rest: &[u8] = &bytes;
+    )?)
+}
+fn unpack(envelope: &BackupEnvelope, bytes: &[u8]) -> Result<RestoredBackup> {
+    let mut rest = bytes;
     let metadata: BackupMetadata = rtk_codec::from_slice(rtk_codec::read_bytes(&mut rest)?)?;
     let mut history = Vec::new();
     for reference in &envelope.plan.history {
@@ -278,6 +288,22 @@ fn decode(
     })
 }
 impl BackupEnvelope {
+    fn phrase_key(&self, phrase: &Passphrase) -> Result<Zeroizing<Vec<u8>>> {
+        Ok(rtk_crypto::unwrap_with_passphrase(
+            self.passphrase_wrap
+                .as_ref()
+                .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?,
+            phrase,
+            &bound(self)?,
+        )?)
+    }
+    fn prf_key(&self, prf: &AeadKey) -> Result<Zeroizing<Vec<u8>>> {
+        let (nonce, bytes) = self
+            .prf_wrap
+            .as_ref()
+            .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?;
+        Ok(prf.open(&AeadNonce(*nonce), &bound(self)?, bytes)?)
+    }
     pub fn expires(&self) -> Timestamp {
         self.plan.expires
     }
@@ -472,6 +498,64 @@ impl Endpoint {
             .submit(move || decode(envelope, key, now))?
             .await?
     }
+    /// Re-encrypt the authenticated original bytes with a fresh data key. Merely
+    /// swapping wraps would leave a copied old wrap valid for the replacement.
+    /// Require each existing optional factor so none is silently dropped.
+    pub async fn change_backup(
+        &self,
+        envelope: BackupEnvelope,
+        phrase: Option<Passphrase>,
+        prf: Option<AeadKey>,
+        new_phrase: Option<Passphrase>,
+        new_prf: Option<AeadKey>,
+    ) -> Result<BackupEnvelope> {
+        let principal = self.identity().await?.credential.statement.principal_id;
+        let now = self.now();
+        self.pool
+            .submit(move || {
+                if phrase.is_some() != envelope.passphrase_wrap.is_some()
+                    || prf.is_some() != envelope.prf_wrap.is_some()
+                    || (new_phrase.is_none() && new_prf.is_none())
+                    || new_phrase.as_ref().is_some_and(|new| {
+                        phrase
+                            .as_ref()
+                            .is_none_or(|old| old.expose_secret() == new.expose_secret())
+                    })
+                    || new_prf.as_ref().is_some_and(|new| {
+                        prf.as_ref()
+                            .is_none_or(|old| old.expose_secret() == new.expose_secret())
+                    })
+                {
+                    return Err(Outcome::Malformed.into());
+                }
+                let by_phrase = phrase
+                    .as_ref()
+                    .map(|p| envelope.phrase_key(p))
+                    .transpose()?;
+                let by_prf = prf.as_ref().map(|p| envelope.prf_key(p)).transpose()?;
+                if let (Some(a), Some(b)) = (&by_phrase, &by_prf)
+                    && a != b
+                {
+                    return Err(Outcome::DecryptFailed.into());
+                }
+                let key = by_phrase
+                    .or(by_prf)
+                    .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?;
+                let bytes = plaintext(&envelope, key, now)?;
+                let original = unpack(&envelope, &bytes)?;
+                if original.metadata.identity.credential.statement.principal_id != principal {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                seal_backup(
+                    &mut rtk_crypto::OsRng,
+                    envelope.plan,
+                    new_phrase.or(phrase).as_ref(),
+                    new_prf.or(prf).as_ref(),
+                    &bytes,
+                )
+            })?
+            .await?
+    }
     pub async fn open_backup_with_passphrase(
         &self,
         envelope: BackupEnvelope,
@@ -480,14 +564,7 @@ impl Endpoint {
         let now = self.now();
         self.pool
             .submit(move || {
-                let key = rtk_crypto::unwrap_with_passphrase(
-                    envelope
-                        .passphrase_wrap
-                        .as_ref()
-                        .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?,
-                    &passphrase,
-                    &bound(&envelope)?,
-                )?;
+                let key = envelope.phrase_key(&passphrase)?;
                 decode(envelope, key, now)
             })?
             .await?
@@ -639,11 +716,7 @@ impl Endpoint {
         let now = self.now();
         self.pool
             .submit(move || {
-                let (nonce, bytes) = envelope
-                    .prf_wrap
-                    .as_ref()
-                    .ok_or(SdkError::Outcome(Outcome::DecryptFailed))?;
-                let key = prf.open(&AeadNonce(*nonce), &bound(&envelope)?, bytes)?;
+                let key = envelope.prf_key(&prf)?;
                 decode(envelope, key, now)
             })?
             .await?
@@ -1007,8 +1080,19 @@ fn build(
     if output.len() > 16 * 1024 * 1024 {
         return Err(Outcome::Overloaded.into());
     }
-    let key = AeadKey::generate(ctx.rng);
-    let nonce = AeadNonce::random(ctx.rng);
+    let envelope = seal_backup(ctx.rng, plan, passphrase, prf, &output)?;
+    Ok((envelope, metadata.contents))
+}
+
+fn seal_backup(
+    rng: &mut dyn rtk_crypto::Rng,
+    plan: BackupPlan,
+    passphrase: Option<&Passphrase>,
+    prf: Option<&AeadKey>,
+    output: &[u8],
+) -> Result<BackupEnvelope> {
+    let key = AeadKey::generate(rng);
+    let nonce = AeadNonce::random(rng);
     let aad = rtk_codec::to_vec(&plan)?;
     let recovery_wrap = plan
         .recovery
@@ -1024,7 +1108,7 @@ fn build(
     let passphrase_wrap = passphrase
         .map(|p| {
             rtk_crypto::wrap_with_passphrase(
-                ctx.rng,
+                rng,
                 p,
                 rtk_crypto::Argon2Params::DEFAULT,
                 &aad,
@@ -1034,20 +1118,19 @@ fn build(
         .transpose()?;
     let prf_wrap = prf
         .map(|p| {
-            let n = AeadNonce::random(ctx.rng);
+            let n = AeadNonce::random(rng);
             p.seal(&n, &aad, key.expose_secret())
                 .map(|bytes| (n.0, bytes))
         })
         .transpose()?;
-    let envelope = BackupEnvelope {
+    Ok(BackupEnvelope {
         plan,
         nonce: nonce.0,
-        ciphertext: key.seal(&nonce, &aad, &output)?,
+        ciphertext: key.seal(&nonce, &aad, output)?,
         recovery_wrap,
         passphrase_wrap,
         prf_wrap,
-    };
-    Ok((envelope, metadata.contents))
+    })
 }
 
 impl ExternalSystem for BackupSystem {

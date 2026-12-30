@@ -168,7 +168,7 @@ impl SpaceKind {
     }
 }
 
-fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLabel, String)> {
+pub(crate) fn bridged_label(lock: &MembershipLock) -> Option<(ConfidentialityLabel, String)> {
     let MembershipLock::BridgedPair {
         bridge,
         platform,
@@ -223,7 +223,7 @@ pub struct SpacePolicy {
     pub template: SpaceTemplate,
     /// The template's policy as applied.
     pub policy: TemplatePolicy,
-    /// The label the space earns at this endpoint.
+    /// Base confidentiality of the signed policy. The live label also depends on local evidence.
     pub label: ConfidentialityLabel,
     /// Direct, solo, or general.
     pub kind: SpaceKind,
@@ -475,6 +475,15 @@ impl SpacePolicy {
         requested: bool,
         now: Timestamp,
     ) -> Result<AdmissionRight> {
+        // The signed Invite path also carries an explicit device exchange under
+        // a fixed lock. It grants no right over principals (§6.11).
+        if self.kind != SpaceKind::Group {
+            return if !requested && self.rights.contains_key(&principal) {
+                Ok(AdmissionRight::Invite)
+            } else {
+                Err(Outcome::PolicyDenied.into())
+            };
+        }
         // What the space's admission agent approves, it approves by the space's rule (§13.2).
         if requested && crate::auto_admit::is_agent(self, principal) {
             return if self.holds_at(principal, "admit", now) {
@@ -726,7 +735,7 @@ pub(crate) fn rights(names: &[&str]) -> BTreeSet<Right> {
 }
 
 /// The rights a principal holds in a space, derived from its policy alone (§6.15): every member
-/// of a locked space holds the member rights with `invite` and `admit`; in a general space the
+/// of a locked space holds the member rights without admission rights. In a general space the
 /// creator adds the owner rights, a declared auditor adds `audit`, and the template shapes the
 /// member rights (`announce` keeps `send` for its publishers, so members read and react;
 /// `incident` pre-wires `andon` for everyone).
@@ -736,7 +745,7 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
         return rights(
             &[
                 MEMBER_RIGHTS,
-                &["invite", "admit", "secret:create", "secret:use"],
+                &["secret:create", "secret:use"],
                 // A paste is an L1 or L2 link of a note (§13.10).
                 &["declassify", "link:create:L1", "link:create:L2"],
                 // What this principal's endpoint did outside, for a webhook or a notice, is
@@ -747,7 +756,7 @@ pub(crate) fn expected_rights(policy: &SpacePolicy, principal: PrincipalId) -> B
         );
     }
     if !matches!(policy.kind, SpaceKind::Group) {
-        return rights(&[MEMBER_RIGHTS, &["invite", "admit"]].concat());
+        return rights(MEMBER_RIGHTS);
     }
     if policy.is_guest(principal) {
         return crate::join_link::guest_rights();
@@ -1563,6 +1572,8 @@ pub struct SpacePosition {
 /// Membership establishes reach at the endpoint, never at a gateway delegate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberClasses {
+    /// This device's comparison with the listed peer. Absent on our own row.
+    pub comparison: Option<rtk_kt::VerificationState>,
     pub principal: PrincipalId,
     pub device: DeviceId,
     pub endpoint_reach: rtk_types::ReachClass,
@@ -1591,9 +1602,15 @@ pub(crate) fn declared_classes(
     )
 }
 
-fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberClasses> {
+fn member_classes(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    epoch: u64,
+    member: &DeviceCertificate,
+) -> Result<MemberClasses> {
     let declaration = declared_classes(ctx, member.principal, member.device, &member.device_key)?;
     Ok(MemberClasses {
+        comparison: crate::verification::member_view(ctx, space, epoch, member.device)?,
         principal: member.principal,
         device: member.device,
         endpoint_reach: rtk_types::ReachClass::R3,
@@ -1605,6 +1622,8 @@ fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberCla
 /// A space as this endpoint sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceInfo {
+    /// Authenticated member name changes observed in this space (§25 F4).
+    pub handle_changes: Vec<crate::HandleChange>,
     /// One row per MLS device, including members with no current declarations.
     pub member_classes: Vec<MemberClasses>,
     /// Persisted member-visible name.
@@ -2265,7 +2284,7 @@ impl Endpoint {
         .await
     }
 
-    /// Invite `invitee` into `space`. Requires `invite`; a locked space admits only its locked
+    /// Invite `invitee` into `space`. Groups require `invite`. A locked space admits only its locked
     /// principals.
     pub async fn invite(&self, space: SpaceId, invitee: PrincipalId) -> Result<Signed<Invitation>> {
         self.run(move |ctx| invite(ctx, space, invitee, None)).await
@@ -2378,12 +2397,9 @@ impl Endpoint {
                     if confirmation.statement.proposal != proposal.id {
                         return Ok(Err(SdkError::CeremonyRequired(proposal.id)));
                     }
-                    let completed = crate::ceremony::complete_own(
-                        ctx,
-                        &proposal,
-                        &confirmation,
-                        growth_separation(&record),
-                    );
+                    let separation = growth_separation(ctx, &record)?;
+                    let completed =
+                        crate::ceremony::complete_own(ctx, &proposal, &confirmation, separation);
                     let unpublished = crate::transparent::unpublished(ctx, space)?;
                     let public = crate::transparent::went_public(ctx, space)?;
                     let completed = match completed {
@@ -2687,13 +2703,50 @@ pub(crate) fn pending_growth(
 
 /// Whether a separated channel is required for confirming growth in this space: its template's
 /// controller floor, or its label's (a host-confidential space never accepts a shell, §20.1).
-fn growth_separation(record: &SpaceRecord) -> crate::ceremony::Separation {
-    separation_for(&record.policy)
+pub(crate) fn growth_separation(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+) -> Result<crate::ceremony::Separation> {
+    let label = if matches!(record.state, SpaceState::Removed | SpaceState::Rejoining) {
+        record.policy.policy.min_label
+    } else {
+        protection(ctx, record)?
+    };
+    Ok(separation_for(&record.policy, label))
 }
 
-/// Whether a ceremony about a space with this policy needs a separated channel.
-pub(crate) fn separation_for(policy: &SpacePolicy) -> crate::ceremony::Separation {
-    if policy.label == ConfidentialityLabel::HostConfidential
+/// Before joining we have only the signed floor. Existing members also enforce the
+/// protection the space currently earns, before adding the new leaf (§3.4).
+pub(crate) fn protection(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<ConfidentialityLabel> {
+    let current = crate::label_state::live_label(ctx, record)?;
+    Ok(required_label(&record.policy, current))
+}
+
+fn required_label(policy: &SpacePolicy, current: ConfidentialityLabel) -> ConfidentialityLabel {
+    if policy.policy.min_label == ConfidentialityLabel::HostConfidential {
+        ConfidentialityLabel::HostConfidential
+    } else {
+        current
+    }
+}
+
+fn check_client_floor(policy: &SpacePolicy, candidate: &DeviceCertificate) -> Result<()> {
+    if candidate.client_class == rtk_types::ClientClass::HostTrusting
+        && policy.policy.min_label == ConfidentialityLabel::HostConfidential
+    {
+        return Err(rtk_identity::IdentityError::AdmissionRejected {
+            check: rtk_identity::AdmissionCheck::ClientClass,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+fn separation_for(
+    policy: &SpacePolicy,
+    label: ConfidentialityLabel,
+) -> crate::ceremony::Separation {
+    if label == ConfidentialityLabel::HostConfidential
         // The template floor binds multi-party spaces (F1). A person whose only interface is a
         // shell decides about their own direct space there, labeled (§20.1).
         || policy.kind == SpaceKind::Group
@@ -2816,6 +2869,22 @@ pub(crate) fn controller_label(policy: &SpacePolicy) -> String {
 /// What every member and invitee reads where the space lowered F1's floor.
 pub(crate) const WITHOUT_SEPARATION: &str =
     "Members may hold administrative rights without controller separation.";
+
+fn pin_witnesses(
+    policy: &mut SpacePolicy,
+    group: &mut GroupPolicy,
+    pins: &rtk_kt::WitnessPolicy,
+) -> Result<()> {
+    if !pins.is_member_operated() {
+        group.witness_keys = pins
+            .witnesses
+            .iter()
+            .map(|w| rtk_crypto::VerifyingKey::from_bytes(&w.public_key.to_bytes()))
+            .collect::<std::result::Result<_, _>>()?;
+        policy.witness_k = u64::from(pins.k);
+    }
+    Ok(())
+}
 
 /// The policy a new space starts with, from its template and who creates it alone.
 fn initial_policy(
@@ -2940,8 +3009,10 @@ pub(crate) fn plan_edited_space(
     let space = SpaceId::from_bytes(ctx.random());
     let main_thread = ThreadId::from_bytes(ctx.random());
     let (capability_root, sealed_seed) = fresh_issuer(ctx, space)?;
-    let (mut policy, group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    let (mut policy, mut group) = initial_policy(template, kind, me, capability_root, auditor)?;
     policy.succession = crate::pair_service::initial(ctx, space, &policy.kind)?;
+    let pins = &ctx.inner.trust.kt.witnesses;
+    pin_witnesses(&mut policy, &mut group, pins)?;
     let statement = Signed::sign(
         PolicyStatement {
             generation: Generation(1),
@@ -3025,6 +3096,7 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     crate::verification::epoch_started(ctx, space, 0, std::slice::from_ref(&cert))?;
     crate::secret_standing::joined(ctx, space, record.cursor)?;
     crate::label_state::record_creator(ctx, &record, &cert)?;
+    crate::security_answers::note_readers(ctx, space, 0, &[cert])?;
     crate::label_state::advance(ctx, space)?;
     // The space's locator key exists from its creation; members receive it on admission.
     crate::ops::initial_locator_key(ctx, space)?;
@@ -3120,14 +3192,8 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         Some(snapshot) => (snapshot.epoch, snapshot.members),
         None => (0, Vec::new()),
     };
-    let label = earned_label(
-        ctx,
-        record.space,
-        &record.policy,
-        &record.group.history,
-        &roster,
-        epoch,
-    )?;
+    let inventories = crate::label_state::inventories(ctx, space)?;
+    let label = &inventories.current;
     let (shown_label, label_text) = match bridged_label(&record.group.membership) {
         Some((shown, mut text)) => {
             label.append_device_disclosures(&mut text);
@@ -3135,7 +3201,6 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
             (shown, text)
         }
         None => {
-            let inventories = crate::label_state::inventories(ctx, space)?;
             let lines = label.render_lines(
                 &inventories.history,
                 &inventories.plaintext,
@@ -3159,6 +3224,8 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
+    label_text.push('\n');
+    label_text.push_str(rtk_labels::catalog::SEQUENCER_ASSURANCE);
     if !record.policy.default_burn.triggers.is_none() {
         let policy = &record.policy;
         let ceiling = policy
@@ -3202,9 +3269,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let removal = crate::removal::of(ctx.tx, &record)?;
     let only_inviter = only_inviter(ctx, &record.policy, &roster);
     Ok(SpaceInfo {
+        handle_changes: crate::org_handles::changes(ctx, &record, &roster)?,
         member_classes: roster
             .iter()
-            .map(|member| member_classes(ctx, member))
+            .map(|member| member_classes(ctx, space, epoch, member))
             .collect::<Result<_>>()?,
         name: record.shown_name(),
         space,
@@ -3257,11 +3325,13 @@ pub(crate) fn earned_label(
     ctx: &Ctx<'_>,
     space: SpaceId,
     policy: &SpacePolicy,
-    history: &rtk_mls::HistoryPolicy,
+    group: &GroupPolicy,
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
-    let (input, declarations) = label_inputs(ctx, space, policy, roster, epoch)?;
+    let declarations = crate::egress::declarations(ctx, space)?;
+    let input =
+        crate::label_state::inputs(ctx, space, policy, group, roster, epoch, &declarations)?;
     let generations = input
         .roster
         .iter()
@@ -3279,16 +3349,21 @@ pub(crate) fn earned_label(
         &generations,
         ctx.now,
     );
-    let facts =
-        crate::runtime_facts::facts(ctx, &declarations, policy, history, &input, &inventory)?;
-    let mut decision = rtk_labels::labels::evaluate(&input, ctx.now);
-    rtk_labels::combinations::apply_reductions(&mut decision, &facts);
-    crate::label_state::history(ctx.tx, space)?.qualify_current(
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        &declarations,
+        policy,
+        &group.history,
         &input,
-        rtk_labels::Epoch(epoch),
-        &mut decision,
-    );
-    Ok(decision)
+        &inventory,
+    )?;
+    Ok(crate::label_state::current_decision(
+        ctx,
+        &input,
+        &facts,
+        &crate::label_state::history(ctx.tx, space)?,
+        epoch,
+    ))
 }
 pub(crate) fn label_inputs(
     ctx: &Ctx<'_>,
@@ -3301,7 +3376,15 @@ pub(crate) fn label_inputs(
     Vec<rtk_labels::inventory::SequencedDeclaration>,
 )> {
     let declarations = crate::egress::declarations(ctx, space)?;
-    let input = crate::label_state::inputs(ctx, space, policy, roster, epoch, &declarations)?;
+    let input = crate::label_state::inputs(
+        ctx,
+        space,
+        policy,
+        &load(ctx.tx, space)?.group,
+        roster,
+        epoch,
+        &declarations,
+    )?;
     Ok((input, declarations))
 }
 
@@ -4285,6 +4368,7 @@ pub(crate) fn join_offer(
         &cert,
         invitation.statement.space,
         &invitation.statement.policy,
+        invitation.statement.policy.policy.min_label,
         ctx.now,
     )?;
     crate::egress::check_local_admission(
@@ -4292,6 +4376,7 @@ pub(crate) fn join_offer(
         egress.as_ref(),
         invitation.statement.space,
         &invitation.statement.policy,
+        invitation.statement.policy.policy.min_label,
     )?;
     let permission = journal_permission(ctx, &invitation, &consent)?;
     Ok(JoinDecision::Offer(Box::new(JoinOffer {
@@ -4627,7 +4712,8 @@ fn accept_from_airlock(
         .ok_or(SdkError::Outcome(Outcome::NotFound))?;
     // The inviter's policy says what the space asks of its members. It takes nothing from an
     // invitee that has a separated device to decide on (§20.1).
-    let asked = separation_for(&entry.invitation.statement.policy);
+    let policy = &entry.invitation.statement.policy;
+    let asked = separation_for(policy, policy.policy.min_label);
     let separation = crate::ceremony::own_separation(ctx, asked)?;
     crate::ceremony::complete_own(ctx, &proposal, &confirmation, separation)?;
     verify_invitation(ctx, &entry.invitation)?;
@@ -4701,7 +4787,7 @@ pub(crate) fn check_admission(
     tx: &Tx<'_>,
     (now, at): (Timestamp, Timestamp),
     trust: &crate::endpoint::TrustAnchors,
-    record: &SpaceRecord,
+    (record, current): (&SpaceRecord, ConfidentialityLabel),
     policy: &EndpointAdmissionPolicy,
     candidate: &DeviceCertificate,
     key_package_ref: KeyPackageRef,
@@ -4747,7 +4833,9 @@ pub(crate) fn check_admission(
         .map(rtk_identity::Device::current_certificate)
         .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
     let org = candidate_facts.credential.statement.org;
-    let (log, witness_k) = crate::partner::admission_log(tx, trust, record, org)?;
+    check_client_floor(&record.policy, candidate)?;
+    let label = required_label(&record.policy, current);
+    let (log, witness_k) = crate::partner::admission_log(tx, trust, record, org, current)?;
     let kt = candidate_facts.kt_evidence_at(
         data.candidate.as_ref().map(IdentityCard::lookups),
         &certificate,
@@ -4787,6 +4875,14 @@ pub(crate) fn check_admission(
         AdmissionRight::Invite => &policy.invite_holders,
         AdmissionRight::Admit | AdmissionRight::AutoAdmit => &policy.admit_holders,
     };
+    // §4.6 requires an explicit decision by an invite holder even where an
+    // ordinary request needs only admit, or a guest link needs no comparison.
+    if candidate_facts.credential.statement.reissued
+        && (!policy.invite_holders.contains(&committer.principal)
+            || (data.redemption.is_some() && data.approval.is_none()))
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !holders.contains(&committer.principal) {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -4845,7 +4941,9 @@ pub(crate) fn check_admission(
             confirmed_by,
         )?,
         committer_device_key: committer.device_key,
-        label: record.policy.label,
+        // §7.6 permits a founding log without witnesses only while the
+        // space does not earn host confidentiality, even for a Team.
+        label: current,
         lock: admission_lock(&record.group),
         space: record.space,
         key_package_ref,
@@ -4866,6 +4964,7 @@ pub(crate) fn check_admission(
         candidate,
         record.space,
         &record.policy,
+        label,
         at,
     )?;
     if let Some(intent) = tx.get::<Signed<crate::JoinIntent>>(
@@ -4885,8 +4984,8 @@ pub(crate) fn check_admission(
             return Err(Outcome::PolicyDenied.into());
         }
         // Into a host-confidential space a person lets a requester in only after comparing codes
-        // with it (§13.9 step 4). Members judge that by the policy, which all of them share.
-        let demanded = record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+        // with it (§13.9 step 4).
+        let demanded = label == ConfidentialityLabel::HostConfidential
             && request.committer.statement.right != AdmissionRight::AutoAdmit;
         #[cfg(feature = "test-support")]
         let demanded = demanded && !tx.exists(UNCOMPARED, record.space.as_bytes())?;
@@ -4905,7 +5004,7 @@ pub(crate) fn check_admission(
         if crate::auto_admit::permits(
             &record.policy,
             committer.principal,
-            candidate_facts.credential.statement.org,
+            &candidate_facts.credential.statement,
         ) {
             policy
                 .auto_admit
@@ -4954,7 +5053,13 @@ fn admission_policy(
         space: record.space,
         generation: record.policy.generation.0,
         members: roster.iter().map(|m| (m.device, m.principal)).collect(),
-        invite_holders: holders("invite"),
+        // This projection is used only to check this Add. Check (e) still
+        // requires the candidate's principal and custody to satisfy the lock.
+        invite_holders: if record.policy.kind == SpaceKind::Group {
+            holders("invite")
+        } else {
+            roster.iter().map(|member| member.principal).collect()
+        },
         admit_holders: holders("admit"),
         approved_joins: BTreeSet::new(),
         auto_admit: BTreeSet::new(),
@@ -4973,6 +5078,7 @@ fn right_name(right: AdmissionRight) -> &'static str {
 /// answers this device's own live invitation, by a right this device still holds, and everything
 /// [`check_admission`] reads about the newcomer is on record.
 struct Staged {
+    current: ConfidentialityLabel,
     record: SpaceRecord,
     committer: DeviceCertificate,
     admission: AdmissionData,
@@ -5065,6 +5171,14 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
     }
     let record = load(ctx.tx, space)?;
     require_sendable(&record)?;
+    // Check before taking permission. Retrying the same offer after the
+    // witnesses return must not need another consent (§7.6).
+    if record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
+        && !record.group.witness_keys.is_empty()
+        && crate::transparency::isolated(ctx, &record)?
+    {
+        return Err(Outcome::PolicyInputStale.into());
+    }
     if record.pending_commit.is_some() {
         return Err(SdkError::Outcome(Outcome::CasConflict));
     }
@@ -5087,8 +5201,13 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
             .invitation_right(me.principal, requested.is_some(), ctx.now)?
     };
     let right = right_name(admission_right);
+    // What the members agreed when they reopened the group stands for the right of whoever commits.
     if !agreed {
-        outbox::require_lasting(ctx, &record, right)?;
+        if record.policy.kind == SpaceKind::Group {
+            outbox::require_lasting(ctx, &record, right)?;
+        } else {
+            crate::missed::require_rights_known(ctx, space)?;
+        }
     }
     let mut compared = None;
     if let Some(intent) = requested {
@@ -5114,15 +5233,18 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         let own = std::slice::from_ref(&me);
         admitter = crate::authority::postures(ctx, &record, own, &conferred)?.pop();
     }
+    let current = crate::label_state::live_label(ctx, &record)?;
+    let label = required_label(&record.policy, current);
     // The admission data reaches every current member before the commit that needs it.
     crate::egress::check_join_declaration(
         offer.egress.as_ref(),
         &offer.certificate.statement,
         space,
         &record.policy,
+        label,
         ctx.now,
     )?;
-    crate::egress::check_local_admission(ctx, offer.egress.as_ref(), space, &record.policy)?;
+    crate::egress::check_local_admission(ctx, offer.egress.as_ref(), space, &record.policy, label)?;
     if let Some(d) = &offer.egress {
         ctx.tx.put(
             "admission-egress",
@@ -5199,6 +5321,7 @@ fn stage(ctx: &mut Ctx<'_>, offer: &JoinOffer, readmission: bool) -> Result<Stag
         )?;
     }
     Ok(Staged {
+        current,
         record,
         committer: me,
         admission,
@@ -5232,7 +5355,7 @@ pub(crate) fn link_grant(
         ctx.tx,
         (ctx.now, ctx.now),
         &ctx.inner.trust,
-        &staged.record,
+        (&staged.record, staged.current),
         &policy,
         &offer.certificate.statement,
         offer.consent.statement.key_package_ref,
@@ -5289,6 +5412,7 @@ pub(crate) fn admit_device(
     bridge: Option<rtk_types::RegistrationId>,
 ) -> Result<PendingAdmission> {
     let Staged {
+        current,
         mut record,
         committer: me,
         mut admission,
@@ -5340,12 +5464,15 @@ pub(crate) fn admit_device(
                 .map(|(_, principal)| *principal),
             std::iter::once(offer.certificate.statement.principal),
         )?;
+        // MLS has room for the outcome only. Preserve the endpoint's
+        // explanation for the person deciding how to retry an admission.
+        let mut refusal = None;
         let check = |candidate: &DeviceCertificate| {
             check_admission(
                 tx,
                 (now, now),
                 &inner.trust,
-                &record_for_check,
+                (&record_for_check, current),
                 &policy,
                 candidate,
                 reference,
@@ -5353,12 +5480,17 @@ pub(crate) fn admit_device(
                 &me_for_check,
             )
             .map(|_| ())
-            .map_err(|error| rtk_mls::Error::Refused(rtk_types::HasOutcome::outcome(&error)))
+            .map_err(|error| {
+                let outcome = rtk_types::HasOutcome::outcome(&error);
+                refusal = Some(error);
+                rtk_mls::Error::Refused(outcome)
+            })
         };
-        Ok(match replaces {
-            Some(_) => group.replace_member(p, signer, &header, &consent, v, check)?,
-            None => group.add_member(p, signer, &header, &consent, v, check)?,
-        })
+        match replaces {
+            Some(_) => group.replace_member(p, signer, &header, &consent, v, check),
+            None => group.add_member(p, signer, &header, &consent, v, check),
+        }
+        .map_err(|error| refusal.unwrap_or_else(|| error.into()))
     })?;
     let mls = messages.welcome.len();
     let commit = outbox::queue_commit(
@@ -5375,8 +5507,9 @@ pub(crate) fn admit_device(
         },
     )?;
     crate::identity_card::hold(ctx, space, commit, &offer, &admission, mls, &introduced)?;
-    let right = right_name(admission.committer.statement.right);
-    outbox::commit_rests_on(ctx, &record, commit, Some(right), Some(until))?;
+    let right = (record.policy.kind == SpaceKind::Group)
+        .then(|| right_name(admission.committer.statement.right));
+    outbox::commit_rests_on(ctx, &record, commit, right, Some(until))?;
     record.pending_commit = Some(commit);
     store(ctx.tx, &record)?;
     Ok(PendingAdmission {
@@ -5520,6 +5653,7 @@ fn accept_welcome_by(ctx: &mut Ctx<'_>, mut welcome: Welcome, asked: Asked) -> R
     {
         return Err(Outcome::PolicyDenied.into());
     }
+    check_client_floor(&statement.policy, &identity.certificate.statement)?;
     if statement.invitee != identity.certificate.statement.principal {
         return Err(SdkError::Outcome(Outcome::NotAdmitted));
     }
@@ -6072,7 +6206,7 @@ pub(crate) fn process_commit(
     tx: &Tx<'_>,
     (now, at): (Timestamp, Timestamp),
     trust: &crate::endpoint::TrustAnchors,
-    record: &SpaceRecord,
+    (record, label): (&SpaceRecord, ConfidentialityLabel),
     policy_generation: Generation,
     roster: &[DeviceCertificate],
     summary: &CommitSummary,
@@ -6107,7 +6241,7 @@ pub(crate) fn process_commit(
             tx,
             (now, at),
             trust,
-            record,
+            (record, label),
             &policy,
             &added.certificate,
             added.key_package_ref,
@@ -6454,6 +6588,7 @@ pub(crate) fn check_admission_data(
         certificate,
         space,
         &held.policy,
+        held.policy.policy.min_label,
         at,
     )?;
     // The committer says who the newcomer is. That is checked here like any other source's word.
@@ -6591,7 +6726,16 @@ fn recovery_policy(
 ) -> Result<(SpacePolicy, GroupPolicy)> {
     let source = load(ctx.tx, recovery.source)?.policy;
     let (kind, auditor) = recovery_kind(&source, &template, &recovery.participants, creator);
-    let (mut policy, group) = initial_policy(template, kind, creator, capability_root, auditor)?;
+    let (mut policy, mut group) =
+        initial_policy(template, kind, creator, capability_root, auditor)?;
+    let founding = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, creator)?;
+    let previous = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, source.creator)?;
+    if founding.partner() == previous.partner() {
+        group.witness_keys = load(ctx.tx, recovery.source)?.group.witness_keys;
+        policy.witness_k = source.witness_k;
+    } else {
+        pin_witnesses(&mut policy, &mut group, &founding.kt.witnesses)?;
+    }
     policy.name = source.name;
     policy.recovery = Some(recovery);
     Ok((policy, group))

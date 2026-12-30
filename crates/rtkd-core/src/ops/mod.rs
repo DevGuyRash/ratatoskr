@@ -15,6 +15,7 @@ pub mod adapter;
 mod airlock;
 mod archive;
 mod backup;
+pub(crate) use backup::parse_backup;
 pub(crate) mod bridge;
 mod call;
 pub mod config;
@@ -471,6 +472,7 @@ async fn dispatch_scoped(
             operation,
             OperationId::RequestForceClose
                 | OperationId::BudgetApply
+                | OperationId::OrgRootMembers
                 | OperationId::ConfigSet
                 | OperationId::Install
                 | OperationId::DaemonStart
@@ -484,6 +486,7 @@ async fn dispatch_scoped(
                 | OperationId::BackupCreate
                 | OperationId::BackupRestore
                 | OperationId::BackupRead
+                | OperationId::BackupManage
                 | OperationId::SecretRestore
         ) || delegate::for_gateway(&request))
             && !matches!(&request, Request::BudgetApply(input) if matches!(input.command.decode(), Ok(rtk_delivery::BudgetCommand::SelfReport { .. })))
@@ -684,11 +687,12 @@ async fn dispatch_scoped(
         CustodianGet | CustodianRotate => {
             apart(move || custodian::dispatch(operation, request, context))
         }
-        OrgRootGet | OrgRootApply => apart(move || org_root::dispatch(operation, request, context)),
-        KeyList | KeyBind | KeyRevoke => apart(move || key::dispatch(operation, request, context)),
-        HandleIssue | HandleRename | HandleResolve => {
-            apart(move || handle::dispatch(operation, request, context))
+        OrgRootGet | OrgRootMembers | OrgRootApply => {
+            apart(move || org_root::dispatch(operation, request, context))
         }
+        KeyList | KeyBind | KeyRevoke => apart(move || key::dispatch(operation, request, context)),
+        HandleSuccessor | HandleReserve | HandleIssue | HandleApprove | HandleRename
+        | HandleResolve => apart(move || handle::dispatch(operation, request, context)),
         SpaceCreate
         | SpaceList
         | SpaceGet
@@ -725,7 +729,7 @@ async fn dispatch_scoped(
         ArchiveRead | ArchiveRotate => {
             apart(move || archive::dispatch(operation, request, context))
         }
-        BackupCreate | BackupRestore | BackupRead => {
+        BackupCreate | BackupRestore | BackupRead | BackupManage => {
             apart(move || backup::dispatch(operation, request, context))
         }
         ReminderSet | ReminderList => {
@@ -777,8 +781,10 @@ async fn dispatch_scoped(
         | Accept
         | Reconcile => apart(move || request::dispatch(operation, request, context)),
         SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretForward
-        | SecretReserve | SecretPolicy | SecretRevoke | SecretReveal | SecretBackup
-        | SecretRestore | Run => apart(move || secret::dispatch(operation, request, context)),
+        | SecretReserve | SecretPolicy | SecretRetire | SecretRevoke | SecretReveal
+        | SecretBackup | SecretRestore | Run => {
+            apart(move || secret::dispatch(operation, request, context))
+        }
         RoleList
         | RoleGet
         | AuthorityGet
@@ -903,15 +909,22 @@ fn referenced_spaces(value: &Value, spaces: &mut std::collections::BTreeSet<rtk_
     }
 }
 
-fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerification {
+fn comparison_view(
+    comparison: &rtk_kt::VerificationState,
+) -> (rtk_api::dto::VerificationView, Option<rtk_types::Timestamp>) {
     use rtk_api::dto::VerificationView as View;
     use rtk_kt::VerificationState;
-    let (state, verified_at) = match &info.verification {
+    match comparison {
         VerificationState::Verified { at } => (View::Verified, Some(*at)),
         VerificationState::Unchecked => (View::Unchecked, None),
         VerificationState::Stale { last_verified } => (View::Stale, *last_verified),
         VerificationState::Contradicted { .. } => (View::Contradicted, None),
-    };
+    }
+}
+
+fn verification_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceVerification {
+    use rtk_api::dto::VerificationView as View;
+    let (state, verified_at) = comparison_view(&info.verification);
     // Every kind of conflicting evidence stops a space, not a comparison's alone, and none of it
     // may look like an offline or stale state (§7.7).
     let (state, verified_at) = if info.state == rtk_sdk::SpaceState::Contradicted {
@@ -967,7 +980,12 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        handle_changes: info.handle_changes.iter().map(|change| rtk_api::dto::HandleChangeView {
+            principal: change.principal, from: change.from.clone(), to: change.to.clone(),
+            initiator: change.initiator.clone(), at: change.at,
+        }).collect(),
         member_classes: info.member_classes.iter().map(|row| rtk_api::dto::MemberClassView {
+            comparison: row.comparison.as_ref().map(|state| comparison_view(state).0),
             principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,
             declared_enforcement: row.declared_enforcement, declared_wake_tier: row.declared_wake_tier,
         }).collect(),

@@ -451,22 +451,15 @@ pub(crate) fn initial_policy(
             .ok_or(Outcome::PolicyDenied)?
             .extend(crate::space::rights(&["secret:create", "secret:use"]));
     }
-    // Both principals of a direct space hold `invite` and `admit`, for each other's devices and
-    // their readmission (§4.6, §6.11).
-    if matches!(record.policy.kind, crate::SpaceKind::Direct { .. }) {
-        policy
-            .roles
-            .get_mut("member")
-            .ok_or(Outcome::PolicyDenied)?
-            .extend(crate::space::rights(&["invite", "admit"]));
-    }
     // The creator may disclose links of its space (§13.5, §13.10): native request revalidation
     // intersects these broker rights with the stricter MLS policy.
     policy
         .roles
         .get_mut("owner")
         .ok_or(Outcome::PolicyDenied)?
-        .extend(crate::space::rights(&crate::space::LINK_RIGHTS));
+        .extend(broker_rights(&crate::space::rights(
+            &crate::space::LINK_RIGHTS,
+        )));
     policy.lock = crate::space::admission_lock(&record.group);
     let mut policy = project_rights(ctx, record, &policy)?;
     // The initial notice precedes the first sealed admission-key distribution.
@@ -482,6 +475,34 @@ pub(crate) fn initial_policy(
     policy.succession = record.policy.succession.clone();
     policy.generation = record.policy.generation;
     Ok(policy)
+}
+
+/// §3.3, §12.2. Limit extra permissions to broker decisions, including
+/// ordering authority changes and revoking a link. Never copy arbitrary
+/// operation names or a wildcard covering unrelated operations.
+pub(crate) fn broker_rights<'a>(
+    grants: impl IntoIterator<Item = &'a rtk_policy::Right> + Copy,
+) -> Vec<rtk_policy::Right> {
+    use rtk_broker::policy::rights;
+    let mut result: Vec<_> = rights::ALL
+        .into_iter()
+        .chain(rights::TOLD)
+        .chain([
+            "link:create:L0",
+            "link:create:L1",
+            "link:create:L2",
+            "link:create:L3",
+        ])
+        .filter_map(|name| rtk_policy::Right::new(name).ok())
+        .filter(|right| grants.into_iter().any(|g| g.covers(right)))
+        .collect();
+    result.extend(
+        grants
+            .into_iter()
+            .filter(|g| g.as_str().starts_with("spend:"))
+            .cloned(),
+    );
+    result
 }
 
 /// How the space's sealed policy departs, now, from the broker roles every member starts with

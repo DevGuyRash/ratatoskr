@@ -928,7 +928,7 @@ async fn withdrawn_manifest_cannot_publish_availability() {
     t.bob.withdraw_manifest(&t.pki).await;
     t.bob
         .endpoint
-        .declare_availability(true, false)
+        .declare_availability(true, false, Some(true))
         .await
         .unwrap();
     t.bob_sends(text(t.space, t.thread, "after declaration"))
@@ -952,7 +952,7 @@ async fn queued_availability_is_rechecked_after_reconnect() {
         t.b.close().await;
         t.bob
             .endpoint
-            .declare_availability(true, false)
+            .declare_availability(true, false, Some(true))
             .await
             .unwrap();
         if withdraw {
@@ -964,8 +964,10 @@ async fn queued_availability_is_rechecked_after_reconnect() {
             .await;
         let seen = t.alice.endpoint.member_availability(t.space).await.unwrap();
         assert_eq!(
-            seen.iter().any(|row| row.principal == t.bob.principal),
-            !withdraw
+            seen.iter()
+                .find(|row| row.principal == t.bob.principal)
+                .map(|row| row.declared.accepts_introductions),
+            (!withdraw).then_some(Some(true))
         );
         t.close().await;
     }
@@ -976,7 +978,7 @@ async fn cached_availability_is_not_forwarded_to_a_new_member_after_withdrawal()
     let t = Team::new(Arc::new(SystemClock), 499).await;
     t.alice
         .endpoint
-        .declare_availability(true, false)
+        .declare_availability(true, false, Some(true))
         .await
         .unwrap();
     for member in [&t.alice, &t.bob] {

@@ -65,12 +65,14 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | crate::succession::INSTALLED
                 | crate::succession::FILES
                 | crate::succession::fresh::SETTLE
+                | "endpoint.checkpoint"
                 | "endpoint.feeds"
                 | crate::endpoint_feeds::SPACE_FEEDS
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
                 | crate::read_claim::READ_CLAIM
                 | crate::read_claim::CLAIM_WITH_EVIDENCE
+                | "space.forwarders.read"
                 | crate::retention_policy::READ
                 | "retention.policy"
                 | "endpoint.evidence"
@@ -178,6 +180,7 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
         caps::SIGNATURE_BINDING => matches!(
             op,
             core_ops::CURSOR_READ
+                | "space.forwarders.read"
                 | wire::ops::BLOB_GET
                 | wire::ops::SPACE_SEARCH
                 | wire::ops::JOIN_CARD
@@ -224,7 +227,10 @@ pub(crate) fn broker_offer(
     if postgres && let Ok(id) = "store.postgres.fenced".parse() {
         ids.push(id);
     }
-    CapabilityOffer::local(ids).unwrap_or_default()
+    CapabilityOffer {
+        evidence_build: rtk_env::evidence_build(),
+        ..CapabilityOffer::local(ids).unwrap_or_default()
+    }
 }
 
 /// How a session's proof is bound to the channel it arrived on (§4.9). The session-key
@@ -267,6 +273,8 @@ pub(crate) fn ended(closer: &Closer, expires: Timestamp, now: Timestamp) -> Opti
 
 /// An established session.
 pub(crate) struct Session {
+    /// Last shared log size at which this session's certificate was current.
+    checked_kt: AtomicU64,
     pub(crate) cluster_managed: bool,
     pub(crate) ownership_until: Arc<AtomicU64>,
     /// Admission lasts for every reference to the session, including an outstanding request.
@@ -549,6 +557,7 @@ impl Sessions {
         let closer = Arc::new(Closer::default());
         let liveness = Arc::new(liveness);
         let session = Arc::new(Session {
+            checked_kt: AtomicU64::new(0),
             cluster_managed: true,
             ownership_until: Arc::new(AtomicU64::new(0)),
             _permit: self.reserve(shared)?,
@@ -681,6 +690,7 @@ impl Sessions {
             None => Liveness::passive(),
         });
         let session = Arc::new(Session {
+            checked_kt: AtomicU64::new(0),
             cluster_managed: false,
             ownership_until: Arc::new(AtomicU64::new(0)),
             _permit: self.reserve(shared)?,
@@ -1104,6 +1114,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    crate::kt::refresh(shared).await?;
     let trust = crate::org_root::trust(shared, credential.statement.org).await?;
     let kt = shared.kt.clone();
     let credential = credential.clone();
@@ -1222,6 +1233,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    crate::kt::refresh(shared).await?;
     if let Some(space) = shared.appointed {
         crate::succession::check_member(shared, space, certificate, credential.org).await?;
     }
@@ -1359,13 +1371,32 @@ impl Session {
                 }
             })?;
         }
+        if shared.keys.cluster {
+            crate::kt::refresh(shared).await?;
+            let size = shared.kt.head().size;
+            if self.origin.is_none() && self.checked_kt.load(Ordering::Acquire) < size {
+                let kt = shared.kt.clone();
+                let certificate = self.caller.certificate.statement.clone();
+                let removed = run_compute(shared, move || {
+                    Ok(kt
+                        .entry(certificate.principal)?
+                        .is_some_and(|entry| !entry.devices.contains(&certificate)))
+                })
+                .await?;
+                if removed {
+                    self.closer.close(Outcome::NotAdmitted);
+                    return Err(BrokerError::refused(Outcome::NotAdmitted));
+                }
+                self.checked_kt.fetch_max(size, Ordering::Release);
+            }
+        }
         match shared.caller_revoked(&self.caller).await {
             Ok(true) => {
                 self.closer.close(Outcome::PolicyDenied);
                 Err(BrokerError::refused(Outcome::PolicyDenied))
             }
             Ok(false) => Ok(()),
-            Err(_) if recovery_read && shared.appointed.is_none() => Ok(()),
+            Err(_) if recovery_read && shared.appointed.is_none() && !shared.keys.cluster => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -3188,7 +3219,10 @@ where
         }
         (
             caps::SIGNATURE_BINDING,
-            "endpoint.register" | "endpoint.startup" | crate::endpoint_state::OBSERVE_SPACE,
+            "endpoint.register"
+            | "endpoint.startup"
+            | "endpoint.checkpoint"
+            | crate::endpoint_state::OBSERVE_SPACE,
         ) => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
         ]),
@@ -3451,6 +3485,20 @@ where
         (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE) => {
             sessions.end(shared, session);
             Ok(Vec::new())
+        }
+        (caps::SIGNATURE_BINDING, "space.forwarders.read") => {
+            let request: wire::ForwardersRead = frame.open()?;
+            // Apply the same current-member check as a policy read.
+            ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::CurrentPolicy { caller, reply }
+            })
+            .await?;
+            let via = shared
+                .federation
+                .as_ref()
+                .map(|f| f.forwarders(request.space))
+                .unwrap_or_default();
+            Ok(vec![Frame::wrap(0, &via)?])
         }
         (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
             let request: crate::retention_policy::Read = frame.open()?;
@@ -4447,9 +4495,29 @@ where
         wire::ops::ENROLLMENT_EXCHANGE => {
             let exchange: wire::EnrollmentExchange = frame.open()?;
             crate::identity::authority_access(shared, &exchange.access, caller.principal).await?;
-            let requests = shared
-                .enrollment_relay
-                .exchange(exchange.access.authority.org, exchange.answers)?;
+            #[cfg(feature = "postgres")]
+            if let Some(pool) = shared.leases.postgres_pool() {
+                let requests = crate::enrollment_relay::postgres::exchange(
+                    pool,
+                    &shared.keys,
+                    exchange.access.authority.org,
+                    exchange.answers,
+                )
+                .await?;
+                return Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?]);
+            }
+            let requests = if let Some(federation) = &shared.federation {
+                federation
+                    .enrollment(&shared.enrollment_relay, exchange)
+                    .await?
+            } else {
+                shared.enrollment_relay.exchange(
+                    shared.broker_id(),
+                    exchange.access.authority.org,
+                    exchange.answers,
+                    crate::enrollment_relay::PAGE,
+                )?
+            };
             Ok(vec![Frame::wrap(0, &wire::EnrollmentPage { requests })?])
         }
         wire::ops::KT_PUBLISH => {
@@ -5072,6 +5140,10 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             };
             *space
         }
+        (caps::SIGNATURE_BINDING, "endpoint.checkpoint") => {
+            let query: Signed<rtk_proto::GenerationExchange> = wire::decode(&frame.body).ok()?;
+            query.statement.current.statement.space
+        }
         (caps::SIGNATURE_BINDING, "endpoint.startup") => {
             let query: Signed<crate::endpoint_state::StartupQuery> =
                 wire::decode(&frame.body).ok()?;
@@ -5145,6 +5217,9 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             frame.open::<wire::ReportsRead>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
+        (caps::SIGNATURE_BINDING, "space.forwarders.read") => {
+            frame.open::<wire::ForwardersRead>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
             frame.open::<crate::retention_policy::Read>().ok()?.space
         }

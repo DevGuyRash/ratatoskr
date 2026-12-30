@@ -1974,9 +1974,7 @@ async fn a_log_writer_restarts_beside_the_survivor_and_publishes_again() {
         peers.clone(),
         options.clone(),
     ));
-    let digest = rtk_proto::tagged_digest("ratatoskr.broker.kt-log", &owner.kt_log).unwrap();
-    let id: [u8; 16] = digest[..16].try_into().unwrap();
-    let scope = Scope::Org(rtk_types::OrgId::from_bytes(id));
+    let scope = rtk_broker::KtLog::CLUSTER_SCOPE;
     let (alice, bob) = (env.org.identity(), env.org.identity());
     list(&owner, &alice).await;
     let (other, primary, _) =

@@ -463,7 +463,11 @@ async fn keep_lookups(context: Arc<DispatchContext>, spaces: Vec<rtk_types::Spac
         let Ok(kt) = runtime.kt_reader().await else {
             continue;
         };
-        if let Err(error) = runtime.endpoint().keep_member_lookups(&kt, &spaces).await {
+        if let Err(error) = runtime
+            .endpoint()
+            .keep_member_lookups_with(&kt, &spaces, Some(runtime.state_directory()))
+            .await
+        {
             note!(
                 Debug,
                 Step::Bridge,

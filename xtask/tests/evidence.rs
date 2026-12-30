@@ -542,3 +542,270 @@ fn reach_publication_requires_a_complete_class_in_one_run() {
         serde_json::from_slice(&std::fs::read(root.join("tested-agents.json")).unwrap()).unwrap();
     assert_eq!(failed["tested"], serde_json::json!({}));
 }
+
+#[test]
+fn release_requires_the_provider_runs_even_with_no_claims() {
+    let directory = tempfile::tempdir().unwrap();
+    let logs = directory.path().join("programs");
+    std::fs::create_dir(&logs).unwrap();
+    let check = || evidence::require_release_runs(directory.path(), "linux").unwrap_err();
+    assert!(check().contains("rtk-mls.test.lifecycle"));
+    let log = logs.join("rtk-mls.test.lifecycle.log");
+    let case = "test three_members_aad_removal_exporters_and_epoch_stale ... ";
+    std::fs::write(&log, format!("{case}ignored\n")).unwrap();
+    assert!(check().contains("missing passing release case"));
+    std::fs::write(&log, format!("{case}ok\n")).unwrap();
+    assert!(check().contains("rtk-store.test.apply_state"));
+}
+
+#[test]
+fn release_requires_applicable_cases_on_each_platform() {
+    use std::io::Write;
+    for os in ["linux", "macos", "windows"] {
+        let dir = tempfile::tempdir().unwrap();
+        let results = dir.path();
+        let logs = results.join("programs");
+        let records = results.join("capability-runs/fixture");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::create_dir_all(&records).unwrap();
+        let log = |program: &str, case: &str| {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(logs.join(format!("{program}.log")))
+                .unwrap();
+            writeln!(file, "test {case} ... ok").unwrap();
+        };
+        log(
+            "rtk-mls.test.lifecycle",
+            "three_members_aad_removal_exporters_and_epoch_stale",
+        );
+        log(
+            "rtk-store.test.apply_state",
+            "sqlite_domain_tables_and_burn_commit_with_journal_progress",
+        );
+        for case in [
+            "differential_numeric_results_and_traps",
+            "differential_structural_and_resource_corpus",
+        ] {
+            log("rtk-wasm.test.runtime.all-features", case);
+        }
+        let cases = [
+            (
+                "rtk-types.test.bounds",
+                "every_section_3_9_row_has_its_prd_default_and_bound",
+                "core.security-bounds",
+            ),
+            (
+                "rtk-types.test.bounds",
+                "stricter_values_pass_and_looser_values_fail_bound_violated",
+                "core.security-bounds",
+            ),
+            (
+                "rtk-types.test.bounds",
+                "a_value_of_the_wrong_unit_fails_closed",
+                "core.security-bounds",
+            ),
+            (
+                "rtk-sdk.test.label_contract",
+                "the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy",
+                "core.admission-validation",
+            ),
+            ("rtk-sdk.test.archives", "archives_on_sqlite", "NG-02"),
+            (
+                "rtk-sdk.test.links",
+                "shortener::a_cached_shortener_destination_cannot_serve_a_burned_snapshot",
+                "NG-06",
+            ),
+            (
+                "rtkd-core.test.ops_identity_controller",
+                "a_compromised_keys_loosening_is_reverted_and_explained",
+                "NG-18",
+            ),
+            (
+                "rtk-store-pg.test.topology",
+                "promotion_fences_predecessor_and_serializes_duplicate_evidence_writers",
+                "NG-19",
+            ),
+        ];
+        let base = context();
+        for (program, case, id) in cases {
+            let mut run = base.clone();
+            run.case = case.into();
+            run.configuration =
+                format!("default-features;postgres=18;test-executable;features=[];x86_64-{os}");
+            run.target = if id.starts_with("NG-") {
+                ResultTarget::Group(id.into())
+            } else {
+                ResultTarget::Capability(id.parse().unwrap())
+            };
+            if os == "windows" && id == "NG-18" {
+                run.outcome = RunOutcome::Skipped;
+            } else {
+                log(program, case);
+                run.outcome = RunOutcome::Passed;
+            }
+            let path = records.join(format!("{}.rce", case.replace(':', "_")));
+            if id == "NG-19" {
+                let check = || evidence::require_release_runs(results, os);
+                assert!(check().unwrap_err().contains("missing release evidence"));
+                run.outcome = RunOutcome::Skipped;
+                std::fs::write(&path, rtk_codec::to_vec(&run).unwrap()).unwrap();
+                assert!(check().unwrap_err().contains("did not pass"));
+                run.outcome = RunOutcome::Passed;
+            }
+            std::fs::write(path, rtk_codec::to_vec(&run).unwrap()).unwrap();
+        }
+        evidence::require_release_runs(results, os).unwrap();
+    }
+}
+
+#[test]
+fn release_vetting_checks_the_resolved_features_and_version() {
+    let room = tempfile::tempdir().unwrap();
+    let graph = room.path().join("graph.json");
+    let record = room.path().join("record.json");
+    let data = rtk_labels::evidence::VettingRecord {
+        component: "example".into(),
+        release: "1.0.0".into(),
+        enabled_features: vec!["tls".into()],
+        review_scope: "transport".into(),
+        reviewer: "external".into(),
+        reviewed_at: Timestamp::from_millis(1),
+        open_findings: vec!["one finding".into()],
+        update_policy: "review on change".into(),
+    };
+    std::fs::write(&record, serde_json::to_vec(&data).unwrap()).unwrap();
+    let check = |version: &str, feature: &str| {
+        std::fs::write(
+            &graph,
+            serde_json::to_vec(&serde_json::json!({
+                "packages": [{"id":"component","name":"example","version":version}],
+                "resolve":{"nodes":[{"id":"component","features":[feature]}]}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        Command::new(env!("CARGO_BIN_EXE_xtask"))
+            .arg("vetting")
+            .arg(&graph)
+            .arg(&record)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(check("1.0.0", "tls"));
+    assert!(!check("1.0.1", "tls"));
+    assert!(!check("1.0.0", "extra"));
+}
+
+#[test]
+fn a_promotion_drill_does_not_credit_a_filtered_out_fencing_case() {
+    let room = tempfile::tempdir().unwrap();
+    evidence::run_tests(
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "rtk-store-pg",
+            "--test",
+            "topology",
+            "promotion_preserves_synchronous_messages_and_register_effects",
+        ],
+        room.path(),
+        "promotion",
+    )
+    .unwrap();
+    evidence::publish_builds(&[], "release", room.path(), Ok(())).unwrap();
+    let file = std::fs::read_dir(room.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with("-evidence.json"))
+        .unwrap();
+    let published: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let manifest: rtk_labels::EvidenceManifest =
+        serde_json::from_value(published["manifest"].clone()).unwrap();
+    let id: rtk_types::CapabilityId = "store.postgres.fenced".parse().unwrap();
+    assert!(!manifest.capabilities[&id].records(EvidenceStatus::OperationallyTested));
+    for outcome in [RunOutcome::Passed, RunOutcome::Skipped] {
+        assert!(
+            manifest
+                .results
+                .iter()
+                .any(|r| r.run().kind == EvidenceKind::OperationalDrill
+                    && r.run().outcome == outcome)
+        );
+    }
+}
+
+#[test]
+fn the_stock_age_process_supplies_an_observation_but_no_peer_inventory() {
+    let room = tempfile::tempdir().unwrap();
+    evidence::run_tests(
+        &[
+            "test",
+            "--locked",
+            "-p",
+            "rtk-links",
+            "--test",
+            "boxes_locators",
+            "stock_age_and_openssl_open_the_documented_nested_format",
+        ],
+        room.path(),
+        "peer",
+    )
+    .unwrap();
+    let scope = std::fs::read_dir(room.path().join("capability-runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let path = std::fs::read_dir(scope)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record =
+        rtk_labels::evidence::ResultRecord::from_artifact("case", &std::fs::read(path).unwrap())
+            .unwrap();
+    assert_eq!(
+        record.run().target,
+        ResultTarget::Capability("interop.age".parse().unwrap())
+    );
+    assert_eq!(record.run().outcome, RunOutcome::Passed);
+    assert!(
+        matches!(&record.run().kind, EvidenceKind::Interoperability {implementations, required_implementations} if implementations.contains("Go age") && required_implementations.is_empty())
+    );
+}
+
+#[test]
+fn a_platform_exclusion_is_distinct_from_a_missing_drill() {
+    for suite in [
+        "recovery",
+        "object_journal",
+        "network_lifecycle",
+        "ops_identity_controller",
+    ] {
+        assert_eq!(evidence::omitted_case(suite, "linux"), RunOutcome::Skipped);
+        assert_eq!(
+            evidence::omitted_case(suite, "windows"),
+            RunOutcome::NotApplicable
+        );
+    }
+    assert_eq!(
+        evidence::omitted_case("recovery", "macos"),
+        RunOutcome::NotApplicable
+    );
+    assert_eq!(
+        evidence::omitted_case("object_journal", "macos"),
+        RunOutcome::Skipped
+    );
+    assert_eq!(
+        evidence::omitted_case("topology", "windows"),
+        RunOutcome::Skipped
+    );
+}

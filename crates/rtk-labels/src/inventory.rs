@@ -57,7 +57,7 @@ impl Placement {
                 operator,
                 infrastructure,
             } => {
-                (operator.is_none() && infrastructure.is_none())
+                operator.is_none()
                     || operator.as_ref().is_some_and(|p| host.contains(p))
                     || infrastructure.as_ref().is_some_and(|p| host.contains(p))
             }
@@ -561,6 +561,7 @@ pub struct DeclarationView {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DestinationCount {
+    pub stale: bool,
     pub destination: String,
     pub members: usize,
 }
@@ -575,6 +576,7 @@ impl PlaintextInventory {
         let list = self
             .destinations
             .iter()
+            .filter(|d| !d.stale)
             .map(|d| format!("{} ({})", d.destination, d.members))
             .collect::<Vec<_>>()
             .join(", ");
@@ -586,7 +588,7 @@ impl PlaintextInventory {
                 &list
             }
         );
-        for n in &self.notify {
+        for n in self.notify.iter().filter(|n| !n.stale) {
             text.push_str(&format!(
                 " Activity of this space is reported to {} for {} member{} (notify).",
                 escaped_text(&n.destination),
@@ -594,6 +596,29 @@ impl PlaintextInventory {
                 if n.members == 1 { "" } else { "s" }
             ));
         }
+        for d in self.destinations.iter().filter(|d| d.stale) {
+            text.push_str(&format!(
+                " Last reported (stale): {} ({}).",
+                d.destination, d.members
+            ));
+        }
+        for n in self.notify.iter().filter(|n| n.stale) {
+            text.push_str(&format!(
+                " Last reported activity notices (stale): {} ({}).",
+                escaped_text(&n.destination),
+                n.members
+            ));
+        }
+        let unknown = self
+            .members
+            .iter()
+            .filter(|m| m.freshness == DeclarationFreshness::Missing || !m.unknown_paths.is_empty())
+            .map(|m| m.member)
+            .collect::<BTreeSet<_>>()
+            .len();
+        text.push_str(&format!(
+            " Members with unknown paths or missing reports: {unknown}."
+        ));
         let missing = self
             .members
             .iter()
@@ -636,7 +661,7 @@ impl PlaintextInventory {
                 ));
             }
         }
-        text.push_str(" Declarations are statements by members, not verified facts. A malicious member can lie in its declaration; an approved provider can still receive a secret hidden inside an ordinary-looking prompt (sealed secrets exist so that real credentials never need to be in a prompt at all); the approved-destination list only works against members who declare honestly.");
+        text.push_str(" Endpoint encryption ends at the receiving device. Hosted models process the plaintext sent to them. Declarations are statements by members, not verified facts. A malicious member can lie in its declaration; an approved provider can still receive a secret hidden inside an ordinary-looking prompt (sealed secrets exist so that real credentials never need to be in a prompt at all); the approved-destination list only works against members who declare honestly.");
         text
     }
 }
@@ -658,8 +683,8 @@ pub fn plaintext_inventory(
     generations: &BTreeMap<(PrincipalId, DeviceId), Generation>,
     now: Timestamp,
 ) -> PlaintextInventory {
-    let mut destinations: BTreeMap<String, BTreeSet<PrincipalId>> = BTreeMap::new();
-    let mut notify: BTreeMap<String, BTreeSet<PrincipalId>> = BTreeMap::new();
+    let mut destinations: BTreeMap<(bool, String), BTreeSet<PrincipalId>> = BTreeMap::new();
+    let mut notify: BTreeMap<(bool, String), BTreeSet<PrincipalId>> = BTreeMap::new();
     let mut members = vec![];
     for (member, device) in roster
         .iter()
@@ -692,41 +717,47 @@ pub fn plaintext_inventory(
             view.assurance = Some(d.assurance);
             view.unknown_paths = raw.unknown_paths.clone();
             // Stale declarations remain visible, explicitly marked stale, never silently erase paths.
+            let stale = view.freshness == DeclarationFreshness::Stale;
             for dest in &raw.destinations {
                 if let DestinationKind::Notify { platform, .. } = &dest.kind {
-                    notify.entry(platform.clone()).or_default().insert(member);
+                    notify
+                        .entry((stale, platform.clone()))
+                        .or_default()
+                        .insert(member);
                 } else {
                     destinations
-                        .entry(dest.display_name())
+                        .entry((stale, dest.display_name()))
                         .or_default()
                         .insert(member);
                 }
             }
             if raw.user_backup {
                 destinations
-                    .entry(
+                    .entry((
+                        stale,
                         if raw.backup_includes_custodian_keys {
                             "secret custody backup"
                         } else {
                             "user backup"
                         }
                         .into(),
-                    )
+                    ))
                     .or_default()
                     .insert(member);
             }
             if raw.persists_plaintext_to_disk {
                 destinations
-                    .entry("plaintext on disk".into())
+                    .entry((stale, "plaintext on disk".into()))
                     .or_default()
                     .insert(member);
             }
         }
         members.push(view);
     }
-    let counts = |map: BTreeMap<String, BTreeSet<PrincipalId>>| {
+    let counts = |map: BTreeMap<(bool, String), BTreeSet<PrincipalId>>| {
         map.into_iter()
-            .map(|(destination, m)| DestinationCount {
+            .map(|((stale, destination), m)| DestinationCount {
+                stale,
                 destination,
                 members: m.len(),
             })

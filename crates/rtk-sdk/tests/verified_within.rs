@@ -327,10 +327,22 @@ async fn losing_the_witnesses_does_not_lift_the_requirement() {
     let mut t = Team::new(10_111, true).await;
     t.verified(&t.alice).await;
     t.verified(&t.bob).await;
-    t.clock.advance(DurationMs::from_mins(61));
     for member in [&t.alice, &t.bob] {
         member.endpoint.monitoring_unavailable().await.unwrap();
     }
+    for member in [&t.alice, &t.bob] {
+        let info = t.info(member).await;
+        assert!(matches!(
+            info.verification,
+            VerificationState::Stale {
+                last_verified: Some(_)
+            }
+        ));
+        assert!(!info.content_held);
+    }
+    let early = t.say(&t.alice, "still within the window").await;
+    t.a.wait_accepted(early, WAIT).await.unwrap();
+    t.clock.advance(DurationMs::from_mins(61));
     let waiting = t.say(&t.alice, "in the dark").await;
     t.held(waiting).await;
     assert_eq!(t.info(&t.alice).await.verified_within, Some(HOUR));
@@ -413,6 +425,20 @@ async fn an_unconfirmed_newcomer_sends_once_it_compared_with_its_committer() {
         StateConfirmation::Unchecked { .. }
     ));
     assert_eq!(info.verification, VerificationState::Unchecked);
+    let compared = |device| {
+        info.member_classes
+            .iter()
+            .find(|row| row.device == device)
+            .unwrap()
+            .comparison
+            .as_ref()
+    };
+    assert!(matches!(
+        compared(t.alice.device),
+        Some(VerificationState::Verified { .. })
+    ));
+    assert_eq!(compared(t.bob.device), Some(&VerificationState::Unchecked));
+    assert_eq!(compared(carol.device), None);
     assert_eq!(
         (info.verified_within, info.content_held),
         (Some(HOUR), false)
@@ -500,5 +526,103 @@ async fn a_comparison_restored_from_a_backup_verifies_nothing() {
     assert!(info.content_held);
     let waiting = t.say(&t.alice, "waiting").await;
     t.held(waiting).await;
+    t.close().await;
+}
+
+/// §7.7 and §9.1. Even a fresh space accepts an explicit comparison request.
+/// A direct channel shared by the same two devices also carries their views.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn on_demand_comparison_also_travels_over_the_direct_channel() {
+    let t = Team::new(10_221, true).await;
+    t.verified(&t.alice).await;
+    t.verified(&t.bob).await;
+    let direct = common::direct_space(&t.pki, &t.alice, &t.a, &t.bob).await;
+    t.a.read_through(direct, WAIT).await.unwrap();
+    let before = t.alice.endpoint.space_info(direct).await.unwrap().cursor;
+    t.clock.advance(DurationMs::from_mins(3));
+    let now = t.clock.now();
+    let id = t.alice.endpoint.send_checkpoint(t.space).await.unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&t.alice.endpoint, || async {
+        t.info(&t.alice).await.verification == (VerificationState::Verified { at: now })
+            && t.bob.endpoint.space_info(direct).await.unwrap().cursor > before
+    })
+    .await;
+    t.close().await;
+}
+
+/// §9.1. A recent comparison is not the exchange required for a named operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_send_requires_a_new_peer_response_even_while_verified() {
+    let mut t = Team::new(10_231, true).await;
+    t.verified(&t.alice).await;
+    t.verified(&t.bob).await;
+    let info = t.info(&t.alice).await;
+    let mut policy = serde_json::to_value(&info.template_policy).unwrap();
+    policy["checkpoint_before"] = serde_json::json!(["text"]);
+    let (change, _) = t
+        .alice
+        .endpoint
+        .change_space_policy(
+            t.space,
+            info.policy_generation,
+            PolicyChange {
+                policy: Some(serde_json::from_value(policy).unwrap()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    t.a.wait_accepted(change, WAIT).await.unwrap();
+    t.away().await;
+    t.clock.advance(DurationMs::from_mins(3));
+    t.verified(&t.alice).await;
+    let waiting = t.say(&t.alice, "after another comparison").await;
+    t.held(waiting).await;
+    assert_eq!(t.texts(&t.alice).await, 0);
+    t.back().await;
+    t.a.wait_accepted(waiting, WAIT).await.unwrap();
+    assert_eq!(t.texts(&t.alice).await, 1);
+    t.close().await;
+}
+
+/// §7.6. A candidate's still-timely proof is no substitute for the
+/// committer's contact with the witnesses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn isolation_stops_admission_before_the_send_window_expires() {
+    let mut t = Team::new(10_241, true).await;
+    t.verified(&t.alice).await;
+    let carol = Member::enroll(&t.pki, 10_243, PrincipalKind::Human).await;
+    introduce(&t.alice, &carol).await;
+    introduce(&t.bob, &carol).await;
+    let invite = t
+        .alice
+        .endpoint
+        .invite(t.space, carol.principal)
+        .await
+        .unwrap();
+    let offer = match carol.endpoint.consider_invitation(invite).await.unwrap() {
+        rtk_sdk::JoinDecision::Offer(offer) => *offer,
+        rtk_sdk::JoinDecision::Held { .. } => common::accept_from_airlock(&carol, t.space).await,
+        rtk_sdk::JoinDecision::Declined => panic!("the invited member agrees"),
+    };
+    t.alice
+        .endpoint
+        .prepare_introductions(&t.a, None, t.space, carol.principal)
+        .await
+        .unwrap();
+    t.alice.endpoint.monitoring_unavailable().await.unwrap();
+    assert_eq!(
+        t.alice
+            .endpoint
+            .admit(offer.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    t.witness(true, true).await;
+    let admitted = t.alice.endpoint.admit(offer).await.unwrap();
+    t.a.wait_accepted(admitted.commit, WAIT).await.unwrap();
     t.close().await;
 }

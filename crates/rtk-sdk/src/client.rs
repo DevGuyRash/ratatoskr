@@ -565,6 +565,14 @@ impl BrokerClient {
     /// Compare the freshly reopened endpoint against the authenticated broker before allowing
     /// MLS state to advance. This read never overwrites the broker's high-water mark.
     pub async fn synchronize_endpoint(&self) -> Result<crate::StartupState> {
+        // The relay answers from its cache. Bound the entire optional round, including
+        // unreachable sequencers. Maintenance continues the exchange after attachment.
+        let _ = tokio::time::timeout(Duration::from_secs(1), self.exchange_counts()).await;
+        self.compare_counts().await
+    }
+
+    pub(crate) async fn compare_counts(&self) -> Result<crate::StartupState> {
+        let peers = self.member_counts().await?;
         let challenge = self.endpoint.startup_challenge().await?;
         let frame = self
             .domain_request(
@@ -576,7 +584,7 @@ impl BrokerClient {
             )
             .await?;
         self.endpoint
-            .synchronize_startup(rtk_codec::from_slice(&frame.body)?, Vec::new())
+            .synchronize_startup(rtk_codec::from_slice(&frame.body)?, peers)
             .await
     }
 
@@ -1697,7 +1705,10 @@ async fn handshake<T: FrameTransport>(
         device: endpoint.device(),
         session_key: key.verifying_key(),
         nonce,
-        offer: CapabilityOffer::local(endpoint.offered_capabilities().await?)?,
+        offer: CapabilityOffer {
+            evidence_build: rtk_env::evidence_build(),
+            ..CapabilityOffer::local(endpoint.offered_capabilities().await?)?
+        },
     };
     let hello_at = rtk_env::log::Span::begin(rtk_env::log::Step::Challenge, None);
     transport.send(Frame::wrap(0, &hello)?).await?;
@@ -1707,9 +1718,11 @@ async fn handshake<T: FrameTransport>(
     statement.check(&hello)?;
     hello_at.finish(None);
     // Check the authenticated selection before signing it or sending credentials.
+    // Evidence counts only for the server and the build it was made for.
     let evidence = proof
         .evidence
-        .and_then(|(key, manifest)| (key == broker_key).then_some(manifest));
+        .and_then(|(key, manifest)| (key == broker_key).then_some(manifest))
+        .filter(|verified| statement.offer.evidence_build == Some(verified.manifest().build_hash));
     if !proof.required.is_empty()
         && let Err(error) = endpoint.require_mechanisms(proof.required.to_vec()).await
     {

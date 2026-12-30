@@ -118,3 +118,12 @@ pub use stream::{
 #[cfg(feature = "webauthn")]
 pub use webauthn::{PasskeyOptions, PasskeyRegistration, WebAuthnRelyingParty};
 pub use x25519::{X25519Public, X25519Secret};
+
+/// Verify the RS256 signing input of an OIDC ID token (PRD §4.2) with the
+/// provider's pinned PKCS#1 DER public key and the TLS provider's verifier.
+#[cfg(feature = "oidc")]
+pub fn verify_oidc_rs256(key: &[u8], input: &[u8], signature: &[u8]) -> Result<(), CryptoError> {
+    webpki::aws_lc_rs::RSA_PKCS1_2048_8192_SHA256
+        .verify_signature(key, input, signature)
+        .map_err(|_| CryptoError::VerificationFailed)
+}

@@ -342,7 +342,7 @@ pub struct SecretPutRequest {
     pub exchange: Option<SecretExchangeInput>,
     /// Rotate this handle (§7.11 "rotate"): the new value takes the same handle ID under the
     /// next policy generation, and custodians use the newest generation they hold. Use counts
-    /// start afresh; an imported value keeps the lineage and its spent bits, a generated one
+    /// start afresh unless the policy carries a partitioned budget. An imported value keeps the lineage and its spent bits, a generated one
     /// starts an independent lineage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<SecretHandleId>>")]
@@ -469,7 +469,7 @@ pub struct SecretForwardResult {
 #[serde(deny_unknown_fields)]
 pub struct SecretBackupRequest {
     /// What the recovery code says backups are sealed to, as `rtkd recovery backup-key` prints it.
-    /// It is needed once for each code, and only where the code was not made here.
+    /// Only needed if the device has no signed binding from admission or a code change.
     #[serde(default)]
     #[schemars(
         description = "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."

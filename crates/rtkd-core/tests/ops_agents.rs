@@ -447,6 +447,31 @@ echo end >> log"#,
     assert_eq!(view.enforcement, EnforcementClass::X0);
     assert_eq!(view.custodian, CustodianClass::Sc3);
 
+    // The sender can verify the same tier independently of any receipt.
+    until(async || {
+        sender.sync_member_identities(&client).await.unwrap();
+        sender
+            .identity_notices_of(w.agent)
+            .await
+            .unwrap()
+            .into_iter()
+            .rev()
+            .find_map(|notice| {
+                let Some(rtk_identity::IdentityEvent::Record(
+                    rtk_identity::IdentityRecord::DeviceStanding(standing),
+                )) = rtk_identity::IdentityEvent::from_authority(&notice.event).ok()?
+                else {
+                    return None;
+                };
+                standing
+                    .statement
+                    .classes
+                    .map(|classes| classes.statement.wake_tier)
+            })
+            == Some(WakeTier::D)
+    })
+    .await;
+
     // The sender learns the tier, what was shown, and that the agent acknowledged one.
     for (message, dispatched) in [(first, true), (second, true), (quiet, false)] {
         let mut expected = vec![(ReceiptKind::InjectedIntoContext, WakeTier::D)];

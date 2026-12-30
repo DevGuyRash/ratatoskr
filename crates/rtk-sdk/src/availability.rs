@@ -1,5 +1,5 @@
 //! The part of a principal's declared availability that only members of a shared space see (PRD
-//! §13.1; spec 11 §2.3): coarse quiet hours and whether it is dormant-capable. The directory
+//! §13.1; spec 11 §2.3): introduction preference, coarse quiet hours and dormant capability. The directory
 //! carries the wake tier class alone.
 //!
 //! It is policy its controller declares, never a measured state: a declaration is signed,
@@ -61,6 +61,8 @@ pub struct Availability {
     pub version: u64,
     /// It can be started for a wake: a static capability, not a live state.
     pub dormant_capable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_introductions: Option<bool>,
     /// Its quiet hours, where it chose to show them.
     pub quiet_hours: Option<QuietHoursShown>,
     pub declared_at: Timestamp,
@@ -71,6 +73,8 @@ pub struct Availability {
 struct Choice {
     dormant_capable: bool,
     show_quiet_hours: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepts_introductions: Option<bool>,
     shown: Option<QuietHoursShown>,
 }
 
@@ -232,7 +236,10 @@ fn declare(ctx: &mut Ctx<'_>, choice: Choice) -> Result<Availability> {
     ctx.tx.put(crate::store::kind::SINGLETON, CHOICE, &choice)?;
     let mut version = 0;
     if let Some(own) = own(ctx)? {
-        if own.dormant_capable == choice.dormant_capable && own.quiet_hours == quiet_hours {
+        if own.dormant_capable == choice.dormant_capable
+            && own.accepts_introductions == choice.accepts_introductions
+            && own.quiet_hours == quiet_hours
+        {
             return Ok(own);
         }
         if ctx.now.saturating_since(own.declared_at) < CHANGE {
@@ -245,6 +252,7 @@ fn declare(ctx: &mut Ctx<'_>, choice: Choice) -> Result<Availability> {
             .checked_add(1)
             .ok_or(SdkError::Outcome(Outcome::PolicyDenied))?,
         dormant_capable: choice.dormant_capable,
+        accepts_introductions: choice.accepts_introductions,
         quiet_hours,
         declared_at: ctx.now,
     };
@@ -280,6 +288,7 @@ impl Endpoint {
         &self,
         dormant_capable: bool,
         show_quiet_hours: bool,
+        accepts_introductions: Option<bool>,
     ) -> Result<Availability> {
         self.run_changed(move |ctx| {
             declare(
@@ -287,6 +296,7 @@ impl Endpoint {
                 Choice {
                     dormant_capable,
                     show_quiet_hours,
+                    accepts_introductions,
                     shown: None,
                 },
             )

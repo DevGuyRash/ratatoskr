@@ -259,6 +259,13 @@ impl SpacePolicy {
             .iter()
             .filter_map(|role| self.roles.get(role))
             .flatten()
+            .filter(|right| {
+                !self.locked()
+                    || !matches!(
+                        right.as_str(),
+                        rights::INVITE | rights::ADMIT | rights::LIST | "bridge:attach"
+                    )
+            })
             .filter(|right| self.webhooks || !right.as_str().starts_with("webhook"))
             .cloned()
             .collect()
@@ -442,6 +449,10 @@ impl SpacePolicy {
         self.visibility == Discoverability::Listed || self.awaiting_card
     }
 
+    pub(crate) fn locked(&self) -> bool {
+        !matches!(self.lock, MembershipLock::None)
+    }
+
     /// Whether `principal` may be a member under the membership lock.
     pub fn lock_permits(&self, principal: PrincipalId) -> bool {
         self.lock.permits(principal)
@@ -476,7 +487,7 @@ impl SpacePolicy {
                             && card.statement.join_mode == Some(self.join_mode)))
             }
         };
-        let locked = !matches!(self.lock, MembershipLock::None);
+        let locked = self.locked();
         if !card_ok
             || (self.awaiting_card
                 && (self.visibility != Discoverability::Unlisted || self.card.is_some()))

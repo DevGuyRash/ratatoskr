@@ -1184,6 +1184,7 @@ fn journal_position_decides_lifecycle_changes_sequenced_in_the_same_instant() {
     // The recovery signer is rotated in the same instant as a veto.
     let fresh = SigningKey::generate(&mut SeededRng::from_u64(4197), KeyClass::RecoverySigner);
     let recovery_rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal: p.id,
         new_key: fresh.verifying_key(),
         rotated_at: at(11 * HOUR),
@@ -1406,6 +1407,7 @@ fn a_veto_stands_after_its_device_is_removed_or_the_recovery_signer_rotates() {
     // either way: the veto the previous signer made stands (§4.11).
     for rotated_at in [13 * HOUR, 10 * HOUR + 1] {
         let rotation = RecoveryKeyRotation {
+            backup_key: None,
             principal: p.id,
             new_key: next.verifying_key(),
             rotated_at: at(rotated_at),
@@ -3052,6 +3054,7 @@ fn next_code(
     rotated_at: u64,
 ) -> (Signed<RecoveryKeyRotation>, rtk_crypto::Signature) {
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal: p.id,
         new_key: new.verifying_key(),
         rotated_at: at(rotated_at),
@@ -3504,6 +3507,7 @@ fn a_recovery_reads_with_and_without_controllers() {
     let p = Principal::new();
     let new = Recovered::new(&p);
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal: p.id,
         new_key: p.recovery.verifying_key(),
         rotated_at: at(9 * HOUR),

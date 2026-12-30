@@ -700,6 +700,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
         &Signed::sign(
             PrincipalCredential {
                 enrollment_passkey: None,
+                reissued: false,
                 home_nonce: None,
                 principal_id: principal(1),
                 org,

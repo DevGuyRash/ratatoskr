@@ -142,7 +142,7 @@ pub struct ReputationInput {
     pub observation: ReputationObservation,
     #[schemars(with = "Via<Timestamp>")]
     pub observed_at: Timestamp,
-    /// The weight left after decay, in thousandths: it halves every thirty days.
+    /// Starts at 1000 with evidence or 500 for an attestation alone. Halves every thirty days.
     pub weight_permille: u16,
     /// Without its evidence a signal counts only as its observer's word.
     pub evidence_available: bool,
@@ -184,6 +184,9 @@ pub struct HandleRenameRequest {
     pub to: String,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub forward_until: Option<Timestamp>,
+    /// Controller approval of this exact rename, including the deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<super::Rce<rtk_proto::ControllerSignature>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -211,4 +214,37 @@ pub struct ExtensionRuntimeEvidence {
     pub capability: String,
     pub runtime: String,
     pub evidence: String,
+}
+
+/// §25 F4. Sign at either endpoint, verify the two signatures, or publish at the old issuer.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SuccessorAction {
+    Sign,
+    Verify,
+    Publish,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessorRequest {
+    pub action: SuccessorAction,
+    pub from: String,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub from_principal: PrincipalId,
+    pub to: String,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub to_principal: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub forward_until: Option<Timestamp>,
+    pub proof: Option<super::Rce<rtk_identity::SignedSuccessorAttestation>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SuccessorView {
+    pub request: SuccessorRequest,
+    pub verified: bool,
+    pub statement: String,
 }

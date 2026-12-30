@@ -126,10 +126,24 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    verify_access(shared, access, Some(principal)).await
+}
+
+/// For a cluster poll the broker with the authenticated session has already checked
+/// its principal against the shared log. Every node still checks the authority against its root.
+pub(crate) async fn verify_access<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    access: &AuthorityAccess,
+    session: Option<rtk_types::PrincipalId>,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
     let statement = &access.access.statement;
     let now = shared.now();
     let window = shared.limits.replay_window_ms;
-    if statement.principal != principal
+    if session.is_some_and(|principal| statement.principal != principal)
         || statement.issued_at.saturating_since(now).as_millis() > window
         || now.saturating_since(statement.issued_at).as_millis() > window
     {
@@ -140,17 +154,20 @@ where
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
     let trust = crate::org_root::trust(shared, org).await?;
+    crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     let access = access.clone();
     crate::space::run_compute(shared, move || {
-        let entry = kt.entry(principal)?.ok_or_else(BrokerError::not_found)?;
-        if entry.credentials.is_empty()
-            || entry
-                .credentials
-                .iter()
-                .any(|credential| credential.org != org)
-        {
-            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        if let Some(principal) = session {
+            let entry = kt.entry(principal)?.ok_or_else(BrokerError::not_found)?;
+            if entry.credentials.is_empty()
+                || entry
+                    .credentials
+                    .iter()
+                    .any(|credential| credential.org != org)
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
         }
         let (root, _) = trust.current()?;
         if access.authority.org != org || access.authority.verify(root, now).is_err() {
@@ -311,6 +328,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    crate::kt::refresh(shared).await?;
     let new = newly_recovered(shared, entry)?;
     if new.is_empty() {
         return Ok(());
@@ -346,6 +364,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    crate::kt::refresh(shared).await?;
     let new = newly_recovered(shared, entry)?;
     if new.is_empty() {
         return Ok(());
@@ -859,7 +878,7 @@ where
 {
     use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryEventKind};
     let window = rtk_types::defaults::CONTROLLER_OBJECTION_WINDOW;
-    let directory = shared.kt.entry(principal)?;
+    let directory = crate::kt::held(shared, principal).await?;
     let mut entries = Vec::new();
     let mut admissions = std::collections::HashSet::new();
     let mut first_spend = None;
@@ -1274,6 +1293,7 @@ where
     J: JournalStore + Clone + 'static,
 {
     // Only a complete log can establish that the proposed key has never been listed.
+    crate::kt::refresh(shared).await?;
     shared.kt.require_complete()?;
     let listed = shared
         .kt
@@ -1616,6 +1636,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     crate::space::run_compute(shared, move || {
         Ok(kt.entry(principal)?.is_some_and(|entry| {
@@ -1642,6 +1663,7 @@ where
     let Some(federation) = shared.federation.clone() else {
         return Ok(true);
     };
+    crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     crate::space::run_compute(shared, move || {
         Ok(kt.entry(principal)?.is_some_and(|entry| {

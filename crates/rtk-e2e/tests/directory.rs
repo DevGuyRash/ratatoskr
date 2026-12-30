@@ -91,7 +91,6 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
             "description": "Reviews Rust",
             "capabilities": ["call.sframe"],
             "accepted_operations": ["review"],
-            "accepts_introductions": true,
             "wake_tier": "D",
             "declared_enforcement": "X1",
             "declared_reach": "R3",
@@ -140,7 +139,16 @@ async fn a_name_lists_nobody_and_a_controller_lists_edits_and_unlists() {
     assert_eq!(card.capabilities[0].as_str(), "call.sframe");
     assert_eq!(card.gateway.as_deref(), Some("https://gw.example"));
     let availability = card.availability.unwrap();
-    assert!(availability.accepts_introductions);
+    assert!(json!(availability).get("accepts_introductions").is_none());
+    let declared: Value = rtk(
+        &daemon,
+        &["availability", "declare"],
+        json!({
+            "dormant_capable":true, "accepts_introductions":true
+        }),
+    )
+    .await;
+    assert_eq!(declared["accepts_introductions"], true);
     assert_eq!(availability.wake_tier, Some(WakeTier::D));
     assert_eq!(
         availability.declared_enforcement,
@@ -254,6 +262,20 @@ async fn an_agent_reads_its_listing_and_only_the_daemons_owner_changes_it() {
         .await
         .unwrap();
     assert_eq!(completed(up).principal, agent.principal);
+    let request = HandleRenameRequest {
+        principal: agent.principal,
+        from: "old@example.org".into(),
+        to: "new@example.org".into(),
+        approval: None,
+        forward_until: None,
+    };
+    let refused = client
+        .call::<ops::HandleApprove>(&request, support::WAIT)
+        .await
+        .unwrap();
+    assert_eq!(refused.reply.outcome(), Some(&Outcome::PolicyDenied));
+    let signed = completed(daemon.call::<ops::HandleApprove>(&request).await);
+    assert!(signed.approval.is_some());
     let named = ListingEditRequest {
         principal: Some(agent.principal),
         ..Default::default()

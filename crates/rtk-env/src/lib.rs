@@ -32,3 +32,36 @@ pub use failpoints::FailpointError;
 pub use trace::{
     JsonLinesSink, MemorySink, TraceError, TraceRecord, TraceSink, parse_line, read_json_lines,
 };
+
+/// The executable whose evidence a peer should look up (§23.2). Hash once per
+/// process, using the running inode on Linux even after an atomic upgrade.
+pub fn evidence_build() -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    static BUILD: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        let path = "/proc/self/exe";
+        #[cfg(not(target_os = "linux"))]
+        let path = std::env::current_exe().ok()?;
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut digest = Sha256::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer).ok()?;
+            if read == 0 {
+                return Some(digest.finalize().into());
+            }
+            digest.update(&buffer[..read]);
+        }
+    })
+}
+
+/// A lookup reference grants no evidence by itself (§23.2).
+pub fn evidence_reference() -> String {
+    let Some(build) = evidence_build() else {
+        return "evidence unavailable, unproven in this build".into();
+    };
+    let hex: String = build.iter().map(|b| format!("{b:02x}")).collect();
+    format!("evidence manifest sha256:{hex} (executable), unproven in this build until verified")
+}

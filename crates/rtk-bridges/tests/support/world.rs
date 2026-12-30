@@ -828,7 +828,7 @@ impl Base {
         approver
             .endpoint
             .verify_client_release(
-                sdk::release::trust(),
+                sdk::release::reviewed(3),
                 sdk::release::update(3, approver.endpoint.now(), &[1, 2]),
                 0,
             )

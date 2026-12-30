@@ -230,12 +230,29 @@ impl Endpoint {
     ) -> Result<Vec<rtk_types::PrincipalId>> {
         self.run(move |ctx| {
             let own = ctx.principal()?;
+            let identity = ctx.identity()?;
+            let past: Vec<rtk_crypto::VerifyingKey> = if identity.authority.key == authority {
+                let root = crate::trust::root(ctx, identity.authority.org)?;
+                ctx.tx
+                    .get(
+                        crate::credential_renewal::PAST_AUTHORITIES,
+                        &root.key().to_bytes(),
+                    )?
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             Ok(ctx
                 .tx
                 .scan::<crate::PrincipalFacts>(crate::store::kind::PEER, &[])?
                 .into_iter()
                 .map(|(_, facts)| facts)
-                .filter(|facts| facts.authority.key == authority && facts.principal() != own)
+                .filter(|facts| {
+                    (facts.authority.key == authority
+                        || (facts.authority.org == identity.authority.org
+                            && past.contains(&facts.authority.key)))
+                        && facts.principal() != own
+                })
                 .map(|facts| facts.principal())
                 .collect())
         })

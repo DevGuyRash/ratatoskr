@@ -1125,6 +1125,36 @@ macro_rules! frame_body {
     };
 }
 
+/// §18.7. Ask the sequencer about forwarding brokers observed on this space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardersRead {
+    /// Only members may learn this route.
+    pub space: SpaceId,
+}
+
+/// A forwarding broker's own signed public statement. Its key identifies
+/// the corresponding entry in the federation path, never an identity authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forwarder {
+    /// Broker signing key.
+    pub key: rtk_crypto::VerifyingKey,
+    /// Public operator statement (§3.8).
+    pub statement: rtk_kt::SignedOperatorStatement,
+}
+
+/// Statements observed on requests since the sequencer started.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forwarders {
+    /// The distinct forwarding brokers observed here.
+    pub operators: Vec<Forwarder>,
+}
+
+frame_body!(
+    ForwardersRead,
+    caps::SIGNATURE_BINDING,
+    "space.forwarders.read"
+);
+frame_body!(Forwarders, caps::SIGNATURE_BINDING, "space.forwarders");
 frame_body!(ReportsRead, caps::SIGNATURE_BINDING, ops::REPORTS_READ);
 frame_body!(KeptReports, caps::SIGNATURE_BINDING, ops::REPORTS_KEPT);
 frame_body!(SpaceCreate, caps::SIGNATURE_BINDING, ops::SPACE_CREATE);
@@ -2141,6 +2171,8 @@ pub struct EnrollmentPost {
 /// One relayed request, as the authority takes it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentRequest {
+    /// The broker holding the device's connection. Request numbers are local to it.
+    pub broker: BrokerId,
     /// Names the request in the authority's answer.
     pub id: u64,
     /// The request.
@@ -2151,6 +2183,8 @@ pub struct EnrollmentRequest {
 /// The authority's answer to one relayed request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollmentAnswer {
+    /// The broker holding the device's connection. Request numbers are local to it.
+    pub broker: BrokerId,
     /// The request it answers.
     pub id: u64,
     /// The answer.

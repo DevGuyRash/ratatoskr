@@ -26,6 +26,8 @@ commands:
            the source archive: vendored dependency sources and the complete notice set
   evidence <binary> <configuration> <results-dir> <output.json>
            derive and sign the complete capability manifest from actual .rce results
+  vetting <cargo-metadata.json> <record.json>
+           check a component record against the resolved release features
   src        all 31 security component decisions and adopted provider boundaries
   inventory  generate INV-1..INV-8 with a PostgreSQL 17+ configuration probe
   auditable  build and audit every shipped program, offline (tools required)
@@ -39,6 +41,7 @@ commands:
            incl. yanked crates, sources); reports what the tests left unproven
            in this build (PostgreSQL skipped under RTK_ALLOW_SKIP_PG=1)
   ci parts        the parts of ci for machines that run side by side, as JSON
+  ci release      run the whole check and require the provider and capability evidence runs
   ci <part>       run one of them; its results go to xtask-results in the target directory
   ci verdict <results-dir>
            judge the results of all of them, one directory for each
@@ -61,6 +64,12 @@ fn main() -> ExitCode {
     let result = match (args.next().as_deref(), args.next()) {
         (Some("ci"), None) => run_ci(),
         (Some("ci"), Some(what)) => match (what.as_str(), args.next(), args.next()) {
+            ("release", None, None) => run_ci().and_then(|()| {
+                evidence::require_release_runs(
+                    &workspace::target_dir(&workspace::root()).join("xtask-results"),
+                    std::env::consts::OS,
+                )
+            }),
             ("parts", None, None) => list_parts(),
             ("verdict", Some(from), None) => verdict(from.as_ref()),
             (name, None, None) => run_part(name),
@@ -82,6 +91,12 @@ fn main() -> ExitCode {
         (Some("vendor"), None) => supply::vendor(&workspace::root()),
         (Some("vet"), None) => supply::vet(&supply::cargo_path(), &workspace::root()),
         (Some("inventory"), None) => check_inventory(),
+        (Some("vetting"), Some(graph)) => match (args.next(), args.next()) {
+            (Some(record), None) => {
+                provenance::vetting(std::path::Path::new(&graph), std::path::Path::new(&record))
+            }
+            _ => Err(USAGE.to_owned()),
+        },
         (Some("src"), None) => check_src(),
         (Some("notices"), Some(output)) if args.next().is_none() => {
             let root = workspace::root();

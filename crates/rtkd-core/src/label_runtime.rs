@@ -30,16 +30,26 @@ pub async fn wait_for_label_maintenance_tick<S: Future>(
 impl EndpointRuntime {
     pub async fn refresh_operator_labels(&self, space: SpaceId) -> Result<()> {
         self.endpoint().space_info(space).await.map_err(domain)?;
+        let route = self.refresh_forwarders(space).await;
         if self
             .endpoint()
             .uses_space_session(space)
             .await
             .map_err(domain)?
         {
-            self.observe_operator(Some(space)).await
+            self.observe_operator(Some(space)).await?;
         } else {
-            self.refresh_broker_operator_labels().await
+            self.refresh_broker_operator_labels().await?;
         }
+        route
+    }
+    /// The server that sequences the space knows who forwarded for it.
+    pub(crate) async fn refresh_forwarders(&self, space: SpaceId) -> Result<()> {
+        let client = self.sequencer_for(space).await?;
+        self.endpoint()
+            .refresh_forwarders(&client, space)
+            .await
+            .map_err(domain)
     }
     /// Monitor the broker at the provisioned address once per pass. A
     /// replacement's signed observation applies only to its appointed space (§3.8).

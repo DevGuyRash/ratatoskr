@@ -975,3 +975,41 @@ async fn ping_without_read<
     b.close().await;
     world::shutdown(w).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn members_can_require_their_implemented_optional_mechanisms() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 9851, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 9852, PrincipalKind::Human).await;
+    introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let required = [
+        "template.team",
+        "webhook.ping",
+        "consent.manifest",
+        "consent.bridge-opt-in",
+        "reporting.franking",
+        "secret.s1",
+    ]
+    .map(|name| name.parse::<CapabilityId>().unwrap());
+    let space = alice
+        .endpoint
+        .create_named_space(
+            pki.template(SpaceTemplate::Team),
+            SpaceKind::Group,
+            options(&required.each_ref()),
+        )
+        .await
+        .unwrap();
+    join(&pki, &alice, &a, &bob, space).await;
+    let accepted = bob.endpoint.space_info(space).await.unwrap();
+    for id in required {
+        assert!(accepted.required_capabilities.contains(&id));
+    }
+    a.close().await;
+    b.close().await;
+}

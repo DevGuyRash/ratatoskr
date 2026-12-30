@@ -76,6 +76,13 @@ async fn status(
         space
     };
     let trouble = endpoint.trouble(inspected).await.map_err(domain)?;
+    let pending = match &trouble.contradiction {
+        Some((fork, _)) => endpoint
+            .pending_reinitialization(inspected, fork.evidence)
+            .await
+            .map_err(domain)?,
+        None => None,
+    };
     let only_inviter = endpoint
         .space_info(inspected)
         .await
@@ -147,7 +154,10 @@ async fn status(
                 evidence_digest: data_encoding::HEXLOWER.encode(&fork.evidence),
                 fault,
                 disputed_with: trouble.disputed_with.iter().copied().collect(),
-                guidance,
+                guidance: match pending {
+                    Some(id) => format!("{guidance} Pending proposal {id}. Use the propose step without members or carry to retrieve its invitations. Nobody has agreed yet by acknowledging the conflict."),
+                    None => guidance,
+                },
                 acknowledged_at,
             }
         }),
@@ -831,10 +841,13 @@ pub(super) async fn confirm(
     runtime: &EndpointRuntime,
     proposal: &rtk_proto::Proposal,
     confirmation: &rtk_proto::Signed<rtk_proto::CeremonyConfirmation>,
+    config: &ConfigStore,
 ) -> Result<Option<Value>> {
     use rtk_sdk::TypedDecision;
     let endpoint = runtime.endpoint();
     let decision = rtk_sdk::proposal_decision(proposal).map_err(domain)?;
+    let prepare = matches!(decision, TypedDecision::AcknowledgeContradiction(_))
+        && config.active()?.propose_after_contradiction();
     let space = match &decision {
         TypedDecision::AcknowledgeContradiction(decision) => Some(decision.space),
         TypedDecision::AcknowledgeEvidenceGap(decision) => Some(decision.space),
@@ -929,6 +942,27 @@ pub(super) async fn confirm(
         .map(Some);
     };
     let info = endpoint.space_info(space).await.map_err(domain)?;
+    // Acknowledgment stands even if a fresh plan cannot be prepared yet.
+    // Only a member's own conflicting signatures justify automatic exclusion.
+    if prepare
+        && matches!(
+            endpoint.fork_response(space).await,
+            Ok(rtk_sdk::ForkResponse::MemberReinitialize { .. })
+        )
+    {
+        let template = if info.members.len() <= 2 {
+            rtk_policy::SpaceTemplate::Solo
+        } else {
+            info.template
+        };
+        if let Ok(template) = runtime.release_template(template)
+            && let Err(error) = endpoint
+                .propose_reinitialization(space, None, Vec::new(), template)
+                .await
+        {
+            tracing::warn!(outcome = %error.outcome(), "recovery proposal unavailable after acknowledgment");
+        }
+    }
     crate::api::completed(
         operation,
         rtk_api::dto::Committed {
@@ -1051,7 +1085,7 @@ async fn succession(
     input: rtk_api::dto::SuccessionRequest,
 ) -> Result<Value> {
     use data_encoding::HEXLOWER;
-    use rtk_api::dto::{SuccessionView, SuccessorView};
+    use rtk_api::dto::{SuccessionView, SuccessorServerView};
     use rtk_broker::succession::Offer;
     use rtk_proto::{BrokerId, Signed};
     let space = input.space;
@@ -1264,7 +1298,7 @@ async fn succession(
     let current = BrokerId::from_key(&endpoint.sequencer_key(space).await.map_err(domain)?);
     let mut successors = Vec::new();
     for id in ids {
-        let mut view = SuccessorView {
+        let mut view = SuccessorServerView {
             broker: HEXLOWER.encode(id.as_bytes()),
             ready_for_approval: false,
             can_take_over: false,

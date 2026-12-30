@@ -413,7 +413,6 @@ impl Endpoint {
             if rights.is_empty()
                 || rights.len() > MAX_RIGHTS
                 || expiry <= ctx.now
-                || expiry.saturating_since(ctx.now) > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME
                 || !record.policy.rights.contains_key(&principal)
             {
                 return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -431,6 +430,11 @@ impl Endpoint {
                     expiry,
                     authority_generation,
                 )?);
+            }
+            // PC-09. Report a violated security bound from ScopedGrant first.
+            // The local issuer still declines grants beyond its one-hour policy.
+            if expiry.saturating_since(ctx.now) > rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME {
+                return Err(Outcome::PolicyDenied.into());
             }
             let constraints = crate::authority::constraints_on(&record, issuer, ctx.now);
             let roster = space::roster(ctx, space)?;
@@ -521,6 +525,47 @@ impl Endpoint {
             )?;
             crate::outbox::note_change(ctx, space, id)?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Recorded deadlines of this principal's grants outstanding at revocation
+    /// (§4.7). A device must have held the key the capability was bound to.
+    /// These are observations, never a claim that no other token exists.
+    pub async fn grant_expiries_at(
+        &self,
+        space: SpaceId,
+        device: Option<DeviceId>,
+        at: Timestamp,
+    ) -> Result<BTreeSet<Timestamp>> {
+        self.run(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            let me = ctx.principal()?;
+            let facts =
+                crate::facts::load(ctx.tx, me)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let mut deadlines = BTreeSet::new();
+            for signed in &record.policy.grants {
+                let issuance = &signed.statement;
+                let Some(grant) = issuance.grants.first() else {
+                    continue;
+                };
+                if grant.grantee != me || grant.issued_at > at || grant.expiry <= at {
+                    continue;
+                }
+                if let Some(device) = device {
+                    let token = capability_of(issuance)?;
+                    let issuer = crate::capability::certified(&record, &token)?;
+                    let claims = grant_claims(&record, issuance, issuer)?;
+                    if !facts
+                        .keys_of(device)
+                        .any(|key| key.to_bytes() == claims.holder)
+                    {
+                        continue;
+                    }
+                }
+                deadlines.insert(grant.expiry);
+            }
+            Ok(deadlines)
         })
         .await
     }

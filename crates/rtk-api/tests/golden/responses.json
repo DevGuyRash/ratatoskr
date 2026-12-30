@@ -7845,6 +7845,19 @@
     },
     "schema": "cli.json.grant.revoke/3"
   },
+  "handle.approve": {
+    "operation": "handle.approve",
+    "reply": {
+      "result": {
+        "forward_until": null,
+        "from": "",
+        "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "to": ""
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.handle.approve/1"
+  },
   "handle.issue": {
     "operation": "handle.issue",
     "reply": {
@@ -7868,6 +7881,16 @@
       "status": "completed"
     },
     "schema": "cli.json.handle.rename/3"
+  },
+  "handle.reserve": {
+    "operation": "handle.reserve",
+    "reply": {
+      "result": {
+        "handle": "office@example.test"
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.handle.reserve/1"
   },
   "handle.resolve": {
     "operation": "handle.resolve",
@@ -9019,6 +9042,25 @@
     },
     "schema": "cli.json.org-root.get/1"
   },
+  "org-root.members": {
+    "operation": "org-root.members",
+    "reply": {
+      "result": {
+        "items": [
+          {
+            "first_device": null,
+            "kind": "agent",
+            "name": null,
+            "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "warning": null
+          }
+        ],
+        "next_cursor": null
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.org-root.members/1"
+  },
   "pair": {
     "operation": "pair",
     "reply": {
@@ -9971,6 +10013,17 @@
     },
     "schema": "cli.json.secret.reserve/3"
   },
+  "secret.retire": {
+    "operation": "secret.retire",
+    "reply": {
+      "result": {
+        "evidence": "claimed revoked; this report retires nothing",
+        "live_values": 2
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.secret.retire/1"
+  },
   "secret.reveal": {
     "operation": "secret.reveal",
     "reply": {
@@ -9986,6 +10039,7 @@
     "operation": "secret.revoke",
     "reply": {
       "result": {
+        "advice": "rotate the credential at its source",
         "generation": 3,
         "seq": 7
       },
@@ -11067,6 +11121,20 @@
     },
     "schema": "cli.json.backup.restore/2"
   },
+  "backup.manage": {
+    "operation": "backup.manage",
+    "reply": {
+      "result": {
+        "backups": [],
+        "replacement": null,
+        "notices": [
+          "No backup at the authority."
+        ]
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.backup.manage/1"
+  },
   "backup.read": {
     "operation": "backup.read",
     "reply": {
@@ -11461,5 +11529,26 @@
         "next_cursor": null
       }
     }
+  },
+  "handle.successor": {
+    "operation": "handle.successor",
+    "reply": {
+      "result": {
+        "request": {
+          "action": "sign",
+          "expiry": 2000,
+          "forward_until": null,
+          "from": "member@example.test",
+          "from_principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "proof": null,
+          "to": "member@other.test",
+          "to_principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaba"
+        },
+        "statement": "Awaiting the other signature.",
+        "verified": false
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.handle.successor/1"
   }
 }

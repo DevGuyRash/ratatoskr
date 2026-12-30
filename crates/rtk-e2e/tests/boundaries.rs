@@ -138,6 +138,10 @@ async fn run_secret(backend: common::Backend) {
     let mut fixture = secret::Fixture::new(backend, &canary).await;
     let endpoint_pid = fixture.daemon.process.as_ref().unwrap().child.id();
     secret::scan_endpoint(&scanner, endpoint_pid);
+    let ceremony = fixture
+        .daemon
+        .evidence_case("ceremony", &["secret.s2.contained"])
+        .await;
     let origin = fixture.api.origin();
     let address = origin.strip_prefix("https://").unwrap();
     let display = "pinned e2e credential";
@@ -211,6 +215,7 @@ async fn run_secret(backend: common::Backend) {
             Some("activation already completed".into())
         )
     );
+    ceremony.passed();
     // §17.5, §7.11: S2 is never delivered to an unconfined local-API caller (SC-3, X0), even
     // for this activated, in-policy secret and its own use; nothing reaches the API.
     let policy: rtk_secrets::policy::UsePolicy = rtk_codec::from_slice(&proposal.decision).unwrap();
@@ -2193,6 +2198,7 @@ async fn import_confirmation_resumes_on_both_sides_of_sealing() {
 async fn rotated_key(backend: common::Backend, interrupt: bool) {
     use ed25519_dalek::Verifier;
     let canary = Canary::generate(&mut rand_core::OsRng);
+    let carry = matches!(backend, common::Backend::Sqlite);
     let mut fixture = secret::Fixture::with_features(backend, &canary, TYPED_FEATURES).await;
     let key = serde_json::json!({"kind": "ed25519-signing-key"});
     let (handle, proposal) = fixture.generate(key.clone(), None, jwt_signing).await;
@@ -2397,6 +2403,44 @@ async fn rotated_key(backend: common::Backend, interrupt: bool) {
     );
     assert!(audit.observe(spends[2].2).is_err());
     assert!(audit.contradicted());
+
+    // The exception for the third live key is a decision about this slot.
+    let (_, third) = fixture
+        .generate(
+            serde_json::json!({"kind":"ed25519-signing-key"}),
+            Some(handle),
+            |metadata| {
+                jwt_signing(metadata);
+                if carry {
+                    metadata["policy"]["budget"] = serde_json::json!({"mode":"carry"});
+                }
+                metadata["policy"]["acknowledgments"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push("accept-unevidenced-recovery".into());
+            },
+        )
+        .await;
+    let third = third.expect_err("the creator must see the recovery sum");
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&third).await)
+            .await,
+    );
+    assert_ne!(public_key(&fixture, handle).await, second);
+    let _ = sign_jwt(&fixture, handle).await;
+    let view = completed(
+        fixture
+            .daemon
+            .call::<ops::SecretGet>(&SecretRequest { handle })
+            .await,
+    );
+    assert_eq!(
+        view.handle.decode().unwrap().budget_remaining(),
+        Some(if carry { 0 } else { 1 }),
+        "only a carried slice also counts the v2 use"
+    );
     fixture.stop().await;
 }
 #[cfg(target_os = "linux")]
@@ -5208,5 +5252,101 @@ async fn custody_backup_names_unreadable_records_and_keeps_the_rest() {
         serde_json::json!([fixture.up.principal])
     );
     assert_eq!(result["omitted_secrets"], serde_json::json!([damaged]));
+    fixture.stop().await;
+}
+/// §7.11 R-IND′. Only the original issuer's answer removes the old term.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replacement_evidence_survives_restart() {
+    use rtk_testkit::credential_api::{AUTHORIZATION_CODE, OAUTH_CLIENT};
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let url = format!("{}/oauth/settle", fixture.api.origin());
+    let (handle, first) = fixture
+        .exchange_with(AUTHORIZATION_CODE.as_bytes(), |request| {
+            request["exchange"]["settlement_url"] = url.into();
+        })
+        .await;
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&first).await)
+            .await,
+    );
+    let (_, next) = fixture
+        .generate(
+            serde_json::json!({"kind":"token","bytes":32}),
+            Some(handle),
+            |_| {},
+        )
+        .await;
+    let next = next.expect_err("activation");
+    completed(
+        fixture
+            .daemon
+            .call::<ops::Confirm>(&fixture.confirm(&next).await)
+            .await,
+    );
+    let mut request = serde_json::json!({"handle":handle,"generation":1});
+    let (status, answer) = fixture
+        .daemon
+        .cli(&["secret", "retire", "--args", &request.to_string()], None)
+        .await;
+    assert!(status.success(), "{answer}");
+    assert_eq!(answer["reply"]["result"]["live_values"], 2);
+    let read = async |fixture: &secret::Fixture| {
+        let view = completed(
+            fixture
+                .daemon
+                .call::<ops::SecretGet>(&SecretRequest { handle })
+                .await,
+        );
+        view.handle.decode().unwrap().labels().join(" ")
+    };
+    let labels = read(&fixture).await;
+    assert!(
+        labels.contains("claimed revoked")
+            && labels.contains("(v2), independent")
+            && labels.contains(" + "),
+        "{labels}"
+    );
+    let (status, display) = fixture
+        .daemon
+        .cli_human(&[
+            "secret",
+            "get",
+            "--args",
+            &serde_json::json!({"handle":handle}).to_string(),
+        ])
+        .await;
+    assert!(
+        status.success()
+            && display.contains("claimed revoked")
+            && display.contains("unevidenced live values 2"),
+        "{display}"
+    );
+    request["client_id"] = "another-client".into();
+    let (status, _) = fixture
+        .daemon
+        .cli(&["secret", "retire", "--args", &request.to_string()], None)
+        .await;
+    assert!(!status.success());
+    assert_eq!(fixture.api.revoked(), 0);
+    request["client_id"] = OAUTH_CLIENT.into();
+    for _ in 0..2 {
+        let (status, answer) = fixture
+            .daemon
+            .cli(&["secret", "retire", "--args", &request.to_string()], None)
+            .await;
+        assert!(status.success(), "{answer}");
+        assert_eq!(answer["reply"]["result"]["live_values"], 1);
+        assert_eq!(fixture.api.revoked(), 1);
+        fixture.restart(None).await;
+    }
+    let labels = read(&fixture).await;
+    assert!(
+        labels.contains("unevidenced live values 1") && !labels.contains("claimed revoked"),
+        "{labels}"
+    );
     fixture.stop().await;
 }

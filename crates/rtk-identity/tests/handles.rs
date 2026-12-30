@@ -75,6 +75,7 @@ fn identity(seed: u8, domain: &str) -> (Principal, SigningKey, OrgRoot) {
     .unwrap();
     let credential = PrincipalCredential {
         enrollment_passkey: None,
+        reissued: false,
         home_nonce: None,
         principal_id: id,
         org,

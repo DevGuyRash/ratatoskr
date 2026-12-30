@@ -37,6 +37,7 @@ pub struct LabelStateSnapshot {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct SpaceInventories {
+    pub current: rtk_labels::LabelDecision,
     pub operator_statements: Vec<String>,
     pub declarations: Vec<(Seq, Signed<rtk_labels::inventory::EgressDeclaration>)>,
     pub egress_changes: Vec<crate::EgressGrowth>,
@@ -81,6 +82,7 @@ fn cached_inputs(
         ctx,
         record.space,
         &record.policy,
+        &record.group,
         members,
         epoch,
         &declarations,
@@ -173,6 +175,99 @@ fn cached_inputs(
     )?;
     Ok(cached)
 }
+// §20 is local to this endpoint. Remember conditions we actually had under
+// this policy, even if no new content arrived while the label was displayed.
+// A sealed, unwitnessed installation can operate without ever earning them.
+#[derive(Default, Serialize, Deserialize, PartialEq)]
+struct Protection {
+    witnessed: bool,
+    confidential: bool,
+}
+fn observe(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    generation: rtk_types::Generation,
+    input: &LabelInputs,
+    decision: &rtk_labels::LabelDecision,
+) -> Result<bool> {
+    const KEY: &str = "label-protection";
+    let previous = ctx
+        .tx
+        .get::<(rtk_types::Generation, Protection)>(KEY, space.as_bytes())?
+        .filter(|(held, _)| *held == generation)
+        .map(|(_, p)| p)
+        .unwrap_or_default();
+    let witnessed = input.kt.independent_witnesses >= input.kt.required_witnesses;
+    let confidential =
+        decision.presentable_label() == Some(rtk_types::ConfidentialityLabel::HostConfidential);
+    let best = Protection {
+        witnessed: previous.witnessed || witnessed,
+        confidential: previous.confidential || confidential,
+    };
+    if ctx.preview.is_none() && best != previous {
+        ctx.tx.put(KEY, space.as_bytes(), &(generation, &best))?;
+    }
+    Ok(!input.kt.fresh(ctx.now)
+        || (!input.broker_readable
+            && ((previous.witnessed && !witnessed)
+                || (previous.confidential && !confidential)
+                || input.operator.declares_enrollment_service
+                || input.operator.declares_release_signer
+                || !input.operator.declares_plaintext_services.is_empty())))
+}
+
+pub(crate) fn lost_protection(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
+    Ok(live(ctx, record)?.1)
+}
+
+pub(crate) fn live_label(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+) -> Result<rtk_types::ConfidentialityLabel> {
+    Ok(live(ctx, record)?.0)
+}
+
+fn live(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+) -> Result<(rtk_types::ConfidentialityLabel, bool)> {
+    let snapshot = with_mls_read(ctx, |p, v| {
+        Ok(rtk_mls::Group::from_space(record.space).info(p, v)?)
+    })?;
+    let cached = cached_inputs(ctx, record, &snapshot.members, snapshot.epoch)?;
+    let mut decision = current_decision(
+        ctx,
+        &cached.input,
+        &cached.facts,
+        &history(ctx.tx, record.space)?,
+        snapshot.epoch,
+    );
+    if let Some((label, _)) = space::bridged_label(&record.group.membership) {
+        decision.label = label;
+    }
+    let lost = observe(
+        ctx,
+        record.space,
+        record.policy.generation,
+        &cached.input,
+        &decision,
+    )?;
+    Ok((decision.label, lost))
+}
+
+pub(crate) fn current_decision(
+    ctx: &Ctx<'_>,
+    input: &LabelInputs,
+    facts: &rtk_labels::ConfigFacts,
+    history: &LabelHistory,
+    epoch: u64,
+) -> rtk_labels::LabelDecision {
+    let mut decision = rtk_labels::labels::evaluate(input, ctx.now);
+    rtk_labels::combinations::apply_reductions(&mut decision, facts);
+    history.qualify_current(input, rtk_labels::Epoch(epoch), &mut decision);
+    decision
+}
+
 fn refused(error: rtk_labels::Error) -> SdkError {
     error.outcome().into()
 }
@@ -206,10 +301,8 @@ pub(crate) fn provenance(
     epoch: u64,
     path: &str,
 ) -> Result<AdmissionProvenance> {
-    let enrollment_host = matches!(
-        certificate.admitted_by,
-        rtk_proto::Admitter::OrgEnrollment(_)
-    );
+    // An org ID authenticates who enrolled this device. It does not identify
+    // that service's operator. Keep the signed operator statement separate.
     let guest = policy.guest(certificate.principal);
     let independent = crate::auto_admit::admission(policy, &host_parties(ctx, space, policy)?)
         == AdmissionPolicy::HostIndependent;
@@ -217,7 +310,7 @@ pub(crate) fn provenance(
         rtk_labels::Epoch(epoch),
         guest.map_or_else(|| path.into(), |guest| format!("join link {}", guest.link)),
         independent && guest.is_none_or(|guest| guest.approved),
-        enrollment_host,
+        false,
     ))
 }
 pub(crate) fn record_creator(
@@ -310,10 +403,67 @@ fn add_host(
     );
     Ok(())
 }
+/// Count only direct, timely observations under this space's authenticated pins.
+/// A partner's pins select witnesses for its own log, never for ours.
+pub(crate) fn space_kt(
+    ctx: &Ctx<'_>,
+    policy: &SpacePolicy,
+    group: &rtk_mls::GroupPolicy,
+    marks: &crate::facts::Marks,
+) -> Result<rtk_labels::labels::KtStatus> {
+    let mut status = rtk_labels::labels::KtStatus {
+        head_at: marks.kt_at,
+        max_staleness: policy.kt_max_staleness,
+        required_witnesses: policy.witness_k,
+        independent_witnesses: 0,
+    };
+    if marks.kt_witnesses == 0 || group.witness_keys.is_empty() {
+        return Ok(status);
+    }
+    let mut pins = ctx.inner.trust.kt.witnesses.clone();
+    if crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, policy.creator)?
+        .partner()
+        .is_none()
+    {
+        crate::partner::select_pins(&mut pins, group);
+    }
+    let mut times = marks
+        .observed
+        .iter()
+        .map(|(_, at)| *at)
+        .filter(|at| at.is_fresh(ctx.now, policy.kt_max_staleness))
+        .collect::<Vec<_>>();
+    times.sort_unstable();
+    times.dedup();
+    let count = |since| {
+        let keys = marks
+            .observed
+            .iter()
+            .filter(|(_, at)| *at >= since && *at <= ctx.now)
+            .map(|(key, _)| *key)
+            .collect();
+        pins.count_observed_keys(&keys) as u64
+    };
+    if let Some(first) = times.first() {
+        status.independent_witnesses = count(*first);
+        // The latest time at which a whole independent quorum still signed.
+        if status.independent_witnesses >= policy.witness_k {
+            for at in times.into_iter().rev() {
+                if count(at) >= policy.witness_k {
+                    status.head_at = status.head_at.min(Some(at));
+                    break;
+                }
+            }
+        }
+    }
+    Ok(status)
+}
+
 pub(crate) fn inputs(
     ctx: &Ctx<'_>,
     space: SpaceId,
     policy: &SpacePolicy,
+    group: &rtk_mls::GroupPolicy,
     certificates: &[DeviceCertificate],
     epoch: u64,
     declarations: &[rtk_labels::inventory::SequencedDeclaration],
@@ -391,12 +541,7 @@ pub(crate) fn inputs(
             .keys()
             .filter_map(|principal| policy.rules(*principal))
             .any(|rules| rules.host_exports && !rules.revoked),
-        kt: rtk_labels::labels::KtStatus {
-            head_at: marks.kt_at,
-            max_staleness: policy.kt_max_staleness,
-            required_witnesses: policy.witness_k,
-            independent_witnesses: marks.kt_witnesses,
-        },
+        kt: space_kt(ctx, policy, group, &marks)?,
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
         member_embedded_sequencer: crate::sequencer::partner(ctx.tx, space)?.is_none()
             && crate::succession::current(ctx.tx, space)?.is_none()
@@ -693,6 +838,15 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             ctx.now,
         )
         .map_err(refused)?;
+    if let Some(current) = history.current() {
+        observe(
+            ctx,
+            space,
+            record.policy.generation,
+            input,
+            &current.decision,
+        )?;
+    }
     if previous.ranges() != history.ranges()
         || previous.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
             != history.awaiting_epoch(rtk_labels::Epoch(snapshot.epoch))
@@ -892,7 +1046,15 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         .map(|snapshot| (snapshot.epoch, snapshot.members))
         .unwrap_or_else(|| (0, Vec::new()));
     let declarations = crate::egress::declarations(ctx, space)?;
-    let input = inputs(ctx, space, &record.policy, &members, epoch, &declarations)?;
+    let input = inputs(
+        ctx,
+        space,
+        &record.policy,
+        &record.group,
+        &members,
+        epoch,
+        &declarations,
+    )?;
     let generations = input
         .roster
         .iter()
@@ -910,9 +1072,30 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         &generations,
         ctx.now,
     );
-    let combinations =
-        crate::runtime_facts::report(ctx, &record, &input, &plaintext, &declarations)?;
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        &declarations,
+        &record.policy,
+        &record.group.history,
+        &input,
+        &plaintext,
+    )?;
+    #[cfg(feature = "calls")]
+    let facts = crate::calls::label_facts(ctx, space, facts)?;
+    let mut combinations = rtk_labels::combinations::validate(&facts);
+    crate::runtime_facts::scope_to_space(&mut combinations);
     let (ledger, history) = ledger(ctx.tx, space)?;
+    let mut current = current_decision(ctx, &input, &facts, &history, epoch);
+    if let Some((label, description)) = space::bridged_label(&record.group.membership) {
+        current.label = label;
+        current.open_paths.push(rtk_labels::labels::OpenPath {
+            path: None,
+            description,
+        });
+    }
+    if !members.is_empty() {
+        observe(ctx, space, record.policy.generation, &input, &current)?;
+    }
     let present: BTreeSet<_> = input.roster.iter().map(|m| m.certificate.device).collect();
     let signed_declarations = declarations
         .iter()
@@ -933,6 +1116,7 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
     ));
     operator_statements.extend(crate::transparency::operator_history(ctx)?);
     Ok(SpaceInventories {
+        current,
         operator_statements,
         declarations: signed_declarations,
         egress_changes,

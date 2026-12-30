@@ -85,6 +85,7 @@ pub async fn enroll_with(
     let credential = Signed::sign(
         PrincipalCredential {
             enrollment_passkey: None,
+            reissued: false,
             home_nonce: None,
             principal_id: principal,
             kind,

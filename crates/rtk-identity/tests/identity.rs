@@ -1503,6 +1503,7 @@ fn org_enrollment_is_pinned_and_refused_for_human_principals() {
     );
     let credential = PrincipalCredential {
         enrollment_passkey: None,
+        reissued: false,
         home_nonce: None,
         principal_id: principal,
         kind: PrincipalKind::Human,

@@ -1,9 +1,8 @@
 //! Keeping an installation certified (PRD §4.1, §4.7).
 //!
-//! The daemon that founded an org holds its root and its identity-authority key. It renews the
-//! authority's certificate and its own credential when it opens, before it attaches to a broker,
-//! and again in every maintenance round; there it also renews the principals it certified, its
-//! further agents among them. A daemon that belongs to another org renews nothing: it reads what
+//! The founder uses its online authority key to renew its own credential on open and
+//! those of its members during maintenance. When the root is kept separately, only
+//! `rtkd org-root renew` replaces the authority key and its certificate. A daemon that belongs to another org renews nothing: it reads what
 //! that org's authority journals for it, and asks where the org runs an authority service, which
 //! journals nothing.
 
@@ -20,22 +19,34 @@ pub async fn renew_own(runtime: &EndpointRuntime) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let authority = keys
+    let Some(authority) = keys
         .signing_key(crate::endpoint::AUTHORITY_KEY)
         .map_err(domain)?
-        .filter(|key| key.verifying_key() == identity.authority.key);
-    let Some(authority) = authority else {
+    else {
         return Ok(false);
     };
-    let root = keys
-        .signing_key(crate::endpoint::ROOT_KEY)
-        .map_err(domain)?
-        .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "org root key"))?;
-    let renewed = runtime
-        .endpoint()
-        .renew_founder(root, authority)
-        .await
-        .map_err(domain)?;
+    let renewed = if let Some(online) = crate::founded_root::online(runtime.state_directory())? {
+        runtime
+            .endpoint()
+            .renew_online(authority, online.configuration.statement.authority)
+            .await
+            .map_err(domain)?
+    } else {
+        if authority.verifying_key() != identity.authority.key {
+            return Ok(false);
+        }
+        let root = keys
+            .signing_key(crate::endpoint::ROOT_KEY)
+            .map_err(domain)?
+            .ok_or_else(|| {
+                Error::refused(Outcome::TargetUnavailable, crate::founded_root::NEED_ROOT)
+            })?;
+        runtime
+            .endpoint()
+            .renew_founder(root, authority)
+            .await
+            .map_err(domain)?
+    };
     if renewed {
         runtime.save_bootstrap(runtime.endpoint().identity().await.map_err(domain)?)?;
     }
@@ -98,7 +109,7 @@ async fn founded_here(runtime: &EndpointRuntime) -> bool {
 const REVIEW: &str = "it accepts no new conversations, invitations or requests by itself after that, until a person reviews what it accepts: `rtk consent review`, with `--agent NAME` for a further agent";
 
 /// What this daemon's principal works with, should have been renewed by now and was not.
-pub(crate) async fn overdue(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expiring> {
+pub async fn overdue(runtime: &EndpointRuntime) -> Vec<rtk_api::dto::Expiring> {
     let endpoint = runtime.endpoint();
     let review = endpoint.consent_review_needed().await.ok().flatten();
     let review = review.map(|expires| rtk_api::dto::Expiring {
@@ -124,6 +135,14 @@ async fn overdue_credential(runtime: &EndpointRuntime) -> Option<rtk_api::dto::E
     }
     let lapsed = expires <= now;
     let remedy = match (founded_here(runtime).await, lapsed) {
+        (true, _)
+            if crate::founded_root::online(runtime.state_directory())
+                .ok()
+                .flatten()
+                .is_some() =>
+        {
+            crate::founded_root::NEED_ROOT
+        }
         (true, true) => OWN_LAPSED,
         (true, false) => OWN_OVERDUE,
         (false, true) => MEMBER_LAPSED,
@@ -188,7 +207,15 @@ pub(crate) async fn session_refusal(
     Error::refused(
         Outcome::PolicyInputStale,
         if founded_here(runtime).await {
-            OWN_LAPSED
+            if crate::founded_root::online(runtime.state_directory())
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                crate::founded_root::NEED_ROOT
+            } else {
+                OWN_LAPSED
+            }
         } else {
             MEMBER_LAPSED
         },

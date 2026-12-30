@@ -19,6 +19,10 @@ use crate::ProtoError;
 /// The capability identifiers one side offers in a session.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityOffer {
+    /// Executable digest for manifest lookup (§23.2), covered by both
+    /// transcript signatures. Never proof of a capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_build: Option<[u8; 32]>,
     /// The offered identifiers.
     pub ids: BTreeSet<CapabilityId>,
 }
@@ -32,7 +36,10 @@ impl CapabilityOffer {
         for id in &ids {
             capabilities::check_required(id).map_err(ProtoError::Refused)?;
         }
-        Ok(CapabilityOffer { ids })
+        Ok(CapabilityOffer {
+            ids,
+            evidence_build: None,
+        })
     }
 }
 

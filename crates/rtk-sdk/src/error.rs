@@ -33,6 +33,13 @@ pub enum SdkError {
         "This installation comes from an incompatible development build. Set it up anew in a new state directory."
     )]
     IncompatibleInstallation,
+    /// Information only. Never substitute this principal as the destination.
+    #[error("handle-retired")]
+    HandleForward {
+        principal: rtk_types::PrincipalId,
+        org: String,
+        until: Timestamp,
+    },
     /// Public KT reports the quota scope without identifying the reader.
     #[error("overloaded: {0}")]
     LookupLimited(&'static str),
@@ -294,6 +301,7 @@ impl HasOutcome for SdkError {
             SdkError::OriginalUnknown(_) => Outcome::OutcomeUnknown { reason: None },
             SdkError::SuccessionHistory(gap) => gap.outcome(),
             Self::HistoryFull(_) => Outcome::NotAdmitted,
+            Self::HandleForward { .. } => Outcome::HandleRetired,
             SdkError::Kt(error) => error.outcome(),
             SdkError::Outcome(outcome) => outcome.clone(),
             SdkError::Store(error) => error.outcome(),
@@ -338,6 +346,10 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
+            Self::Identity(rtk_identity::IdentityError::AdmissionRejected { check: rtk_identity::AdmissionCheck::ClientClass }) =>
+                Some("This space excludes devices running code served by the host. Join from a native client.".into()),
+            Self::Kt(rtk_kt::KtError::NoQuorum | rtk_kt::KtError::Stale) =>
+                Some("Check the configured independent witnesses and refresh the key log. Retry with a fresh checkpoint signed by the required witnesses.".into()),
             SdkError::OriginalUnknown(_) | SdkError::RecoveryStep { .. } | SdkError::AudienceChanged(..) | SdkError::CardsPending => Some(self.to_string()),
             SdkError::SuccessionHistory(gap) => gap.explanation(),
             SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
@@ -349,6 +361,7 @@ impl HasOutcome for SdkError {
             SdkError::Store(error) => error.explanation(),
             SdkError::Codec(error) => error.explanation(),
             SdkError::Link(error) => error.explanation(),
+            Self::HandleForward { principal, org, until } => Some(format!("Retired handle. Forward to {principal} at {org} until {} (Unix ms).", until.as_millis())),
             SdkError::LookupLimited(reason) => Some((*reason).to_owned()),
             SdkError::ClocksApart => Some(CLOCKS_APART.to_owned()),
             SdkError::CarriesEnough => Some(CARRIES_ENOUGH.to_owned()),

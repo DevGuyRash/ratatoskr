@@ -8,9 +8,67 @@ use rtk_labels::labels::OperatorStatementEffects;
 use rtk_proto::{BrokerId, DeviceCertificate};
 use rtk_types::{Outcome, SpaceId};
 use std::collections::BTreeSet;
+pub(crate) const FORWARDERS: &str = "label-forwarders";
 pub(crate) const HOME_ORIGIN: &str = "label-broker-origin";
 
 impl Endpoint {
+    /// Keep the sequencer's observations of intermediate brokers (§18.7).
+    /// These keys can lower a label but cannot authenticate a member or a journal.
+    pub async fn refresh_forwarders(
+        &self,
+        client: &crate::BrokerClient,
+        space: SpaceId,
+    ) -> Result<()> {
+        let federated = self
+            .run(move |ctx| {
+                let record = crate::space::load(ctx.tx, space)?;
+                Ok(record.is_operational()
+                    && (ctx
+                        .tx
+                        .any_with_prefix(crate::store::kind::PARTNER_ORG, &[])?
+                        || crate::sequencer::partner(ctx.tx, space)?.is_some()))
+            })
+            .await?;
+        if !federated {
+            return Ok(());
+        }
+        let observed: rtk_broker::wire::Forwarders = client
+            .request(
+                &rtk_broker::wire::ForwardersRead { space },
+                std::time::Duration::from_secs(5),
+            )
+            .await?;
+        self.run(move |ctx| {
+            crate::space::load(ctx.tx, space)?;
+            let mut known = ctx
+                .tx
+                .get::<rtk_broker::wire::Forwarders>(FORWARDERS, space.as_bytes())?
+                .unwrap_or_default();
+            for operator in observed.operators {
+                operator.statement.verify(&operator.key)?;
+
+                if !known.operators.contains(&operator) {
+                    if known.operators.len() >= 32 {
+                        return Err(Outcome::PolicyInputStale.into());
+                    }
+                    // A different statement cannot retract a previously reported path.
+                    describe(
+                        &operator.statement.statement,
+                        operator.key,
+                        false,
+                        &mut BTreeSet::new(),
+                    )?;
+                    known.operators.push(operator);
+                }
+            }
+            if !known.operators.is_empty() {
+                ctx.tx.put(FORWARDERS, space.as_bytes(), &known)?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// The service assembler records whether this endpoint's sequencer is its own broker
     /// process (PRD §3.5, §7.6). This deployment fact grants no witness independence.
     pub async fn record_member_embedded_sequencer(&self, embedded: bool) -> Result<()> {
@@ -92,7 +150,7 @@ impl Endpoint {
             .await
     }
 }
-/// §18.7. Peering is direct. A listed partner is on this route only while it
+/// §18.7. A listed partner is on this route only while it
 /// sequences the space or has a member in the current MLS roster.
 pub(crate) struct Route {
     home: VerifyingKey,
@@ -102,6 +160,7 @@ pub(crate) struct Route {
     appointed: bool,
     dedicated: bool,
     origin: Option<String>,
+    forwarders: Vec<rtk_broker::wire::Forwarder>,
 }
 
 impl Route {
@@ -183,6 +242,11 @@ impl Route {
             appointed,
             dedicated,
             origin,
+            forwarders: ctx
+                .tx
+                .get::<rtk_broker::wire::Forwarders>(FORWARDERS, space.as_bytes())?
+                .unwrap_or_default()
+                .operators,
         })
     }
 
@@ -238,6 +302,16 @@ impl Route {
             effects.statements.append(&mut observed.statements);
             merge(&mut effects, observed);
         }
+        for forwarder in &self.forwarders {
+            let mut observed = describe(
+                &forwarder.statement.statement,
+                forwarder.key,
+                false,
+                &mut parties,
+            )?;
+            effects.statements.append(&mut observed.statements);
+            merge(&mut effects, observed);
+        }
         Ok((effects, parties))
     }
 
@@ -271,7 +345,8 @@ impl Route {
                 "Your home broker {home:?} is retired from this space."
             ));
         } else {
-            if self.home != self.sequencer || !self.others.is_empty() {
+            if self.home != self.sequencer || !self.others.is_empty() || !self.forwarders.is_empty()
+            {
                 lines.push(exposure(self.home != self.sequencer, id));
             }
             let role = if self.home == self.sequencer {
@@ -294,6 +369,14 @@ impl Route {
                 "{role} {:?} — operator statement {origin}/v1/operator-statement",
                 BrokerId::from_key(key)
             ));
+        }
+        // The peer TLS name need not be a public HTTPS origin. Link the
+        // signed public bytes directly, without making a member contact it.
+        for relay in &self.forwarders {
+            if let Ok(bytes) = rtk_codec::to_vec(&relay.statement) {
+                lines.push(format!("Observed forwarding broker {:?} ({:?}) — signed operator statement data:application/vnd.ratatoskr.operator-statement;base64,{}",
+                    BrokerId::from_key(&relay.key), relay.statement.statement.operator, data_encoding::BASE64.encode(&bytes)));
+            }
         }
         lines
     }

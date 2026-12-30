@@ -151,6 +151,17 @@ async fn maintain_endpoint(
     }
     let published =
         maintain_session(runtime.endpoint(), &client, authority.as_ref(), members).await;
+    // Each member learns renames from the home log, without telling the issuer which
+    // spaces they share. The same bounded refresh serves bridge member lookups.
+    if let Ok(spaces) = runtime.endpoint().spaces().await
+        && !spaces.is_empty()
+        && let Ok(source) = runtime.kt_reader().await
+    {
+        let _ = runtime
+            .endpoint()
+            .keep_member_lookups_with(&source, &spaces, Some(runtime.state_directory()))
+            .await;
+    }
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
     if let Err(error) = &published
@@ -271,7 +282,7 @@ pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClie
         .state_standing(
             client,
             crate::second_device::host_mark(runtime.principal()),
-            crate::platform::device_classes(runtime.device()),
+            runtime.device_classes(),
             keys,
         )
         .await
@@ -373,6 +384,12 @@ async fn publish_with(
         let Some(authority) = authority.filter(|_| certified) else {
             return Ok(());
         };
+        for principal in endpoint.unread_without_cards().await.map_err(domain)? {
+            let access = authority_access(endpoint, authority, principal).await?;
+            if let Err(error) = endpoint.authority_sync(client, access).await {
+                tracing::warn!(target: "rtk_service", %principal, outcome = %error.outcome(), "removed member journal not read");
+            }
+        }
         for other in endpoint
             .certified_principals(authority.verifying_key())
             .await
@@ -973,6 +990,7 @@ pub(crate) async fn confirm(
         | IdentityOutcome::Bound(ControllerWrite::Applied)
         | IdentityOutcome::Revoked
         | IdentityOutcome::Rotated
+        | IdentityOutcome::ReissueAcknowledged
         | IdentityOutcome::AlertsAccepted => {
             reported(OperationId::Confirm, Outcome::DurablyQueued, None, None)
         }
@@ -1102,6 +1120,10 @@ async fn shut_out(
         .await
         .map_err(domain)?;
     rtk_env::failpoint!("member.expulsion.revoked").map_err(domain)?;
+    endpoint
+        .expulsion_committed(principal)
+        .await
+        .map_err(domain)?;
     // Keep a local copy for a later root replacement. The other members
     // already have everything they need in the broker journal.
     if let Err(error) = endpoint
@@ -1298,7 +1320,7 @@ async fn admit_elsewhere(
     }
 }
 
-const TICKET_REFUSED: &str = "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.";
+pub(crate) const TICKET_REFUSED: &str = "This invitation cannot be used. Ask the organization for a new one. For a re-issue, have the operator repeat the re-issue request for the original principal. The original objection deadline still applies.";
 
 /// What the org's identity authority approves of `step`, asked through the broker.
 async fn approved_remotely(
@@ -1375,6 +1397,9 @@ pub(crate) fn controller_set(keys: &FileKeyStore) -> Result<rtk_proto::Controlle
 struct Named {
     principal: rtk_types::PrincipalId,
     handle: String,
+    organization_initiated: bool,
+    successor: Option<(rtk_types::PrincipalId, String)>,
+    at: rtk_types::Timestamp,
     /// The one it replaces, and until when that says where the principal went.
     instead_of: Option<(String, Option<rtk_types::Timestamp>)>,
 }
@@ -1394,7 +1419,21 @@ impl Named {
                 binding.forward_until = *forward;
             }
         }
-        if !present {
+        if let Some((principal, org)) = &self.successor {
+            if present && !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::HandleForward {from, ..} if from == &self.handle)) {
+                entry.attributes.push(rtk_kt::KtAttribute::HandleForward {
+                    from: self.handle.clone(), principal: *principal, org: org.clone(),
+                });
+            }
+        } else if !present {
+            if let Some((from, _)) = &self.instead_of {
+                entry.attributes.push(rtk_kt::KtAttribute::HandleRename {
+                    from: from.clone(),
+                    to: self.handle.clone(),
+                    organization_initiated: self.organization_initiated,
+                    at: self.at,
+                });
+            }
             entry
                 .attributes
                 .push(rtk_kt::KtAttribute::Handle(rtk_kt::HandleBinding {
@@ -1408,13 +1447,18 @@ impl Named {
     }
 }
 
+pub(crate) const RENAME: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
+    "ratatoskr.identity.handle-rename",
+    rtk_crypto::KeyClass::Controller,
+);
+
 /// At the org's identity authority: give `principal` the handle `to`, instead of `from`, and
 /// publish that in the log. Nobody else gives names in this org's namespace.
 pub(crate) async fn give_handle(
     runtime: &EndpointRuntime,
     principal: rtk_types::PrincipalId,
     to: String,
-    from: Option<(String, Option<rtk_types::Timestamp>)>,
+    rename: Option<rtk_api::dto::HandleRenameRequest>,
 ) -> Result<String> {
     let authority = org_authority(runtime).await.map_err(|_| {
         Error::refused(
@@ -1438,17 +1482,118 @@ pub(crate) async fn give_handle(
         ));
     }
     let client = runtime.sequencer().await?;
+    let organization_initiated = rename
+        .as_ref()
+        .is_none_or(|request| request.approval.is_none());
+    let from = if let Some(mut request) = rename {
+        if request.principal != principal || request.to != to {
+            return Err(Error::denied("rename target"));
+        }
+        if let Some(approval) = request.approval.take() {
+            let rtk_proto::ControllerSignature::Ed25519(signature) =
+                approval.decode().map_err(domain)?
+            else {
+                return Err(Error::denied("controller signature"));
+            };
+            let access = authority_access(endpoint, &authority, principal).await?;
+            endpoint
+                .authority_sync(&client, access)
+                .await
+                .map_err(domain)?;
+            let set = endpoint
+                .handle_controllers(principal)
+                .await
+                .map_err(domain)?;
+            if set.use_threshold() != 1 || !set.keys().iter().any(|key| matches!(key,
+                rtk_proto::KeyMaterial::Ed25519(key) if key.verify(RENAME, &request, &signature).is_ok()
+            )) {
+                return Err(Error::denied("controller signature"));
+            }
+        } else if request.forward_until.is_some() {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "ask the member for handle approve before forwarding",
+            ));
+        }
+        Some((request.from, request.forward_until))
+    } else {
+        None
+    };
     let handle = endpoint
-        .give_handle(principal, to, from.as_ref().map(|(old, _)| old.clone()))
+        .give_handle(principal, to, from.clone())
         .await
         .map_err(domain)?;
     let named = Named {
         principal,
+        at: endpoint.now(),
+        organization_initiated,
+        successor: None,
         handle: handle.clone(),
         instead_of: from,
     };
     publish_principal(endpoint, &client, &authority, principal, Some(&named)).await?;
     Ok(handle)
+}
+
+/// Publish only the forward authorized by both controllers. No key, device or
+/// membership is copied from either principal.
+pub(crate) async fn publish_successor(
+    runtime: &EndpointRuntime,
+    statement: &rtk_identity::SuccessorAttestation,
+    controllers: &rtk_proto::ControllerSet,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let authority = org_authority(runtime).await?;
+    let principal = statement.from_principal;
+    if endpoint
+        .identity()
+        .await
+        .map_err(domain)?
+        .credential
+        .statement
+        .org
+        != statement.from_org
+        || statement
+            .forward_until
+            .is_none_or(|until| until <= endpoint.now())
+    {
+        return Err(Error::denied(
+            "only the old issuer can publish a live forward",
+        ));
+    }
+    let client = runtime.sequencer().await?;
+    let access = authority_access(endpoint, &authority, principal).await?;
+    endpoint
+        .authority_sync(&client, access)
+        .await
+        .map_err(domain)?;
+    if endpoint
+        .handle_controllers(principal)
+        .await
+        .map_err(domain)?
+        != *controllers
+    {
+        return Err(Error::denied("controller set changed"));
+    }
+    endpoint
+        .retire_for_successor(statement)
+        .await
+        .map_err(domain)?;
+    let named = Named {
+        principal,
+        handle: statement.from_handle.clone(),
+        instead_of: Some((statement.from_handle.clone(), statement.forward_until)),
+        organization_initiated: false,
+        at: endpoint.now(),
+        successor: Some((
+            statement.to_principal,
+            rtk_identity::normalize_handle(&statement.to_handle)
+                .map_err(domain)?
+                .org,
+        )),
+    };
+    publish_principal(endpoint, &client, &authority, principal, Some(&named)).await?;
+    Ok(())
 }
 
 /// As the org identity authority of `principal`, another principal than this daemon's own,
@@ -1626,7 +1771,10 @@ pub const ENROLL_TLS: &str = "The secure connection to the enrollment server fai
 
 /// Ask this device's org authority, before it has an identity to open a session with (§4.2, §4.6):
 /// the broker relays the request and its answer, which prove themselves.
-pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) -> Result<Value> {
+pub(crate) async fn ask_authority(
+    runtime: &EndpointRuntime,
+    step: &impl serde::Serialize,
+) -> Result<Value> {
     let unavailable = || {
         Error::refused(
             Outcome::TargetUnavailable,
@@ -1680,14 +1828,14 @@ pub(crate) async fn ask_authority(runtime: &EndpointRuntime, step: &EnrollLink) 
 const ENROLLMENT_POLL: Duration = Duration::from_secs(2);
 
 /// As the identity authority of an org on a standalone broker, answer what devices without an
-/// identity ask through it, until the daemon stops. Only the two requests that prove themselves
-/// are answered: a ticket's claim and a recovery's admission.
+/// identity ask through it, until the daemon stops. It handles sign-in, ticket claims and recovery admissions.
 pub async fn serve_enrollment(
     runtime: Arc<EndpointRuntime>,
     context: Arc<crate::ops::DispatchContext>,
 ) {
     let stop = context.lifecycle.shutdown.clone();
     let mut answers = Vec::new();
+    let mut sign_ins = crate::oidc::Pending::default();
     loop {
         if answers.is_empty() {
             tokio::select! {
@@ -1701,9 +1849,13 @@ pub async fn serve_enrollment(
             Err(_) => continue,
         };
         for request in requests {
-            let answer = answer_enrollment(&runtime, &context, &request.body).await;
+            let answer = match serde_json::from_slice::<crate::oidc::Request>(&request.body) {
+                Ok(step) => sign_ins.answer(&runtime, step).await,
+                Err(_) => answer_enrollment(&runtime, &context, &request.body).await,
+            };
             if let Ok(body) = serde_json::to_vec(&answer) {
                 answers.push(rtk_broker::wire::EnrollmentAnswer {
+                    broker: request.broker,
                     id: request.id,
                     body,
                 });
@@ -2042,6 +2194,17 @@ pub(crate) async fn enroll_link(
     let endpoint = runtime.endpoint();
     let operation = OperationId::Enroll;
     match link {
+        EnrollLink::OrgSignIn => completed(
+            operation,
+            EnrollmentResult {
+                handover: Some(crate::oidc::begin(runtime).await?),
+                note: Some(format!(
+                    "Tell the person before they sign in. {} Give the handover to the person. On their own connected computer where no agent runs, save it as start and run rtkd device enroll --state-dir DIR --oidc --handover start within ten minutes. They need a passkey or security key. Nobody is enrolled yet.",
+                    crate::oidc::NOTICE
+                )),
+                ..result(runtime)
+            },
+        ),
         EnrollLink::DeviceCode | EnrollLink::PollDeviceCode { .. } => {
             let ticket = match link {
                 EnrollLink::PollDeviceCode { ticket } => Some(ticket),
@@ -2618,6 +2781,33 @@ pub(crate) async fn enroll_link(
                 },
             )
         }
+        EnrollLink::AcknowledgeReissue { principal, event } => {
+            use rtk_sdk::identity_ops::ReissueAcknowledgment;
+            match endpoint
+                .acknowledge_reissue(principal, event)
+                .await
+                .map_err(domain)?
+            {
+                ReissueAcknowledgment::Pending(proposal) => reported(
+                    operation,
+                    Outcome::CeremonyRequired,
+                    Some(proposal),
+                    Some(
+                        "Read the re-issue and confirm on a separate device. The objection window is unchanged.",
+                    ),
+                ),
+                ReissueAcknowledgment::Seen(at) => completed(
+                    operation,
+                    EnrollmentResult {
+                        note: Some(format!(
+                            "Re-issue {event} acknowledged on this endpoint at {}.",
+                            at.rfc3339()
+                        )),
+                        ..result(runtime)
+                    },
+                ),
+            }
+        }
         EnrollLink::Reissue {
             principal,
             recipient,
@@ -2892,29 +3082,11 @@ pub(crate) async fn suspect_ranges(endpoint: &Endpoint) -> Result<Vec<rtk_api::d
 
 /// What a revoked external key's declared compromise left behind (§4.7, §4.11): each statement
 /// it signed inside its suspect range, for `explain revocation`. Other revocations list none.
-pub(crate) async fn suspect_range_actions(
-    endpoint: &Endpoint,
-    target: &rtk_proto::RevocationTarget,
-) -> Result<Vec<String>> {
-    let rtk_proto::RevocationTarget::ExternalBinding { principal, key } = target else {
-        return Ok(Vec::new());
-    };
-    if endpoint
-        .identity()
-        .await
-        .map_err(domain)?
-        .certificate
-        .statement
-        .principal
-        != *principal
-    {
-        return Ok(Vec::new());
-    }
-    Ok(endpoint
-        .suspect_actions_of(*key)
-        .await
-        .map_err(domain)?
-        .into_iter()
+pub(crate) fn suspect_range_actions(
+    actions: &[rtk_explain::explain::SuspectAction],
+) -> Vec<String> {
+    actions
+        .iter()
         .map(|action| {
             format!(
                 "proposal {} sequenced at {} (compromised since {}): {}",
@@ -2934,5 +3106,5 @@ pub(crate) async fn suspect_range_actions(
                 }
             )
         })
-        .collect())
+        .collect()
 }

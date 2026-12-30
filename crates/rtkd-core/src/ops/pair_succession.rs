@@ -4,7 +4,7 @@
 use super::recovery::{parse, text};
 use super::*;
 use data_encoding::HEXLOWER;
-use rtk_api::dto::{SuccessionRequest, SuccessionView, SuccessorView};
+use rtk_api::dto::{SuccessionRequest, SuccessionView, SuccessorServerView};
 use rtk_broker::succession::{Continuity, Offer, PairBallot};
 use rtk_proto::{BrokerId, Signed};
 use rtk_types::SpaceId;
@@ -232,7 +232,7 @@ pub(super) async fn dispatch(
     let successors = plan
         .brokers
         .iter()
-        .map(|id| SuccessorView {
+        .map(|id| SuccessorServerView {
             broker: HEXLOWER.encode(id.as_bytes()),
             ready_for_approval: inspected == Some(*id),
             can_take_over: following == Some(*id),

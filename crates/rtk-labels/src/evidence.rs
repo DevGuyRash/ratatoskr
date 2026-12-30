@@ -46,8 +46,15 @@ impl CapabilityEvidence {
         !self.statuses.is_empty()
             && !self.records(EvidenceStatus::Unimplemented)
             && !self.records(EvidenceStatus::Unreviewed)
-            && (!REVIEW_GATED.contains(&self.capability.as_str())
-                || self.records(EvidenceStatus::Reviewed))
+            && (!matches!(
+                self.capability.as_str(),
+                "store.e1"
+                    | "store.postgres.fenced"
+                    | "journal.authority.first"
+                    | "journal.evidence"
+                    | "identity.recovery"
+            ) || self.records(EvidenceStatus::OperationallyTested))
+            && (!review_gated(&self.capability) || self.records(EvidenceStatus::Reviewed))
             && self
                 .required_statuses()
                 .iter()
@@ -77,9 +84,7 @@ impl CapabilityEvidence {
     pub fn best_status(&self) -> EvidenceStatus {
         if self.statuses.contains(&EvidenceStatus::Unimplemented) {
             EvidenceStatus::Unimplemented
-        } else if REVIEW_GATED.contains(&self.capability.as_str())
-            && !self.records(EvidenceStatus::Reviewed)
-        {
+        } else if review_gated(&self.capability) && !self.records(EvidenceStatus::Reviewed) {
             EvidenceStatus::Unreviewed
         } else if self.meets_requirement() {
             // Operationally-tested is a drill status; keep the most informative present status.
@@ -154,7 +159,6 @@ pub const REVIEW_GATED: &[&str] = &[
     "controller.set",
     "secret.budget.partitioned",
     "secret.budget.sequenced",
-    // Integration seams: rtk-types must register these protocols before they can be offered.
     "reporting.franking",
     "identity.recovery",
     "identity.key-material-binding",
@@ -174,6 +178,7 @@ pub const REVIEW_GATED: &[&str] = &[
     "secret.s2.contained",
     "bridge.email.relay-sealed.hp",
     "ceremony.cli",
+    "ceremony.frontend",
     "identity.device-code",
     "consent.manifest",
     "consent.bridge-opt-in",
@@ -320,17 +325,13 @@ pub fn require_capability(id: &str, manifest: Option<&VerifiedManifest>) -> Resu
             "capability withdrawn",
         ));
     }
-    let (status, proven) = manifest.map_or((EvidenceStatus::Unimplemented, false), |manifest| {
-        manifest.evidence_for(id, EvidenceRequirement::SecurityGuarantee)
-    });
-    if proven
-        && !matches!(
-            status,
-            EvidenceStatus::Unimplemented
-                | EvidenceStatus::ImplementedUnproven
-                | EvidenceStatus::Unreviewed
-        )
-    {
+    if manifest.is_some_and(|checked| {
+        checked
+            .manifest()
+            .capabilities
+            .get(&definition.capability_id())
+            .is_some_and(CapabilityEvidence::meets_requirement)
+    }) {
         Ok(())
     } else {
         Err(Error::new(
@@ -341,6 +342,11 @@ pub fn require_capability(id: &str, manifest: Option<&VerifiedManifest>) -> Resu
 }
 
 const OPTIONAL_SECURITY_RELEVANT: &[&str] = &[
+    "store.restore",
+    "store.succession",
+    "identity.recovery",
+    "tls.renewal",
+    "reporting.franking",
     "secret.s1",
     "secret.s2.bound",
     "secret.s2.contained",
@@ -359,11 +365,16 @@ const OPTIONAL_SECURITY_RELEVANT: &[&str] = &[
     "consent.manifest",
     "consent.bridge-opt-in",
     "ceremony.cli",
+    "ceremony.frontend",
     "identity.device-code",
     "call.sframe",
     "store.postgres.fenced",
     rtk_types::capabilities::STORE_E1,
 ];
+
+fn review_gated(id: &CapabilityId) -> bool {
+    REVIEW_GATED.contains(&id.as_str()) || id.as_str().starts_with("secret.adapter.")
+}
 
 fn is_security_relevant(id: &CapabilityId) -> bool {
     let Some(definition) = rtk_types::capabilities::lookup(id.as_str()) else {
@@ -377,6 +388,7 @@ fn is_security_relevant(id: &CapabilityId) -> bool {
         rtk_types::capabilities::CapabilityKind::MandatorySecurity
             | rtk_types::capabilities::CapabilityKind::SpaceRequired
     ) || OPTIONAL_SECURITY_RELEVANT.contains(&id.as_str())
+        || id.as_str().starts_with("secret.adapter.")
 }
 
 fn parameter_classes(id: &CapabilityId) -> Vec<String> {
@@ -440,7 +452,15 @@ impl VerifiedManifest {
             .map_or((EvidenceStatus::Unimplemented, false), |e| {
                 let mut e = e.clone();
                 e.requirement = requirement;
-                (e.best_status(), e.meets_requirement())
+                let measured = requirement != EvidenceRequirement::VerifiedClaim
+                    || self.0.results.iter().any(|record| {
+                        let run = record.run();
+                        matches!(&run.target, ResultTarget::Capability(target) if target == &e.capability)
+                            && run.kind == EvidenceKind::RuntimeFaultInjectionAndTrace
+                            && run.outcome == RunOutcome::Passed
+                            && run.case.strip_prefix("detection-latency-ms=").is_some_and(|value| value.parse::<u64>().is_ok())
+                    });
+                (e.best_status(), measured && e.meets_requirement())
             })
     }
 }
@@ -452,11 +472,21 @@ impl EvidenceManifest {
             let id = def.capability_id();
             let mut evidence = CapabilityEvidence::new(
                 id.clone(),
-                EvidenceRequirement::SecurityGuarantee,
+                match id.as_str() {
+                    name if name.starts_with("interop.") => EvidenceRequirement::Interoperability,
+                    "ceremony.frontend" | "ceremony.cli" => EvidenceRequirement::Ceremony,
+                    "store.restore" | "store.succession" | "tls.renewal" | "identity.recovery" => {
+                        EvidenceRequirement::StorageRecovery
+                    }
+                    name if name.starts_with("secret.adapter.") => {
+                        EvidenceRequirement::BoundUseOpacity
+                    }
+                    _ => EvidenceRequirement::SecurityGuarantee,
+                },
                 configuration.clone(),
             );
             evidence.statuses.insert(EvidenceStatus::Unimplemented);
-            if REVIEW_GATED.contains(&id.as_str()) {
+            if review_gated(&id) {
                 evidence.statuses.insert(EvidenceStatus::Unreviewed);
             }
             capabilities.insert(id, evidence);
@@ -550,7 +580,7 @@ impl EvidenceManifest {
                 evidence
                     .statuses
                     .insert(EvidenceStatus::ImplementedUnproven);
-                if REVIEW_GATED.contains(&id.as_str()) {
+                if review_gated(id) {
                     evidence.statuses.insert(EvidenceStatus::Unreviewed);
                 }
             }
@@ -643,36 +673,8 @@ impl EvidenceManifest {
                 "evidence manifest parameter partitions are incomplete",
             ));
         }
-        let mut expected_pairs = Vec::new();
-        let ids: Vec<_> = expected_security.iter().cloned().collect();
-        for (index, first) in ids.iter().enumerate() {
-            for second in ids.iter().skip(index + 1) {
-                for first_class in &self.parameter_partitions[first] {
-                    for second_class in &self.parameter_partitions[second] {
-                        expected_pairs.push((
-                            first.clone(),
-                            second.clone(),
-                            first_class.clone(),
-                            second_class.clone(),
-                        ));
-                    }
-                }
-            }
-        }
-        if self.pairs.len() != expected_pairs.len()
-            || expected_pairs.iter().any(|pair| {
-                !self.pairs.iter().any(|coverage| {
-                    coverage.first == pair.0
-                        && coverage.second == pair.1
-                        && coverage.first_class == pair.2
-                        && coverage.second_class == pair.3
-                })
-            })
-        {
-            return Err(Error::invalid(
-                "evidence manifest pair coverage is incomplete",
-            ));
-        }
+        // check_result_derivation already compares every pair and group with
+        // the canonical list, including every parameter class.
         if self.groups.len() != NAMED_GROUPS.len()
             || NAMED_GROUPS
                 .iter()

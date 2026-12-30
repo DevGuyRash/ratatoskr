@@ -16,6 +16,9 @@ const CURATION: StatementClass =
 /// review and declarations and recomputes the 30-day history from actual witness cosignatures.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CuratedPoolMember {
+    /// A separately operated service key for this operator's verifier role (§25 A3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier_key: Option<VerifyingKey>,
     pub witness: WitnessRecord,
     pub operator_statement: SignedOperatorStatement,
     pub operator_key: VerifyingKey,
@@ -28,7 +31,8 @@ pub struct CuratedPoolMember {
 }
 impl CuratedPoolMember {
     pub fn digest(&self) -> Result<[u8; 32], KtError> {
-        Ok(rtk_crypto::sha256(&rtk_codec::to_vec(&(
+        // Keep existing curator signatures valid for a witness without a verifier role.
+        let review = (
             &self.witness,
             &self.operator_statement,
             self.operator_key,
@@ -36,7 +40,12 @@ impl CuratedPoolMember {
             &self.durable_state_review_record,
             &self.release_history,
             &self.consistency_proof,
-        ))?))
+        );
+        let bytes = match self.verifier_key {
+            None => rtk_codec::to_vec(&review)?,
+            Some(key) => rtk_codec::to_vec(&(review, key))?,
+        };
+        Ok(rtk_crypto::sha256(&bytes))
     }
     fn verify(&self, pool: &WitnessPool, now: Timestamp) -> Result<(), KtError> {
         pool.release_signers
@@ -50,6 +59,14 @@ impl CuratedPoolMember {
             || statement.operator != self.witness.declared_operator
             || statement.independence != self.witness.independence
             || !statement.roles.contains(&OperatorRole::KtWitness)
+            || self.verifier_key.is_some_and(|key| {
+                !statement.roles.contains(&OperatorRole::Verifier)
+                    || key == self.operator_key
+                    || key == self.witness.declaration_key
+                    || key.to_bytes() == self.witness.public_key.to_bytes()
+                    || key.to_bytes() == pool.log_key.to_bytes()
+                    || pool.release_signers.keys.contains(&key)
+            })
             || statement.roles.contains(&OperatorRole::ReleaseSigner)
             || statement.roles.contains(&OperatorRole::ReleaseLogOperator)
             || self.witness.public_key.to_bytes() == pool.log_key.to_bytes()

@@ -106,9 +106,20 @@ pub struct MirrorWait {
     pub outcome: Outcome,
 }
 
+/// Device generation comparison (§4.6). An absent count means no such evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceCheckpoint {
+    pub local: u64,
+    pub broker: Option<u64>,
+    pub member: Option<u64>,
+    pub regressed: bool,
+}
+
 /// Observed role state, without process credentials.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_checkpoint: Option<DeviceCheckpoint>,
     /// Why the custodian cannot serve secrets while messaging continues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secrets_unavailable: Option<String>,
@@ -549,6 +560,8 @@ pub struct EnrollRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "step", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum EnrollLink {
+    /// Start organization sign-in for a human. Carry the signed handover to their native client.
+    OrgSignIn,
     /// Prove a fresh device key and show a short code for a human approver.
     DeviceCode,
     /// Retrieve a separate device's approval with the original device signing key.
@@ -789,6 +802,13 @@ pub enum EnrollLink {
         recipient: [u8; 32],
         /// The kind of principal the new one is.
         kind: TicketPrincipal,
+    },
+    /// Acknowledge a verified re-issue locally (§20.1). The event is its objection ID.
+    AcknowledgeReissue {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        #[schemars(with = "Via<ProposalId>")]
+        event: ProposalId,
     },
 }
 
@@ -1251,6 +1271,18 @@ pub struct CustodianKeyView {
     /// Whether key transparency carries the key, for an installed custodian. One of a user
     /// install is not published.
     pub published: Option<bool>,
+}
+
+/// One member known to the organization's identity authority (§13.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OrgMember {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub kind: String,
+    pub name: Option<String>,
+    #[schemars(with = "Option<Via<DeviceId>>")]
+    pub first_device: Option<DeviceId>,
+    pub warning: Option<String>,
 }
 
 /// Name an org whose root this endpoint pins; the caller's own when absent.

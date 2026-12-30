@@ -300,7 +300,7 @@ fn send_in(
         ctx,
         space,
         &record.policy,
-        &record.group.history,
+        &record.group,
         &roster,
         info.epoch,
     )?
@@ -806,8 +806,7 @@ fn evaluate_in(
             &andons,
         ),
     ))?));
-    Ok(EndpointPreview {
-        report: evaluate_operation(&snapshot, &action, &descriptor, threshold, e1_available),
-        andons,
-    })
+    let mut report = evaluate_operation(&snapshot, &action, &descriptor, threshold, e1_available);
+    crate::runtime_facts::scope_to_space(&mut report.combinations);
+    Ok(EndpointPreview { report, andons })
 }

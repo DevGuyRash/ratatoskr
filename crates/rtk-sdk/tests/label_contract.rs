@@ -143,7 +143,7 @@ async fn an_operator_cannot_raise_a_label_by_omitting_a_previously_declared_host
     alice
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(1),
             common::release::update(1, pki.now(), &[1, 2]),
             0,
         )
@@ -254,7 +254,7 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
     alice
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(1),
             common::release::update(1, pki.now(), &[1, 2]),
             0,
         )
@@ -356,6 +356,10 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
     let inventory_info = alice.endpoint.space_info(inventory_space).await.unwrap();
     assert_eq!(inventory_info.label, ConfidentialityLabel::Sealed);
     assert!(
+        !inventory_info.label_text.contains("LR-09"),
+        "an unrelated custodian does not serve the gateway's delegates"
+    );
+    assert!(
         inventory_info
             .label_text
             .contains("host-operated default-build gateway")
@@ -406,6 +410,13 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
             )
             .await
             .unwrap();
+        assert!(
+            preflight
+                .combinations
+                .not_evaluated
+                .iter()
+                .any(|id| id == "PC-13")
+        );
         // Background MLS maintenance can complete between these independent reads.
         // The decision is checked against the checkpoint carried by its own snapshot.
         let epoch = preflight.labels.history.current_position().unwrap().epoch.0;
@@ -539,7 +550,7 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
     alice
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(1),
             common::release::update(1, pki.now(), &[1, 2]),
             0,
         )
@@ -612,6 +623,9 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
                     .contains("operator statement /v1/operator-statement")
             );
             let inventory = alice.endpoint.space_inventories(space).await.unwrap();
+            let unknown = &inventory.combinations.not_evaluated;
+            assert!(unknown.iter().any(|id| id == "PC-80"));
+            assert!(!unknown.iter().any(|id| id == "PC-02"));
             let facts = inventory.operator_statements.join(" ");
             assert!(facts.contains("§19 storage: unqualified"), "{facts}");
             assert!(

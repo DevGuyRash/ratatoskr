@@ -240,6 +240,9 @@ impl SpaceTemplate {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self", deny_unknown_fields)]
 pub struct TemplatePolicy {
+    /// Content kinds or request operations that need a new checkpoint exchange (§9.1).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub checkpoint_before: BTreeSet<String>,
     /// Whether recipients may register fixed-schema activity notices (§17.6).
     pub notify_allowed: bool,
     /// Whether members may register ping, egress and ingest webhooks (§17.3). A member's own
@@ -328,6 +331,7 @@ impl<'de> Deserialize<'de> for TemplatePolicy {
 impl Default for TemplatePolicy {
     fn default() -> Self {
         Self {
+            checkpoint_before: BTreeSet::new(),
             notify_allowed: true,
             webhooks_allowed: true,
             discoverability: Discoverability::Private,

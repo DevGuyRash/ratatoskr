@@ -2331,6 +2331,15 @@ async fn header_only(env: Env) {
         first: alice_id.principal,
         second: bob_id.principal,
     };
+    for name in ["invite", "admit", "list", "bridge:attach"] {
+        let right = rtk_policy::Right::new(name).unwrap();
+        assert!(
+            !policy
+                .rights_of(alice_id.principal)
+                .iter()
+                .any(|held| held.covers(&right))
+        );
+    }
     let reply = alice
         .call(&SpaceCreate {
             space: direct,

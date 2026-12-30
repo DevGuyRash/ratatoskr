@@ -6,12 +6,18 @@
 //! takes it at its next poll and answers through its own session, and the device's connection
 //! carries the answer back. The broker decides nothing: a ticket's bearer token is sealed to the
 //! authority and bound to the request, and the device checks the answer against the organization's
-//! root. It holds requests in memory only, a bounded number for a bounded time, so a device whose
+//! root. It holds a bounded number of requests for a bounded time, so a device whose
 //! connection ends asks again; the authority answers a repeated request the same way.
+//! A Raft cluster relays polls over pinned links. Each connection and its
+//! waiting request stay together on the accepting node, including across an authority reconnect.
+
+#[cfg(feature = "postgres")]
+pub(crate) mod postgres;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
 
+use rtk_proto::BrokerId;
 use rtk_types::{OrgId, Outcome};
 use tokio::sync::oneshot;
 
@@ -22,11 +28,13 @@ use crate::wire::{EnrollmentAnswer, EnrollmentRequest};
 pub(crate) const MAX_BODY: usize = 64 * 1024;
 /// Requests held for one organization.
 const HELD: usize = 64;
+const RETRY: std::time::Duration = std::time::Duration::from_secs(4);
 /// Requests handed over at once, so that a page of them fits a frame.
-const PAGE: usize = 8;
+pub(crate) const PAGE: usize = 8;
 
 struct Waiting {
-    request: Option<Vec<u8>>,
+    request: Vec<u8>,
+    offered: Option<tokio::time::Instant>,
     answer: oneshot::Sender<Vec<u8>>,
 }
 
@@ -62,6 +70,25 @@ impl Drop for Held<'_> {
 }
 
 impl Relay {
+    pub(crate) async fn post(
+        &self,
+        leases: &crate::Leases,
+        keys: &crate::BrokerKeys,
+        post: crate::wire::EnrollmentPost,
+        wait_ms: u64,
+    ) -> BrokerResult<Vec<u8>> {
+        #[cfg(feature = "postgres")]
+        if let Some(pool) = leases.postgres_pool() {
+            return postgres::post(pool, keys, post, wait_ms).await;
+        }
+        #[cfg(not(feature = "postgres"))]
+        let _ = (leases, keys, wait_ms);
+        let mut held = self.hold(post.org, post.body)?;
+        (&mut held.answer)
+            .await
+            .map_err(|_| BrokerError::refused(Outcome::TargetUnavailable))
+    }
+
     /// Hold a device's request for `org`'s authority.
     pub(crate) fn hold(&self, org: OrgId, request: Vec<u8>) -> BrokerResult<Held<'_>> {
         let mut queues = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -85,7 +112,8 @@ impl Relay {
         queue.waiting.insert(
             id,
             Waiting {
-                request: Some(request),
+                request,
+                offered: None,
                 answer,
             },
         );
@@ -101,10 +129,17 @@ impl Relay {
     /// Deliver the authority's answers and hand over what waits for it.
     pub(crate) fn exchange(
         &self,
+        broker: BrokerId,
         org: OrgId,
         answers: Vec<EnrollmentAnswer>,
+        limit: usize,
     ) -> BrokerResult<Vec<EnrollmentRequest>> {
-        if answers.len() > PAGE || answers.iter().any(|answer| answer.body.len() > MAX_BODY) {
+        if limit > PAGE
+            || answers.len() > PAGE
+            || answers
+                .iter()
+                .any(|answer| answer.broker != broker || answer.body.len() > MAX_BODY)
+        {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
         let mut queues = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -118,15 +153,26 @@ impl Relay {
             }
         }
         let mut page = Vec::new();
-        while page.len() < PAGE
-            && let Some(id) = queue.order.pop_front()
-        {
-            if let Some(body) = queue
-                .waiting
-                .get_mut(&id)
-                .and_then(|waiting| waiting.request.take())
-            {
-                page.push(EnrollmentRequest { id, body });
+        // Rotate once through the queue. A lost poll or reply must not consume
+        // the claim, but give the authority time to answer before offering it again.
+        for _ in 0..queue.order.len() {
+            if page.len() == limit {
+                break;
+            }
+            let Some(id) = queue.order.pop_front() else {
+                break;
+            };
+            if let Some(waiting) = queue.waiting.get_mut(&id) {
+                queue.order.push_back(id);
+                if waiting.offered.is_some_and(|at| at.elapsed() < RETRY) {
+                    continue;
+                }
+                waiting.offered = Some(tokio::time::Instant::now());
+                page.push(EnrollmentRequest {
+                    broker,
+                    id,
+                    body: waiting.request.clone(),
+                });
             }
         }
         Ok(page)

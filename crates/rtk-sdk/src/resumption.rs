@@ -15,6 +15,9 @@ use crate::{BrokerClient, Endpoint, KtSource, Result};
 /// The principals the log lists that this endpoint has not met since it was put back.
 pub(crate) const UNMET: &str = "resumed-unmet-principal";
 
+/// Members whose journal may have advanced since the copy or a committed removal.
+pub(crate) const UNREAD: &str = "resumed-unread-journal";
+
 impl Endpoint {
     /// Go on from a copy of this endpoint. `logged` maps every principal in the complete
     /// log to whether it still has a device. Return the number of active principals
@@ -23,18 +26,49 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             ctx.tx.delete_prefix(kind::ENROLLMENT_TICKET, &[])?;
             ctx.tx.delete_prefix(UNMET, &[])?;
+            ctx.tx.delete_prefix(UNREAD, &[])?;
+            let authority = ctx.identity()?.authority.key;
             let mut unmet = 0;
             for (principal, active) in &logged {
                 // Unlike the list of cards to fetch, this evidence must outlive meeting a member.
                 ctx.tx
                     .put(kind::LOGGED_AT_RESTORE, principal.as_bytes(), &true)?;
-                if *active && crate::facts::load(ctx.tx, *principal)?.is_none() {
+                if let Some(facts) = crate::facts::load(ctx.tx, *principal)? {
+                    if facts.authority.key == authority {
+                        ctx.tx.put(UNREAD, principal.as_bytes(), principal)?;
+                    }
+                } else if *active {
                     ctx.tx.put(UNMET, principal.as_bytes(), principal)?;
                     unmet += 1;
                 }
             }
             crate::identity_ticket::resume_reissues(ctx)?;
             Ok(unmet)
+        })
+        .await
+    }
+
+    /// The broker accepted a removal. Even if the member never supplied a card,
+    /// we now need its journal instead of waiting forever for that card.
+    pub async fn expulsion_committed(&self, principal: PrincipalId) -> Result<()> {
+        self.run(move |ctx| {
+            ctx.tx.delete(UNMET, principal.as_bytes())?;
+            ctx.tx.put(UNREAD, principal.as_bytes(), &principal)
+        })
+        .await
+    }
+
+    /// Journals to retry outside the normal publication round, which only
+    /// visits principals with cards.
+    pub async fn unread_without_cards(&self) -> Result<Vec<PrincipalId>> {
+        self.run(|ctx| {
+            let mut pending = Vec::new();
+            for (_, principal) in ctx.tx.scan::<PrincipalId>(UNREAD, &[])? {
+                if crate::facts::load(ctx.tx, principal)?.is_none() {
+                    pending.push(principal);
+                }
+            }
+            Ok(pending)
         })
         .await
     }
@@ -62,8 +96,11 @@ impl Endpoint {
                     proof,
                 )
                 .await?;
-                self.run(move |ctx| ctx.tx.delete(UNMET, principal.as_bytes()))
-                    .await
+                self.run(move |ctx| {
+                    ctx.tx.put(UNREAD, principal.as_bytes(), &principal)?;
+                    ctx.tx.delete(UNMET, principal.as_bytes())
+                })
+                .await
             };
             if let Err(error) = met.await {
                 missing += 1;

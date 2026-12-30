@@ -811,7 +811,7 @@ impl Endpoint {
         principal: PrincipalId,
         added: BTreeSet<Right>,
     ) -> Result<OutboxId> {
-        let granted = added.clone();
+        let granted = crate::local_broker::broker_rights(&added);
         let change = self
             .run(move |ctx| {
                 let record = crate::space::load(ctx.tx, space)?;
@@ -819,6 +819,9 @@ impl Endpoint {
                     || !record.policy.rights.contains_key(&principal)
                 {
                     return Err(SdkError::Outcome(Outcome::PolicyDenied));
+                }
+                if granted.is_empty() {
+                    return Ok(None);
                 }
                 let mut policy = ctx
                     .tx
@@ -829,12 +832,9 @@ impl Endpoint {
                     .get(&principal)
                     .unwrap_or(&policy.default_roles)
                     .clone();
-                held.insert(EXTENSION_ROLE.to_owned());
-                policy
-                    .roles
-                    .entry(EXTENSION_ROLE.to_owned())
-                    .or_default()
-                    .extend(granted);
+                let role = format!("extension-{principal}");
+                held.insert(role.clone());
+                policy.roles.entry(role).or_default().extend(granted);
                 policy.assignments.insert(principal, held);
                 policy.generation = Generation(
                     policy
@@ -843,17 +843,19 @@ impl Endpoint {
                         .checked_add(1)
                         .ok_or(SdkError::Outcome(Outcome::Malformed))?,
                 );
-                Ok(rtk_broker::wire::PolicyChange { space, policy })
+                Ok(Some(rtk_broker::wire::PolicyChange { space, policy }))
             })
             .await?;
-        let _: rtk_broker::wire::AuthorityAck = client
-            .request(&change, std::time::Duration::from_secs(10))
+        if let Some(change) = change {
+            let _: rtk_broker::wire::AuthorityAck = client
+                .request(&change, std::time::Duration::from_secs(10))
+                .await?;
+            self.run_changed(move |ctx| {
+                ctx.tx
+                    .put("native-broker-policy", space.as_bytes(), &change.policy)
+            })
             .await?;
-        self.run_changed(move |ctx| {
-            ctx.tx
-                .put("native-broker-policy", space.as_bytes(), &change.policy)
-        })
-        .await?;
+        }
         self.run_changed(move |ctx| {
             let record = crate::space::load(ctx.tx, space)?;
             let mut rules = rules_of(&record, principal)
@@ -867,6 +869,3 @@ impl Endpoint {
         .await
     }
 }
-
-/// The sequencer's role document for the rights an operator's extension operations need.
-const EXTENSION_ROLE: &str = "extension";

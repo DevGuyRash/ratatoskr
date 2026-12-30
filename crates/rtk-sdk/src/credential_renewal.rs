@@ -19,6 +19,8 @@ use crate::endpoint::{Ctx, IDENTITY};
 use crate::store::kind;
 use crate::{BrokerClient, Endpoint, Result, SdkError};
 
+pub(crate) const PAST_AUTHORITIES: &str = "founder-past-authorities";
+
 /// The renewal of this device's own credential that its principal's journal does not hold yet.
 const UNJOURNALED: &[u8] = b"credential-renewal-unjournaled";
 
@@ -150,12 +152,32 @@ impl Endpoint {
     /// Refused when this device was removed from its principal, or a re-issuance ended it. The
     /// renewal is journaled for the principal by [`Self::journal_renewal`].
     pub async fn renew_founder(&self, root: SigningKey, authority: SigningKey) -> Result<bool> {
+        self.renew_with(Some(root), authority, None).await
+    }
+
+    /// Use an authority key already certified by the offline root (§4.1).
+    pub async fn renew_online(
+        &self,
+        authority: SigningKey,
+        certificate: rtk_identity::IdentityAuthorityKeyCertificate,
+    ) -> Result<bool> {
+        self.renew_with(None, authority, Some(certificate)).await
+    }
+
+    async fn renew_with(
+        &self,
+        root: Option<SigningKey>,
+        authority: SigningKey,
+        certified: Option<rtk_identity::IdentityAuthorityKeyCertificate>,
+    ) -> Result<bool> {
         self.run_changed(move |ctx| {
             let identity = ctx.identity()?;
             let held = &identity.credential.statement;
-            let certificate = &identity.authority;
-            let certificate_due = to_renew(certificate.issued_at, certificate.expiry, ctx.now);
-            if !to_renew(held.issued_at, held.expiry, ctx.now) && !certificate_due {
+            let certificate = certified.as_ref().unwrap_or(&identity.authority);
+            let changed = certificate != &identity.authority;
+            let certificate_due =
+                root.is_some() && to_renew(certificate.issued_at, certificate.expiry, ctx.now);
+            if !changed && !to_renew(held.issued_at, held.expiry, ctx.now) && !certificate_due {
                 return Ok(false);
             }
             let live = crate::trust::root(ctx, held.org)?;
@@ -165,24 +187,37 @@ impl Endpoint {
                     .iter()
                     .any(|removal| removal.removal.statement.device == ctx.inner.device)
             });
-            if live.key() != root.verifying_key()
+            if root
+                .as_ref()
+                .is_some_and(|root| live.key() != root.verifying_key())
                 || live.is_compromised()
-                || identity.authority.key != authority.verifying_key()
+                || certificate.key != authority.verifying_key()
                 || removed
                 || !renewable(ctx, held.principal_id)?
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let certificate = if certificate_due {
-                identity.authority.renewed(&root, ctx.now)?
-            } else {
-                identity.authority.clone()
+            let certificate = match root {
+                Some(root) if certificate_due => identity.authority.renewed(&root, ctx.now)?,
+                _ => certificate.clone(),
             };
+            certificate.verify(&live, ctx.now)?;
             let renewal = CredentialRenewal::sign(held, certificate, &authority, ctx.now)?;
             if !adopt(ctx, &renewal)? {
                 return Err(Outcome::PolicyInputStale.into());
             }
             ctx.tx.put(kind::SINGLETON, UNJOURNALED, &renewal)?;
+            if changed {
+                // Existing members still have credentials issued with the previous
+                // key. Keep servicing them until each journal carries its renewal.
+                let key = live.key().to_bytes();
+                let mut past: Vec<rtk_crypto::VerifyingKey> =
+                    ctx.tx.get(PAST_AUTHORITIES, &key)?.unwrap_or_default();
+                if !past.contains(&identity.authority.key) {
+                    past.push(identity.authority.key);
+                    ctx.tx.put(PAST_AUTHORITIES, &key, &past)?;
+                }
+            }
             tracing::info!(target: "rtk_sdk", "own credential renewed");
             Ok(true)
         })

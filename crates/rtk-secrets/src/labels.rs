@@ -170,18 +170,13 @@ pub fn handle_panel(
         labels.push(WRITE_RESIDUAL.into());
     }
     if let Some(recovery) = evidence.recovery {
-        labels.push(if recovery.guarantee_available {
-            format!("slot recovery bound {}; unevidenced live values {}", recovery.probability, recovery.unevidenced_live_values)
-        } else {
-            format!("Unavailable: slot recovery bound withdrawn; actual recovery estimate {}; unevidenced live values {}", recovery.probability, recovery.unevidenced_live_values)
-        });
-        for (_, _, death) in &recovery.terms {
-            match death {
-                crate::registry::Death::ProbeEvidenced => labels.push(PROBE_EVIDENCED.into()),
-                crate::registry::Death::ClaimedRevoked => labels.push(CLAIMED_REVOKED.into()),
-                _ => {}
-            }
-        }
+        labels.extend(recovery_labels(
+            &name,
+            p.generation.0,
+            evidence.version,
+            l,
+            recovery,
+        ));
     }
     if let Some(version) = evidence.version {
         labels.push(format!(
@@ -348,6 +343,39 @@ pub fn handle_panel(
         recovery_probability: l.recovery_probability(),
     }
 }
+/// The same Appendix G account for held and newly published credentials.
+pub fn recovery_labels(
+    name: &str,
+    generation: u64,
+    version: Option<&crate::registry::VersionRecord>,
+    l: &LeakageLedger,
+    recovery: &crate::registry::Recovery,
+) -> Vec<String> {
+    let mut labels = Vec::new();
+    if let Some(version) = version
+        && generation > 1
+    {
+        labels.push(if version.independent_replacement {
+            independent_replacement(name, generation, recovery)
+        } else {
+            non_independent_rotation(name, generation, &l.id().to_string(), l)
+        });
+    }
+    labels.push(if recovery.guarantee_available {
+            format!("slot recovery bound {}; unevidenced live values {}", recovery.probability, recovery.unevidenced_live_values)
+        } else {
+            format!("Unavailable: slot recovery bound withdrawn; actual recovery estimate {}; unevidenced live values {}", recovery.probability, recovery.unevidenced_live_values)
+        });
+    for (_, _, death) in &recovery.terms {
+        match death {
+            crate::registry::Death::ProbeEvidenced => labels.push(PROBE_EVIDENCED.into()),
+            crate::registry::Death::ClaimedRevoked => labels.push(CLAIMED_REVOKED.into()),
+            _ => {}
+        }
+    }
+    labels
+}
+
 pub fn non_independent_rotation(
     name: &str,
     version: u64,

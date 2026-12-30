@@ -1,11 +1,12 @@
 //! The broker's key material.
 //!
 //! One 32-byte seed, kept in `broker.seed` (mode `0600`, refused when group or others can read
-//! it), derives every broker key by HKDF-SHA-256 under a distinct label: the broker-class
+//! it), derives the node's keys by HKDF-SHA-256 under a distinct label: the broker-class
 //! signing key (delivery annotations, `accepted-by-broker` receipts, session challenges, the
-//! operator statement), the franking MAC key (§9.4), key-transparency VRF and checkpoint keys,
-//! and private member-feed anchors (§8.5). The seed is created from the operating system's
-//! generator the first time the broker starts. Derived keys live only in zeroizing containers
+//! operator statement) and the franking MAC key (§9.4). The seed is created from the operating
+//! system's generator the first time the broker starts. A cluster uses a separately provisioned
+//! `cluster.seed` for key transparency, the private member-feed anchors (§8.5) and enrollment.
+//! A standalone node derives these from its own seed. Derived keys live only in zeroizing containers
 //! with no `Debug` or serialization.
 //!
 //! A signing key is derived by seeding [`SeededRng`] with its HKDF output and generating the key
@@ -32,6 +33,7 @@ const SALT: &[u8] = b"ratatoskr.broker.keys/1";
 
 /// The broker's keys.
 pub struct BrokerKeys {
+    pub(crate) cluster: bool,
     signing: Arc<SigningKey>,
     franking: BrokerFrankingKey,
     pub(crate) file_state: Arc<rtk_crypto::AeadKey>,
@@ -39,6 +41,8 @@ pub struct BrokerKeys {
     kt_vrf: Zeroizing<[u8; 32]>,
     kt_journal: Zeroizing<[u8; 32]>,
     object_journal: Zeroizing<[u8; 32]>,
+    #[cfg(feature = "postgres")]
+    pub(crate) relay: rtk_crypto::AeadKey,
     pub(crate) mirror: rtk_crypto::AeadKey,
     kt_log: TransparencySigningKey,
     webhook: Zeroizing<[u8; 32]>,
@@ -51,7 +55,13 @@ impl BrokerKeys {
     /// the KT checkpoint signer (C2SP key name).
     pub fn load_or_create(dir: &Path, log_name: &str) -> BrokerResult<Self> {
         let seed = load_or_create_seed(&dir.join(SEED_FILE))?;
-        Self::from_seed(&seed, log_name)
+        match read_seed(&dir.join("cluster.seed")) {
+            Ok(cluster) => Self::from_seeds(&seed, Some(&cluster), log_name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::from_seed(&seed, log_name),
+            Err(_) => Err(BrokerError::Config(
+                "expected a private 32-byte cluster.seed".into(),
+            )),
+        }
     }
 
     /// Read an existing identity without initializing a missing one.
@@ -64,33 +74,50 @@ impl BrokerKeys {
 
     /// Derive the keys from a seed (in-process brokers and tests).
     pub fn from_seed(seed: &[u8; 32], log_name: &str) -> BrokerResult<Self> {
+        Self::from_seeds(seed, None, log_name)
+    }
+
+    /// A cluster shares the log, its member-operated co-signer and the private
+    /// journal cursors. Each node still signs as itself and holds its own leases.
+    pub fn from_seeds(
+        seed: &[u8; 32],
+        cluster: Option<&[u8; 32]>,
+        log_name: &str,
+    ) -> BrokerResult<Self> {
+        let server = cluster.unwrap_or(seed);
         let signing_seed = derive(seed, b"signing")?;
         let signing =
             SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker);
         let franking = BrokerFrankingKey::from_bytes(*derive(seed, b"franking")?);
-        let kt_vrf = derive(seed, b"kt-vrf")?;
-        let kt_log =
-            TransparencySigningKey::from_seed(log_name, NoteRole::Log, &*derive(seed, b"kt-log")?)?;
+        let kt_vrf = derive(server, b"kt-vrf")?;
+        let kt_log = TransparencySigningKey::from_seed(
+            log_name,
+            NoteRole::Log,
+            &*derive(server, b"kt-log")?,
+        )?;
         let kt_host = TransparencySigningKey::from_seed(
             format!("{log_name}.host"),
             NoteRole::Witness,
-            &*derive(seed, b"kt-host")?,
+            &*derive(server, b"kt-host")?,
         )?;
         let kt_host_declaration = SigningKey::generate(
-            &mut SeededRng::from_seed(*derive(seed, b"kt-host-declaration")?),
+            &mut SeededRng::from_seed(*derive(server, b"kt-host-declaration")?),
             KeyClass::Witness,
         );
         Ok(Self {
+            cluster: cluster.is_some(),
             signing: Arc::new(signing),
             franking,
             file_state: Arc::new(rtk_crypto::AeadKey::from_bytes(derive(
                 seed,
                 b"file-state/1",
             )?)),
-            member_journal: derive(seed, b"member-journal-anchor")?,
+            member_journal: derive(server, b"member-journal-anchor")?,
             kt_vrf,
-            kt_journal: derive(seed, b"kt-journal")?,
+            kt_journal: derive(server, b"kt-journal")?,
             object_journal: derive(seed, OBJECT_JOURNAL)?,
+            #[cfg(feature = "postgres")]
+            relay: rtk_crypto::AeadKey::from_bytes(derive(server, b"enrollment-relay/1")?),
             mirror: rtk_crypto::AeadKey::from_bytes(derive(seed, b"sealed-journal-mirror/1")?),
             kt_log,
             webhook: derive(seed, b"webhook")?,

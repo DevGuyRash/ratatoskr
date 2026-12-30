@@ -59,6 +59,13 @@ pub enum IdentityDecision {
     /// Say that these entries, which key transparency lists under this principal and this device
     /// did not add, are the principal's own (§7.6).
     AcceptAlerts { alerts: Vec<rtk_kt::MonitorAlert> },
+    /// Awareness of the journaled re-issue. It confers no authority (§20.1).
+    AcknowledgeReissue {
+        principal: PrincipalId,
+        org: rtk_types::OrgId,
+        digest: [u8; 32],
+        replacement: Option<PrincipalId>,
+    },
 }
 
 impl IdentityDecision {
@@ -70,6 +77,7 @@ impl IdentityDecision {
             | Self::RemoveDevice { .. }
             | Self::Expel { .. } => CeremonyClass::DeviceLinking,
             Self::Recover { .. } => CeremonyClass::AcknowledgeRecovery,
+            Self::AcknowledgeReissue { .. } => CeremonyClass::AcknowledgeReissue,
             Self::BindKey { .. } | Self::RevokeKey { .. } => CeremonyClass::ExternalKeyBinding,
         }
     }
@@ -112,6 +120,20 @@ impl IdentityDecision {
                     binding.role,
                     binding.validity_start.as_millis(),
                     binding.expiry.as_millis()
+                )
+            }
+            Self::AcknowledgeReissue {
+                principal,
+                org,
+                digest,
+                replacement,
+            } => {
+                let event = crate::proposal_id(digest);
+                let next = replacement
+                    .map(|id| format!(" The replacement principal is {id}."))
+                    .unwrap_or_default();
+                format!(
+                    "{principal}'s identity was re-issued by {org}. There is no cryptographic continuity.{next}\nAcknowledge event {event} here? This records that you saw it. It neither authorizes the re-issue nor waives an objection. No space is reopened.\n"
                 )
             }
             Self::AcceptAlerts { alerts } => {
@@ -599,16 +621,26 @@ impl Endpoint {
                 let Ok(log) = crate::receive::verdict(trusted)? else { continue; };
                 let root = crate::trust::root(ctx, org)?;
                 if root.namespace() != Some(handle.org.as_str()) { continue; }
-                let proof = facts.kt.iter().filter(|proof| matches!(&proof.lookup.identifier, rtk_kt::LookupIdentifier::Handle(name) if name == &handle.as_str())).max_by_key(|proof| proof.lookup.head.size);
-                let Some(proof) = proof else { continue; };
-                let trust = &log.kt;
-                let freshness = rtk_kt::evaluate_freshness(&proof.checkpoint, None, &[], &trust.witnesses, ctx.now, rtk_types::defaults::KT_MAX_STALENESS, &trust.origin, &trust.log_key)?;
-                let verified = freshness.require_fresh(ctx.now)?;
-                if verified.head() != &proof.lookup.head { return Err(Outcome::PolicyInputStale.into()); }
-                let entry = rtk_kt::verify_lookup(&proof.lookup, trust.vrf)?;
+                let canonical = handle.as_str();
+                let proof = facts.kt.iter().filter(|proof| {
+                    matches!(&proof.lookup.identifier, rtk_kt::LookupIdentifier::Handle(name) if name == &canonical)
+                }).max_by_key(|proof| proof.lookup.head.size);
+                let Some(proof) = proof else { continue };
+                // A fresh lookup of another name or of the principal can already
+                // show this retirement. Never address the old name on older evidence.
+                if facts.kt.iter().any(|other| {
+                    other.lookup.head.size > proof.lookup.head.size
+                        && other.lookup.entry.attributes.iter().any(|attribute| {
+                            matches!(attribute, rtk_kt::KtAttribute::Handle(binding)
+                                if binding.handle == canonical && binding.principal == facts.principal()
+                                    && binding.status == rtk_kt::HandleStatus::Retired)
+                        })
+                }) {
+                    return Err(Outcome::PolicyInputStale.into());
+                }
+                let entry = log.lookup_entry(ctx, proof)?;
                 if entry.principal != facts.principal() || facts.credential.statement.expiry <= ctx.now { return Err(Outcome::PolicyInputStale.into()); }
-                let binding = entry.attributes.iter().find_map(|attribute| match attribute { rtk_kt::KtAttribute::Handle(binding) if binding.handle == handle.as_str() && binding.principal == entry.principal => Some(binding), _ => None }).ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?;
-                return match binding.status { rtk_kt::HandleStatus::Active => Ok(binding.principal), rtk_kt::HandleStatus::Retired => Err(Outcome::HandleRetired.into()) };
+                return Ok(entry.principal);
             }
             Err(Outcome::TargetUnavailable.into())
         })
@@ -732,7 +764,8 @@ impl Endpoint {
             let principal = ctx.principal()?;
             let authorized = match &decision {
                 // A link is proposed from the offer that answered this device's invitation.
-                IdentityDecision::LinkDevice { .. } => false,
+                IdentityDecision::LinkDevice { .. }
+                | IdentityDecision::AcknowledgeReissue { .. } => false,
                 IdentityDecision::Recover {
                     principal: target,
                     lost_devices,
@@ -796,6 +829,71 @@ impl Endpoint {
             )?;
             crate::ceremony::keep(ctx.tx, &proposal)?;
             Ok(proposal.id)
+        })
+        .await
+    }
+}
+
+/// Status of the local acknowledgment of a specific re-issue (§20.1).
+pub enum ReissueAcknowledgment {
+    Pending(ProposalId),
+    Seen(Timestamp),
+}
+
+pub(crate) const REISSUE_SEEN: &str = "reissue-seen";
+
+pub(crate) fn reissue_decision(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    id: ProposalId,
+) -> Result<IdentityDecision> {
+    use rtk_identity::{RecoveryEventKind, RecoveryState};
+    for record in crate::identity_journal::state_of(ctx, principal)?.recoveries {
+        let Some(event) = record.event else { continue };
+        if event.kind != RecoveryEventKind::IdentityReissued
+            || !matches!(
+                record.state,
+                RecoveryState::WindowOpen { .. } | RecoveryState::Applied { .. }
+            )
+        {
+            continue;
+        }
+        let digest = event.digest()?;
+        if crate::proposal_id(&digest) == id {
+            let org = event.org.ok_or(Outcome::NotFound)?;
+            return Ok(IdentityDecision::AcknowledgeReissue {
+                principal,
+                org,
+                digest,
+                replacement: record
+                    .announcement
+                    .statement
+                    .replacement
+                    .map(|nonce| rtk_proto::PrincipalCredential::id_for_home(org, nonce)),
+            });
+        }
+    }
+    Err(Outcome::NotFound.into())
+}
+
+impl Endpoint {
+    /// Ask to acknowledge the re-issue named by its objection ID or read the
+    /// confirmed acknowledgment. The proposal is separate from the veto target.
+    pub async fn acknowledge_reissue(
+        &self,
+        principal: PrincipalId,
+        event: ProposalId,
+    ) -> Result<ReissueAcknowledgment> {
+        self.run_changed(move |ctx| {
+            let decision = reissue_decision(ctx, principal, event)?;
+            let window = ctx.operational()?.airlock_window;
+            let typed = TypedDecision::Identity(decision);
+            let id = crate::ceremony::proposal(ctx.principal()?, &typed, ctx.now, ctx.now)?.id;
+            if let Some(at) = ctx.tx.get(REISSUE_SEEN, id.as_bytes())? {
+                return Ok(ReissueAcknowledgment::Seen(at));
+            }
+            let (proposal, _) = crate::ceremony::require_once(ctx, typed, window)?;
+            Ok(ReissueAcknowledgment::Pending(proposal))
         })
         .await
     }

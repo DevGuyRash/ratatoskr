@@ -50,6 +50,10 @@ fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
+    /// Keys for which the operator requires public curation in addition to
+    /// signed peer declarations. Never read a trust root from the plan.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pool_verifiers: Vec<VerifyingKey>,
     generation: u32,
     configuration: VerifierConfiguration,
     urls: Vec<String>,
@@ -59,6 +63,23 @@ impl Plan {
     fn pins(&self) -> Result<Installation> {
         let c = &self.configuration;
         c.validate().map_err(domain)?;
+        if !self.pool_verifiers.is_empty() {
+            let pool = crate::release_desk::deployment_pool()?
+                .ok_or_else(|| Error::denied("no authenticated public verifier pool"))?;
+            let mut seen = std::collections::BTreeSet::new();
+            for key in &self.pool_verifiers {
+                let reviewed = pool.members.iter().find(|m| m.verifier_key == Some(*key));
+                let signed = c.members.iter().find(|m| m.statement.key == *key);
+                if !seen.insert(key.to_bytes())
+                    || !matches!((reviewed, signed), (Some(review), Some(member))
+                    if review.witness.independence == member.statement.independence)
+                {
+                    return Err(Error::denied(
+                        "verifier key or operator lacks public review",
+                    ));
+                }
+            }
+        }
         if c.release_log.is_some() || !c.witnesses.is_empty() || c.release_witness_quorum != 0 {
             let (policy, _) = rtk_authority::transition_witness_policy(c, c).map_err(domain)?;
             policy.validate_pins().map_err(domain)?;
@@ -166,15 +187,17 @@ async fn open(state: &Path, gateway: bool, pins: &Installation) -> Result<Custod
     .await
     .map_err(domain)
 }
-fn report(c: &Custodian, pins: &Installation, checked: usize) -> Result<Value> {
+fn report(c: &Custodian, pins: &Installation, plan: &Plan, checked: usize) -> Result<Value> {
     Ok(
         json!({"config":pins.set().map_err(domain)?.id,"generation":pins.generation,"custodian":c.identity().statement_key,
+        "checked_pool_verifiers": plan.pool_verifiers.len(),
         "independence":"declared","checked_declarations":pins.keys.len(),"checked_signatures":checked,
         "quorum":pins.threshold,"protocol":"unreviewed"}),
     )
 }
 pub async fn initialize(state: &Path, gateway: bool, input: Vec<u8>) -> Result<Value> {
-    let pins = parse::<Plan>(&input)?.pins()?;
+    let plan: Plan = parse(&input)?;
+    let pins = plan.pins()?;
     if pins.generation != 0 {
         return Err(stale());
     }
@@ -190,7 +213,7 @@ pub async fn initialize(state: &Path, gateway: bool, input: Vec<u8>) -> Result<V
     if held.is_none() {
         publish(&dir, &writer, None, &encoded)?
     }
-    report(&c, &pins, 0)
+    report(&c, &pins, &plan, 0)
 }
 pub async fn check(state: &Path, gateway: bool) -> Result<Value> {
     let pins = Installation::read(&directory(state, gateway))
@@ -202,7 +225,7 @@ pub async fn check(state: &Path, gateway: bool) -> Result<Value> {
     }
     let c = open(state, gateway, &pins).await?;
     let (epoch, checked) = c.check_verifiers().await.map_err(domain)?;
-    let mut value = report(&c, &pins, checked)?;
+    let mut value = report(&c, &pins, &plan, checked)?;
     value["counter"] = epoch.counter.into();
     Ok(value)
 }

@@ -14,6 +14,7 @@ mod bridges;
 mod calls;
 mod cli;
 mod consent;
+mod interop;
 mod links;
 mod mandatory;
 mod reach;
@@ -176,6 +177,7 @@ const DOMAINS: &[&[CapabilityDef]] = &[
     store::ENTRIES,
     calls::ENTRIES,
     cli::ENTRIES,
+    interop::ENTRIES,
 ];
 
 /// Every registered capability, active and withdrawn.

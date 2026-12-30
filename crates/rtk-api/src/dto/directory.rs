@@ -56,9 +56,6 @@ pub struct CardEdit {
     pub capabilities: Option<Vec<CapabilityId>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accepted_operations: Option<Vec<String>>,
-    /// Declared policy, never a live state; availability changes at most once an hour.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub accepts_introductions: Option<bool>,
     #[serde(
         default,
         deserialize_with = "declaration",
@@ -155,6 +152,9 @@ pub struct AvailabilityRequest {
     pub principal: Option<PrincipalId>,
     /// The principal can be started for a wake: a static capability, never a live state.
     pub dormant_capable: bool,
+    /// Omit to withhold the introduction preference from members too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_introductions: Option<bool>,
     /// Show members the quiet hours set with `wake.set-quiet-hours`, and keep them current.
     #[serde(default)]
     pub show_quiet_hours: bool,
@@ -166,6 +166,9 @@ pub struct AvailabilityView {
     #[schemars(with = "Via<PrincipalId>")]
     pub principal: PrincipalId,
     pub dormant_capable: bool,
+    /// Omit to withhold the introduction preference from members too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepts_introductions: Option<bool>,
     /// Left out unless the member chose to show them.
     pub quiet_hours: Option<DeclaredQuietHours>,
     #[schemars(with = "Via<Timestamp>")]

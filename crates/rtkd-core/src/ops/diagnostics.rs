@@ -382,8 +382,52 @@ async fn explain(
             let observed =
                 super::security::revocation_observations(context, &runtime, &record).await?;
             let until = observed.answer.stops_at;
-            let effects = rtk_identity::revocation_effects(&record).map_err(domain)?;
-            let report = rtk_explain::explain::RevocationReport::new(record).map_err(domain)?;
+            use rtk_explain::explain::{Cutoff, Escaped, ExpiringCutoff, RevocationReport};
+            let mut report = RevocationReport::new(record).map_err(domain)?;
+            report
+                .rotate_at_source
+                .extend(&observed.answer.rotate_at_source);
+            for entry in &observed.epochs {
+                for &epoch in &entry.epochs {
+                    report.already_escaped.push(Escaped::Epochs {
+                        space: entry.space,
+                        first: epoch,
+                        last: epoch,
+                    });
+                }
+            }
+            report
+                .already_escaped
+                .extend(observed.held.iter().copied().map(Escaped::CustodianHeld));
+            report.already_escaped.extend(
+                observed
+                    .contained
+                    .iter()
+                    .copied()
+                    .map(Escaped::ContainedUse),
+            );
+            report.already_escaped.extend(
+                observed
+                    .disclosures
+                    .iter()
+                    .copied()
+                    .map(Escaped::Disclosure),
+            );
+            if let rtk_proto::RevocationTarget::Device { device, .. } = target {
+                report.stopped.extend([
+                    Cutoff::Sessions(device),
+                    Cutoff::Claims(device),
+                    Cutoff::Custodian(device),
+                ]);
+                report
+                    .stops_at
+                    .extend(observed.deadlines.iter().map(|(_, at)| ExpiringCutoff {
+                        scope: Cutoff::Tokens(device),
+                        at: *at,
+                    }));
+            }
+            let suspect_range_actions = crate::identity::suspect_range_actions(&observed.suspect);
+            report.suspect_actions = observed.suspect;
             let item = rtk_explain::explain::Item::Revocation(report);
             let report = assemble_metadata(endpoint, &item)?;
             let mut result = metadata_result(input.target.clone());
@@ -396,55 +440,51 @@ async fn explain(
                     .map_err(|_| Error::malformed("revocation position"))?,
             ];
             result.unknown = observed.unknown;
-            result.unknown.extend([
-                "individual token expiries".into(),
-                "remote disclosures".into(),
-            ]);
             let mut advice = observed.answer.already_escaped;
-            advice.push(
-                "The token deadline is an upper bound. Local disclosures cannot establish erasure."
-                    .into(),
+            advice.extend(
+                observed
+                    .answer
+                    .rotate_at_source
+                    .iter()
+                    .map(|id| format!("Rotate {id} at its source.")),
             );
-            result.revocation = Some(rtk_api::dto::RevocationTrace {
-                stopped_immediately: [
-                    (effects.end_sessions, "sessions"),
-                    (effects.fence_claims, "claims"),
-                    (effects.revoke_custodian, "custodian uses"),
-                    (effects.end_links, "owned links"),
-                    (effects.remove_registrations, "owned registrations"),
-                    (effects.fence_secret_policies, "owned secret policies"),
-                ]
+            let mut stops_at_expiry: Vec<_> = observed
+                .deadlines
                 .into_iter()
-                .filter(|(stopped, _)| *stopped)
-                .map(|(_, name)| name.into())
-                .collect(),
-                outstanding_tokens_until: until,
-                stops_at_expiry: until
-                    .map(|_| "outstanding capability tokens".to_owned())
+                .map(|(space, at)| format!("grant in {space} expires at {}", at.rfc3339()))
+                .collect();
+            if until.is_some() {
+                stops_at_expiry
+                    .push("high-risk capability tokens within one hour of revocation".into());
+                stops_at_expiry.push(
+                    "all other outstanding capability tokens within 24 hours of revocation".into(),
+                );
+                advice.push("The token deadline is an upper bound. Local disclosures cannot establish erasure.".into());
+            }
+            result.revocation = Some(rtk_api::dto::RevocationTrace {
+                stopped_immediately: observed
+                    .answer
+                    .stopped_now
                     .into_iter()
+                    .map(|name| name.strip_prefix("its ").unwrap_or(&name).to_owned())
                     .collect(),
-                suspect_range_actions: crate::identity::suspect_range_actions(endpoint, &target)
-                    .await?,
-                readable_epochs: vec![],
-                custodian_held_secrets: vec![],
-                contained_use_secrets: vec![],
+                outstanding_tokens_until: until,
+                stops_at_expiry,
+                suspect_range_actions,
+                readable_epochs: observed.epochs,
+                custodian_held_secrets: observed.held.into_iter().collect(),
+                contained_use_secrets: observed.contained.into_iter().collect(),
                 disclosures: observed.disclosures.into_iter().map(Into::into).collect(),
                 advice,
             });
             if input.diagram {
                 result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
             }
-            serde_json::to_value(rtk_api::dto::Response {
-                operation,
-                schema: operation.spec().schema_id(),
-                reply: rtk_api::dto::Reply::Reported {
-                    outcome: Outcome::TargetUnavailable,
-                    result: Some(result),
-                    proposal_id: None,
-                    retry_after: None,
-                    reason: Some("Partial revocation trace (PRD §4.7): token expiries, historical readable epochs, remote custodian holdings, contained uses, disclosures and suspect-range actions are not completely observed.".into()),
-                },
-            }).map_err(|_| Error::malformed("revocation partial response"))?
+            if result.unknown.is_empty() {
+                crate::api::completed(operation, result)?
+            } else {
+                partial_trace(operation, result, "revocation")?
+            }
         }
         rtk_api::dto::ExplainTarget::Notify(id) => {
             let (view, revoked) = super::notify::diagnostic(context, *id).await?;
@@ -481,29 +521,115 @@ async fn explain(
             crate::api::completed(operation, result)?
         }
         rtk_api::dto::ExplainTarget::Secret(id)
-        | rtk_api::dto::ExplainTarget::SecretLedger { handle: id, .. } => {
+        | rtk_api::dto::ExplainTarget::SecretLedger { handle: id, .. } => 'secret: {
             let after = match &input.target {
                 rtk_api::dto::ExplainTarget::SecretLedger { after, .. } => *after,
                 _ => 0,
             };
-            let panel = secret_page(context, *id, after).await?;
             let mut result = metadata_result(input.target.clone());
-            result.detail = Some(
-                serde_json::to_value(&panel).map_err(|_| Error::malformed("secret metadata"))?,
-            );
-            result.secret = Some(rtk_api::dto::SecretTrace { handle: rtk_api::dto::Rce::new(&panel.handle).map_err(|_| Error::malformed("secret handle"))?,
-                mode: match panel.mode { rtk_secrets::custody::CarryMode::S1 => rtk_api::dto::SecretMode::Carry, rtk_secrets::custody::CarryMode::S2Bound => rtk_api::dto::SecretMode::Bound,
-                    rtk_secrets::custody::CarryMode::S2Contained => rtk_api::dto::SecretMode::Contained, rtk_secrets::custody::CarryMode::S3 => rtk_api::dto::SecretMode::Readable },
-                budget_mode: match panel.policy.budget.mode { rtk_secrets::budget::BudgetMode::None => rtk_api::dto::SecretBudgetMode::None, rtk_secrets::budget::BudgetMode::Partitioned => rtk_api::dto::SecretBudgetMode::Partitioned,
-                    rtk_secrets::budget::BudgetMode::Sequenced => rtk_api::dto::SecretBudgetMode::Sequenced },
+            let revocation = published_end(&runtime, *id).await;
+            let Some(mut panel) = held_page(context, *id, after).await? else {
+                let gift = match crate::secret_state::load(&context.state_dir, *id) {
+                    Ok(record) if record.payload.is_some() => Some(record.gift()?),
+                    Err(error) if error.outcome() != Outcome::NotFound => return Err(error),
+                    _ => endpoint
+                        .secret_given(*id)
+                        .await
+                        .map_err(domain)?
+                        .map(|entry| entry.gift),
+                }
+                .filter(|gift| gift.creator == runtime.principal());
+                let Some(gift) = gift else {
+                    // Revoking a pending import discards it. The creator can still
+                    // follow the committed end from the handle to its journal ID.
+                    let id = revocation
+                        .ok_or_else(|| Error::refused(Outcome::NotFound, "secret metadata"))?;
+                    result.detail = Some(serde_json::json!({"revocation": id}));
+                    result.unknown.push("custodian metadata".into());
+                    return partial_trace(operation, result, "secret");
+                };
+                result.unknown.push(
+                    "No local use ledger. Ask the recipients about uses and disclosures.".into(),
+                );
+                let mut detail = serde_json::json!({
+                    "handle": id, "generation": gift.generation,
+                    "expires": gift.expires,
+                    "recovery": super::secret::recovery_labels(context, gift).await?,
+                    "end": crate::secret_ends::note(context, &runtime, *id).await?.map(|note| note.text),
+                    "advice": super::secret::END_ADVICE
+                });
+                if let Some(id) = revocation {
+                    detail["revocation"] = serde_json::json!(id);
+                }
+                result.detail = Some(detail);
+                break 'secret crate::api::completed(operation, result)?;
+            };
+            if panel.policy.creator == runtime.principal() && panel.advice.is_empty() {
+                panel.advice.push(super::secret::END_ADVICE.into());
+            }
+            let classes: Vec<_> = panel.handle.uses().iter().map(|u| u.class).collect();
+            let limits = rtk_labels::catalog::secret_disclosures(Some(&classes));
+            result.secret = Some(rtk_api::dto::SecretTrace {
+                handle: rtk_api::dto::Rce::new(&panel.handle)
+                    .map_err(|_| Error::malformed("secret handle"))?,
+                mode: match panel.mode {
+                    rtk_secrets::custody::CarryMode::S1 => rtk_api::dto::SecretMode::Carry,
+                    rtk_secrets::custody::CarryMode::S2Bound => rtk_api::dto::SecretMode::Bound,
+                    rtk_secrets::custody::CarryMode::S2Contained => {
+                        rtk_api::dto::SecretMode::Contained
+                    }
+                    rtk_secrets::custody::CarryMode::S3 => rtk_api::dto::SecretMode::Readable,
+                },
+                budget_mode: match panel.policy.budget.mode {
+                    rtk_secrets::budget::BudgetMode::None => rtk_api::dto::SecretBudgetMode::None,
+                    rtk_secrets::budget::BudgetMode::Partitioned => {
+                        rtk_api::dto::SecretBudgetMode::Partitioned
+                    }
+                    rtk_secrets::budget::BudgetMode::Sequenced => {
+                        rtk_api::dto::SecretBudgetMode::Sequenced
+                    }
+                },
                 spending: panel.performed,
-                policy: "owner-signed use policy; structured metadata and signed use ledger are in detail".into(), uses: panel.ledger.iter().filter_map(|entry| entry.statement.use_class.map(|use_class| rtk_api::dto::SecretUseTrace {
-                    attempt: entry.statement.attempt, use_class, at: entry.statement.at, outcome: entry.statement.outcome.clone(),
-                })).collect(), relays: vec![], creation_path: panel.creation, echo_records: vec![] });
+                policy: format!(
+                    "Owner-signed use policy. See detail for metadata and the signed use ledger.\n{limits}"
+                ),
+                uses: panel
+                    .ledger
+                    .iter()
+                    .filter_map(|entry| {
+                        entry
+                            .statement
+                            .use_class
+                            .map(|use_class| rtk_api::dto::SecretUseTrace {
+                                attempt: entry.statement.attempt,
+                                use_class,
+                                at: entry.statement.at,
+                                outcome: entry.statement.outcome.clone(),
+                            })
+                    })
+                    .collect(),
+                relays: vec![],
+                creation_path: panel.creation,
+                echo_records: vec![],
+            });
+            if panel.policy.creator == runtime.principal()
+                && let Ok(record) = crate::secret_state::load(&context.state_dir, *id)
+                && record.creator.principal == runtime.principal()
+                && record.policy.generation > panel.policy.generation
+                && record.payload.is_some()
+            {
+                panel.advice.push(format!("This ledger covers the earlier generation. Published generation {} awaits delivery here.", record.policy.generation.0));
+                panel
+                    .advice
+                    .extend(super::secret::recovery_labels(context, record.gift()?).await?);
+            }
             let item = secret_item(&panel, endpoint.now())?;
             let composed = assemble_metadata(endpoint, &item)?;
-            result.detail =
-                Some(serde_json::json!({"composed": composed.detail(), "observed": panel}));
+            let mut detail = serde_json::json!({"composed": composed.detail(), "observed": panel});
+            if let Some(id) = revocation {
+                detail["revocation"] = serde_json::json!(id);
+            }
+            result.detail = Some(detail);
             if input.diagram {
                 result.mermaid = Some(rtk_explain::diagram::mermaid(&composed).map_err(domain)?);
             }
@@ -876,6 +1002,79 @@ fn registration_report(revoked: bool) -> rtk_explain::explain::RegistrationRepor
         expiry: None,
     }
 }
+fn partial_trace(
+    operation: OperationId,
+    result: rtk_api::dto::ExplainResult,
+    what: &str,
+) -> Result<Value> {
+    let reason = format!(
+        "Partial {what} trace. Unknown: {}.",
+        result.unknown.join(", ")
+    );
+    serde_json::to_value(rtk_api::dto::Response {
+        operation,
+        schema: operation.spec().schema_id(),
+        reply: rtk_api::dto::Reply::Reported {
+            outcome: Outcome::TargetUnavailable,
+            result: Some(result),
+            proposal_id: None,
+            retry_after: None,
+            reason: Some(reason),
+        },
+    })
+    .map_err(|_| Error::malformed("partial trace"))
+}
+
+/// A creator's locally recorded position identifies its own revocation, even
+/// after a retry with a different request ID. Metadata stays readable offline.
+async fn published_end(
+    runtime: &EndpointRuntime,
+    handle: rtk_types::SecretHandleId,
+) -> Option<rtk_api::dto::RevocationId> {
+    use crate::secret_state::{End, Published};
+    let End {
+        space,
+        published: Some(Published::At(position)),
+        ..
+    } = crate::secret_state::load_end(runtime.state_directory(), handle).ok()??
+    else {
+        return None;
+    };
+    let page: rtk_broker::wire::AuthorityHeads = runtime
+        .sequencer()
+        .await
+        .ok()?
+        .request(
+            &rtk_broker::wire::AuthorityHeadsRead {
+                space,
+                after: position.checked_sub(1)?,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .ok()?;
+    page.events
+        .into_iter()
+        .find_map(|(head, event)| match event {
+            rtk_proto::AuthorityEvent::Revocation {
+                id,
+                target:
+                    rtk_proto::RevocationTarget::Secret {
+                        space: origin,
+                        handle: ended,
+                    },
+                ..
+            } if head.scope == rtk_proto::Scope::Space(space)
+                && head.position == position
+                && origin == space
+                && ended == handle =>
+            {
+                Some(id.into())
+            }
+            _ => None,
+        })
+}
+
 /// A revocation the authority journal committed, for this principal or a space it is in.
 pub(super) async fn committed_revocation(
     runtime: &EndpointRuntime,
@@ -1062,6 +1261,33 @@ async fn explain_endpoint(
             serde_json::to_value(report.detail())
                 .map_err(|_| Error::malformed("explain detail"))?,
         );
+        // The signed removal identifies the same revocation on every device
+        // of this principal, including one that only saw the broadcast.
+        if let Some(rtk_explain::explain::Item::Device(device)) = report.detail()
+            && device.revoked_at.is_some()
+            && device.principal
+                == endpoint
+                    .identity()
+                    .await
+                    .map_err(domain)?
+                    .credential
+                    .statement
+                    .principal_id
+            && let Some(entry) = endpoint
+                .identity_facts(device.principal)
+                .await
+                .map_err(domain)?
+                .removals
+                .iter()
+                .find(|entry| entry.removal.statement.device == device.id)
+            && let Some(detail) = result.detail.as_mut()
+        {
+            let id = endpoint
+                .device_revocation_request(&entry.removal)
+                .map_err(domain)?
+                .id;
+            detail["revocation"] = serde_json::json!(rtk_api::dto::RevocationId::from(id));
+        }
         if let Some(rtk_explain::explain::Item::Bound(bound)) = report.detail() {
             result.bounds = unavailable_guarantees(&bound.guarantees)?;
         }
@@ -2007,14 +2233,6 @@ async fn preflight_other(
     if let PreflightAction::Space(create)
     | PreflightAction::Template(TemplateApplyRequest { create }) = &input.action
     {
-        if create.profile == CryptoProfile::LongTermConfidential {
-            return crate::api::reported(
-                operation,
-                Outcome::CapabilityAbsent,
-                None,
-                Some("hybrid HPKE unavailable in this build (PRD §7.2)"),
-            );
-        }
         let (document, kind, options) =
             super::space::creation_plan(&runtime, create.clone()).await?;
         let (preview, label) = endpoint

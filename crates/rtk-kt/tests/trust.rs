@@ -1363,6 +1363,7 @@ fn curated(seed: u8) -> CuratedPoolMember {
         &[seed],
     );
     let mut member = CuratedPoolMember {
+        verifier_key: None,
         witness,
         operator_statement: sign_operator_statement(operator, &key).unwrap(),
         operator_key: key.verifying_key(),
@@ -1386,6 +1387,29 @@ fn pool() -> WitnessPool {
         log_key().public_key(),
     )
     .unwrap()
+}
+
+#[test]
+fn curation_preserves_witness_only_signatures_and_binds_a_verifier_key() {
+    let mut member = curated(1);
+    // The original seven-field curation statement.
+    let original = rtk_codec::to_vec(&(
+        &member.witness,
+        &member.operator_statement,
+        member.operator_key,
+        &member.identity_review_record,
+        &member.durable_state_review_record,
+        &member.release_history,
+        &member.consistency_proof,
+    ))
+    .unwrap();
+    let digest = rtk_crypto::sha256(&original);
+    assert_eq!(member.digest().unwrap(), digest);
+    member.verifier_key = Some(signer(90, KeyClass::Broker).verifying_key());
+    let with_key = member.digest().unwrap();
+    assert_ne!(with_key, digest);
+    member.verifier_key = Some(signer(91, KeyClass::Broker).verifying_key());
+    assert_ne!(member.digest().unwrap(), with_key);
 }
 
 #[test]

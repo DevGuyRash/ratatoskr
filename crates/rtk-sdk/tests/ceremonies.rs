@@ -145,7 +145,7 @@ where
     assert!(rendered.text.contains("Resolved immutable scope"));
     bob.endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(3),
             common::release::update(3, pki.now(), &[1, 2]),
             0,
         )

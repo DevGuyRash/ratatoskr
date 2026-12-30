@@ -1402,7 +1402,7 @@ where
         }
         for entry in entries {
             let principal = entry.principal;
-            match broker.kt_entry(principal)? {
+            match broker.kt_entry(principal).await? {
                 Some(existing) if existing != entry => {
                     return Err(BrokerError::Config(
                         "bootstrap KT entry conflicts with the hosted principal".into(),

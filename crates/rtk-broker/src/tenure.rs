@@ -2,8 +2,8 @@
 //!
 //! A server that goes on from a copy has the key of the original, and with it the original's name
 //! as a holder. So the leases alone cannot tell the two apart: the original, should it come back,
-//! would take the next generation of every scope and fence out the server that replaced it. Only
-//! one broker ever takes generations of the scope of its own transparency log, so each notes the
+//! would take the next generation of every scope and fence out the server that replaced it. Each
+//! node has its own tenure scope (the log scope on a standalone server) and notes the
 //! last one it took, in its state directory. A journal that is further shows that another one took
 //! over since, or that this state was put back from an older copy, which nothing else in it tells.
 //!
@@ -19,6 +19,17 @@ use rtk_types::{Generation, Outcome};
 use crate::context::Shared;
 use crate::error::{BrokerError, BrokerResult};
 use crate::journal::ServingMode;
+
+/// The shared log can change writers without replacing any node.
+pub(crate) fn scope(keys: &crate::BrokerKeys) -> BrokerResult<rtk_proto::Scope> {
+    if !keys.cluster {
+        return crate::kt::scope(keys);
+    }
+    let digest = rtk_proto::tagged_digest("ratatoskr.broker.tenure", &keys.broker_id())?;
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Ok(rtk_proto::Scope::Org(rtk_types::OrgId::from_bytes(id)))
+}
 
 /// The last generation this state took, in its directory.
 const TAKEN: &str = "generation";
@@ -92,7 +103,7 @@ where
     if shared.journals.mode() == ServingMode::FailClosed {
         return Ok(());
     }
-    let scope = crate::kt::scope(&shared.keys)?;
+    let scope = scope(&shared.keys)?;
     if restored {
         let journaled = shared.journals.authority.head(scope).await?.generation;
         let passed = journaled
@@ -131,7 +142,7 @@ pub(crate) fn watch<P, J>(
             if owner.journals.mode() == ServingMode::FailClosed {
                 return;
             }
-            let Ok(scope) = crate::kt::scope(&owner.keys) else {
+            let Ok(scope) = scope(&owner.keys) else {
                 return;
             };
             let head = tokio::select! {

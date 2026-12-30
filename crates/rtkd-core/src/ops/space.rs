@@ -993,7 +993,12 @@ async fn held(
 ) -> Result<rtk_api::dto::SpaceView> {
     use rtk_api::dto::{RevokedMember, RevokedReason};
     let sdk = endpoint.endpoint();
+    let observed = endpoint.refresh_forwarders(space).await;
     let mut view = space_view(&sdk.space_info(space).await.map_err(domain)?);
+    if observed.is_err() {
+        view.label_text
+            .push_str("\nCurrent forwarding brokers could not be checked.");
+    }
     let leaving = sdk.departures(space).await.map_err(domain)?;
     view.leaving = leaving
         .into_iter()

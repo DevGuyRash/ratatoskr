@@ -493,7 +493,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 .push(db.change(configuration_key, &config).await?);
             db.commit(tx).await?;
         }
-        Ok(Self {
+        let authority = Self {
             db,
             restore_status,
             config,
@@ -516,7 +516,12 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             }),
             rates: std::array::from_fn(|_| tokio::sync::Mutex::new(Default::default())),
             pending_devices: tokio::sync::Mutex::new(Default::default()),
-        })
+        };
+        #[cfg(feature = "opaque")]
+        if !authority.is_fail_closed() {
+            authority.finish_retirement().await?;
+        }
+        Ok(authority)
     }
     pub fn configuration(&self) -> &OrgConfiguration {
         &self.config
@@ -1245,9 +1250,14 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         if self.db.raw(dk).await?.is_some() || self.db.raw(public_key).await?.is_some() {
             return Err(Error::Refused(Outcome::DeviceDuplicate));
         }
+        let reissue = self
+            .db
+            .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
+            .await?;
         let credential = self
             .sign(PrincipalCredential {
                 enrollment_passkey,
+                reissued: reissue.is_some(),
                 home_nonce: plan.home_nonce,
                 principal_id: plan.principal,
                 kind: plan.kind,
@@ -1286,11 +1296,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             recovery_binding: None,
             recoveries: Vec::new(),
         };
-        if let Some(notice) = self
-            .db
-            .read::<crate::ReissueNotice>(key("reissue", &plan.principal)?)
-            .await?
-        {
+        if let Some(notice) = reissue {
             // Re-read under the same KT transaction that records the replacement.
             // An operator may have expelled the person since the invitation was issued.
             let previous: PrincipalRecord = self

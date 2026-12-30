@@ -653,7 +653,29 @@ async fn giving_and_ending() {
         first_end,
         "a lost publication answer must not append another end"
     );
+    let explanation = person
+        .daemon
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Secret(revoked),
+            diagram: false,
+        })
+        .await
+        .reply;
+    assert!(
+        matches!(explanation, Reply::Completed { .. }),
+        "{explanation:?}"
+    );
+    assert!(
+        serde_json::to_string(&explanation)
+            .unwrap()
+            .contains("rotate the credential at its source")
+    );
     let reply = revoke(&person, revoked).await;
+    assert!(
+        serde_json::to_string(&reply)
+            .unwrap()
+            .contains("rotate the credential at its source")
+    );
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
     eventually("the revocation", || ended(&c_custodian, revoked)).await;
     assert!(!ended(&c_custodian, left).await, "another secret stands");

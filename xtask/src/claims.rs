@@ -3,7 +3,7 @@
 //! compares them with the build's own evidence manifest, in both directions. A capability that is
 //! not listed ships as "unproven in this build" (§23.2).
 
-use rtk_labels::evidence::{EvidenceManifest, RunOutcome};
+use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, ResultTarget, RunOutcome};
 use rtk_types::{CapabilityId, Outcome};
 use serde::Deserialize;
 use std::collections::BTreeSet;
@@ -45,9 +45,31 @@ pub fn check(
     claims: &str,
     manifest: &EvidenceManifest,
 ) -> Result<Vec<String>, String> {
+    // Bind the independent review to the actual declarations, including the operation set,
+    // ceremony obligations, explanation, state machine, bounds and security dependencies.
+    let scope = format!(
+        "claims.toml:sha256:{}",
+        crate::supply::digest(claims.as_bytes())
+    );
     let claims: Claims = toml::from_str(claims).map_err(|e| format!("xtask/claims.toml: {e}"))?;
     let mut problems = Vec::new();
     let listed: BTreeSet<_> = claims.claim.iter().map(|claim| &claim.capability).collect();
+    if listed.len() != claims.claim.len() {
+        problems.push("duplicate capability in claims.toml".into());
+    }
+    let derived = EvidenceManifest::from_results(
+        manifest.build_hash,
+        &manifest.configuration,
+        manifest.results.clone(),
+    )
+    .map_err(|e| format!("invalid claim evidence: {e}"))?;
+    if derived.capabilities != manifest.capabilities
+        || derived.groups != manifest.groups
+        || derived.pairs != manifest.pairs
+    {
+        problems.push("statuses or combinations are not supported by the recorded results".into());
+    }
+    let manifest = &derived;
     for (id, evidence) in &manifest.capabilities {
         if evidence.meets_requirement() && !listed.contains(id) {
             problems.push(format!(
@@ -91,7 +113,12 @@ pub fn check(
                 missing(1, format!("{bound} is not a §3.9 bound"));
             }
         }
-        if !root.join(&claim.states).is_file() {
+        if !claim
+            .states
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+            || !root.join(&claim.states).is_file()
+        {
             missing(2, format!("no state machine at {}", claim.states.display()));
         }
         if claim.refusals.is_empty() {
@@ -107,28 +134,57 @@ pub fn check(
                 "this build's manifest lacks the required evidence".into(),
             );
         }
+        let target = ResultTarget::Capability(claim.capability.clone());
+        let passed = |case: &str, kind: EvidenceKind| {
+            let mut runs = manifest
+                .results
+                .iter()
+                .map(|record| record.run())
+                .filter(|run| run.target == target && run.case == case && run.kind == kind)
+                .peekable();
+            runs.peek().is_some() && runs.all(|run| run.outcome == RunOutcome::Passed)
+        };
         if !manifest.results.iter().any(|result| {
-            result.run().case == claim.canonical_case && result.run().outcome == RunOutcome::Passed
+            let run = result.run();
+            run.target == target && run.outcome == RunOutcome::Passed &&
+                matches!(&run.kind, EvidenceKind::IndependentReview { scope: reviewed, .. } if reviewed == &scope)
         }) {
+            missing(3, format!("no independent review of {scope}"));
+        }
+        if claim.canonical_case != "canonical scenario"
+            || !passed(
+                &claim.canonical_case,
+                EvidenceKind::RuntimeFaultInjectionAndTrace,
+            )
+            || !passed(&claim.canonical_case, EvidenceKind::Rehearsal)
+        {
             missing(
                 4,
-                format!("{} did not pass in this build", claim.canonical_case),
+                "canonical scenario needs rehearsal and runtime evidence".into(),
             );
         }
-        let uncovered = manifest
-            .pairs
-            .iter()
-            .filter(|pair| pair.first == claim.capability || pair.second == claim.capability)
-            .filter(|pair| !pair.covered)
-            .count();
+        let uncovered = manifest.pairs.iter().filter(|pair| !pair.covered).count()
+            + manifest
+                .groups
+                .iter()
+                .filter(|group| !group.covered)
+                .count();
         if uncovered > 0 {
             missing(
                 4,
                 format!("{uncovered} of its combinations are not covered"),
             );
         }
-        if !explained.contains(claim.explain.as_str()) {
-            missing(5, format!("`rtk explain {}` does not exist", claim.explain));
+        if !explained.contains(claim.explain.as_str())
+            || !passed(
+                &format!("explain/{}", claim.explain),
+                EvidenceKind::Implementation,
+            )
+        {
+            missing(
+                5,
+                format!("`rtk explain {}` lacks execution evidence", claim.explain),
+            );
         }
         if claim.operations.is_empty() {
             missing(6, "no operation reaches it".into());
@@ -137,9 +193,18 @@ pub fn check(
             if api["paths"]
                 .get(format!("/v1/operations/{operation}"))
                 .is_none()
+                || !passed(&format!("parity/{operation}"), EvidenceKind::Implementation)
             {
-                missing(6, format!("{operation} is not an operation"));
+                missing(
+                    6,
+                    format!("{operation} lacks CLI/API/library parity evidence"),
+                );
             }
+        }
+        if claim.refusals.contains(&Outcome::CeremonyRequired)
+            && !passed("ceremony", EvidenceKind::Implementation)
+        {
+            missing(6, "no machine refusal and ceremony completion proof".into());
         }
         for component in &claim.components {
             let review = register["component"]
@@ -166,6 +231,7 @@ pub fn check_published(
 ) -> Result<Vec<String>, String> {
     #[derive(Deserialize)]
     struct Published {
+        verification_key: rtk_crypto::VerifyingKey,
         manifest: EvidenceManifest,
     }
     let claims = std::fs::read_to_string(root.join("xtask/claims.toml"))
@@ -178,6 +244,16 @@ pub fn check_published(
             .map_err(|e| e.to_string())
             .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|e| e.to_string()))
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        let hash = rtk_crypto::sha256(&std::fs::read(program).map_err(|e| e.to_string())?);
+        let configuration = format!(
+            "release;{}-{}",
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        );
+        published
+            .manifest
+            .verify(&published.verification_key, &hash, &configuration)
+            .map_err(|e| format!("{name}: {e}"))?;
         problems.extend(
             check(root, &claims, &published.manifest)?
                 .into_iter()

@@ -343,6 +343,23 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Human comparison of the shared MLS state (§7.6). The signer and message cursor
+    /// can differ even for two members who agree on the group and its current epoch.
+    pub fn safety_number(&self) -> Result<String, ProtoError> {
+        let digest = tagged_digest(
+            "ratatoskr.space.epoch-safety-number/1",
+            &(self.space, self.epoch, self.epoch_authenticator),
+        )?;
+        Ok(digest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(8)
+            .map(|bytes| format!("{:05}", u16::from_be_bytes(*bytes)))
+            .collect::<Vec<_>>()
+            .join(" "))
+    }
+
     /// Identify the replacement commit, when present, using the space's pinned
     /// sequencer key. Redelivery of the same commit is still the same admission.
     pub fn verify_readmission(

@@ -218,6 +218,7 @@ async fn relayed_by_a_peer(env: Env) {
     ];
     for (message, (certificate, credential, expected)) in (1u8..).zip(claims) {
         let origin = Origin {
+            forwarders: Vec::new(),
             certificate,
             credential,
             probationary: false,
@@ -295,6 +296,7 @@ async fn borrowed_device_id(env: Env) {
     let key = SigningKey::generate(&mut OsRng, KeyClass::Device);
     let device = world.alice.device;
     let origin = Origin {
+        forwarders: Vec::new(),
         certificate: certificate(own.principal, device, &key, Admitter::Device(device), &key),
         credential: world
             .peer_org

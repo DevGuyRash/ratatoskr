@@ -79,13 +79,18 @@ async fn handle_requests_reach_the_journaled_authority_and_retirement_survives_r
             .await,
         Outcome::HandleUnavailable,
     );
+    use rtk_env::Clock;
+    let deadline = rtk_env::SystemClock
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_days(1));
     let renamed = completed(
         daemon
             .call::<ops::HandleRename>(&HandleRenameRequest {
                 principal: up.principal,
                 from: "alice@local.invalid".into(),
                 to: "bob@local.invalid".into(),
-                forward_until: None,
+                forward_until: Some(deadline),
+                approval: None,
             })
             .await,
     );
@@ -105,6 +110,7 @@ async fn handle_requests_reach_the_journaled_authority_and_retirement_survives_r
                 from: "bob@local.invalid".into(),
                 to: "аlice@local.invalid".into(),
                 forward_until: None,
+                approval: None,
             })
             .await,
         Outcome::HandleUnavailable,
@@ -121,14 +127,25 @@ async fn handle_requests_reach_the_journaled_authority_and_retirement_survives_r
         .principal,
         up.principal
     );
-    outcome(
+    let view = completed(
         daemon
-            .call::<ops::HandleResolve>(&HandleRequest {
-                handle: "alice@local.invalid".into(),
+            .call::<ops::SpaceGet>(&SpaceRequest {
+                space: up.solo.space,
             })
             .await,
-        Outcome::HandleRetired,
     );
+    assert_eq!(view.handle_changes.len(), 1);
+    assert_eq!(view.handle_changes[0].principal, up.principal);
+    assert_eq!(view.handle_changes[0].from, issued.canonical_handle);
+    assert_eq!(view.handle_changes[0].to, renamed.canonical_handle);
+    let retired = daemon
+        .call::<ops::HandleResolve>(&HandleRequest {
+            handle: "alice@local.invalid".into(),
+        })
+        .await;
+    assert!(matches!(retired.reply, Reply::Reported {
+        outcome: Outcome::HandleRetired, reason: Some(reason), ..
+    } if reason.contains(&up.principal.to_string()) && reason.contains(&deadline.as_millis().to_string())));
     outcome(
         daemon
             .call::<ops::HandleIssue>(&HandleIssueRequest {

@@ -145,6 +145,7 @@ fn monitored_binding(rng: &mut SeededRng) -> Result<ExternalRoleBinding, Error> 
         &Signed::sign(
             PrincipalCredential {
                 enrollment_passkey: None,
+                reissued: false,
                 home_nonce: None,
                 principal_id: principal,
                 org,

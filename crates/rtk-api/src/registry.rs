@@ -377,7 +377,7 @@ impl OperationSpec {
             // authentication gates (§7.9).
             result.extend([F::TargetBurned, F::NotVisible, F::DecryptFailed]);
         }
-        if self.id == BackupRestore {
+        if matches!(self.id, BackupRestore | BackupManage) {
             // The backup lapsed, or the key does not open it.
             result.extend([F::TargetBurned, F::DecryptFailed]);
         }
@@ -879,7 +879,10 @@ catalogue! {
     SubscriptionRequest: "subscription.request", 4, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
     ReputationInspect: "reputation.inspect", 4, PageRequest => Page<ReputationInput>, Read, false, "Read the observations that reached this device. Each names the observer, evidence, age and whether the subject answered. Coverage depends on existing direct spaces.";
     ReputationRespond: "reputation.respond", 4, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
+    HandleSuccessor: "handle.successor", 1, SuccessorRequest => SuccessorView, Identity, false, "Sign or verify a cross-organization statement, or publish its authorized forward. No roles or memberships transfer.";
+    HandleReserve: "handle.reserve", 1, HandleRequest => HandleRequest, Identity, false, "Reserve an unissued name and its confusable spellings in this organization without publishing it.";
     HandleIssue: "handle.issue", 3, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
+    HandleApprove: "handle.approve", 1, HandleRenameRequest => HandleRenameRequest, Identity, false, "Sign an exact rename and optional forwarding deadline for the organization operator.";
     HandleRename: "handle.rename", 3, HandleRenameRequest => HandleResult, Identity, false, "Rename within the same org with optional bounded forwarding and permanent retirement.";
     Up: "up", 8, UpRequest => UpResult, Identity, false, "Bootstrap identity, recovery ceremony and a solo space.";
     Install: "install", 2, InstallRequest => Empty, Identity, false, "Install the signed distribution with platform consent.";
@@ -915,6 +918,7 @@ catalogue! {
     BackupCreate: "backup.create", 2, BackupCreateRequest => BackupView, Write, false, "Back up contacts, consent, verification state and opted-in history, sealed to the recovery key; never MLS state or a secret.";
     BackupRestore: "backup.restore", 2, BackupRestoreRequest => BackupRestoreView, Identity, false, "Restore a backup of this principal; its spaces are rejoined, never restored.";
     BackupRead: "backup.read", 7, BackupReadRequest => BackupHistoryView, Read, false, "Read the history restored from a backup until the backup expires.";
+    BackupManage: "backup.manage", 1, BackupManageRequest => BackupManageView, Identity, false, "List supplied files in order and the authority copy, change protection or remove the authority copy. Use private transfers for all factors.";
     Pair: "pair", 2, PairRequest => Empty, Gated, false, "Pairing is unproven in this build; returns capability-absent.";
     Join: "join", 7, JoinRequest => JoinView, Identity, false, "Ask for admission or redeem a link. A partner link is refused until accept_disclosure is true: the issuing server sees your network address and ticket redemption. Your home server sees your identity card and the ticket in cleartext. Save space and request for request_get. Keep the daemon running until status.accepted or a terminal outcome.";
     JoinApprove: "join.approve", 4, JoinDecisionRequest => Committed, Identity, false, "Decide a pending join request through the required ceremony.";
@@ -1029,7 +1033,8 @@ catalogue! {
     SecretForward: "secret.forward", 3, SecretForwardRequest => SecretForwardResult, Secret, false, "Forward a sealed secret message unchanged to another space (S1 carry); the carrier opens nothing, and the recipient can use it once the giver's device has confirmed that it stands.";
     SecretReserve: "secret.reserve", 3, SecretReserveRequest => Committed, Secret, false, "Reserve a sequenced secret-budget slice.";
     SecretPolicy: "secret.policy", 3, SecretPolicyRequest => Committed, Secret, false, "Change secret policy using a signed controller statement.";
-    SecretRevoke: "secret.revoke", 3, SecretRequest => Committed, Secret, false, "Revoke future secret use journal-first.";
+    SecretRetire: "secret.retire", 1, ReplacementRequest => ReplacementResult, Secret, false, "Record a claim about a replaced generation, or supply its public client ID to revoke it at the issuer.";
+    SecretRevoke: "secret.revoke", 3, SecretRequest => SecretRevoked, Secret, false, "Revoke future secret use journal-first.";
     SecretBackup: "secret.backup", 2, SecretBackupRequest => SecretBackupView, Secret, false, "Opt in to back up the custodian keys and held secrets, sealed to the recovery key; partitioned slices are never included.";
     SecretRestore: "secret.restore", 2, SecretRestoreRequest => SecretIngestPlan, Secret, false, "Restore a custody backup into a custodian that holds no secret; the backup's key goes straight to the custodian.";
     SecretReveal: "secret.reveal", 4, SecretRevealRequest => SecretRevealView, Secret, false, "Propose a separated reveal; after the confirming device's ceremony, return the value sealed to that device's key only.";
@@ -1097,6 +1102,7 @@ catalogue! {
     CustodianGet: "custodian.get", 1, CustodianKeyRequest => CustodianKeyView, Read, false, "Read this endpoint's custodian key.";
     CustodianRotate: "custodian.rotate", 2, CustodianKeyRequest => CustodianKeyView, Identity, false, "Seal every held secret again to a new custodian key and destroy the old one.";
     OrgRootGet: "org-root.get", 1, OrgRootRequest => OrgRootView, Read, false, "Read an org's pinned root as this endpoint trusts it now.";
+    OrgRootMembers: "org-root.members", 1, PageRequest => Page<OrgMember>, Read, false, "List members on the daemon that runs this organization. Only the operator can do this.";
     OrgRootApply: "org-root.apply", 1, OrgRootApplyRequest => OrgRootView, Identity, false, "Follow a signed rotation or declared compromise of an org's root, and give it to the broker and this endpoint's spaces.";
     KeyRevoke: "key.revoke", 3, KeyRequest => Committed, Identity, false, "Revoke an external key's role binding in its exact authority scope.";
     Recover: "recover", 2, RecoverRequest => ProposalView, Identity, false, "Prepare recovery on the separated recovery channel.";
@@ -1116,7 +1122,7 @@ catalogue! {
     DirectoryList: "directory.list", 3, ListingEditRequest => ListingView, Identity, false, "List a principal, as its controller, or a space, as a holder of `list`, in the public directory under a signed card; nothing else ever lists one.";
     DirectoryEdit: "directory.edit", 3, ListingEditRequest => ListingView, Identity, false, "Edit a card without listing it; a principal's declared availability changes at most once an hour.";
     DirectoryUnlist: "directory.unlist", 2, ListingRequest => ListingView, Identity, false, "Take a card out of the directory for the future without claiming recall of what was seen.";
-    AvailabilityDeclare: "availability.declare", 1, AvailabilityRequest => AvailabilityView, Identity, false, "Declare dormant capability, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.";
+    AvailabilityDeclare: "availability.declare", 1, AvailabilityRequest => AvailabilityView, Identity, false, "Declare dormant capability, optional introduction preference, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.";
     AvailabilityList: "availability.list", 1, SpaceRequest => Vec<AvailabilityView>, Read, false, "Read what the members of a space declare about their availability; never a live state.";
     HandleResolve: "handle.resolve", 4, HandleRequest => HandleResult, Read, false, "Resolve a known handle exactly without enumeration.";
 }

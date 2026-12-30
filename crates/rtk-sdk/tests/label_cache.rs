@@ -145,7 +145,7 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
     .await;
     alice.close().await;
     let before = s.history().await;
-    let description = "host-operated cache regression proxy";
+    let description = "operator unknown, treated as host-operated cache regression proxy";
     assert!(
         !before
             .last()
@@ -210,6 +210,7 @@ async fn a_sequenced_host_destination_starts_history_at_its_own_item() {
 async fn an_operator_statement_starts_history_at_the_first_item_that_observes_it() {
     let s = Space::new(11223, false).await;
     let before = s.history().await;
+    assert!(!s.alice.endpoint.automation_paused(s.id).await.unwrap());
     let description = "operator statement: host operates credential proxy";
     assert!(
         !before
@@ -253,6 +254,17 @@ async fn an_operator_statement_starts_history_at_the_first_item_that_observes_it
         s.history().await,
         before,
         "observation alone cannot invent a sequenced range"
+    );
+    let live = s.alice.endpoint.space_inventories(s.id).await.unwrap();
+    assert!(live.current.render().contains(description));
+    assert!(s.alice.endpoint.automation_paused(s.id).await.unwrap());
+    assert!(
+        s.alice
+            .endpoint
+            .verification_answer(s.id)
+            .await
+            .unwrap()
+            .automation_paused
     );
     let seq = s.marker().await;
     s.apply_through(seq).await;
@@ -299,13 +311,10 @@ async fn a_member_removal_starts_history_at_the_remove_item_and_new_epoch() {
     assert_eq!(current.from.seq, seq);
     assert!(current.from.epoch > before.last().unwrap().from.epoch);
     assert!(!current.weakening_devices.contains(&s.bob.device));
-    assert!(
-        !current
-            .decision
-            .open_paths
-            .iter()
-            .any(|p| p.description.contains("enrollment (same party as host)"))
-    );
+    assert!(!current.decision.open_paths.iter().any(|p| {
+        p.description
+            .contains("enrollment (independence from host unknown)")
+    }));
     s.sender.close().await;
 }
 

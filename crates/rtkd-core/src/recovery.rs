@@ -51,7 +51,7 @@ use zeroize::Zeroizing;
 const MAX_TEXT: usize = crate::device_handover::PAGE;
 const CODE_BYTES: usize = 16;
 /// A backup as `rtk backup create` or `rtk secret backup` hands it out.
-const MAX_BACKUP: u64 = 24 * 1024 * 1024;
+pub const MAX_BACKUP: u64 = 24 * 1024 * 1024;
 /// The admission a replacing device printed, beside its keys.
 const ADMISSION: &str = "recovery-admission.rce";
 /// How long a person has to find and type a code.
@@ -303,6 +303,13 @@ impl CodeRecipient {
             .map_err(domain)
     }
 
+    pub(crate) fn invitation(&self, grant: rtk_identity::TicketGrant) -> Result<Zeroizing<String>> {
+        rtk_sdk::TicketHandoff::open(grant, &self.key)
+            .map_err(domain)?
+            .to_text()
+            .map_err(domain)
+    }
+
     pub(crate) fn public_key(&self) -> X25519Public {
         self.key.public_key()
     }
@@ -466,7 +473,7 @@ fn said_of_backups(principal: PrincipalId, code: &RecoveryCode) -> Result<serde_
     Ok(serde_json::json!({
         "recovery_key": text(&binding)?,
         "name": backup_key_name(&binding.statement.key),
-        "note": "So that this code opens your backups, give `recovery_key` once to `rtk backup create --recovery-key`. It opens nothing. Whoever administers an installed service gives it this text in a file and compares the name.",
+        "note": "This public key opens nothing. A system install learns it during device admission, and code changes carry it automatically. Where it is missing, give `recovery_key` once to `rtk backup create --recovery-key`.",
     }))
 }
 
@@ -491,11 +498,7 @@ fn carried_backup(path: &Path) -> Result<Carried> {
     if bytes.len() as u64 > MAX_BACKUP {
         return Err(Error::malformed(what));
     }
-    let limits = rtk_codec::Limits {
-        max_size: bytes.len(),
-        ..rtk_codec::Limits::DEFAULT
-    };
-    match rtk_codec::from_slice_with_limits(&bytes, limits) {
+    match crate::ops::parse_backup(&bytes) {
         Ok(envelope) => Ok(Carried::Endpoint(Box::new(envelope))),
         Err(_) => {
             printed(&bytes, "backup", what).map(|custody| Carried::Custody(Box::new(custody)))
@@ -547,7 +550,39 @@ pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
     file.sync_all()?;
     print(&serde_json::json!({
         "key_file": key_file.to_string_lossy(),
-        "note": "It opens this backup and no other. Give it to `rtk backup restore --key-file`, or for a custodian's backup to `rtk secret restore --key-file`, and delete it afterwards.",
+        "note": "It opens only this backup. For installed custody give it privately to the administrator for `rtkd recovery restore-custody --service SERVICE --backup FILE --key-file KEY`. Keep it away from agents. For user custody use `rtk secret restore --key-file`, for an endpoint use `rtk backup restore --key-file`. Delete the key afterwards.",
+    }))
+}
+
+/// Give only the key of this backup to the installed custodian (§7.9, §17.5).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub async fn restore_custody(
+    service: crate::service::Service,
+    backup: &Path,
+    key_file: &Path,
+) -> Result<()> {
+    use std::io::Read;
+    crate::second_device::require_root()?;
+    let Carried::Custody(backup) = carried_backup(backup)? else {
+        return Err(Error::malformed(
+            "expected the output of rtk --json secret backup",
+        ));
+    };
+    let mut key = Zeroizing::new(Vec::with_capacity(33));
+    rtk_crypto::private_fs::open(key_file)
+        .map_err(|_| Error::denied("the key file must be private to the administrator"))?
+        .take(33)
+        .read_to_end(&mut key)?;
+    if key.len() != 32 {
+        return Err(Error::malformed(
+            "expected the key file from rtkd recovery open-backup",
+        ));
+    }
+    let staged = crate::custody::restore_installed(service, backup, &key).await?;
+    print(&serde_json::json!({
+        "staged_custodian": staged,
+        "service": service.name(),
+        "note": "The custodian will restart to adopt this backup. Delete the key file. Check daemon status for the custodian class and secret list for the restored handles before using them.",
     }))
 }
 
@@ -628,6 +663,9 @@ fn handed_over(
     let rotation = RecoveryKeyRotation {
         principal,
         new_key: signer(next)?.verifying_key(),
+        backup_key: Some(Box::new(
+            signer(next)?.bind_backup_key(principal).map_err(domain)?,
+        )),
         old_key: Some(old.verifying_key()),
         rotated_at: at,
     };
@@ -679,14 +717,14 @@ fn dated(not_before: Timestamp) -> Result<Timestamp> {
     Ok(now.max(not_before))
 }
 
-fn fresh() -> Zeroizing<[u8; CODE_BYTES]> {
+pub(crate) fn fresh() -> Zeroizing<[u8; CODE_BYTES]> {
     let mut next = Zeroizing::new([0; CODE_BYTES]);
     rtk_crypto::rand_core::RngCore::fill_bytes(&mut OsRng, next.as_mut());
     next
 }
 
 /// Show the code that will replace the one typed, until the person has it on paper.
-async fn written_down(
+pub(crate) async fn written_down(
     input: &mut DeviceInput,
     principal: PrincipalId,
     next: &[u8; CODE_BYTES],

@@ -291,9 +291,14 @@ pub(super) async fn dispatch(
                     .send_modify(|value| *value = value.wrapping_add(1));
                 return stands(operation, &endpoint, growth.space).await;
             }
-            if let Some(answer) =
-                super::recovery::confirm(operation, &endpoint, &held.proposal, &confirmation)
-                    .await?
+            if let Some(answer) = super::recovery::confirm(
+                operation,
+                &endpoint,
+                &held.proposal,
+                &confirmation,
+                &context.config,
+            )
+            .await?
             {
                 context
                     .changes

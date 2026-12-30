@@ -19,4 +19,11 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
         bounds: &[Param::ConsentFreshness],
         withdrawn: false,
     },
+    CapabilityDef {
+        id: "reporting.franking",
+        kind: Optional,
+        semantics: "Authenticated reporting by message franking when reporting is enabled (§9.4).",
+        bounds: &[],
+        withdrawn: false,
+    },
 ];

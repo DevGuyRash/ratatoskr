@@ -391,6 +391,12 @@ where
     }
 
     async fn start_inner(mut self) -> BrokerResult<Broker<P, J>> {
+        if self.leases.renew_interval().is_some() && !self.keys.cluster {
+            return Err(BrokerError::Config(
+                "a cluster needs the same private 32-byte cluster.seed in each state directory"
+                    .into(),
+            ));
+        }
         let durability = self.primary.primary_durability().await?;
         log_durability(durability);
         if let Some(configuration) = &self.witnessing {
@@ -645,7 +651,11 @@ where
             publisher.is_some(),
             self.clock.now(),
         )?;
-        let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
+        let own_statement = crate::wire::Forwarder {
+            key: self.keys.signing().verifying_key(),
+            statement,
+        };
+        let statement = Bytes::from(rtk_codec::to_vec(&own_statement.statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
         // Before any session can start its admission check, establish the
         // boundary between standing at admission and subsequent applications.
@@ -673,7 +683,14 @@ where
                 let sessions = sessions.clone();
                 let router = router.clone();
                 let prepared = journals.compute().submit(move || {
-                    crate::federation::Federation::new(id, settings, clock, sessions, router)
+                    crate::federation::Federation::new(
+                        id,
+                        settings,
+                        clock,
+                        sessions,
+                        router,
+                        own_statement,
+                    )
                 })?;
                 Some(Arc::new(prepared.await??))
             }
@@ -1262,11 +1279,11 @@ where
     }
 
     /// Read an operator-provisioned principal entry for idempotent startup bootstrap.
-    pub fn kt_entry(
+    pub async fn kt_entry(
         &self,
         principal: rtk_types::PrincipalId,
     ) -> BrokerResult<Option<rtk_kt::KtEntry>> {
-        self.shared.kt.entry(principal)
+        crate::kt::held(&self.shared, principal).await
     }
 
     /// The current KT checkpoint's signer key.

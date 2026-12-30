@@ -23,7 +23,7 @@ struct Cli {
 #[cfg(any(unix, windows))]
 #[derive(Subcommand)]
 enum DeviceStep {
-    /// Enroll this computer as your first device in an organization whose operator invited you.
+    /// Enroll this computer as your first device through organization sign-in or an invitation.
     /// Run `rtk connect` for the same state directory first, and only on a computer of your own
     /// where no agent runs.
     Enroll {
@@ -31,8 +31,14 @@ enum DeviceStep {
         state_dir: PathBuf,
         /// A file holding the invitation, or the enrollment link you were sent. Whoever has it can
         /// use it once, so delete it afterwards.
+        #[arg(long, required_unless_present = "oidc", conflicts_with = "oidc")]
+        invitation: Option<PathBuf>,
+        /// Sign in at your organization's provider, then confirm and use your passkey.
         #[arg(long)]
-        invitation: PathBuf,
+        oidc: bool,
+        /// Optional file holding the signed handover from the daemon's org-sign-in step.
+        #[arg(long, requires = "oidc")]
+        handover: Option<PathBuf>,
     },
     /// Say whether the recovery code on your paper, which you type, is the one that a message names by
     /// its key. Only on a computer of your own where no agent runs. The code is kept nowhere, but what
@@ -41,7 +47,8 @@ enum DeviceStep {
         #[arg(long)]
         key: String,
     },
-    /// Answer `rtk enroll --add-device`: makes this device's keys and new controller keys.
+    /// Answer `rtk enroll --add-device`. For a system install, write down the recovery
+    /// sheet before carrying back the final answer and comparison code. Keep the sheet private.
     Join {
         /// A directory of its own for this device's keys.
         #[arg(long)]
@@ -170,11 +177,24 @@ enum RecoveryStep {
         sealed: SealedCode,
     },
     /// Type the code to say what backups are sealed to, so that it opens them: `rtk backup create
-    /// --recovery-key` takes what this prints, once for each code.
+    /// --recovery-key` takes what this prints where admission supplied no key.
     BackupKey {
         /// Your identity, as the sheet with the code names it.
         #[arg(long)]
         principal: rtk_types::PrincipalId,
+    },
+    /// As administrator, give one backup and its private key directly to the empty
+    /// installed custodian. It restarts to adopt them. Keep the key away from agents.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    RestoreCustody {
+        #[arg(long)]
+        service: String,
+        /// The output of rtk --json secret backup.
+        #[arg(long)]
+        backup: PathBuf,
+        /// The administrator-only file from recovery open-backup.
+        #[arg(long)]
+        key_file: PathBuf,
     },
     /// Type the code to unwrap the key of one backup, which `rtk backup restore --key-file` or
     /// `rtk secret restore --key-file` takes. It is the code that was in force when the backup was
@@ -271,7 +291,10 @@ enum OrgRootStep {
     /// Certify the identity authority for another year. The root stays, and nobody pins anything
     /// again. Give what it prints to `install`.
     Renew {
-        /// The present root's directory.
+        /// For a stopped founder, move the root offline and replace the online signing key.
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        /// The present root's directory, on removable storage for a founder.
         #[arg(long)]
         key_dir: PathBuf,
     },
@@ -940,8 +963,7 @@ struct InstallArgs {
     /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
     #[arg(long = "partner-orgs", value_name = "SERVICE=FILE")]
     partner_orgs: Vec<String>,
-    /// What `rtkd recovery backup-key` printed: the only key a service's custodian seals a backup of
-    /// its secrets to.
+    /// What `rtkd recovery backup-key` printed, for a service without a compared recovery signer.
     #[arg(long = "backup-key", value_name = "SERVICE=FILE")]
     backup_keys: Vec<String>,
 }
@@ -1133,7 +1155,15 @@ fn execute(cli: Cli) -> Result<()> {
                 DeviceStep::Enroll {
                     state_dir,
                     invitation,
-                } => rtkd_core::first_device::enroll_from_file(&state_dir, &invitation).await,
+                    handover,
+                    ..
+                } => {
+                    if let Some(invitation) = invitation {
+                        rtkd_core::first_device::enroll_from_file(&state_dir, &invitation).await
+                    } else {
+                        rtkd_core::first_device::org_sign_in(&state_dir, handover.as_deref()).await
+                    }
+                }
                 DeviceStep::CheckCode { key } => rtkd_core::recovery::check_code(&key).await,
                 DeviceStep::Join { state_dir } => second_device::join(&state_dir).await,
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -1203,6 +1233,19 @@ fn execute(cli: Cli) -> Result<()> {
                 RecoveryStep::BackupKey { principal } => {
                     rtkd_core::recovery::backup_key(principal).await
                 }
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                RecoveryStep::RestoreCustody {
+                    service,
+                    backup,
+                    key_file,
+                } => {
+                    rtkd_core::recovery::restore_custody(
+                        Service::parse(&service)?,
+                        &backup,
+                        &key_file,
+                    )
+                    .await
+                }
                 RecoveryStep::OpenBackup { backup, key_file } => {
                     rtkd_core::recovery::open_backup(&backup, &key_file).await
                 }
@@ -1246,7 +1289,10 @@ fn execute(cli: Cli) -> Result<()> {
                     }
                     _ => Err(which("--key-dir with JSON or --state-dir with signers")),
                 },
-                OrgRootStep::Renew { key_dir } => org_root::renew(&key_dir).await,
+                OrgRootStep::Renew { key_dir, state_dir } => match state_dir {
+                    Some(state) => rtkd_core::founded_root::renew(&state, &key_dir).await,
+                    None => org_root::renew(&key_dir).await,
+                },
                 OrgRootStep::Rotate {
                     key_dir,
                     new_key_dir,

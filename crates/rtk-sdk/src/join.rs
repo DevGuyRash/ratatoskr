@@ -927,7 +927,7 @@ fn space_card(
         ctx,
         record.space,
         &record.policy,
-        &record.group.history,
+        &record.group,
         &roster,
         epoch,
     )?

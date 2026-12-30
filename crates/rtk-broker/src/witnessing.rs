@@ -586,6 +586,7 @@ impl Publisher {
         P: PrimaryStore + JournalApplier + Clone + 'static,
         J: JournalStore + Clone + 'static,
     {
+        crate::kt::refresh(shared).await?;
         let kt = shared.kt.clone();
         let keys = shared.keys.clone();
         let note = crate::space::run_compute(shared, move || {

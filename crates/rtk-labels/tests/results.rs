@@ -445,3 +445,124 @@ fn runtime_evidence_requires_the_selected_engines_full_suites_and_both_compariso
         "unproven in this build"
     );
 }
+
+#[test]
+fn adapters_and_franking_have_independent_review_and_pair_obligations() {
+    let manifest = EvidenceManifest::new([1; 32], "release");
+    let jwt: rtk_types::CapabilityId = "secret.adapter.jwt".parse().unwrap();
+    let reporting: rtk_types::CapabilityId = "reporting.franking".parse().unwrap();
+    for id in [&jwt, &reporting] {
+        assert!(manifest.capabilities[id].records(EvidenceStatus::Unreviewed));
+    }
+    assert!(
+        manifest
+            .pairs
+            .iter()
+            .any(|pair| pair.first == reporting && pair.second == jwt && !pair.covered)
+    );
+    manifest.validate().unwrap();
+}
+
+#[test]
+fn claims_require_their_own_measurement_drill_and_reflection_review() {
+    use rtk_labels::guarantees::{Bounds, evaluate};
+    let mut records = Vec::new();
+    let key = SigningKey::generate(&mut SeededRng::from_u64(520), KeyClass::ReleaseSigner);
+    for id in [
+        "core.verification-states",
+        "store.postgres.fenced",
+        "secret.adapter.jwt",
+    ] {
+        let target = ResultTarget::Capability(id.parse().unwrap());
+        for (index, kind) in [
+            EvidenceKind::RuntimeFaultInjectionAndTrace,
+            EvidenceKind::Rehearsal,
+            EvidenceKind::IndependentReview {
+                reviewer: "external".into(),
+                scope: "ordinary review".into(),
+                usability_record: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            records.push(artifact(
+                "test",
+                &format!("{id}-{index}"),
+                target.clone(),
+                kind,
+                RunOutcome::Passed,
+            ));
+        }
+    }
+    for measured in [false, true] {
+        if measured {
+            records.push(artifact(
+                "test",
+                "detection-latency-ms=40",
+                ResultTarget::Capability("core.verification-states".parse().unwrap()),
+                EvidenceKind::RuntimeFaultInjectionAndTrace,
+                RunOutcome::Passed,
+            ));
+            records.push(artifact(
+                "test",
+                "promotion",
+                ResultTarget::Capability("store.postgres.fenced".parse().unwrap()),
+                EvidenceKind::OperationalDrill,
+                RunOutcome::Passed,
+            ));
+        }
+        let mut manifest =
+            EvidenceManifest::from_results([1; 32], "test", records.clone()).unwrap();
+        sign(&mut manifest, &key);
+        let verified = manifest
+            .verify(&key.verifying_key(), &[1; 32], "test")
+            .unwrap();
+        let view = evaluate(
+            "completeness",
+            &Bounds::ok(),
+            &BTreeSet::new(),
+            Some(&verified),
+        )
+        .unwrap();
+        assert_eq!(view.assurance.is_some(), measured);
+        let storage: rtk_types::CapabilityId = "store.postgres.fenced".parse().unwrap();
+        assert_eq!(
+            manifest.capabilities[&storage].meets_requirement(),
+            measured
+        );
+        let adapter: rtk_types::CapabilityId = "secret.adapter.jwt".parse().unwrap();
+        assert!(!manifest.capabilities[&adapter].meets_requirement());
+    }
+}
+
+#[test]
+fn the_peer_list_must_be_independent_of_observations_and_complete() {
+    let id: rtk_types::CapabilityId = "interop.age".parse().unwrap();
+    let record = |case: &str, peers: &[&str], required: &[&str]| {
+        artifact(
+            "test",
+            case,
+            ResultTarget::Capability(id.clone()),
+            EvidenceKind::Interoperability {
+                implementations: peers.iter().map(|s| s.to_string()).collect(),
+                required_implementations: required.iter().map(|s| s.to_string()).collect(),
+            },
+            RunOutcome::Passed,
+        )
+    };
+    let key = SigningKey::generate(&mut SeededRng::from_u64(522), KeyClass::ReleaseSigner);
+    let proven = |records| {
+        let mut manifest = EvidenceManifest::from_results([1; 32], "test", records).unwrap();
+        sign(&mut manifest, &key);
+        let verified = manifest
+            .verify(&key.verifying_key(), &[1; 32], "test")
+            .unwrap();
+        rtk_labels::require_capability("interop.age", Some(&verified)).is_ok()
+    };
+    let roster = record("inventory", &[], &["a", "b"]);
+    let first = record("first", &["a"], &[]);
+    assert!(!proven(vec![record("self", &["a"], &["a"])]));
+    assert!(!proven(vec![first.clone(), roster.clone()]));
+    assert!(proven(vec![first, roster, record("second", &["b"], &[])]));
+}

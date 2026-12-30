@@ -36,9 +36,9 @@ use zeroize::Zeroizing;
 /// The connections one custodian serves at once; its one client makes one per call.
 const MAX_CONNECTIONS: usize = 64;
 /// How long a connected client may take to state its call.
-const CALL_WAIT: Duration = Duration::from_secs(10);
+pub(super) const CALL_WAIT: Duration = Duration::from_secs(10);
 /// How long a client waits for an answer, as the supervised custodian's client does.
-const ANSWER_WAIT: Duration = Duration::from_secs(60);
+pub(super) const ANSWER_WAIT: Duration = Duration::from_secs(60);
 /// A call is preceded by the digest of the conformance statement its client has seen published,
 /// or zeroes while it has none it accepts.
 const DIGEST: usize = 32;
@@ -98,22 +98,6 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
     }
 }
 
-/// The service whose custodian this is, as root configured it.
-pub(super) struct Administered(Service);
-impl Administered {
-    /// Whether root gave this custodian `key` as the one the person's recovery code opens (§7.9).
-    /// Read at every use, so that a replaced code counts as soon as root says so.
-    pub(super) fn seals_to(&self, key: rtk_crypto::X25519Public) -> bool {
-        match crate::service::backup_key(self.0) {
-            Ok(given) => given.is_some_and(|given| given.statement.key == key),
-            Err(error) => {
-                tracing::warn!(target: "rtk_service", %error, "the backup key root gave is unreadable");
-                false
-            }
-        }
-    }
-}
-
 /// Run the custodian of `service` until `stop`, as its installed unit does.
 pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Result<()> {
     let installation = Arc::new(Installation::for_service()?);
@@ -130,7 +114,7 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     let Opened {
         custodian,
         info,
-        mut restores,
+        restores,
     } = open_role(
         &state,
         Some(cells(&installation)),
@@ -146,7 +130,6 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         cancellation.clone(),
     )
     .await?;
-    restores.replaceable = false;
     custodian.stand_apart();
     if matches!(service, Service::Bridge(_)) {
         custodian.serve_bridge();
@@ -172,6 +155,11 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
     let (tokens, token) = token_from_entropy(credential("link")?)?;
     let listener =
         IpcListener::bind(&socket, PeerAuthorization::new(client, tokens.clone())).await?;
+    let administrators = IpcListener::bind(
+        super::administration::socket(service),
+        PeerAuthorization::new(rtk_ipc::ADMINISTRATORS, tokens.clone()),
+    )
+    .await?;
     let (failed, mut failures) = mpsc::unbounded_channel();
     let calls = Arc::new(Calls {
         custodian: custodian.clone(),
@@ -186,7 +174,10 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         creator_uid: installation.operator_uid(),
         tokens,
         token,
-        installed: Some(Administered(service)),
+        installed: Some(super::administration::Administered {
+            service,
+            updating: Mutex::new(()),
+        }),
         cancellation: cancellation.clone(),
         sessions: TaskTracker::new(),
         failed,
@@ -205,6 +196,17 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
             Some(error) = failures.recv() => {
                 // One creator's or tool's session ended badly; the custodian serves on.
                 tracing::warn!(target: "rtk_service", %error, "a custodian session failed");
+            }
+            accepted = administrators.accept(), if connections.len() < MAX_CONNECTIONS => {
+                let Ok(connection) = accepted else { continue };
+                let (calls, installation) = (calls.clone(), installation.clone());
+                connections.spawn(async move {
+                    let Ok(stream) = connection.authenticate().await else { return };
+                    if whole(&installation, service).is_ok()
+                        && let Err(error) = super::administration::serve(stream, &calls).await {
+                        tracing::debug!(%error, "custody administration");
+                    }
+                });
             }
             accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                 let Ok(connection) = accepted else { continue };

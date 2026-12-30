@@ -571,6 +571,7 @@ where
     let DepositorAuthorization {
         depositor, device, ..
     } = authorization.statement;
+    crate::kt::refresh(shared).await?;
     let kt = shared.kt.clone();
     let authorization = authorization.clone();
     let signed = crate::space::run_compute(shared, move || {

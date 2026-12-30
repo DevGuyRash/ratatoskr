@@ -218,9 +218,20 @@ impl Endpoint {
     /// What this principal's backups can be sealed to here now.
     pub async fn backup_recipient(&self) -> Result<BackupRecipient> {
         self.run(|ctx| {
-            let held = ctx
-                .tx
-                .get::<Signed<BackupKeyBinding>>(kind::SINGLETON, BACKUP_KEY)?;
+            let principal = ctx.principal()?;
+            let facts = crate::facts::load(ctx.tx, principal)?
+                .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
+            // A change made on another device carries the new code's own binding.
+            let held = match facts
+                .recovery_changes
+                .last()
+                .and_then(|change| change.rotation.statement.backup_key.as_deref())
+            {
+                Some(binding) => Some(binding.clone()),
+                None => ctx
+                    .tx
+                    .get::<Signed<BackupKeyBinding>>(kind::SINGLETON, BACKUP_KEY)?,
+            };
             let Some(binding) = held else {
                 return Ok(BackupRecipient::Unknown);
             };
@@ -275,6 +286,7 @@ impl Endpoint {
         &self,
         client: &crate::BrokerClient,
         next: VerifyingKey,
+        backup_key: Option<Signed<BackupKeyBinding>>,
     ) -> Result<bool> {
         let replaced = self
             .run(move |ctx| {
@@ -295,6 +307,7 @@ impl Endpoint {
                 let rotation = rtk_identity::RecoveryKeyRotation {
                     principal,
                     new_key: next,
+                    backup_key: backup_key.map(Box::new),
                     old_key: Some(key),
                     rotated_at: facts.next_change_at(ctx.now),
                 };

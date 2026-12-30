@@ -482,6 +482,7 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
             from: "alice@example.org".into(),
             to: "bob@example.org".into(),
             forward_until: None,
+            approval: None,
         })
         .await,
         Outcome::TargetUnavailable,
@@ -500,6 +501,7 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
             from: "alice@example.org".into(),
             to: "bob@elsewhere.org".into(),
             forward_until: None,
+            approval: None,
         })
         .await,
         Outcome::PolicyDenied,
@@ -974,9 +976,13 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
     use rtk_types::{ConfidentialityLabel, HasOutcome};
     let (alice, bob, mut receipts) = member_pair().await;
     let a = alice.runtime.endpoint();
-    a.verify_client_release(release::trust(), release::update(3, a.now(), &[1, 2]), 0)
-        .await
-        .unwrap();
+    a.verify_client_release(
+        release::reviewed(3),
+        release::update(3, a.now(), &[1, 2]),
+        0,
+    )
+    .await
+    .unwrap();
     let checkpoint = a
         .monitoring_inputs()
         .await

@@ -296,6 +296,34 @@ pub struct SecretRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReplacementResult {
+    pub evidence: String,
+    pub live_values: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplacementRequest {
+    #[schemars(with = "Via<SecretHandleId>")]
+    pub handle: SecretHandleId,
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    /// Omit to record only a claim. Supply the original public OAuth client
+    /// identifier to ask the issuing service to revoke this generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SecretRevoked {
+    #[schemars(with = "Via<Generation>")]
+    pub generation: Generation,
+    #[schemars(with = "Via<Seq>")]
+    pub seq: Seq,
+    pub advice: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Committed {
     #[schemars(with = "Via<Generation>")]
     pub generation: Generation,

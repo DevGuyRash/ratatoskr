@@ -152,10 +152,7 @@ impl LabelDecision {
     }
     pub fn render(&self) -> String {
         let mut rendered = self.render_base();
-        if self.label != ConfidentialityLabel::Sealed
-            || self.bound_unavailable_for_label()
-            || self.member_embedded_without_witnesses
-        {
+        if self.label != ConfidentialityLabel::Sealed || self.bound_unavailable_for_label() {
             self.append_device_disclosures(&mut rendered);
         }
         self.append_operator_statements(&mut rendered);
@@ -191,7 +188,15 @@ impl LabelDecision {
             );
         }
         if self.member_embedded_without_witnesses && self.label == ConfidentialityLabel::Sealed {
-            return "sealed. Sequencer: member-embedded. No remote operator. No independent witnesses.".into();
+            let mut text = String::from(
+                "sealed. Sequencer: member-embedded. No remote operator. No independent witnesses.",
+            );
+            for path in &self.open_paths {
+                if path.description != WITNESS_SHORTFALL {
+                    text.push_str(&format!(" {}.", path.description));
+                }
+            }
+            return text;
         }
         let mut rendered = match self.label {
             ConfidentialityLabel::HostConfidential => "The host operator cannot read new content in this space unless it compromises a member's device or a declared plaintext service.".into(),
@@ -243,6 +248,9 @@ pub struct RenderedLabel {
     pub history: String,
     pub exported_objects: String,
 }
+const WITNESS_SHORTFALL: &str =
+    "fewer than k independent witnesses; host confidentiality unavailable";
+
 pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
     let mut paths = vec![];
     let mut add = |path, description: String| paths.push(OpenPath { path, description });
@@ -265,11 +273,27 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
                 format!("host-trusting device {}", member.certificate.device),
             );
         }
+        if let rtk_types::KeyCustody::OperatedBy(party) = &member.certificate.key_custody
+            && input.host_parties.contains(party)
+        {
+            add(
+                Some(DisclosurePath::FraudulentDevice),
+                format!("host holds the key of device {}", member.certificate.device),
+            );
+        }
         if member.admission.enrollment_host_operated {
             add(
                 Some(DisclosurePath::FraudulentDevice),
                 format!(
                     "{} (same party as host)",
+                    enrollment_disclosure(member.certificate.admitted_by)
+                ),
+            );
+        } else if matches!(member.certificate.admitted_by, Admitter::OrgEnrollment(_)) {
+            add(
+                Some(DisclosurePath::FraudulentDevice),
+                format!(
+                    "{} (independence from host unknown)",
                     enrollment_disclosure(member.certificate.admitted_by)
                 ),
             );
@@ -279,7 +303,17 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
         if service.placement.host_operated(&input.host_parties) {
             add(
                 Some(DisclosurePath::HostOperatedPlaintextService),
-                format!("host-operated {}", service.name),
+                if matches!(
+                    service.placement,
+                    crate::inventory::Placement::Service { operator: None, .. }
+                ) {
+                    format!(
+                        "operator unknown, treated as host-operated {}",
+                        service.name
+                    )
+                } else {
+                    format!("host-operated {}", service.name)
+                },
             );
         }
     }
@@ -295,10 +329,15 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
             "policy enables host-readable exports".into(),
         );
     }
-    if !input.release_trust_independent || input.operator.declares_release_signer {
+    if input.operator.declares_release_signer {
         add(
             Some(DisclosurePath::HostServedClient),
             "release trust: same party as host".into(),
+        );
+    } else if !input.release_trust_independent {
+        add(
+            Some(DisclosurePath::HostServedClient),
+            "release trust: independence from host unknown".into(),
         );
     }
     if input.operator.declares_enrollment_service {
@@ -317,10 +356,7 @@ pub fn evaluate(input: &LabelInputs, now: Timestamp) -> LabelDecision {
         add(None, "KT is stale or missing".into());
     }
     if input.kt.independent_witnesses < input.kt.required_witnesses {
-        add(
-            None,
-            "fewer than k independent witnesses; host confidentiality unavailable".into(),
-        );
+        add(None, WITNESS_SHORTFALL.into());
     }
     let mut bounds = input
         .violated_bounds
@@ -368,6 +404,8 @@ fn weakening_devices(input: &LabelInputs) -> BTreeSet<DeviceId> {
         .filter(|member| {
             member.admission.host_satisfiable()
                 || member.admission.enrollment_host_operated
+                || matches!(member.certificate.admitted_by, Admitter::OrgEnrollment(_))
+                || matches!(&member.certificate.key_custody, rtk_types::KeyCustody::OperatedBy(p) if input.host_parties.contains(p))
                 || member.certificate.client_class == ClientClass::HostTrusting
         })
         .map(|member| member.certificate.device)

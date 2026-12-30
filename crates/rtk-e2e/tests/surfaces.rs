@@ -372,6 +372,13 @@ async fn honest_members_go_on_after_a_false_anchor() {
 async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
     // Alice, an agent, administers a team space with Bob, a human, and has just admitted Mallory.
     let mut f = Fixture::with_humans(3, &[1]).await;
+    let config = f.dirs[1].path().join("daemon.toml");
+    let previous = std::fs::read_to_string(&config).unwrap_or_default();
+    std::fs::write(
+        config,
+        format!("propose_after_contradiction = true\n{previous}"),
+    )
+    .unwrap();
     let [alice, bob, mut mallory] = daemons(&mut f).await;
     let (space, broker) = (f.space, f.address.clone());
 
@@ -680,6 +687,21 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
     let status = bob
         .done(&["space", "recovery"], json!({ "space": space }))
         .await;
+    // Bob's deployment prepares a plan at acknowledgment, but only an
+    // explicit confirmation and agreements can create the replacement.
+    let prepared = bob
+        .done(
+            &["space", "recover"],
+            json!({"step":"propose","space":space}),
+        )
+        .await;
+    let guidance = status["contradiction"]["guidance"].as_str().unwrap();
+    assert!(
+        guidance.contains(prepared["proposal"].as_str().unwrap()),
+        "{guidance}"
+    );
+    assert_eq!(prepared["handovers"].as_array().unwrap().len(), 1);
+    assert_eq!(prepared["handovers"][0]["to"], json!(alice.principal));
     assert!(!status["contradiction"]["acknowledged_at"].is_null());
     assert_eq!(
         bob.send(space, "and now?").await["outcome"],
@@ -1194,4 +1216,78 @@ async fn monitoring_compact_tombstones_requires_a_covering_checkpoint() {
     );
     stop(after).await;
     f.close().await;
+}
+
+/// PRD §4.6. Only the other member survives with a record of the newer generation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_checkpoint_survives_a_joint_restore() {
+    let mut f = Fixture::with_humans(2, &[1]).await;
+    for member in f.members.drain(..) {
+        stop(std::sync::Arc::into_inner(member).unwrap()).await;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let mut broker = Broker {
+        directory: home.path().join("broker"),
+        address: f.broker.local_addr(),
+        running: None,
+    };
+    f.broker.shutdown().await;
+    let original = f.dirs[0].path().join("broker");
+    copy(&original, &broker.directory);
+    let saved = f.dirs.pop().unwrap();
+    let working = tempfile::tempdir().unwrap();
+    assert!(
+        std::process::Command::new("cp")
+            .arg("-a")
+            .arg(saved.path().join("."))
+            .arg(working.path())
+            .status()
+            .unwrap()
+            .success()
+    );
+    broker.start().await;
+    let bob = Member::start(working, f.devices[1].clone(), &f.address).await;
+    let alice = Member::start(f.dirs.pop().unwrap(), f.devices[0].clone(), &f.address).await;
+    for word in ["first", "second", "third"] {
+        bob.say(f.space, word).await;
+        alice.hears(f.space, word).await;
+    }
+    let status = bob.daemon.rtk(&["daemon", "status"]).await;
+    let generation = status["device_checkpoint"]["local"]
+        .as_u64()
+        .expect("local generation");
+    team::until(async || {
+        let status = bob.daemon.rtk(&["daemon", "status"]).await;
+        status["device_checkpoint"]["member"]
+            .as_u64()
+            .is_some_and(|g| g >= generation)
+    })
+    .await;
+    drop(bob);
+    broker.stop().await;
+    std::fs::remove_dir_all(&broker.directory).unwrap();
+    copy(&original, &broker.directory);
+    broker.start().await;
+    let restored = resume(saved).await;
+    // The observation may reach the server before or after the device reconnects.
+    restored.cli(&["up", "--broker", &f.address], None).await;
+    team::until(async || {
+        let status = restored.rtk(&["daemon", "status"]).await;
+        let check = &status["device_checkpoint"];
+        check["member"].as_u64().is_some_and(|g| g >= generation)
+            && check["broker"].as_u64().is_some_and(|g| g < generation)
+            && check["regressed"] == true
+    })
+    .await;
+    let recovery = restored
+        .done(&["space", "recovery"], json!({"space": f.space}))
+        .await;
+    assert!(
+        recovery["broker_regressions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|loss| loss["scope"] == "device" && loss["acknowledged_at"].is_null())
+    );
+    broker.stop().await;
 }

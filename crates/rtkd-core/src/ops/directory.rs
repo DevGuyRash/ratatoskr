@@ -88,6 +88,7 @@ pub(super) async fn availability(
     let view = |principal, declared: rtk_sdk::Availability| rtk_api::dto::AvailabilityView {
         principal,
         dormant_capable: declared.dormant_capable,
+        accepts_introductions: declared.accepts_introductions,
         quiet_hours: declared
             .quiet_hours
             .map(|hours| rtk_api::dto::DeclaredQuietHours {
@@ -102,7 +103,11 @@ pub(super) async fn availability(
             let (runtime, _) = subject(&context, input.principal).await?;
             let declared = runtime
                 .endpoint()
-                .declare_availability(input.dormant_capable, input.show_quiet_hours)
+                .declare_availability(
+                    input.dormant_capable,
+                    input.show_quiet_hours,
+                    input.accepts_introductions,
+                )
                 .await
                 .map_err(domain)?;
             if let Ok(client) = runtime.sequencer().await {
@@ -226,7 +231,6 @@ fn card_edit(card: rtk_api::dto::CardEdit) -> Result<rtk_sdk::CardEdit> {
         description: card.description,
         capabilities: card.capabilities,
         accepted_operations: card.accepted_operations,
-        accepts_introductions: card.accepts_introductions,
         wake_tier: card.wake_tier,
         declared_enforcement: card.declared_enforcement,
         declared_reach: card.declared_reach,
@@ -246,7 +250,7 @@ fn card_edit(card: rtk_api::dto::CardEdit) -> Result<rtk_sdk::CardEdit> {
 }
 
 /// Refuse a caller that is an agent of this daemon: the card says what its controller declares.
-async fn require_controller(context: &DispatchContext) -> Result<()> {
+pub(super) async fn require_controller(context: &DispatchContext) -> Result<()> {
     match context.caller {
         Some(caller)
             if context.agents.is_managed().await
@@ -254,7 +258,7 @@ async fn require_controller(context: &DispatchContext) -> Result<()> {
         {
             Err(Error::refused(
                 Outcome::PolicyDenied,
-                "a controller lists its principal",
+                "the principal’s controller is required",
             ))
         }
         _ => Ok(()),
@@ -263,7 +267,7 @@ async fn require_controller(context: &DispatchContext) -> Result<()> {
 
 /// The endpoint of `principal` and its state directory: the caller's own, or for the daemon's
 /// owner an agent this daemon runs.
-async fn subject(
+pub(super) async fn subject(
     context: &DispatchContext,
     principal: Option<rtk_types::PrincipalId>,
 ) -> Result<(Arc<EndpointRuntime>, std::path::PathBuf)> {
@@ -276,5 +280,5 @@ async fn subject(
         .agents
         .runtime_of(principal)
         .await
-        .ok_or_else(|| Error::refused(Outcome::NotFound, "listing principal"))
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "managed principal"))
 }

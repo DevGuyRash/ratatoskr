@@ -580,7 +580,11 @@ pub(crate) fn first_open(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxE
     let holding = crate::verification::hold(ctx, &record)?.is_some();
     let mut after = None;
     loop {
-        let limit = if holding { 64 } else { 1 };
+        let limit = if holding || !record.policy.policy.checkpoint_before.is_empty() {
+            64
+        } else {
+            1
+        };
         let page =
             tx.scan_after::<()>(kind::OUTBOX_OPEN, space.as_bytes(), after.as_deref(), limit)?;
         if page.is_empty() {
@@ -589,7 +593,12 @@ pub(crate) fn first_open(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<OutboxE
         for (key, ()) in page {
             let entry = tx.get::<OutboxEntry>(kind::OUTBOX, &key)?;
             match &entry {
-                Some(open) if holding && unsealed_content(tx, open)? => after = Some(key),
+                Some(open)
+                    if matches!(open.state, EntryState::Queued)
+                        && ((holding && content(tx, open)?) || named_hold(ctx, &record, open)?) =>
+                {
+                    after = Some(key)
+                }
                 _ => return Ok(entry),
             }
         }
@@ -617,6 +626,27 @@ fn content(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
     }
 }
 
+/// §9.1. Match content by its wire kind, or a request by its exact operation.
+/// Maintenance (including the comparison itself) must still pass.
+fn named(tx: &Tx<'_>, record: &SpaceRecord, entry: &OutboxEntry) -> Result<bool> {
+    let names = &record.policy.policy.checkpoint_before;
+    if names.is_empty() || !matches!(entry.kind, EntryKind::Message) {
+        return Ok(false);
+    }
+    let Some(bytes) = body(tx, entry)? else {
+        return Ok(false);
+    };
+    let payload = crate::store::stored_body(&bytes)?.payload;
+    Ok(carries_content(&payload)?
+        && (names.contains(payload.kind().as_str())
+            || matches!(payload, Payload::Request(request) if names.contains(&request.op))))
+}
+
+fn named_hold(ctx: &Ctx<'_>, record: &SpaceRecord, entry: &OutboxEntry) -> Result<bool> {
+    Ok(named(ctx.tx, record, entry)?
+        && crate::verification::waiting_for_peer(ctx, record, entry.id)?)
+}
+
 /// Sealing is not sending: content sealed while `space` was verified, and given to no transport
 /// since, waits as unsealed content does once the verification ran out (§7.7). It leaves the chain,
 /// so that what verifies the space again can go before it.
@@ -624,11 +654,23 @@ fn hold_unsent(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     drop_sealed_excerpt(ctx, space)?;
     pass_hidden(ctx, space)?;
     let record = space::load(ctx.tx, space)?;
-    if crate::verification::hold(ctx, &record)?.is_none() {
+    let holding = crate::verification::hold(ctx, &record)?.is_some();
+    if !holding && record.policy.policy.checkpoint_before.is_empty() {
         return Ok(());
     }
+    let mut first = true;
     for entry in entries(ctx.tx, space)? {
-        if matches!(entry.state, EntryState::Prepared { .. }) && unsent_content(ctx, &entry)? {
+        let mut guarded = false;
+        if named(ctx.tx, &record, &entry)? && crate::transmission::can_recall(ctx, &entry)? {
+            guarded = crate::verification::waiting_for_peer(ctx, &record, entry.id)?;
+            if first && guarded {
+                crate::verification::start_exchange(ctx, &record, entry.id)?;
+            }
+            first = false;
+        }
+        if matches!(entry.state, EntryState::Prepared { .. })
+            && (guarded || (holding && unsent_content(ctx, &entry)?))
+        {
             // This queues every later one again.
             return queue_again(ctx, entry);
         }
@@ -2069,7 +2111,9 @@ fn prepare_in_order(
         return Ok(false);
     }
     // Content waits for a comparison where the space requires a recent one (§7.7).
-    if crate::verification::hold(ctx, record)?.is_some() && unsealed_content(ctx.tx, &entry)? {
+    if named_hold(ctx, record, &entry)?
+        || (crate::verification::hold(ctx, record)?.is_some() && unsealed_content(ctx.tx, &entry)?)
+    {
         return Ok(false);
     }
     // Content queued before a growth is sealed only for a membership this device accepted
@@ -2103,6 +2147,13 @@ fn prepare_in_order(
     if let Payload::Control(rtk_proto::ControlPayload::Domain { name, body: bytes }) =
         &mut body.payload
     {
+        if name == crate::verification::CONTROL
+            && !crate::verification::can_seal(ctx, record, bytes)?
+        {
+            entry.state = EntryState::Failed(Outcome::NotAdmitted);
+            store(ctx.tx, &entry)?;
+            return Ok(true);
+        }
         match verdict(crate::gateway_inventory::prepare(
             ctx,
             record,
@@ -3443,10 +3494,10 @@ fn status(ctx: &Ctx<'_>, id: OutboxId) -> Result<OutboxStatus> {
     }
     // The entry stands whatever became of the space's record.
     if let Ok(record) = space::load(ctx.tx, entry.space)
-        && let Some(outcome) = crate::verification::hold(ctx, &record)?
+        && (crate::verification::hold(ctx, &record)?.is_some() || named_hold(ctx, &record, &entry)?)
         && unsent_content(ctx, &entry)?
     {
-        return Ok(OutboxStatus::Held(outcome));
+        return Ok(OutboxStatus::Held(Outcome::VerificationStale));
     }
     if crate::transparent::unpublished(ctx, entry.space)?
         .iter()

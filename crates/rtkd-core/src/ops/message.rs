@@ -640,7 +640,7 @@ pub(super) async fn dispatch(
         (OperationId::Checkpoint, Request::Checkpoint(input)) => {
             let checkpoint = endpoint
                 .endpoint()
-                .chain_checkpoint(input.space)
+                .request_checkpoint(input.space)
                 .await
                 .map_err(domain)?;
             crate::api::completed(
@@ -652,15 +652,14 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::Burn, Request::Burn(input)) => {
-            if let Err(denied) = context.require_secret_owner().await
-                && endpoint
-                    .endpoint()
-                    .secret_ended_by_burning(input.message)
-                    .await
-                    .map_err(domain)?
-                    .is_some()
-            {
-                return Err(denied);
+            let ends_secret = endpoint
+                .endpoint()
+                .secret_ended_by_burning(input.message)
+                .await
+                .map_err(domain)?
+                .is_some();
+            if ends_secret {
+                context.require_secret_owner().await?;
             }
             if let Some(answer) = super::reports::before_burn(
                 operation,
@@ -691,9 +690,10 @@ pub(super) async fn dispatch(
                         operation,
                         Outcome::DurablyQueued,
                         None,
-                        Some(
-                            "The message is burned. The daemon is still confirming the end of its secret.",
-                        ),
+                        Some(&format!(
+                            "The message is burned. The daemon is still confirming the end of its secret. {}",
+                            super::secret::END_ADVICE
+                        )),
                     );
                 }
             };
@@ -715,7 +715,8 @@ pub(super) async fn dispatch(
                     Outcome::DurablyQueued,
                     None,
                     Some(&format!(
-                        "The message is burned, and the secret it gave is over on this device. {}\n{}",
+                        "The message is burned, and the secret it gave is over on this device. {} {}\n{}",
+                        super::secret::END_ADVICE,
                         crate::secret_ends::unconfirmed(&gift),
                         disclosures
                             .as_ref()
@@ -727,6 +728,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::BurnResult {
+                    advice: ends_secret.then(|| super::secret::END_ADVICE.into()),
                     disclosures,
                     generation: accepted.statement.generation,
                     seq: accepted.statement.seq,

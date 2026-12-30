@@ -182,6 +182,57 @@ impl Custodian {
         .await
     }
 
+    /// PRD §7.11 R-IND′. A creator's report is provisional. Only the
+    /// settlement endpoint bound at issuance can confirm revocation.
+    pub(crate) async fn retire_replaced(
+        &self,
+        principal: PrincipalId,
+        handle: rtk_types::SecretHandleId,
+        generation: rtk_types::Generation,
+        client_id: Option<&str>,
+    ) -> Result<()> {
+        use rtk_secrets::registry::DeathEvidence;
+        let version = crate::ingest::version_id(handle, generation);
+        let Some(client_id) = client_id else {
+            return self
+                .transact(|txn, _| {
+                    let registry = txn.registry_mut();
+                    if !registry.replaced(version, handle, principal) {
+                        return Err(Error::policy("not a replaced credential"));
+                    }
+                    registry.record_death(version, DeathEvidence::ClaimedRevoked, self.now())?;
+                    Ok(())
+                })
+                .await;
+        };
+        let (key, url) = self
+            .read(|state, _| {
+                if !state.registry.replaced(version, handle, principal) {
+                    return Err(Error::policy("not a replaced credential"));
+                }
+                state
+                    .attempts
+                    .iter()
+                    .find_map(|(key, binding)| {
+                        if binding.caller != principal
+                            || binding.handle != handle
+                            || binding.issued_versions.first() != Some(&version)
+                            || binding.settlement_client
+                                != Some(rtk_crypto::sha256(client_id.as_bytes()))
+                        {
+                            return None;
+                        }
+                        Some((ExtKey(*key), binding.settlement_url.clone()?))
+                    })
+                    .ok_or_else(|| Error::from(Outcome::CapabilityAbsent))
+            })
+            .await?;
+        match self.close_exchange(principal, key, &url, client_id).await? {
+            ExchangeEnd::Revoked => Ok(()),
+            _ => Err(Error::from(Outcome::TargetUnavailable)),
+        }
+    }
+
     /// Have the issuer close `ext_key` at `settlement_url` (docs/operations.md, "When an exchange
     /// ends without an answer"). Only an exchange of `principal` that is not running here and
     /// that either has no known outcome or belongs to a terminated handle can be closed.
@@ -218,7 +269,9 @@ impl Custodian {
                     AttemptStage::Calling | AttemptStage::OutcomeUnknown => Some(Closure::Unknown),
                     AttemptStage::ExchangeRevoked => Some(Closure::Revoked),
                     AttemptStage::Done { .. } | AttemptStage::ExchangeRetired
-                        if state.registry.slot_terminated(binding.handle)
+                        if binding.issued_versions.first().is_some_and(|v| {
+                            state.registry.replaced(*v, binding.handle, principal)
+                        }) || state.registry.slot_terminated(binding.handle)
                             || state
                                 .handles
                                 .get(&binding.handle)
@@ -292,6 +345,16 @@ impl Custodian {
             self.transact(|txn, _| {
                 if let Some(binding) = txn.attempt_mut(&ext_key.0) {
                     binding.stage = AttemptStage::ExchangeRevoked;
+                    let versions = binding.issued_versions.clone();
+                    for version in versions {
+                        txn.registry_mut().record_death(
+                            version,
+                            rtk_secrets::registry::DeathEvidence::IssuerConfirmed {
+                                authenticated: true,
+                            },
+                            self.now(),
+                        )?;
+                    }
                 }
                 Ok(())
             })

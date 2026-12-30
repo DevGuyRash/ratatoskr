@@ -113,6 +113,8 @@ pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::
 
 pub(crate) struct Inner {
     pub native_calls: Arc<std::sync::atomic::AtomicUsize>,
+    // Never inherit another frontend's approval by opening its device database.
+    pub ceremony_client: std::sync::atomic::AtomicBool,
     pub consent_trace: std::sync::OnceLock<Arc<rtk_env::MemorySink>>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub db: Db,
@@ -406,6 +408,22 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
         "register",
+        "reporting.franking",
+        "template.team",
+        "consent.manifest",
+        "consent.bridge-opt-in",
+        "webhook.ping",
+        "secret.s1",
+        #[cfg(feature = "secret-driver")]
+        "secret.s2.bound",
+        #[cfg(feature = "secret-driver")]
+        "secret.s2.contained",
+        #[cfg(feature = "secret-driver")]
+        "secret.budget.partitioned",
+        #[cfg(feature = "secret-driver")]
+        "secret.budget.sequenced",
+        #[cfg(feature = "gateway")]
+        "reach.r1",
         "link.l0",
         "link.l1",
         "link.l2",
@@ -414,6 +432,15 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
     ] {
         if let Some(def) = rtk_types::capabilities::lookup(extra)
             && !def.is_withdrawn()
+        {
+            ids.insert(def.capability_id());
+        }
+    }
+    #[cfg(feature = "secret-driver")]
+    for def in rtk_types::capabilities::all() {
+        if let Some(adapter) = def.id().strip_prefix("secret.adapter.")
+            && !def.is_withdrawn()
+            && rtk_custodian::adapter::built(adapter).is_some()
         {
             ids.insert(def.capability_id());
         }
@@ -750,6 +777,7 @@ impl Endpoint {
             v_quorum: None,
             inner: Arc::new(Inner {
                 native_calls: Default::default(),
+                ceremony_client: Default::default(),
                 consent_trace: Default::default(),
                 trace: Default::default(),
                 db,
@@ -1181,9 +1209,11 @@ impl Endpoint {
                     .saturating_sub(max_age.as_millis()),
             ));
             marks.kt_witnesses = head.counted() as u64;
+            marks.observed = head.observations().to_vec();
             facts::put_marks(ctx.tx, &marks)?;
             crate::verification::keep_verified(ctx.tx, &log, &checkpoint)?;
             crate::verification::witnessed(ctx.tx, marks.kt_witnesses)?;
+            crate::transparency::checkpoint_received(ctx)?;
             crate::verification::judge_waiting(ctx)?;
             crate::receive::retry_waiting(ctx)?;
             Ok(Ok(()))

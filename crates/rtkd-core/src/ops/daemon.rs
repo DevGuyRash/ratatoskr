@@ -385,6 +385,22 @@ async fn status(operation: OperationId, context: &DispatchContext) -> Result<Val
     crate::api::completed(
         operation,
         rtk_api::dto::DaemonStatus {
+            device_checkpoint: match &context.endpoint {
+                Some(runtime) => {
+                    let (local, broker, member, regressed) = runtime
+                        .endpoint()
+                        .device_checkpoint()
+                        .await
+                        .map_err(domain)?;
+                    Some(rtk_api::dto::DeviceCheckpoint {
+                        local,
+                        broker,
+                        member,
+                        regressed,
+                    })
+                }
+                None => None,
+            },
             mirror_waits: {
                 #[cfg(feature = "notify")]
                 if context.state_dir.join("bridge-role/bridge.db").is_file() {

@@ -531,6 +531,8 @@ fn default_webhooks_allowed() -> bool {
 #[allow(dead_code)]
 #[schemars(rename = "TemplatePolicy")]
 struct TemplatePolicySchema {
+    #[schemars(default)]
+    pub checkpoint_before: std::collections::BTreeSet<String>,
     pub notify_allowed: bool,
     #[schemars(default = "default_webhooks_allowed")]
     pub webhooks_allowed: bool,
@@ -812,7 +814,8 @@ impl WireSchema for rtk_labels::evidence::EvidenceKind {
 serde_enums!(rtk_labels::evidence::RunOutcome;
     rtk_labels::evidence::RunOutcome::Passed,
     rtk_labels::evidence::RunOutcome::Failed,
-    rtk_labels::evidence::RunOutcome::Skipped);
+    rtk_labels::evidence::RunOutcome::Skipped,
+    rtk_labels::evidence::RunOutcome::NotApplicable);
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]

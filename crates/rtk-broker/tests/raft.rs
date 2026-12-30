@@ -20,6 +20,7 @@ use tokio::net::{TcpListener, TcpStream};
 const TTL: u64 = 9_000;
 
 on_both! {
+    enrollment_crosses_cluster_nodes => enrollment;
     a_minority_holder_stops_and_a_majority_takes_over => cluster;
     a_cluster_member_is_answered_beside_all_its_other_requests => room_for_the_cluster;
 }
@@ -130,7 +131,98 @@ async fn create_when_led(client: &mut Client, create: &SpaceCreate, expect: &str
     }
 }
 
-async fn cluster(env: Env) {
+/// A device has only HTTPS to one broker. Only another broker has the
+/// operator's authenticated session. Both nodes serve the same log.
+async fn enrollment(env: Env) {
+    use rtk_broker::wire::{EnrollmentAnswer, EnrollmentExchange, EnrollmentPage, EnrollmentPost};
+
+    let owner = env.org.identity();
+    let (brokers, _, first_gate, second_gate) = start_cluster(&env).await;
+    let mut client = Client::connect(brokers[0].addr, &env.ca, &owner).await;
+    // Bootstrap files are applied before the broker reports ready, when Raft
+    // can still fence writes. Publish through the live authority session instead.
+    use rtk_broker::wire::{KtPublication, KtPublish, KtPublished};
+    let publish = KtPublish {
+        publication: env.org.sign_kt(KtPublication {
+            org: env.org.id,
+            entry: kt_entry_of(owner.principal, &owner.credential, &[&owner.certificate]),
+            previous: None,
+            journal: 0,
+            issued_at: now(),
+        }),
+    };
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        match open_or_refusal::<KtPublished>(&client.call(&publish).await) {
+            Ok(_) => break,
+            Err(outcome) => assert_eq!(outcome, Outcome::Fenced),
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Raft establishes a majority"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let device = Https::new(brokers[1].addr, &env.ca);
+    let body = rtk_codec::to_vec(&EnrollmentPost {
+        org: env.org.id,
+        body: b"claim".to_vec(),
+    })
+    .unwrap();
+    let post = device.request("POST", "/v1/enrollment/request", body, &[]);
+    let authority = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let mut handed = None;
+        let exchange = |answers| EnrollmentExchange {
+            access: env.org.authority_access(owner.principal, now()),
+            answers,
+        };
+        loop {
+            let page = client
+                .call(&exchange(vec![]))
+                .await
+                .open::<EnrollmentPage>()
+                .unwrap();
+            if let Some(request) = page.requests.first() {
+                assert_eq!(request.body, b"claim");
+                // Lose the first poll response and wait for the same request again.
+                if handed.is_none() {
+                    handed = Some((request.broker, request.id));
+                    continue;
+                }
+                assert_eq!(handed, Some((request.broker, request.id)));
+                let answer = EnrollmentAnswer {
+                    broker: request.broker,
+                    id: request.id,
+                    body: b"decision".to_vec(),
+                };
+                let next = client
+                    .call(&exchange(vec![answer]))
+                    .await
+                    .open::<EnrollmentPage>()
+                    .unwrap();
+                assert!(next.requests.is_empty());
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the authority never saw the claim"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let (reply, ()) = tokio::join!(post, authority);
+    assert_eq!(reply.status, 200);
+    assert_eq!(&reply.body[..], b"decision");
+    client.close().await;
+    for broker in brokers {
+        broker.stop().await;
+    }
+    first_gate.stop().await;
+    second_gate.stop().await;
+}
+
+async fn start_cluster(env: &Env) -> (Vec<Process>, Vec<std::path::PathBuf>, Gate, Gate) {
     let ca = PeerCa::new();
     let mut sites = Vec::new();
     for i in 0..3 {
@@ -184,14 +276,19 @@ async fn cluster(env: Env) {
                 "[[federation.peers]]\nkey = \"{}\"\nname = \"{}\"\naddress = \"{address}\"\nca = \"peer-ca.pem\"\norgs = []\n",
                 data_encoding::HEXLOWER.encode(&site.3.to_bytes()), site.2));
         }
-        configs.push(write_config(&env, &sites[own].1, &extra));
+        configs.push(write_config(env, &sites[own].1, &extra));
     }
-    let mut brokers = futures::future::join_all(
+    let brokers = futures::future::join_all(
         configs
             .iter()
             .map(|config| Process::spawn(config, None, false)),
     )
     .await;
+    (brokers, configs, first_gate, second_gate)
+}
+
+async fn cluster(env: Env) {
+    let (mut brokers, configs, first_gate, second_gate) = start_cluster(&env).await;
     let owner = env.org.identity();
     let successor = env.org.device_of(owner.principal);
     let mut first = Client::connect(brokers[0].addr, &env.ca, &owner).await;
@@ -398,6 +495,7 @@ async fn room_for_the_cluster(env: Env) {
             space,
             session: SessionId::from_bytes([7; 16]),
             origin: Box::new(Origin {
+                forwarders: Vec::new(),
                 certificate: bob.certificate.clone(),
                 credential: bob.credential.clone(),
                 probationary: false,

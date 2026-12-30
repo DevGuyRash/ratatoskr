@@ -3194,6 +3194,184 @@
     }
   },
   {
+    "name": "handle_successor",
+    "description": "Sign or verify a cross-organization statement, or publish its authorized forward. No roles or memberships transfer.",
+    "inputSchema": {
+      "$defs": {
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "SuccessorAction": {
+          "description": "§25 F4. Sign at either endpoint, verify the two signatures, or publish at the old issuer.",
+          "enum": [
+            "sign",
+            "verify",
+            "publish"
+          ],
+          "type": "string"
+        },
+        "SuccessorRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/SuccessorAction"
+            },
+            "expiry": {
+              "$ref": "#/$defs/Timestamp"
+            },
+            "forward_until": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "from": {
+              "type": "string"
+            },
+            "from_principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "proof": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "to": {
+              "type": "string"
+            },
+            "to_principal": {
+              "$ref": "#/$defs/PrincipalId"
+            }
+          },
+          "required": [
+            "action",
+            "from",
+            "from_principal",
+            "to",
+            "to_principal",
+            "expiry"
+          ],
+          "type": "object"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handle.successor/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/SuccessorAction"
+        },
+        "expiry": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "forward_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from": {
+          "type": "string"
+        },
+        "from_principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "proof": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "to": {
+          "type": "string"
+        },
+        "to_principal": {
+          "$ref": "#/$defs/PrincipalId"
+        }
+      },
+      "required": [
+        "action",
+        "from",
+        "from_principal",
+        "to",
+        "to_principal",
+        "expiry"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "handle_reserve",
+    "description": "Reserve an unissued name and its confusable spellings in this organization without publishing it.",
+    "inputSchema": {
+      "$defs": {
+        "HandleRequest": {
+          "additionalProperties": false,
+          "description": "Exact handle lookup only.",
+          "properties": {
+            "handle": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "handle"
+          ],
+          "type": "object"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handle.reserve/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Exact handle lookup only.",
+      "properties": {
+        "handle": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "handle"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "handle_issue",
     "description": "Ask the org authority to issue a handle under controller policy and non-reuse rules.",
     "inputSchema": {
@@ -3241,13 +3419,24 @@
     }
   },
   {
-    "name": "handle_rename",
-    "description": "Rename within the same org with optional bounded forwarding and permanent retirement.",
+    "name": "handle_approve",
+    "description": "Sign an exact rename and optional forwarding deadline for the organization operator.",
     "inputSchema": {
       "$defs": {
         "HandleRenameRequest": {
           "additionalProperties": false,
           "properties": {
+            "approval": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Controller approval of this exact rename, including the deadline."
+            },
             "forward_until": {
               "anyOf": [
                 {
@@ -3279,6 +3468,123 @@
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
         },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
+        "Timestamp": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.handle.approve/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Controller approval of this exact rename, including the deadline."
+        },
+        "forward_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "from": {
+          "type": "string"
+        },
+        "principal": {
+          "$ref": "#/$defs/PrincipalId"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "principal",
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "handle_rename",
+    "description": "Rename within the same org with optional bounded forwarding and permanent retirement.",
+    "inputSchema": {
+      "$defs": {
+        "HandleRenameRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "approval": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rce"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Controller approval of this exact rename, including the deadline."
+            },
+            "forward_until": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "from": {
+              "type": "string"
+            },
+            "principal": {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "principal",
+            "from",
+            "to"
+          ],
+          "type": "object"
+        },
+        "PrincipalId": {
+          "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        },
+        "Rce": {
+          "contentEncoding": "base64",
+          "description": "Padded RFC 4648 base64 of a canonical RCE protocol artifact; the operation determines its type. rtk-codec rejects noncanonical bytes. Signature and authority checks remain mandatory.",
+          "maxLength": 5592408,
+          "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
+          "type": "string"
+        },
         "Timestamp": {
           "format": "uint64",
           "maximum": 18446744073709551615,
@@ -3290,6 +3596,17 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
       "properties": {
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Rce"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Controller approval of this exact rename, including the deadline."
+        },
         "forward_until": {
           "anyOf": [
             {
@@ -4144,6 +4461,14 @@
             "approvals_on_e3": {
               "type": "boolean"
             },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
             "community_reporting": {
               "default": false,
               "type": "boolean"
@@ -4907,6 +5232,14 @@
             },
             "approvals_on_e3": {
               "type": "boolean"
+            },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
             },
             "community_reporting": {
               "default": false,
@@ -5994,6 +6327,14 @@
             },
             "approvals_on_e3": {
               "type": "boolean"
+            },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
             },
             "community_reporting": {
               "default": false,
@@ -7227,6 +7568,14 @@
             "approvals_on_e3": {
               "type": "boolean"
             },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            },
             "community_reporting": {
               "default": false,
               "type": "boolean"
@@ -8209,6 +8558,240 @@
     },
     "annotations": {
       "readOnlyHint": true
+    }
+  },
+  {
+    "name": "backup_manage",
+    "description": "List supplied files in order and the authority copy, change protection or remove the authority copy. Use private transfers for all factors.",
+    "inputSchema": {
+      "$defs": {
+        "BackupManageRequest": {
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "const": "list",
+                  "type": "string"
+                },
+                "at_authority": {
+                  "type": "boolean"
+                },
+                "files": {
+                  "items": {
+                    "$ref": "#/$defs/TransferId"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "action",
+                "files",
+                "at_authority"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "const": "change",
+                  "type": "string"
+                },
+                "backup": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Omit for the authority copy. Supply every current factor by private transfer."
+                },
+                "new_passphrase": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "new_prf": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "passphrase": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "prf": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/TransferId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "action"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "const": "remove",
+                  "type": "string"
+                },
+                "passphrase": {
+                  "$ref": "#/$defs/TransferId"
+                }
+              },
+              "required": [
+                "action",
+                "passphrase"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "TransferId": {
+          "description": "Caller-owned staging transfer, distinct from a message request's idempotency key.",
+          "pattern": "^[0-9a-f]{32}$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.backup.manage/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "list",
+              "type": "string"
+            },
+            "at_authority": {
+              "type": "boolean"
+            },
+            "files": {
+              "items": {
+                "$ref": "#/$defs/TransferId"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "action",
+            "files",
+            "at_authority"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "change",
+              "type": "string"
+            },
+            "backup": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Omit for the authority copy. Supply every current factor by private transfer."
+            },
+            "new_passphrase": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "new_prf": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "passphrase": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "prf": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TransferId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "remove",
+              "type": "string"
+            },
+            "passphrase": {
+              "$ref": "#/$defs/TransferId"
+            }
+          },
+          "required": [
+            "action",
+            "passphrase"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false
     }
   },
   {
@@ -15934,6 +16517,27 @@
             "relay-sealed"
           ]
         },
+        "BurnChoice": {
+          "additionalProperties": false,
+          "description": "When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.",
+          "properties": {
+            "hide_until_floor": {
+              "default": false,
+              "description": "Accept a trigger that may fire before the space's retention floor: the message is then\nhidden from every view at once and deleted at the floor. Without this such a send is\nrefused.",
+              "type": "boolean"
+            },
+            "triggers": {
+              "items": {
+                "$ref": "#/$defs/BurnTrigger"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "triggers"
+          ],
+          "type": "object"
+        },
         "BurnTrigger": {
           "oneOf": [
             {
@@ -17415,6 +18019,20 @@
           "oneOf": [
             {
               "additionalProperties": false,
+              "description": "Keep the previous partitioned allocation and debit all prior spending.",
+              "properties": {
+                "mode": {
+                  "const": "carry",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "mode": {
                   "const": "none",
@@ -17956,7 +18574,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh unless the policy carries a partitioned budget. An imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
             },
             "source": {
               "$ref": "#/$defs/SecretInputSource"
@@ -18262,6 +18880,14 @@
             },
             "approvals_on_e3": {
               "type": "boolean"
+            },
+            "checkpoint_before": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
             },
             "community_reporting": {
               "default": false,
@@ -22735,6 +23361,20 @@
           "oneOf": [
             {
               "additionalProperties": false,
+              "description": "Keep the previous partitioned allocation and debit all prior spending.",
+              "properties": {
+                "mode": {
+                  "const": "carry",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "mode": {
                   "const": "none",
@@ -25180,6 +25820,20 @@
           "oneOf": [
             {
               "additionalProperties": false,
+              "description": "Keep the previous partitioned allocation and debit all prior spending.",
+              "properties": {
+                "mode": {
+                  "const": "carry",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "properties": {
                 "mode": {
                   "const": "none",
@@ -25721,7 +26375,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+              "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh unless the policy carries a partitioned budget. An imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
             },
             "source": {
               "$ref": "#/$defs/SecretInputSource"
@@ -25893,7 +26547,7 @@
               "type": "null"
             }
           ],
-          "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh; an imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
+          "description": "Rotate this handle (§7.11 \"rotate\"): the new value takes the same handle ID under the\nnext policy generation, and custodians use the newest generation they hold. Use counts\nstart afresh unless the policy carries a partitioned budget. An imported value keeps the lineage and its spent bits, a generated one\nstarts an independent lineage."
         },
         "source": {
           "$ref": "#/$defs/SecretInputSource"
@@ -26414,6 +27068,20 @@
         },
         "SecretBudgetInput": {
           "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "Keep the previous partitioned allocation and debit all prior spending.",
+              "properties": {
+                "mode": {
+                  "const": "carry",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "mode"
+              ],
+              "type": "object"
+            },
             {
               "additionalProperties": false,
               "properties": {
@@ -27143,6 +27811,73 @@
       "required": [
         "handle",
         "statement"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "secret_retire",
+    "description": "Record a claim about a replaced generation, or supply its public client ID to revoke it at the issuer.",
+    "inputSchema": {
+      "$defs": {
+        "Generation": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ReplacementRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "client_id": {
+              "description": "Omit to record only a claim. Supply the original public OAuth client\nidentifier to ask the issuing service to revoke this generation.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "generation": {
+              "$ref": "#/$defs/Generation"
+            },
+            "handle": {
+              "$ref": "#/$defs/SecretHandleId"
+            }
+          },
+          "required": [
+            "handle",
+            "generation"
+          ],
+          "type": "object"
+        },
+        "SecretHandleId": {
+          "pattern": "^secret:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.secret.retire/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "client_id": {
+          "description": "Omit to record only a claim. Supply the original public OAuth client\nidentifier to ask the issuing service to revoke this generation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generation": {
+          "$ref": "#/$defs/Generation"
+        },
+        "handle": {
+          "$ref": "#/$defs/SecretHandleId"
+        }
+      },
+      "required": [
+        "handle",
+        "generation"
       ],
       "type": "object"
     },
@@ -31797,6 +32532,20 @@
           "oneOf": [
             {
               "additionalProperties": false,
+              "description": "Start organization sign-in for a human. Carry the signed handover to their native client.",
+              "properties": {
+                "step": {
+                  "const": "org-sign-in",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
               "description": "Prove a fresh device key and show a short code for a human approver.",
               "properties": {
                 "step": {
@@ -32403,6 +33152,28 @@
                 "principal",
                 "recipient",
                 "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Acknowledge a verified re-issue locally (§20.1). The event is its objection ID.",
+              "properties": {
+                "event": {
+                  "$ref": "#/$defs/ProposalId"
+                },
+                "principal": {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                "step": {
+                  "const": "acknowledge-reissue",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "principal",
+                "event"
               ],
               "type": "object"
             }
@@ -33094,6 +33865,85 @@
           ]
         }
       },
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "org_root_members",
+    "description": "List members on the daemon that runs this organization. Only the operator can do this.",
+    "inputSchema": {
+      "$defs": {
+        "PageRequest": {
+          "additionalProperties": false,
+          "properties": {
+            "cursor": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "space": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SpaceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "limit"
+          ],
+          "type": "object"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.org-root.members/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "format": "uint32",
+          "maximum": 256,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "space": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SpaceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "limit"
+      ],
       "type": "object"
     },
     "annotations": {
@@ -35350,13 +36200,6 @@
                 "null"
               ]
             },
-            "accepts_introductions": {
-              "description": "Declared policy, never a live state; availability changes at most once an hour.",
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
             "capabilities": {
               "items": {
                 "$ref": "#/$defs/CapabilityId"
@@ -35641,13 +36484,6 @@
               },
               "type": [
                 "array",
-                "null"
-              ]
-            },
-            "accepts_introductions": {
-              "description": "Declared policy, never a live state; availability changes at most once an hour.",
-              "type": [
-                "boolean",
                 "null"
               ]
             },
@@ -35944,13 +36780,20 @@
   },
   {
     "name": "availability_declare",
-    "description": "Declare dormant capability, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.",
+    "description": "Declare dormant capability, optional introduction preference, and the quiet hours set for wakes if asked to show them, to the members of shared spaces, where observation consent lets them see it; changes at most once an hour.",
     "inputSchema": {
       "$defs": {
         "AvailabilityRequest": {
           "additionalProperties": false,
           "description": "Declare what only members of shared spaces see. The whole declaration is replaced.",
           "properties": {
+            "accepts_introductions": {
+              "description": "Omit to withhold the introduction preference from members too.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "dormant_capable": {
               "description": "The principal can be started for a wake: a static capability, never a live state.",
               "type": "boolean"
@@ -35987,6 +36830,13 @@
       "additionalProperties": false,
       "description": "Declare what only members of shared spaces see. The whole declaration is replaced.",
       "properties": {
+        "accepts_introductions": {
+          "description": "Omit to withhold the introduction preference from members too.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "dormant_capable": {
           "description": "The principal can be started for a wake: a static capability, never a live state.",
           "type": "boolean"

@@ -4165,6 +4165,44 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
         Outcome::NotAdmitted,
     );
     assert!(owner.identity_certificate(next.device()).await.is_err());
+    let detail = api::completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Device(lost_device),
+            diagram: false,
+        })
+        .await,
+    )
+    .detail
+    .unwrap();
+    let id = serde_json::from_value(detail["revocation"].clone()).unwrap();
+    let exposure = a
+        .call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Revocation(id),
+            diagram: false,
+        })
+        .await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(result),
+        ..
+    } = exposure.reply
+    else {
+        panic!("the surviving endpoint can establish only local exposure");
+    };
+    let trace = result.revocation.unwrap();
+    assert!(
+        trace.readable_epochs.is_empty(),
+        "the lost device never joined the survivor's space"
+    );
+    assert!(
+        trace
+            .stops_at_expiry
+            .iter()
+            .any(|line| line.contains("one hour"))
+    );
+
+    // The linked device's maintenance learns the removal from the principal's journal before it
+    // publishes: the removed device never comes back.
     rtkd_core::identity::maintain(&d_runtime).await.unwrap();
     assert!(!listed().await);
     assert!(
@@ -4621,7 +4659,19 @@ impl Clocked {
     }
 }
 
+#[test]
+fn members_wait_for_the_expelled_members_journal_after_restore() {
+    reissue(Reissue::Roster);
+}
+
+#[test]
+fn members_wait_for_an_unmet_member_until_expelled() {
+    reissue(Reissue::Unmet);
+}
+
 enum Reissue {
+    Roster,
+    Unmet,
     Expelled,
     DuringCeremony,
     Ended,
@@ -4720,6 +4770,9 @@ async fn run_reissue(case: Reissue) {
     .decode()
     .unwrap();
     let previous = grant.ticket.principal.unwrap();
+    if matches!(case, Reissue::Unmet) {
+        daemon.backup();
+    }
     let (old_dir, old) = daemon.device(93).await;
     let approval = api::completed(
         a.call::<ops::Enroll>(&enroll_with(&old, &grant, &native, 101).await)
@@ -4731,6 +4784,44 @@ async fn run_reissue(case: Reissue) {
     .unwrap();
     old.install_link(approval).await.unwrap();
     drop((old, old_dir));
+    if matches!(case, Reissue::Roster | Reissue::Unmet) {
+        let known = matches!(case, Reissue::Roster);
+        let page = PageRequest::default();
+        let endpoint = daemon.runtime.endpoint();
+        assert_eq!(
+            api::completed(a.call::<ops::OrgRootMembers>(&page).await)
+                .items
+                .len(),
+            2
+        );
+        endpoint.open_expulsion(previous).await.unwrap();
+        reported(
+            a.call::<ops::OrgRootMembers>(&page).await,
+            Outcome::PolicyInputStale,
+        );
+        endpoint.close_expulsion(previous).await.unwrap();
+        if known {
+            daemon.backup();
+            expel(&daemon, &a, previous).await;
+        }
+        let (daemon, a, unknown) = daemon.restore(a).await;
+        assert_eq!(unknown, usize::from(!known));
+        reported(
+            a.call::<ops::OrgRootMembers>(&page).await,
+            Outcome::PolicyInputStale,
+        );
+        if !known {
+            expel(&daemon, &a, previous).await;
+        }
+        maintain_clocked(&daemon).await;
+        let members = api::completed(a.call::<ops::OrgRootMembers>(&page).await);
+        assert_eq!(members.items.len(), 1);
+        assert_eq!(members.items[0].principal, daemon.runtime.principal());
+        a.close().await;
+        drop(daemon.runtime);
+        daemon.broker.shutdown().await;
+        return;
+    }
 
     // The authority's re-identification procedure re-issues it: the new principal's ticket
     // redeems only once the re-issuance stood unvetoed through its window.
@@ -4783,6 +4874,63 @@ async fn run_reissue(case: Reissue) {
     };
     let reissued = api::completed(a.call::<ops::Enroll>(&request).await);
     let proposal = reissued.proposal.unwrap();
+    if matches!(case, Reissue::Open) {
+        daemon.declare_separated().await;
+        let ack: EnrollRequest = serde_json::from_value(serde_json::json!({
+            "new_device": false, "display_name": "untrusted caller text",
+            "link": {"step": "acknowledge-reissue", "principal": previous, "event": proposal}
+        }))
+        .unwrap();
+        let decision = proposed(a.call::<ops::Enroll>(&ack).await, Outcome::CeremonyRequired);
+        assert_ne!(decision, proposal);
+        let endpoint = daemon.runtime.endpoint();
+        let rendered = endpoint.proposal(decision).await.unwrap();
+        assert_eq!(
+            rendered.proposal.class,
+            rtk_proto::CeremonyClass::AcknowledgeReissue
+        );
+        assert!(
+            rendered
+                .text
+                .contains("There is no cryptographic continuity.")
+        );
+        assert!(rendered.text.contains(&previous.to_string()));
+        assert!(!rendered.text.contains("untrusted caller text"));
+
+        let signed = confirmation(&a, endpoint, &daemon.device, decision).await;
+        let mut shell = signed.decode().unwrap().statement;
+        shell.channel = rtk_proto::CeremonyChannel::SharedShell;
+        reported(
+            a.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(
+                    Rce::new(&Signed::sign(shell, &daemon.device).unwrap()).unwrap(),
+                ),
+                proposal: decision,
+            })
+            .await,
+            Outcome::SeparationRequired,
+        );
+        assert_eq!(
+            proposed(a.call::<ops::Enroll>(&ack).await, Outcome::CeremonyRequired),
+            decision
+        );
+        in_force(
+            a.call::<ops::Confirm>(&ConfirmRequest {
+                secret_grants: vec![],
+                confirmation: Some(signed),
+                proposal: decision,
+            })
+            .await,
+        );
+        assert!(endpoint.proposal(decision).await.is_err());
+        let seen = api::completed(a.call::<ops::Enroll>(&ack).await);
+        assert!(seen.note.unwrap().contains("acknowledged"));
+        assert!(matches!(
+            endpoint.identity_events(previous).await.unwrap().recoveries[0].state,
+            rtk_identity::RecoveryState::WindowOpen { .. }
+        ));
+    }
     let grant = reissued.ticket.unwrap().decode().unwrap();
     let principal = grant.ticket.principal.unwrap();
     let (reserved_for, signed) = daemon
@@ -5080,6 +5228,11 @@ async fn run_reissue(case: Reissue) {
         "reissued — no continuity"
     );
     assert_eq!(approval.credential.statement.home_nonce, Some(home));
+    assert_eq!(
+        serde_json::to_value(&approval.credential.statement).unwrap()["reissued"],
+        true,
+        "a prospective member must carry the no-continuity mark before sharing a space"
+    );
     new.install_link(approval).await.unwrap();
     assert_eq!(
         new.identity()
@@ -5880,7 +6033,7 @@ async fn what_a_device_queued_is_journaled_before_its_next_key() {
     let nobody = rtk_sdk::BrokerClient::start(own.clone(), Unreachable);
     let next = SigningKey::generate(&mut SeededRng::from_u64(84), KeyClass::RecoverySigner);
     let next = next.verifying_key();
-    let unsent = own.replace_unreleased_code(&nobody, next).await;
+    let unsent = own.replace_unreleased_code(&nobody, next, None).await;
     unsent.unwrap_err();
     nobody.close().await;
 

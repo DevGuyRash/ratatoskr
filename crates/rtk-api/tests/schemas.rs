@@ -452,7 +452,12 @@ fn evidence_result_records_agree_with_serde_and_response_schemas() {
             completed_at: Timestamp::from_millis(1000),
             target: targets[index % targets.len()].clone(),
             kind,
-            outcome: [RunOutcome::Passed, RunOutcome::Failed, RunOutcome::Skipped][index % 3],
+            outcome: [
+                RunOutcome::Passed,
+                RunOutcome::Failed,
+                RunOutcome::Skipped,
+                RunOutcome::NotApplicable,
+            ][index % 4],
         };
         let record =
             ResultRecord::from_artifact("fixture/result", &rtk_codec::to_vec(&run).unwrap())

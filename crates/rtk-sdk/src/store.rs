@@ -600,6 +600,7 @@ impl Tx<'_> {
                 | kind::PARTNER_ORG
                 | crate::operator_labels::HOME_ORIGIN
                 | crate::transparency::OPERATORS
+                | crate::operator_labels::FORWARDERS
                 | "label-operator-signer"
                 | "label-operator-effects"
                 | "label-operator-parties"

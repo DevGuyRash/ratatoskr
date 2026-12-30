@@ -4,7 +4,7 @@
 //! through release transparency: a k-of-n threshold signature of the release signers, inclusion
 //! in the release log under a checkpoint co-signed by enough independent witnesses, and no
 //! rollback without a signed downgrade statement (`rtk-kt`'s release verification). Until that
-//! verification is recorded on this endpoint, [`Endpoint::confirm_proposal`] answers
+//! verification and a reviewed usability record hold for this running frontend, [`Endpoint::confirm_proposal`] answers
 //! `ceremony-required` and signs nothing; a confirmation it does sign binds the digest of the
 //! rendering this library produced.
 
@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::endpoint::{Ctx, Endpoint};
 use crate::error::{Result, SdkError};
 use crate::store::kind;
+use std::sync::atomic::Ordering;
 
 /// The release trust a frontend's installer pinned (§7.8): its release signers, the release
 /// log's origin and key, and the witness policy its checkpoints must meet.
@@ -31,6 +32,9 @@ pub struct ReleaseTrust {
     pub witnesses: WitnessPolicy,
     /// How old a release-log checkpoint may be.
     pub max_staleness: DurationMs,
+    /// Independently supplied running configuration and the frontend's signed evidence.
+    /// Without this pair the release can verify but cannot authorize a ceremony.
+    pub ceremony: Option<(String, crate::build_evidence::EvidenceManifest)>,
 }
 
 /// The verified release this endpoint runs as a ceremony client.
@@ -49,8 +53,7 @@ const CLIENT_RELEASE: &[u8] = b"ceremony-client-release";
 /// The binding check of [`Endpoint::confirm_proposal`]: this endpoint is a verified conforming
 /// ceremony client, or the decision stays `ceremony-required`.
 pub(crate) fn require_conforming_client(ctx: &Ctx<'_>, proposal: &Proposal) -> Result<()> {
-    let verified: Option<VerifiedRelease> = ctx.tx.get(kind::SINGLETON, CLIENT_RELEASE)?;
-    if verified.is_none() {
+    if !ctx.inner.ceremony_client.load(Ordering::Acquire) {
         return Err(SdkError::CeremonyRequired(proposal.id));
     }
     Ok(())
@@ -62,8 +65,8 @@ pub(crate) fn release_verified(tx: &crate::store::Tx<'_>) -> Result<bool> {
 }
 
 impl Endpoint {
-    /// Verify the release this frontend runs through release transparency and record it, making
-    /// this endpoint a conforming ceremony client (decision B3). `installed` is the version the
+    /// Verify the release this frontend runs through release transparency and record it.
+    /// Only a matching reviewed frontend may then confirm proposals (§20.1). `installed` is the version the
     /// installer last accepted; an older release needs its signed downgrade statement.
     pub async fn verify_client_release(
         &self,
@@ -72,6 +75,7 @@ impl Endpoint {
         installed: u64,
     ) -> Result<VerifiedRelease> {
         self.run(move |ctx| {
+            ctx.inner.ceremony_client.store(false, Ordering::Release);
             rtk_kt::verify_release_update(
                 &update,
                 installed,
@@ -93,6 +97,17 @@ impl Endpoint {
                 verified_at: ctx.now,
             };
             ctx.tx.put(kind::SINGLETON, CLIENT_RELEASE, &verified)?;
+            let conforms = trust.ceremony.is_some_and(|(config, manifest)| {
+                trust.signers.keys.iter().any(|key| {
+                    manifest
+                        .verify(key, &verified.digest, &config)
+                        .is_ok_and(|checked| {
+                            rtk_labels::require_capability("ceremony.frontend", Some(&checked))
+                                .is_ok()
+                        })
+                })
+            });
+            ctx.inner.ceremony_client.store(conforms, Ordering::Release);
             Ok(verified)
         })
         .await

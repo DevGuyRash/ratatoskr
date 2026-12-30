@@ -89,8 +89,7 @@ pub struct BackupCreateRequest {
     #[serde(default)]
     pub history: BackupHistory,
     /// What the recovery code says backups are sealed to, as `rtkd recovery backup-key` prints it.
-    /// It is needed once for each code, and only where the code was not made here: this device
-    /// remembers it. Every backup is sealed to that key while it is known.
+    /// Only needed if the device has no signed binding from admission or a code change.
     #[serde(default)]
     #[schemars(
         description = "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."
@@ -280,4 +279,41 @@ pub struct SentIntroductionView {
     /// What to know about a device of the recipient that was added to the space: that it is not known
     /// whether it joined, or that it refused to, and how it is taken out.
     pub notice: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BackupManageRequest {
+    List {
+        files: Vec<TransferId>,
+        at_authority: bool,
+    },
+    Change {
+        /// Omit for the authority copy. Supply every current factor by private transfer.
+        backup: Option<TransferId>,
+        passphrase: Option<TransferId>,
+        prf: Option<TransferId>,
+        new_passphrase: Option<TransferId>,
+        new_prf: Option<TransferId>,
+    },
+    Remove {
+        passphrase: TransferId,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupEntry {
+    pub at_authority: bool,
+    pub version: String,
+    pub opens: Vec<String>,
+    pub recovery_key: Option<String>,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expires: Option<Timestamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct BackupManageView {
+    pub backups: Vec<BackupEntry>,
+    pub replacement: Option<CompletedTransfer>,
+    pub notices: Vec<String>,
 }

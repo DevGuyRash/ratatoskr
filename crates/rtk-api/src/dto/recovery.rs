@@ -314,7 +314,7 @@ pub struct SuccessionRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct SuccessorView {
+pub struct SuccessorServerView {
     pub broker: String,
     pub ready_for_approval: bool,
     pub can_take_over: bool,
@@ -326,7 +326,7 @@ pub struct SuccessionView {
     #[schemars(with = "Via<SpaceId>")]
     pub space: SpaceId,
     pub current: String,
-    pub successors: Vec<SuccessorView>,
+    pub successors: Vec<SuccessorServerView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<String>,
     pub vote: Option<String>,

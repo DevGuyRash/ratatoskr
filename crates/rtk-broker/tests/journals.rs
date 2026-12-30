@@ -1217,6 +1217,7 @@ fn spent(
         rtk_crypto::KeyClass::RecoverySigner,
     );
     let rotation = rtk_identity::RecoveryKeyRotation {
+        backup_key: None,
         principal: device.principal,
         new_key: next.verifying_key(),
         rotated_at: now(),
@@ -2128,6 +2129,7 @@ async fn recovery_codes(env: Env) {
     let fresh = || env.org.device_of(other.principal);
     let (code, next) = (recovery_code(), recovery_code());
     let rotation = rtk_identity::RecoveryKeyRotation {
+        backup_key: None,
         principal: other.principal,
         new_key: next.verifying_key(),
         rotated_at: now(),
@@ -2197,6 +2199,7 @@ async fn recovery_settled(env: Env) {
         removed_at: now(),
     };
     let rotation = RecoveryKeyRotation {
+        backup_key: None,
         principal,
         new_key: settled.verifying_key(),
         rotated_at: now(),
@@ -3469,6 +3472,7 @@ async fn reversed_changes(env: Env) {
     journaled(&env, &mut session, record).await;
     let change = |from: &rtk_crypto::SigningKey, to: &rtk_crypto::SigningKey| {
         let rotation = rtk_identity::RecoveryKeyRotation {
+            backup_key: None,
             principal: founder.principal,
             old_key: Some(from.verifying_key()),
             new_key: to.verifying_key(),
@@ -3711,6 +3715,7 @@ async fn recorded_codes(env: Env) {
         .unwrap();
     // This correctly signed rotation predates the change that brought its signer.
     let rotation = rtk_identity::RecoveryKeyRotation {
+        backup_key: None,
         principal,
         old_key: Some(next.verifying_key()),
         new_key: recovery_code().verifying_key(),

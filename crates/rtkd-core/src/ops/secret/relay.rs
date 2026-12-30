@@ -167,6 +167,7 @@ fn child(
         narrow(&mut child, narrowing)?;
         use rtk_api::dto::SecretBudgetInput;
         let ceiling = match &narrowing.budget {
+            SecretBudgetInput::Carry {} => return Err(denied("only rotation carries a count")),
             SecretBudgetInput::None {} => None,
             SecretBudgetInput::Sequenced { uses } => Some(*uses),
             SecretBudgetInput::Partitioned { uses, slices } => {

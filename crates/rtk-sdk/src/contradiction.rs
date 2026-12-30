@@ -596,17 +596,19 @@ fn decision(ctx: &mut Ctx<'_>, what: Acknowledge) -> Result<TypedDecision> {
         ),
     })
 }
-fn separation(ctx: &Ctx<'_>, space: Option<SpaceId>) -> Result<crate::Separation> {
+fn separation(ctx: &mut Ctx<'_>, space: Option<SpaceId>) -> Result<crate::Separation> {
     // The broker's record of this device concerns every space it is in.
     let spaces = match space {
         Some(space) => vec![space::load(ctx.tx, space)?],
         None => space::all(ctx.tx)?,
     };
-    let asked = spaces
-        .iter()
-        .map(|record| space::separation_for(&record.policy))
-        .find(|separation| *separation == crate::Separation::Required)
-        .unwrap_or(crate::Separation::Labeled);
+    let mut asked = crate::Separation::Labeled;
+    for record in &spaces {
+        if space::growth_separation(ctx, record)? == crate::Separation::Required {
+            asked = crate::Separation::Required;
+            break;
+        }
+    }
     crate::ceremony::own_separation(ctx, asked)
 }
 

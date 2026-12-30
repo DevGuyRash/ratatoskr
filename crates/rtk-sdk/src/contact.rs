@@ -1112,6 +1112,7 @@ impl Endpoint {
         &self,
         client: &BrokerClient,
         kt: &crate::KtSource,
+        state: &std::path::Path,
         handle: String,
     ) -> Result<PrincipalId> {
         match self.resolve_known_handle(handle.clone()).await {
@@ -1137,7 +1138,12 @@ impl Endpoint {
         };
         let identifier = rtk_kt::LookupIdentifier::Handle(name);
         let request = rtk_codec::to_vec(&identifier)?;
-        let proof = crate::transparency::look_up(&kt.network, &kt.broker, request)
+        let fetcher = crate::public_fetch::PublicFetcher::new(
+            kt.network,
+            state.to_owned(),
+            self.inner.clock.clone(),
+        )?;
+        let proof = crate::transparency::public_lookup(&fetcher, &kt.broker, request)
             .await?
             .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
         self.learn_principal(client, org, identifier, proof)

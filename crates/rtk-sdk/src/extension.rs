@@ -50,7 +50,7 @@ fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Verif
     crate::dispatch::require_asked_since(ctx, &held)?;
     let message = held.message();
     let record = crate::space::load(ctx.tx, space)?;
-    if crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
+    if crate::dispatch::automation_paused(ctx, &record)?
         || crate::andon::on_own_work(ctx, space)?.stop_execution
     {
         return Err(Outcome::PolicyDenied.into());

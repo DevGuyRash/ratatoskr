@@ -187,6 +187,12 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             if answer.roster.len() == 1 && answer.roster[0].device == device
     ));
 
+    assert!(
+        readers
+            .text()
+            .contains("Hosted models process the plaintext")
+    );
+    assert!(readers.text().contains("Sequencer equivocation (verified)"));
     let conversation = asked
         .ask(
             &["security", "two-person", &space_id],
@@ -501,6 +507,24 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
     let reason = reply["reply"]["reason"].as_str().unwrap();
     assert!(reason.contains("nothing to reconcile"), "{reason}");
 
+    let all = asked
+        .ask(
+            &["security", "guarantee", &space_id],
+            SecurityQuestion::Guarantee {
+                space,
+                guarantee: None,
+            },
+        )
+        .await;
+    for line in [
+        "Monetary budget slices",
+        "Sealed locator targets",
+        "Pass-through uses are reveal-equivalent",
+        "T-ROOT",
+        "Sequencer equivocation (verified)",
+    ] {
+        assert!(all.text().contains(line), "missing {line}");
+    }
     let guarantee = asked
         .ask(
             &[

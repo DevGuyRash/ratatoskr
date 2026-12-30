@@ -978,3 +978,83 @@ async fn daemon_status_reports_the_session_step_its_broker_client_cannot_take() 
     drop((alice, bob));
     fixture.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revocation_reports_only_uncertainties_relevant_to_the_target() {
+    use rtk_broker::wire::{AuthorityAck, RevokeSubmit, SecretRevocationAck};
+    use rtk_proto::{RevocationId, RevocationTarget};
+    let fixture = governance::Fixture::new().await;
+    let runtime = &fixture.members[0];
+    let api = Api::start(fixture.dirs[0].path(), runtime.clone()).await;
+    let client = runtime.sequencer().await.unwrap();
+    let request = |tag, target| RevokeSubmit {
+        id: RevocationId::from_bytes([tag; 16]),
+        target,
+        compromised_since: None,
+        requested_at: runtime.endpoint().now(),
+    };
+    let explain = async |id: RevocationId| {
+        api.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Revocation(id.into()),
+            diagram: false,
+        })
+        .await
+    };
+    let wait = std::time::Duration::from_secs(20);
+    let key = request(
+        71,
+        RevocationTarget::ExternalBinding {
+            principal: runtime.principal(),
+            key: rtk_proto::ControllerKeyId::from_bytes([71; 32]),
+        },
+    );
+    let _: AuthorityAck = client.request(&key, wait).await.unwrap();
+    let result = completed(explain(key.id).await);
+    assert!(result.unknown.is_empty());
+    let trace = result.revocation.unwrap();
+    assert!(
+        trace
+            .stopped_immediately
+            .iter()
+            .any(|s| s.contains("statements"))
+    );
+    assert_eq!(trace.outstanding_tokens_until, None);
+    assert!(trace.stops_at_expiry.is_empty());
+
+    let handle = rtk_types::SecretHandleId::from_bytes([72; 16]);
+    let secret = request(
+        72,
+        RevocationTarget::Secret {
+            space: fixture.space,
+            handle,
+        },
+    );
+    let _: SecretRevocationAck = client.request(&secret, wait).await.unwrap();
+    let response = explain(secret.id).await;
+    let Reply::Reported {
+        outcome: Outcome::TargetUnavailable,
+        result: Some(result),
+        ..
+    } = response.reply
+    else {
+        panic!("no custodian answered")
+    };
+    assert!(!result.unknown.is_empty());
+    assert!(result.unknown.iter().all(|s| !s.contains("token")));
+    let trace = result.revocation.unwrap();
+    assert!(
+        trace
+            .advice
+            .iter()
+            .any(|s| s.contains("otate") && s.contains(&handle.to_string()))
+    );
+    assert!(
+        trace
+            .stopped_immediately
+            .iter()
+            .any(|s| s.contains("new uses"))
+    );
+    api.close().await;
+    drop(client);
+    fixture.close().await;
+}

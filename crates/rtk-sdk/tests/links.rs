@@ -2874,7 +2874,6 @@ async fn a_controller_can_withdraw_each_class_without_losing_the_listing() {
         .client
         .list_principal(CardEdit {
             name: Some("Worker".into()),
-            accepts_introductions: Some(true),
             wake_tier: Some(Some(WakeTier::D)),
             declared_enforcement: Some(Some(EnforcementClass::X1)),
             declared_reach: Some(Some(ReachClass::R3)),
@@ -2932,7 +2931,12 @@ async fn a_controller_can_withdraw_each_class_without_losing_the_listing() {
         assert_eq!(cards.len(), 1);
         let card = cards[0].verify(&world.alice.endpoint.device_key()).unwrap();
         let availability = card.availability.unwrap();
-        assert!(availability.accepts_introductions);
+        assert!(
+            serde_json::to_value(availability)
+                .unwrap()
+                .get("accepts_introductions")
+                .is_none()
+        );
         assert_eq!(availability.wake_tier, tier);
         assert_eq!(availability.declared_enforcement, enforcement);
         assert_eq!(availability.declared_reach, None);
@@ -5031,4 +5035,70 @@ mod shortener {
         assert_eq!(*custody.creates.lock().unwrap(), 0);
         shutdown(shop.world).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reissued_principal_waits_even_under_an_open_admission_rule() {
+    let world = world().await;
+    let space = listed_community(&world).await;
+    let alice = &world.alice.endpoint;
+    let generation = alice.space_info(space).await.unwrap().policy_generation;
+    let rule = rtk_sdk::AutoAdmitRule {
+        agent: world.alice.principal,
+        agent_operator: Some("Example Co-op".parse().unwrap()),
+        orgs: Default::default(),
+    };
+    let (id, _) = alice
+        .change_space_policy(
+            space,
+            generation,
+            rtk_sdk::space_management::PolicyChange {
+                auto_admit: Some((rule, rtk_types::ConfidentialityLabel::OpenSealed)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    alice
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
+
+    let member = Member::reissued(&world.pki, 7413).await;
+    let client = session(&world, &member).await;
+    client.register_endpoint_state().await.unwrap();
+    common::introduce(&world.alice, &member).await;
+    let request = rtk_types::RequestId::from_bytes([79; 16]);
+    let sealed = member
+        .endpoint
+        .prepare_join_request_with_key(
+            space,
+            request,
+            alice.admission_public_key(space).await.unwrap(),
+            "please".into(),
+        )
+        .await
+        .unwrap();
+    member.endpoint.queue_join_submission(sealed).await.unwrap();
+    common::eventually(alice, || async {
+        member.endpoint.drive_pending_joins(&client).await.unwrap();
+        alice.drive_pending_joins(&world.client).await.unwrap();
+        !alice.join_requests(space).await.unwrap().is_empty()
+    })
+    .await;
+    alice.drive_pending_joins(&world.client).await.unwrap();
+    assert!(!alice.join_requests(space).await.unwrap()[0].approved);
+    assert!(!alice.rule_readmits(space, member.principal).await.unwrap());
+    assert!(
+        !alice
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .contains(&member.principal)
+    );
+    alice.invite(space, member.principal).await.unwrap();
+    client.close().await;
+    shutdown(world).await;
 }

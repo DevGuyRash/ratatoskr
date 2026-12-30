@@ -54,6 +54,7 @@ impl RawDevice {
         let credential = Signed::sign(
             PrincipalCredential {
                 enrollment_passkey: None,
+                reissued: false,
                 home_nonce: None,
                 principal_id: principal,
                 kind: PrincipalKind::Agent,

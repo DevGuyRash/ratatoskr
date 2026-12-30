@@ -65,7 +65,7 @@ rtk-api.workspace = true
 rtk-calls = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 rtk-codec.workspace = true
-rtk-crypto = { workspace = true, features = ["webauthn"] }
+rtk-crypto = { workspace = true, features = ["webauthn", "oidc"] }
 rtk-proto.workspace = true
 rtk-secrets.workspace = true
 rtk-net.workspace = true
