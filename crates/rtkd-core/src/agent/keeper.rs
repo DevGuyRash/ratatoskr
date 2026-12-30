@@ -102,7 +102,7 @@ mod linux {
         request.args = settings.command.args().to_vec();
         request.workspace = Some(settings.workspace.clone());
 
-        let installed = std::env::current_exe()?;
+        let installed = crate::process::program()?;
         // The client the agent reaches the daemon with: the one installed beside it, or, as a
         // system install has none there, the operator's own.
         let rtk = Some(installed.with_file_name("rtk"))

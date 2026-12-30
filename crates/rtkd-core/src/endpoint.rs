@@ -897,7 +897,9 @@ impl EndpointRuntime {
             }
             tracing::warn!(outcome = %error.outcome(), "this installation's own credential was not renewed");
         }
-        if let Some(catalog) = catalog {
+        if let Some(catalog) = catalog
+            && let Some(program) = extension_host()
+        {
             // Provisioning a module is the operator's decision that this endpoint executes
             // its operations and accepts the grants of its capabilities.
             runtime.provisioned_operations = catalog.dispatchable_operations();
@@ -908,7 +910,7 @@ impl EndpointRuntime {
                 .map_err(domain)?;
             runtime.extensions = Some(Arc::new(crate::extension::Extensions::new(
                 catalog,
-                std::env::current_exe()?,
+                program,
                 state_dir.to_owned(),
             )?));
         }
@@ -1283,6 +1285,28 @@ impl EndpointRuntime {
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
         }
+    }
+
+    /// Take the broker session a host program opened with its own connector, so that operations
+    /// reach the broker through it. One that is attached already stays.
+    pub async fn attach_client(&self, client: Arc<rtk_sdk::BrokerClient>) -> Result<()> {
+        let mut slot = self.broker.lock().await;
+        if slot.is_some() {
+            return Err(Error::refused(
+                rtk_types::Outcome::CasConflict,
+                "a broker session is attached",
+            ));
+        }
+        let listed = crate::partners::Listed::AtStart(None);
+        *slot = Some(BrokerSession::new(
+            &self.endpoint,
+            client,
+            None,
+            None,
+            None,
+            listed,
+        ));
+        Ok(())
     }
 
     /// Stop background work and retire the session when the daemon exits.
@@ -1668,7 +1692,7 @@ impl EndpointRuntime {
         let connector = rtk_sdk::local_broker::connector(&directory, port, self.endpoint.clock())
             .map_err(|error| assembly(error, "embedded broker connector"))?;
         drop(listener);
-        let mut command = std::process::Command::new(std::env::current_exe()?);
+        let mut command = std::process::Command::new(crate::process::program()?);
         command.arg("broker");
         #[cfg(target_os = "linux")]
         command
@@ -2639,6 +2663,21 @@ pub(crate) fn partner_anchor(state: &Path) -> Result<Option<rtk_sdk::local_broke
         return Err(Error::malformed("organization of endpoint bootstrap"));
     }
     Ok(Some(bootstrap.anchor))
+}
+
+/// The program that runs an extension's process. A host program of the library has none, so the
+/// extensions of an endpoint it opened stay unavailable there and nobody is told otherwise.
+fn extension_host() -> Option<PathBuf> {
+    crate::process::program()
+        .inspect_err(|error| {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Extension,
+                "provisioned extensions need the daemon's process",
+                outcome = error.outcome()
+            );
+        })
+        .ok()
 }
 
 pub(crate) fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {

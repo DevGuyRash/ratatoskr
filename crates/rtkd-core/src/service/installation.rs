@@ -428,7 +428,7 @@ impl Installation {
         #[cfg(target_os = "linux")]
         let own = "/proc/self/exe";
         #[cfg(target_os = "macos")]
-        let own = std::env::current_exe()?;
+        let own = crate::process::program()?;
         if file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(
                 "this process is not running the installed executable",

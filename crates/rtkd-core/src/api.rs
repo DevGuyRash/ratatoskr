@@ -2256,6 +2256,17 @@ pub fn reported(
     reported_with_retry(operation, outcome, proposal, reason, None)
 }
 
+/// The answer that states why `operation` was refused with `error`.
+pub fn refusal(operation: OperationId, error: &Error) -> Result<Value> {
+    reported_with_retry(
+        operation,
+        error.outcome(),
+        error.proposal(),
+        error.reason(),
+        error.retry_after(),
+    )
+}
+
 /// The operation did what was asked, with `result`, and `reason` says what is left to do about it.
 pub(crate) fn done_but<T: serde::Serialize>(
     operation: OperationId,
@@ -2353,13 +2364,7 @@ async fn execute<E: ApiExecutor>(
     let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => reported_with_retry(
-            id,
-            error.outcome(),
-            error.proposal(),
-            error.reason(),
-            error.retry_after(),
-        )?,
+        Ok(Err(error)) => refusal(id, &error)?,
         Err(_) if id == OperationId::Enroll => {
             reported(id, Outcome::TimedOut, None, Some(ENROLL_TIMEOUT))?
         }

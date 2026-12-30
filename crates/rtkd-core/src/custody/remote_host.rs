@@ -363,7 +363,7 @@ fn keep_records(
 pub fn status(state: &Path) -> Result<()> {
     let files = directory(state);
     let host: Host = load(&files.join(HOST), "remote custodian")?;
-    let digest = crate::process::file_digest(std::fs::File::open(std::env::current_exe()?)?)?;
+    let digest = crate::process::file_digest(std::fs::File::open(crate::process::program()?)?)?;
     let record = record(&files, digest);
     print(&serde_json::json!({
         "url": host.url,

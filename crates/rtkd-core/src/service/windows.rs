@@ -418,7 +418,7 @@ impl Installation {
 
     /// Whether this process runs the installed executable, which only administrators can replace.
     pub fn verify_self(&self) -> Result<()> {
-        let own = std::env::current_exe()?.canonicalize()?;
+        let own = crate::process::program()?.canonicalize()?;
         if own != executable().canonicalize()? || file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(
                 "this process is not running the installed executable",

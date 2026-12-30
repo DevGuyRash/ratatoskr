@@ -196,7 +196,10 @@ fn register(manager: &ServiceManager, unit: &Unit) -> Result<()> {
     };
     let configured = || -> windows_service::Result<()> {
         service.set_description(&unit.description)?;
-        service.set_config_service_sid_info(ServiceSidType::Unrestricted)?;
+        // A restricted token (PRD §17.5): the service writes only where its own account, or
+        // everyone, may. What other groups of its account may write stays closed to it. See
+        // docs/notes/service-confinement.md.
+        service.set_config_service_sid_info(ServiceSidType::Restricted)?;
         service.update_failure_actions(ServiceFailureActions {
             reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(60)),
             reboot_msg: None,

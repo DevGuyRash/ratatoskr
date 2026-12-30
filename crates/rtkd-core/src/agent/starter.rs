@@ -316,7 +316,7 @@ impl Place {
         Ok(Self {
             programs: base("XDG_CONFIG_HOME", ".config")?.join("ratatoskr/agents.toml"),
             state: base("XDG_STATE_HOME", ".local/state")?.join("ratatoskr-starter"),
-            executable: std::env::current_exe()?,
+            executable: crate::process::program()?,
             api: service.socket.clone(),
             service: service.server_uid,
         })

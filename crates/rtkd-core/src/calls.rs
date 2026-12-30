@@ -137,7 +137,7 @@ impl CallDriver {
     pub(crate) fn start(runtime: EndpointRuntime, config: CallConfig) -> Result<Self> {
         let directory = match &config.component_directory {
             Some(path) => path.clone(),
-            None => std::env::current_exe()?
+            None => crate::process::program()?
                 .parent()
                 .ok_or_else(|| Error::malformed("component directory"))?
                 .to_path_buf(),

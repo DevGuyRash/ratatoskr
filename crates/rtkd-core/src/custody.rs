@@ -1793,7 +1793,7 @@ pub(crate) fn key_store_named(
 /// programs under `custodian/veiled`, one directory per SHA-256.
 fn cells(directory: &Path) -> CellBackend {
     #[cfg(all(feature = "cell-hypervisor", target_os = "linux"))]
-    if let (Ok(executable), Some(state)) = (std::env::current_exe(), directory.parent()) {
+    if let (Ok(executable), Some(state)) = (crate::process::program(), directory.parent()) {
         return match crate::user_service::accepted_cell_init(state) {
             Ok(digest) => CellBackend::hypervisor_signed(
                 &executable.with_file_name(crate::ops::daemon::CELL_INIT),
@@ -1847,7 +1847,7 @@ async fn open_role(
         .submit(move || {
             let keys = key_store_under(&store_directory, machine_key, external)?;
             let digest =
-                crate::process::file_digest(std::fs::File::open(std::env::current_exe()?)?)?;
+                crate::process::file_digest(std::fs::File::open(crate::process::program()?)?)?;
             Ok::<_, Error>((keys, digest))
         })
         .map_err(domain)?

@@ -280,7 +280,7 @@ fn lines(state: &Path) -> Vec<Line> {
 /// side by side in every one. It is never taken from a caller, because whoever names the release
 /// signers chooses the program that runs.
 pub(crate) fn packaged_channel(line: &str) -> Result<Option<PathBuf>> {
-    let executable = std::env::current_exe()?.canonicalize()?;
+    let executable = crate::process::program()?.canonicalize()?;
     let channel = executable
         .parent()
         .and_then(Path::parent)
@@ -447,7 +447,7 @@ pub(crate) fn verifier_unit(state: &Path, key: rtk_crypto::VerifyingKey) -> Resu
     ));
     let contents = format!(
         "[Unit]\nDescription=Ratatoskr verifier\nAfter=network-online.target\n\n[Service]\nType=exec\nExecStart=:{} verifier --state-dir {}\nRestart=on-failure\nRestartSec=2s\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n",
-        systemd_argument(&std::env::current_exe()?)?,
+        systemd_argument(&crate::process::program()?)?,
         systemd_argument(&state)?
     );
     write_definition(&unit, &contents)?;

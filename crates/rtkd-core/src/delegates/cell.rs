@@ -50,7 +50,7 @@ pub(super) async fn confine(
     parent: &DispatchContext,
 ) -> std::result::Result<Cell, Unavailable> {
     let request = sandbox_request(program, parent)?;
-    let mut launcher = SandboxLauncher::new(std::env::current_exe().map_err(Error::from)?);
+    let mut launcher = SandboxLauncher::new(crate::process::program()?);
     // No cell of an agent runs on the custodian's own cores (§7.11 T-CELL).
     if let Some(custodian) = &parent.custodian {
         launcher = launcher.excluding_cores(custodian.describe().await?.cell_cores);
@@ -129,7 +129,7 @@ fn sandbox_request(program: DelegateProgram, parent: &DispatchContext) -> Result
         request.workspace = Some(workspace);
     }
     // The clients a delegate reaches the daemon with, where they are installed beside it.
-    let installed = std::env::current_exe()?;
+    let installed = crate::process::program()?;
     for tool in ["rtk", "rtk-mcp"] {
         let path = installed.with_file_name(tool);
         if path.is_file() {

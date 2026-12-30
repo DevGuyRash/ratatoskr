@@ -1,6 +1,30 @@
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether this process is somebody else's program that carries the endpoint as a library.
+static EMBEDDED: AtomicBool = AtomicBool::new(false);
+
+/// Say that this process is not `rtkd` (PRD §17.5, "Library"). Its own executable then never
+/// stands in for `rtkd`: it is neither started with `rtkd`'s arguments nor installed as a service.
+pub fn embed() {
+    EMBEDDED.store(true, Ordering::Relaxed);
+}
+
+/// The executable that serves the daemon's process roles: the one that is running. A host program
+/// of the library has none, so what needs a separate process is refused in it.
+pub(crate) fn program() -> Result<PathBuf> {
+    if EMBEDDED.load(Ordering::Relaxed) {
+        return Err(Error::Explained {
+            outcome: rtk_types::Outcome::CapabilityAbsent,
+            reason: "this program carries Ratatoskr as a library and has no process for that: ask a running daemon"
+                .into(),
+        });
+    }
+    Ok(std::env::current_exe()?)
+}
 
 /// SHA-256 of a file as large as an executable, read in pieces.
 pub(crate) fn file_digest(mut file: std::fs::File) -> Result<[u8; 32]> {

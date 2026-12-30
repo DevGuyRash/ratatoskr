@@ -410,7 +410,7 @@ async fn confinement<'a>(
     #[cfg(target_os = "linux")]
     {
         let probed = tokio::task::spawn_blocking(|| {
-            crate::sandbox::SandboxLauncher::new(std::env::current_exe()?).probe()
+            crate::sandbox::SandboxLauncher::new(crate::process::program()?).probe()
         })
         .await;
         match probed {
@@ -893,7 +893,7 @@ async fn prepare(
                 settings(context, agent, token).await?,
                 directory(&agent.state_dir, run),
             ),
-            keeper(&std::env::current_exe()?),
+            keeper(&crate::process::program()?),
         ))),
         #[cfg(any(target_os = "macos", windows))]
         Host::Nowhere => {

@@ -4675,6 +4675,52 @@ fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
     rtk_api::operation(&operation).map_or(OperationId::Up, |spec| spec.id)
 }
 
+/// Hand `secret` to the custodian that the daemon's completed answer to `secret.put` or
+/// `secret.restore` names, and answer with what the custodian did. The value goes to the ingest
+/// API alone (PRD §17.5); any other answer is returned as it is.
+pub async fn ingest_secret(
+    operation: OperationId,
+    mut value: Value,
+    secret: Zeroizing<Vec<u8>>,
+    installed_custodian: Option<u32>,
+) -> Value {
+    let route = match operation {
+        OperationId::SecretRestore => "restores",
+        OperationId::SecretPut => "imports",
+        _ => return value,
+    };
+    if value["reply"]["status"] != "completed" {
+        return value;
+    }
+    let Ok(plan) = serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
+    else {
+        return value;
+    };
+    let answer = match stream_secret_plan(secret, &plan, route, installed_custodian).await {
+        Ok(answer) => answer,
+        Err(error) => return reported(operation, error.outcome(), Some("custodian ingestion")),
+    };
+    if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
+        return reported(operation, error.outcome(), Some("custodian ingestion"));
+    }
+    if value["reply"]["outcome"] == serde_json::json!(Outcome::ImportedPendingActivation) {
+        match serde_json::to_value(&plan) {
+            Ok(result) => {
+                value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
+                value["reply"]["result"] = result;
+            }
+            Err(_) => {
+                return reported(
+                    operation,
+                    Outcome::Failed,
+                    Some("custodian handoff encoding"),
+                );
+            }
+        }
+    }
+    value
+}
+
 async fn stream_secret_plan(
     value: Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
@@ -5892,49 +5938,13 @@ where
                 Err(()) => return 130,
             };
         }
-        if matches!(
-            operation,
-            OperationId::SecretPut | OperationId::SecretRestore
-        ) && value["reply"]["status"] == "completed"
-            && let Some(secret_value) = invocation.secret_value.take()
-            && let Ok(plan) =
-                serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
-        {
-            let route = if operation == OperationId::SecretRestore {
-                "restores"
-            } else {
-                "imports"
-            };
+        if let Some(secret_value) = invocation.secret_value.take() {
             let custodian = installed.as_ref().map(|installed| installed.custodian_uid);
-            match stream_secret_plan(secret_value, &plan, route, custodian).await {
-                Ok(answer) => {
-                    if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
-                        value = reported(operation, error.outcome(), Some("custodian ingestion"));
-                    } else if value["reply"]["outcome"]
-                        == serde_json::json!(Outcome::ImportedPendingActivation)
-                    {
-                        match serde_json::to_value(&plan) {
-                            Ok(result) => {
-                                value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
-                                value["reply"]["result"] = result;
-                                if let Some(secret) = invocation.shown_once.take() {
-                                    value["reply"]["result"]["webhook_secret"] =
-                                        Value::String(secret.to_string());
-                                }
-                            }
-                            Err(_) => {
-                                value = reported(
-                                    operation,
-                                    Outcome::Failed,
-                                    Some("custodian handoff encoding"),
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    value = reported(operation, error.outcome(), Some("custodian ingestion"))
-                }
+            value = ingest_secret(operation, value, secret_value, custodian).await;
+            if value["reply"]["outcome"] == serde_json::json!(Outcome::ImportedPendingActivation)
+                && let Some(secret) = invocation.shown_once.take()
+            {
+                value["reply"]["result"]["webhook_secret"] = Value::String(secret.to_string());
             }
         }
         if let Some(path) = invocation.replace_backup.as_deref()

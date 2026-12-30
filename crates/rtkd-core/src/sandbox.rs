@@ -578,7 +578,7 @@ mod linux {
                 "E-cell cores",
             )?;
         }
-        let executable = std::env::current_exe()?;
+        let executable = crate::process::program()?;
         let (uid, gid) = (unistd::getuid().as_raw(), unistd::getgid().as_raw());
         layer(
             unshare(

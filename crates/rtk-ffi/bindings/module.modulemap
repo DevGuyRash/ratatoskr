@@ -1,0 +1,5 @@
+module CRatatoskr {
+    header "rtk.h"
+    link "rtk_ffi"
+    export *
+}
