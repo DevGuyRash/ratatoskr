@@ -165,17 +165,22 @@ where
     crate::space::run_compute(shared, move || {
         let value = permission.verify(&certificate.statement.device_key)?;
         let device = &certificate.statement;
+        let entry = kt
+            .entry(value.principal)?
+            .ok_or_else(BrokerError::not_found)?;
+        let first = entry
+            .credentials
+            .first()
+            .ok_or_else(BrokerError::not_found)?;
         if value.principal != device.principal
             || value.device != device.device
             || value.sequencer != peer
             || value.expires <= now
-            || !kt.entry(value.principal)?.is_some_and(|entry| {
-                entry.devices.contains(device)
-                    && !entry.credentials.is_empty()
-                    && entry
-                        .credentials
-                        .iter()
-                        .all(|credential| credential.org == value.org)
+            || !entry.devices.contains(device)
+            || entry.credentials.iter().any(|credential| {
+                credential.org != value.org
+                    || credential.principal_id != value.principal
+                    || credential.home_nonce != first.home_nonce
             })
         {
             return Err(BrokerError::not_found());
@@ -188,6 +193,7 @@ where
         }
         Ok(Signed::sign(
             ValidatedAdmission {
+                home_nonce: first.home_nonce,
                 certificate: certificate.clone(),
                 permission: permission.clone(),
             },

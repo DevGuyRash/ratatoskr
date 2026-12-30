@@ -123,7 +123,25 @@ async fn journey() {
     assert!(rtkd_core::partners::pin_custodian(&holder, &home.broker, other_list).is_err());
     let unsigned_change = Signed::sign(list.statement.clone(), &world.a_pki.root).unwrap();
     assert!(rtkd_core::partners::pin_custodian(&holder, &home.broker, unsigned_change).is_err());
-    rtkd_core::partners::pin_custodian(&holder, &home.broker, list).unwrap();
+    // Its list is dated an hour ahead when it starts. The right one, installed meanwhile, counts.
+    let mut ahead = list.statement.clone();
+    ahead.issued_at = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_mins(65));
+    let ahead = Signed::sign(ahead, &world.b_pki.root).unwrap();
+    let refused = rtkd_core::partners::pin_custodian(&holder, &home.broker, ahead.clone());
+    assert_eq!(
+        refused.unwrap_err().outcome(),
+        rtk_types::Outcome::PolicyInputStale
+    );
+    let first = std::sync::Mutex::new(Some(ahead));
+    rtkd_core::partners::pin_at_start(
+        &holder,
+        &home.broker,
+        move || first.lock().unwrap().take().or_else(|| Some(list.clone())),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_secs(12)).await;
     final_holder
         .pin_feed(world.a_pki.broker.verifying_key())
         .unwrap();
@@ -506,7 +524,7 @@ async fn rotate(party: &Party, holder: &Custodian) {
     let sdk = party.endpoint();
     let device_key = sdk.device_key();
     holder
-        .provision_device(party.member.device, device_key, &[])
+        .provision_device(party.member.principal, party.member.device, device_key, &[])
         .await
         .unwrap();
     let next = holder.next_key().await.unwrap();

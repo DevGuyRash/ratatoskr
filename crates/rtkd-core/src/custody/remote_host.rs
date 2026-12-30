@@ -661,13 +661,14 @@ async fn serve_on(
     let path = files.join("recipients.toml");
     if path.try_exists()? {
         let pins = crate::connection::read(&path)?;
-        custodian.pin_feed(pins.broker.broker).map_err(domain)?;
-        custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
-        crate::partners::start_custodian(
+        let state = files.clone();
+        crate::partners::pin_at_start(
             &custodian,
             &pins.broker,
-            Ok(crate::partners::installed(&files)),
-        );
+            move || crate::partners::installed(&state),
+            cancellation.clone(),
+        )?;
+        custodian.pin_keys(crate::connection::recipient_pins(&pins.broker, pins.kt)?);
     }
     let key = files.join("backup-key.rce");
     if key.try_exists()? {

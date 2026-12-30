@@ -2,62 +2,29 @@
 //! `rtkd org-root` steps on each key holder's machine, `rtk org-root` on a member's, the org's own
 //! authority and broker, and a member that shares no space with whoever published the change.
 #![cfg(unix)]
+#[path = "support/org_commands.rs"]
+mod org_commands;
+#[path = "support/witness.rs"]
+mod witness;
+use org_commands::{host, step};
+#[path = "support/authority.rs"]
+#[allow(dead_code)]
+mod authority;
 #[path = "support/recovery_client.rs"]
 mod recovery_client;
 #[path = "support/second_device.rs"]
 mod second_device;
-#[path = "support/authority.rs"]
-#[allow(dead_code)]
-mod support;
+use authority as support;
 
 use rtk_env::{Clock, SystemClock};
 use rtkd_core::endpoint::RemoteBrokerProvision;
 use rtkd_core::org_root::OrgTrust;
 use rtkd_core::roles::AuthorityRequest;
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use support::{Daemon, Org, enrolled, issued};
-
-/// One offline step: `input` on its standard input, then the code it shows, typed back. Returns
-/// what it printed after that, or what it said when it refused.
-fn step(args: &[&str], input: &str) -> Result<Vec<Value>, String> {
-    let mut child = Command::new(support::binary())
-        .arg("org-root")
-        .args(args)
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let _ = writeln!(stdin, "{}", input.trim());
-    let mut printed = Vec::new();
-    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
-        let value: Value = serde_json::from_str(&line.unwrap()).unwrap();
-        match value["code"].as_str() {
-            Some(code) => {
-                let rendered = value["rendered"].as_str().unwrap();
-                assert!(rendered.contains("oot: "));
-                // Who signs a rotation sees which online keys it certifies, and until when.
-                if ["rotate", "sign"].contains(&args[0]) {
-                    assert!(rendered.contains(" until 20"), "{rendered}");
-                }
-                writeln!(stdin, "CONFIRM {code}").unwrap();
-            }
-            None => printed.push(value),
-        }
-    }
-    let output = child.wait_with_output().unwrap();
-    if output.status.success() {
-        Ok(printed)
-    } else {
-        assert!(printed.is_empty(), "a refused step printed {printed:?}");
-        Err(String::from_utf8(output.stderr).unwrap())
-    }
-}
 
 fn trust_of(printed: &Value) -> OrgTrust {
     let bytes = data_encoding::BASE64
@@ -72,28 +39,30 @@ struct Member {
     workspace: tempfile::TempDir,
 }
 impl Member {
-    fn new(provision: &RemoteBrokerProvision, kt: &rtk_sdk::KtTrust) -> Self {
+    fn new(provision: &RemoteBrokerProvision, watched: &Watched) -> Self {
+        let kt = &watched.kt;
         let member = Self {
             state: tempfile::tempdir().unwrap(),
             workspace: tempfile::tempdir().unwrap(),
         };
-        std::fs::write(
-            member.state.path().join("remote-broker.rce"),
-            rtk_codec::to_vec(provision).unwrap(),
-        )
-        .unwrap();
-        // As `rtk connect` leaves a machine that joins: each daemon it starts attaches there.
-        let config = rtkd_core::config::DaemonConfig::default()
-            .with_broker_endpoint(&provision.endpoint)
+        let connection = rtk_sdk::provision::Connection {
+            broker: provision.clone(),
+            kt: kt.clone(),
+            witness_routes: watched.routes.clone(),
+        };
+        let file = member.workspace.path().join("connection.toml");
+        std::fs::write(&file, connection.to_toml().unwrap()).unwrap();
+        let output = member
+            .command(&[
+                "connect",
+                "connection.toml",
+                "--fingerprint",
+                &connection.fingerprint().unwrap(),
+            ])
+            .output()
             .unwrap();
-        std::fs::write(
-            member.state.path().join("daemon.toml"),
-            config.to_toml().unwrap(),
-        )
-        .unwrap();
-        let bundle = member.workspace.path().join("public-kt.rce");
-        std::fs::write(&bundle, rtk_codec::to_vec(kt).unwrap()).unwrap();
-        member.done(&["install", "--kt-trust", bundle.to_str().unwrap()]);
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["installed"], true, "{reply}");
         member
     }
     fn command(&self, args: &[&str]) -> Command {
@@ -109,18 +78,26 @@ impl Member {
     }
     fn run(&self, args: &[&str]) -> Value {
         let output = self.command(args).output().unwrap();
-        let value: Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&output.stderr)));
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+            panic!(
+                "{:?}: {}",
+                args.first(),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
         value["reply"].clone()
     }
     fn done(&self, args: &[&str]) -> Value {
         let reply = self.run(args);
-        assert_eq!(reply["status"], "completed", "{args:?}: {reply}");
+        assert_eq!(reply["status"], "completed", "{:?}: {reply}", args.first());
         reply["result"].clone()
     }
     /// Stop the daemon and wait until it let go of its keys, which it does after it answered.
     fn stop(&self) {
         self.done(&["daemon", "stop", "--role", "endpoint"]);
+        self.wait_for_keys();
+    }
+    fn wait_for_keys(&self) {
         let directory = self.state.path().join("endpoint");
         let machine = rtk_crypto::MachineId::detect().unwrap();
         let key = rtk_crypto::MachineKey::load_or_create(&directory.join("machine.key")).unwrap();
@@ -148,6 +125,12 @@ impl Member {
     }
     fn up(&self, provision: &RemoteBrokerProvision) -> Value {
         self.run(&["up", "--broker", &provision.endpoint])
+    }
+    fn enrollment_note(&self) -> String {
+        // Bare enroll begins a device-code exchange. Here the owner is already enrolled.
+        let request = serde_json::json!({"new_device": false, "display_name": "Owner"});
+        let result = self.done(&["enroll", "--args", &request.to_string()]);
+        result["note"].as_str().unwrap().to_owned()
     }
     /// Enroll here as human `n`, through the org's authority.
     async fn enroll(&self, org: &mut Org, host: &Daemon, n: u8) -> support::Human {
@@ -217,30 +200,6 @@ fn carried(step: &[&str], code: &str, request: &Value) -> (String, String) {
     (text(&proof, "handover"), text(&sheet, "code"))
 }
 
-async fn host(org: &Org) -> Daemon {
-    use rtk_api::dto::{DaemonRole, Empty, Reply};
-    let daemon = Daemon::start(org.state.path()).await;
-    let client = daemon.client();
-    let wait = std::time::Duration::from_secs(5);
-    tokio::time::timeout(std::time::Duration::from_secs(90), async {
-        loop {
-            if let Ok(response) = client
-                .call::<rtk_api::ops::DaemonStatus>(&Empty {}, wait)
-                .await
-                && let Reply::Completed { result } = response.reply
-                && result.running.contains(&DaemonRole::Broker)
-                && result.running.contains(&DaemonRole::Authority)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the org's broker and authority are ready");
-    daemon
-}
-
 /// The org's keys, each in its holder's own directory, and its present trust as printed.
 struct Offline {
     directory: tempfile::TempDir,
@@ -296,8 +255,15 @@ impl Offline {
     }
 }
 
+/// Each witness runs the shipped role with its own keys and state.
+struct Watched {
+    kt: rtk_sdk::KtTrust,
+    routes: std::collections::BTreeMap<String, rtk_sdk::provision::WitnessRoute>,
+    _roles: Vec<(rtkd_core::supervisor::Supervisor, tempfile::TempDir)>,
+}
+
 /// Certify the fixture's org with the shipped steps, its broker beside it.
-fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, rtk_sdk::KtTrust, PathBuf) {
+async fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, Watched, PathBuf) {
     let directory = tempfile::tempdir().unwrap();
     let path = |name: &str| directory.path().join(name);
     let make = |name: &str, signer: bool| {
@@ -314,7 +280,18 @@ fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, rtk_sdk::KtTrust
         make("second", true),
         make("third", true),
     ];
-    let pins = org.configuration.organization.statement.clone();
+    let mut pins = org.configuration.organization.statement.clone();
+    let public = step(
+        &[
+            "operator-key",
+            "--key-dir",
+            path("operator").to_str().unwrap(),
+        ],
+        "",
+    )
+    .unwrap();
+    pins.operators
+        .push(serde_json::from_value(public[0]["key"].clone()).unwrap());
     let new = serde_json::json!({
         "authority": rtkd_core::roles::AuthorityPublicKeys {
             identity: pins.authority.key,
@@ -353,12 +330,56 @@ fn certified(org: &mut Org) -> (Offline, RemoteBrokerProvision, rtk_sdk::KtTrust
         anchor,
         addresses: vec![std::net::Ipv4Addr::LOCALHOST.into()],
     };
-    let kt = rtk_sdk::KtTrust {
-        origin: format!("rtk.{}/kt/1", pins.namespace),
-        log_key: pins.kt_log,
-        vrf: pins.kt_vrf,
-        ..support::static_kt::trust()
+    let origin = format!("rtk.{}/kt/1", pins.namespace);
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let ca = rtk_testkit::TestCa::new();
+    let mut roles = Vec::new();
+    let mut routes = std::collections::BTreeMap::new();
+    let mut records = Vec::new();
+    for seed in [71, 72] {
+        let registration = rtkd_core::roles::WitnessLogRegistration {
+            origin: origin.clone(),
+            key: pins.kt_log.clone(),
+        };
+        let (dir, role, record, address) = witness::witness(&binary, seed, registration, &ca).await;
+        routes.insert(
+            rtk_sdk::provision::witness_origin(&record).unwrap(),
+            rtk_sdk::provision::WitnessRoute {
+                addresses: vec![address.ip()],
+                ca: ca.cert_der().as_ref().to_vec(),
+            },
+        );
+        records.push(record);
+        roles.push((role, dir));
+    }
+    let host = rtk_sdk::local_broker::kt_trust(&broker)
+        .unwrap()
+        .witnesses
+        .host_operator;
+    let witnesses = rtk_kt::WitnessPolicy::new(2, records, host).unwrap();
+    witnesses.validate_pins().unwrap();
+    let kt = Watched {
+        kt: rtk_sdk::KtTrust {
+            origin,
+            log_key: pins.kt_log,
+            vrf: pins.kt_vrf,
+            witnesses,
+        },
+        routes,
+        _roles: roles,
     };
+    // The enrollment broker must ask the very witnesses the members pin
+    // about the authority's log, including after the broker restarts.
+    let public = rtk_sdk::provision::Connection {
+        broker: provision.clone(),
+        kt: kt.kt.clone(),
+        witness_routes: kt.routes.clone(),
+    };
+    std::fs::write(
+        org.directory().join("connection.toml"),
+        public.to_toml().unwrap(),
+    )
+    .unwrap();
     let offline = Offline { directory, trust };
     // The fixture signed a configuration for another root; the tool's replaces it whole.
     std::fs::remove_file(org.directory().join("configuration.rce")).unwrap();
@@ -385,7 +406,7 @@ async fn learns(member: &Member, what: &str, holds: impl Fn(&Value) -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned_again() {
     let mut org = Org::new();
-    let (mut offline, mut provision, kt, broker) = certified(&mut org);
+    let (mut offline, mut provision, kt, broker) = certified(&mut org).await;
     let first = hex(provision.anchor.root);
     let running = host(&org).await;
     let publisher = Member::new(&provision, &kt);
@@ -590,33 +611,180 @@ async fn a_root_rotates_with_its_signers_and_a_stolen_one_is_given_up_and_pinned
     running.stop().await;
 }
 
+/// §4.3–§4.6. Submit from the same account concurrently. The sequencer's
+/// receipts determine the order independently of the order the endpoint learns.
+async fn check_device_history(
+    member: &Member,
+    connection: &rtk_sdk::provision::Connection,
+    human: &support::Human,
+    org: &Org,
+    running: &Daemon,
+) {
+    use rtk_broker::wire::{IdentityReceipt, IdentitySubmit, KtCurrent, KtRead};
+    use rtk_identity::{DeviceProof, DeviceSetChange, IdentityEvent, IdentityRecord};
+    use rtk_proto::{Admitter, DeviceCertificate, Signed};
+    use rtk_sdk::{BrokerClient, ChainEntry, IdentityNotice};
+    use rtkd_core::endpoint::EndpointRuntime;
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    let principal = human.principal;
+    let connect = async |runtime: &EndpointRuntime| {
+        let client = BrokerClient::start(
+            runtime.endpoint().clone(),
+            connection
+                .connector(std::sync::Arc::new(SystemClock))
+                .unwrap(),
+        );
+        client.connected(Duration::from_secs(30)).await.unwrap();
+        client
+    };
+    let runtime = EndpointRuntime::open(member.state.path()).await.unwrap();
+    let endpoint = runtime.endpoint();
+    let client = connect(&runtime).await;
+    assert!(endpoint.journal_first_code(&client).await.unwrap());
+    assert_eq!(
+        endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
+        rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+            .unwrap()
+            .verifying_key()
+    );
+    let mut card = endpoint.identity_facts(principal).await.unwrap();
+    let key =
+        rtk_crypto::SigningKey::generate(&mut rtk_crypto::OsRng, rtk_crypto::KeyClass::Device);
+    let submit = async |n| {
+        let certificate = Signed::sign(
+            DeviceCertificate {
+                device: rtk_types::DeviceId::from_bytes([n; 16]),
+                device_key: key.verifying_key(),
+                admitted_by: Admitter::Device(human.device),
+                issued_at: SystemClock.now(),
+                ..card.chain[0].certificate.statement.clone()
+            },
+            &human.device_key,
+        )
+        .unwrap();
+        let proof = DeviceProof::direct(&certificate, &key).unwrap();
+        let signer = human.device_key.verifying_key();
+        let change = DeviceSetChange::Admitted {
+            certificate: certificate.clone(),
+            signer,
+            proof: proof.clone(),
+        };
+        let event = IdentityEvent::Record(IdentityRecord::DeviceSet(change))
+            .to_authority()
+            .unwrap();
+        let request = IdentitySubmit {
+            event,
+            authority: None,
+        };
+        let response: IdentityReceipt = client
+            .request(&request, Duration::from_secs(30))
+            .await
+            .unwrap();
+        (
+            ChainEntry {
+                certificate,
+                signer,
+                proof,
+            },
+            IdentityNotice {
+                receipt: response.receipt,
+                event: request.event,
+            },
+        )
+    };
+    let (a, b) = tokio::join!(submit(171), submit(172));
+    let mut entries = [a, b];
+    entries.sort_by_key(|(_, notice)| notice.receipt.statement.position);
+    let [(winner, earlier), (loser, later)] = entries;
+    assert!(earlier.receipt.statement.position < later.receipt.statement.position);
+    let expected = BTreeMap::from([
+        (human.device, human.device_key.verifying_key()),
+        (winner.certificate.statement.device, key.verifying_key()),
+    ]);
+    let listed = |devices: Vec<DeviceCertificate>| {
+        assert_eq!(devices.len(), expected.len());
+        devices
+            .into_iter()
+            .map(|c| (c.device, c.device_key))
+            .collect::<BTreeMap<_, _>>()
+    };
+    card.chain.push(loser.clone());
+    endpoint.record_principal(card).await.unwrap();
+    let held = endpoint.identity_facts(principal).await.unwrap();
+    assert_eq!(held.chain.last(), Some(&loser));
+    endpoint.take_identity_notices(vec![later]).await.unwrap();
+    client.stop().await.unwrap();
+    drop(client);
+    drop(runtime);
+    member.wait_for_keys();
+
+    // The earlier receipt arrives after a restart. Then the endpoint reads the
+    // complete journal in sequence, including the entries it heard separately.
+    let runtime = EndpointRuntime::open(member.state.path()).await.unwrap();
+    let endpoint = runtime.endpoint();
+    endpoint.take_identity_notices(vec![earlier]).await.unwrap();
+    let check = async || {
+        let facts = endpoint.identity_facts(principal).await.unwrap();
+        assert_eq!(facts.chain.last(), Some(&winner));
+        assert_eq!(
+            listed(
+                facts
+                    .chain
+                    .into_iter()
+                    .map(|entry| entry.certificate.statement)
+                    .collect()
+            ),
+            expected
+        );
+    };
+    check().await;
+    let client = connect(&runtime).await;
+    endpoint.sync_identity(&client).await.unwrap();
+    check().await;
+    let logged: KtCurrent = client
+        .request(&KtRead { principal }, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(listed(logged.entry.unwrap().devices), expected);
+    assert_eq!(listed(org.kt_devices(running, principal).await), expected);
+    client.stop().await.unwrap();
+}
+
 /// §4.6: where the org runs its own authority, a member who lost every device comes back with one
 /// command on the new one. The authority is away when it is first asked; asked again it admits the
 /// device once, and the code is spent. The fixture enrolls the member and names its recovery
-/// signer, because no shipped client enrolls a human there yet.
+/// signer separately to exercise the direct authority API.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority() {
     let mut org = Org::new();
-    let (offline, provision, kt, broker) = certified(&mut org);
+    let (offline, provision, kt, broker) = certified(&mut org).await;
     let running = host(&org).await;
     let lost = Member::new(&provision, &kt);
     let human = lost.enroll(&mut org, &running, 2).await;
-    let code = rtk_identity::RecoveryCode::from_bytes(&human.recovery_code).unwrap();
-    let binding = rtk_proto::Signed::sign(
-        rtk_identity::RecoveryBinding {
-            principal: human.principal,
-            key: code.verifying_key(),
-            bound_at: SystemClock.now(),
-        },
-        &human.device_key,
-    )
-    .unwrap();
-    running
-        .call(AuthorityRequest::BindRecoverySigner(binding))
-        .await
-        .unwrap();
-    drop(lost);
-
+    // Direct enrollment must complete the same handoff as the commands.
+    // Private registration alone gives other devices no journal evidence.
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(lost.state.path())
+            .await
+            .unwrap();
+        let endpoint = runtime.endpoint();
+        let binding = endpoint
+            .identity_facts(human.principal)
+            .await
+            .unwrap()
+            .recovery_binding
+            .unwrap();
+        let key = rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+            .unwrap()
+            .verifying_key();
+        assert_eq!(binding.statement.key, key);
+        running
+            .call(AuthorityRequest::BindRecoverySigner(binding))
+            .await
+            .unwrap();
+    }
     let principal = human.principal.to_string();
     let new = Member::new(&provision, &kt);
     let request = new.done(&["enroll", "--recover", &principal]);
@@ -627,6 +795,14 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
 
     let (genuine, following) = recovered_with(&written(&human.recovery_code), &request);
     let present = ["enroll", "--recovery-proof", genuine.as_str()];
+    // Private registration alone cannot spend the code. After publication the
+    // very same request and proof must still work, even on another server start.
+    let pending = new.run(&present);
+    assert_eq!(pending["outcome"], "not-admitted", "{pending}");
+    let connection =
+        rtkd_core::connection::read(&lost.state.path().join("connection.toml")).unwrap();
+    check_device_history(&lost, &connection, &human, &org, &running).await;
+    drop(lost);
     running.stop().await;
     assert_ne!(new.run(&present)["status"], "completed");
     let running = host(&org).await;
@@ -675,14 +851,48 @@ async fn a_member_comes_back_with_a_recovery_code_through_the_orgs_own_authority
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
     let mut org = Org::new();
-    let (_offline, provision, kt, _broker) = certified(&mut org);
+    let (_offline, provision, kt, _broker) = certified(&mut org).await;
     let running = host(&org).await;
     let home = Member::new(&provision, &kt);
     let human = home.enroll(&mut org, &running, 2).await;
     support::keep_controllers(home.state.path(), &human);
+    // A contact known only on the first device. No shared space can supply it later.
+    use rtkd_core::endpoint::EndpointRuntime;
+    let other = Member::new(&provision, &kt);
+    let peer = other.enroll(&mut org, &running, 3).await;
+    let facts = EndpointRuntime::open(other.state.path())
+        .await
+        .unwrap()
+        .endpoint()
+        .identity_facts(peer.principal)
+        .await
+        .unwrap();
+    EndpointRuntime::open(home.state.path())
+        .await
+        .unwrap()
+        .endpoint()
+        .record_principal(facts.clone())
+        .await
+        .unwrap();
     let up = home.up(&provision);
     assert_eq!(up["status"], "completed", "{up}");
 
+    let words = "lantern orbit canyon velvet harbor meadow";
+    phrase(&home, words);
+    let saved = home.done(&[
+        "backup",
+        "create",
+        "--at-authority",
+        "--passphrase-file",
+        "words",
+        "--output-dir",
+        "local",
+    ]);
+    assert!(
+        saved["notices"].to_string().contains("host path"),
+        "{saved}"
+    );
+    assert!(!saved["spaces"].as_array().unwrap().is_empty());
     let rtkd = support::binary();
     let pocket = tempfile::tempdir().unwrap();
     let phone = second_device::SecondDevice::new(&pocket.path().join("phone"), None);
@@ -711,6 +921,32 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
     let up = new.up(&provision);
     assert_eq!(up["status"], "completed", "{up}");
     assert_eq!(up["result"]["principal"], principal.as_str());
+    // No file from home is carried to the recovered device (§4.11, §7.9).
+    let fetch = [
+        "backup",
+        "restore",
+        "--at-authority",
+        "--passphrase-file",
+        "words",
+    ];
+    phrase(&new, "different words");
+    let refused = new.run(&fetch);
+    assert_eq!(refused["outcome"], "decrypt-failed", "{refused}");
+    std::fs::remove_file(new.workspace.path().join("words")).unwrap();
+    phrase(&new, words);
+    let restored = new.done(&fetch);
+    assert_eq!(restored["expires"], saved["expires"]);
+    assert_eq!(restored["spaces"], saved["spaces"]);
+    assert!(restored["contacts"].as_u64().unwrap() >= 1);
+    new.stop();
+    let held = EndpointRuntime::open(new.state.path())
+        .await
+        .unwrap()
+        .endpoint()
+        .identity_facts(peer.principal)
+        .await
+        .unwrap();
+    assert_eq!(held.credential, facts.credential);
     running.stop().await;
 }
 
@@ -721,7 +957,7 @@ async fn the_orgs_own_authority_knows_a_second_device_and_a_changed_code() {
 async fn the_orgs_own_authority_renews_its_members_and_nobody_it_revoked() {
     use rtk_types::DurationMs;
     let mut org = Org::new();
-    let (_offline, provision, kt, _broker) = certified(&mut org);
+    let (offline, provision, kt, _broker) = certified(&mut org).await;
     let running = host(&org).await;
     let [present, away, revoked] = [(); 3].map(|()| Member::new(&provision, &kt));
     let start = SystemClock.now();
@@ -730,15 +966,20 @@ async fn the_orgs_own_authority_renews_its_members_and_nobody_it_revoked() {
     let present_human = present.enroll_until(&mut org, &running, 2, soon).await;
     let away_human = away.enroll_until(&mut org, &running, 3, at_once).await;
     let revoked_human = revoked.enroll_until(&mut org, &running, 4, at_once).await;
-    let revoke = org.command(rtk_authority::Revoke {
-        id: rtk_proto::RevocationId::from_bytes([9; 16]),
-        target: rtk_proto::RevocationTarget::Principal(revoked_human.principal),
-        compromised_since: None,
-    });
-    running
-        .call(AuthorityRequest::Revoke(revoke))
-        .await
-        .unwrap();
+    let decision = step(
+        &[
+            "revoke",
+            "--state-dir",
+            org.state.path().to_str().unwrap(),
+            "--key-dir",
+            offline.path("operator").to_str().unwrap(),
+            "--principal",
+            &revoked_human.principal.to_string(),
+        ],
+        "",
+    )
+    .unwrap();
+    assert!(decision[0]["revoked"].is_object());
 
     assert_eq!(present.up(&provision)["status"], "completed");
     let left = at_once.saturating_since(SystemClock.now()).as_millis();
@@ -769,7 +1010,7 @@ async fn the_authoritys_certificate_is_renewed_under_the_same_root() {
     use rtk_crypto::KeyStore;
     use rtk_types::DurationMs;
     let mut org = Org::new();
-    let (mut offline, mut provision, kt, broker) = certified(&mut org);
+    let (mut offline, mut provision, kt, broker) = certified(&mut org).await;
     // The same org a year later: its certificate has a minute left.
     let ends = SystemClock.now().saturating_add(DurationMs::from_mins(1));
     let mut trust = trust_of(&offline.trust);
@@ -845,4 +1086,595 @@ async fn the_authoritys_certificate_is_renewed_under_the_same_root() {
     let entry = org.kt_entry(&running, human.principal).await.unwrap();
     assert!(entry.credentials.iter().all(|held| held.expiry > ends));
     running.stop().await;
+}
+
+#[path = "support/home.rs"]
+mod homes;
+
+fn enrolled_home(org: &Org, member: &Member, expected: &Value) -> [u8; 16] {
+    let (organization, principal, number) = homes::home(member.state.path());
+    assert_eq!(organization, org.org);
+    assert_eq!(&serde_json::to_value(principal).unwrap(), expected);
+    number
+}
+
+fn phrase(member: &Member, text: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(member.workspace.path().join("words"))
+        .unwrap();
+    writeln!(file, "{text}").unwrap();
+}
+
+impl Offline {
+    fn invite(&self, org: &Org, member: &Member) -> (Value, String) {
+        org_commands::invite(
+            org,
+            &self.path("operator"),
+            member.state.path(),
+            &member.workspace.path().join("invitation"),
+        )
+    }
+}
+
+/// §4.11, §7.9. A separately provisioned authority keeps the backup across
+/// shutdown. Neither the first device nor its workspace exists for the second fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invited_person_fetches_the_backup_before_and_after_the_authority_restarts() {
+    let mut org = Org::new();
+    let (offline, provision, kt, _) = certified(&mut org).await;
+    let running = host(&org).await;
+    let home = Member::new(&provision, &kt);
+    let (principal, code) = offline.invite(&org, &home);
+    let number = enrolled_home(&org, &home, &principal);
+    assert_eq!(home.up(&provision)["result"]["principal"], principal);
+    let words = "stream forest valley ocean winter tide";
+    phrase(&home, words);
+    let saved = home.done(&[
+        "backup",
+        "create",
+        "--at-authority",
+        "--passphrase-file",
+        "words",
+        "--output-dir",
+        "local",
+    ]);
+    assert!(!saved["spaces"].as_array().unwrap().is_empty());
+    std::fs::remove_dir_all(home.workspace.path().join("local")).unwrap();
+    let fetch = |member: &Member| {
+        let restored = member.done(&[
+            "backup",
+            "restore",
+            "--at-authority",
+            "--passphrase-file",
+            "words",
+        ]);
+        assert_eq!(restored["expires"], saved["expires"]);
+        assert_eq!(restored["spaces"], saved["spaces"]);
+    };
+    fetch(&home);
+    home.stop();
+    drop(home);
+    running.stop().await;
+
+    let restarted = host(&org).await;
+    let new = Member::new(&provision, &kt);
+    let request = new.done(&["enroll", "--recover", principal.as_str().unwrap()]);
+    let (proof, _) = recovered_with(&code, &request);
+    new.done(&["enroll", "--recovery-proof", &proof]);
+    assert_eq!(new.up(&provision)["result"]["principal"], principal);
+    phrase(&new, words);
+    fetch(&new);
+    assert_eq!(enrolled_home(&org, &new, &principal), number);
+    new.stop();
+    restarted.stop().await;
+}
+
+/// Only the host setup supplies the pins. Every invitation, approval and
+/// revocation goes through a shipped command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_device() {
+    use rtk_api::{
+        dto::{Reply, SecurityQuestion},
+        ops,
+    };
+    use serde_json::json;
+    use std::time::Duration;
+    let mut org = Org::new();
+    let (offline, provision, kt, _) = certified(&mut org).await;
+    let host = host(&org).await;
+    let operator = |action: &str, args: &[&str]| {
+        org_commands::operator(&org, &offline.path("operator"), action, args)
+    };
+    let owner = Member::new(&provision, &kt);
+    let guest = Member::new(&provision, &kt);
+    let (owner_id, _) = offline.invite(&org, &owner);
+    let (guest_id, _) = offline.invite(&org, &guest);
+    assert_ne!(
+        enrolled_home(&org, &owner, &owner_id),
+        enrolled_home(&org, &guest, &guest_id),
+    );
+    let directory = operator("members", &[]);
+    let members = directory["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["principal"], owner_id);
+    assert_eq!(members[1]["principal"], guest_id);
+    let guest_device = members[1]["devices"][0].as_str().unwrap();
+    // A new member has no local copy of the other member's card. Verify
+    // the server's actual checkpoint against the guest's independent pins.
+    let connection =
+        rtkd_core::connection::read(&guest.state.path().join("connection.toml")).unwrap();
+    let source = connection
+        .kt_source(std::sync::Arc::new(SystemClock))
+        .unwrap();
+    let url = format!("{}{}", source.broker, rtk_sdk::KT_CHECKPOINT_PATH);
+    let response = source
+        .network
+        .send(
+            rtk_net::HttpRequest::new(
+                http::Method::GET,
+                rtk_net::Destination::parse(&url).unwrap(),
+                zeroize::Zeroizing::new(Vec::new()),
+            ),
+            rtk_net::Limits::default(),
+            rtk_net::SendProgress::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status,
+        http::StatusCode::OK,
+        "independent checkpoint"
+    );
+    let note = rtk_kt::CheckpointNote::from_note(response.body.to_vec()).unwrap();
+    let trust = &connection.kt;
+    let now = SystemClock.now();
+    let freshness = rtk_kt::evaluate_freshness(
+        &note,
+        None,
+        &[],
+        &trust.witnesses,
+        now,
+        rtk_types::defaults::KT_MAX_STALENESS,
+        &trust.origin,
+        &trust.log_key,
+    )
+    .unwrap();
+    assert_eq!(freshness.require_fresh(now).unwrap().counted(), 2);
+
+    let owner_daemon = Daemon::start_shared(owner.state.path()).await;
+    let guest_daemon = Daemon::start_shared(guest.state.path()).await;
+    assert_eq!(owner.up(&provision)["result"]["principal"], owner_id);
+    assert_eq!(guest.up(&provision)["result"]["principal"], guest_id);
+    let until = |member: &Member, args: &[&str], ready: &dyn Fn(&Value) -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(180);
+        let mut outcomes = std::collections::BTreeMap::new();
+        loop {
+            let reply = member.run(args);
+            *outcomes.entry(reply["outcome"].to_string()).or_insert(0u32) += 1;
+            if ready(&reply) {
+                break reply["result"].clone();
+            }
+            if std::time::Instant::now() >= end {
+                for role in [&owner_daemon, &guest_daemon, &host] {
+                    for line in role
+                        .errors()
+                        .lines()
+                        .filter(|line| {
+                            line.contains("admission key")
+                                || line.contains("policy publication")
+                                || line.contains("transparency")
+                                || line.contains("witness")
+                        })
+                        .take(6)
+                    {
+                        eprintln!("{line}");
+                    }
+                }
+                panic!("{args:?} {outcomes:?}: {reply}");
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
+    policy.discoverability = rtk_types::Discoverability::Unlisted;
+    policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
+    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
+    policy.expansion_hold = false;
+    policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
+    let create = json!({
+        "name": "team", "template": "template.team", "confidentiality": policy.confidentiality,
+        "discoverability": policy.discoverability, "required_capabilities": [],
+        "retention": null, "policy": policy, "profile": "standard", "history_policy": "none",
+        "archive_custodians": [], "witnesses": null, "kt_max_staleness": null, "verified_within": null,
+    }).to_string();
+    let completed = |reply: &Value| reply["status"] == "completed";
+    let space = until(&owner, &["space", "create", "--args", &create], &completed)["space"].clone();
+    let ask = json!({"space": space, "note": "let me in", "introduction": null}).to_string();
+    let request = until(&guest, &["join", "--args", &ask], &completed)["request"].clone();
+    let approve = json!({"request": request,"approve":true,"proposal":null}).to_string();
+    until(&owner, &["join", "approve", "--args", &approve], &|reply| {
+        reply["outcome"] == "durably-queued"
+    });
+    // Both people decide (§4.3, §12.9). Asking for entry did not accept an
+    // invitation from a stranger on the guest's behalf.
+    let held = |item: &Value| item["sender"] == owner_id && item["space"] == space;
+    let airlock = until(&guest, &["airlock", "list"], &|reply| {
+        reply["result"]["held"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(held))
+    });
+    let invitation = airlock["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| held(item))
+        .unwrap();
+    assert_eq!(invitation["introduction"], true);
+    let proposal = invitation["proposal"].as_str().unwrap();
+    let shown = guest.run(&["confirm", proposal]);
+    let decision = shown["reason"].as_str().unwrap();
+    let (_, code) = decision.rsplit_once("Code: ").expect("guest confirmation");
+    let accepted = guest.run(&["confirm", proposal, "--code", code]);
+    assert_eq!(accepted["outcome"], "durably-queued");
+    let get = json!({"space": space, "request": request}).to_string();
+    until(&guest, &["request", "get", "--args", &get], &|reply| {
+        let status = &reply["result"]["status"];
+        assert!(status["outcome"].is_null(), "{status}");
+        status["accepted"] == true
+    });
+    let read = json!({"space": space}).to_string();
+    until(&guest, &["space", "get", "--args", &read], &completed);
+    let question = SecurityQuestion::Readers {
+        space: serde_json::from_value(space).unwrap(),
+    };
+    let readers = async || {
+        let answer = owner_daemon
+            .client()
+            .call::<ops::SecurityAnswer>(&question, Duration::from_secs(10))
+            .await
+            .unwrap();
+        let Reply::Completed { result } = answer.reply else {
+            panic!("reader roster")
+        };
+        let rtk_labels::TypedAnswer::Confidentiality(view) = result.answer() else {
+            panic!("reader roster")
+        };
+        (
+            view.epoch,
+            view.roster
+                .iter()
+                .map(|r| r.device.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (before, devices) = readers().await;
+    assert!(devices.iter().any(|id| id == guest_device));
+    guest_daemon.stop().await;
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(guest.state.path())
+            .await
+            .unwrap();
+        let posture = runtime
+            .endpoint()
+            .posture(runtime.device())
+            .await
+            .unwrap()
+            .unwrap();
+        let issued = posture.statement.issued.unwrap();
+        let named = issued.named.expect("the service names the enrolled device");
+        let root = provision.anchor.org_root().unwrap();
+        let name =
+            rtk_identity::NamedDevice::verify(&named, &issued.authority, &root, SystemClock.now())
+                .unwrap();
+        assert_eq!(name.device, runtime.device());
+        assert_eq!(name.key, runtime.endpoint().device_key());
+
+        // This broker's private index of admitted devices is a different log.
+        // The signed revocation and burn snapshot must not assert its head as
+        // the one this member witnessed from the organization's authority.
+        use rtk_broker::endpoint_feeds::{FeedQuery, FeedSnapshot};
+        runtime
+            .start_remote_broker(&provision.endpoint)
+            .await
+            .unwrap();
+        let client = runtime.sequencer().await.unwrap();
+        let checkpoint = async || {
+            let rtkd_core::roles::AuthorityResponse::Checkpoint(Some(note)) =
+                host.call(AuthorityRequest::Checkpoint).await.unwrap().0
+            else {
+                panic!("missing authority checkpoint")
+            };
+            note.verify_log_signature(&trust.log_key).unwrap();
+            (note.head().size, note.head().root)
+        };
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let before = checkpoint().await;
+                let frame = client
+                    .domain_request(
+                        rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+                        "endpoint.feeds".into(),
+                        FeedQuery {
+                            nonce: [42; 32],
+                            device: runtime.device(),
+                            spaces: Vec::new(),
+                            cursors: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let snapshot: rtk_proto::Signed<FeedSnapshot> =
+                    rtk_codec::from_slice(&frame.body).unwrap();
+                let snapshot = snapshot.verify(&provision.broker).unwrap();
+                assert_eq!(snapshot.nonce, [42; 32]);
+                let heads = snapshot
+                    .feeds
+                    .as_ref()
+                    .unwrap()
+                    .verify(&provision.broker)
+                    .unwrap();
+                assert!(heads.revocation_head.is_some() && heads.burn_head.is_some());
+                if before == checkpoint().await {
+                    let head = heads.kt_head.as_ref().expect("the log is available");
+                    assert_eq!((head.tree_size, head.root_hash), before);
+                    assert!(heads.kt_at.is_some());
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("a stable authority checkpoint");
+        runtime.shutdown().await;
+    }
+    operator(
+        "revoke",
+        &[
+            "--principal",
+            guest_id.as_str().unwrap(),
+            "--device",
+            guest_device,
+        ],
+    );
+    let roster = operator("members", &[]);
+    assert_eq!(roster["members"][1]["principal"], guest_id);
+    assert_eq!(roster["members"][1]["devices"], json!([]));
+    tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            let (after, devices) = readers().await;
+            if !devices.iter().any(|id| id == guest_device) {
+                assert_eq!(after, before + 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("the owner removes the revoked device");
+    owner_daemon.stop().await;
+    host.stop().await;
+}
+
+/// §4.6. Local acceptance cannot rewrite an earlier private registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_registration_disagreement_directs_the_owner_to_a_new_invitation() {
+    use rtk_identity::{DeviceSetChange, IdentityRecord, RecoveryBinding, RecoveryCode};
+    use rtk_proto::Signed;
+    use serde_json::json;
+    let mut org = Org::new();
+    let (offline, provision, kt, _) = certified(&mut org).await;
+    let running = host(&org).await;
+    let home = Member::new(&provision, &kt);
+    let human = home.enroll(&mut org, &running, 2).await;
+    support::keep_controllers(home.state.path(), &human);
+    let other = RecoveryCode::generate(&mut rtk_crypto::OsRng);
+    {
+        let runtime = rtkd_core::endpoint::EndpointRuntime::open(home.state.path())
+            .await
+            .unwrap();
+        let endpoint = runtime.endpoint();
+        let original = endpoint
+            .identity_facts(human.principal)
+            .await
+            .unwrap()
+            .recovery_binding
+            .unwrap();
+        let registered = original.statement.key;
+        running
+            .call(AuthorityRequest::BindRecoverySigner(original))
+            .await
+            .unwrap();
+        endpoint
+            .recovery_binding_recorded(registered)
+            .await
+            .unwrap();
+        let connection =
+            rtkd_core::connection::read(&home.state.path().join("connection.toml")).unwrap();
+        let client = rtk_sdk::BrokerClient::start(
+            endpoint.clone(),
+            connection
+                .connector(std::sync::Arc::new(SystemClock))
+                .unwrap(),
+        );
+        client
+            .connected(std::time::Duration::from_secs(30))
+            .await
+            .unwrap();
+        let binding = Signed::sign(
+            RecoveryBinding {
+                principal: human.principal,
+                key: other.verifying_key(),
+                bound_at: SystemClock.now(),
+            },
+            &human.device_key,
+        )
+        .unwrap();
+        endpoint
+            .submit_identity_record(
+                &client,
+                IdentityRecord::DeviceSet(DeviceSetChange::RecoveryBound {
+                    binding: binding.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        // A submission receipt alone does not establish which code was first.
+        endpoint.sync_identity(&client).await.unwrap();
+        assert!(endpoint.foreign_first_code().await.unwrap().is_some());
+        assert!(
+            running
+                .call(AuthorityRequest::BindRecoverySigner(binding))
+                .await
+                .is_err()
+        );
+        client.stop().await.unwrap();
+    }
+    // Follow the alert's instructions on a real second device. The first
+    // device alone cannot confirm this decision.
+    assert_eq!(home.up(&provision)["status"], "completed");
+    let rtkd = support::binary();
+    let pocket = tempfile::tempdir().unwrap();
+    let phone = second_device::SecondDevice::new(&pocket.path().join("phone"), None);
+    let admit = phone.join(&rtkd, &home.done(&["enroll", "--add-device"]));
+    let admitted = home.done(&admit.each_ref().map(String::as_str));
+    let finished = phone.step(&rtkd, "finish", admitted["handover"].as_str().unwrap());
+    assert!(finished["unconfirmed_code"].is_string());
+    let status = home.done(&["daemon", "status"]);
+    let alert = status["foreign_codes"][0]["alert"].as_str().unwrap();
+    let args = json!({"alerts": [alert]}).to_string();
+    // The authority publishes the new device's declaration asynchronously.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let asked = loop {
+        let reply = home.run(&["device", "accept-alerts", "--args", &args]);
+        if reply["outcome"] != "separation-required" || std::time::Instant::now() >= deadline {
+            break reply;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    };
+    assert_eq!(asked["outcome"], "ceremony-required", "{asked}");
+    let get = json!({"proposal": asked["proposal_id"]}).to_string();
+    let shown = home.done(&["proposal", "get", "--args", &get]);
+    let (_, confirmation) = phone.confirm(&rtkd, "confirm", &shown.to_string());
+    let confirmed = home.run(&["confirm", "--args", &confirmation]);
+    assert_eq!(confirmed["outcome"], "durably-queued", "{confirmed}");
+    let up = home.up(&provision);
+    let note = up["result"]["recovery_note"].as_str().unwrap();
+    assert!(
+        note.contains("different first code") && note.contains("new invitation"),
+        "{note}"
+    );
+    let status = home.done(&["daemon", "status"]);
+    assert!(
+        status["accepted_codes"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("different first code")
+    );
+    let enrolled = home.enrollment_note();
+    assert!(enrolled.contains("different first code") && !enrolled.contains("check-code"));
+    home.stop();
+    let replacement = Member::new(&provision, &kt);
+    let (id, code) = offline.invite(&org, &replacement);
+    assert_ne!(id, human.principal.to_string());
+    assert_eq!(replacement.up(&provision)["result"]["principal"], id);
+    replacement.stop();
+    let returning = Member::new(&provision, &kt);
+    let request = returning.done(&["enroll", "--recover", id.as_str().unwrap()]);
+    let (proof, _) = recovered_with(&code, &request);
+    returning.done(&["enroll", "--recovery-proof", &proof]);
+    assert_eq!(returning.up(&provision)["result"]["principal"], id);
+    returning.stop();
+    running.stop().await;
+}
+
+/// A person's first device whose first code the journal has, while its organization's separate
+/// authority, reached through `running`, did not confirm the registration to it.
+async fn unconfirmed(
+    org: &mut Org,
+    provision: &RemoteBrokerProvision,
+    kt: &Watched,
+    running: &Daemon,
+) -> Member {
+    let home = Member::new(provision, kt);
+    let human = home.enroll(org, running, 2).await;
+    support::keep_controllers(home.state.path(), &human);
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open(home.state.path())
+        .await
+        .unwrap();
+    let endpoint = runtime.endpoint();
+    let connection =
+        rtkd_core::connection::read(&home.state.path().join("connection.toml")).unwrap();
+    let client = rtk_sdk::BrokerClient::start(
+        endpoint.clone(),
+        connection
+            .connector(std::sync::Arc::new(SystemClock))
+            .unwrap(),
+    );
+    client
+        .connected(std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(endpoint.journal_first_code(&client).await.unwrap());
+    assert_eq!(
+        endpoint.recovery_code_recorded().await.unwrap().unwrap().0,
+        rtk_identity::RecoveryCode::from_bytes(&human.recovery_code)
+            .unwrap()
+            .verifying_key()
+    );
+    client.stop().await.unwrap();
+    home
+}
+
+/// §4.6. The journal receipt alone is insufficient after the device lost
+/// the reply from the authority. It can check again after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn separate_registration_is_confirmed_before_recommending_the_code() {
+    let mut org = Org::new();
+    let (_, provision, kt, _) = certified(&mut org).await;
+    let running = host(&org).await;
+    let home = unconfirmed(&mut org, &provision, &kt, &running).await;
+    home.done(&["daemon", "status"]);
+    running.stop().await;
+    let note = home.enrollment_note();
+    assert!(
+        note.contains("authority") && !note.contains("check-code"),
+        "{note}"
+    );
+    let running = host(&org).await;
+    let ready = home.up(&provision);
+    assert!(
+        ready["result"]["recovery_note"]
+            .as_str()
+            .unwrap()
+            .contains("check-code"),
+        "{ready}"
+    );
+    home.stop();
+    running.stop().await;
+}
+
+/// §4.6. A server put back from a copy answers no enrollment step, and says so as a server without
+/// a separate authority does. The person still hears that nobody confirmed the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_that_reaches_no_authority_does_not_confirm_the_code() {
+    let mut org = Org::new();
+    let (_, provision, kt, broker) = certified(&mut org).await;
+    let running = host(&org).await;
+    let home = unconfirmed(&mut org, &provision, &kt, &running).await;
+    running.stop().await;
+    rtk_broker::place::declare_copy(&broker).unwrap();
+    let running = host(&org).await;
+    // `up` itself ends here: the restored server has yet to be told what it lost.
+    let up = home.up(&provision);
+    assert_eq!(up["outcome"], "outcome-unknown: evidence-gap", "{up}");
+    let note = home.enrollment_note();
+    home.stop();
+    running.stop().await;
+    assert!(
+        note.contains("cannot confirm") && !note.contains("check-code"),
+        "{note}"
+    );
 }

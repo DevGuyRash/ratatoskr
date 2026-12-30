@@ -2,6 +2,14 @@
 
 A person has one device that decides for them. When it is lost, the recovery code puts another in its place. This note says what the principal's identity journal accepts for that, and what somebody gains who holds one piece of it. The steps for the person are in `crates/rtkd-core/README.md`, "Replacing the device that decides for you".
 
+## Evidence in a device history
+
+The original certificate and its admitting key travel with a `DeviceProof` in `ChainEntry` and in the journal's `Admitted` record. For a recovery the journal carries the signed announcement and the countersigned code change together. A reader retains the announcement in the chain and verifies it with the admitted key on reconstruction. The authority retains proofs by device ID across restart and transfer. A derived current certificate after rotation has no new admission proof.
+
+A linked device signs its offer. The stored evidence carries the org, both nonces, expiry and offer signature. The certificate supplies the principal, device IDs and new key, and the admitting signature identifies the approving key. The ceremony checks expiry. Later readers reconstruct the invitation digest and verify the offer regardless of their clock. Direct admissions use the device's signature over the issued certificate digest. The first device uses its self-signature or the enrollment authority's attestation after ticket verification.
+
+Both device keys sign the same rotation body, including the principal from the surrounding record. Neither removal nor rotation releases a key. These development formats replace histories without the required proofs. They have no migration.
+
 ## What the journal accepts
 
 | Statement | Who signs it | What it does |

@@ -77,13 +77,23 @@ impl Pair {
     /// Alice changes the rules, and `present` read that.
     async fn changes_for(&self, present: &[&Member], retention: RetentionClass) {
         let alice = &self.world.alice.endpoint;
-        let base = alice.space_info(self.space).await.unwrap();
-        let change = PolicyChange {
-            retention: Some(retention),
-            ..Default::default()
-        };
-        let changed = alice.change_space_policy(self.space, base.policy_generation, change);
-        let (id, next) = changed.await.unwrap();
+        let queued = std::sync::Mutex::new(None);
+        // After a burn her device renews its keys by itself (§8.1), and no change goes out meanwhile.
+        common::eventually(alice, || async {
+            let base = alice.space_info(self.space).await.unwrap();
+            let change = PolicyChange {
+                retention: Some(retention),
+                ..Default::default()
+            };
+            let changed = alice.change_space_policy(self.space, base.policy_generation, change);
+            match changed.await {
+                Ok(change) => *queued.lock().unwrap() = Some(change),
+                Err(error) => assert_eq!(error.outcome(), Outcome::CasConflict),
+            }
+            queued.lock().unwrap().is_some()
+        })
+        .await;
+        let (id, next) = queued.into_inner().unwrap().unwrap();
         self.world.client.wait_accepted(id, WAIT).await.unwrap();
         for member in present {
             common::eventually(&member.endpoint, || async {

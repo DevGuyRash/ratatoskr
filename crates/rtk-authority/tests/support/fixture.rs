@@ -209,6 +209,7 @@ impl Fixture {
             })
             .collect();
         EnrollmentPlan {
+            home_nonce: None,
             principal: PrincipalId::from_bytes([n; 16]),
             kind,
             controllers: (kind != PrincipalKind::Human)

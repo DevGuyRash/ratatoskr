@@ -345,6 +345,7 @@ both_backends!(
             let land = async |header: rtk_proto::PublicHeader| {
                 let header = Signed::sign(header, &signer()).unwrap();
                 let annotation = rtk_proto::DeliveryAnnotation {
+                    readmitted: None,
                     space: space(),
                     seq: Seq(9),
                     generation: Generation(1),
