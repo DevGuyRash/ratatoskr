@@ -799,6 +799,7 @@ async fn each_new_principal_between_registration_and_the_first_scan_counts() {
             .delivered
     );
     assert_eq!(s.notices()[0]["count"], "2–5");
+    assert_eq!(s.notices()[0]["event"], "new-member");
     assert_eq!(
         sender
             .pass(&s.registration, &s.aliases)
@@ -836,4 +837,120 @@ async fn a_platform_refusal_does_not_renew_the_original_retry_horizon() {
     assert!(s.registration.pending().await.unwrap().is_empty());
     assert_eq!(s.fake.count(), 2);
     assert!(s.registration.delivered_notices().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_message_preserves_each_locator_when_several_messages_are_waiting() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(immediate(), true).await;
+    s.peer_says("one").await;
+    s.peer_says("two").await;
+    let sender = s.sender(clock());
+    for _ in 0..2 {
+        assert!(
+            sender
+                .pass(&s.registration, &s.aliases)
+                .await
+                .unwrap()
+                .delivered
+        );
+    }
+    let notices = s.notices();
+    assert_eq!(notices.len(), 2);
+    assert_ne!(notices[0]["locator"], notices[1]["locator"]);
+    assert!(
+        notices
+            .iter()
+            .all(|n| n["event"] == "new-message" && n["count"] == "1")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hourly_summary_separates_messages_from_requests_still_open_when_due() {
+    let _serial = SERIAL.lock().await;
+    let time = Arc::new(deployment::OffsetClock::default());
+    let s = Scenario::with_clock(
+        Platform::Slack,
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            choice: DigestChoice::Summary,
+            cadence: Cadence::Hourly,
+        },
+        false,
+        time.clone(),
+    )
+    .await;
+    s.peer_says("progress").await;
+    let peer = &s.alice.endpoint;
+    let right = rtk_policy::Right::new(sdk::CHARGE_E2).unwrap();
+    peer.authorize_outbound_ops(&s.a, s.space, vec![right.clone()])
+        .await
+        .unwrap();
+    for mins in [10, 120] {
+        let capability = peer
+            .grant_capability(
+                s.space,
+                peer.device_key(),
+                [right.clone()].into(),
+                DurationMs::from_mins(30),
+            )
+            .await
+            .unwrap();
+        let (id, request) = peer
+            .request(rtk_sdk::RequestSpec {
+                space: s.space,
+                thread: peer.space_info(s.space).await.unwrap().main_thread,
+                op: sdk::CHARGE_E2.into(),
+                args: rtk_codec::to_vec(&1u32).unwrap(),
+                capability,
+                deadline: peer.now().saturating_add(DurationMs::from_mins(mins)),
+                parent: None,
+                audience: rtk_proto::Audience::ThreadSubscribers,
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+            })
+            .await
+            .unwrap();
+        s.a.wait_accepted(id, sdk::WAIT).await.unwrap();
+        sdk::eventually(&s.bob.endpoint, || async {
+            s.bob
+                .endpoint
+                .request_snapshot(s.space, request)
+                .await
+                .unwrap()
+                .is_some()
+        })
+        .await;
+    }
+    let sender = s.sender(time.clone());
+    assert_eq!(
+        sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .observed,
+        3
+    );
+    time.advance(DurationMs::from_mins(61));
+    for client in [&s.a, &s.b] {
+        sdk::eventually(&s.bob.endpoint, || async {
+            client.refresh_authority().await.is_ok()
+        })
+        .await;
+    }
+    for _ in 0..2 {
+        assert!(
+            sender
+                .pass(&s.registration, &s.aliases)
+                .await
+                .unwrap()
+                .delivered
+        );
+    }
+    let notices = s.notices();
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0]["event"], "digest");
+    assert_eq!(notices[1]["event"], "request");
+    assert!(notices.iter().all(|n| n["count"] == "1"));
+    assert!(s.registration.pending().await.unwrap().is_empty());
 }

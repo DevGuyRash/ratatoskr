@@ -27,6 +27,7 @@ struct Item {
     activity: Activity,
     count: u64,
     started: Option<Timestamp>,
+    ready: bool,
 }
 pub struct Batch {
     pub(crate) started: Timestamp,
@@ -70,6 +71,15 @@ pub(crate) enum Accumulation {
 }
 
 impl Registration {
+    pub(crate) fn summary(&self) -> bool {
+        matches!(
+            self.config.mode,
+            Mode::Notify {
+                choice: DigestChoice::Summary,
+                ..
+            }
+        )
+    }
     pub async fn accumulate(
         &self,
         activity: Activity,
@@ -129,6 +139,7 @@ impl Registration {
                     activity,
                     count,
                     started: None,
+                    ready: false,
                 });
                 put(tx, &k, &p)?;
                 Ok(Accumulation::Added)
@@ -145,7 +156,9 @@ impl Registration {
     ) -> Result<Option<Batch>> {
         let _admit = self.admit(now).await?;
         let Mode::Notify {
-            cadence, opt_ins, ..
+            cadence,
+            opt_ins,
+            choice,
         } = self.config.mode
         else {
             return Err(Outcome::PolicyDenied.into());
@@ -159,42 +172,45 @@ impl Registration {
                 pending
                     .items
                     .retain(|item| eligible.contains(&item.activity.message));
-                if pending.items.is_empty() {
+                if pending
+                    .since
+                    .is_some_and(|since| now.saturating_since(since) >= cadence.interval())
+                {
+                    for item in &mut pending.items {
+                        item.ready = true;
+                    }
+                }
+                if pending.items.iter().all(|item| item.ready) {
                     pending.since = None;
                 }
                 put(tx, &k, &pending)?;
                 Ok(pending)
             })
             .await?;
-        let Some(since) = p.since else {
+        let Some(first) = p.items.first().filter(|item| item.ready) else {
             return Ok(None);
         };
-        if now
-            .checked_since(since)
-            .is_none_or(|age| age < cadence.interval())
-        {
-            return Ok(None);
-        }
-        // New arrivals must never inherit a previous refusal or renew its horizon.
-        let Some(first) = p.items.first() else {
-            return Ok(None);
+        // A summary uses one closed-schema notice per category. A view-limited
+        // item may only contribute to new-message. Other choices keep each locator.
+        let summary = choice == DigestChoice::Summary;
+        let category = |item: &Item| match item.activity.event {
+            Event::NewMessage | Event::Mention | Event::Reply
+                if summary && !item.activity.per_principal_burn =>
+            {
+                Event::Digest
+            }
+            event => event,
         };
+        let event = category(first);
         let started = first.started;
         let items: Vec<_> = p
             .items
             .iter()
-            .filter(|item| item.started == started)
+            .filter(|item| item.ready && item.started == started && category(item) == event)
+            .take(if summary { p.items.len() } else { 1 })
             .collect();
         let Some(last) = items.last() else {
             return Ok(None);
-        };
-        // View-limited activity can expose only new-message, even inside a summary.
-        let event = if items.iter().any(|v| v.activity.per_principal_burn) {
-            Event::NewMessage
-        } else if items.len() == 1 && cadence == crate::registration::Cadence::Immediate {
-            last.activity.event
-        } else {
-            Event::Digest
         };
         let notice = Notice::build(
             aliases,
@@ -202,11 +218,7 @@ impl Registration {
             event,
             items.iter().map(|item| item.count).sum(),
             last.activity.locator.clone(),
-            if items.len() == 1 && cadence == crate::registration::Cadence::Immediate {
-                last.activity.sender
-            } else {
-                None
-            },
+            if !summary { last.activity.sender } else { None },
             opt_ins,
         )
         .map_err(crate::error::mapped)?;
@@ -217,13 +229,12 @@ impl Registration {
             ids: items.into_iter().map(|a| a.activity.message).collect(),
         }))
     }
-    pub async fn acknowledge_digest(&self, batch: Batch, now: Timestamp) -> Result<()> {
+    pub async fn acknowledge_digest(&self, batch: Batch, _now: Timestamp) -> Result<()> {
         let k = key("digest", &self.config.id)?;
         self.store
             .transaction(move |tx| {
                 let mut p: Pending = get(tx, &k)?.unwrap_or_default();
                 p.items.retain(|a| !batch.ids.contains(&a.activity.message));
-                p.since = (!p.items.is_empty()).then_some(now);
                 put(tx, &k, &p)
             })
             .await
@@ -295,7 +306,6 @@ impl Registration {
                     let mut p: Pending = get(tx, &digest_key)?.unwrap_or_default();
                     p.items
                         .retain(|a| !flight.ids.contains(&a.activity.message));
-                    p.since = (!p.items.is_empty()).then_some(now);
                     put(tx, &digest_key, &p)?;
                 }
                 put(tx, &flight_key, &None::<Flight>)

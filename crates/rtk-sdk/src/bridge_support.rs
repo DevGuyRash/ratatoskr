@@ -86,16 +86,60 @@ fn message_facts(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
     })
 }
 
+fn notice_source(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef, summary: bool) -> Result<()> {
+    let facts = message_facts(ctx, message)?;
+    if summary && facts.kind == Kind::Request && !facts.view_limited {
+        let held = crate::receive::held(ctx.tx, message)?;
+        let request =
+            crate::request::load(ctx.tx, message.space, held.header.statement.request_id)?;
+        if !request
+            .is_some_and(|r| r.message() == message && r.result.is_none() && r.deadline > ctx.now)
+        {
+            return Err(Outcome::NotVisible.into());
+        }
+    }
+    Ok(())
+}
+
 impl Endpoint {
-    /// Authorize every contribution to a notice against one retention snapshot (§17.6).
-    /// Even a message which supplies only part of a count needs to pass.
-    pub async fn check_notice_sources(&self, messages: &BTreeSet<MessageRef>) -> Result<()> {
+    /// Authorize every contribution against one snapshot, including the current
+    /// standing of each request reported as open in a periodic summary (§17.6).
+    pub async fn check_notice_sources(
+        &self,
+        messages: &BTreeSet<MessageRef>,
+        summary: bool,
+    ) -> Result<()> {
         let messages = messages.clone();
         self.run_changed(move |ctx| {
             for message in messages {
-                message_facts(ctx, message)?;
+                notice_source(ctx, message, summary)?;
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// Filter a pending digest. Only a final refusal removes a contribution.
+    pub async fn eligible_notice_sources(
+        &self,
+        messages: Vec<MessageRef>,
+        summary: bool,
+    ) -> Result<BTreeSet<MessageRef>> {
+        rtk_env::failpoint!("bridge.message_facts")?;
+        self.run_changed(move |ctx| {
+            let mut eligible = BTreeSet::new();
+            for message in messages {
+                match notice_source(ctx, message, summary) {
+                    Ok(()) => {
+                        eligible.insert(message);
+                    }
+                    Err(SdkError::Outcome(
+                        Outcome::TargetBurned | Outcome::BurnedBeforeDelivery | Outcome::NotVisible,
+                    )) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(eligible)
         })
         .await
     }
@@ -103,7 +147,6 @@ impl Endpoint {
     /// Facts about a message this endpoint holds, after the retention gate: a burned or hidden
     /// message returns the gate's typed outcome and no notice or post may follow it.
     pub async fn message_facts(&self, message: MessageRef) -> Result<MessageFacts> {
-        rtk_env::failpoint!("bridge.message_facts")?;
         self.run_changed(move |ctx| message_facts(ctx, message))
             .await
     }

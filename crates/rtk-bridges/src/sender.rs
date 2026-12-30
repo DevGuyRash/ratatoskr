@@ -85,7 +85,7 @@ impl BoundaryChecks for NoticeBoundary {
             .filter(|f| f.source == message)
             .ok_or(Error(Outcome::TargetMismatch))?;
         self.endpoint
-            .check_notice_sources(flight.ids())
+            .check_notice_sources(flight.ids(), registration.summary())
             .await
             .map_err(mapped)
     }
@@ -183,7 +183,12 @@ impl<T: PlatformTransport> Sender<T> {
         opt_ins: crate::notice::OptIns,
     ) -> Option<Event> {
         match kind {
-            Kind::Text | Kind::External => Some(if mentioned && opt_ins.mention {
+            Kind::Text
+            | Kind::External
+            | Kind::Result
+            | Kind::Progress
+            | Kind::Notice
+            | Kind::DefectReport => Some(if mentioned && opt_ins.mention {
                 Event::Mention
             } else if replied && opt_ins.reply {
                 Event::Reply
@@ -214,7 +219,7 @@ impl<T: PlatformTransport> Sender<T> {
             event_opted_in: opt_ins.allows(event),
             burn: self
                 .endpoint
-                .check_notice_sources(messages)
+                .check_notice_sources(messages, registration.summary())
                 .await
                 .map_err(|e| rtk_types::HasOutcome::outcome(&e)),
         }
@@ -379,22 +384,18 @@ impl<T: PlatformTransport> Sender<T> {
             Err(Error(Outcome::NotVisible)) => {
                 // A burn ahead of the log can hide the locator temporarily. The
                 // outbound gate distinguishes that case from a final refusal.
-                if self.eligible(message).await? {
+                if self
+                    .endpoint
+                    .eligible_notice_sources(vec![message], registration.summary())
+                    .await
+                    .map_err(mapped)?
+                    .contains(&message)
+                {
                     return Err(Outcome::PolicyInputStale.into());
                 }
                 Ok(None)
             }
             Err(Error(Outcome::TargetBurned | Outcome::BurnedBeforeDelivery)) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    async fn eligible(&self, message: MessageRef) -> Result<bool> {
-        match self.endpoint.message_facts(message).await.map_err(mapped) {
-            Ok(_) => Ok(true),
-            Err(Error(
-                Outcome::TargetBurned | Outcome::BurnedBeforeDelivery | Outcome::NotVisible,
-            )) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -406,12 +407,11 @@ impl<T: PlatformTransport> Sender<T> {
         now: Timestamp,
         mut report: Pass,
     ) -> Result<Pass> {
-        let mut eligible = BTreeSet::new();
-        for message in registration.pending().await? {
-            if self.eligible(message).await? {
-                eligible.insert(message);
-            }
-        }
+        let eligible = self
+            .endpoint
+            .eligible_notice_sources(registration.pending().await?, registration.summary())
+            .await
+            .map_err(mapped)?;
         let Some(batch) = registration.digest(aliases, &eligible, now).await? else {
             return Ok(report);
         };
