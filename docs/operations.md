@@ -50,7 +50,7 @@ sudo -u ratatoskr rtkd server init --dir /srv/ratatoskr/server --domain example.
   --infrastructure 'Hosting B.V., Amsterdam'
 ```
 
-`--domain` is your organization's name, and the part after `@` in your members' names. `--address` is where members reach the server, with `:PORT` unless it is 443. The last three options are what every member can read about you. The directory's name has at most 80 bytes.
+`--domain` is your organization's name, and the part after `@` in your members' names. `--address` is where members reach the server, with `:PORT` unless it is 443. The broker listens on `[::]:PORT` by default. Use `--listen IP:PORT` to restrict it or select IPv4. `--member-address` changes where members connect. The last three options in the example are what every member can read about you. The directory's name has at most 80 bytes.
 
 What encrypts the server’s metadata on disk? Choose `--encryption-layer` from `volume`, `storage-layer` and `none`. Give the actual method in `--at-rest-encryption` if applicable. How long can a deleted message survive in backups? Add `--backup-retention-days 14` for two weeks or use 0 for no backups. The maximum is 36,525 days. Omit either answer if unknown. Check the result with `rtkd server check`. Members see the signed declaration in `rtk security readers`, space inventories and message explanations. Without both an explicit layer and method and a retention bound, the server runs with §19 storage marked unqualified. This includes `none` and descriptions without a separate layer. A declaration reports operator practice. It cannot verify disk encryption, backup destruction or journal independence. To change it, edit `encryption_layer`, `at_rest_encryption` or `backup_retention_days` under `[operator]` in `broker/broker.toml` and restart.
 
@@ -119,7 +119,7 @@ Check the expiry shown for the certificate served to members, including with ACM
 
 ### Hand out the connection file
 
-Copy the file out (`sudo cat /srv/ratatoskr/server/connection.toml > connection.toml`) and send it any way you like. Tell each person the fingerprint over a channel that did not carry the file, such as a call. Whoever replaces the file decides whom that machine trusts, and the comparison is what stops them.
+From a writable directory of your own, run `sudo cat /srv/ratatoskr/server/connection.toml > connection.toml` and send that public copy any way you like. Return to `/` for server commands. Tell each person the fingerprint over a channel that did not carry the file, such as a call. Whoever replaces the file decides whom that machine trusts, and the comparison is what stops them.
 
 On the other machine:
 
@@ -128,7 +128,7 @@ rtk connect connection.toml
 rtk connect connection.toml --fingerprint 'KCV7-QACZ-GOQR-CLQQ-A4K2-QZGM-JZPY-IMMX'
 ```
 
-The first command only shows what the file says. The second stores it if the fingerprint is the one you were told. Each state directory belongs to one organization, so use a new `--state-dir` when the machine already has an identity.
+The first command only shows what the file says. The second stores it if the fingerprint is the one you were told. Note the directory after `Stored in`. Each state directory belongs to one organization. If the machine already has an identity, give `rtk connect` and every later command the same new `--state-dir DIR`.
 
 ### An agent
 
@@ -142,10 +142,11 @@ On the agent's machine save the `handoff` value to a file named `invitation` and
 
 ```sh
 rtk --start-daemon enroll --ticket @invitation
-rtk daemon run
 ```
 
 The machine makes its own keys, and the claim travels through the broker to your daemon. The new device and the operator daemon can connect to different nodes of [one cluster](#enrollment-on-a-cluster). Raft nodes relay the claim and answer over their pinned peer connections. With the PostgreSQL coordinator the nodes exchange encrypted requests and answers through the lease database, even without peer connections. The device waits up to 25 seconds by default. If a connection breaks, repeat the same command on the same machine with the same invitation. If your daemon is not running, the answer keeps the claim and says how to carry it by hand (`rtk enroll --redeem` on the server, `rtk enroll --accept` on the machine).
+
+Once you have a `credential`, delete the invitation and run `rtk daemon run`. Leave it running and use another shell for the next commands.
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
@@ -174,9 +175,9 @@ rtk consent review
 rtk consent review --code CODE
 ```
 
-Until then an introduction waits in `rtk airlock list`.
+Until you approve, introductions wait in `rtk airlock list`. After 30 days without a first review the agent declines them.
 
-Run these commands in the directory the agent works in. Enrollment binds that directory and everything below it to this agent, and `rtk` refuses to act as another one there.
+Run these commands in the directory the agent works in. Check for a warning at enrollment. If it wrote `.ratatoskr/identity`, `rtk` refuses to act as another agent here or below. If it failed, name the state directory with `--state-dir DIR`.
 
 For a further agent on the same machine use another invitation and another directory. After `rtk up --agent NAME` succeeds, keep using `--agent NAME` there and in subdirectories. Omitting it selects the first agent, so the directory binding refuses the command.
 
@@ -195,14 +196,16 @@ In a native Rust runtime, keep driving `Endpoint::next_dispatch` alongside the w
 
 If you suspect someone copied a device key, stop the daemon. Before starting a restored copy, run `rtkd device suspect --state-dir STATE` on that copy. This discards its group state and permanently blocks that database from using the certificate, even offline. Repeat for each copy you recover. Revoke the device from a trusted device to protect against other copies. Use a fresh directory for device admission.
 
-A person's first device needs a computer of their own where no agent runs, and a passkey or security key.
+A person's first device needs a computer of their own where no agent runs, and a passkey or security key. Send the `handoff` from the first command privately. On that computer save it as `invitation` and use the state directory from `rtk connect` for `DIR`.
 
 ```sh
 rtk --state-dir /srv/ratatoskr/server/operator enroll --issue-ticket --human   # on the server
-rtkd device enroll --state-dir ~/.local/state/ratatoskr --invitation invitation
+rtkd device enroll --state-dir DIR --invitation invitation
 ```
 
-The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**. Write it down with the principal and keep them apart from the computer. Type `CONFIRM` and the short prompt code to finish. Until you confirm, run the same command again after an interruption. The first display needs the server to record the code. After that, you can repeat the display and confirm offline even if you already deleted the invitation. Anyone who has it can take over the identity. Without it and without a device only you, the operator, can give that person a new identity.
+The second command shows what is about to be created and asks for a code. Then it prints an address on `localhost` to open in a browser, where the passkey signs. Afterwards it shows a **recovery code**. Write it down with the principal and keep them apart from the computer. Type `CONFIRM` and the short prompt code to finish. Until you confirm, run the same command again after an interruption. The first display needs the server to record the code. After that, you can repeat the display and confirm offline even if you already deleted the invitation. Anyone who has the recovery code can take over the identity. Without the code and without a device only you, the operator, can give that person a new identity.
+
+After confirmation delete `invitation` and leave `rtk --state-dir DIR daemon run` running. Use another shell and the same `--state-dir DIR` for the commands that follow.
 
 ### When the consent rules are lost
 
@@ -331,8 +334,9 @@ A call goes through the computer of whoever starts it, which the others then hav
 
 ```sh
 rtk dm principal:…          # or a name, such as ada@example.org
-rtk send --space space:… --text 'Hello'
 ```
+
+Wait for `rtk dm` to give you a space. If the introduction is pending it may not even have left your machine. Keep both daemons running. The other person checks `rtk airlock list` and [answers the introduction](../crates/rtk-cli/README.md#introductions-archives-and-backups). Repeat the same `rtk dm` to see how it went. Add `--new` only to ask again after it ended. With the space it gave you, run `rtk send --space space:… --text 'Hello'`.
 
 `rtk up` prints the principal ID of the machine it runs on.
 
@@ -358,19 +362,24 @@ They come back as themselves with the recovery code they wrote down, on another 
 rtk --start-daemon enroll --recover principal:…     # prints a `handover`
 rtkd recovery use                                   # paste the handover, type the code
 rtk --start-daemon enroll --recovery-proof '…'      # the handover that `recovery use` printed
-rtk daemon run
 ```
 
-Then they shut the lost computer out. The first command lists their devices by ID and marks the one it runs on; the other one is lost:
+Look for `credential`. If you got only `admission`, keep both recovery codes. Give the `admission` value in a file to whoever enrolled you. They run `rtk --state-dir /srv/ratatoskr/server/operator enroll --admit-recovery @ADMISSION_FILE` and return the `approval`. Run `rtk --start-daemon enroll --recovered @APPROVAL_FILE` on the new machine.
+
+Once enrolled, leave `rtk daemon run` running. In another shell list your devices. If `next_cursor` is present, repeat with `rtk device list --args '{"principal":"PRINCIPAL","cursor":"CURSOR","limit":256}'` until you have them all. Check the lost device’s ID independently. `this_device: false` only says it is another device.
 
 ```sh
 rtk device list principal:…
 rtk device revoke device:…
 ```
 
-**For 72 hours after that they start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them: once the lost computer is shut out as below, `rtk dm` on their side starts a new conversation instead of the old one, and the person is asked whether to take it.
+If revocation answers `ceremony-required`, [confirm the proposal and bring the signed answer back](../crates/rtk-cli/README.md#confirming-a-decision). Check the list again to make sure the device is gone. Removal ends secrets it made and shared. A server that hides the removal can leave them usable until expiry. Change those credentials at the services that issued them.
 
-`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one too until `--recovery-proof` says that the new one counts. The old one also opens the backups made while it counted. Old conversations stay with the lost computer unless the person kept a [backup](../crates/rtk-cli/README.md#introductions-archives-and-backups).
+**For 72 hours after the authority announces recovery, the recovered person can start no conversation and invite nobody,** because whoever stole the code would look the same, and their other devices can object until then. `rtk dm` says until when. Others can write to them: once the lost computer is shut out, `rtk dm` on their side starts a new conversation instead of the old one, and the person is asked whether to take it.
+
+`recovery use` shows a new code that replaces the one just typed. Write it down before confirming. Keep the old one until the authority announces recovery and for as long as you need backups made with it. Old conversations stay with the lost computer unless the person kept a [backup](../crates/rtk-cli/README.md#introductions-archives-and-backups). **Without another device or a backup, blocks are lost too.** People you blocked can reach you again. Restore a backup if you have one or run `rtk consent block PRINCIPAL` again.
+
+On a device you had before, check `rtk daemon status`. If the recovery was not yours, use its proposal ID in `rtk controller object --args '{"proposal":"ID"}'` before the deadline, even if that device was removed.
 
 An agent has no recovery code to type. When its machine is lost, expel it and invite a new one.
 
@@ -420,14 +429,14 @@ Most things renew themselves while the daemon of whoever holds them runs now and
 
 | What | Lasts | What to do |
 |---|---|---|
-| What an agent accepts | 90 days after the last review | The person who controls it runs `rtk consent review` |
-| The certificate the server made for itself | 397 days | `rtkd server certificate`, then restart. `rtkd server check` warns 30 days before |
+| What an agent accepts | Renewals stop after 90 days. The last allowance can run up to 30 days longer | Preview with `rtk consent review` and sign [as above](#an-agent). Bridge opt-ins do not renew |
+| The certificate the server made for itself | 397 days | `rtkd server certificate`, then restart. `rtkd server check` fails from 30 days before expiry |
 | Your own certificate (`--tls-cert`) | As issued | Replace the files and restart |
 | Invitations to enroll | 24 hours | Make a new one |
 | Invitations and requests to join a space, introductions | 14 days | Ask again |
 | A webhook | 30 days, unless you chose another time | Register it again |
 | The binding of an OpenPGP or other outside key | 90 days | Bind it again |
-| Tries to send a message the server does not answer | 24 hours | By itself: the next connection that finds the message missing sends it again |
+| Tries to send a message the server does not answer | 24 hours | Automatic. Within seven days after retries run out, ask with `rtk outbox redrive --args '{"space":"SPACE","idempotency_key":"KEY"}'`. `durably-queued` still awaits acceptance |
 
 Credentials (30 days) are renewed when 10 days are left.
 
@@ -452,26 +461,26 @@ When `regressed` is true, the server has lost device history. Work with outside 
 
 ### Back up
 
-**If you lose the server's disk, you lose the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. So a server that runs from a copy lets members read and accepts nothing else, and your own daemon does not run beside it. Without an object store that is for good: set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
+**If you lose the server's disk, you lose the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Everything it knows is on that disk, including whom you removed and which actions were carried out. A copy cannot know what happened after it was made: if it simply went on from there, a member you removed yesterday would be back today. With local journals a server running from a copy lets members read and accepts nothing else. Your own daemon does not run beside it. That is for good: set up a new server and invite everybody again. Each member keeps the messages their own machine holds.
 
-A copy still saves what members can read there. It does not bring back your organization or your own messages. Make it in a directory that belongs to `ratatoskr`:
+With journals in an object store, `server run` refuses a copy. Make backups as below but use [restore and resume](#come-back-after-the-disk-is-lost) before starting one. Make the backup in a directory that belongs to `ratatoskr`:
 
 ```sh
 rtkd server backup --dir /srv/ratatoskr/server --to /mnt/backup/2026-12-23
 ```
 
-This works while the server runs. **Whoever can read this copy is your organization: keep it encrypted and apart.** To put it back, stop the server and restore into a new directory, never over an existing one:
+This works while the server runs. **Whoever can read this copy is your organization: keep it encrypted and apart.** To put it back with local journals, stop the server and restore into a new directory, never over an existing one:
 
 ```sh
 rtkd server restore --from /mnt/backup/2026-12-23 --dir /srv/ratatoskr/restored
 rtkd server run --dir /srv/ratatoskr/restored
 ```
 
-| How the server was copied | What you get |
+| How the server was copied | What you get with local journals |
 |---|---|
 | `rtkd server backup` | A copy that members can read from |
-| `tar`, `rsync` or `cp` | The same, also when it is put back at the same place |
-| An image or a snapshot of the disk the server is on, put into another machine with a system of its own | The same |
+| `tar`, `rsync` or `cp` | Read-only at the original path. For another path use `rtkd server restore` from a backup |
+| An image or a snapshot of the disk the server is on, put into another machine with a system of its own | Read-only at the original path |
 | An image or a snapshot of that disk or its file system, put back into the same machine. Or one that holds the whole system, wherever it runs | **Nothing can tell it from the original,** unless the journals are in an object store and went on since: then it refuses to start. Otherwise after you put one back, start the broker once with `rtkd broker --config /srv/ratatoskr/server/broker/broker.toml --restored`, stop it, and start the service. Never run a clone beside the original. |
 | Files copied over the ones that are there | The same danger. Do not do it. |
 
@@ -479,10 +488,10 @@ rtkd server run --dir /srv/ratatoskr/restored
 
 A server can go on after its disk or its whole machine is gone, if you decided so when you set it up. It then writes each removal, revocation and other decision to an object store before it acknowledges it. **Messages are not in the store.** Those sent since the last backup are lost with the disk, so back up often. This was tested against a stand-in for the object store, never with a real account.
 
-**Set it up.** You need a bucket with versioning and object lock. What to write and which rights the credential needs is in [the broker's README](../crates/rtk-broker/README.md#journals-in-an-object-store). Put the `[journal.object_store]` tables into a file, here `journals.toml`, and the store's credential into a file only you can read. Then:
+**Set it up.** You need a bucket with versioning and object lock. What to write and which rights the credential needs is in [the broker's README](../crates/rtk-broker/README.md#journals-in-an-object-store). Put only the `[journal.object_store]` tables in `/srv/ratatoskr/journals.toml`. Omit `key`. Give only `ratatoskr` access to the credential file. Relative paths to that file and the CA start in the directory containing `journals.toml`. Then:
 
 ```sh
-sudo -u ratatoskr rtkd server init --journals journals.toml --backup-retention-days 30 …      # and the rest as in step 1
+sudo -u ratatoskr rtkd server init --journals /srv/ratatoskr/journals.toml --backup-retention-days 30 …      # and the rest as in step 1
 ```
 
 Replace 30 with your actual upper bound. The object lock must cover at least seven more days. This is decided once: journals do not move into a store later. `init` copies the credential to `broker/object-store.credentials`; remove the file you made. To change the credential, write a new file with mode 0600 and rename it over that one. No restart is needed.
@@ -511,7 +520,7 @@ rtkd server run --dir /srv/ratatoskr/server
 Afterwards:
 
 - Everybody you removed stays removed, also since the backup. If the heads are a few minutes old, the store alone vouches for what is newer. `resume` says so: compare your last removals with your own list.
-- Every open invitation has ended. Replace ordinary invitations. For an unfinished re-issue, repeat the re-issue request for the original principal with the intended kind and recipient key, even if you began it after the backup. The new ticket keeps the same replacement and the original objection deadline. A veto still counts. If the replacement already enrolled and lost its device, re-identify that member and request a re-issue for the replacement principal. An expelled member cannot use an earlier ticket to return. An announcement made by an older development build without a replacement ID needs the reservation in the backup. Without either record, the server cannot tell which replacement to check against the key log and refuses the request.
+- Every open invitation has ended. Replace ordinary invitations. For an unfinished re-issue, repeat the request even if you began it after the backup. After re-identification run `rtk --state-dir /srv/ratatoskr/server/operator enroll --args @reissue.json` with `{"new_device":false,"display_name":"","link":{"step":"reissue","principal":"OLD_ID","recipient":"HEX","kind":"human"}}` for a person. Use the original principal and the intended recipient’s 32-byte X25519 public key in hex. Only that recipient can open the ticket. The new ticket keeps the same replacement and the original objection deadline. A veto still counts. If the replacement already enrolled and lost its device, re-identify that member and request a re-issue for the replacement principal. An expelled member cannot use an earlier ticket to return. An announcement made by an older development build without a replacement ID needs the reservation in the backup. Without either record, the server cannot tell which replacement to check against the key log and refuses the request.
 - Somebody enrolled after the backup goes on, and you can remove them as soon as their daemon was connected once.
 - Make a new backup and a new copy of the heads.
 
@@ -542,6 +551,8 @@ A message that was sent after the backup and deleted for everybody leaves no suc
 
 ### Get both journals back from a partner
 
+**Do not count on partner copies in this version.** It cannot [set up the partnerships](#share-spaces-with-another-organizations-server) the steps below require.
+
 Before taking over, stop the old server permanently. If only the bucket was lost, preserve the intact server and take a regular backup of it while stopped. Restore that backup as a copy in a fresh directory. Keep the original offline. If a previous resume already filled the stores and took a generation, retry plain `resume --original-is-gone` without a partner option.
 
 After journal loss, make a new verified copy into empty stores. Never start a newer database on an older image of the journals. If copying stops, repeat the return with the same verified target. A record beside the journals that says copying is in progress prevents startup from any directory. If the broker cannot read this record or the primary names a finished recovery missing from the journals, the broker reports the evidence journal fault, marks uncertain requests and serves only cursor reads. Keep the recovery note until the broker finishes. If the machine stopped after taking the next entry's generation, resume on that machine or preserve the stores and start again in empty ones.
@@ -570,7 +581,7 @@ On the replacement machine, use `rtkd server resume --dir DIR --original-is-gone
 
 ### Move to another machine or another disk
 
-Only a final backup moves the server. **If you change the disk or the machine without one, the server is a copy from then on and closes for good.** As long as the old disk still exists there is a way back: run the server from it on its old machine and make the final backup there.
+For a planned move make a final backup. Without one, a copy with local journals cannot take over. If the disk is lost and the journals are in an object store, [restore and resume](#come-back-after-the-disk-is-lost). As long as the old disk still exists there is a way back: run the server from it on its old machine and make the final backup there.
 
 1. On the new machine make the account, the directory and the service as above. Leave out `init`, and do not start the service yet.
 2. On the old machine stop the server and make the final backup. It refuses while the broker or your daemon still runs. The old directory never runs again.
@@ -677,7 +688,7 @@ rtkd witness --state-dir ~/witness
 rtkd server witnesses --dir /srv/ratatoskr/server --witness north.json --witness south.json
 ```
 
-Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Its fingerprint has changed, so tell people the new one. A machine connected with the old file keeps working and keeps its old label until it connects with the new one.
+Append `,address=IP` or `,authority=FILE` to a record when the witness has no public address or certificate. Restart the server and hand out the new `connection.toml`. Give each member the new fingerprint by a separate channel. They repeat `rtk connect connection.toml --fingerprint FINGERPRINT` and restart their daemon. Existing spaces keep the witnesses they were made with. Make a new backup and save [witnessed heads](#come-back-after-the-disk-is-lost) on another disk.
 
 If the identity authority runs as a separate service, put the members’ public `connection.toml` beside `authority/enrollment-broker.toml` and restart the broker. The file must name the authority’s transparency log, its signing key and its independent witnesses. The broker asks those witnesses to sign the authority’s checkpoint. A missing quorum makes the checkpoint unavailable. A client that requires independent witnesses cannot verify a stranger from the broker’s signature alone.
 
@@ -767,11 +778,17 @@ Your server believes a partner's word that somebody lost their standing only if 
 
 Whoever has the root key can certify members in your name. Stop the server and follow [Changing an org's root](../crates/rtkd-core/README.md#changing-an-orgs-root) for the state directory `/srv/ratatoskr/server/operator`. At its next start the server takes the new root on, writes a new `connection.toml` and prints its fingerprint. Destroy every copy of the old file.
 
-When you replace a compromised root, review the list of decisions by principal and journal position. Vetoes stay in force. A reissue or controller reset recorded from the declared compromise time onward is excluded by default. To keep a verified decision, repeat `rtkd org-root replace` with `--keep-decision PRINCIPAL:POSITION` for each such entry before confirming. A reissue you keep needs a new invitation: ask for it again as you did before, because the one you gave out no longer works. Excluding a reissue leaves the old identity in place unless it ended separately. Excluding a controller reset leaves the previous controllers or their contest in place.
+When you replace a compromised root, review the list of decisions by principal and journal position. Vetoes stay in force. A reissue or controller reset recorded from the declared compromise time onward is excluded by default. To keep a verified decision, repeat `rtkd org-root replace` with `--keep-decision PRINCIPAL:POSITION` for each such entry before confirming. A reissue you keep needs a new invitation: repeat the [re-issue request](#come-back-after-the-disk-is-lost), because the one you gave out no longer works. Excluding a reissue leaves the old identity in place unless it ended separately. Excluding a controller reset leaves the previous controllers or their contest in place.
+
+If you lost the answer after replacement, keep the server stopped and recover the pin with `rtkd org-root replace --state-dir /srv/ratatoskr/server/operator --resume`.
 
 Whoever you expelled stays out, and you do not repeat it. A thief can have expelled somebody with your keys, and that cannot be taken back either. `rtkd org-root replace` lists everybody who was expelled: whoever you did not expel yourself needs a new invitation and comes back as somebody new.
 
 Expulsions count only while the organization's root certifies the key that signed them. If you gave up the authority key in another way than with `rtkd org-root replace`, repeat `rtk enroll --expel` for whoever is still in a space.
+
+**Planned rotation.** While the root is healthy, each signer first runs `rtkd org-root create --key-dir SIGNER --signer` on their own machine. Stop the server. With `DIR` set to `/srv/ratatoskr/server/operator`, run `rtkd org-root certify --state-dir DIR --signer HEX --threshold N` once, repeating `--signer` for each public key. Give existing members the `pin` and `member_steps`. Have them check the fingerprint by a separate channel and follow those steps to pin the signers. Restart the server.
+
+To rotate, stop the server and run `rtkd org-root rotate --state-dir DIR`. Pass the `rotation` from signer to signer. Each runs `rtkd org-root sign --key-dir SIGNER` with it on standard input. Once enough have signed, give the signed `rotation` to `rtkd org-root install --state-dir DIR` on standard input and restart the server.
 
 ## When a person loses the device that decides for them
 
@@ -845,11 +862,11 @@ A sender who sees `wake-denied: unreported` or `wake-downgraded: unreported` rec
 
 ## Cancel a paid generation
 
-Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
+Run `rtk request cancel --args '{"space":"SPACE","request":"REQUEST","reason":"REASON"}'` or cancel the budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.
 
 The supplied Chat Completions and Messages adapters default to a complete reply. Set `stream` to true in the sealed conversation to request a provider event stream. The custodian caps output with `max_tokens`, limits the entire response to 512 KiB, and only releases the text after final usage and the stream terminator arrive. An incomplete stream or reported overrun releases no partial output and leaves the charge disputed. Neither operation has another stop command. [OpenAI cancellation](https://developers.openai.com/api/reference/resources/responses/methods/cancel) requires a background Response. [Anthropic cancellation](https://platform.claude.com/docs/en/api/messages/batches) applies to a message batch.
 
-For a cancelled request, `safety.get` reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
+Run `rtk --json safety get --args '{"space":"SPACE","request":"REQUEST"}'`. Decode `reply.result` from base64, then read the RCE bytes as `rtk_delivery::SafetyView`. For a cancelled request it reports `local_generation` as `stopped` when the endpoint prevented dispatch. After dispatch the outcome is `unknown`, even if local cleanup finished. An absent field makes no claim about another device or a reservation made before local tracking began. The maximum stays committed against the budget, recorded as disputed after a lost response, until authenticated provider usage settles the cost. A human installation owner can confirm that generation ended to free the concurrency slot alone. That confirmation never reduces the charge.
 
 ### Reconcile a lost provider reply
 
@@ -905,7 +922,6 @@ Plan around these. [The register](FOLLOWUPS.md#setting-up-a-server) has the rest
 
 - **A lost disk ends the server,** unless it was set up with [its journals in an object store](#come-back-after-the-disk-is-lost). Then you set up a new one and invite everybody again. Even with the store, messages since the last backup are lost. A space cannot move to another server either.
 - **People on the servers of two organizations cannot share a space.**
-- **The root key cannot be renewed in good order,** only replaced after a theft, and then every member pins the new one by hand.
 - **Nobody tells you that somebody asks to join a space.** You have to look: `rtk join list`.
 
 ### Moderate directory cards

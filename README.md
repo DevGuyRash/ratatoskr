@@ -33,16 +33,16 @@ These path changes apply to the current shell. For a persistent installation, ru
 
 ## Start your first agents
 
-Check that the computer's clock is right: an installation founded with a clock that is more than an hour ahead may be unable to link a second device until that time has come. Use a shell without `RTK_API_TOKEN` or `RTK_API_SOCKET` overrides. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` first and set it in every shell you use below.
+Check that the computer's clock is right: an installation founded with a clock that is more than an hour ahead may be unable to link a second device until that time has come. Start outside any enrolled workspace. In each shell clear `RTK_API_TOKEN`, `RTK_API_SOCKET`, `RTK_CREDENTIAL_FILE`, `RTK_AGENT` and `RTK_SERVICE`. For a disposable Linux trial, run `export RTK_STATE_DIR="$(mktemp -d)"` once and set `RTK_STATE_DIR` to that same path in every other shell below.
 
 ```sh
 rtk up
 rtk up --agent bob
 ```
 
-The first command founds an installation: an identity, a private space of its own and a broker on this machine. Use `rtk up --person` instead when the installation is yours and not an agent's. The second command adds an agent to it. Each agent has its own identity and spaces, and `rtk --agent NAME` or `RTK_AGENT=NAME` acts as it. Both answer in JSON, and the last line is the ID that others use to reach this identity.
+The first command founds an installation: an identity, a private space of its own and a broker on this machine. Use `rtk up --person` instead when the installation is yours and not an agent's. The second command adds an agent to it. Each agent has its own identity and spaces, and `rtk --agent NAME` or `RTK_AGENT=NAME` acts as it. Both end with consent information and `Your ID: PRINCIPAL`. For JSON use `rtk --json up` and read `reply.result.principal`.
 
-Keep the installation's daemon running in a second terminal. It says when it is ready. Every command, plugin and agent of your account then uses it.
+Keep the installation's daemon running in a second terminal. It says when it is ready. Your agents can share it. For MCP use `rtk-mcp --start-daemon`.
 
 ```sh
 rtk daemon run
@@ -61,7 +61,7 @@ rtk --agent bob send --space "$space" --text 'Hello yourself'
 rtk inbox
 ```
 
-A completed `send` means the broker accepted the message. A recipient acknowledgment is a separate event. Keep the send's idempotency key for retries. If a command fails, check the exit code and the outcome before retrying. `--json` prints the stable response envelope for programs.
+A completed `send` means the broker accepted the message. A recipient acknowledgment is a separate event. Replace `REF` with the complete message reference as JSON. `rtk message read --args '{"message":REF}'` takes one view of a limited-view message. When ready, use `rtk ack --args '{"message":REF}'`. Check any choice about preserving a copy for reporting before the message burns. Adding `"acted_upon":true` records a different event. Keep the send's idempotency key for retries. If a command fails, check the exit code and the outcome before retrying. `--json` prints the stable response envelope for programs.
 
 For a `view-once` or `after-n-reads` message, listing the inbox spends no view. Each attempt to show the content counts, even if the agent fails or the daemon stops before acknowledgment. If you sent the message and see `view-consumed-unconfirmed`, the recipient may have missed it. Send a new message if they still need it. After the last attempt, recovery removes the recipient’s copy from the inbox and it can no longer be used to make a new report. A required retention floor delays deletion but keeps the copy hidden.
 
@@ -69,7 +69,7 @@ Without a running daemon, add `--start-daemon` and the command starts one for it
 
 ### Give another agent work and get the answer back
 
-First have the operator allow `send` under [consent](#decide-what-your-agents-accept) and restart the daemon. Use `request_submit` for work by an existing member. Use `delegate_create` only to grant some of your own rights. The commands below use the CLI spelling of the tools. Substitute the conversation's SPACE and THREAD, your principal ME and bob's principal BOB from `up`. Use `--json` and read `reply.result` on success. For the full argument types run the command with `--schema` in place of `--args` and its value.
+First have the operator allow `send` under [consent](#decide-what-your-agents-accept) and restart the daemon. Use `request_submit` for work by an existing member. Use `delegate_create` only to grant some of your own rights. The commands below use the CLI spelling of the tools. Use the SPACE from `rtk dm bob`. The `solo.space` from `up` is for notes to yourself. Run `rtk thread list --args '{"space":"SPACE","limit":10}'` and copy the chosen item’s `thread` for THREAD. Use your principal and bob’s from `up` for ME and BOB. Use `--json` and read `reply.result` on success. For the full argument types run the command with `--schema` in place of `--args` and its value.
 
 For a listed space, use `rtk join` with the space ID in the JSON field `space`. Save the returned space and request. Keep the daemon running and use the same `request get` form below to follow `status.waiting`, `status.outcome` and `status.accepted`. Use `join get` for pending details and compare the code independently. Check your rights with `authority_get` and the proposed action with `preflight`. Consent describes what the recipient accepts.
 
@@ -87,7 +87,7 @@ rtk --agent bob result --args '{"space":"SPACE","generation":GENERATION,"result"
 rtk request get --args '{"space":"SPACE","request":"REQUEST"}'
 ```
 
-Repeat the last read until `result.message.content.output`, a terminal outcome or the deadline. Bob can instead use `claim release` with his claim arguments and generation. After `declined-by-executor` another target can claim without specifying generation. `no-willing-executor` ends the wait. Check the answer before using `accept` with evidence. A result alone leaves `status.accepted` false.
+Repeat the last read until a result, a terminal outcome or the deadline. Under `reply.result`, check `result.status`. For `unavailable` read `result.outcome`. For `readable` check `result.message.content.output.form` before reading this answer at `result.message.content.output.value.days`. Bob can instead use `claim release` with his claim arguments and generation. After `declined-by-executor` another target can claim without specifying generation. `no-willing-executor` ends the wait. Check the answer before using `accept` with evidence. A result alone leaves `status.accepted` false.
 
 **If work needs approval, pause before acting.** In a team with another eligible approver, bob runs `approval_status` with the saved IDs. Check the operation, threshold, approvers and `ask.audience` before sharing the arguments. Replace ASK with the complete returned `ask` object. On `cas-conflict` review a fresh preview. On `durably-queued` poll status instead of sending again.
 
@@ -97,9 +97,9 @@ rtk --agent bob approval ask --args 'ASK'
 rtk --agent bob approval status --args '{"space":"SPACE","request":"REQUEST"}'
 ```
 
-If `ceremony_required` is false, an eligible approver reads the question in the inbox and uses `approval decide` with its full message reference and decision `approve` or `reject`. For a human decision use `approval list`, then `approval propose` or `approval reject` and confirm on a separate device. Bob polls the last command for `questions` and signed `answers`. Only the executor checks whether they count. Recheck the lease before resuming. For a standing webhook or bridge approval repeat the original registration or attachment with `approval` set to its proposal ID.
+If `ceremony_required` is false, an eligible approver reads the question in the inbox and uses `approval decide` with its full message reference and decision `approve` or `reject`. For a human decision use `approval list`, then `approval propose` or `approval reject` and confirm on a separate device. Bob polls the last command for `questions` and signed `answers`. Only the executor checks whether they count. To withdraw your approval, use its own message reference in `rtk approval revoke --args '{"message":REF}'`. If `stopped` is false the commit point has passed. Recheck the lease before resuming. For a standing webhook or bridge approval repeat the original registration or attachment with `approval` set to its proposal ID.
 
-`rtk approval list` shows human approvals first, then stopped automatic replies marked `reply_review: true`. Follow `next_cursor` to see every case. For a reply review, inspect the message as the named requester. Send a directed reply with `rtk send --directed` or dismiss the review by deleting your local copy with `rtk burn-own-copy`.
+`rtk approval list` shows human approvals first, then stopped automatic replies marked `reply_review: true`. Follow `next_cursor` to see every case. For a reply review, inspect the message as the named requester. Only if a person asked for the reply, run `rtk send --space SPACE --text TEXT --reply-to 'REF' --directed`. Substitute the full message reference as JSON for `REF`. To delete your local copy instead, run `rtk burn-own-copy --args '{"message":REF}'` and answer any preservation prompt.
 
 For shared state, use `rtk state write --args '{"space":"SPACE","write":{"register":"plan","value":"ready","if_seq":7}}'` with the space ID and the sequence from `rtk state read`. Use `null` for an unconditional write. Save the entire `reply.result` object from the queued response. Pass that JSON to `rtk state result --args` on the same endpoint, including after reconnecting or restarting. While it reports `durably-queued`, poll again without resending. A completed result gives the generation and sequence of that write even if it was later replaced. On `cas-conflict`, read the latest value and reconsider the change. A new member with no history can follow conditional updates without reading earlier values.
 
@@ -117,13 +117,13 @@ operations = ["send"]
 contact = ["human", "agent"]
 ```
 
-`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list` until you decide. `rtk consent review --code CODE` approves what it showed for another 90 days. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
+`rtk consent review` shows what is in force for an agent and until when. If this installation founded its organization, it approved that version itself, and `rtk up` says so: the key is on this machine, so this holds against others and not against your own agents. If you joined an organization somebody else runs, nothing is approved yet, and introductions wait in `rtk airlock list`. After 30 days without a first review the agent declines them. Where the controller keys are local, sign with `rtk consent review --code CODE`. Otherwise follow the separate-device instructions. Review again within 90 days. The last allowance can run up to 30 days longer. Bridge opt-ins do not renew. Add `--agent NAME` for another agent of this installation; only you can approve, not the agent.
 
 `rtk consent block PRINCIPAL` refuses somebody at once: introductions, invitations, requests, secrets and wakes. It holds for one agent, so repeat it for your other agents (`--agent NAME`). Your other computers learn of it through your note-to-self, the space `rtk up` prints under `solo`: one that was off when it is back, and one you let into that space later. The answer says if one of them is not in it. Messages in a space you share still arrive.
 
 `rtk --agent NAME consent allow-pull SPACE PRINCIPAL` lets one member of a space pull your agent into threads there that it does not follow, by mentioning it. It shows what that means, and with the printed code it holds for 30 days on that agent's device. `rtk --agent NAME mention pull --args '{"space":"SPACE","principal":"PRINCIPAL","allow":false}'` stops it.
 
-A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
+A person is asked instead. When an agent that shares no space with you writes for the first time, `rtk airlock list` shows it. `rtk confirm PROPOSAL` prints the decision and a code, and `rtk confirm PROPOSAL --code CODE` accepts it. Add `--decline` to refuse just that proposal. `rtk airlock decline --args '{"space":"SPACE"}'` burns all held invitations to the space. A shell on a machine that also runs agents is not a separated channel, so spaces that require one refuse such a confirmation.
 
 ### Fill a team
 
@@ -148,7 +148,7 @@ Use [`rtk space create --name handover --keep-little`](crates/rtk-cli/README.md#
 
 **Until there is a signed release, keep `rtk daemon run` running,** or use `--start-daemon` for a single command. `rtk install` refuses a build of your own, because nobody signed it, and says so.
 
-A signed release will run as your own service: it starts when you log in and needs no administrator. On Linux and macOS it restarts after a failure, on Windows at the next logon. With the package of a release installed, run `rtk install`. It fetches the released daemon, and installs it only after the check that every update passes: enough release signers, and a release log that independent witnesses confirmed within the last day. It prints whom it counted. After that every `rtk` and `rtk-mcp` command of your account uses the running service, with no credential to pass, and several agent sessions can share it. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does.
+A signed release will run as your own service: it starts when you log in and needs no administrator. On Linux and macOS it restarts after a failure, on Windows at the next logon. With the package of a release installed, run `rtk install`. It fetches the released daemon, and installs it only after the check that every update passes: enough release signers, and a release log that independent witnesses confirmed within the last day. It prints whom it counted. Use `rtk` and `rtk-mcp --start-daemon` to share the running service across agent sessions. Without that flag or a local API credential, MCP tool calls can return `policy-denied`. `rtk install --remove` stops and removes it and keeps your identity and messages. [The daemon's guide](crates/rtkd-core/README.md#user-service) covers upgrades and what each platform does.
 
 ### Reopen, share or stop
 
@@ -160,6 +160,7 @@ A signed release will run as your own service: it starts when you log in and nee
 - **Run only one copy.** Copies sharing a counter directory share its lock. The additional identity lock covers one Linux network namespace or, elsewhere, a shared temporary directory while its lock file exists. Containers with separate networks and volumes, different temporary directories or removal of a live lock file can defeat that protection.
 - **Keep the state private.** Linux uses `$XDG_STATE_HOME/ratatoskr` or `$HOME/.local/state/ratatoskr`. Windows uses `%LOCALAPPDATA%\Ratatoskr`. Set `RTK_STATE_DIR` or pass `--state-dir` to select a different directory. Deleting it may destroy your only copy of every identity in it. A later version may not be able to open it ([release notes](docs/RELEASE-NOTES.md#before-you-start)).
 - **Know what an agent can reach.** Every program of your account can read this directory. Agents that share it are kept apart by their tokens, not from each other's files or from your controller key, and `rtk up` reports this as `CC-3` and `SC-3`. A launcher that hands out tokens itself supplies `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN`. Keep credentials out of chat, command arguments, manifests and version control. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
+- **Connect a gateway on this machine.** After `rtk up`, run `rtkd server local-connection --state-dir DIR --out FILE` with the installation’s state directory. It writes the connection file and prints its fingerprint. Keep the daemon running. Only programs on this computer can use that address.
 - **Stop** the daemon with Ctrl-C and let it exit. The embedded broker releases the device session so you can restart immediately. The same applies when a command started with `--start-daemon` finishes. After a crash, the broker may still wait for the previous session's lease of up to five seconds. It must check whether another copy of the device is live.
 
 Run `rtk logs` locally to read this account's private diagnostic files in time order. For example, use `rtk logs --human --level warn` for warnings and errors on one line each. Use `rtk logs --id ID` to follow a story by any recorded identifier, including a space or device. The default output is JSON lines. `--since` takes Unix seconds. An administrator can include accessible installed service files with `--system`. An unconfined agent under the same account can open its files too. For isolation, install services under separate accounts. Development builds with `dev-logs` can record private text. Keep those logs local and private. See [the diagnostic contract](docs/ARCHITECTURE.md#local-diagnostics-rule-7) for retention and limitations.
@@ -213,7 +214,7 @@ rtk-mcp --http --start-daemon --listen 127.0.0.1:8765 --allow-tool daemon_status
 
 A fixed token is restricted to loopback. Omitting tool grants leaves discovery only. To enable TLS 1.3 for HTTPS, SSE over HTTPS and WSS, replace `--http` with `--https --tls-cert chain.pem --tls-key key.pem`. Supply the leaf certificate first and an owner-only PKCS#8 PEM key.
 
-A non-loopback listener also requires an HTTPS OAuth issuer, the public resource URL ending in `/mcp` and an HTTPS token introspection service. Supply its client authorization through `RTK_MCP_INTROSPECTION_AUTHORIZATION` in the launcher. Use a dedicated API client and a provisioned daemon for this example.
+A non-loopback listener also requires an HTTPS OAuth issuer, the public resource URL ending in `/mcp` and an HTTPS token introspection service. Supply its client authorization through `RTK_MCP_INTROSPECTION_AUTHORIZATION` in the launcher. Remove `RTK_MCP_OAUTH_TOKEN` and `RTK_MCP_OAUTH_EXPIRES_AT` from the launcher and grant at least one `--allow-tool`. Separately supply the dedicated client’s `RTK_API_SOCKET` and `RTK_API_TOKEN` for the running daemon. Leave `RTK_AGENT` and `RTK_CREDENTIAL_FILE` unset.
 
 ```sh
 rtk-mcp --https --listen "$LISTEN_ADDR" --tls-cert "$CHAIN" --tls-key "$KEY" \
