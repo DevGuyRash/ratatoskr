@@ -4,6 +4,22 @@ use rtk_links::{machine::*, *};
 use rtk_types::*;
 
 #[test]
+fn gateway_limit_counts_only_included_messages() {
+    let mut input = spec(61, LinkLevel::L3, LinkVerb::View);
+    input.sources = (1..=65).map(source).collect();
+    assert_eq!(
+        prepare(input.clone(), &authority_for(&input), NOW, &registry())
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::Malformed
+    );
+    input.sources[0].derivative_allowed = false;
+    let plan = prepare(input.clone(), &authority_for(&input), NOW, &registry()).unwrap();
+    assert_eq!(plan.declaration().skipped.len(), 1);
+}
+
+#[test]
 fn c1_defaults_maxima_caps_and_modes() {
     for (level, verb, default, max) in [
         (

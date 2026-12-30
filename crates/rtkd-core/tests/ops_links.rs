@@ -80,9 +80,9 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         space,
         level: LinkLevel::L1,
         verb: rtk_policy::LinkVerb::View,
-        mode: rtk_policy::RetrievalMode::Repeatable,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
         messages: vec![sent],
-        expiry,
+        expiry: Some(expiry),
         rights: vec![],
         gateway: None,
         approval: None,
@@ -399,10 +399,16 @@ async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read(
 async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_local_api() {
     let (state, runtime, server, space, _info) = support::broker_runtime().await;
     let api = Api::start(state.path(), runtime.clone()).await;
-    let expiry = runtime
+    let lifetime = rtk_types::DurationMs::from_hours(2);
+    runtime
         .endpoint()
-        .now()
-        .saturating_add(rtk_types::DurationMs::from_hours(2));
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            link_l1_lifetime: lifetime,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let before = runtime.endpoint().now();
     let created = completed(
         api.call::<ops::LinkCreate>(&LinkCreateRequest {
             passphrase_transfer: None,
@@ -411,9 +417,9 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
             space,
             level: LinkLevel::L1,
             verb: rtk_policy::LinkVerb::Post,
-            mode: rtk_policy::RetrievalMode::Repeatable,
+            mode: None,
             messages: vec![],
-            expiry,
+            expiry: None,
             rights: vec![],
             gateway: None,
             approval: None,
@@ -425,6 +431,11 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
         .await,
     );
     assert_eq!(created.level, LinkLevel::L1);
+    assert_eq!(created.mode, rtk_policy::RetrievalMode::Repeatable);
+    assert!(
+        (before.saturating_add(lifetime)..=runtime.endpoint().now().saturating_add(lifetime))
+            .contains(&created.expiry)
+    );
     let credential = take(
         &api,
         created.credential_transfer.unwrap(),
@@ -572,9 +583,9 @@ async fn an_l0_handle_requires_a_visible_space_and_its_first_broker_policy() {
         space: solo,
         level: LinkLevel::L0,
         verb: rtk_policy::LinkVerb::View,
-        mode: rtk_policy::RetrievalMode::Repeatable,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
         messages: vec![],
-        expiry,
+        expiry: Some(expiry),
         rights: vec![],
         gateway: None,
         approval: None,
@@ -686,9 +697,9 @@ async fn refused_shortener() {
         space,
         level,
         verb,
-        mode: rtk_policy::RetrievalMode::Repeatable,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
         messages: vec![],
-        expiry,
+        expiry: Some(expiry),
         rights: vec![],
         gateway: None,
         approval: None,
@@ -816,12 +827,14 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         space,
         level: LinkLevel::L3,
         verb: rtk_policy::LinkVerb::View,
-        mode: rtk_policy::RetrievalMode::Repeatable,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
         messages: vec![sent],
-        expiry: runtime
-            .endpoint()
-            .now()
-            .saturating_add(rtk_types::DurationMs::from_hours(2)),
+        expiry: Some(
+            runtime
+                .endpoint()
+                .now()
+                .saturating_add(rtk_types::DurationMs::from_hours(2)),
+        ),
         rights: vec![],
         gateway: Some(runtime.principal()),
         approval: None,

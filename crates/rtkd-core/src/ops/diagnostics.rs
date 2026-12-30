@@ -2251,6 +2251,7 @@ async fn preflight_other(
     let mut capability = None;
     let (op, args, kind) = match &input.action {
         PreflightAction::Link(link) => {
+            let (mode, expiry) = super::link::serving_defaults(&runtime, link).await?;
             let request = endpoint
                 .preflight_link_inputs(
                     space,
@@ -2258,8 +2259,8 @@ async fn preflight_other(
                     rtk_policy::LinkRequest {
                         level: link.level,
                         verb: link.verb,
-                        retrieval: link.mode,
-                        expiry: Some(link.expiry),
+                        retrieval: mode,
+                        expiry: Some(expiry),
                         ceiling_rights: link.rights.iter().cloned().collect(),
                         reader: match link.level {
                             rtk_types::LinkLevel::L0 => rtk_types::ReachClass::R0,
@@ -2277,7 +2278,7 @@ async fn preflight_other(
             registration = Some(RegistrationPrediction {
                 level: Some(link.level),
                 kind: Some(RegistrationKind::Link(link.verb)),
-                mode: Some(RegistrationMode::Link(link.mode)),
+                mode: Some(RegistrationMode::Link(mode)),
                 readers: link.gateway.into_iter().collect(),
                 disclosure: match link.level {
                     rtk_types::LinkLevel::L0 => "instructions only",

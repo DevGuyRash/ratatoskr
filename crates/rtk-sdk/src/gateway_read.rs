@@ -282,7 +282,7 @@ impl crate::Endpoint {
             let rtk_proto::ApprovalScope::Resolved(sources) = &declaration.scope else {
                 return Err(Outcome::PolicyDenied.into());
             };
-            if sources.is_empty() || sources.len() > 64 {
+            if sources.is_empty() || sources.len() > rtk_links::machine::MAX_GATEWAY_SOURCES {
                 return Err(Outcome::Malformed.into());
             }
             let mut bodies = Vec::new();

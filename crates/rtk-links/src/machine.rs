@@ -374,13 +374,9 @@ pub fn prepare_with_defaults(
     if spec.sources.len() > 100_000 || spec.uses == Some(0) {
         return Err(Error::malformed());
     }
-    let mode = spec.mode.unwrap_or(
-        if ticket || (spec.level == LinkLevel::L3 && spec.verb == LinkVerb::View) {
-            RetrievalMode::Once
-        } else {
-            RetrievalMode::Repeatable
-        },
-    );
+    let mode = spec
+        .mode
+        .unwrap_or_else(|| default_mode(spec.level, spec.verb));
     // A ticket admits once unless its creator says how many it admits (§13.6: `once` is the
     // default). Each redemption is one `POST` either way.
     if (ticket && mode != RetrievalMode::Once && spec.uses.is_none())
@@ -467,6 +463,12 @@ pub fn prepare_with_defaults(
             earliest = Some(earliest.map_or(cap, |old: Timestamp| old.min(cap)));
         }
         scope.push((source.message.seq, source.message.header_digest));
+    }
+    if spec.level == LinkLevel::L3
+        && spec.verb == LinkVerb::View
+        && scope.len() > MAX_GATEWAY_SOURCES
+    {
+        return Err(Error::malformed());
     }
     if expiry <= now {
         return Err(Error::new(Outcome::TargetBurned, "source lifetime ended"));
@@ -566,6 +568,34 @@ pub fn prepare_with_defaults(
         declaration,
     })
 }
+/// The immutable selection that a gateway can check in one read (§13.8).
+pub const MAX_GATEWAY_SOURCES: usize = 64;
+
+/// Retrieval defaults apply before validating a caller's quota (§13.6).
+pub fn default_mode(level: LinkLevel, verb: LinkVerb) -> RetrievalMode {
+    if matches!(verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
+        || (level == LinkLevel::L3 && verb == LinkVerb::View)
+    {
+        RetrievalMode::Once
+    } else {
+        RetrievalMode::Repeatable
+    }
+}
+
+/// Resolve an omitted lifetime against the deployment's C1 values.
+pub fn default_lifetime(
+    level: LinkLevel,
+    verb: LinkVerb,
+    settings: &OperationalDefaults,
+) -> DurationMs {
+    lifetime(
+        level,
+        matches!(verb, LinkVerb::JoinGuest | LinkVerb::Enroll),
+        settings,
+    )
+    .1
+}
+
 fn lifetime(level: LinkLevel, ticket: bool, settings: &OperationalDefaults) -> (Param, DurationMs) {
     if ticket {
         return (Param::TicketLifetime, settings.ticket_lifetime);

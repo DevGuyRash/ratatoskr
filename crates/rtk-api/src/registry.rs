@@ -1000,7 +1000,7 @@ catalogue! {
     ControllerVeto: "controller.veto", 3, ControllerStatementRequest => Committed, Identity, false, "Veto a pending controller change with the canonical statement.";
     ControllerRevert: "controller.revert", 3, ControllerStatementRequest => Committed, Identity, false, "Revert a suspect controller range under recovery policy.";
     IdentityVeto: "identity.veto", 1, IdentityVetoRequest => Committed, Identity, false, "Veto a pending controller change or recovery event as a device of the principal, or with its recovery signer's veto signed on a native client.";
-    LinkCreate: "link.create", 10, LinkCreateRequest => LinkView, Link, false, "Create a declared link with an explicit level, verb and expiry.";
+    LinkCreate: "link.create", 10, LinkCreateRequest => LinkView, Link, false, "Create a declared link. Omitted retrieval mode and lifetime use the defaults for this level and verb.";
     LinkGet: "link.get", 9, LinkRequest => LinkView, Read, false, "Read public link metadata.";
     LinkList: "link.list", 9, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
     LinkOpen: "link.open", 10, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";

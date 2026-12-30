@@ -864,8 +864,31 @@ struct Sources {
     messages: Vec<Included>,
 }
 
-/// Resolve the included messages to the facts `prepare` decides on, and the content to seal.
-fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
+/// Both the original and tightened ceilings start when the source was delivered.
+pub(crate) fn source_ceiling(
+    held: &crate::receive::MessageRecord,
+    ceiling: Option<DurationMs>,
+) -> Option<Timestamp> {
+    held.header
+        .statement
+        .retention_class
+        .ceiling()
+        .into_iter()
+        .chain(ceiling)
+        .min()
+        .map(|duration| {
+            held.annotation
+                .statement
+                .delivered_at
+                .saturating_add(duration)
+        })
+}
+
+fn resolve_sources(
+    ctx: &Ctx<'_>,
+    input: &LinkCreate,
+    ceiling: Option<DurationMs>,
+) -> Result<Sources> {
     let mut sources = Vec::new();
     let mut messages = Vec::new();
     for reference in &input.messages {
@@ -923,17 +946,7 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             derivative_allowed: allowed,
             per_principal_burn: per_principal,
             burn_at,
-            ceiling_at: held
-                .header
-                .statement
-                .retention_class
-                .ceiling()
-                .map(|duration| {
-                    held.annotation
-                        .statement
-                        .delivered_at
-                        .saturating_add(duration)
-                }),
+            ceiling_at: source_ceiling(&held, ceiling),
         });
         if allowed {
             messages.push((
@@ -1013,7 +1026,11 @@ fn plan(
     let token = rtk_policy::CapabilityToken::from_bytes(capability.0.clone())?;
     let creator_revocation_ids =
         token.revocation_ids(crate::capability::issuer(ctx, &record, &token)?.root)?;
-    let resolved = resolve_sources(ctx, input)?;
+    let resolved = resolve_sources(ctx, input, record.policy.retention_ceiling)?;
+    if input.level == LinkLevel::L3 && input.verb == LinkVerb::View && resolved.messages.is_empty()
+    {
+        return Err(Outcome::Malformed.into());
+    }
     let info = crate::space::info(ctx, input.space)?;
     let gateway: Option<rtk_links::machine::NamedGateway> = ctx.tx.get(GATEWAY, link.as_bytes())?;
     let gateway_accepted = gateway.is_some();
@@ -1063,7 +1080,11 @@ fn plan(
     };
     let mut authority = rtk_links::machine::CreationAuthority {
         rights: record.policy.rights_at(ctx.principal()?, ctx.now),
-        level_enabled: true,
+        level_enabled: !record
+            .policy
+            .policy
+            .disabled_link_levels
+            .contains(&input.level),
         creator_active: true,
         creator_revocation_ids,
         source_label: info.label,
@@ -1161,6 +1182,7 @@ fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
     let rights = record.policy.rights_at(d.creator, ctx.now);
     let required = rtk_policy::Right::new(format!("link:create:{:?}", d.level))?;
     if rules.revoked
+        || record.policy.policy.disabled_link_levels.contains(&d.level)
         || !rights.iter().any(|right| right.covers(&required))
         || (matches!(d.verb, LinkVerb::JoinGuest | LinkVerb::Enroll)
             && !record.policy.holds_at(d.creator, "invite", ctx.now))
@@ -1355,6 +1377,21 @@ impl Endpoint {
         };
         self.run_changed(move |ctx| {
             require_level(ctx.tx, input.level)?;
+            if crate::space::load(ctx.tx, input.space)?
+                .policy
+                .policy
+                .disabled_link_levels
+                .contains(&input.level)
+            {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Link,
+                    "space disabled this link level",
+                    space = input.space,
+                    level = input.level
+                );
+                return Err(Outcome::PolicyDenied.into());
+            }
             if input.messages.len() > 256
                 || input.rights.len() > 64
                 || input

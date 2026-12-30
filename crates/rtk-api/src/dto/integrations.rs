@@ -24,12 +24,16 @@ pub struct LinkCreateRequest {
     pub level: LinkLevel,
     #[schemars(with = "Via<rtk_policy::LinkVerb>")]
     pub verb: rtk_policy::LinkVerb,
-    #[schemars(with = "Via<rtk_policy::RetrievalMode>")]
-    pub mode: rtk_policy::RetrievalMode,
+    /// Defaults to once for tickets and L3 views, repeatable otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<rtk_policy::RetrievalMode>>")]
+    pub mode: Option<rtk_policy::RetrievalMode>,
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub messages: Vec<MessageRef>,
-    #[schemars(with = "Via<Timestamp>")]
-    pub expiry: Timestamp,
+    /// Omission selects the deployment lifetime for this level or ticket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub expiry: Option<Timestamp>,
     #[schemars(with = "Vec<Via<rtk_policy::Right>>")]
     pub rights: Vec<rtk_policy::Right>,
     #[schemars(with = "Option<Via<PrincipalId>>")]

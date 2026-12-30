@@ -249,6 +249,9 @@ pub struct TemplatePolicy {
     /// delivery webhook is its transport, and not the space's to refuse.
     #[serde(default = "allowed", skip_serializing_if = "is_allowed")]
     pub webhooks_allowed: bool,
+    /// Levels disabled for every creator, independent of role grants (§13.5).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled_link_levels: BTreeSet<rtk_types::LinkLevel>,
     pub discoverability: Discoverability,
     pub confidentiality: Confidentiality,
     pub join_mode: rtk_proto::JoinMode,
@@ -334,6 +337,7 @@ impl Default for TemplatePolicy {
             checkpoint_before: BTreeSet::new(),
             notify_allowed: true,
             webhooks_allowed: true,
+            disabled_link_levels: BTreeSet::new(),
             discoverability: Discoverability::Private,
             confidentiality: Confidentiality::Sealed,
             join_mode: rtk_proto::JoinMode::InviteOnly,

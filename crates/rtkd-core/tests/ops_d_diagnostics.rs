@@ -30,7 +30,7 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
     send.text = "preflight must not send this".into();
     let mut link: LinkCreateRequest = fixture("link.create");
     link.space = space;
-    link.expiry = expiry;
+    link.expiry = Some(expiry);
     let mut webhook: WebhookRegisterRequest = fixture("webhook.register");
     webhook.space = space;
     webhook.kind = WebhookKind::MemberDelivery;

@@ -513,10 +513,12 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
         space,
         level: rtk_types::LinkLevel::L1,
         verb: rtk_policy::LinkVerb::Post,
-        mode: rtk_policy::RetrievalMode::Repeatable,
+        mode: Some(rtk_policy::RetrievalMode::Repeatable),
         messages: vec![],
-        expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-            .saturating_add(rtk_types::DurationMs::from_hours(2)),
+        expiry: Some(
+            rtk_env::Clock::now(&rtk_env::SystemClock)
+                .saturating_add(rtk_types::DurationMs::from_hours(2)),
+        ),
         rights: vec![],
         gateway: None,
         approval: None,
@@ -633,10 +635,12 @@ impl SecretBox {
             space: fixture.up.solo.space,
             level: rtk_types::LinkLevel::L1,
             verb: rtk_policy::LinkVerb::Post,
-            mode: rtk_policy::RetrievalMode::Repeatable,
+            mode: Some(rtk_policy::RetrievalMode::Repeatable),
             messages: vec![],
-            expiry: rtk_env::Clock::now(&rtk_env::SystemClock)
-                .saturating_add(rtk_types::DurationMs::from_hours(2)),
+            expiry: Some(
+                rtk_env::Clock::now(&rtk_env::SystemClock)
+                    .saturating_add(rtk_types::DurationMs::from_hours(2)),
+            ),
             rights: vec![],
             gateway: None,
             approval: None,

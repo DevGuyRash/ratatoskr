@@ -85,13 +85,13 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
             None => rtk_policy::LinkVerb::JoinGuest,
             Some(_) => rtk_policy::LinkVerb::Enroll,
         },
-        mode: if uses == 1 {
+        mode: Some(if uses == 1 {
             rtk_policy::RetrievalMode::Once
         } else {
             rtk_policy::RetrievalMode::Repeatable
-        },
+        }),
         messages: Vec::new(),
-        expiry: Timestamp::from_millis(now).saturating_add(length),
+        expiry: Some(Timestamp::from_millis(now).saturating_add(length)),
         rights: Vec::new(),
         gateway: None,
         approval: None,

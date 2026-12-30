@@ -47,6 +47,14 @@ impl Endpoint {
                 return Err(Outcome::NotVisible.into());
             }
             let info = crate::space::info(ctx, space)?;
+            if record
+                .policy
+                .policy
+                .disabled_link_levels
+                .contains(&input.level)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
             input.target_confidentiality = info.confidentiality;
             input.target_host_confidential =
                 info.label == rtk_types::ConfidentialityLabel::HostConfidential;
@@ -69,6 +77,12 @@ impl Endpoint {
                     .iter()
                     .any(rtk_types::BurnTrigger::is_per_principal);
                 input.contains_secret |= held.header.statement.kind == rtk_types::Kind::Secret;
+                if let Some(time) =
+                    crate::links::source_ceiling(&held, record.policy.retention_ceiling)
+                {
+                    input.earliest_trigger =
+                        Some(input.earliest_trigger.map_or(time, |old| old.min(time)));
+                }
                 for trigger in held.header.statement.burn_class.triggers.triggers() {
                     let time = match trigger {
                         rtk_types::BurnTrigger::AtTime { at } => Some(*at),

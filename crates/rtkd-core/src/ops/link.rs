@@ -608,6 +608,41 @@ fn shortener_of(
     Ok(Some(spec))
 }
 
+pub(super) async fn serving_defaults(
+    endpoint: &EndpointRuntime,
+    input: &rtk_api::dto::LinkCreateRequest,
+) -> Result<(rtk_policy::RetrievalMode, rtk_types::Timestamp)> {
+    let expiry = match input.expiry {
+        Some(expiry) => expiry,
+        None => {
+            let settings = endpoint
+                .endpoint()
+                .operational_defaults()
+                .await
+                .map_err(domain)?;
+            let lifetime = rtk_links::machine::default_lifetime(input.level, input.verb, &settings);
+            rtk_env::log::note!(
+                Debug,
+                rtk_env::log::Step::Link,
+                "applied deployment link lifetime",
+                level = input.level,
+                lifetime
+            );
+            endpoint
+                .endpoint()
+                .now()
+                .checked_add(lifetime)
+                .ok_or_else(|| Error::malformed("link lifetime"))?
+        }
+    };
+    Ok((
+        input
+            .mode
+            .unwrap_or_else(|| rtk_links::machine::default_mode(input.level, input.verb)),
+        expiry,
+    ))
+}
+
 async fn create(
     operation: OperationId,
     input: rtk_api::dto::LinkCreateRequest,
@@ -620,6 +655,7 @@ async fn create(
             "a creation approval is given through its ceremony",
         ));
     }
+    let (mode, expiry) = serving_defaults(endpoint, &input).await?;
     let shortener = shortener_of(&input, &context.current_classes().await)?;
     let gateway = gateway_of(&input)?;
     if matches!(
@@ -709,9 +745,9 @@ async fn create(
                 space: input.space,
                 level: input.level,
                 verb: input.verb,
-                mode: input.mode,
+                mode,
                 messages: input.messages,
-                expiry: input.expiry,
+                expiry,
                 rights: input.rights.into_iter().collect(),
                 paste: false,
                 drop: drop.map(|uses| rtk_sdk::links::DropSpec {

@@ -787,6 +787,57 @@ async fn a_snapshot_takes_no_control() {
 /// The rights ceiling (§13.5): no link can grant `invite`, and every link expires within its
 /// level's maximum (§13.6).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_space_can_disable_one_level_and_tighten_the_age_of_old_sources() {
+    let world = world().await;
+    let (space, message) = space_with_message(&world, "earlier").await;
+    let endpoint = &world.alice.endpoint;
+    let latest_delivery = endpoint.now();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let mut policy = endpoint.managed_policy(space).await.unwrap().policy;
+    policy.disabled_link_levels.insert(LinkLevel::L2);
+    let hour = DurationMs::from_hours(1);
+    let (outbox, next) = endpoint
+        .change_space_policy(
+            space,
+            endpoint.space_info(space).await.unwrap().policy_generation,
+            rtk_sdk::space_management::PolicyChange {
+                policy: Some(policy),
+                retention: Some(
+                    rtk_types::RetentionClass::new(DurationMs::ZERO, Some(hour)).unwrap(),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(outbox, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().policy_generation == next
+    })
+    .await;
+    let blocked = view(space, vec![message], LinkLevel::L2, &world);
+    assert_eq!(
+        endpoint
+            .prepare_link(
+                blocked,
+                world.origin(),
+                Some(zeroize::Zeroizing::new(b"factor".to_vec()))
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let allowed = view(space, vec![message], LinkLevel::L1, &world);
+    let planned = endpoint
+        .prepare_link(allowed, world.origin(), None)
+        .await
+        .unwrap();
+    assert!(planned.declaration.expiry <= latest_delivery.saturating_add(hour));
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_link_cannot_grant_a_ceiling_right_and_cannot_outlive_its_level() {
     let world = world().await;
     let (space, message) = space_with_message(&world, "x").await;
