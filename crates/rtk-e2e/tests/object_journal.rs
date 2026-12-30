@@ -15,6 +15,195 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use support::witness;
 
+#[path = "../../rtk-store/tests/common/object_server.rs"]
+mod object_server;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_record_damaged_on_a_standalone_server() {
+    recovery_record(Record::Damaged).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_record_rolled_back_on_a_standalone_server() {
+    recovery_record(Record::Older).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_record_lost_with_the_journal_after_completion() {
+    recovery_record(Record::Lost).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_record_after_completion_needs_one_walk_of_each_journal() {
+    recovery_record(Record::Finished).await;
+}
+
+enum Record {
+    Damaged,
+    Older,
+    Lost,
+    Finished,
+}
+
+/// §19 steps 3–4. No partner, federation or recovery note. Only the stores
+/// can say whether there was a return and whether this primary finished it.
+async fn recovery_record(case: Record) {
+    use counting::Counting;
+    use rtk_proto::Scope;
+    use rtk_store::{
+        JournalKind, JournalStore, ObjectJournalStore, Recovery, RecoveryId, RecoveryTarget,
+    };
+    use std::sync::Arc;
+
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let primary = rtk_store::SqlitePrimaryStore::open(env.path("primary.db")).unwrap();
+    let (endpoint, store, task, transport) = object_server::fake_s3().await;
+    let open = async |kind: JournalKind| {
+        ObjectJournalStore::new_independent(
+            &format!("{endpoint}/{}", kind.name()),
+            transport.clone(),
+            object_server::key(),
+            object_server::deployment(),
+            Arc::new(rtk_env::SystemClock),
+        )
+        .await
+        .unwrap()
+        .with_index(kind, Arc::new(primary.clone()))
+    };
+    let authority = open(JournalKind::Authority).await;
+    let evidence = open(JournalKind::Evidence).await;
+    let counted_authority = Counting::new(authority.clone());
+    let counted_evidence = Counting::new(evidence.clone());
+    let start = async || {
+        Box::pin(env.run(
+            primary.clone(),
+            counted_authority.clone(),
+            counted_evidence.clone(),
+            Start::default(),
+            false,
+            env.seed,
+            "state",
+            None,
+        ))
+        .await
+        .unwrap()
+    };
+    let broker = start().await;
+    let id = env.org.identity();
+    let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+    let mut member = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, _) = space_with(&mut owner, &mut [&mut member]).await;
+    let sent = send_text(&mut owner, space, 1, b"survived").await;
+    let claim = async |owner: &mut Client| {
+        let request = request_and_claim(owner, space, EffectClass::E3).await;
+        let event = attempt(&id, space, request, Generation(1), EffectClass::E3);
+        open_or_refusal::<AttemptAck>(&owner.call(&event).await).unwrap();
+        request
+    };
+    let request = claim(&mut owner).await;
+    member.close().await;
+    owner.close().await;
+    broker.stop().await;
+
+    let scope = Scope::Space(space);
+    let mut record = Recovery {
+        id: RecoveryId(random16()),
+        target: RecoveryTarget {
+            log: rtk_crypto::sha256(&random16()),
+            authority: vec![authority.head(scope).await.unwrap()],
+            evidence: vec![evidence.head(scope).await.unwrap()],
+        },
+        whole: false,
+    };
+    let path = "/evidence/recovery/head";
+    evidence.save_recovery(&record).await.unwrap();
+    let older = store.objects.lock().unwrap()[path].clone();
+    record.whole = true;
+    evidence.save_recovery(&record).await.unwrap();
+    match case {
+        Record::Damaged => store.objects.lock().unwrap().get_mut(path).unwrap().0[0] ^= 1,
+        Record::Older => {
+            store.objects.lock().unwrap().insert(path.into(), older);
+        }
+        Record::Lost | Record::Finished => {
+            let returned = start().await;
+            assert_eq!(returned.mode, rtk_broker::ServingMode::Serving);
+            returned.stop().await;
+            let first = start().await;
+            assert_eq!(first.mode, rtk_broker::ServingMode::Serving);
+            let mut owner = Client::connect(first.addr, &env.ca, &id).await;
+            for _ in 0..3 {
+                claim(&mut owner).await;
+            }
+            owner.close().await;
+            first.stop().await;
+            if matches!(case, Record::Lost) {
+                store
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .retain(|key, _| !key.starts_with("/evidence/"));
+            }
+        }
+    }
+    counted_authority.take_reads();
+    counted_evidence.take_reads();
+    let broker = start().await;
+    if matches!(case, Record::Finished) {
+        assert_eq!(broker.mode, rtk_broker::ServingMode::Serving);
+        let walks = |reads: Vec<(Scope, u64)>| {
+            reads
+                .into_iter()
+                .filter(|entry| *entry == (scope, 1))
+                .count()
+        };
+        assert_eq!(
+            [
+                walks(counted_authority.take_reads()),
+                walks(counted_evidence.take_reads())
+            ],
+            [1, 1]
+        );
+    } else {
+        assert_eq!(broker.mode, rtk_broker::ServingMode::FailClosed);
+        let failures = &broker.report.failures;
+        assert!(
+            failures.iter().any(|(kind, scope, reason)| {
+                *kind == JournalKind::Evidence
+                    && *scope == Scope::Deployment
+                    && format!("{reason:?}").contains("recovery/head")
+            }),
+            "{failures:?}"
+        );
+        if matches!(case, Record::Lost) {
+            assert_eq!(broker.report.evidence_gaps.len(), 4);
+            assert!(format!("{failures:?}").contains("make a new verified copy into empty stores"));
+        }
+        assert!(
+            broker
+                .report
+                .evidence_gaps
+                .contains(&(space, rtk_store::EvidenceGap::new(request)))
+        );
+        let mut owner = Client::connect(broker.addr, &env.ca, &id).await;
+        let read = owner
+            .call(&rtk_proto::CursorRead {
+                space,
+                after: rtk_types::Seq(sent.annotation.statement.seq.0 - 1),
+                max: 1,
+            })
+            .await;
+        assert_eq!(
+            Item::from_frame(&read).unwrap().body(),
+            Some(b"survived".to_vec())
+        );
+        owner.close().await;
+    }
+    broker.stop().await;
+    task.abort();
+    let _ = task.await;
+}
+
 /// The broker's configuration over `store`, with `journal` as its journal section.
 fn configure(env: &Env, state: &Path, journal: &str) -> PathBuf {
     let path = write_config(env, state, "");

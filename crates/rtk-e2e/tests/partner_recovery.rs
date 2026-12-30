@@ -80,7 +80,7 @@ fn a_later_backup_over_returned_journals_keeps_the_lost_attempt_blocked() {
 
 /// Nobody can tell from a failed read that the later backup's requests are marked already.
 #[test]
-fn a_failed_read_of_the_last_return_does_not_lose_the_marks_of_a_later_backup() {
+fn an_unreadable_recovery_record_keeps_the_marks_of_a_later_backup() {
     run_journey(Return::Unread);
 }
 
@@ -1018,14 +1018,31 @@ async fn journey(case: Return) {
         // second start is an ordinary one: the marks have to last.
         std::fs::copy(env.path("later-primary.db"), backup.path().join("primary")).unwrap();
         put_back(backup.path(), &directory, &primary);
+        let copied = object_head(&store, "evidence", rtk_proto::Scope::Space(space)).unwrap();
         if case == Return::Unread {
             let path = "/bucket/journals/evidence/recovery/head".to_string();
             assert!(store.objects.lock().unwrap().contains_key(&path));
             *store.fail_read.lock().unwrap() = Some(path);
+            std::fs::write(&pending, &genuine).unwrap();
+            let unread = Box::pin(rtk_broker::launch(&config, true)).await.unwrap();
+            assert_eq!(unread.report.mode, rtk_broker::ServingMode::FailClosed);
             assert!(
-                Box::pin(rtk_broker::launch(&config, true)).await.is_err(),
-                "it served without knowing how far the return came"
+                unread
+                    .report
+                    .failures
+                    .iter()
+                    .any(|(kind, scope, _)| *kind == rtk_store::JournalKind::Evidence
+                        && *scope == rtk_proto::Scope::Deployment)
             );
+            assert!(
+                unread
+                    .report
+                    .evidence_gaps
+                    .iter()
+                    .any(|(_, gap)| gap.request_id == open)
+            );
+            unread.shutdown().await;
+            assert_eq!(std::fs::read(&pending).unwrap(), genuine);
             assert!(store.fail_read.lock().unwrap().is_none());
         }
         for restored in [true, false] {
@@ -1033,6 +1050,13 @@ async fn journey(case: Return) {
                 .await
                 .unwrap();
             assert_eq!(later.report.mode, rtk_broker::ServingMode::Serving);
+            assert!(!pending.exists());
+            let head = object_head(&store, "evidence", rtk_proto::Scope::Space(space)).unwrap();
+            assert_eq!(
+                head.head.position,
+                copied.head.position + 1,
+                "the later backup still needed to journal its marks"
+            );
             let mut bob = Client::connect(later.local_addr, &env.ca, &bob_id).await;
             let again = open_or_refusal::<rtk_proto::AttemptAck>(
                 &bob.call(&attempt(
