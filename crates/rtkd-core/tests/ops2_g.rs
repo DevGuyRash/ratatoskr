@@ -40,6 +40,7 @@ fn classes() -> ClassReport {
         delegate: "D2".parse().expect("class"),
         basis: ClassBasis::Declared,
         s2_guidance: None,
+        x2_unavailable: None,
         unavailable: Vec::new(),
     }
 }

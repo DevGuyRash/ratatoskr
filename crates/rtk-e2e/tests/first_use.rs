@@ -371,9 +371,23 @@ fn two_agents_of_one_machine_talk_and_work_together_from_nothing() {
         assert_eq!(up["embedded_broker"], true);
         assert_eq!(up["classes"]["custodian"], "SC-3");
         assert_eq!(up["classes"]["controller"], "CC-3");
+        assert_eq!(up["classes"]["enforcement"], "X1");
     }
 
     machine.run_daemon();
+    let args = json!({"target":{"kind":"device","id":first["device"]},"diagram":false}).to_string();
+    let device = machine.eventually("device declaration", || {
+        let reply = machine.done(None, &["explain", "--args", &args]);
+        let device = &reply["detail"]["device"];
+        device["declared"].is_object().then(|| device.clone())
+    });
+    assert_eq!(device["declared"]["enforcement"], "X1");
+    let scope = text(&device, "enforcement_scope");
+    assert!(scope.contains("mediated paths only") && scope.contains("hook"));
+    let paths = device["declared"]["unmediated_paths"].as_array().unwrap();
+    for path in ["network", "filesystem", "process execution", "credentials"] {
+        assert!(paths.contains(&json!(format!("{path} outside the gate"))));
+    }
     let space = machine.done(None, &["dm", bob]);
     let id = text(&space, "space");
     assert_eq!(space["label"], "sealed");
@@ -599,6 +613,10 @@ fn agents_stop_answering_each_other_and_quiet_hours_hold_back_a_wake() {
     let message = json!({"kind": "wake", "id": held["message"]});
     let explain = json!({"target": message, "diagram": false}).to_string();
     let explained = machine.done(None, &["explain", "--args", &explain]);
+    assert_eq!(
+        explained["detail"]["sender_privacy"],
+        "Where sender privacy matters: a deployment that needs it runs Ratatoskr over an anonymity network and accepts that the broker still sees which authenticated device submitted each message."
+    );
     assert_eq!(
         explained["wake"]["outcome"],
         "wake-denied: recipient-policy"

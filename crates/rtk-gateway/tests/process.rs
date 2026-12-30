@@ -961,7 +961,7 @@ async fn scenario(mut env: Env) {
             rtk_labels::inventory::DestinationKind::Delegate {
                 class: rtk_types::DelegateClass::Gd
             }
-        )
+        ) && destination.display_name().contains("(GD)")
     }));
     assert!(destinations.iter().any(|destination| {
         matches!(
@@ -1990,6 +1990,9 @@ async fn scenario(mut env: Env) {
     )
     .await;
     assert_eq!(created["reply"]["status"], "completed", "{created}");
+    let warning = created["reply"]["result"]["isolation"].as_str().unwrap();
+    assert!(warning.contains("every secret its custodian held"));
+    assert!(warning.contains("every delegate"));
     let proposal = created["reply"]["result"]["credential_proposal"]
         .as_str()
         .unwrap();

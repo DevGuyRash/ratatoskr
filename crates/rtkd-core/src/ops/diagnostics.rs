@@ -1378,6 +1378,8 @@ async fn explain_endpoint(
                     detail["view_tombstone"] = serde_json::to_value(proof)
                         .map_err(|_| Error::malformed("view tombstone"))?;
                 }
+                detail["sender_privacy"] =
+                    Value::String(rtk_policy::SENDER_PRIVACY_STATEMENT.into());
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }

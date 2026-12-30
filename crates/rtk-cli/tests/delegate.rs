@@ -142,6 +142,24 @@ impl Parent {
             .find(|delegate| delegate.principal == principal)
             .expect("a listed delegate")
     }
+    async fn wait_inventory(&self, view: &DelegateView, present: bool) {
+        let name = format!("{} ({})", view.principal, view.class);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let inventory = completed(
+                    self.daemon
+                        .call::<ops::SpaceInventory>(&SpaceRequest { space: self.space })
+                        .await,
+                );
+                if inventory.declared_destinations.contains(&name) == present {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the declaration follows delegate lifetime");
+    }
     fn socket(&self) -> PathBuf {
         self.daemon.state.path().join("api/rtkd.sock")
     }
@@ -295,6 +313,9 @@ async fn a_confined_subagent_does_its_task_and_reaches_nothing_else() {
     assert_eq!(code, 0, "{ran}");
     let view: DelegateView = serde_json::from_value(ran["reply"]["result"].clone()).unwrap();
     assert_eq!(view.class, DelegateClass::D1, "{view:?}");
+    assert!(view.isolation.contains("SC-3"));
+    assert!(view.isolation.contains("every secret value"));
+    assert!(view.isolation.contains("extract the value"));
     assert!(view.started && view.credential_file.is_none());
     assert_eq!(view.state, DelegateState::Exited);
     let said = answers(&view);
@@ -336,22 +357,8 @@ async fn a_confined_subagent_does_its_task_and_reaches_nothing_else() {
     );
     assert_eq!(message.text.as_deref(), Some("there are twelve"));
     assert_eq!(message.on_behalf_of, Some(view.principal));
-    // Members are told that this one has such delegates.
-    let inventory = completed(
-        parent
-            .daemon
-            .call::<ops::SpaceInventory>(&SpaceRequest {
-                space: parent.space,
-            })
-            .await,
-    );
-    for class in ["D1", "D2"] {
-        assert!(
-            inventory.declared_destinations.contains(class),
-            "{}",
-            inventory.declared_destinations
-        );
-    }
+    parent.wait_inventory(&stranger, true).await;
+    parent.wait_inventory(&view, false).await;
     // Its token dies with it, and was never good at the daemon's own socket.
     let token = said["token"].as_str().unwrap();
     let (status, _) = post(
@@ -370,6 +377,9 @@ async fn an_unconfined_delegate_proves_its_key_and_loses_everything_when_revoked
     let view = parent.create(&["read", "send"], "10m", &[]).await;
     assert_eq!(view.class, DelegateClass::D2);
     assert!(view.isolation.contains("attribution only"));
+    assert!(view.isolation.contains("SC-3"));
+    assert!(view.isolation.contains("every secret value"));
+    assert!(view.isolation.contains("extract the value"));
     let file = PathBuf::from(view.credential_file.clone().unwrap());
     let read = json!({"message": parent.task}).to_string();
     let (task, code) = as_delegate(&file, &["message", "read", "--args", &read]).await;
@@ -504,6 +514,7 @@ async fn a_confined_program_ends_at_its_expiry_and_when_it_is_revoked() {
         })
         .await
         .expect("the program runs");
+        parent.wait_inventory(&view, true).await;
         let expected = if revoke {
             let principal = view.principal.to_string();
             parent.rtk(&["delegate", "revoke", &principal]).await;
@@ -520,6 +531,7 @@ async fn a_confined_program_ends_at_its_expiry_and_when_it_is_revoked() {
             DelegateState::Expired
         };
         assert_eq!(parent.listed(view.principal).await.state, expected);
+        parent.wait_inventory(&view, false).await;
     }
 }
 

@@ -91,6 +91,7 @@ crates/rtk-sdk/src/link_join.rs 2
 crates/rtk-sdk/src/links.rs 2
 crates/rtk-sdk/src/links/dropbox.rs 6
 crates/rtk-sdk/src/local_broker.rs 1
+crates/rtk-sdk/src/local_delegate.rs 1
 crates/rtk-sdk/src/missed.rs 1
 crates/rtk-sdk/src/native_broker.rs 1
 crates/rtk-sdk/src/openings.rs 3

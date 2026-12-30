@@ -409,7 +409,7 @@ pub(crate) fn normative_template_floor_rights() -> impl Iterator<Item = Right> {
 }
 
 /// Exact product statement required by §12.8. No sealed-sender mode is offered.
-pub const SENDER_PRIVACY_STATEMENT: &str = "a deployment that needs sender privacy runs Ratatoskr over an anonymity network and accepts that the broker still sees which authenticated device submitted each message.";
+pub const SENDER_PRIVACY_STATEMENT: &str = "Where sender privacy matters: a deployment that needs it runs Ratatoskr over an anonymity network and accepts that the broker still sees which authenticated device submitted each message.";
 
 /// A report for a human-readable authority card.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

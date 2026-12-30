@@ -405,6 +405,13 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
     ] {
         let host = HostProbe::unsupported(platform);
         let report = classify(&host, ClassContext::default());
+        let projected = rtkd_core::platform::class_report(&report, false).unwrap();
+        assert!(
+            serde_json::to_value(projected).unwrap()["x2_unavailable"]
+                .as_str()
+                .unwrap()
+                .contains(construction)
+        );
         let guidance = report.s2_guidance.unwrap();
         assert!(guidance.contains("rtk install --system"));
         assert!(guidance.contains("rtkd remote-custodian"));

@@ -105,7 +105,25 @@ impl Endpoint {
                         .iter()
                         .find(|removal| removal.removal.statement.device == device)
                         .map(|removal| removal.removal.statement.removed_at);
+                    let declared = match crate::receive::verdict(crate::facts::device_key(
+                        ctx.tx,
+                        ctx.now,
+                        &ctx.inner.trust,
+                        principal,
+                        device,
+                    ))? {
+                        Ok(key) if revoked_at.is_none() => {
+                            crate::space::declared_classes(ctx, principal, device, &key)?
+                        }
+                        _ => None,
+                    };
+                    let enforcement_scope = declared
+                        .as_ref()
+                        .filter(|d| d.enforcement == rtk_types::EnforcementClass::X1)
+                        .map(|_| rtk_labels::platform::X1_SCOPE);
                     Item::Device(DeviceReport {
+                        declared,
+                        enforcement_scope,
                         id: device,
                         principal,
                         revoked_at,

@@ -3929,6 +3929,13 @@
               "$ref": "#/components/schemas/CapabilityId"
             },
             "type": "array"
+          },
+          "x2_unavailable": {
+            "description": "Why X2 confinement is unavailable for this endpoint, even if a separate tool can run confined.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

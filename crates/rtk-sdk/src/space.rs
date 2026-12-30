@@ -1559,24 +1559,35 @@ pub struct MemberClasses {
     pub declared_wake_tier: Option<rtk_types::WakeTier>,
 }
 
+pub(crate) fn declared_classes(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: DeviceId,
+    key: &rtk_crypto::VerifyingKey,
+) -> Result<Option<rtk_identity::DeviceClasses>> {
+    Ok(
+        crate::posture::declared(ctx.tx, &ctx.inner.trust, device, ctx.clock)?
+            .filter(|posture| posture.principal == principal)
+            .and_then(|posture| match posture.issued {
+                Some(issued) => issued.device_classes(device, key).cloned(),
+                None => Some(rtk_identity::DeviceClasses {
+                    device,
+                    enforcement: posture.declaration.enforcement,
+                    wake_tier: posture.declaration.wake_tier,
+                    unmediated_paths: posture.declaration.unmediated_paths,
+                }),
+            }),
+    )
+}
+
 fn member_classes(ctx: &Ctx<'_>, member: &DeviceCertificate) -> Result<MemberClasses> {
-    let declaration = crate::posture::declared(ctx.tx, &ctx.inner.trust, member.device, ctx.clock)?
-        .filter(|posture| posture.principal == member.principal)
-        .and_then(|posture| match posture.issued {
-            Some(issued) => issued
-                .device_classes(member.device, &member.device_key)
-                .map(|classes| (classes.enforcement, classes.wake_tier)),
-            None => Some((
-                posture.declaration.enforcement,
-                posture.declaration.wake_tier,
-            )),
-        });
+    let declaration = declared_classes(ctx, member.principal, member.device, &member.device_key)?;
     Ok(MemberClasses {
         principal: member.principal,
         device: member.device,
         endpoint_reach: rtk_types::ReachClass::R3,
-        declared_enforcement: declaration.map(|d| d.0),
-        declared_wake_tier: declaration.map(|d| d.1),
+        declared_enforcement: declaration.as_ref().map(|d| d.enforcement),
+        declared_wake_tier: declaration.map(|d| d.wake_tier),
     })
 }
 

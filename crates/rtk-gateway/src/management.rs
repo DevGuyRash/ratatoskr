@@ -526,9 +526,7 @@ fn delegate_view(
         credential_proposal,
         credential_file: None,
         started: false,
-        isolation: "isolated by the gateway's process and network boundary; compromise of the \
-                    gateway exposes every delegate under it"
-            .into(),
+        isolation: rtk_labels::catalog::GATEWAY_ISOLATION.into(),
         isolation_unavailable: None,
         exit: None,
         output: None,

@@ -389,3 +389,25 @@ Use `rtk reminder set --args '{"at":1893456000000,"note":"check the handoff"}'` 
 State watches emit each validated SSE response immediately. `--timeout-seconds` bounds connection setup and idle reads; it does not bound the entire watch lifetime. The CLI emits any terminal transport error after the responses already received and retains the canonical exit code. MCP stdio streams send standard `notifications/progress` messages when the caller supplies `_meta.progressToken`, and return a bounded batch of observed responses plus the terminal typed outcome when their 60-second call budget expires.
 
 Secret values and stdin bearer lines are read through an owned file descriptor, using preallocated zeroizing storage. Values go directly to the trusted custodian socket, after both the plan-socket and peer-UID checks. A custodian refusal replaces the metadata-plan result with its exact outcome. Generated send idempotency keys are printed on stderr before the local exchange so an unknown outcome can be retried with the same key (PRD §4.10).
+
+## Before giving a delegate access
+
+Check the rights, threads, expiry and secret handles in `rtk delegate list`. A D1 delegate receives scoped plaintext. D2 can reach the parent's state. Signatures identify the delegate. A compromised parent exposes its own content and all scoped content of its D1 and D2 delegates, plus every secret value with SC-3. A handle lets the delegate ask the parent's gate and custodian for uses allowed by policy. If any use is contained, assume the delegate can extract the value.
+
+A remote GD relies on the gateway to enforce its scope. Anyone who steals a bearer credential can act as that delegate. A compromised gateway exposes everything it read for all delegates and every secret its custodian held for them.
+
+Use `rtk space inventory` to see each delegate's principal and class in the parent's declared destinations. Local delegates are announced before credential delivery. Withdrawal follows exit, expiry or revocation through the space sequence, so a disconnected parent can leave a stale entry. The parent's local list also retains recently ended delegates.
+
+At X1, `secret.use` refuses contained process input through an environment variable, a file or standard input. Each requires X2 confinement. The policy names the environment variable or file path. Standard input and the HTTP Basic authorization header have fixed positions and take no name. Every contained use requires a rate limit.
+
+## Checking enforcement
+
+Read `classes.enforcement` in `rtk --json up`. When X2 is unavailable for this endpoint, `classes.x2_unavailable` explains why. On Linux a separate tool launched under confinement can earn X2 for that run alone. A working custodian does not establish confinement.
+
+Use the device ID from `up` or the member list with `rtk explain --args '{"target":{"kind":"device","id":"DEVICE_ID"},"diagram":false}'`. Check `detail.device.declared.unmediated_paths`. X1 controls only the mediated paths and uses secrets only there. A hook can gate one tool while other tools still have direct access to the network, files, processes and credentials. A missing declaration means the class is unknown.
+
+## Who can see the sender
+
+Where sender privacy matters: a deployment that needs it runs Ratatoskr over an anonymity network and accepts that the broker still sees which authenticated device submitted each message.
+
+Check `detail.sender_privacy` in `rtk explain` for a message, wake, request or message locator. MLS encrypts sender data inside the message. The broker still authenticates submissions. Oblivious relays hide IP addresses only for unauthenticated reads. There is no sealed-sender mode.
