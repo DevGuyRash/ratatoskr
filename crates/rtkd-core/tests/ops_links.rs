@@ -83,6 +83,8 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         .now()
         .saturating_add(rtk_types::DurationMs::from_hours(2));
     let request = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: None,
         shortener: None,
@@ -433,6 +435,8 @@ async fn a_drop_box_takes_a_strangers_deposit_and_a_native_post_through_the_loca
     let before = runtime.endpoint().now();
     let created = completed(
         api.call::<ops::LinkCreate>(&LinkCreateRequest {
+            receive_for: None,
+            drop_offer: None,
             passphrase_transfer: None,
             uses: Some(2),
             shortener: None,
@@ -599,6 +603,8 @@ async fn an_l0_handle_requires_a_visible_space_and_its_first_broker_policy() {
         .now()
         .saturating_add(rtk_types::DurationMs::from_days(2));
     let request = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: None,
         shortener: None,
@@ -713,6 +719,8 @@ async fn refused_shortener() {
         .now()
         .saturating_add(rtk_types::DurationMs::from_hours(2));
     let request = |shortener: Option<ShortenerInput>, level, verb| LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: None,
         shortener,
@@ -822,6 +830,8 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         .await
         .unwrap();
     let request = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: None,
         shortener: None,
@@ -1174,6 +1184,7 @@ mod shortening {
                         rights: Default::default(),
                         paste: false,
                         drop: Some(DropSpec {
+                            offer: None,
                             uses: 1,
                             secret_receiver: None,
                         }),

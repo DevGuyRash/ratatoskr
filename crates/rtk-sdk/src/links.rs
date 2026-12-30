@@ -38,7 +38,8 @@ mod shortener;
 pub(crate) use open::certificate_of;
 
 pub(crate) use dropbox::abandon as abandon_deposits;
-pub use dropbox::{DepositRef, MAX_CIPHERTEXT, SecretDeposit};
+pub(crate) use dropbox::declared as receiving_declaration;
+pub use dropbox::{DepositRef, DropOffer, MAX_CIPHERTEXT, SecretDeposit};
 pub use open::{DropBoxInfo, OpenedLink};
 pub use rtk_links::deposits::DepositTask;
 pub use rtk_links::machine::NamedGateway;
@@ -119,6 +120,9 @@ pub struct DropSpec {
     /// principal, and the custodian's `age` recipient. A plain box gets a fresh receiver key,
     /// which this endpoint keeps to open what is posted to it.
     pub secret_receiver: Option<DropReceiver>,
+    /// Another member's explicit offer to receive exactly this box.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<Signed<DropOffer>>,
 }
 
 /// What a creation fixes besides its input, so that the plan can be remade identically at
@@ -144,10 +148,13 @@ fn check_shape(input: &LinkCreate, gateway: bool) -> Result<()> {
     // A gateway reads what is posted through it before it seals it to the receiver, and a secret
     // is for its custodian alone (§7.11).
     if input.level == LinkLevel::L3
-        && input
-            .drop
-            .as_ref()
-            .is_some_and(|drop| drop.secret_receiver.is_some())
+        && input.drop.as_ref().is_some_and(|drop| {
+            drop.secret_receiver.is_some()
+                || drop
+                    .offer
+                    .as_ref()
+                    .is_some_and(|o| o.statement.receiver.secret)
+        })
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -1292,10 +1299,11 @@ impl Endpoint {
     /// Whether a link this endpoint created serves no more. False for one it does not know (yet).
     pub async fn link_over(&self, link: LinkId) -> Result<bool> {
         self.run(move |ctx| {
-            Ok(ctx
-                .tx
-                .get::<Saved>(RECORD, link.as_bytes())?
-                .is_some_and(|saved| saved.over(ctx.now)))
+            Ok(dropbox::offer_ended(ctx, link)?
+                || ctx
+                    .tx
+                    .get::<Saved>(RECORD, link.as_bytes())?
+                    .is_some_and(|saved| saved.over(ctx.now)))
         })
         .await
     }
@@ -1475,11 +1483,16 @@ impl Endpoint {
             if matches!(input.verb, LinkVerb::JoinGuest | LinkVerb::Enroll) {
                 crate::IdentityCard::own_proven(ctx)?;
             }
-            let link = LinkId::from_bytes(ctx.random());
+            let named = dropbox::named_receiver(ctx, &input)?;
+            let link = named
+                .as_ref()
+                .map_or_else(|| LinkId::from_bytes(ctx.random()), |(link, _)| *link);
             let request = RequestId::from_bytes(ctx.random());
             let capability = mint_own_capability(ctx, input.space, required_rights(&input)?)?;
             let created_at = ctx.now;
-            let receiver = if input.verb == LinkVerb::Post {
+            let receiver = if let Some((_, receiver)) = named {
+                Some(receiver)
+            } else if input.verb == LinkVerb::Post {
                 let secret = input.drop.as_ref().and_then(|d| d.secret_receiver.clone());
                 Some(match secret {
                     Some(receiver) => {

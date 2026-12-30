@@ -1000,6 +1000,7 @@ fn drop_input(space: SpaceId, level: LinkLevel, uses: u32, world: &World) -> Lin
         rights: Default::default(),
         paste: false,
         drop: Some(DropSpec {
+            offer: None,
             uses,
             secret_receiver: None,
         }),
@@ -1180,6 +1181,60 @@ async fn an_active_box_is_polled_even_after_thirty_two_unrelated_spaces() {
         .await;
     assert_eq!(reply.status, 200);
     assert_eq!(world.externals(last).await, 1);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_member_screens_the_drop_box_it_offered() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let (agent, client) = second_member(&world, space, 837).await;
+    let mut input = drop_input(space, LinkLevel::L1, 2, &world);
+    let offer = agent
+        .endpoint
+        .offer_drop_box(
+            space,
+            world.alice.principal,
+            input.level,
+            input.expiry,
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+    let mut changed = offer.clone();
+    changed.statement.receiver.principal = world.alice.principal;
+    input.drop.as_mut().unwrap().offer = Some(changed);
+    assert!(
+        world
+            .alice
+            .endpoint
+            .prepare_link(input.clone(), world.origin(), None)
+            .await
+            .is_err()
+    );
+    input.drop.as_mut().unwrap().offer = Some(offer);
+    let boxed = made_drop(&world, input, None).await;
+    let descriptor = world.descriptor(&boxed).await;
+    assert_eq!(descriptor.receiver.principal, agent.principal);
+    let bearer = descriptor.credential.expose_for_redemption();
+    let deposit = descriptor.seal_external(b"screened by agent").unwrap();
+    let drive = async {
+        loop {
+            client.drive_deposits().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let reply = tokio::select! {
+        reply=world.post_only(boxed.link,Some(bearer.as_str()),deposit.ciphertext)=>reply,
+        ()=drive=>unreachable!(),
+    };
+    assert_eq!(reply.status, 200);
+    common::eventually(&world.alice.endpoint, || async {
+        world.externals(space).await == 1
+    })
+    .await;
+    client.stop().await.ok();
     shutdown(world).await;
 }
 
@@ -1569,6 +1624,7 @@ async fn a_secret_deposit_is_held_by_the_custodian_hand_off_authenticated_by_its
     };
     let mut input = drop_input(space, LinkLevel::L1, 2, &world);
     input.drop = Some(DropSpec {
+        offer: None,
         uses: 2,
         secret_receiver: Some(receiver),
     });
@@ -2235,6 +2291,7 @@ async fn secret_box(world: &World, space: SpaceId, uses: u32) -> (Dropbox, age::
     let custodian = age::x25519::Identity::generate().to_public();
     let mut input = drop_input(space, LinkLevel::L1, uses, world);
     input.drop = Some(DropSpec {
+        offer: None,
         uses,
         secret_receiver: Some(rtk_links::machine::DropReceiver {
             principal: world.alice.principal,
@@ -2604,6 +2661,7 @@ async fn a_removed_creator_gives_its_deposits_up() {
     let custodian = age::x25519::Identity::generate().to_public();
     let mut input = drop_input(space, LinkLevel::L1, 5, &world);
     input.drop = Some(DropSpec {
+        offer: None,
         uses: 5,
         secret_receiver: Some(rtk_links::machine::DropReceiver {
             principal: bob.principal,
@@ -4203,6 +4261,7 @@ async fn a_verb_is_refused_on_a_level_that_does_not_offer_it_with_the_policys_ow
     let mut post_on_a_handle = handle_input(space, &world);
     post_on_a_handle.verb = rtk_links::LinkVerb::Post;
     post_on_a_handle.drop = Some(DropSpec {
+        offer: None,
         uses: 1,
         secret_receiver: None,
     });

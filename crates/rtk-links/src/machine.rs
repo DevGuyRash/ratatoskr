@@ -166,6 +166,12 @@ impl Declaration {
     /// The limits of sharing and of the broker's observations (§7.2, §13.4–8).
     pub fn sharing_notice(&self) -> String {
         let mut text = self.audience().to_owned();
+        if let Some(receiver) = &self.receiver {
+            text.push_str(&format!(
+                ". Deposits go to {} for screening",
+                receiver.principal
+            ));
+        }
         if matches!(self.level, LinkLevel::L1 | LinkLevel::L2) {
             text.push_str(". Only age protects the exported box. The source space's MLS profile ends at export. Use a native client or local decryptor. In a browser the host's scripts can read the fragment key.");
         }

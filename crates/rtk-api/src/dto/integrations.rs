@@ -9,6 +9,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LinkCreateRequest {
+    /// As the receiving member, prepare a signed drop offer for this creator instead of publishing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub receive_for: Option<PrincipalId>,
+    /// As creator, name the receiver by its signed offer returned from receive_for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_offer: Option<String>,
     /// Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query
     /// or a JSON value. It never leaves the caller's staging namespace and this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +202,9 @@ pub struct LinkPostRequest {
 /// Public link metadata. Key fragments and bearer credentials never enter this serializable type.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LinkView {
+    /// A prepared receiver has a signed offer and no URL. Give this to the named creator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_offer: Option<String>,
     /// Who can open this link and where protection ends (§13.4–8).
     #[serde(default)]
     pub sharing_notice: String,

@@ -926,6 +926,7 @@ pub(crate) fn record_link_declaration(
         ctx.tx.put("standing-plaintext-path", &storage, &path)?;
     }
     // Equal paths can carry different source selections for the same disclosure.
+    crate::links::receiving_declaration(ctx, &declaration)?;
     crate::links::note_declared(ctx, &declaration)
 }
 

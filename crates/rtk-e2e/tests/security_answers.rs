@@ -112,6 +112,8 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             .await,
     );
     let mut creation = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: None,
         shortener: None,

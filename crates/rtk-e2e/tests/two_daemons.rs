@@ -602,6 +602,8 @@ async fn a_new_administrator_ends_a_link_from_the_room_indicator() {
     let created = completed(
         pair.alice
             .call::<ops::LinkCreate>(&LinkCreateRequest {
+                receive_for: None,
+                drop_offer: None,
                 passphrase_transfer: None,
                 uses: Some(3),
                 shortener: None,
@@ -716,6 +718,8 @@ async fn secret_box(pair: &Pair, daemon: &Daemon, creator: PrincipalId) -> Strin
         "rate": {"uses": 10, "per": 60_000},
     }]);
     let request = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: Some(2),
         shortener: None,

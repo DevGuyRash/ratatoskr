@@ -76,6 +76,8 @@ pub fn invitation(space: SpaceId, terms: &Terms) -> Result<Invocation, SurfaceEr
         .ok_or(SurfaceError::Malformed)?;
     let uses = terms.uses.unwrap_or(1);
     let request = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: terms.enroll.is_none().then_some(uses),
         shortener: None,

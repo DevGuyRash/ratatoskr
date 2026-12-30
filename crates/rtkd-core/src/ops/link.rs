@@ -310,6 +310,7 @@ fn link_view(
 ) -> rtk_api::dto::LinkView {
     let d = summary.declaration;
     rtk_api::dto::LinkView {
+        drop_offer: None,
         sharing_notice: d.sharing_notice(),
         skipped: d.skipped.len(),
         credential_transfer: transfer.map(|(id, _)| id),
@@ -657,7 +658,95 @@ async fn create(
             "a creation approval is given through its ceremony",
         ));
     }
+    if (input.receive_for.is_some() || input.drop_offer.is_some())
+        && (input.verb != rtk_policy::LinkVerb::Post
+            || input.expiry.is_none()
+            || input.drop_offer.is_some()
+                && (input.receive_for.is_some() || input.secret_intake.is_some()))
+    {
+        return Err(Error::malformed(
+            "a named drop box needs a fixed expiry and one receiver",
+        ));
+    }
     let (mode, expiry) = serving_defaults(endpoint, &input).await?;
+    if let Some(creator) = input.receive_for {
+        if mode != rtk_policy::RetrievalMode::Repeatable
+            || input.shortener.is_some()
+            || input.passphrase_transfer.is_some()
+            || !input.messages.is_empty()
+            || !input.rights.is_empty()
+            || input.gateway.is_some()
+            || input.gateway_endpoint.is_some()
+            || input.join.is_some()
+            || input.enroll.is_some()
+        {
+            return Err(Error::malformed("only the creator publishes a drop box"));
+        }
+        let uses = input
+            .uses
+            .ok_or_else(|| Error::malformed("a drop box needs its quota"))?;
+        let intake = match &input.secret_intake {
+            Some(metadata) => Some(intake_of(&input, metadata, endpoint, context).await?),
+            None => None,
+        };
+        let offer = endpoint
+            .endpoint()
+            .offer_drop_box(
+                input.space,
+                creator,
+                input.level,
+                expiry,
+                uses,
+                intake.as_ref().map(|(_, key)| key.clone()),
+            )
+            .await
+            .map_err(domain)?;
+        let link = offer.statement.link;
+        if let Some((intake, _)) = intake {
+            crate::link_duties::save_intake(context, link, &intake)?;
+        }
+        let bytes = rtk_codec::to_vec(&offer).map_err(domain)?;
+        return crate::api::completed(
+            operation,
+            rtk_api::dto::LinkView {
+                drop_offer: Some(data_encoding::BASE64URL_NOPAD.encode(&bytes)),
+                sharing_notice: format!(
+                    "This receiving offer authorizes {creator} to publish one drop box. Give that member drop_offer. No link is live yet."
+                ),
+                link,
+                level: input.level,
+                verb: input.verb,
+                mode,
+                expiry,
+                uses: Some(uses),
+                public_url: String::new(),
+                skipped: 0,
+                credential_transfer: None,
+                credential_size: None,
+                credential_proposal: None,
+                revoked: false,
+                short_url: None,
+                shortened_without_url: false,
+                shortener_outcome: None,
+                short_url_cleanup: None,
+                redemptions: 0,
+                join: None,
+                enrolling: None,
+                enroll_problem: None,
+                leaked: false,
+            },
+        );
+    }
+    let offer = match &input.drop_offer {
+        None => None,
+        Some(text) if text.len() <= 4096 => {
+            let bytes = data_encoding::BASE64URL_NOPAD
+                .decode(text.as_bytes())
+                .map_err(|_| Error::malformed("drop offer"))?;
+            Some(rtk_codec::from_slice(&bytes).map_err(|_| Error::malformed("drop offer"))?)
+        }
+        _ => return Err(Error::malformed("drop offer size")),
+    };
     let shortener = shortener_of(&input, &context.current_classes().await)?;
     let gateway = gateway_of(&input)?;
     if matches!(
@@ -754,6 +843,7 @@ async fn create(
                 rights: input.rights.into_iter().collect(),
                 paste: false,
                 drop: drop.map(|uses| rtk_sdk::links::DropSpec {
+                    offer,
                     uses,
                     secret_receiver,
                 }),

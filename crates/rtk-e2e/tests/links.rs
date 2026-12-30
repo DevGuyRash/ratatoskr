@@ -507,6 +507,8 @@ async fn rtk_link_create_makes_a_drop_box_whose_deposits_the_daemon_screens() {
     let space = up.solo.space;
     let certificate = creator(&daemon, &up).await;
     let request = LinkCreateRequest {
+        receive_for: None,
+        drop_offer: None,
         passphrase_transfer: None,
         uses: Some(3),
         shortener: None,
@@ -629,6 +631,8 @@ impl SecretBox {
         let metadata: SecretMetadataInput =
             serde_json::from_value(fixture.metadata(0, |_| {})).unwrap();
         let request = LinkCreateRequest {
+            receive_for: None,
+            drop_offer: None,
             passphrase_transfer: None,
             uses: Some(uses),
             shortener: None,
