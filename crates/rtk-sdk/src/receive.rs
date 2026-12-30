@@ -3054,12 +3054,9 @@ fn foreign_delivery(
             // A rejected commit contradicts the space (§7.7); a commit from an epoch this
             // device has already left does not.
             if commit && record.state == SpaceState::Active && outcome != Outcome::EpochStale {
-                crate::contradiction::reject_commit(
-                    ctx,
-                    space_id,
-                    (&annotation, &header),
-                    matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock)),
-                )?;
+                let breaks_lock = matches!(error, SdkError::Mls(rtk_mls::Error::MembershipLock));
+                rtk_env::log::note!(Refused, rtk_env::log::Step::Admission, "rejected commit stops the space", space = space_id, breaks_lock, outcome);
+                crate::contradiction::reject_commit(ctx, space_id, (&annotation, &header), breaks_lock)?;
             }
             if !commit {
                 unread(ctx, &header)?;

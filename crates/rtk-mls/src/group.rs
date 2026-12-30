@@ -745,6 +745,13 @@ impl Group {
         if let Some(leaf) = staged.update_path_leaf_node() {
             changed_leaves.push(leaf);
         }
+        // The group already authenticated this commit and its author. The fixed
+        // lock needs no directory lookup. Check every changed leaf before a missing
+        // admission proof for any of them can defer or obscure a lock violation.
+        for leaf in &changed_leaves {
+            let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
+            old.membership.check(&cert)?;
+        }
         let verify_update = |leaf: &LeafNode| -> Result<DeviceCertificate, Error> {
             policy::check_leaf(leaf, &next.required)?;
             let cert = v.recorded_credential(leaf.credential(), leaf.signature_key().as_slice())?;
@@ -756,7 +763,6 @@ impl Group {
             }) {
                 v.credential(leaf.credential(), leaf.signature_key().as_slice())?;
             }
-            next.membership.check(&cert)?;
             Ok(cert)
         };
         for credential in staged.credentials_to_verify() {
@@ -774,7 +780,6 @@ impl Group {
         for proposal in staged.add_proposals() {
             let kp = proposal.add_proposal().key_package();
             let certificate = v.leaf(kp.leaf_node(), &next.required)?;
-            next.membership.check(&certificate)?;
             let reference = kp.hash_ref(p.crypto()).map_err(|_| Error::Malformed)?;
             adds.push(AddedMember {
                 certificate,
