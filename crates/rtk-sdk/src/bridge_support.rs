@@ -64,6 +64,38 @@ fn outbound_gate(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef) -> Result<
 }
 
 impl Endpoint {
+    /// Open requests for the registrant at one endpoint snapshot (§17.6). Never identify a
+    /// view-limited request by kind. The sender repeats this check before releasing a retry.
+    pub async fn open_notice_requests(&self, space: SpaceId) -> Result<BTreeSet<MessageRef>> {
+        self.run_changed(move |ctx| {
+            let me = ctx.principal()?;
+            let mut ids = BTreeSet::new();
+            for (room, id) in crate::handling::unfinished(ctx)? {
+                if room != space {
+                    continue;
+                }
+                let Some(request) = crate::activation::open_request(ctx, space, id, me)? else {
+                    continue;
+                };
+                if request.header.statement.burn_class.is_per_principal() {
+                    continue;
+                }
+                let message = request.message();
+                match outbound_gate(ctx, message) {
+                    Ok(()) => {
+                        ids.insert(message);
+                    }
+                    Err(SdkError::Outcome(
+                        Outcome::NotVisible | Outcome::TargetBurned | Outcome::BurnedBeforeDelivery,
+                    )) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(ids)
+        })
+        .await
+    }
+
     /// Facts about a message this endpoint holds, after the retention gate: a burned or hidden
     /// message returns the gate's typed outcome and no notice or post may follow it.
     pub async fn message_facts(&self, message: MessageRef) -> Result<MessageFacts> {

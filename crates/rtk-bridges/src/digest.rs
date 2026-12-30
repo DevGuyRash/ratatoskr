@@ -43,7 +43,7 @@ pub struct Flight {
     pub request: RequestId,
     pub source: MessageRef,
     ids: BTreeSet<MessageRef>,
-    open_requests: bool,
+    pub(crate) open_requests: bool,
     pub started: Timestamp,
 }
 impl Flight {

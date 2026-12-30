@@ -663,7 +663,7 @@ async fn periodic_summary_counts_only_work_still_open_and_repeats_it_until_close
     let poster = &s.alice.endpoint;
     let thread = poster.space_info(s.space).await.unwrap().main_thread;
     let ask = async || {
-        let lifetime = DurationMs::from_hours(3);
+        let lifetime = DurationMs::from_hours(4);
         let capability = poster
             .request_capability(s.space, "send".into(), lifetime)
             .await
@@ -708,6 +708,7 @@ async fn periodic_summary_counts_only_work_still_open_and_repeats_it_until_close
         })
         .await;
     };
+    s.peer_says("initial message").await;
     let first = ask().await;
     let second = ask().await;
     let manual = rtk_env::ManualClock::new(s.world.pki.now());
@@ -720,13 +721,34 @@ async fn periodic_summary_counts_only_work_still_open_and_repeats_it_until_close
         let report = pass().await.unwrap();
         assert!(report.delivered, "{report:?}");
         let notices = s.notices();
-        assert_eq!(notices.len(), n);
-        assert_eq!(notices[n - 1]["event"], "request");
-        assert_eq!(notices[n - 1]["count"], "1");
+        assert_eq!(notices.len(), n * 2 - 1);
+        assert_eq!(notices.last().unwrap()["event"], "request");
+        assert_eq!(notices.last().unwrap()["count"], "1");
+        assert!(pass().await.unwrap().delivered);
+        let notices = s.notices();
+        assert_eq!(notices.len(), n * 2);
+        assert_eq!(notices.last().unwrap()["event"], "digest");
+        assert_eq!(notices.last().unwrap()["count"], "1");
+        assert!(!pass().await.unwrap().delivered);
+        s.peer_says("next interval").await;
         assert!(!pass().await.unwrap().delivered);
     }
-    cancel(second).await;
     manual.advance(DurationMs::from_hours(1));
+    rtk_env::failpoints::set("executor.pb2", rtk_env::failpoints::Action::Error);
+    let interrupted = pass().await;
+    rtk_env::failpoints::remove("executor.pb2");
+    assert!(!interrupted.unwrap().delivered);
+    assert!(s.registration.flight().await.unwrap().is_some());
+    cancel(second).await;
+    // Resume the recorded attempt after backoff. No stale request count may escape,
+    // and the independent ordinary message still goes out exactly once.
+    for _ in 0..3 {
+        manual.advance(DurationMs::from_mins(3));
+        if pass().await.unwrap().delivered {
+            break;
+        }
+    }
+    assert_eq!(s.fake.count(), 5);
+    assert_eq!(s.notices()[4]["event"], "digest");
     assert!(!pass().await.unwrap().delivered);
-    assert_eq!(s.fake.count(), 2);
 }

@@ -80,6 +80,26 @@ impl BoundaryChecks for NoticeBoundary {
         if status.removed {
             return Err(Outcome::PolicyDenied.into());
         }
+        // A crash can leave a prepared count behind while a request closes. Refuse the
+        // whole frozen count so a later pass can take a new snapshot.
+        if config.mode.summary_interval().is_some() {
+            let flight = registration
+                .flight()
+                .await?
+                .filter(|f| f.source == message)
+                .ok_or(Error(Outcome::TargetMismatch))?;
+            if flight.open_requests
+                && !flight.ids().is_subset(
+                    &self
+                        .endpoint
+                        .open_notice_requests(config.space)
+                        .await
+                        .map_err(mapped)?,
+                )
+            {
+                return Err(Outcome::NotVisible.into());
+            }
+        }
         Ok(())
     }
 }
@@ -393,27 +413,11 @@ impl<T: PlatformTransport> Sender<T> {
         let Mode::Notify { opt_ins, .. } = config.mode else {
             return Err(Outcome::PolicyDenied.into());
         };
-        let mut ids = BTreeSet::new();
-        for request in self
+        let ids = self
             .endpoint
-            .open_requests(usize::MAX)
+            .open_notice_requests(config.space)
             .await
-            .map_err(mapped)?
-        {
-            if request.space != config.space || request.deadline <= now {
-                continue;
-            }
-            match self.endpoint.message_facts(request.message).await {
-                Ok(facts) if !facts.view_limited => {
-                    ids.insert(request.message);
-                }
-                Ok(_) => {}
-                Err(error) => match mapped(error) {
-                    Error(Outcome::NotVisible | Outcome::TargetBurned) => {}
-                    error => return Err(error),
-                },
-            }
-        }
+            .map_err(mapped)?;
         let Some(&source) = ids.last() else {
             registration.no_open_requests(now).await?;
             return Ok(None);

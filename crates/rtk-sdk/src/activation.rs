@@ -175,6 +175,33 @@ pub(crate) fn held_off(ctx: &Ctx<'_>, record: &space::SpaceRecord) -> Result<boo
         || crate::andon::on_own_work(ctx, record.space)?.engaged())
 }
 
+/// The same open work for session briefings and fixed-schema notify summaries.
+/// Closure need not carry a result, for example when a requester cancels.
+pub(crate) fn open_request(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+    me: PrincipalId,
+) -> Result<Option<crate::request::RequestRecord>> {
+    let Some(held) = crate::request::load(ctx.tx, space, request)? else {
+        return Ok(None);
+    };
+    let Some(record) = space::find(ctx.tx, space)? else {
+        return Ok(None);
+    };
+    if held_off(ctx, &record)?
+        || held.requester == me
+        || held.result.is_some()
+        || held.deadline <= ctx.now
+        || crate::request_close::closed_at(ctx.tx, space, request)?.is_some()
+        || crate::safety::asked_before(ctx, held.message())?
+        || !crate::ops::addressed(ctx.tx, &record, &held.header.statement, me)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(held))
+}
+
 /// The spaces whose content may go into a briefing now.
 fn briefed_spaces(ctx: &Ctx<'_>) -> Result<Vec<space::SpaceRecord>> {
     let me = ctx.principal()?;
@@ -892,22 +919,9 @@ impl Endpoint {
             let me = ctx.principal()?;
             let mut page = OpenRequestPage::default();
             for (space, request) in crate::handling::unfinished(ctx)? {
-                let Some(held) = crate::request::load(ctx.tx, space, request)? else {
+                let Some(held) = open_request(ctx, space, request, me)? else {
                     continue;
                 };
-                let Some(record) = space::find(ctx.tx, space)? else {
-                    continue;
-                };
-                if held_off(ctx, &record)?
-                    || held.requester == me
-                    || held.result.is_some()
-                    || held.deadline <= ctx.now
-                    || crate::request_close::closed_at(ctx.tx, space, request)?.is_some()
-                    || crate::safety::asked_before(ctx, held.message())?
-                    || !crate::ops::addressed(ctx.tx, &record, &held.header.statement, me)?
-                {
-                    continue;
-                }
                 if page.items.len() >= limit {
                     match receive::verdict(crate::safety::constraints(ctx, space, request))? {
                         Ok(inherited) => {
