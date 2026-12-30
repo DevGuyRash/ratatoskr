@@ -11356,7 +11356,7 @@
   },
   {
     "name": "budget_apply",
-    "description": "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.",
+    "description": "Manage local and sequencer budget slices, provider tariffs, reservations, settlements and unverified self-reports.",
     "inputSchema": {
       "$defs": {
         "BudgetRequest": {
@@ -15175,7 +15175,7 @@
         },
         "ExplainRequest": {
           "additionalProperties": false,
-          "description": "Read-only explanation of any of the seventeen PRD target kinds.",
+          "description": "Read-only explanation of an authorized target.",
           "properties": {
             "diagram": {
               "type": "boolean"
@@ -15192,6 +15192,23 @@
         },
         "ExplainTarget": {
           "oneOf": [
+            {
+              "description": "Local ledger, encoded as in budget.get.",
+              "properties": {
+                "id": {
+                  "$ref": "#/$defs/Rce"
+                },
+                "kind": {
+                  "const": "budget",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "id"
+              ],
+              "type": "object"
+            },
             {
               "properties": {
                 "id": {
@@ -15636,7 +15653,7 @@
       "$id": "urn:ratatoskr:cli.json.explain/9:request",
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "Read-only explanation of any of the seventeen PRD target kinds.",
+      "description": "Read-only explanation of an authorized target.",
       "properties": {
         "diagram": {
           "type": "boolean"

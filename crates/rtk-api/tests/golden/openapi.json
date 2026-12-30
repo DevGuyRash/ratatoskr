@@ -2855,6 +2855,22 @@
       "BudgetTrace": {
         "description": "Reserved and settled budget accounting.",
         "properties": {
+          "assurance": {
+            "description": "Scope of enforcement. A sequencer debit alone says nothing about external spend.",
+            "type": "string"
+          },
+          "credentials": {
+            "type": "string"
+          },
+          "disputed": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "request": {
             "$ref": "#/components/schemas/RequestId"
           },
@@ -2878,6 +2894,8 @@
           }
         },
         "required": [
+          "assurance",
+          "credentials",
           "request",
           "reserved",
           "unit"
@@ -8443,7 +8461,7 @@
       },
       "ExplainRequest": {
         "additionalProperties": false,
-        "description": "Read-only explanation of any of the seventeen PRD target kinds.",
+        "description": "Read-only explanation of an authorized target.",
         "properties": {
           "diagram": {
             "type": "boolean"
@@ -8642,6 +8660,23 @@
       },
       "ExplainTarget": {
         "oneOf": [
+          {
+            "description": "Local ledger, encoded as in budget.get.",
+            "properties": {
+              "id": {
+                "$ref": "#/components/schemas/Rce"
+              },
+              "kind": {
+                "const": "budget",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "type": "object"
+          },
           {
             "properties": {
               "id": {
@@ -28710,7 +28745,7 @@
                 "type": "null"
               }
             ],
-            "description": "Absent for a request to join, which is not a message (§13.9)."
+            "description": "Absent before sequencing (§6.5) and for a request to join (§13.9)."
           },
           "result": {
             "anyOf": [
@@ -43501,7 +43536,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Persist local monetary slices, price versions, reservations, ambiguity and unverified self-reports.",
+        "summary": "Manage local and sequencer budget slices, provider tariffs, reservations, settlements and unverified self-reports.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.budget.apply/3",
         "x-rtk-outcome-families": [
