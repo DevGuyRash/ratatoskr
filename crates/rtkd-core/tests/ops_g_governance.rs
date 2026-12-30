@@ -1827,6 +1827,7 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
     };
     assert!(result.key.as_ref().unwrap().revoked);
     let detail = result.detail.unwrap();
+    assert_eq!(detail["role_binding_evidence"], "unreviewed");
     assert!(
         detail["properties"]
             .as_array()
@@ -1834,6 +1835,7 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
             .iter()
             .any(
                 |property| property["name"] == "role binding live at a fresh KT head"
+                    && property["assurance"] == "unavailable"
                     && property["holds"] == false
             )
     );
