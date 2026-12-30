@@ -302,3 +302,28 @@ fn release_packages_are_built_only_when_requested_and_without_any_key() {
     }
     assert!(gates < compared && compared < packaged && packaged < steps.len() - 1);
 }
+
+#[test]
+fn packages_wait_for_each_supported_postgres_major() {
+    let workflow = workflow("release.yml");
+    let jobs = &workflow["jobs"];
+    assert_eq!(jobs["packages"]["needs"], "postgres");
+    let pg = &jobs["postgres"];
+    assert_eq!(
+        pg["strategy"]["matrix"]["major"],
+        serde_json::json!([17, 18, 19])
+    );
+    assert_eq!(pg["env"]["RTK_ALLOW_SKIP_PG"], "0");
+    for key in ["RTK_PG_BIN", "RTK_EVIDENCE_PG_MAJOR"] {
+        assert!(pg["env"][key].as_str().unwrap().contains("matrix.major"));
+    }
+    let steps = pg["steps"].as_array().unwrap();
+    scripts_parse(steps);
+    assert!(steps.iter().any(|s| s["run"] == "cargo xtask ci"));
+    assert!(
+        steps.last().unwrap()["with"]["name"]
+            .as_str()
+            .unwrap()
+            .contains("matrix.major")
+    );
+}

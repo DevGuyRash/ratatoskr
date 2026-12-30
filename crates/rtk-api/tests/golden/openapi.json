@@ -31929,7 +31929,8 @@
         "enum": [
           "Passed",
           "Failed",
-          "Skipped"
+          "Skipped",
+          "NotApplicable"
         ]
       },
       "RunRequest": {

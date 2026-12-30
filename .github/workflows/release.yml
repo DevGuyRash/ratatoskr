@@ -17,7 +17,66 @@
     "cancel-in-progress": false
   },
   "jobs": {
+    "postgres": {
+      "if": "github.ref_type == 'tag'",
+      "strategy": {
+        "fail-fast": false,
+        "matrix": {
+          "major": [
+            17,
+            18,
+            19
+          ]
+        }
+      },
+      "runs-on": [
+        "self-hosted",
+        "ratatoskr-release-linux-x86_64"
+      ],
+      "timeout-minutes": 360,
+      "defaults": {
+        "run": {
+          "shell": "bash"
+        }
+      },
+      "env": {
+        "RTK_ALLOW_SKIP_PG": "0",
+        "CARGO_TARGET_DIR": "target",
+        "RUSTUP_AUTO_INSTALL": "0",
+        "RTK_PG_BIN": "/usr/lib/postgresql/${{ matrix.major }}/bin",
+        "RTK_EVIDENCE_PG_MAJOR": "${{ matrix.major }}"
+      },
+      "steps": [
+        {
+          "name": "Check out the tag with complete history",
+          "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+          "with": {
+            "fetch-depth": 0,
+            "persist-credentials": false
+          }
+        },
+        {
+          "name": "Fetch locked dependencies and refresh advisory databases",
+          "run": "set -euo pipefail\ncargo fetch --locked\ncargo deny fetch db\nadvisory_dir=\"${CARGO_HOME:-$HOME/.cargo}/advisory-db\"\nif [[ -d \"$advisory_dir/.git\" ]]; then\n  git -C \"$advisory_dir\" pull --ff-only\nelse\n  git clone --depth=1 https://github.com/RustSec/advisory-db.git \"$advisory_dir\"\nfi\n"
+        },
+        {
+          "name": "Run every gate and build the audited programs",
+          "run": "cargo xtask ci"
+        },
+        {
+          "name": "Keep evidence and measured server configuration for this major",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "evidence-postgresql-${{ matrix.major }}",
+            "path": "target/xtask-results/*-evidence.json\ntarget/xtask-supply/inventory.json",
+            "if-no-files-found": "error",
+            "retention-days": 30
+          }
+        }
+      ]
+    },
     "packages": {
+      "needs": "postgres",
       "if": "github.ref_type == 'tag'",
       "strategy": {
         "fail-fast": false,
@@ -44,6 +103,7 @@
       },
       "env": {
         "RTK_ALLOW_SKIP_PG": "0",
+        "RTK_RELEASE_PLATFORM": "${{ matrix.platform }}",
         "CARGO_TARGET_DIR": "target",
         "RUSTUP_AUTO_INSTALL": "0"
       },

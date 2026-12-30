@@ -282,3 +282,31 @@ Until each of these is tried, the release notes say that it was only shown again
 14. **A real browser and passkey, and an ACME certificate** for a server at a public address.
 15. **A reference machine** for the speed targets (PRD §15.3): 8 vCPUs, 16 GiB of memory, NVMe storage, and nothing else running.
 16. **Hardware keys,** once recovery with them is built: an OpenPGP card, a PKCS#11 token with `CKM_EDDSA` and a roaming FIDO2 key.
+
+### Separate ceremony frontends
+
+On each endpoint open, call `Endpoint::verify_client_release` with the installed release update and installer trust. Set `ReleaseTrust::ceremony` to the running configuration obtained independently and the signed evidence manifest for the frontend artifact. Its `ceremony.frontend` review must include a recorded usability evaluation of the wording and flows. A CLI evaluation covers only the CLI. The SDK checks the artifact digest, configuration, result records and signature under a pinned release signer. Release verification alone can succeed while `confirm_proposal` still returns `ceremony-required` with the original proposal ID. Rechecking without matching evidence removes permission to sign.
+
+### Installing and renewing daemon evidence
+
+Run `rtk evidence` on the target installation with its release signer already pinned. Record the build hash and active `daemon-config-sha256:…` configuration. Use the matching scoped collector output from the release artifacts, or run `cargo xtask evidence BINARY CONFIGURATION RESULTS collector.json` on the rebuilt daemon and its exact directory of RCE case results. A platform-wide file or a run against a test executable cannot establish deployment claims. If no cases have run for these bytes and settings, use an empty results directory to publish the uncovered obligations.
+
+On the offline signer, inspect the cases and skipped backends against the trusted run and record the SHA-256 of that checked file independently. Run `rtkd release sign-evidence --state-dir SIGNER --binary BINARY --configuration CONFIGURATION --collector collector.json --sha256 DIGEST > signed.json`. Install the successful output as `evidence-manifest.json` in the daemon state directory by atomic replacement and check `rtk evidence` again. Repeat after any binary change or restart with changed settings. A different digest, build or configuration requires a fresh check. The collector key alone carries no release authority.
+
+For independent reviews, commit a JSON array of `rtk_labels::evidence::EvidenceRun` records of kind `IndependentReview`, including failed and skipped reviews. Authenticate the file digest directly with the independent reviewer. Pass `--reviews FILE --reviews-sha256 DIGEST` to the signer above. These records must name the exact build and configuration. The signed result includes the review file digest in each source reference. The signer remains responsible for checking independence and scope.
+
+For each adopted component, save the release build's locked Cargo metadata with the same target and feature selection. Run `cargo xtask vetting cargo-metadata.json record.json` with the committed `rtk_labels::evidence::VettingRecord`. Check the open findings before shipping. Renew the record on any version or enabled feature change. Component vetting alone grants no protocol review.
+
+Use the executable SHA-256 printed by `rtk --version`, `rtk-mcp --version` or `rtk-gateway --version` to find the matching manifest among the published files. Gateway descriptions and MCP initialization include the same reference. Native session offers carry the executable hash under the transcript signatures. For proven broker requirements the connector must still verify the deployment configuration and signer independently. The SDK rejects evidence for a different advertised build.
+
+### PostgreSQL release evidence
+
+Before packaging, the Linux x86-64 release pool must have each supported PostgreSQL toolchain in `/usr/lib/postgresql/MAJOR/bin`. The release workflow requires the entire suite with skips disabled for each supported major. Inventory checks the running server against the requested major. Retain each `evidence-postgresql-MAJOR` artifact with the release. Update the matrix and its workflow test when the [community support list](https://www.postgresql.org/support/versioning/) changes, starting at 17 (§25 C3).
+
+For completeness claims the runtime trace must include a passing case named `detection-latency-ms=N` with the measured delay in whole milliseconds. Storage guarantees require an operational drill as well as the security evidence. For adapter opacity use a review scope of `adapter-and-reflection:REFERENCE` covering the grammar and reflection declaration and a rehearsal case of `reflecting-fake:REFERENCE` naming the exercise. Retain the referenced reports for the signer.
+
+### Interoperability records
+
+The manifest lists all twelve §21.4 protocols under `interop.*`. For each actual peer run, supply an `Interoperability` case with one observed implementation and an empty `required_implementations` set. The stock age and curl exercises produce observations for their test programs. Keep protocol versions and the TLS backend used by curl with the run. In the independently authenticated review file supply one inventory per protocol with empty `implementations` and all required peers in `required_implementations`. Check the peer inventory anew for every release. Missing inventories, incomplete coverage, failed cases and a run declaring its own requirements confer no interoperability credit. An extension engine comparison remains a separate obligation.
+
+In the package matrix, `RTK_RELEASE_PLATFORM` binds the two-agent `rtk up` check to the actual OS and architecture. On Unix the label and bundle cases launch the audited `rtkd` with the channel's initial public signer pins. Their scoped manifests are additional to the platform summary. Only an exact configuration match can reuse a run.

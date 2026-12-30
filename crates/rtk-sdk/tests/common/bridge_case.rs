@@ -21,7 +21,7 @@ pub async fn approve(
     };
     let rendered = bob.proposal(proposal).await.unwrap();
     bob.verify_client_release(
-        sdk::release::trust(),
+        sdk::release::reviewed(3),
         sdk::release::update(3, bob.now(), &[1, 2]),
         0,
     )

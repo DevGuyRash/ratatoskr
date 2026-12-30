@@ -907,7 +907,7 @@ async fn a_mention_pulls_its_target_in_only_with_a_confirmed_allowance() {
     team.bob
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(1),
             common::release::update(1, team.pki.now(), &[1, 2]),
             0,
         )
@@ -1608,7 +1608,7 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     team.alice
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(3),
             common::release::update(3, team.pki.now(), &[1, 2]),
             0,
         )
@@ -1673,7 +1673,7 @@ async fn cross_post_needs_a_scoped_export_grant_and_a_bound_human_approval() {
     team.bob
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(3),
             common::release::update(3, team.pki.now(), &[1, 2]),
             0,
         )
@@ -1743,7 +1743,7 @@ async fn approve(
     member
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(3),
             common::release::update(3, team.pki.now(), &[1, 2]),
             0,
         )

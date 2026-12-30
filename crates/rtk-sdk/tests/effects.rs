@@ -2690,7 +2690,7 @@ async fn reconcile(
     member
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(3),
             common::release::update(3, member.endpoint.now(), &[1, 2]),
             0,
         )
@@ -3347,6 +3347,46 @@ async fn a_human_approval_needs_a_ceremony_from_a_verified_client_on_a_separated
         .endpoint
         .verify_client_release(
             common::release::trust(),
+            common::release::update(3, now, &[1, 2]),
+            0,
+        )
+        .await
+        .unwrap();
+    // Transparency alone says nothing about the wording or flows (§20.1).
+    let refused = t
+        .carol
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal.clone(),
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CeremonyRequired);
+    let mut other_config = common::release::reviewed(3);
+    other_config.ceremony.as_mut().unwrap().0 = "other".into();
+    for trust in [common::release::reviewed(1), other_config] {
+        t.carol
+            .endpoint
+            .verify_client_release(trust, common::release::update(3, now, &[1, 2]), 0)
+            .await
+            .unwrap();
+        let signed = t
+            .carol
+            .endpoint
+            .confirm_proposal(
+                rendered.proposal.clone(),
+                CeremonyDecision::Confirm,
+                CeremonyChannel::SeparateDevice,
+            )
+            .await;
+        assert_eq!(signed.unwrap_err().outcome(), Outcome::CeremonyRequired);
+    }
+    t.carol
+        .endpoint
+        .verify_client_release(
+            common::release::reviewed(3),
             common::release::update(3, now, &[1, 2]),
             0,
         )

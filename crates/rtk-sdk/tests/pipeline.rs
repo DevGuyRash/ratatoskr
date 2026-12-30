@@ -665,7 +665,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
     alice
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(3),
             common::release::update(3, pki.now(), &[1, 2]),
             0,
         )

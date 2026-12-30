@@ -4,6 +4,22 @@ use super::CapabilityDef;
 use super::CapabilityKind::Optional;
 use crate::defaults::Param;
 
+macro_rules! adapter {
+    ($id:literal) => {
+        CapabilityDef {
+            id: concat!("secret.adapter.", $id),
+            kind: Optional,
+            semantics: concat!(
+                "Bound use through the ",
+                $id,
+                " adapter under its operation grammar and reflection declaration (§7.11, §22.3)."
+            ),
+            bounds: &[],
+            withdrawn: false,
+        }
+    };
+}
+
 pub(super) const ENTRIES: &[CapabilityDef] = &[
     CapabilityDef {
         id: "secret.s1",
@@ -59,4 +75,28 @@ pub(super) const ENTRIES: &[CapabilityDef] = &[
         bounds: &[],
         withdrawn: true,
     },
+    adapter!("acme-http"),
+    adapter!("age-decrypt"),
+    adapter!("anthropic"),
+    adapter!("assertion-exchange"),
+    adapter!("aws-sigv4"),
+    adapter!("bridge-platform"),
+    adapter!("crates-io"),
+    adapter!("git-commit"),
+    adapter!("git-http"),
+    adapter!("github-actions"),
+    adapter!("hpke-decrypt"),
+    adapter!("jwt"),
+    adapter!("npm"),
+    adapter!("oci"),
+    adapter!("openai"),
+    adapter!("openpgp-decrypt"),
+    adapter!("postgres"),
+    adapter!("pypi"),
+    adapter!("shlink"),
+    adapter!("ssh"),
+    adapter!("sshsig"),
+    adapter!("webhook-v1"),
+    adapter!("webhook-v1a"),
+    adapter!("webhook-verify"),
 ];

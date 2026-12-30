@@ -213,7 +213,10 @@ pub(crate) fn broker_offer(
     if postgres && let Ok(id) = "store.postgres.fenced".parse() {
         ids.push(id);
     }
-    CapabilityOffer::local(ids).unwrap_or_default()
+    CapabilityOffer {
+        evidence_build: rtk_env::evidence_build(),
+        ..CapabilityOffer::local(ids).unwrap_or_default()
+    }
 }
 
 /// How a session's proof is bound to the channel it arrived on (§4.9). The session-key

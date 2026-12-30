@@ -26,6 +26,8 @@ commands:
            the source archive: vendored dependency sources and the complete notice set
   evidence <binary> <configuration> <results-dir> <output.json>
            derive and sign the complete capability manifest from actual .rce results
+  vetting <cargo-metadata.json> <record.json>
+           check a component record against the resolved release features
   src        all 31 security component decisions and adopted provider boundaries
   inventory  generate INV-1..INV-8 with a PostgreSQL 17+ configuration probe
   auditable  build and audit every shipped program, offline (tools required)
@@ -89,6 +91,12 @@ fn main() -> ExitCode {
         (Some("vendor"), None) => supply::vendor(&workspace::root()),
         (Some("vet"), None) => supply::vet(&supply::cargo_path(), &workspace::root()),
         (Some("inventory"), None) => check_inventory(),
+        (Some("vetting"), Some(graph)) => match (args.next(), args.next()) {
+            (Some(record), None) => {
+                provenance::vetting(std::path::Path::new(&graph), std::path::Path::new(&record))
+            }
+            _ => Err(USAGE.to_owned()),
+        },
         (Some("src"), None) => check_src(),
         (Some("notices"), Some(output)) if args.next().is_none() => {
             let root = workspace::root();

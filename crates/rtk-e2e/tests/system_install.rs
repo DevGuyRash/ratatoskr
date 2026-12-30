@@ -51,6 +51,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["guest"] => system_install::guest(),
+        ["storage-child"] => system_install::storage_child(),
         ["attack", ref targets @ ..] => system_install::attack(targets),
         ["starter", credential] => system_install::starter(credential),
         ["impostor", socket] => system_install::impostor(socket.as_ref()),
@@ -219,6 +220,12 @@ fn share(work: &Path, part: &str, base: Option<&Path>) -> PathBuf {
     }
     if let Some(base) = base {
         std::fs::hard_link(base, share.join("base.tar")).unwrap();
+    }
+    if part == "storage" {
+        let bin = std::env::var_os("RTK_PG_BIN")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/usr/bin"));
+        std::fs::write(share.join("postgres-bin"), bin.to_str().unwrap()).unwrap();
     }
     std::fs::write(share.join("part"), part).unwrap();
     share

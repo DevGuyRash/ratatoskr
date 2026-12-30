@@ -201,3 +201,15 @@ fn postgres_inventory_records_the_running_servers_configuration() {
     assert_eq!(evidence.settings["fsync"], "on");
     assert_eq!(evidence.settings["full_page_writes"], "on");
 }
+
+#[test]
+fn inventory_refuses_to_publish_one_server_as_a_different_major() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("inventory")
+        .env("RTK_EVIDENCE_PG_MAJOR", "16")
+        .env("RTK_ALLOW_SKIP_PG", "0")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expected PostgreSQL 16"));
+}

@@ -5005,6 +5005,9 @@ where
             ) {
                 let code = error.exit_code();
                 let _ = error.print();
+                if error.kind() == clap::error::ErrorKind::DisplayVersion {
+                    emit_line(rtk_env::evidence_reference());
+                }
                 return code;
             }
             if json_requested {

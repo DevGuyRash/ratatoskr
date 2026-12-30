@@ -76,7 +76,10 @@ pub(crate) fn facts(
         one_key_controller: set.is_some_and(|s| s.keys().len() == 1),
         one_key_takeover_label_shown: true,
         no_ceremony_channel: identity.credential.statement.kind == rtk_proto::PrincipalKind::Human
-            && !crate::conformance::release_verified(ctx.tx)?,
+            && !ctx
+                .inner
+                .ceremony_client
+                .load(std::sync::atomic::Ordering::Acquire),
         retention_floor: Some(policy.retention_floor),
         infinite_retention_ceiling: policy.retention_ceiling.is_none(),
         ..Default::default()

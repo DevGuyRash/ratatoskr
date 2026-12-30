@@ -165,3 +165,5 @@ Each row measures 100 consecutive, non-deduplicated acknowledgments in milliseco
 The broker SHA-256 was `8cc7478d54f09dbc14a96c9d91ff76b1d84f39262281780134e92ea472394821`. The scenarios executable SHA-256 was `caf7b17a919f5ef63115453262ec3d516e6117be0665e1b6729c56b87905e4ca`.
 
 The [workload](tests/support/workloads.rs) prints nearest-rank percentiles on each run. These figures describe one local workload. Release capacity and deployment-specific p99 targets still require measurements on the chosen hardware and journal topology.
+
+The Linux `system_install` part `storage` runs both primary stores on a private 256 MiB guest tmpfs. Set `RTK_PG_BIN` to the PostgreSQL bin directory under the guest-visible `/usr`. The test preserves a stopped baseline, acknowledges a later write on volatile storage, discards that generation and checks recovery and deduplicated replay. It then fills only that guest volume and checks refusal and retry. This models loss of an acknowledged generation, not torn writes or hardware certification.

@@ -197,7 +197,7 @@ pub struct ReportingClaim {
     pub assurance: Option<AssuranceLevel>,
 }
 
-/// Reporting remains gated even while its capability ID awaits rtk-types registration.
+/// Reporting needs evidence specific to the franking protocol (§9.4).
 pub fn reporting_claim(mode: ReportingMode, manifest: Option<&VerifiedManifest>) -> ReportingClaim {
     let (status, proven) = manifest.map_or((EvidenceStatus::Unreviewed, false), |m| {
         m.evidence_for("reporting.franking", EvidenceRequirement::SecurityGuarantee)

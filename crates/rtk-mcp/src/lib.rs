@@ -509,7 +509,7 @@ fn unsupported(id: Option<Value>, version: &str) -> Value {
 }
 
 fn server_info() -> Value {
-    json!({"name":"rtk-mcp","version":env!("CARGO_PKG_VERSION")})
+    json!({"name":"rtk-mcp","evidence":rtk_env::evidence_reference(),"version":env!("CARGO_PKG_VERSION")})
 }
 
 fn initialize_result(params: &Value) -> Value {

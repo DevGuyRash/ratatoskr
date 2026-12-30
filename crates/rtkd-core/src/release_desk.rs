@@ -1182,3 +1182,104 @@ fn write(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     rtk_crypto::private_fs::sync_directory(directory)?;
     Ok(())
 }
+
+/// Installer input for the evidence operation (§23.2).
+#[derive(Serialize)]
+pub struct SignedEvidence {
+    pub manifest: rtk_labels::EvidenceManifest,
+}
+
+/// Promote only a file the signer inspected independently. The ephemeral collector key
+/// checks integrity and cannot authorize release evidence or external reviews.
+pub fn sign_evidence(
+    state: &Path,
+    binary: &Path,
+    configuration: &str,
+    collector: &Path,
+    sha256: &str,
+    reviews: Option<(&Path, &str)>,
+) -> Result<SignedEvidence> {
+    use std::io::Read;
+    #[derive(Deserialize)]
+    struct Collected {
+        manifest: rtk_labels::EvidenceManifest,
+        verification_key: VerifyingKey,
+    }
+    fn checked(path: &Path, expected: &str) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(rtk_api::dto::MAX_JSON_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > rtk_api::dto::MAX_JSON_BYTES {
+            return Err(Error::malformed("evidence file size"));
+        }
+        if data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&bytes)) != expected {
+            return Err(Error::refused(
+                Outcome::SignatureInvalid,
+                "evidence file digest",
+            ));
+        }
+        Ok(bytes)
+    }
+    if configuration.trim().is_empty() {
+        return Err(Error::malformed("evidence configuration"));
+    }
+    let bytes = checked(collector, sha256)?;
+    let Collected {
+        mut manifest,
+        verification_key,
+    } = serde_json::from_slice(&bytes).map_err(|_| Error::malformed("collector file"))?;
+    let build = crate::process::file_digest(std::fs::File::open(binary)?)?;
+    manifest
+        .verify(&verification_key, &build, configuration)
+        .map_err(domain)?;
+    if manifest
+        .results
+        .iter()
+        .any(rtk_labels::evidence::ResultRecord::requires_review_authority)
+    {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "review in test results",
+        ));
+    }
+    if let Some((path, digest)) = reviews {
+        use rtk_labels::evidence::{EvidenceKind, EvidenceRun, ResultRecord, ResultTarget};
+        let runs: Vec<EvidenceRun> = serde_json::from_slice(&checked(path, digest)?)
+            .map_err(|_| Error::malformed("independent review records"))?;
+        let now = rtk_env::SystemClock.now();
+        let mut records = manifest.results;
+        for (index, run) in runs.into_iter().enumerate() {
+            let inventory = matches!(&run.kind, EvidenceKind::Interoperability { implementations, required_implementations }
+                if implementations.is_empty() && !required_implementations.is_empty());
+            if !(inventory || matches!(run.kind, EvidenceKind::IndependentReview { .. }))
+                || !matches!(run.target, ResultTarget::Capability(_))
+                || run.completed_at > now
+            {
+                return Err(Error::malformed("independent review context"));
+            }
+            records.push(
+                ResultRecord::from_artifact(
+                    format!("review-{digest}-{index}"),
+                    &rtk_codec::to_vec(&run).map_err(domain)?,
+                )
+                .map_err(domain)?,
+            );
+        }
+        manifest = rtk_labels::EvidenceManifest::from_results(build, configuration, records)
+            .map_err(domain)?;
+    }
+    let key = signer(state)?;
+    manifest.signature = None;
+    manifest.signature = Some(
+        key.sign(
+            rtk_crypto::StatementClass::new("ratatoskr.evidence-manifest", KeyClass::ReleaseSigner),
+            &manifest,
+        )
+        .map_err(domain)?,
+    );
+    manifest
+        .verify(&key.verifying_key(), &build, configuration)
+        .map_err(domain)?;
+    Ok(SignedEvidence { manifest })
+}

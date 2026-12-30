@@ -1797,6 +1797,12 @@ async fn scenario(mut env: Env) {
         None,
     )
     .await;
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&card.body).unwrap()["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("sha256:")
+    );
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&card.body).unwrap()["skills"][0]["id"],
         "request-result"

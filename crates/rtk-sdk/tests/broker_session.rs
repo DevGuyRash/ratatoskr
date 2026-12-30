@@ -1273,7 +1273,7 @@ async fn agree(
 ) -> Seq {
     let (endpoint, now) = (&member.endpoint, world.pki.now());
     let update = sdk::release::update(3, now, &[1, 2]);
-    let release = endpoint.verify_client_release(sdk::release::trust(), update, 0);
+    let release = endpoint.verify_client_release(sdk::release::reviewed(3), update, 0);
     release.await.unwrap();
     eventually(endpoint, || async {
         endpoint.approval_request(space, request).await.is_ok()

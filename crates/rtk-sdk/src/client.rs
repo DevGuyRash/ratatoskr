@@ -1596,7 +1596,10 @@ async fn handshake<T: FrameTransport>(
         device: endpoint.device(),
         session_key: key.verifying_key(),
         nonce,
-        offer: CapabilityOffer::local(endpoint.offered_capabilities().await?)?,
+        offer: CapabilityOffer {
+            evidence_build: rtk_env::evidence_build(),
+            ..CapabilityOffer::local(endpoint.offered_capabilities().await?)?
+        },
     };
     let hello_at = rtk_env::log::Span::begin(rtk_env::log::Step::Challenge, None);
     transport.send(Frame::wrap(0, &hello)?).await?;
@@ -1618,9 +1621,12 @@ async fn handshake<T: FrameTransport>(
             outcome,
         }));
     }
+    let matching = proof
+        .evidence
+        .filter(|verified| statement.offer.evidence_build == Some(verified.manifest().build_hash));
     for id in proof.required {
         if !statement.selection.contains(id)
-            || rtk_labels::require_capability(id.as_str(), proof.evidence).is_err()
+            || rtk_labels::require_capability(id.as_str(), matching).is_err()
         {
             return Ok(Err(SessionEnd::StepHeld {
                 step: SessionStep::Start,

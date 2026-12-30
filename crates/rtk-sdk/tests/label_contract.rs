@@ -143,7 +143,7 @@ async fn an_operator_cannot_raise_a_label_by_omitting_a_previously_declared_host
     alice
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(1),
             common::release::update(1, pki.now(), &[1, 2]),
             0,
         )
@@ -254,7 +254,7 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
     alice
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(1),
             common::release::update(1, pki.now(), &[1, 2]),
             0,
         )
@@ -546,7 +546,7 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
     alice
         .endpoint
         .verify_client_release(
-            common::release::trust(),
+            common::release::reviewed(1),
             common::release::update(1, pki.now(), &[1, 2]),
             0,
         )

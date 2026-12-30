@@ -13,6 +13,8 @@ pub enum RunOutcome {
     Passed,
     Failed,
     Skipped,
+    /// This platform excludes the exercise. Like a skip, this grants no credit.
+    NotApplicable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +45,7 @@ impl EvidenceKind {
             Self::OperationalDrill => EvidenceStatus::OperationallyTested,
         }
     }
-    fn complete(&self, capability: &CapabilityId) -> bool {
+    fn complete(&self, capability: &CapabilityId, case: &str) -> bool {
         match self {
             Self::IndependentReview {
                 reviewer,
@@ -52,19 +54,20 @@ impl EvidenceKind {
             } => {
                 valid_reference(reviewer)
                     && valid_reference(scope)
-                    && (!matches!(capability.as_str(), "ceremony.cli" | "identity.device-code")
-                        || usability_record
-                            .as_ref()
-                            .is_some_and(|r| valid_reference(r)))
+                    && (!capability.as_str().starts_with("secret.adapter.")
+                        || scope
+                            .strip_prefix("adapter-and-reflection:")
+                            .is_some_and(valid_reference))
+                    && (!matches!(
+                        capability.as_str(),
+                        "ceremony.cli" | "ceremony.frontend" | "identity.device-code"
+                    ) || usability_record
+                        .as_ref()
+                        .is_some_and(|r| valid_reference(r)))
             }
-            Self::Interoperability {
-                implementations,
-                required_implementations,
-            } => {
-                !required_implementations.is_empty()
-                    && implementations == required_implementations
-                    && implementations.iter().all(|i| valid_reference(i))
-            }
+            Self::Rehearsal if capability.as_str().starts_with("secret.adapter.") => case
+                .strip_prefix("reflecting-fake:")
+                .is_some_and(valid_reference),
             _ => true,
         }
     }
@@ -128,6 +131,12 @@ impl ResultRecord {
         record.check()?;
         Ok(record)
     }
+    /// A test runner may report an observed peer, never set its own obligations.
+    pub fn requires_review_authority(&self) -> bool {
+        matches!(self.run.kind, EvidenceKind::IndependentReview { .. })
+            || matches!(&self.run.kind, EvidenceKind::Interoperability {required_implementations, ..}
+                if matches!(self.run.target, ResultTarget::Capability(_)) && !required_implementations.is_empty())
+    }
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -175,6 +184,8 @@ impl EvidenceManifest {
         results.sort_by(|a, b| a.source.cmp(&b.source));
         let mut sources = BTreeSet::new();
         let mut statuses = BTreeMap::<(CapabilityId, EvidenceStatus), bool>::new();
+        let mut required = BTreeMap::new();
+        let mut observed = BTreeMap::<CapabilityId, BTreeSet<String>>::new();
         let mut coverage = BTreeMap::<ResultTarget, bool>::new();
         for record in &results {
             record.check()?;
@@ -196,9 +207,36 @@ impl EvidenceManifest {
                             "result names an unregistered capability",
                         ));
                     }
+                    if let EvidenceKind::Interoperability {
+                        implementations,
+                        required_implementations,
+                    } = &record.run.kind
+                    {
+                        let valid = if record.requires_review_authority() {
+                            implementations.is_empty()
+                                && required_implementations
+                                    .iter()
+                                    .all(|name| valid_reference(name))
+                                && required
+                                    .insert(id.clone(), required_implementations)
+                                    .is_none()
+                        } else {
+                            observed
+                                .entry(id.clone())
+                                .or_default()
+                                .extend(implementations.iter().cloned());
+                            implementations.len() == 1
+                                && implementations.iter().all(|name| valid_reference(name))
+                        };
+                        *statuses
+                            .entry((id.clone(), EvidenceStatus::InteropTested))
+                            .or_insert(true) &= passed && valid;
+                        continue;
+                    }
                     *statuses
                         .entry((id.clone(), record.run.kind.status()))
-                        .or_insert(true) &= passed && record.run.kind.complete(id);
+                        .or_insert(true) &=
+                        passed && record.run.kind.complete(id, &record.run.case);
                 }
                 ResultTarget::Pair {
                     first,
@@ -257,6 +295,11 @@ impl EvidenceManifest {
             statuses.insert((id, EvidenceStatus::ImplementationTested), false);
         }
         for ((id, status), passed) in statuses {
+            if status == EvidenceStatus::InteropTested
+                && (required.get(&id).copied() != observed.get(&id) || !required.contains_key(&id))
+            {
+                continue;
+            }
             if passed {
                 manifest.set_status(&id, status)?;
             }

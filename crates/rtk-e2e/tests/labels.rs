@@ -10,6 +10,32 @@ use rtk_types::{DurationMs, Generation, Outcome, RequestId};
 use std::collections::BTreeSet;
 use support::{Daemon, completed};
 
+/// The release job has already built the audited program. Exercise those exact
+/// bytes with the release channel's public signer pins, not the test profile.
+async fn evidence_daemon() -> Daemon {
+    let Ok(platform) = std::env::var("RTK_RELEASE_PLATFORM") else {
+        return Daemon::start().await;
+    };
+    let channel = xtask::workspace::root()
+        .join("release/channels")
+        .join(platform)
+        .join("rtkd.rce");
+    let release: rtkd_core::release::ReleaseConfiguration =
+        rtk_codec::from_slice(&std::fs::read(channel).unwrap()).unwrap();
+    let config = rtkd_core::config::DaemonConfig::from_json(
+        &serde_json::to_vec(
+            &serde_json::json!({"trust":{"release_signers":release.trust.signers.keys}}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(state.path().join("daemon.toml"), config.to_toml().unwrap()).unwrap();
+    let binary = std::path::PathBuf::from(std::env::var_os("RTK_RESULTS_DIR").unwrap())
+        .join("binaries/rtkd");
+    Daemon::resume_binary(state, binary).await
+}
+
 /// PRD §7.10/§25 C1: a failed retirement pass stays visible and retryable without
 /// taking down the endpoint or preventing its local API from becoming ready.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -91,7 +117,7 @@ async fn policy(
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn daemon_labels_keep_history_and_enforce_signed_destination_policy_after_restart() {
-    let mut daemon = Daemon::start().await;
+    let mut daemon = evidence_daemon().await;
     let up = completed(
         daemon
             .call::<ops::Up>(&UpRequest {
@@ -264,7 +290,7 @@ async fn daemon_labels_keep_history_and_enforce_signed_destination_policy_after_
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn operational_bundle_settings_change_real_daemon_exports_after_restart() {
-    let mut daemon = Daemon::start().await;
+    let mut daemon = evidence_daemon().await;
     let up = completed(
         daemon
             .call::<ops::Up>(&UpRequest {
@@ -439,4 +465,93 @@ async fn operational_network_limits_affect_the_daemon_after_configuration_restar
             })
             .await,
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_signer_promotes_only_the_exact_daemon_run() {
+    use rtk_labels::evidence::{EvidenceKind, EvidenceRun, ResultTarget, RunOutcome};
+    use std::process::Command;
+    let binary = support::binary("rtkd", "rtkd").await;
+    let signer = tempfile::tempdir().unwrap();
+    let key = Command::new(&binary)
+        .args(["release", "signer-key", "--state-dir"])
+        .arg(signer.path())
+        .output()
+        .unwrap();
+    assert!(key.status.success(), "{key:?}");
+    let key: rtk_crypto::VerifyingKey = serde_json::from_slice(&key.stdout).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let config = rtkd_core::config::DaemonConfig::from_json(
+        &serde_json::to_vec(&serde_json::json!({"trust":{"release_signers":[key]}})).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(state.path().join("daemon.toml"), config.to_toml().unwrap()).unwrap();
+    let daemon = Daemon::resume_binary(state, binary.clone()).await;
+    let before = completed(daemon.call::<ops::Evidence>(&Empty {}).await).manifest;
+    let runs = tempfile::tempdir().unwrap();
+    let id: rtk_types::CapabilityId = "core.typed-outcomes".parse().unwrap();
+    let run = EvidenceRun {
+        build_hash: before.build_hash,
+        configuration: before.configuration.clone(),
+        case: "daemon-evidence".into(),
+        completed_at: rtk_types::Timestamp::UNIX_EPOCH,
+        target: ResultTarget::Capability(id.clone()),
+        kind: EvidenceKind::Implementation,
+        outcome: RunOutcome::Passed,
+    };
+    std::fs::write(
+        runs.path().join("case.rce"),
+        rtk_codec::to_vec(&run).unwrap(),
+    )
+    .unwrap();
+    let collected = signer.path().join("collector.json");
+    xtask::evidence::publish(&binary, &before.configuration, runs.path(), &collected).unwrap();
+    let digest =
+        data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&std::fs::read(&collected).unwrap()));
+    let review = EvidenceRun {
+        target: ResultTarget::Capability("ceremony.frontend".parse().unwrap()),
+        kind: EvidenceKind::IndependentReview {
+            reviewer: "independent".into(),
+            scope: "frontend build".into(),
+            usability_record: Some("confirmation flow".into()),
+        },
+        ..run.clone()
+    };
+    let reviews = signer.path().join("reviews.json");
+    let bytes = serde_json::to_vec(&[review]).unwrap();
+    let pin = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&bytes));
+    std::fs::write(&reviews, bytes).unwrap();
+    let promote = |configuration: &str, review_pin: &str| {
+        Command::new(&binary)
+            .args(["release", "sign-evidence", "--state-dir"])
+            .arg(signer.path())
+            .arg("--binary")
+            .arg(&binary)
+            .arg("--collector")
+            .arg(&collected)
+            .arg("--reviews")
+            .arg(&reviews)
+            .args(["--reviews-sha256", review_pin])
+            .args(["--sha256", &digest, "--configuration", configuration])
+            .output()
+            .unwrap()
+    };
+    assert!(!promote("different", &pin).status.success());
+    assert!(!promote(&before.configuration, &digest).status.success());
+    let signed = promote(&before.configuration, &pin);
+    assert!(signed.status.success(), "{signed:?}");
+    std::fs::write(
+        daemon.state.path().join("evidence-manifest.json"),
+        signed.stdout,
+    )
+    .unwrap();
+    let after = completed(daemon.call::<ops::Evidence>(&Empty {}).await).manifest;
+    assert_eq!(after.results[0].run(), &run);
+    let frontend: rtk_types::CapabilityId = "ceremony.frontend".parse().unwrap();
+    assert!(after.capabilities[&frontend].meets_requirement());
+    assert!(after.capabilities[&id].records(rtk_types::EvidenceStatus::ImplementedUnproven));
+    assert!(!after.capabilities[&id].meets_requirement());
+    after
+        .verify(&key, &before.build_hash, &before.configuration)
+        .unwrap();
 }
