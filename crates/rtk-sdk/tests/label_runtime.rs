@@ -907,6 +907,16 @@ async fn durable_detail_rewrap_precedes_key_destruction_and_restart_keeps_struct
         bob.keystore.agreement_key(&name).unwrap().is_none(),
         "durably rewrapped keys must lose their independent unwrap key"
     );
+    let explain = rtk_explain::explain::Target::Disclosure(id);
+    let detail = bob
+        .endpoint
+        .explain_metadata(explain.clone())
+        .await
+        .unwrap();
+    assert!(
+        matches!(detail.detail(), Some(rtk_explain::explain::Item::Disclosure(report))
+        if matches!(report.destination, rtk_labels::ledger::DetailView::Full(_)))
+    );
     let before = bob.endpoint.space_inventories(space).await.unwrap();
     assert_eq!(before.exported.host_readable_disclosures, 1);
     let cohort = start.saturating_add(DurationMs::from_secs(10)).as_millis()
@@ -931,6 +941,11 @@ async fn durable_detail_rewrap_precedes_key_destruction_and_restart_keeps_struct
         bob.endpoint.disclosure_detail(space, id).await.unwrap(),
         rtk_labels::ledger::DetailView::Reduced
     ));
+    let detail = bob.endpoint.explain_metadata(explain).await.unwrap();
+    assert!(
+        matches!(detail.detail(), Some(rtk_explain::explain::Item::Disclosure(report))
+        if report.destination == rtk_labels::ledger::DetailView::Reduced)
+    );
     assert!(bob.keystore.agreement_key(&cohort_name).unwrap().is_none());
     let after = bob.endpoint.space_inventories(space).await.unwrap();
     assert_eq!(after.history.exposures(), before.history.exposures());

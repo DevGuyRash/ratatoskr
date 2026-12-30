@@ -2950,7 +2950,24 @@ async fn burned() {
         let request = r.base.alice.endpoint.request_burn(message).await.unwrap();
         r.base.a.burn(request).await.unwrap();
     };
-    burn(settled).await;
+    let burned = completed(
+        r.alice
+            .call::<ops::Burn>(&rtk_api::dto::BurnRequest {
+                message: settled,
+                preserve_for_report: None,
+            })
+            .await
+            .reply,
+    );
+    let history = burned.disclosures.unwrap();
+    let webhook = history
+        .declared
+        .iter()
+        .find(|entry| entry.path == "webhook")
+        .expect("the solo delivery belongs to the shared message");
+    assert_eq!(webhook.state, "possible");
+    assert!(history.summary().contains(&r.url));
+    assert!(!history.summary().contains("secret plan"));
     awaited("the words to be gone", || async {
         !r.keeps("first secret")
     })
