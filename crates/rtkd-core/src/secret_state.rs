@@ -216,6 +216,15 @@ pub(crate) fn load_rotation(state: &Path, handle: SecretHandleId) -> Result<Opti
 pub(crate) fn load_received(state: &Path, handle: SecretHandleId) -> Result<Option<Received>> {
     load_from(state, RECEIVED, handle)
 }
+/// The same accepted recipient policy takes precedence for briefing and use.
+/// The custodian inventory supplies the live generation, never a staged rotation.
+pub(crate) fn briefing_policy(state: &Path, handle: SecretHandleId) -> Result<UsePolicy> {
+    require_not_ended(state, handle)?;
+    if let Some(received) = load_received(state, handle)?.filter(|held| held.accepted) {
+        return Ok(received.policy);
+    }
+    Ok(load(state, handle)?.policy)
+}
 pub(crate) fn save_received(state: &Path, received: &Received) -> Result<()> {
     save_in(state, RECEIVED, received.policy.handle, received)
 }

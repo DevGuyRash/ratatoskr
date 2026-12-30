@@ -129,6 +129,8 @@ rtk up --agent NAME --ticket @invitation
 rtk --agent NAME consent review
 ```
 
+A fresh briefing lists the handles in the agent’s custody and the use names and classes for their current generation, including gifts accepted from others. It never includes secret values.
+
 For a running agent that accepts interrupts, a message with an `interrupt` wake asks for a cooperative stop. Ordinary mail gives the agent 30 seconds from broker delivery. Use `rtk interrupt` to specify a deadline and reason. A grant alone does not prove a stop. Check the recipient’s report against the returned message reference. A missed deadline means no timely answer was observed.
 
 In a native Rust runtime, keep driving `Endpoint::next_dispatch` alongside the work. Wrap each non-cancellable model or tool future in `Endpoint::native_call`. A pending interrupt stops the next call with `policy-denied` before its future runs and queues a safe-point report. If a call is already running, the SDK reports that it cannot guarantee a stop and lets the call finish. The SDK also checks at tool authorization and around the effect runner. A runtime with its own cooperative cancellation can use the explicit safety controls instead.

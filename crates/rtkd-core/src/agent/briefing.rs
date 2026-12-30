@@ -424,12 +424,11 @@ async fn secret_handles(
             .into_iter()
             .take(MAX_ITEMS)
             .map(|(handle, generation)| SecretHandleInfo {
-                uses: crate::secret_state::load(state_dir, handle.id())
+                uses: crate::secret_state::briefing_policy(state_dir, handle.id())
                     .ok()
-                    .filter(|record| record.policy.generation == generation)
-                    .map(|record| {
-                        record
-                            .policy
+                    .filter(|policy| policy.generation == generation)
+                    .map(|policy| {
+                        policy
                             .uses
                             .iter()
                             .map(|clause| (clause.name.clone(), clause.class))

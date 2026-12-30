@@ -368,6 +368,19 @@ async fn giving_and_ending() {
             && c.endpoint().received_secrets().await.unwrap().is_empty()
     })
     .await;
+    // A fresh session uses the same briefing as activation. Only the recipient
+    // record exists here, and the class comes from the accepted policy.
+    let hook = b.daemon.call::<ops::InboxHook>(&InboxHookRequest {
+        event: HookEvent::SessionStart,
+        stop_hook_active: false,
+    }).await;
+    let Reply::Completed { result } = hook.reply else {
+        panic!("recipient session did not start");
+    };
+    let briefing = result.briefing.expect("unread gift");
+    assert!(briefing.contains(&handle.to_string()), "{briefing}");
+    assert!(briefing.contains("contained-0 (MRA-4)"), "{briefing}");
+    assert!(!briefing.contains("no use known here"), "{briefing}");
     assert_eq!(
         person.remaining(handle).await,
         None,
