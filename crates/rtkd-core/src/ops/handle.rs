@@ -76,7 +76,8 @@ pub(super) async fn dispatch(
                 },
             )
         }
-        (OperationId::HandleRename, Request::HandleRename(input)) => {
+        (OperationId::HandleApprove, Request::HandleApprove(mut input))
+        | (OperationId::HandleRename, Request::HandleRename(mut input)) => {
             let old = rtk_identity::normalize_handle(&input.from).map_err(domain)?;
             let new = rtk_identity::normalize_handle(&input.to).map_err(domain)?;
             if old.org != new.org || old.as_str() == new.as_str() {
@@ -94,6 +95,24 @@ pub(super) async fn dispatch(
                     "handle forward lifetime",
                 ));
             }
+            input.from = old.as_str();
+            input.to = new.as_str();
+            if operation == OperationId::HandleApprove {
+                if input.principal != runtime.principal() || local(&input.from) {
+                    return Err(Error::denied("only the named domain member can approve"));
+                }
+                let set = runtime.endpoint().controller_set().await.map_err(domain)?;
+                let key = runtime
+                    .controller_for(&set)?
+                    .ok_or_else(|| Error::denied("controller required"))?;
+                input.approval = None;
+                let signature = key.sign(crate::identity::RENAME, &input).map_err(domain)?;
+                input.approval = Some(
+                    rtk_api::dto::Rce::new(&rtk_proto::ControllerSignature::Ed25519(signature))
+                        .map_err(domain)?,
+                );
+                return crate::api::completed(operation, input);
+            }
             let handle = if local(&new.as_str()) {
                 crate::identity_authority::handle(
                     &runtime,
@@ -108,13 +127,8 @@ pub(super) async fn dispatch(
                 )
                 .await?
             } else {
-                crate::identity::give_handle(
-                    &runtime,
-                    input.principal,
-                    new.as_str(),
-                    Some((old.as_str(), input.forward_until)),
-                )
-                .await?
+                crate::identity::give_handle(&runtime, input.principal, new.as_str(), Some(input))
+                    .await?
             };
             crate::api::completed(
                 operation,
@@ -161,7 +175,14 @@ pub(super) async fn resolve(
                 .map_err(domain)?
             {
                 rtk_authority::Resolution::Principal(principal) => Ok(principal),
-                rtk_authority::Resolution::Retired { .. } => {
+                rtk_authority::Resolution::Retired {
+                    forward: Some(target),
+                } => Err(domain(rtk_sdk::SdkError::HandleForward {
+                    principal: target.principal,
+                    org: target.org,
+                    until: target.until,
+                })),
+                rtk_authority::Resolution::Retired { forward: None } => {
                     Err(Error::refused(Outcome::HandleRetired, "retired handle"))
                 }
                 rtk_authority::Resolution::NotFound => {

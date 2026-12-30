@@ -481,6 +481,7 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
             from: "alice@example.org".into(),
             to: "bob@example.org".into(),
             forward_until: None,
+            approval: None,
         })
         .await,
         Outcome::TargetUnavailable,
@@ -499,6 +500,7 @@ async fn identity_ceremonies_bind_the_operation_and_target_and_never_perform_a_m
             from: "alice@example.org".into(),
             to: "bob@elsewhere.org".into(),
             forward_until: None,
+            approval: None,
         })
         .await,
         Outcome::PolicyDenied,

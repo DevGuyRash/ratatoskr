@@ -909,6 +909,54 @@ fn a_server_is_checked_renewed_restarted_moved_and_put_back() {
 }
 
 #[test]
+fn only_a_member_can_opt_into_a_handle_forward() {
+    use rtk_env::Clock;
+    let server = Server::set_up(rtk_testkit::free_port());
+    let running = server.run();
+    let (member, service, principal) = server.enroll_agent();
+    let old = "orchard@example.org";
+    let issue = json!({"principal":principal,"handle":old});
+    server
+        .machine
+        .done(&["handle", "issue", "--args", &issue.to_string()]);
+    let until = rtk_env::SystemClock
+        .now()
+        .saturating_add(rtk_types::DurationMs::from_days(1));
+    let request =
+        json!({"principal":principal,"from":old,"to":"meadow@example.org","forward_until":until});
+    let refused = server
+        .machine
+        .rtk(&["handle", "rename", "--args", &request.to_string()]);
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    let signed = member.done(&["handle", "approve", "--args", &request.to_string()]);
+    let mut altered = signed.clone();
+    altered["to"] = json!("forest@example.org");
+    let refused = server
+        .machine
+        .rtk(&["handle", "rename", "--args", &altered.to_string()]);
+    assert_ne!(refused["reply"]["status"], "completed", "{refused}");
+    server
+        .machine
+        .done(&["handle", "rename", "--args", &signed.to_string()]);
+    let lookup = member.rtk(&[
+        "handle",
+        "resolve",
+        "--args",
+        &json!({"handle":old}).to_string(),
+    ]);
+    assert_eq!(lookup["reply"]["outcome"], "handle-retired", "{lookup}");
+    let reason = lookup["reply"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&principal)
+            && reason.contains("example.org")
+            && reason.contains(&until.as_millis().to_string()),
+        "{lookup}"
+    );
+    service.stop();
+    running.stop();
+}
+
+#[test]
 fn a_person_enrolls_their_computer_and_writes_to_an_agent() {
     let server = Server::set_up(rtk_testkit::free_port());
     let running = server.run();

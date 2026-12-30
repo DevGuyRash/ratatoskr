@@ -238,10 +238,42 @@ impl OrgLog {
         if freshness.require_fresh(ctx.now)?.head() != &proof.lookup.head {
             return Err(Outcome::PolicyInputStale.into());
         }
-        let entry = rtk_kt::verify_lookup(&proof.lookup, self.kt.vrf)?;
+        // HandleRetired is returned only after verification of the complete map proof.
+        let retired = match rtk_kt::verify_lookup(&proof.lookup, self.kt.vrf) {
+            Ok(_) => false,
+            Err(rtk_kt::KtError::HandleRetired) => true,
+            Err(error) => return Err(error.into()),
+        };
+        let entry = &proof.lookup.entry;
         self.check_entry(&ctx.inner.trust, entry, true)?;
         if crate::verification::kt_conflict(ctx.tx, self, &proof.checkpoint, ctx.now)?.is_some() {
             return Err(rtk_kt::KtError::Contradicted.into());
+        }
+        if retired {
+            if let rtk_kt::LookupIdentifier::Handle(name) = &proof.lookup.identifier
+                && let Some(binding) = entry.attributes.iter().find_map(|a| match a {
+                    rtk_kt::KtAttribute::Handle(b)
+                        if &b.handle == name && b.principal == entry.principal =>
+                    {
+                        Some(b)
+                    }
+                    _ => None,
+                })
+                && let Some(until) = binding.forward_until.filter(|end| {
+                    *end > ctx.now
+                        && *end <= ctx.now.saturating_add(rtk_types::DurationMs::from_days(90))
+                })
+                && let [credential] = entry.credentials.as_slice()
+                && let Some(org) = crate::trust::root(ctx, credential.org)?.namespace()
+                && rtk_identity::normalize_handle(name)?.org == org
+            {
+                return Err(crate::SdkError::HandleForward {
+                    principal: entry.principal,
+                    org: org.to_owned(),
+                    until,
+                });
+            }
+            return Err(Outcome::HandleRetired.into());
         }
         Ok(entry)
     }

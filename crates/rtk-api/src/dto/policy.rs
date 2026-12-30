@@ -184,6 +184,9 @@ pub struct HandleRenameRequest {
     pub to: String,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub forward_until: Option<Timestamp>,
+    /// Controller approval of this exact rename, including the deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<super::Rce<rtk_proto::ControllerSignature>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

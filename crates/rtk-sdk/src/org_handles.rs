@@ -20,9 +20,27 @@ struct Given {
     handle: String,
     /// The principal's handle until then, which nobody gets again.
     instead_of: Option<String>,
+    forward_until: Option<rtk_types::Timestamp>,
 }
 
 impl Endpoint {
+    /// Controller set after the issuing authority has read the member's identity journal.
+    pub async fn handle_controllers(
+        &self,
+        principal: PrincipalId,
+    ) -> Result<rtk_proto::ControllerSet> {
+        self.run(move |ctx| {
+            if principal == ctx.principal()? {
+                return crate::governance::current_controller_set(ctx);
+            }
+            let state = crate::identity_journal::settle_peer(ctx, principal)?;
+            state
+                .controller_set
+                .ok_or(SdkError::Outcome(Outcome::PolicyDenied))
+        })
+        .await
+    }
+
     /// At the org's identity authority: give `principal` the name `raw`, instead of `from` when it
     /// had that. Returns the normalized handle. Repeating a change that was made succeeds, so that
     /// its publication can be repeated.
@@ -30,7 +48,7 @@ impl Endpoint {
         &self,
         principal: PrincipalId,
         raw: String,
-        from: Option<String>,
+        from: Option<(String, Option<rtk_types::Timestamp>)>,
     ) -> Result<String> {
         self.run(move |ctx| {
             let org = ctx.identity()?.credential.statement.org;
@@ -48,7 +66,8 @@ impl Endpoint {
             let change = Given {
                 principal,
                 handle: normalized(&raw)?,
-                instead_of: from.as_deref().map(normalized).transpose()?,
+                instead_of: from.as_ref().map(|(old, _)| normalized(old)).transpose()?,
+                forward_until: from.and_then(|(_, until)| until),
             };
             if given.contains(&change) {
                 return Ok(change.handle);

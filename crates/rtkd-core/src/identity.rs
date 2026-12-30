@@ -1363,13 +1363,18 @@ impl Named {
     }
 }
 
+pub(crate) const RENAME: rtk_crypto::StatementClass = rtk_crypto::StatementClass::new(
+    "ratatoskr.identity.handle-rename",
+    rtk_crypto::KeyClass::Controller,
+);
+
 /// At the org's identity authority: give `principal` the handle `to`, instead of `from`, and
 /// publish that in the log. Nobody else gives names in this org's namespace.
 pub(crate) async fn give_handle(
     runtime: &EndpointRuntime,
     principal: rtk_types::PrincipalId,
     to: String,
-    from: Option<(String, Option<rtk_types::Timestamp>)>,
+    rename: Option<rtk_api::dto::HandleRenameRequest>,
 ) -> Result<String> {
     let authority = org_authority(runtime).await.map_err(|_| {
         Error::refused(
@@ -1393,8 +1398,42 @@ pub(crate) async fn give_handle(
         ));
     }
     let client = runtime.sequencer().await?;
+    let from = if let Some(mut request) = rename {
+        if request.principal != principal || request.to != to {
+            return Err(Error::denied("rename target"));
+        }
+        if let Some(approval) = request.approval.take() {
+            let rtk_proto::ControllerSignature::Ed25519(signature) =
+                approval.decode().map_err(domain)?
+            else {
+                return Err(Error::denied("controller signature"));
+            };
+            let access = authority_access(endpoint, &authority, principal).await?;
+            endpoint
+                .authority_sync(&client, access)
+                .await
+                .map_err(domain)?;
+            let set = endpoint
+                .handle_controllers(principal)
+                .await
+                .map_err(domain)?;
+            if set.use_threshold() != 1 || !set.keys().iter().any(|key| matches!(key,
+                rtk_proto::KeyMaterial::Ed25519(key) if key.verify(RENAME, &request, &signature).is_ok()
+            )) {
+                return Err(Error::denied("controller signature"));
+            }
+        } else if request.forward_until.is_some() {
+            return Err(Error::refused(
+                Outcome::PolicyDenied,
+                "ask the member for handle approve before forwarding",
+            ));
+        }
+        Some((request.from, request.forward_until))
+    } else {
+        None
+    };
     let handle = endpoint
-        .give_handle(principal, to, from.as_ref().map(|(old, _)| old.clone()))
+        .give_handle(principal, to, from.clone())
         .await
         .map_err(domain)?;
     let named = Named {
