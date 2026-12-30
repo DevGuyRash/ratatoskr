@@ -935,6 +935,26 @@ impl PeerListener {
         })
     }
 
+    /// The listening socket, to hand to another process of this account.
+    #[cfg(unix)]
+    pub fn into_descriptor(self) -> Result<std::os::fd::OwnedFd, IpcError> {
+        Ok(self.listener.into_std()?.into())
+    }
+    /// A socket that another process of this account bound with [`Self::bind_for`]. That one made
+    /// the checks on its path; this listener makes those on who connects.
+    #[cfg(unix)]
+    pub fn from_descriptor(
+        socket: std::os::fd::OwnedFd,
+        expected_uids: &[u32],
+    ) -> Result<Self, IpcError> {
+        let listener = std::os::unix::net::UnixListener::from(socket);
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener: Listener::from_std(listener)?,
+            expected_uids: expected_uids.to_vec(),
+        })
+    }
+
     /// Accepts and checks kernel credentials before exposing any application bytes. A refused
     /// connection is closed; the listener remains usable. `PeerUidMismatch` and
     /// `PeerCredentials` are per-connection errors, so an accept loop should drop that peer and

@@ -540,7 +540,11 @@ pub fn adopt(service: Service, kind: &str, target: &Path) -> Result<()> {
 }
 
 /// Root's configuration of `kind` for `service`, if there is one.
-pub(super) fn configuration(service: Service, kind: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn configuration(service: Service, kind: &str) -> Result<Option<Vec<u8>>> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Some(outside) = crate::outside::held() {
+        return outside.configured(kind);
+    }
     match read_root_owned(&service.configured(kind, "rce"), MAX_FILE) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

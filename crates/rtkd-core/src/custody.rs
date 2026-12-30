@@ -31,6 +31,13 @@ pub(crate) mod control;
     target_os = "freebsd",
     windows
 ))]
+mod room;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 mod service;
 #[cfg(any(
     target_os = "linux",
@@ -46,6 +53,8 @@ pub(crate) use administration::{pin_recovery, restore_installed};
     windows
 ))]
 pub use service::gateway_service;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) use service::whole;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
@@ -608,21 +617,40 @@ impl NetworkProvision {
         Ok((policy, roots))
     }
 
-    /// Its PostgreSQL store, when it names one.
-    pub(crate) fn store(&self) -> Result<Option<StoreConfig>> {
+    /// How its PostgreSQL store is reached, when it names one.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn database(&self) -> Result<Option<tokio_postgres::Config>> {
         let Some(dsn) = &self.postgres else {
             return Ok(None);
         };
+        let config: tokio_postgres::Config = dsn
+            .parse()
+            .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
+        if config.get_password().is_some() {
+            return Err(Error::denied(
+                "custodian configuration cannot hold a password",
+            ));
+        }
+        Ok(Some(config))
+    }
+
+    /// Its PostgreSQL store, when it names one.
+    pub(crate) fn store(&self) -> Result<Option<StoreConfig>> {
         #[cfg(feature = "postgres")]
         {
-            let config: tokio_postgres::Config = dsn
-                .parse()
-                .map_err(|_| Error::malformed("custodian PostgreSQL configuration"))?;
-            if config.get_password().is_some() {
-                return Err(Error::denied(
-                    "custodian configuration cannot hold a password",
-                ));
-            }
+            let Some(config) = self.database()? else {
+                return Ok(None);
+            };
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let manager = match crate::outside::held() {
+                Some(outside) => deadpool_postgres::Manager::from_connect(
+                    config,
+                    outside,
+                    deadpool_postgres::ManagerConfig::default(),
+                ),
+                None => deadpool_postgres::Manager::new(config, tokio_postgres::NoTls),
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
             let manager = deadpool_postgres::Manager::new(config, tokio_postgres::NoTls);
             deadpool_postgres::Pool::builder(manager)
                 .max_size(8)
@@ -631,9 +659,9 @@ impl NetworkProvision {
                 .map_err(|_| Error::malformed("custodian PostgreSQL pool"))
         }
         #[cfg(not(feature = "postgres"))]
-        {
-            let _ = dsn;
-            Err(Error::absent("PostgreSQL custodian store is not built"))
+        match &self.postgres {
+            Some(_) => Err(Error::absent("PostgreSQL custodian store is not built")),
+            None => Ok(None),
         }
     }
 }
@@ -1991,9 +2019,7 @@ async fn open_role(
             clock: clock.clone(),
             network: Some(rtk_custodian::NetworkConfig {
                 policy: network_policy,
-                dns: Arc::new(rtk_net::SystemDns::new().map_err(|error| {
-                    Error::refused(error.outcome(), "this host's name resolution settings")
-                })?),
+                dns: names()?,
                 roots,
                 clock,
             }),
@@ -2019,6 +2045,32 @@ async fn open_role(
         custodian,
         restores,
     })
+}
+
+/// The next file of an installed custodian's log. The process beside it makes the file for one that
+/// opens none.
+pub fn next_segment(
+    directory: &Path,
+    files: &rtk_env::log::Files,
+) -> std::io::Result<(u64, std::fs::File)> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Some(outside) = crate::outside::held() {
+        return outside
+            .segment()
+            .map_err(|error| std::io::Error::other(error.to_string()));
+    }
+    rtk_env::log::segment(directory, files)
+}
+
+/// Who resolves names and opens connections for a custodian: this process, or the one beside it.
+fn names() -> Result<Arc<dyn rtk_net::Dns>> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    if let Some(outside) = crate::outside::held() {
+        return Ok(Arc::new(outside));
+    }
+    Ok(Arc::new(rtk_net::SystemDns::new().map_err(|error| {
+        Error::refused(error.outcome(), "this host's name resolution settings")
+    })?))
 }
 
 fn describe(custodian: &Custodian) -> Result<CustodianInfo> {
@@ -2354,11 +2406,9 @@ impl Calls {
                     return Ok(Answer::Refused(Outcome::Overloaded));
                 }
                 let (tokens, _) = token_from_entropy(seed)?;
-                let directory = tempfile::Builder::new()
-                    .prefix("cell-")
-                    .tempdir_in(&self.runtime_directory)?;
+                let mut directory = room::Room::open(&self.runtime_directory, "cell-").await?;
                 let socket = directory.path().join("control.sock");
-                let listener = rtk_ipc::UnixPeerListener::bind(&socket, self.gate_uid).await?;
+                let listener = directory.listen("control.sock", &[self.gate_uid]).await?;
                 let custodian = self.custodian.clone();
                 let cancel = self.cancellation.child_token();
                 self.session(async move {
@@ -2388,18 +2438,14 @@ impl Calls {
             #[cfg(all(any(unix, windows), feature = "egress-proxy"))]
             Ok(Command::Proxy(request)) if room => {
                 let (tokens, _) = token_from_entropy(seed)?;
-                let directory = tempfile::Builder::new()
-                    .prefix("proxy-")
-                    .tempdir_in(&self.runtime_directory)?;
+                let mut directory = room::Room::open(&self.runtime_directory, "proxy-").await?;
                 let socket = directory.path().join("control.sock");
-                let server = crate::secret_proxy::ProxyServer::bind(
-                    &socket,
-                    self.gate_uid,
+                let server = crate::secret_proxy::ProxyServer::new(
+                    directory.listen("control.sock", &[self.gate_uid]).await?,
                     tokens,
                     self.custodian.clone(),
                     request,
-                )
-                .await?;
+                );
                 let cancel = self.cancellation.child_token();
                 self.session(async move {
                     let result = server.run(cancel.cancelled()).await;
@@ -2410,25 +2456,25 @@ impl Calls {
             }
             Ok(Command::HttpCreator(principal)) if room => {
                 let (tokens, token) = token_from_entropy(seed)?;
-                let directory = tempfile::Builder::new()
-                    .prefix("creator-")
-                    .tempdir_in(&self.runtime_directory)?;
+                let mut directory = room::Room::open(&self.runtime_directory, "creator-").await?;
                 let socket = directory.path().join("ingest.sock");
                 let cancel = self.cancellation.child_token();
-                let server = crate::ingest_http::HttpIngest::bind(
-                    &socket,
-                    crate::ingest_http::Users {
-                        gate: self.gate_uid,
-                        creator: self.creator_uid,
-                    },
+                let users = crate::ingest_http::Users {
+                    gate: self.gate_uid,
+                    creator: self.creator_uid,
+                };
+                let server = crate::ingest_http::HttpIngest::new(
+                    directory
+                        .listen("ingest.sock", &[users.gate, users.creator])
+                        .await?,
+                    users,
                     tokens,
                     principal,
                     self.custodian.clone(),
                     self.codes.clone(),
                     self.restores.clone(),
                     cancel.clone(),
-                )
-                .await?;
+                );
                 #[cfg(any(
                     target_os = "linux",
                     target_os = "macos",
@@ -2436,7 +2482,7 @@ impl Calls {
                     windows
                 ))]
                 if self.installed.is_some() {
-                    service::hand_off(&socket, &token, self.creator_uid)?;
+                    service::hand_off(&mut directory, &socket, &token, self.creator_uid).await?;
                 }
                 self.session(async move {
                     let result = server.run(CREATOR_LEASE).await;
@@ -2449,9 +2495,7 @@ impl Calls {
             // This listener serves one user, so a system install's creator uses the HTTP one.
             Ok(Command::Creator(principal)) if room && self.gate_uid == self.creator_uid => {
                 let (tokens, token) = token_from_entropy(seed)?;
-                let directory = tempfile::Builder::new()
-                    .prefix("creator-")
-                    .tempdir_in(&self.runtime_directory)?;
+                let directory = room::Room::open(&self.runtime_directory, "creator-").await?;
                 let socket = directory.path().join("ingest.sock");
                 let internal_gate = directory.path().join("gate.sock");
                 let bindings = CreatorTokens::default();

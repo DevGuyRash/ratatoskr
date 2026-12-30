@@ -92,11 +92,33 @@ pub const PRIVATE: Files = Files {
     #[cfg(not(windows))]
     create: |p| crate::private_fs::create(p),
     open: |p| crate::private_fs::open(p),
+    next: segment,
 };
+/// As [`init`], with `next` in place of [`segment`].
+#[track_caller]
+pub fn init_in(
+    program: Program,
+    state: PathBuf,
+    next: fn(&std::path::Path, &Files) -> std::io::Result<(u64, std::fs::File)>,
+) {
+    start(
+        program,
+        Some(state.join(DIRECTORY)),
+        Files { next, ..PRIVATE },
+    );
+}
+
+/// The directory of the log in a program's state.
+const DIRECTORY: &str = ".ratatoskr-logs";
+
+/// The next file of the log in `state`, for a process of this account that cannot open files.
+pub fn next_segment(state: &std::path::Path) -> std::io::Result<(u64, std::fs::File)> {
+    segment(&state.join(DIRECTORY), &PRIVATE)
+}
 
 #[track_caller]
 pub fn init(program: Program, state: Option<PathBuf>) {
-    start(program, state.map(|s| s.join(".ratatoskr-logs")), PRIVATE);
+    start(program, state.map(|s| s.join(DIRECTORY)), PRIVATE);
 }
 
 /// Read-only service view. Only OS-granted access, no ACL edits or elevation. The caller
@@ -137,4 +159,5 @@ pub const SERVICE_READER: Files = Files {
         }
         Ok(file)
     },
+    next: |_, _| Err(std::io::ErrorKind::PermissionDenied.into()),
 };

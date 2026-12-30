@@ -196,6 +196,9 @@ fn open_sqlite(path: &Path) -> Result<rusqlite::Connection> {
         .map_err(store_error("custodian store journal mode"))?;
     conn.pragma_update(None, "synchronous", "FULL")
         .map_err(store_error("custodian store synchronous"))?;
+    // No file beside the store's own three, which stay open: a process in capability mode opens none.
+    conn.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(store_error("custodian store temporary files"))?;
     conn.busy_timeout(std::time::Duration::from_secs(10))
         .map_err(store_error("custodian store busy timeout"))?;
     conn.execute_batch(SQLITE_SCHEMA)

@@ -784,6 +784,10 @@ enum Command {
         ))]
         #[arg(long)]
         service: Option<String>,
+        /// Be the process beside that custodian, which opens what it may not (§17.5).
+        #[cfg(target_os = "freebsd")]
+        #[arg(long, hide = true, requires = "service")]
+        outside: bool,
     },
     /// Run the broker library with an explicit operator/TLS/storage configuration.
     Broker {
@@ -1086,6 +1090,7 @@ fn windows_service(command: &Command) -> Result<Option<(String, Option<Service>)
         }
         Command::Custodian {
             service: Some(service),
+            ..
         } => {
             let service = Service::parse(service)?;
             Some((service.custodian_user(), Some(service)))
@@ -1161,12 +1166,21 @@ fn execute(cli: Cli) -> Result<()> {
     ))]
     if let Command::Custodian {
         service: Some(service),
+        ..
     } = &cli.command
     {
         let service = rtkd_core::service::Service::parse(service)?;
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
         rtkd_core::process::prepare_service()?;
-        rtk_crypto::log::init(Program::Custodian, Some(service.custodian_state()));
+        rtk_crypto::log::init_in(
+            Program::Custodian,
+            service.custodian_state(),
+            rtkd_core::custody::next_segment,
+        );
+        #[cfg(target_os = "freebsd")]
+        if matches!(cli.command, Command::Custodian { outside: true, .. }) {
+            return runtime()?.block_on(rtkd_core::outside::run(service));
+        }
         return runtime()?.block_on(async {
             rtkd_core::custody::run_service(service, async {
                 let _ = shutdown_signal().await;

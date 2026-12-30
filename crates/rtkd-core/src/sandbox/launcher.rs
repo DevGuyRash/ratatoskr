@@ -72,8 +72,14 @@ pub(super) async fn order(
     account: u32,
     workspace: Option<&Path>,
 ) -> Result<LocalStream> {
-    let mut stream = rtk_ipc::connect_stream(socket)
-        .await
+    #[cfg(target_os = "freebsd")]
+    let connected = match crate::outside::held() {
+        Some(outside) => outside.launcher().await,
+        None => rtk_ipc::connect_stream(socket).await.map_err(Error::from),
+    };
+    #[cfg(not(target_os = "freebsd"))]
+    let connected = rtk_ipc::connect_stream(socket).await;
+    let mut stream = connected
         .map_err(|_| Error::absent("the sandbox launcher of this installation is not running"))?;
     if rtk_ipc::peer_credentials(&stream)?.uid != account {
         return Err(Error::denied("another account answers for the launcher"));

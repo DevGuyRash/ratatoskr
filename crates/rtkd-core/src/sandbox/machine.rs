@@ -165,6 +165,14 @@ impl Runtime {
     /// service of a system install, and otherwise the runtime of its own account.
     #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
     pub fn of_daemon() -> Result<Self> {
+        // One that sees no files is a custodian of the installation. Its launcher is root.
+        #[cfg(target_os = "freebsd")]
+        if crate::outside::held().is_some() {
+            return Ok(Self(Source::Service {
+                socket: crate::service::launcher_socket(),
+                account: rtk_ipc::ADMINISTRATORS,
+            }));
+        }
         match crate::service::Installation::for_service() {
             Ok(installation) if installation.is_service(rtk_ipc::current_user_id()) => {
                 Self::service(&installation)

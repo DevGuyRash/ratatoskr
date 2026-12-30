@@ -42,7 +42,7 @@ mod installation;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub use install::{SystemInstaller, uninstall};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
-use installation::configuration;
+pub(crate) use installation::configuration;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub(crate) use installation::credential_file;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]

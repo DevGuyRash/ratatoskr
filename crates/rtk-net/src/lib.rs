@@ -57,7 +57,7 @@ pub use destination::{
     Destination, InternalDestination, NetworkPolicy, Origin, Protocol, ValidatedDestination,
     is_public_address,
 };
-pub use dns::{Dns, SystemDns};
+pub use dns::{Dns, SystemDns, connect_directly};
 pub use error::{Error, ErrorKind};
 pub use http_client::{HttpRequest, HttpResponse, USER_AGENT};
 pub use tokio_tungstenite::tungstenite::Message as WebSocketMessage;
