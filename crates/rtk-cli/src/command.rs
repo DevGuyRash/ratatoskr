@@ -2975,6 +2975,7 @@ async fn install_system(options: &[std::ffi::OsString]) -> Value {
         return reported(OperationId::Install, Outcome::PolicyDenied, Some(&reason));
     }
     let run = tokio::process::Command::new(crate::daemon_binary())
+        .envs(rtk_env::log::child_env())
         .args(["install", "--system"])
         .args(options)
         .stdin(std::process::Stdio::null())

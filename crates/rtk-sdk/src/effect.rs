@@ -1201,7 +1201,10 @@ impl EffectRunner {
         // state off each caller's poll stack instead of requiring a larger runtime stack.
         // Retention has its own explicit/daemon owner. Cleanup failure after an acknowledged
         // external call must not replace that effect's durable outcome with an unrelated error.
-        Box::pin(self.execute(client, space, request, system)).await
+        rtk_env::log::link(Some(request), None, None);
+        rtk_env::log::Context::for_request(request)
+            .scope(Box::pin(self.execute(client, space, request, system)))
+            .await
     }
 
     async fn execute<S: ExternalSystem>(
@@ -2003,6 +2006,7 @@ impl EffectRunner {
         let whole = client.evidence_is_whole(space, request).await;
         let _guard = self.lock(space, request).await;
         let attempt = self.latest_attempt(space, request).await?;
+        rtk_env::log::link(Some(request), None, None);
         self.endpoint
             .run_changed({
                 let note = note.clone();
@@ -2994,6 +2998,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         let now = self.endpoint().now();
         let attempt_id =
             AttemptId::from_bytes(self.endpoint().run(|ctx| Ok(ctx.random::<16>())).await?);
+        rtk_env::log::link(Some(request), Some(attempt_id), Some(message));
         let disclosure = self.system.disclosure().map(|disclosure| DisclosureIntent {
             ledger_id: LedgerId::from_bytes(
                 rtk_crypto::sha256(attempt_id.as_bytes())[..16]

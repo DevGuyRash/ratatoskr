@@ -1372,6 +1372,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         effect_class,
         capability_ref: delegated_capability.or(capability),
     };
+    rtk_env::log::link(Some(request_id), None, None);
     let entry = OutboxEntry {
         id,
         space: compose.space,

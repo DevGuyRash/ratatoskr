@@ -2614,7 +2614,7 @@ async fn run(
             .zip(context.endpoint.clone())
             .map(|(broker, runtime)| {
                 let stop = context.lifecycle.shutdown.clone();
-                tokio::spawn(async move {
+                tokio::spawn(rtk_env::log::task(rtk_env::log::Step::Worker, async move {
                     loop {
                         tokio::select! {
                             () = stop.cancelled() => return,
@@ -2626,11 +2626,11 @@ async fn run(
                             return;
                         }
                     }
-                })
+                }))
             });
         let resuming = resume_again.then(|| {
             let context = context.clone();
-            tokio::spawn(async move {
+            tokio::spawn(rtk_env::log::task(rtk_env::log::Step::Broker, async move {
                 let mut attempt = 1;
                 let mut pause = std::time::Duration::from_secs(5);
                 loop {
@@ -2650,21 +2650,25 @@ async fn run(
                     }
                     pause = (pause * 2).min(std::time::Duration::from_secs(60));
                 }
-            })
+            }))
         });
-        let attached_agents = tokio::spawn(
+        let attached_agents = tokio::spawn(rtk_env::log::task(
+            rtk_env::log::Step::Attach,
             context
                 .agents
                 .clone()
                 .keep_attached(context.lifecycle.shutdown.clone()),
-        );
+        ));
         // Keep the principal's identity journal current and publish its state in KT.
         let maintenance = context.endpoint.clone().map(|runtime| {
-            tokio::spawn(rtkd_core::identity::run_maintenance(
-                runtime,
-                context.agents.clone(),
-                config.consent().clone(),
-                context.lifecycle.shutdown.clone(),
+            tokio::spawn(rtk_env::log::task(
+                rtk_env::log::Step::Maintenance,
+                rtkd_core::identity::run_maintenance(
+                    runtime,
+                    context.agents.clone(),
+                    config.consent().clone(),
+                    context.lifecycle.shutdown.clone(),
+                ),
             ))
         });
         let enrollment = context
@@ -2672,9 +2676,9 @@ async fn run(
             .clone()
             .filter(|_| config.broker_endpoint().is_some())
             .map(|runtime| {
-                tokio::spawn(rtkd_core::identity::serve_enrollment(
-                    runtime,
-                    context.clone(),
+                tokio::spawn(rtk_env::log::task(
+                    rtk_env::log::Step::Enrollment,
+                    rtkd_core::identity::serve_enrollment(runtime, context.clone()),
                 ))
             });
         let executor = Arc::new(Control {
@@ -2741,18 +2745,37 @@ async fn run(
             rtkd_core::service::notify_ready()?;
             let runtime = context.endpoint()?;
             let stop = context.lifecycle.shutdown.clone();
-            Some(tokio::spawn(async move {
-                runtime.attach_provisioned(stop).await
-            }))
+            Some(tokio::spawn(rtk_env::log::task(
+                rtk_env::log::Step::Worker,
+                async move { runtime.attach_provisioned(stop).await },
+            )))
         } else {
             None
         };
-        let admission = tokio::spawn(context.clone().run_admission());
-        let readmission = tokio::spawn(context.clone().run_readmission());
-        let introductions = tokio::spawn(context.clone().run_introductions());
-        let archives = tokio::spawn(context.clone().run_archives());
-        let reminders = tokio::spawn(context.clone().run_reminders());
-        let secrets = tokio::spawn(context.clone().run_secret_reception());
+        let admission = tokio::spawn(rtk_env::log::task(
+            rtk_env::log::Step::Admission,
+            context.clone().run_admission(),
+        ));
+        let readmission = tokio::spawn(rtk_env::log::task(
+            rtk_env::log::Step::Readmission,
+            context.clone().run_readmission(),
+        ));
+        let introductions = tokio::spawn(rtk_env::log::task(
+            rtk_env::log::Step::Introductions,
+            context.clone().run_introductions(),
+        ));
+        let archives = tokio::spawn(rtk_env::log::task(
+            rtk_env::log::Step::Archives,
+            context.clone().run_archives(),
+        ));
+        let reminders = tokio::spawn(rtk_env::log::task(
+            rtk_env::log::Step::Reminders,
+            context.clone().run_reminders(),
+        ));
+        let secrets = tokio::spawn(rtk_env::log::task(
+            rtk_env::log::Step::Reception,
+            context.clone().run_secret_reception(),
+        ));
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?;
         let retention_endpoint = operator_runtime.endpoint().clone();

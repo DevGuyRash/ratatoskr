@@ -1603,7 +1603,8 @@ impl EndpointRuntime {
             .stdin(std::process::Stdio::piped());
         command
             .env_clear()
-            .envs(crate::process::child_environment());
+            .envs(crate::process::child_environment())
+            .envs(rtk_env::log::child_env());
         if rtk_env::JsonLinesSink::requested() {
             command.env(rtk_env::JsonLinesSink::DECISION_TRACE, "1");
         }

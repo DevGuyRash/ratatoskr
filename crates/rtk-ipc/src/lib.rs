@@ -272,6 +272,49 @@ where
     Ok(())
 }
 
+/// A local request can carry one fixed diagnostic prefix before its ordinary frame.
+/// The escape length exceeds every valid frame size. Replies, raw streams, secret chunks
+/// and every remote transport keep their framing. Neither identity nor authority comes from it.
+pub async fn write_call<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    limit: usize,
+) -> Result<(), IpcError> {
+    if payload.len() <= limit.min(MAX_FRAME_SIZE)
+        && let Some(id) = rtk_crypto::log::Context::current().story()
+    {
+        writer.write_all(&u32::MAX.to_be_bytes()).await?;
+        writer.write_all(id.wire().as_bytes()).await?;
+    }
+    write_frame(writer, payload, limit).await
+}
+
+pub async fn read_call<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<(rtk_crypto::log::Context, Zeroizing<Vec<u8>>), IpcError> {
+    use rtk_crypto::log::{Context, Story};
+    let mut prefix = [0; 4];
+    reader
+        .read_exact(&mut prefix)
+        .await
+        .map_err(map_read_error)?;
+    if u32::from_be_bytes(prefix) != u32::MAX {
+        let frame = read_secret_frame(&mut prefix.as_slice().chain(reader), limit).await?;
+        return Ok((Context::current(), frame));
+    }
+    let mut id = [0; 32];
+    reader.read_exact(&mut id).await.map_err(map_read_error)?;
+    let story = std::str::from_utf8(&id)
+        .ok()
+        .and_then(Story::local)
+        .ok_or(IpcError::UnexpectedEof)?;
+    Ok((
+        Context::incoming(Some(story)),
+        read_secret_frame(reader, limit).await?,
+    ))
+}
+
 fn map_read_error(error: std::io::Error) -> IpcError {
     if error.kind() == ErrorKind::UnexpectedEof {
         IpcError::UnexpectedEof
@@ -720,6 +763,23 @@ impl AuthenticatedStream {
     /// [`TokenRegistry::is_active`] for this ID per request or before handling a revoke event.
     pub const fn token_id(&self) -> TokenId {
         self.token_id
+    }
+
+    pub async fn send_call(&mut self, payload: &[u8]) -> Result<(), IpcError> {
+        let result = write_call(&mut self.stream, payload, MAX_FRAME_SIZE).await;
+        if matches!(result, Err(IpcError::Io(_))) {
+            self.lease.take();
+        }
+        result
+    }
+    pub async fn recv_call(
+        &mut self,
+    ) -> Result<(rtk_crypto::log::Context, Zeroizing<Vec<u8>>), IpcError> {
+        let result = read_call(&mut self.stream, MAX_FRAME_SIZE).await;
+        if result.is_err() {
+            self.lease.take();
+        }
+        result
     }
 
     /// Receives one post-authentication payload. Do not cancel this future after it starts

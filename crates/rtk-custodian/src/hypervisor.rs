@@ -184,10 +184,6 @@ impl Hypervisor {
         .await
         {
             Ok(Ok(symbol)) if (2..symbols).contains(&symbol) => symbol,
-            Ok(Err(reason)) => {
-                tracing::warn!(reason, "veiled cell answered the error symbol");
-                ERROR_SYMBOL
-            }
             _ => ERROR_SYMBOL,
         }
     }
@@ -200,7 +196,12 @@ impl Hypervisor {
         args: &[String],
         symbols: u64,
     ) -> Result<u64, &'static str> {
-        let initramfs = self.initramfs(digest)?;
+        use rtk_env::log::{Context, Span, Step};
+        let budget = Duration::from_millis(RUN_BUDGET_MS);
+        let begin = |step| Context::cell_preparation().enter(|| Span::begin(step, Some(budget)));
+        let span = begin(Step::CellPrepare);
+        let initramfs = before_delivery(span, self.initramfs(digest))?;
+        let span = begin(Step::CellStart);
         let mut command = tokio::process::Command::new(QEMU);
         command
             .args([
@@ -249,23 +250,32 @@ impl Hypervisor {
         let threads = self.threads;
         let runtime = tokio::runtime::Handle::current();
         let (spawned, started) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("rtk-cell-start".into())
-            .spawn(move || {
-                let _runtime = runtime.enter();
-                let cell = nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &threads)
-                    .map_err(|_| "the cells' core")
-                    .and_then(|()| command.spawn().map_err(|_| "the cell did not start"));
-                let _ = spawned.send(cell);
-            })
-            .map_err(|_| "the cell did not start")?;
-        let mut cell = started.await.map_err(|_| "the cell did not start")??;
+        let launch = async {
+            std::thread::Builder::new()
+                .name("rtk-cell-start".into())
+                .spawn(move || {
+                    let _runtime = runtime.enter();
+                    let cell =
+                        nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &threads)
+                            .map_err(|_| "the cells' core")
+                            .and_then(|()| command.spawn().map_err(|_| "the cell did not start"));
+                    let _ = spawned.send(cell);
+                })
+                .map_err(|_| "the cell did not start")?;
+            started.await.map_err(|_| "the cell did not start")?
+        };
+        let mut cell = before_delivery(span, launch.await)?;
         let result = async {
             let mut input = cell.stdin.take().ok_or("the cell channel")?;
             let mut output = cell.stdout.take().ok_or("the cell channel")?;
-            expect(&mut output, READY).await?;
+            before_delivery(begin(Step::CellReady), expect(&mut output, READY).await)?;
             // No value enters a machine any of whose threads may run off the cells' core.
-            confined(cell.id().ok_or("the cell ended")?, &self.core)?;
+            before_delivery(
+                begin(Step::CellConfinement),
+                cell.id()
+                    .ok_or("the cell ended")
+                    .and_then(|pid| confined(pid, &self.core)),
+            )?;
             let header = rtk_codec::to_vec(&Delivery {
                 placement,
                 args: args.to_vec(),
@@ -350,6 +360,20 @@ impl Hypervisor {
         std::io::Write::write_all(&mut file, &bytes).map_err(|_| "the cell initramfs")?;
         Ok(file)
     }
+}
+
+// No observable from delivery or later reaches diagnostics.
+fn before_delivery<T>(
+    span: rtk_env::log::Span,
+    result: Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    span.finish(
+        result
+            .as_ref()
+            .err()
+            .map(|_| &rtk_types::Outcome::TargetUnavailable),
+    );
+    result
 }
 
 /// The hardware threads of the physical core `cpu` belongs to, as the kernel lists them.

@@ -239,39 +239,40 @@ impl Lanes {
         self.active.extend(request.keys.iter().copied());
         let (server, session) = (server.clone(), session.clone());
         let answered = self.answered.clone();
-        self.running.spawn(async move {
-            let Server {
-                shared,
-                sessions,
-                router,
-                ..
-            } = &*server;
-            let Request {
-                keys: lanes,
-                frame,
-                post,
-            } = request;
-            if post.as_ref().is_some_and(oneshot::Sender::is_closed) {
-                // The caller went away before this queued request started.
-                return (lanes, Vec::new());
-            }
-            let (corr, asks) = (frame.corr, only_asks(frame.cap.as_str(), &frame.op));
-            let mut answers = dispatch(shared, sessions, router, &session, frame).await;
-            if let Some(reply) = post {
-                // Synchronous responses use the POST's own byte budget.
-                let _ = reply.send(answers);
-                return (lanes, Vec::new());
-            }
-            let before = answered.fetch_add(bytes(&answers), Ordering::Relaxed);
-            let most = shared.limits.max_body_bytes.saturating_mul(ANSWERED);
-            if asks && before > 0 && before.saturating_add(bytes(&answers)) > most {
-                let instead = vec![later(&shared.limits, corr)];
-                answered.fetch_add(bytes(&instead), Ordering::Relaxed);
-                answered.fetch_sub(bytes(&answers), Ordering::Relaxed);
-                answers = instead;
-            }
-            (lanes, answers)
-        });
+        self.running
+            .spawn(rtk_env::log::Context::incoming(None).scope(async move {
+                let Server {
+                    shared,
+                    sessions,
+                    router,
+                    ..
+                } = &*server;
+                let Request {
+                    keys: lanes,
+                    frame,
+                    post,
+                } = request;
+                if post.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                    // The caller went away before this queued request started.
+                    return (lanes, Vec::new());
+                }
+                let (corr, asks) = (frame.corr, only_asks(frame.cap.as_str(), &frame.op));
+                let mut answers = dispatch(shared, sessions, router, &session, frame).await;
+                if let Some(reply) = post {
+                    // Synchronous responses use the POST's own byte budget.
+                    let _ = reply.send(answers);
+                    return (lanes, Vec::new());
+                }
+                let before = answered.fetch_add(bytes(&answers), Ordering::Relaxed);
+                let most = shared.limits.max_body_bytes.saturating_mul(ANSWERED);
+                if asks && before > 0 && before.saturating_add(bytes(&answers)) > most {
+                    let instead = vec![later(&shared.limits, corr)];
+                    answered.fetch_add(bytes(&instead), Ordering::Relaxed);
+                    answered.fetch_sub(bytes(&answers), Ordering::Relaxed);
+                    answers = instead;
+                }
+                (lanes, answers)
+            }));
     }
 }
 
@@ -333,45 +334,48 @@ impl HttpLanes {
     {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(Request, oneshot::Sender<Placed>)>(1);
         let (owner, session) = (server.clone(), session.clone());
-        server.shared.tracker.spawn(async move {
-            let live = session.outbox.lock().await.tx.clone();
-            let mut lanes = Lanes::default();
-            let lifetime = std::time::Duration::from_millis(
-                session
-                    .expires
-                    .saturating_since(owner.shared.now())
-                    .as_millis(),
-            );
-            let serve = async {
-                loop {
-                    tokio::select! {
-                        Some((request, reply)) = rx.recv() => {
-                            if session.ended(owner.shared.now()).is_some() {return;}
-                            let _ = reply.send(lanes.enqueue(&owner, &session, request));
-                        }
-                        Some(answers) = lanes.answers(&owner, &session) => {
-                            let Ok(answers) = answers else {
-                                session.closer.close(rtk_types::Outcome::Failed);
-                                return;
-                            };
-                            for frame in answers {
-                                if live.try_send(crate::hub::Live::Frame(frame)).is_err() {
-                                    // An answer cannot be skipped. Resume from the durable cursor.
-                                    session.closer.close(rtk_types::Outcome::TargetUnavailable);
+        server
+            .shared
+            .tracker
+            .spawn(rtk_env::log::task(rtk_env::log::Step::Worker, async move {
+                let live = session.outbox.lock().await.tx.clone();
+                let mut lanes = Lanes::default();
+                let lifetime = std::time::Duration::from_millis(
+                    session
+                        .expires
+                        .saturating_since(owner.shared.now())
+                        .as_millis(),
+                );
+                let serve = async {
+                    loop {
+                        tokio::select! {
+                            Some((request, reply)) = rx.recv() => {
+                                if session.ended(owner.shared.now()).is_some() {return;}
+                                let _ = reply.send(lanes.enqueue(&owner, &session, request));
+                            }
+                            Some(answers) = lanes.answers(&owner, &session) => {
+                                let Ok(answers) = answers else {
+                                    session.closer.close(rtk_types::Outcome::Failed);
                                     return;
+                                };
+                                for frame in answers {
+                                    if live.try_send(crate::hub::Live::Frame(frame)).is_err() {
+                                        // An answer cannot be skipped. Resume from the durable cursor.
+                                        session.closer.close(rtk_types::Outcome::TargetUnavailable);
+                                        return;
+                                    }
                                 }
                             }
                         }
                     }
+                };
+                tokio::select! {
+                    () = serve => {}
+                    () = tokio::time::sleep(lifetime) => {}
+                    () = session.closer.closed() => {}
+                    () = owner.shared.cancel.cancelled() => {}
                 }
-            };
-            tokio::select! {
-                () = serve => {}
-                () = tokio::time::sleep(lifetime) => {}
-                () = session.closer.closed() => {}
-                () = owner.shared.cancel.cancelled() => {}
-            }
-        });
+            }));
         Self(tx)
     }
 

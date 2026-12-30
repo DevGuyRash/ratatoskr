@@ -284,7 +284,7 @@ async fn named(
             .name_own_agent(agent, name.to_owned())
             .await
     {
-        tracing::warn!(%agent, %error, "the name of an agent is not known to its person's endpoint");
+        rtk_env::log::failure(rtk_env::log::Step::Agent, &error.outcome());
     }
 }
 /// The local names of the agents of the installation in `state`, by the principal each one's own
@@ -356,7 +356,8 @@ impl AgentState {
         let name = match std::fs::read_to_string(directory.join(AGENT_NAME)) {
             Ok(name) => Some(name),
             Err(error) => {
-                tracing::warn!(directory = %directory.display(), %error, "the name of an agent cannot be read");
+                rtk_env::log::failure(rtk_env::log::Step::Agent, &Outcome::Failed);
+                rtk_env::log::development_detail(rtk_env::log::Step::Agent, || error.to_string());
                 None
             }
         };
@@ -377,13 +378,13 @@ impl AgentState {
                 if error.outcome() == Outcome::NotFound
                     && directory.join(UNFINISHED).try_exists().unwrap_or(false) =>
             {
-                tracing::info!(directory = %directory.display(), "making this agent stopped before it had an identity");
+                rtk_env::log::failure(rtk_env::log::Step::Agent, &Outcome::NotFound);
                 if let Some(name) = name.filter(|name| !name.is_empty()) {
                     self.unfinished.insert(name, directory.to_owned());
                 }
             }
             Err(error) => {
-                tracing::warn!(directory = %directory.display(), name = name.as_deref().unwrap_or("unknown"), outcome = %error.outcome(), reason = error.reason().unwrap_or_default(), "an agent of this installation cannot open and stays off");
+                rtk_env::log::failure(rtk_env::log::Step::Agent, &error.outcome());
                 self.closed
                     .push((name, directory.to_owned(), error.outcome()));
             }
@@ -430,7 +431,8 @@ impl AgentState {
 /// disk, the next start completes it again.
 fn finished(directory: &FsPath) {
     if let Err(error) = unmark(directory) {
-        tracing::warn!(directory = %directory.display(), %error, "a complete agent is still marked as unfinished");
+        rtk_env::log::failure(rtk_env::log::Step::Agent, &Outcome::Failed);
+        rtk_env::log::development_detail(rtk_env::log::Step::Agent, || error.to_string());
     }
 }
 
@@ -602,7 +604,7 @@ impl AgentDirectory {
         }
         for agent in self.endpoints().await {
             if let Err(error) = agent.attach_with(&owner).await {
-                tracing::warn!(principal = %agent.principal(), outcome = %error.outcome(), "agent remains offline");
+                rtk_env::log::failure(rtk_env::log::Step::Attach, &error.outcome());
             }
         }
     }
@@ -640,7 +642,7 @@ impl AgentDirectory {
             if agent.sequencer().await.is_err()
                 && let Err(error) = agent.attach_with(&owner).await
             {
-                tracing::debug!(principal = %agent.principal(), outcome = %error.outcome(), "agent remains offline");
+                rtk_env::log::failure(rtk_env::log::Step::Attach, &error.outcome());
                 attached = false;
             }
         }
@@ -673,7 +675,7 @@ impl AgentDirectory {
                 .await;
             // An agent whose state cannot be written keeps what it has; the others go on.
             if let Err(error) = configured {
-                tracing::warn!(principal = %endpoint.principal(), outcome = %error.outcome(), "an agent keeps its earlier operational settings");
+                rtk_env::log::failure(rtk_env::log::Step::Agent, &error.outcome());
             }
         }
         Ok(())
@@ -685,7 +687,7 @@ impl AgentDirectory {
         };
         for endpoint in self.endpoints().await {
             if let Err(error) = crate::consent::apply(&endpoint, &founder, config).await {
-                tracing::warn!(principal = %endpoint.principal(), outcome = %error.outcome(), "an agent keeps its earlier consent until the next round");
+                rtk_env::log::failure(rtk_env::log::Step::Consent, &error.outcome());
             }
         }
         Ok(())
@@ -701,7 +703,7 @@ impl AgentDirectory {
         let mut failure = None;
         for endpoint in endpoints {
             if let Err(error) = endpoint.endpoint().maintain_disclosure_details().await {
-                tracing::error!(outcome = %error.outcome(), "managed disclosure retirement overdue");
+                rtk_env::log::failure(rtk_env::log::Step::Disclosure, &error.outcome());
                 failure = Some(crate::ops::domain(error));
             }
         }
@@ -720,7 +722,7 @@ impl AgentDirectory {
         let endpoints = self.endpoints().await;
         for endpoint in endpoints {
             if let Err(error) = endpoint.refresh_broker_operator_labels().await {
-                tracing::warn!(outcome = %error.outcome(), "managed endpoint operator statement read failed");
+                rtk_env::log::failure(rtk_env::log::Step::Operator, &error.outcome());
             }
         }
     }
@@ -894,7 +896,7 @@ impl AgentDirectory {
         if owner.sequencer().await.is_ok()
             && let Err(error) = endpoint.attach_with(&owner).await
         {
-            tracing::warn!(%principal, outcome = %error.outcome(), "agent remains offline");
+            rtk_env::log::failure(rtk_env::log::Step::Attach, &error.outcome());
         }
         Ok(MintedAgent {
             token,
@@ -1175,7 +1177,8 @@ async fn local_post_within(
     payload: zeroize::Zeroizing<Vec<u8>>,
     limit: usize,
 ) -> Result<(StatusCode, bool, zeroize::Zeroizing<Vec<u8>>)> {
-    tokio::time::timeout(deadline, async {
+    rtk_env::log::observe(rtk_env::log::Step::Ipc, Some(deadline), async {
+        tokio::time::timeout(deadline, async {
         let socket = rtk_ipc::connect_stream(socket).await?;
         if rtk_ipc::peer_credentials(&socket)?.uid != uid {
             return Err(Error::denied("local API server uid"));
@@ -1183,7 +1186,7 @@ async fn local_post_within(
         let (mut sender, driver) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
             .await
             .map_err(|_| Error::refused(Outcome::TargetUnavailable, "local API connection"))?;
-        let request = http::Request::builder()
+        let mut request = http::Request::builder()
             .method("POST")
             .uri(path)
             .header(header::HOST, "localhost")
@@ -1191,6 +1194,7 @@ async fn local_post_within(
             .header(header::CONTENT_TYPE, content_type)
             .body(Body::from(Bytes::from_owner(payload)))
             .map_err(|_| Error::malformed("local API request"))?;
+        rtk_api::local_header(request.headers_mut());
         let exchange = async {
             let response = sender.send_request(request).await.map_err(|_| {
                 Error::refused(Outcome::OutcomeUnknown { reason: None }, "local API reply")
@@ -1219,6 +1223,8 @@ async fn local_post_within(
     })
     .await
     .map_err(|_| Error::refused(Outcome::TimedOut, "local API deadline"))?
+    })
+    .await
 }
 
 /// Read a bounded body straight into one zeroizing allocation of the announced length (or of the
@@ -1731,7 +1737,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 Some(_) = doors.join_next(), if !doors.is_empty() => {},
                 Some(door) = async { match &mut self.doors { Some(doors) => doors.recv().await, None => None } } => {
-                    doors.spawn(serve_door(door, self.shared.clone()));
+                    doors.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,serve_door(door, self.shared.clone())));
                 },
                 accepted = self.local.accept(), if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
@@ -1739,7 +1745,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                             let mut state = Connection::new(self.shared.clone(), None);
                             state.administrator = peer.uid == rtk_ipc::ADMINISTRATORS
                                 && self.shared.uid != rtk_ipc::ADMINISTRATORS;
-                            tasks.spawn(connection(socket, state));
+                            tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, state)));
                         }
                         Err(rtk_ipc::IpcError::PeerUidMismatch { .. } | rtk_ipc::IpcError::PeerCredentials(_)) => {},
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -1747,7 +1753,7 @@ impl<E: ApiExecutor> LocalApi<E> {
                 },
                 accepted = async { match &self.loopback { Some((listener, guard)) => listener.accept().await.map(|(socket, _)| (socket, guard.clone())), None => std::future::pending().await } }, if tasks.len() < MAX_CONNECTIONS => {
                     match accepted {
-                        Ok((socket, guard)) => { tasks.spawn(connection(socket, Connection::new(self.shared.clone(), Some(guard)))); },
+                        Ok((socket, guard)) => { tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, Connection::new(self.shared.clone(), Some(guard))))); },
                         Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
                 }
@@ -1798,7 +1804,7 @@ async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
                 Ok((socket, peer)) if door_peer(namespace_init, peer, address) == Some(rtk_ipc::current_user_id()) => {
                     let mut state = Connection::new(shared.clone(), None);
                     state.door = Some(live.clone());
-                    tasks.spawn(connection(socket, state));
+                    tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, state)));
                 }
                 Ok(_) => {}
                 Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
@@ -2250,7 +2256,7 @@ pub(crate) fn reported_with_retry(
     });
     if let Err(error) = validate(operation, &value) {
         // The caller must learn of the refusal, and whoever reads the log of which one it was.
-        tracing::error!(target: "rtk_service", ?operation, %outcome, ?reason, "a refusal outside its operation's contract");
+        rtk_env::log::failure(rtk_env::log::Step::Api, &outcome);
         return Err(error);
     }
     Ok(value)
@@ -2314,6 +2320,7 @@ async fn execute<E: ApiExecutor>(
         OperationId::Enroll => ENROLL_DEADLINE,
         _ => REQUEST_DEADLINE,
     };
+    let span = rtk_env::log::Span::begin(rtk_env::log::Step::Api, Some(deadline));
     let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
@@ -2337,6 +2344,13 @@ async fn execute<E: ApiExecutor>(
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;
+    let outcome = value["reply"]["outcome"]
+        .as_str()
+        .and_then(|v| v.parse::<Outcome>().ok());
+    if let Some(outcome) = &outcome {
+        rtk_env::log::refusal(rtk_env::log::Step::Policy, outcome);
+    }
+    span.finish(outcome.as_ref());
     Ok(value)
 }
 /// The delegate a request names, if it came the way that delegate's requests come. No page in a
@@ -2356,6 +2370,42 @@ fn delegate<E: ApiExecutor>(state: &Connection<E>, headers: &HeaderMap) -> Optio
 async fn operation<E: ApiExecutor>(
     State(state): State<Connection<E>>,
     Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    use rtk_env::log::{self, Context, Step, Story};
+    let story = request
+        .headers()
+        .get(rtk_api::LOCAL_STORY)
+        .and_then(|v| v.to_str().ok())
+        .and_then(Story::local);
+    let context = Context::incoming(story);
+    let context = match rtk_api::operation(&name) {
+        Ok(spec) => rtk_api::operation_context(spec.id, context),
+        Err(_) => context,
+    };
+    context
+        .scope(async {
+            let response = serve_operation(state, name, request).await;
+            let status = response.status();
+            if !status.is_success() {
+                let (step, outcome) = match status {
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                        (Step::Authentication, Outcome::PolicyDenied)
+                    }
+                    StatusCode::REQUEST_TIMEOUT => (Step::Deadline, Outcome::TimedOut),
+                    StatusCode::INTERNAL_SERVER_ERROR => (Step::Api, Outcome::Failed),
+                    _ => (Step::Api, Outcome::Malformed),
+                };
+                log::refusal(step, &outcome);
+            }
+            response
+        })
+        .await
+}
+
+async fn serve_operation<E: ApiExecutor>(
+    state: Connection<E>,
+    name: String,
     request: Request,
 ) -> Response {
     let invocation = match mcp::Invocation::take(&state, request.headers()).await {
@@ -2454,6 +2504,7 @@ async fn operation<E: ApiExecutor>(
     if !watch {
         return json_response(value);
     }
+    let context = rtk_env::log::Context::current();
     let events = stream::unfold(
         (state, changes, Some(value), bytes, asking, false),
         move |(state, mut changes, initial, arguments, asking, ended)| async move {
@@ -2490,7 +2541,7 @@ async fn operation<E: ApiExecutor>(
                             tokio::select! {
                                 _ = state.shared.shutdown.cancelled() => Ok(None),
                                 _ = &mut expiry => Ok(None),
-                                result = execute(&state, &asking, request) => result.map(|value| active().then_some(value)),
+                                result = context.scope(execute(&state, &asking, request)) => result.map(|value| active().then_some(value)),
                             }
                         } else {
                             Err(Error::malformed("SSE request contract"))

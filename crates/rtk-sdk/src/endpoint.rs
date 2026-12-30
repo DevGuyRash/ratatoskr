@@ -1271,6 +1271,7 @@ impl Inner {
             startup_change.set(ctx.startup_change.get());
             value
         });
+        let result = rtk_env::log::transaction(result);
         let committed = result.is_ok()
             || matches!(
                 &result,

@@ -734,23 +734,25 @@ impl Sessions {
             let device = session.caller.device;
             let principal = session.caller.principal;
             let id = session.id;
-            shared.tracker.spawn(async move {
-                // Shutdown joins cleanup rather than canceling it. A stalled primary still
-                // has a bounded deadline, after which the short ownership lease expires.
-                let deadline = std::time::Duration::from_millis(
-                    shared_task.limits.handshake_timeout_ms.min(5_000),
-                );
-                if !matches!(
-                    tokio::time::timeout(
-                        deadline,
-                        crate::device_sessions::release(&shared_task, principal, device, id)
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    tracing::warn!("device ownership expires after unsuccessful release");
-                }
-            });
+            shared
+                .tracker
+                .spawn(rtk_env::log::task(rtk_env::log::Step::Worker, async move {
+                    // Shutdown joins cleanup rather than canceling it. A stalled primary still
+                    // has a bounded deadline, after which the short ownership lease expires.
+                    let deadline = std::time::Duration::from_millis(
+                        shared_task.limits.handshake_timeout_ms.min(5_000),
+                    );
+                    if !matches!(
+                        tokio::time::timeout(
+                            deadline,
+                            crate::device_sessions::release(&shared_task, principal, device, id)
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        tracing::warn!("device ownership expires after unsuccessful release");
+                    }
+                }));
         }
         shared.hub.unregister(session.caller.address(), session.id);
         if session.origin.is_none()
@@ -1881,16 +1883,18 @@ impl Outbox {
             });
             let owner = shared.clone();
             let notify = changed.clone();
-            shared.tracker.spawn(async move {
-                tokio::select! {
-                    () = tx.closed() => {}
-                    () = owner.cancel.cancelled() => {}
-                    result = Self::decide(&owner, space, seqs, recipient, &burns) => {
-                        let _ = tx.send(result);
-                        notify.send_replace(());
+            shared
+                .tracker
+                .spawn(rtk_env::log::task(rtk_env::log::Step::Worker, async move {
+                    tokio::select! {
+                        () = tx.closed() => {}
+                        () = owner.cancel.cancelled() => {}
+                        result = Self::decide(&owner, space, seqs, recipient, &burns) => {
+                            let _ = tx.send(result);
+                            notify.send_replace(());
+                        }
                     }
-                }
-            });
+                }));
         }
         Ok(Vec::new())
     }
@@ -2082,7 +2086,7 @@ impl Outbox {
             self.reading.push((space, rx));
             let owner = shared.clone();
             let notify = changed.clone();
-            shared.tracker.spawn(async move {
+            shared.tracker.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,async move {
                 // The session owns the receiver. Drop the read on disconnect
                 // or broker shutdown, without retaining the session itself.
                 tokio::select! {
@@ -2093,7 +2097,7 @@ impl Outbox {
                         notify.send_replace(());
                     }
                 }
-            });
+            }));
         }
     }
 
@@ -2353,6 +2357,10 @@ where
     // Session validation is independent of the identifier.
     let query = only_asks(frame.cap.as_str(), &frame.op);
     let hard_limit = tokio::time::Instant::now() + crate::federation::ANSWER_WAIT + PEER_FLOOR;
+    let span = rtk_env::log::Span::begin(
+        rtk_env::log::Step::Broker,
+        query.then_some(crate::federation::ANSWER_WAIT + PEER_FLOOR),
+    );
     let current = session.current(shared, read);
     let current = if query {
         tokio::time::timeout_at(hard_limit, current)
@@ -2452,6 +2460,11 @@ where
             }
         }
     };
+    let outcome = result.as_ref().err().map(rtk_types::HasOutcome::outcome);
+    if let Some(outcome) = &outcome {
+        rtk_env::log::refusal(rtk_env::log::Step::Broker, outcome);
+    }
+    span.finish(outcome.as_ref());
     if sequenced
         && let Err(BrokerError::Refused(outcome)) = &result
         && session.closer.reason().as_ref() == Some(outcome)

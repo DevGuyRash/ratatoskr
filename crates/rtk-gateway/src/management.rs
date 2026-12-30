@@ -51,7 +51,7 @@ impl Parent {
         let output = tokio::net::unix::pipe::OpenOptions::new()
             .open_sender("/dev/stdout")
             .map_err(|_| Error::from(Outcome::TargetUnavailable))?;
-        let bytes = ipc::read_frame(&mut input, LIMIT)
+        let (_, bytes) = ipc::read_call(&mut input, LIMIT)
             .await
             .map_err(|e| Error::from(e.outcome()))?;
         let Request::GatewayStart(start) =
@@ -86,7 +86,7 @@ impl Parent {
 
     pub async fn serve(&mut self, gateway: &Arc<Gateway>, config: &GatewayConfig) -> Result<()> {
         loop {
-            let bytes = match ipc::read_frame(&mut self.input, LIMIT).await {
+            let (diagnostics, bytes) = match ipc::read_call(&mut self.input, LIMIT).await {
                 Ok(bytes) => bytes,
                 Err(ipc::IpcError::UnexpectedEof) => return Ok(()),
                 Err(error) => return Err(Error::from(error.outcome())),
@@ -99,7 +99,16 @@ impl Parent {
                     self.stopped = true;
                     return Ok(());
                 }
-                request => manage(gateway, config, request).await,
+                request => {
+                    diagnostics
+                        .operation(operation as usize)
+                        .scope(rtk_sdk::services::env::log::observe(
+                            rtk_sdk::services::env::log::Step::Gateway,
+                            None,
+                            manage(gateway, config, request),
+                        ))
+                        .await
+                }
             };
             self.send(operation, result).await?;
         }

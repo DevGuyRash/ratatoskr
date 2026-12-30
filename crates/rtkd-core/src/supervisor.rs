@@ -343,6 +343,7 @@ mod local {
 
     type Reply = oneshot::Sender<Result<Zeroizing<Vec<u8>>>>;
     struct Call {
+        context: rtk_env::log::Context,
         payload: Zeroizing<Vec<u8>>,
         reply: Reply,
         _permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -493,57 +494,65 @@ mod local {
             payload: Zeroizing<Vec<u8>>,
             end: bool,
         ) -> Result<Zeroizing<Vec<u8>>> {
-            self.check()?;
-            if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
-                return Err(Error::malformed("role frame size"));
-            }
-            let (reply, received) = oneshot::channel();
-            let full = || Error::refused(Outcome::Overloaded, "role request queue");
-            // One running and one waiting per destination, including the
-            // input channel and replies that still have to be drained.
-            let permit = if let Some(key) = destination {
-                let mut keys = self
-                    .destinations
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                keys.retain(|_, weak| weak.strong_count() != 0);
-                let limit = keys.entry(key).or_default();
-                let slots = limit.upgrade().unwrap_or_else(|| {
-                    let slots = Arc::new(tokio::sync::Semaphore::new(2));
-                    *limit = Arc::downgrade(&slots);
-                    slots
-                });
-                Some(slots.try_acquire_owned().map_err(|_| full())?)
-            } else {
-                None
-            };
-            let call = Call {
-                payload,
-                reply,
-                _permit: permit,
-            };
-            if end {
-                self.ends.try_send(([0; 32], call)).map_err(|_| full())?;
-            } else if let Some(key) = destination {
-                self.platforms.try_send((key, call)).map_err(|_| full())?;
-            } else {
-                self.calls.try_send(call).map_err(|_| full())?;
-            }
-            let result = if self.role == ProcessRole::Custodian {
-                tokio::time::timeout(self.deadline, received)
-                    .await
-                    .map_err(|_| {
-                        Error::refused(Outcome::OutcomeUnknown { reason: None }, "role deadline")
-                    })?
-            } else {
-                received.await
-            };
-            result.map_err(|_| {
-                Error::refused(
-                    Outcome::OutcomeUnknown { reason: None },
-                    "role disconnected",
-                )
-            })?
+            let limit = (self.role == ProcessRole::Custodian).then_some(self.deadline);
+            rtk_env::log::observe(rtk_env::log::Step::Ipc, limit, async {
+                self.check()?;
+                if payload.len() > rtk_ipc::MAX_FRAME_SIZE {
+                    return Err(Error::malformed("role frame size"));
+                }
+                let (reply, received) = oneshot::channel();
+                let full = || Error::refused(Outcome::Overloaded, "role request queue");
+                // One running and one waiting per destination, including the
+                // input channel and replies that still have to be drained.
+                let permit = if let Some(key) = destination {
+                    let mut keys = self
+                        .destinations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    keys.retain(|_, weak| weak.strong_count() != 0);
+                    let limit = keys.entry(key).or_default();
+                    let slots = limit.upgrade().unwrap_or_else(|| {
+                        let slots = Arc::new(tokio::sync::Semaphore::new(2));
+                        *limit = Arc::downgrade(&slots);
+                        slots
+                    });
+                    Some(slots.try_acquire_owned().map_err(|_| full())?)
+                } else {
+                    None
+                };
+                let call = Call {
+                    context: rtk_env::log::Context::current(),
+                    payload,
+                    reply,
+                    _permit: permit,
+                };
+                if end {
+                    self.ends.try_send(([0; 32], call)).map_err(|_| full())?;
+                } else if let Some(key) = destination {
+                    self.platforms.try_send((key, call)).map_err(|_| full())?;
+                } else {
+                    self.calls.try_send(call).map_err(|_| full())?;
+                }
+                let result = if self.role == ProcessRole::Custodian {
+                    tokio::time::timeout(self.deadline, received)
+                        .await
+                        .map_err(|_| {
+                            Error::refused(
+                                Outcome::OutcomeUnknown { reason: None },
+                                "role deadline",
+                            )
+                        })?
+                } else {
+                    received.await
+                };
+                result.map_err(|_| {
+                    Error::refused(
+                        Outcome::OutcomeUnknown { reason: None },
+                        "role disconnected",
+                    )
+                })?
+            })
+            .await
         }
     }
     pub struct Supervisor {
@@ -651,22 +660,25 @@ mod local {
                         },
                     ),
                 );
-                tasks.spawn(role_loop(
-                    plan.executable.clone(),
-                    spec.role,
-                    !spec.required && spec.role == ProcessRole::Custodian,
-                    restart.clone(),
-                    clock.clone(),
-                    cancel.child_token(),
-                    publish,
-                    guard,
-                    receiver,
-                    platform_rx,
-                    end_rx,
-                    bridge,
-                    state_directory.clone(),
-                    desired,
-                    authority,
+                tasks.spawn(rtk_env::log::task(
+                    rtk_env::log::Step::Supervisor,
+                    role_loop(
+                        plan.executable.clone(),
+                        spec.role,
+                        !spec.required && spec.role == ProcessRole::Custodian,
+                        restart.clone(),
+                        clock.clone(),
+                        cancel.child_token(),
+                        publish,
+                        guard,
+                        receiver,
+                        platform_rx,
+                        end_rx,
+                        bridge,
+                        state_directory.clone(),
+                        desired,
+                        authority,
+                    ),
                 ));
             }
             Ok(Self {
@@ -792,6 +804,7 @@ mod local {
             .args(role.argv())
             .env_clear()
             .envs(crate::process::child_environment())
+            .envs(rtk_env::log::child_env())
             // What stops or fails this daemon at a chosen step does so in its roles as well.
             .envs(std::env::var_os(FAILPOINTS).map(|spec| (FAILPOINTS, spec)))
             .stdin(Stdio::piped())
@@ -929,11 +942,16 @@ mod local {
     async fn exchange(
         stream: &mut AuthenticatedStream,
         payload: &[u8],
+        scoped: bool,
         reply: &mut Option<Reply>,
         deadline: Duration,
     ) -> Result<()> {
         let io = async {
-            stream.send(payload).await?;
+            if scoped {
+                stream.send_call(payload).await?;
+            } else {
+                stream.send(payload).await?;
+            }
             stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await
         };
         tokio::pin!(io);
@@ -979,8 +997,16 @@ mod local {
                 busy.insert(key);
                 running.push(async move {
                     let _permit = call._permit;
-                    let result =
-                        exchange(&mut stream, &call.payload, &mut Some(call.reply), deadline).await;
+                    let result = call
+                        .context
+                        .scope(exchange(
+                            &mut stream,
+                            &call.payload,
+                            true,
+                            &mut Some(call.reply),
+                            deadline,
+                        ))
+                        .await;
                     (key, stream, result)
                 });
             }
@@ -1042,7 +1068,10 @@ mod local {
                 Ok(session) => (Some(session), Outcome::TargetUnavailable),
                 Err(error) => {
                     if !cancel.is_cancelled() {
-                        tracing::warn!(target: "rtk_service", role = %role.name(), %error, "a process of the daemon did not start");
+                        rtk_env::log::failure(
+                            rtk_env::log::Step::Supervisor,
+                            &rtk_types::HasOutcome::outcome(&error),
+                        );
                     }
                     (None, rtk_types::HasOutcome::outcome(&error))
                 }
@@ -1090,13 +1119,15 @@ mod local {
                     let application = async {
                         while let Some(call) = calls.recv().await {
                             active = Some(call.reply);
-                            exchange(
-                                &mut session.application,
-                                &call.payload,
-                                &mut active,
-                                restart.call_timeout,
-                            )
-                            .await?;
+                            call.context
+                                .scope(exchange(
+                                    &mut session.application,
+                                    &call.payload,
+                                    role == ProcessRole::Custodian,
+                                    &mut active,
+                                    restart.call_timeout,
+                                ))
+                                .await?;
                         }
                         Ok(())
                     };
@@ -1169,6 +1200,11 @@ mod local {
             }
             let delay = restart.delay(attempt);
             attempt = attempt.saturating_add(1);
+            rtk_env::log::retry(
+                rtk_env::log::Step::Supervisor,
+                u64::from(attempt),
+                &last_outcome,
+            );
             generation = generation.saturating_add(1);
             tokio::select! {biased;_=cancel.cancelled()=>break,_=tokio::time::sleep(delay)=>{}}
         }

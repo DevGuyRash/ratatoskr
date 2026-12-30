@@ -83,6 +83,23 @@ pub enum Step {
     Bridge,
     CellPrepare,
     CellStart,
+    CellReady,
+    CellConfinement,
+    Dns,
+    Connect,
+    Tls,
+    Address,
+    Port,
+    Origin,
+    Session,
+    Admission,
+    Readmission,
+    Introductions,
+    Archives,
+    Reminders,
+    Reception,
+    Maintenance,
+    Listener,
     Outbox,
     Delivery,
     Attempt,
@@ -198,6 +215,24 @@ impl Context {
             None
         } else {
             self.story.or_else(|| LOG.get().map(|l| l.root))
+        }
+    }
+    /// Only the launcher may use this, strictly before the first secret-dependent step.
+    pub fn cell_preparation() -> Self {
+        Self {
+            quiet: false,
+            ..Self::current()
+        }
+    }
+    pub fn for_request(request: RequestId) -> Self {
+        Self::incoming(Some(Story(u128::from_be_bytes(*request.as_bytes()))))
+    }
+    pub fn client() -> Self {
+        let current = Self::current();
+        if current.story.is_none() && LOG.get().is_some_and(|l| l.program != Program::Cli) {
+            Self::incoming(None)
+        } else {
+            current
         }
     }
     pub fn incoming(story: Option<Story>) -> Self {
@@ -416,6 +451,23 @@ impl Drop for Span {
             );
         }
     }
+}
+
+pub async fn observe<T, E: HasOutcome>(
+    step: Step,
+    limit: Option<Duration>,
+    f: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    Span::begin(step, limit).result(f.await)
+}
+
+/// Preserve the typed result at a transaction boundary, including rollback.
+#[track_caller]
+pub fn transaction<T, E: HasOutcome>(result: Result<T, E>) -> Result<T, E> {
+    if let Err(error) = &result {
+        failure(Step::Transaction, &error.outcome());
+    }
+    result
 }
 
 pub fn task<F: Future>(step: Step, f: F) -> impl Future<Output = F::Output> {
