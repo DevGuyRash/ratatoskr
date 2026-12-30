@@ -565,12 +565,9 @@ impl BrokerClient {
             .endpoint
             .run(|ctx| crate::sequencer::partners(ctx))
             .await?;
-        let followed = futures::future::join_all(
-            partners
-                .into_iter()
-                .map(|partner| async move { (partner, self.follow(partner).await) }),
-        );
-        for (partner, done) in followed.await {
+        let followed =
+            futures::future::join_all(partners.into_iter().map(|partner| self.follow(partner)));
+        for done in followed.await {
             match done {
                 Ok(()) => {}
                 Err(error) if receive::item_error(&error) => {

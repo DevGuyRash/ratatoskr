@@ -1202,8 +1202,12 @@ impl EffectRunner {
         // Retention has its own explicit/daemon owner. Cleanup failure after an acknowledged
         // external call must not replace that effect's durable outcome with an unrelated error.
         rtk_env::log::link(Some(request), None, None);
+        // Erase the adapter future here so the gateway's HTTP task need not recursively
+        // prove Send through both the server and outgoing client stacks.
+        let execution: futures::future::BoxFuture<'_, Result<EffectOutcome>> =
+            Box::pin(self.execute(client, space, request, system));
         rtk_env::log::Context::for_request(request)
-            .scope(Box::pin(self.execute(client, space, request, system)))
+            .scope(execution)
             .await
     }
 
