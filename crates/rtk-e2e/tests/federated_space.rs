@@ -2999,3 +2999,85 @@ async fn a_partners_forked_log_shuts_nobody_out_of_their_own_server() {
     );
     world.close([alice, bob]).await;
 }
+
+/// §5.1, §18.1. A partner's disconnected device has no proxied session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_carries_a_partners_offline_text_to_its_sequencer() {
+    let world = World::peered().await;
+    let (alice, bob, space) = together(&world, true).await;
+    bob.client.follow_partners().await.unwrap();
+    bob.client.stop().await.unwrap();
+    let endpoint = &bob.member.endpoint;
+    let info = endpoint.space_info(space).await.unwrap();
+    let text = "carried across organizations";
+    endpoint
+        .send_text(space, info.main_thread, text.into())
+        .await
+        .unwrap();
+    carry_twice(&alice, &bob, space, info.cursor).await;
+    has(&alice, space, &[text]).await;
+
+    // The roster at A still lists the device. B removes it from its own log
+    // after the second file was sealed. Neither the file nor A can admit it.
+    endpoint
+        .send_text(space, info.main_thread, "left before removal".into())
+        .await
+        .unwrap();
+    let file = endpoint
+        .export_bundle(
+            space,
+            info.cursor,
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let identity = endpoint.identity().await.unwrap();
+    world
+        .bobs()
+        .running
+        .kt_append(
+            rtk_kt::LookupIdentifier::Principal(bob.member.principal),
+            rtk_kt::KtEntry {
+                principal: bob.member.principal,
+                devices: Vec::new(),
+                custodian_keys: Vec::new(),
+                controller_set: identity.credential.statement.controller_set.clone(),
+                credentials: vec![identity.credential.statement],
+                attributes: Vec::new(),
+            },
+        )
+        .await;
+    let report = alice.client.import_bundle(file).await.unwrap();
+    assert_eq!(
+        report.items.last().unwrap().outcome,
+        Some(Outcome::NotAdmitted),
+        "{report:?}"
+    );
+    world.close([alice, bob]).await;
+}
+
+async fn carry_twice(courier: &Seat, sender: &Seat, space: SpaceId, after: rtk_types::Seq) {
+    let files = sender
+        .member
+        .endpoint
+        .export_bundle(
+            space,
+            after,
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+        )
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    for _ in 0..2 {
+        let report = courier
+            .client
+            .import_bundle(files[0].clone())
+            .await
+            .unwrap();
+        assert_eq!(report.items.len(), 1, "{report:?}");
+        assert_eq!(report.items[0].outcome, None, "{report:?}");
+    }
+}

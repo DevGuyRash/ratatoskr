@@ -640,3 +640,5 @@ If import reports `epoch-stale`, reconnect the original sending device. Its outb
 For conditional register writes, the sequencer’s order decides which write wins. A courier can successfully deliver both files. On reconnect, the losing writer sees `cas-conflict` and should read the current value before deciding whether to write again.
 
 A file does not extend a request’s deadline. `timed-out (state unknown)` means the requester lacks a definite result. Check what happened before repeating work that could have an external effect.
+
+When the sender belongs to a partner organization, the sequencer asks the sender’s home server whether the device is still admitted. If the home server is unreachable, keep the file and retry import when the servers can communicate.

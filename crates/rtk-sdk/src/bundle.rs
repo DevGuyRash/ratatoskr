@@ -168,7 +168,12 @@ pub(crate) fn zero_head() -> FeedHead {
 /// hash. A space's own journal is the same for all of its members, and holds every burn and every
 /// revocation that this feed brings about the space.
 fn high_water(ctx: &Ctx<'_>, space: SpaceId) -> Result<HighWaterMarks> {
-    let marks = facts::marks_in(ctx, space)?;
+    // Compare the same log at both ends. Two home logs of equal size
+    // routinely have different roots, which would look like a fork.
+    let marks = match crate::sequencer::partner(ctx.tx, space)? {
+        Some(partner) => facts::partner_marks(ctx.tx, &partner)?,
+        None => facts::stored_marks(ctx.tx)?,
+    };
     let read = crate::secret_gate::space_feed_head(ctx, space)?;
     let record = space::find(ctx.tx, space)?;
     Ok(HighWaterMarks {
