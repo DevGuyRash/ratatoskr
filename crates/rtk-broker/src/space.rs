@@ -107,9 +107,11 @@ pub(crate) enum Command {
         approvals: Option<BTreeSet<rtk_proto::ApprovalDigest>>,
         reply: oneshot::Sender<BrokerResult<crate::wire::BudgetSettled>>,
     },
-    /// A session owns this request even while it waits in the actor mailbox.
+    /// Fence queued commands without keeping an ended session's admission
+    /// permit and outbox alive while an earlier command waits.
     Session {
-        session: Arc<crate::session::Session>,
+        closer: Arc<crate::hub::Closer>,
+        expires: Timestamp,
         command: Box<Command>,
     },
     Deliver {
@@ -731,14 +733,18 @@ async fn run<P, J>(
             continue;
         }
         match command {
-            Command::Session { session, command } => {
-                if let Some(reason) = session.ended(shared.now()) {
+            Command::Session {
+                closer,
+                expires,
+                command,
+            } => {
+                if let Some(reason) = crate::session::ended(&closer, expires, shared.now()) {
                     refuse(*command, BrokerError::refused(reason));
                     continue;
                 }
                 // The actor owns admitted work through durable commit, fan-out and wakes.
                 // A caller disappearing may discard its response, never the operation.
-                actor.command_session = Some((session.closer.clone(), session.expires));
+                actor.command_session = Some((closer, expires));
                 actor.handle(*command).await;
                 actor.command_session = None;
             }
@@ -2231,6 +2237,7 @@ where
             } => {
                 let result = self.receipts(caller, receipts).await;
                 let result = self.fenced(result).await;
+                rtk_env::failpoints::rendezvous("broker.before_receipt_reply").await;
                 let _ = reply.send(result);
             }
             Command::Denied {

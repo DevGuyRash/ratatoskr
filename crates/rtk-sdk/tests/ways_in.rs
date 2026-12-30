@@ -960,3 +960,90 @@ async fn removing_a_holder_suspends_intake_before_any_maintenance() {
     client.stop().await.ok();
     asking.close().await;
 }
+
+/// Two administrators can both queue a revision against the same generation.
+/// The sequencer orders their sealed controls. Each member compares the base
+/// again before installing the whole signed policy. A stale control consumes
+/// its log position but fails its author's outbox entry, so the author cannot
+/// mistake transport acceptance for a successful change or publish a mixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_policy_edit_cannot_overwrite_or_mix_with_a_concurrent_revision() {
+    let world = world().await;
+    let space = bare_space(&world).await;
+    let alice = &world.alice.endpoint;
+    let (bob, client) = second_member(&world, space, 9831).await;
+    common::confirm_growth(&world.alice, space).await;
+    give_role(&world, space, &bob, &["space:admin"]).await;
+    eventually(&bob.endpoint, || async {
+        let held = rights_of(&bob.endpoint, space, bob.principal).await.rights;
+        held.unwrap().contains(&Right::new("space:admin").unwrap())
+    })
+    .await;
+    let base = alice.space_info(space).await.unwrap().policy_generation;
+    assert_eq!(
+        bob.endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation,
+        base
+    );
+    let revision = |description: &str, operation: &str| PolicyChange {
+        card: Some(rtk_sdk::CardEdit {
+            description: Some(description.into()),
+            accepted_operations: Some(vec![operation.into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Pin the order without sleeps. Bob has signed his change, but his
+    // transport cannot take it until the other revision is published.
+    client.close().await;
+    let (stale, _) = bob
+        .endpoint
+        .change_space_policy(space, base, revision("draft", "edit"))
+        .await
+        .unwrap();
+    let (winner, generation) = alice
+        .change_space_policy(space, base, revision("published", "read"))
+        .await
+        .unwrap();
+    world.client.wait_accepted(winner, WAIT).await.unwrap();
+    alice
+        .publish_managed_policy(&world.client, space)
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .change_space_policy(space, base, revision("old", "write"))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+
+    let client = connect(&world, &bob);
+    client.connected(WAIT).await.unwrap();
+    assert_eq!(
+        client
+            .wait_accepted(stale, WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
+    // Both have crossed the losing entry before inspecting either policy.
+    let after = bob.endpoint.space_info(space).await.unwrap().cursor;
+    eventually(alice, || async {
+        alice.space_info(space).await.unwrap().cursor >= after
+    })
+    .await;
+    for member in [alice, &bob.endpoint] {
+        let policy = member.managed_policy(space).await.unwrap();
+        assert_eq!(policy.generation, generation);
+        assert_eq!(policy.card.description, "published");
+        assert_eq!(policy.card.accepted_operations, ["read"]);
+    }
+    client.close().await;
+    shutdown(world).await;
+}

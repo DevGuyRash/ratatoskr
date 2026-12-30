@@ -2758,9 +2758,17 @@ async fn resume<T: FrameTransport>(
     let cursor = |(cursor, _, _)| cursor;
     let alone = alone.into_iter().map(cursor);
     let together: Vec<_> = together.into_iter().map(cursor).collect();
-    let together = (first || !together.is_empty()).then_some(together);
+    let empty = (first && together.is_empty()).then(Vec::new);
+    let groups = together
+        .chunks(SessionResume::MAX_CURSORS)
+        .map(<[Cursor]>::to_vec)
+        .chain(empty)
+        .chain(alone.map(|cursor| vec![cursor]));
     let mut frames = Vec::new();
-    for cursors in together.into_iter().chain(alone.map(|cursor| vec![cursor])) {
+    for cursors in groups {
+        if frames.len() == SEND_WINDOW {
+            session.send(std::mem::take(&mut frames)).await?;
+        }
         let corr = session.corr();
         let spaces = cursors.iter().map(|cursor| cursor.space).collect();
         inflight.resumes.insert(corr, spaces, endpoint.now());

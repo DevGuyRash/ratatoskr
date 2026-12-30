@@ -2415,6 +2415,9 @@ async fn execute<E: ApiExecutor>(
     let deadline = match id {
         rtk_api::OperationId::Up => crate::supervisor::START_PATIENCE,
         OperationId::Enroll => ENROLL_DEADLINE,
+        OperationId::CallStart if rtk_env::failpoint!("calls.short_request").is_err() => {
+            Duration::from_secs(3)
+        }
         _ => secret_deadline(id).unwrap_or(REQUEST_DEADLINE),
     };
     let span = rtk_env::log::Span::begin(rtk_env::log::Step::Api, Some(deadline));
@@ -2432,6 +2435,10 @@ async fn execute<E: ApiExecutor>(
             None,
             Some(crate::ops::link::PASTE_TIMEOUT),
         )?,
+        // Dropping the worker's caller does not prove the start never left.
+        Err(_) if id == OperationId::CallStart => {
+            reported(id, Outcome::OutcomeUnknown { reason: None }, None, None)?
+        }
         Err(_) => reported(id, Outcome::TimedOut, None, None)?,
     };
     validate(id, &value)?;

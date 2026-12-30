@@ -600,6 +600,7 @@ impl Endpoint {
         // view. Restored snapshots already discarded uncertain views at rejoin.
         let resume = self.startup_state() == StartupState::Synchronizing;
         self.run_changed(move |ctx| {
+            crate::outbox::recover_starts(ctx)?;
             crate::handling::recover(ctx)?;
             if resume {
                 crate::dispatch::recover_claims(ctx)?;

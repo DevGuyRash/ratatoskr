@@ -82,6 +82,14 @@ pub struct StandingReads {
 }
 
 #[derive(Clone)]
+struct PageDelay {
+    from: Seq,
+    max: usize,
+    delay: std::time::Duration,
+    places: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Clone)]
 pub struct Counting<S> {
     inner: S,
     independent: bool,
@@ -107,6 +115,7 @@ pub struct Counting<S> {
     generation_stall: Arc<Mutex<Option<ScopeStall>>>,
     page_stall: Arc<Mutex<Option<PageStall>>>,
     register_stall: Arc<Mutex<Vec<RegisterStall>>>,
+    page_delays: Arc<Mutex<std::collections::BTreeMap<SpaceId, PageDelay>>>,
     apply_stall: Arc<Mutex<Option<ApplyStall>>>,
     begin_stall: Arc<Mutex<Option<ScopeStall>>>,
     slow_keys: Arc<Mutex<Vec<DedupKey>>>,
@@ -143,6 +152,7 @@ impl<S> Counting<S> {
             generation_task: Arc::default(),
             generation_stall: Arc::default(),
             page_stall: Arc::default(),
+            page_delays: Arc::default(),
             register_stall: Arc::default(),
             apply_stall: Arc::default(),
             begin_stall: Arc::default(),
@@ -304,6 +314,25 @@ impl<S> Counting<S> {
         tokio::sync::oneshot::Sender<()>,
     ) {
         hold_scope(&self.generation_stall, Scope::Space(space))
+    }
+
+    pub fn delay_pages(
+        &self,
+        space: SpaceId,
+        from: Seq,
+        max: usize,
+        delay: std::time::Duration,
+        places: Arc<tokio::sync::Semaphore>,
+    ) {
+        self.page_delays.lock().unwrap().insert(
+            space,
+            PageDelay {
+                from,
+                max,
+                delay,
+                places,
+            },
+        );
     }
 
     pub fn hold_page(
@@ -681,6 +710,17 @@ impl<S: PrimaryStore> PrimaryStore for Counting<S> {
             .lock()
             .unwrap()
             .push((Scope::Space(space), from.0));
+        let delay = self.page_delays.lock().unwrap().get(&space).cloned();
+        if let Some(delay) = delay
+            && delay.from == from
+            && delay.max == max
+        {
+            let _place = delay
+                .places
+                .try_acquire()
+                .expect("too many concurrent reads");
+            tokio::time::sleep(delay.delay).await;
+        }
         let before = self
             .page_stall
             .lock()

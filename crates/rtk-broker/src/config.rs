@@ -678,6 +678,10 @@ pub struct RateLimits {
     pub secret_revocations: Rate,
     /// Handle and KT lookups, per caller.
     pub lookups: Rate,
+    /// Refused cursor reads, shared by all devices of a principal.
+    pub refused_cursors: Rate,
+    /// Refused cursor reads on one authenticated session.
+    pub refused_cursors_per_session: Rate,
     /// Directory searches, per caller.
     pub directory_searches: Rate,
     /// Searches of transparent spaces, per member and per org.
@@ -714,6 +718,10 @@ impl Default for RateLimits {
             readmissions: Rate::new(600, 3_600_000),
             secret_revocations: Rate::new(600, 3_600_000),
             lookups: Rate::new(60, 60_000),
+            // Even on probation a full session window of concurrent
+            // successful reads can reserve its places before any finish.
+            refused_cursors: Rate::new(2048, 60_000),
+            refused_cursors_per_session: Rate::new(512, 60_000),
             directory_searches: Rate::new(60, 60_000),
             space_searches: Rate::new(600, 60_000),
             feeds: Rate::new(600, 60_000),

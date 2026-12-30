@@ -418,6 +418,9 @@ pub(crate) fn store(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<()> {
         if entry.meta.kind == Kind::Control {
             crate::consent::settled(tx, entry)?;
         }
+        if entry.meta.kind == Kind::Control {
+            tx.delete(CALL_START, &entry.id.0)?;
+        }
         crate::transmission::settled(tx, entry.id)?;
         tx.delete(kind::OUTBOX_OPEN, &key)
     }
@@ -2649,12 +2652,53 @@ fn can_unlink(ctx: &Ctx<'_>, entry: &OutboxEntry) -> Result<bool> {
     Ok(crate::transmission::can_recall(ctx, entry)? || ctx.tx.exists(STALE, &entry.id.0)?)
 }
 
+// A start belongs to the process serving its forwarder (§6.14). False
+// while it owns the start, true if it stopped with an ambiguous send.
+// Keep the release fence even in a build without media support.
+pub(crate) const CALL_START: &str = "outbox-call-start";
+
+fn orphaned(tx: &Tx<'_>, entry: &OutboxEntry) -> Result<bool> {
+    Ok(entry.meta.kind == Kind::Control && tx.get::<bool>(CALL_START, &entry.id.0)? == Some(true))
+}
+
+pub(crate) fn abandon_start(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<OutboxStatus> {
+    let entry = load(ctx.tx, id)?.ok_or(Outcome::NotFound)?;
+    if !entry.waits() {
+        return Ok(entry.status());
+    }
+    if !ctx.tx.exists(CALL_START, &id.0)? {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if withdraw(ctx, id, Outcome::TimedOut)? {
+        return Ok(OutboxStatus::Failed(Outcome::TimedOut));
+    }
+    // A copy may already be at the sequencer. Preserve its exact link for
+    // late acceptance, but never originate another copy after giving up.
+    ctx.tx.put(CALL_START, &id.0, &true)?;
+    Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
+        reason: None,
+    }))
+}
+
+pub(crate) fn recover_starts(ctx: &mut Ctx<'_>) -> Result<()> {
+    for (key, _) in ctx.tx.scan::<bool>(CALL_START, &[])? {
+        let id = OutboxId(crate::store::exact(&key, "call start")?);
+        abandon_start(ctx, id)?;
+    }
+    Ok(())
+}
+
 /// Both transports stop at a held or unlinked send. The suffix may need
 /// new chain links before a later pass can send it.
 pub(crate) fn for_release(
     ctx: &mut Ctx<'_>,
     mut entry: OutboxEntry,
 ) -> Result<Option<SendMessage>> {
+    if orphaned(ctx.tx, &entry)? {
+        // A late definitive refusal can now permit unlinking.
+        abandon_start(ctx, entry.id)?;
+        return Ok(None);
+    }
     if space::load(ctx.tx, entry.space)?.state == space::SpaceState::Removed
         || crate::transmission::settling(ctx.tx, entry.id)?
         || crate::contradiction::lost(ctx.tx, entry.space)?
@@ -3638,7 +3682,10 @@ impl Endpoint {
     pub async fn sent_ref(&self, id: OutboxId) -> Result<MessageRef> {
         self.run(move |ctx| {
             let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-            if known_removal(ctx, &entry) || burned_unanswered(ctx, &entry)? {
+            if orphaned(ctx.tx, &entry)?
+                || known_removal(ctx, &entry)
+                || burned_unanswered(ctx, &entry)?
+            {
                 return Err(Outcome::OutcomeUnknown { reason: None }.into());
             }
             match entry.state {
@@ -3701,7 +3748,7 @@ pub(crate) fn burn_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
 
 pub(crate) fn status(ctx: &Ctx<'_>, id: OutboxId) -> Result<OutboxStatus> {
     let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
-    if known_removal(ctx, &entry) || burned_unanswered(ctx, &entry)? {
+    if orphaned(ctx.tx, &entry)? || known_removal(ctx, &entry) || burned_unanswered(ctx, &entry)? {
         return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {
             reason: None,
         }));

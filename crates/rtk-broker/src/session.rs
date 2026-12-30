@@ -279,7 +279,7 @@ pub(crate) struct Session {
     checked_kt: AtomicU64,
     pub(crate) cluster_managed: bool,
     pub(crate) ownership_until: Arc<AtomicU64>,
-    /// Admission lasts for every reference to the session, including an outstanding request.
+    /// Admission lasts for the session, not the lifetime of work handed to an actor.
     _permit: tokio::sync::OwnedSemaphorePermit,
     pub(crate) id: SessionId,
     pub(crate) caller: Caller,
@@ -1361,48 +1361,55 @@ impl Session {
         }
         rtk_env::failpoint!("broker.session_standing")
             .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
-        crate::device_sessions::check(shared, self).await?;
-        if shared.appointed.is_some() {
-            crate::succession::check_removal(
-                &shared.journals,
-                self.caller.principal,
-                self.caller.device,
-            )
+        let standing = async {
+            crate::device_sessions::check(shared, self).await?;
+            if shared.appointed.is_some() {
+                crate::succession::check_removal(
+                    &shared.journals,
+                    self.caller.principal,
+                    self.caller.device,
+                )
+                .await
+                .inspect_err(|error| {
+                    if error.outcome() == Outcome::NotAdmitted {
+                        self.closer.close(Outcome::NotAdmitted);
+                    }
+                })?;
+            }
+            if shared.keys.cluster {
+                crate::kt::refresh(shared).await?;
+                let size = shared.kt.head().size;
+                if self.origin.is_none() && self.checked_kt.load(Ordering::Acquire) < size {
+                    let kt = shared.kt.clone();
+                    let certificate = self.caller.certificate.statement.clone();
+                    let removed = run_compute(shared, move || {
+                        Ok(kt
+                            .entry(certificate.principal)?
+                            .is_some_and(|entry| !entry.devices.contains(&certificate)))
+                    })
+                    .await?;
+                    if removed {
+                        self.closer.close(Outcome::NotAdmitted);
+                        return Err(BrokerError::refused(Outcome::NotAdmitted));
+                    }
+                    self.checked_kt.fetch_max(size, Ordering::Release);
+                }
+            }
+            match shared.caller_revoked(&self.caller).await {
+                Ok(true) => {
+                    self.closer.close(Outcome::PolicyDenied);
+                    Err(BrokerError::refused(Outcome::PolicyDenied))
+                }
+                Ok(false) => Ok(()),
+                Err(_) if recovery_read && shared.appointed.is_none() && !shared.keys.cluster => {
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        };
+        tokio::time::timeout(answer_wait(), standing)
             .await
-            .inspect_err(|error| {
-                if error.outcome() == Outcome::NotAdmitted {
-                    self.closer.close(Outcome::NotAdmitted);
-                }
-            })?;
-        }
-        if shared.keys.cluster {
-            crate::kt::refresh(shared).await?;
-            let size = shared.kt.head().size;
-            if self.origin.is_none() && self.checked_kt.load(Ordering::Acquire) < size {
-                let kt = shared.kt.clone();
-                let certificate = self.caller.certificate.statement.clone();
-                let removed = run_compute(shared, move || {
-                    Ok(kt
-                        .entry(certificate.principal)?
-                        .is_some_and(|entry| !entry.devices.contains(&certificate)))
-                })
-                .await?;
-                if removed {
-                    self.closer.close(Outcome::NotAdmitted);
-                    return Err(BrokerError::refused(Outcome::NotAdmitted));
-                }
-                self.checked_kt.fetch_max(size, Ordering::Release);
-            }
-        }
-        match shared.caller_revoked(&self.caller).await {
-            Ok(true) => {
-                self.closer.close(Outcome::PolicyDenied);
-                Err(BrokerError::refused(Outcome::PolicyDenied))
-            }
-            Ok(false) => Ok(()),
-            Err(_) if recovery_read && shared.appointed.is_none() && !shared.keys.cluster => Ok(()),
-            Err(error) => Err(error),
-        }
+            .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?
     }
 
     /// Why the session can no longer act, if it cannot: it was closed (ended by the client,
@@ -1479,6 +1486,8 @@ impl Session {
                 delivered: start,
                 queued: CatchUp::Live,
                 retry: None,
+                page_budget: DeliveryBudget::default(),
+                check_budget: DeliveryBudget::default(),
                 subscriber: Some(subscriber),
                 catch_up: CatchUp::Notices {
                     from: after(start),
@@ -1693,15 +1702,14 @@ struct Sub {
     // byte-limited handoffs. Remember which pass produced its frames.
     queued: CatchUp,
     retry: Option<(tokio::time::Instant, std::time::Duration)>,
+    page_budget: DeliveryBudget,
+    check_budget: DeliveryBudget,
     burns: Arc<crate::hub::Burns>,
 }
 
 impl Sub {
     fn wait(&mut self, delay_ms: u64) {
-        self.retry = Some((
-            tokio::time::Instant::now(),
-            std::time::Duration::from_millis(delay_ms).max(DELIVERY_RETRY),
-        ));
+        self.retry = Some((tokio::time::Instant::now(), delivery_interval(delay_ms)));
     }
 
     fn pending(&self) -> bool {
@@ -1720,9 +1728,37 @@ struct Ready {
     item: Option<(SpaceId, Seq, u64)>,
 }
 
-/// One blocked read leaves a second slot for other spaces. Only the
-/// outbox advances the cursor, after collecting a successful page.
+/// Only the outbox advances a cursor, after collecting a successful page.
 const PAGE_READS: usize = 2;
+
+fn delivery_interval(ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(ms).max(DELIVERY_RETRY)
+}
+
+/// Slow but healthy work must eventually get a long enough turn. Keep
+/// page and decision budgets separate so replaying a successful page
+/// cannot reset the allowance for a slow decision on its contents.
+#[derive(Default)]
+struct DeliveryBudget(std::time::Duration);
+
+impl DeliveryBudget {
+    fn yield_due(&mut self, started: tokio::time::Instant, retry_ms: u64) -> bool {
+        let cap = crate::federation::ANSWER_WAIT;
+        let allowance = self.0.max(delivery_interval(retry_ms)).min(cap);
+        if started.elapsed() < allowance {
+            return false;
+        }
+        self.0 = (allowance * 2).min(cap);
+        true
+    }
+}
+
+struct Reading {
+    space: SpaceId,
+    started: tokio::time::Instant,
+    cancel: tokio_util::sync::CancellationToken,
+    result: oneshot::Receiver<BrokerResult<Page>>,
+}
 
 struct Page {
     through: Seq,
@@ -1755,7 +1791,7 @@ pub(crate) struct Outbox {
     subscribing: BTreeMap<SpaceId, std::sync::Weak<Subscriber>>,
     checking: Vec<Checking>,
     last_page: Option<SpaceId>,
-    reading: Vec<(SpaceId, oneshot::Receiver<BrokerResult<Page>>)>,
+    reading: Vec<Reading>,
     ready: VecDeque<Ready>,
 }
 
@@ -1774,7 +1810,7 @@ impl Outbox {
     }
 
     fn in_flight(&self, space: SpaceId) -> bool {
-        self.reading.iter().any(|(id, _)| *id == space)
+        self.reading.iter().any(|read| read.space == space)
             || self.checking.iter().any(|batch| batch.space == space)
             || self
                 .ready
@@ -1929,13 +1965,16 @@ impl Outbox {
                     .collect());
             };
             if full {
-                // A silent actor may not even return a retryable error.
-                // Only yield under contention, after a full retry interval.
-                let interval = std::time::Duration::from_millis(shared.limits.retry_after_ms);
-                if self.checking[0].started.elapsed() < interval.max(DELIVERY_RETRY) {
+                // Only preempt an overdue decision under contention.
+                let Some(index) = self.checking.iter().position(|batch| {
+                    self.spaces.get_mut(&batch.space).is_some_and(|sub| {
+                        sub.check_budget
+                            .yield_due(batch.started, shared.limits.retry_after_ms)
+                    })
+                }) else {
                     break;
-                }
-                let stalled = self.checking.remove(0);
+                };
+                let stalled = self.checking.remove(index);
                 self.defer(stalled, shared.limits.retry_after_ms)?;
                 // Discarding that space's queued suffix can change indices.
                 continue;
@@ -2094,6 +2133,9 @@ impl Outbox {
                     return Err(error);
                 }
             };
+            if let Some(sub) = self.spaces.get_mut(&batch.space) {
+                sub.check_budget = DeliveryBudget::default();
+            }
             // A completed decision may wait behind another poll. Recheck
             // intervening burns, preserving the prefix on a history miss.
             let mut stale = false;
@@ -2142,7 +2184,7 @@ impl Outbox {
         J: JournalStore + Clone + 'static,
     {
         use std::ops::Bound::{Excluded, Unbounded};
-        while self.reading.len() < PAGE_READS {
+        loop {
             let start = self.last_page.map_or(Unbounded, Excluded);
             let next = self
                 .spaces
@@ -2158,6 +2200,23 @@ impl Outbox {
                 })
                 .map(|(&space, _)| space);
             let Some(space) = next else { break };
+            if self.reading.len() == PAGE_READS {
+                // Keep the slot charged until the task has dropped its
+                // read. Only request one cancellation per waiting space.
+                if !self.reading.iter().any(|read| read.cancel.is_cancelled()) {
+                    for read in &self.reading {
+                        if let Some(sub) = self.spaces.get_mut(&read.space)
+                            && sub
+                                .page_budget
+                                .yield_due(read.started, shared.limits.retry_after_ms)
+                        {
+                            read.cancel.cancel();
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
             self.last_page = Some(space);
             let Some(sub) = self.spaces.get_mut(&space) else {
                 break;
@@ -2179,20 +2238,27 @@ impl Outbox {
             let burns = sub.burns.count();
             let joins = self.joins;
             let (mut tx, rx) = oneshot::channel();
-            self.reading.push((space, rx));
+            let cancel = tokio_util::sync::CancellationToken::new();
+            self.reading.push(Reading {
+                space,
+                started: tokio::time::Instant::now(),
+                cancel: cancel.clone(),
+                result: rx,
+            });
             let owner = shared.clone();
             let notify = changed.clone();
-            shared.tracker.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,async move {
-                // The session owns the receiver. Drop the read on disconnect
-                // or broker shutdown, without retaining the session itself.
-                tokio::select! {
-                    () = tx.closed() => {}
-                    () = owner.cancel.cancelled() => {}
-                    result = Self::read_page(&owner, space, phase, from, recipient, burns, joins) => {
-                        let _ = tx.send(result);
-                        notify.send_replace(());
-                    }
-                }
+            shared.tracker.spawn(rtk_env::log::task(rtk_env::log::Step::Worker, async move {
+                // Drop the losing future before returning the slot. A page
+                // is read-only and no position has advanced on cancellation.
+                let result = tokio::select! {
+                    biased;
+                    () = tx.closed() => return,
+                    () = owner.cancel.cancelled() => return,
+                    result = Self::read_page(&owner, space, phase, from, recipient, burns, joins) => result,
+                    () = cancel.cancelled() => Err(BrokerError::refused(Outcome::TargetUnavailable)),
+                };
+                let _ = tx.send(result);
+                notify.send_replace(());
             }));
         }
     }
@@ -2296,22 +2362,18 @@ impl Outbox {
         use oneshot::error::TryRecvError;
         // Oldest completed read first, so a busy space never wins just
         // because its identifier sorts before the other subscriptions.
-        let completed = self
-            .reading
-            .iter_mut()
-            .enumerate()
-            .find_map(|(i, (_, rx))| {
-                let result = match rx.try_recv() {
-                    Ok(result) => result,
-                    Err(TryRecvError::Empty) => return None,
-                    Err(TryRecvError::Closed) => Err(BrokerError::Failed("catch-up page task")),
-                };
-                Some((i, result))
-            });
+        let completed = self.reading.iter_mut().enumerate().find_map(|(i, read)| {
+            let result = match read.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Closed) => Err(BrokerError::Failed("catch-up page task")),
+            };
+            Some((i, result))
+        });
         let Some((i, result)) = completed else {
             return Ok(());
         };
-        let (space, _) = self.reading.remove(i);
+        let space = self.reading.remove(i).space;
         let Some(sub) = self.spaces.get_mut(&space) else {
             return Ok(());
         };
@@ -2380,6 +2442,7 @@ impl Outbox {
                 };
             }
             (CatchUp::Tail, None) | (CatchUp::Live, _) => {
+                sub.page_budget = DeliveryBudget::default();
                 sub.catch_up = CatchUp::Live;
             }
         }
@@ -2425,6 +2488,7 @@ pub(crate) async fn dispatch<P, J>(
     router: &Router,
     session: &Arc<Session>,
     frame: Frame,
+    progress: Option<crate::lanes::Progress>,
 ) -> Vec<Frame>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -2495,6 +2559,7 @@ where
     };
     let mut held = Held {
         visibility: &visibility,
+        progress,
         abroad: partners
             && matches!(
                 (frame.cap.as_str(), frame.op.as_str()),
@@ -2522,6 +2587,31 @@ where
     } else {
         local_window
     };
+    let grouped = frame.is::<SessionResume>() || frame.is::<Receipts>();
+    let cursor = frame.is::<CursorRead>();
+    // Make the over-limit decision before membership, routing or storage.
+    // Successful history pages and head-only previews cost no allowance.
+    let refund = if cursor && current.is_ok() {
+        let Some(refund) = shared
+            .limiter
+            .reserve_cursor(session, &shared.rates, shared.now())
+        else {
+            let wait = shared
+                .rates
+                .refused_cursors
+                .per_ms
+                .max(shared.rates.refused_cursors_per_session.per_ms);
+            let mut answer = refusal(&BrokerError::Overloaded {
+                retry_after: DurationMs::from_millis(wait),
+            });
+            answer.corr = corr;
+            span.finish(Some(&Outcome::Overloaded));
+            return vec![answer];
+        };
+        Some(refund)
+    } else {
+        None
+    };
     let result = if let Err(error) = current {
         Err(error)
     } else if shared.journals.mode() == crate::journal::ServingMode::FailClosed && !read {
@@ -2548,6 +2638,11 @@ where
                     BrokerError::refused(Outcome::TargetUnavailable)
                 })
             }
+            () = tokio::time::sleep(answer_wait()), if !grouped => {
+                // An admitted write still belongs to its actor or journal
+                // owner. Losing its reply is not evidence of rejection.
+                Err(if query || read { BrokerError::refused(Outcome::TargetUnavailable) } else { unanswered() })
+            }
             () = session.closer.closed() => {
                 Err(interrupted(session.closer.reason().unwrap_or(Outcome::Failed)))
             }
@@ -2569,6 +2664,12 @@ where
         );
     }
     span.finish(outcome.as_ref());
+    if let Some(refund) = refund
+        && let Ok(frames) = &result
+        && frames.last().is_some_and(Frame::is::<CursorEnd>)
+    {
+        refund();
+    }
     if sequenced
         && let Err(BrokerError::Refused(outcome)) = &result
         && session.closer.reason().as_ref() == Some(outcome)
@@ -2693,12 +2794,22 @@ pub(crate) const NOT_FOUND_FLOOR: std::time::Duration = std::time::Duration::fro
 const LOOKUP_ROUND: std::time::Duration = std::time::Duration::from_millis(250);
 const PEER_FLOOR: std::time::Duration = std::time::Duration::from_millis(800);
 
-/// Spaces one resume asks for at once.
+/// Bound local waits just as we bound waits for a partner (§15.2).
+fn answer_wait() -> std::time::Duration {
+    if rtk_env::failpoint!("broker.short_answer_wait").is_err() {
+        std::time::Duration::from_secs(1)
+    } else {
+        crate::federation::ANSWER_WAIT
+    }
+}
+
+/// Spaces one resume or receipt batch asks for at once.
 const RESUMES: usize = 32;
 
 /// What the time of an answer must not tell (§13.9).
 struct Held<'a> {
     visibility: &'a Visibility,
+    progress: Option<crate::lanes::Progress>,
     local_deadline: tokio::time::Instant,
     /// The number of bounded groups the client asked for, including local spaces.
     batches: u32,
@@ -2866,9 +2977,11 @@ fn ask_session<T, B>(
 where
     B: FnOnce(oneshot::Sender<BrokerResult<T>>) -> Command,
 {
-    let session = session.clone();
+    let closer = session.closer.clone();
+    let expires = session.expires;
     ask(retry, space, move |reply| Command::Session {
-        session,
+        closer,
+        expires,
         command: Box::new(build(reply)),
     })
 }
@@ -2883,7 +2996,8 @@ async fn sequence<T>(
 ) -> BrokerResult<T> {
     let (reply, response) = oneshot::channel();
     let command = Command::Session {
-        session: session.clone(),
+        closer: session.closer.clone(),
+        expires: session.expires,
         command: Box::new(build(reply)),
     };
     space.submit(command, retry).map_err(|error| match error {
@@ -3079,7 +3193,15 @@ where
     let op = frame.op.clone();
     // A committed status change can outlive an interrupted post-commit session close. Always
     // derive restrictions again at the action boundary, including non-space services.
-    match shared.probationary(caller.org, caller.principal).await {
+    // Grouped requests have individual answer deadlines after this
+    // shared preflight, so bound the preflight itself as well.
+    match tokio::time::timeout(
+        answer_wait(),
+        shared.probationary(caller.org, caller.principal),
+    )
+    .await
+    .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?
+    {
         Ok(current) => {
             caller.probationary = current
                 || (session.origin.is_some() && session.probationary.load(Ordering::Acquire))
@@ -3459,10 +3581,11 @@ where
                 })
                 .collect();
             held.batches = taken.len().div_ceil(RESUMES).max(1) as u32;
-            let mut taken = futures::stream::iter(taken).buffered(RESUMES);
-            while let Some(result) = taken.next().await {
+            for result in space_answers(taken, unanswered).await {
                 if let Err(error) = result {
-                    group_failure(&mut refused, error, |prior| !passes(prior));
+                    group_failure(&mut refused, error, |prior| {
+                        !passes(prior) && !matches!(prior.outcome(), Outcome::OutcomeUnknown { .. })
+                    });
                 }
             }
             if let Some(error) = refused {
@@ -3523,7 +3646,7 @@ where
         }
         (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => {
             let resume: SessionResume = frame.open()?;
-            if resume.cursors.len() > 1_024 {
+            if resume.cursors.len() > SessionResume::MAX_CURSORS {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
             held.batches = resume.cursors.len().div_ceil(RESUMES).max(1) as u32;
@@ -3534,14 +3657,22 @@ where
             // Drain every subscription, even after a refusal. Successes
             // remain live and are idempotent when retried individually.
             let corr = frame.corr;
-            let resumes = resume
-                .cursors
-                .into_iter()
-                .map(|cursor| resume_space(shared, session, &caller, corr, cursor));
-            let mut resumes = futures::stream::iter(resumes.collect::<Vec<_>>()).buffered(RESUMES);
+            let progress = held.progress.as_ref();
+            let who = &caller;
+            let resumes = resume.cursors.into_iter().map(|cursor| async move {
+                let space = cursor.space;
+                resume_space(shared, session, who, corr, cursor).await?;
+                // A successful subscription is installed. Its next request
+                // may run even while siblings still await their actors.
+                if let Some(progress) = progress {
+                    let _ = progress.send((tokio::task::id(), space)).await;
+                }
+                Ok(())
+            });
             let mut failure = None;
             let mut resumed = false;
-            while let Some(result) = resumes.next().await {
+            let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+            for result in space_answers(resumes.collect(), unavailable).await {
                 match result {
                     Ok(()) => resumed = true,
                     Err(error) => {
@@ -4806,6 +4937,26 @@ where
         all_peers_answer(shared).await?;
     }
     Ok(frames)
+}
+
+// Start the clock only as a space enters the active window. Take answers
+// in completion order so one missing reply cannot pin every later slot.
+async fn space_answers<F: Future<Output = BrokerResult<()>>>(
+    requests: Vec<F>,
+    expired: fn() -> BrokerError,
+) -> Vec<BrokerResult<()>> {
+    // Keep only the verdicts in request order for the existing refusal
+    // precedence rules. No request outlives this batch.
+    let mut answers = vec![Ok(()); requests.len()];
+    let mut pending = futures::stream::iter(requests.into_iter().enumerate())
+        .map(|(index, request)| async move {
+            (index, tokio::time::timeout(answer_wait(), request).await)
+        })
+        .buffer_unordered(RESUMES);
+    while let Some((index, result)) = pending.next().await {
+        answers[index] = result.unwrap_or_else(|_| Err(expired()));
+    }
+    answers
 }
 
 /// Honor the longest partner delay (§15.2) ahead of either operation's other refusals.
