@@ -805,7 +805,7 @@ fn verdicts(origin: &str) -> UseClause {
     )
 }
 /// The whole event `id` as a daemon writes it of a message.
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 fn written(id: &str) -> Vec<u8> {
     use rtk_webhooks::event::{Content, Egress, EventId, FrozenEvent};
     FrozenEvent::egress(
@@ -833,7 +833,7 @@ fn written(id: &str) -> Vec<u8> {
     .to_vec()
 }
 /// Cancelling runs of one repository, which the forge accepts with 202 and nothing else.
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 fn cancellations(origin: &str) -> UseClause {
     let fixed = |value: &str| ParameterRule::Enumeration([value.to_owned()].into());
     let mut clause = bound(
@@ -1279,12 +1279,12 @@ async fn shared_ping() {
 /// that began is never answered as one that did not happen because the secret has ended since.
 /// SC-1 is in force only for a custodian that stands on another machine (§17.5): with the same one
 /// on the daemon's own machine, nothing is used.
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 #[test]
 fn a_caller_uses_a_bound_secret_through_the_local_api() {
     world::on_large_stack(local_use);
 }
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 async fn local_use() {
     let _serial = SERIAL.lock().await;
     let r = Running::start("", None).await;
@@ -3719,24 +3719,28 @@ async fn host_ingest() {
 /// shared through the sequencer. The value is in nothing the endpoint keeps, what is outside the
 /// policy reaches nobody, and a space that takes secrets only for X2 members refuses it, because
 /// this device declares X1 (§6.15, §12.6).
-#[cfg(all(feature = "test-support", feature = "egress-proxy"))]
+#[cfg(all(
+    feature = "test-support",
+    feature = "remote-custodian",
+    feature = "egress-proxy"
+))]
 #[test]
 fn a_caller_makes_contained_veiled_and_counted_uses_through_the_local_api() {
     world::on_large_stack(uses_of_every_form);
 }
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 #[test]
 fn secret_ends_during_delivery() {
     world::on_large_stack(|| delivery_loses_authority(true));
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 #[test]
 fn policy_tightens_during_delivery() {
     world::on_large_stack(|| delivery_loses_authority(false));
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 async fn delivery_loses_authority(end_secret: bool) {
     let _serial = SERIAL.lock().await;
     let r = Running::start("", None).await;
@@ -3809,7 +3813,7 @@ async fn delivery_loses_authority(end_secret: bool) {
 }
 
 /// One `secret.use` of the local API, under the request ID that `id` stands for.
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 async fn use_through_api(
     context: &Arc<rtkd_core::ops::DispatchContext>,
     space: SpaceId,
@@ -3838,7 +3842,11 @@ async fn use_through_api(
         .unwrap()
         .reply
 }
-#[cfg(all(feature = "test-support", feature = "egress-proxy"))]
+#[cfg(all(
+    feature = "test-support",
+    feature = "remote-custodian",
+    feature = "egress-proxy"
+))]
 fn contained(origin: &str) -> UseClause {
     UseClause {
         name: "contained-0".into(),
@@ -3851,7 +3859,11 @@ fn contained(origin: &str) -> UseClause {
         ..bound("contained", "http", origin, &[], EffectClass::E3)
     }
 }
-#[cfg(all(feature = "test-support", feature = "egress-proxy"))]
+#[cfg(all(
+    feature = "test-support",
+    feature = "remote-custodian",
+    feature = "egress-proxy"
+))]
 async fn uses_of_every_form() {
     use rtk_secrets::budget::{BudgetMode, BudgetPolicy};
     let _serial = SERIAL.lock().await;
@@ -4101,12 +4113,20 @@ async fn uses_of_every_form() {
 /// maximum against the ledger the caller names, settles on the usage the provider reported, and
 /// costs nothing where the custodian refused it. One whose answer is lost holds the maximum, and
 /// asking again never calls the provider a second time.
-#[cfg(all(feature = "test-support", feature = "adapter-llm"))]
+#[cfg(all(
+    feature = "test-support",
+    feature = "remote-custodian",
+    feature = "adapter-llm"
+))]
 #[test]
 fn a_provider_call_through_the_local_api_settles_its_reservation() {
     world::on_large_stack(provider_call);
 }
-#[cfg(all(feature = "test-support", feature = "adapter-llm"))]
+#[cfg(all(
+    feature = "test-support",
+    feature = "remote-custodian",
+    feature = "adapter-llm"
+))]
 async fn provider_call() {
     use rtk_custodian::adapter::llm::{Conversation, Message, Role};
     use rtk_delivery::{BudgetCommand, BudgetId};
@@ -4307,13 +4327,13 @@ async fn provider_call() {
     r.close().await;
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 #[test]
 fn a_signed_webhook_lost_after_the_sink_replied_is_settled_only_by_its_status() {
     world::on_large_stack(lost_sink_answers);
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "test-support", feature = "remote-custodian"))]
 async fn lost_sink_answers() {
     let _serial = SERIAL.lock().await;
     let r = Running::start_as(rtk_proto::PrincipalKind::Agent, "", None).await;
