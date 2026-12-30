@@ -426,7 +426,8 @@ fn grant(
 
 /// Rechecking a stored authorization can remove authority, but cannot open a window that
 /// its original decision never opened (§4.11, §12.9, F1). A single signature identifies the
-/// window path even in records written before its end was kept explicitly.
+/// window path even in records written before its end was kept explicitly. A decision that was
+/// taken is judged by what counted then, not by a bound the deployment stated since.
 #[allow(clippy::too_many_arguments)]
 fn check_original_decision(
     statement: &SignedControllerStatement,
@@ -1540,7 +1541,7 @@ impl Endpoint {
                                 requested_at,
                                 ctx.now.max(requested_at),
                                 requested_at,
-                                rtk_types::defaults::KT_MAX_STALENESS,
+                                ctx.bounds()?.kt_max_staleness(),
                                 ctx.inner.webauthn(),
                             )?;
                             statement.clone()

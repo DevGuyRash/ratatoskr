@@ -1399,7 +1399,11 @@ impl Round<'_> {
             &projections,
             DerivativeKind::Webhook,
             None,
-            defaults::CONSENT_FRESHNESS,
+            endpoint
+                .security_bounds()
+                .await
+                .map_err(|error| error.outcome())?
+                .consent_freshness(),
         ) {
             Ok(DerivativeExportDecision::Allowed) => Ok(()),
             Ok(_) => Err(Outcome::PolicyDenied),

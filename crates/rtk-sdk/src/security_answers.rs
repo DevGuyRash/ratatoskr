@@ -511,7 +511,7 @@ pub(crate) fn observe(
     labels: &rtk_labels::LabelInputs,
 ) -> Result<CheckedConditions> {
     use rtk_labels::labels::DisclosurePath::*;
-    use rtk_types::{Param, defaults};
+    use rtk_types::Param;
     let marks = crate::facts::marks_in(ctx, record.space)?;
     let mut facts = CheckedConditions::default();
     if let Some(holds) = ctx.v_quorum {
@@ -539,7 +539,7 @@ pub(crate) fn observe(
         }
     }
     if let Some((_, at)) = marks.burn {
-        let fresh = at.is_fresh(ctx.now, defaults::BURN_SYNC_MAX_STALENESS);
+        let fresh = at.is_fresh(ctx.now, ctx.bounds()?.burn_sync_max_staleness());
         parameters.insert(Param::BurnSyncMaxStaleness, fresh);
         if !fresh {
             conditions.insert(
@@ -551,7 +551,7 @@ pub(crate) fn observe(
     if let Some((_, at)) = marks.revocation {
         parameters.insert(
             Param::RevocationFeedFreshness,
-            at.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS),
+            at.is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness()),
         );
     }
     conditions.insert(

@@ -1185,7 +1185,7 @@ impl Endpoint {
     ) -> Result<()> {
         self.run_changed(move |ctx| {
             let log = crate::partner::OrgLog::own(&ctx.inner.trust);
-            let max_age = rtk_types::defaults::KT_MAX_STALENESS;
+            let max_age = ctx.bounds()?.kt_max_staleness();
             let Some(head) =
                 crate::transparency::judge_checkpoint(ctx, &log, &checkpoint, &consistency)?
             else {

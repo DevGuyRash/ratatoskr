@@ -147,10 +147,12 @@ async fn run(
             if input.expires_at <= now {
                 return Err(Error::refused(Outcome::TimedOut, "extension grant expiry"));
             }
-            let lifetime = input
-                .expires_at
-                .saturating_since(now)
-                .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME);
+            let longest = endpoint
+                .security_bounds()
+                .await
+                .map_err(domain)?
+                .longest_token(true);
+            let lifetime = input.expires_at.saturating_since(now).min(longest);
             let intent = super::message::intent_digest(
                 operation,
                 &(input.space, input.thread, &op, &args, input.expires_at),

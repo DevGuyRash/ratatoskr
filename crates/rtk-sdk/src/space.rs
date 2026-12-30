@@ -2854,6 +2854,7 @@ fn initial_policy(
     creator: PrincipalId,
     capability_root: CapabilityRoot,
     auditor: Option<PrincipalId>,
+    bounds: &rtk_types::SecurityBounds,
 ) -> Result<(SpacePolicy, GroupPolicy)> {
     let (mut group, principals) = kind.initial_group(creator, template.policy.history_none)?;
     let retention_floor = DurationMs::from_days(u64::from(
@@ -2881,11 +2882,11 @@ fn initial_policy(
         buckets: Vec::new(),
         capability_root,
         rights: BTreeMap::new(),
-        kt_max_staleness: rtk_types::defaults::KT_MAX_STALENESS,
+        kt_max_staleness: bounds.kt_max_staleness(),
         verified_within: crate::VerifiedWithin::default(),
         card: Default::default(),
         auto_admit: None,
-        witness_k: rtk_types::defaults::KT_WITNESS_K,
+        witness_k: bounds.kt_witness_k(),
         creator,
         approval_threshold: 1,
         auditor,
@@ -2979,7 +2980,8 @@ pub(crate) fn plan_edited_space(
         space.as_bytes(),
         &seed,
     )?;
-    let (mut policy, mut group) = initial_policy(template, kind, me, capability_root, auditor)?;
+    let (mut policy, mut group) =
+        initial_policy(template, kind, me, capability_root, auditor, &ctx.bounds()?)?;
     let pins = &ctx.inner.trust.kt.witnesses;
     pin_witnesses(&mut policy, &mut group, pins)?;
     let statement = Signed::sign(
@@ -5208,7 +5210,10 @@ pub(crate) fn link_grant(
         ctx.tx,
         (ctx.now, ctx.now),
         &ctx.inner.trust,
-        (&staged.record, staged.current),
+        (
+            &crate::operational::admitting(ctx.tx, &staged.record)?,
+            staged.current,
+        ),
         &policy,
         &offer.certificate.statement,
         offer.consent.statement.key_package_ref,
@@ -5294,7 +5299,7 @@ pub(crate) fn admit_device(
     let now = ctx.now;
     let inner = ctx.inner;
     let data_for_check = admission.clone();
-    let record_for_check = record.clone();
+    let record_for_check = crate::operational::admitting(ctx.tx, &record)?;
     let me_for_check = me.clone();
     let messages = with_mls(ctx, |p, v| {
         let kp = KeyPackage::decode(&offer.key_package, p, v)?;
@@ -6547,8 +6552,14 @@ fn recovery_policy(
 ) -> Result<(SpacePolicy, GroupPolicy)> {
     let source = load(ctx.tx, recovery.source)?.policy;
     let (kind, auditor) = recovery_kind(&source, &template, &recovery.participants, creator);
-    let (mut policy, mut group) =
-        initial_policy(template, kind, creator, capability_root, auditor)?;
+    let (mut policy, mut group) = initial_policy(
+        template,
+        kind,
+        creator,
+        capability_root,
+        auditor,
+        &Default::default(),
+    )?;
     let founding = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, creator)?;
     let previous = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, source.creator)?;
     if founding.partner() == previous.partner() {

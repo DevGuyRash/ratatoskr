@@ -10,7 +10,6 @@ use rtk_sdk::services::{
     proto::DerivativeValue,
     types::{
         DelegateClass, HasOutcome, Outcome, PrincipalId, ProposalId, RequestId, SpaceId, Timestamp,
-        defaults,
     },
 };
 use std::{collections::BTreeSet, path::Path, sync::Arc};
@@ -331,10 +330,15 @@ async fn closed_authors(
         .endpoint
         .consent_projections(space, authors.clone())
         .await?;
+    let freshness = gateway
+        .endpoint
+        .security_bounds()
+        .await?
+        .consent_freshness();
     let now = gateway.endpoint.now();
     authors.retain(|author| {
         decided
-            .fresh(*author, space, now, defaults::CONSENT_FRESHNESS)
+            .fresh(*author, space, now, freshness)
             .is_none_or(|decision| decision.value != DerivativeValue::Allow)
     });
     if authors.is_empty() {

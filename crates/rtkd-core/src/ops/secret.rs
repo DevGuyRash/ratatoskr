@@ -1115,6 +1115,12 @@ async fn plan_record(
         .map_err(domain)?
         .retention_ceiling;
     let created_at = endpoint.endpoint().now();
+    let revocation_freshness = endpoint
+        .endpoint()
+        .security_bounds()
+        .await
+        .map_err(domain)?
+        .revocation_feed_freshness();
     let mut policy = policy_from_input(
         metadata,
         principal,
@@ -1123,6 +1129,7 @@ async fn plan_record(
         slot,
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
+        revocation_freshness,
     )?;
     if policy.acknowledgments.accept_unevidenced_recovery {
         use rtk_custodian::protocol::{GateAnswer, GateCall};
@@ -1620,6 +1627,7 @@ fn policy_from_input(
     previous: Option<&UsePolicy>,
     slot: &Slot,
     t_cell: bool,
+    revocation_freshness: rtk_types::DurationMs,
 ) -> Result<UsePolicy> {
     // Veiled execution needs the T-CELL hardware cell (§7.11). Creating a secret that can never
     // be used is refused.
@@ -1742,7 +1750,7 @@ fn policy_from_input(
         require_attested: input.policy.require_attested,
         q_l: input.policy.q_l,
         carry_key: None,
-        revocation_freshness: rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
+        revocation_freshness,
     })
 }
 
@@ -2377,7 +2385,7 @@ pub fn render_activation(
         let _ = writeln!(
             text,
             "Whoever else has it stops within {} minutes after you take it back on the device you share it from. A server that hides this from them on purpose can keep them going for up to {} hours. They also have to stop when that device was off for that long.",
-            rtk_types::defaults::REVOCATION_FEED_FRESHNESS.as_millis() / 60_000,
+            policy.revocation_freshness.as_millis() / 60_000,
             rtk_sdk::SECRET_WORD_LASTS.as_millis() / 3_600_000,
         );
     }
@@ -3380,6 +3388,12 @@ async fn confirm_reveal(
         decision.recipient,
         holder,
         now,
+        endpoint
+            .endpoint()
+            .security_bounds()
+            .await
+            .map_err(domain)?
+            .longest_token(true),
     )?;
     let evidence = if peer(context)?.stands_apart() {
         let found = recipients::evidence(&endpoint, decision.recipient, confirmed.device).await?;

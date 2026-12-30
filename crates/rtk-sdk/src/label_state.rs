@@ -411,10 +411,13 @@ pub(crate) fn space_kt(
     group: &rtk_mls::GroupPolicy,
     marks: &crate::facts::Marks,
 ) -> Result<rtk_labels::labels::KtStatus> {
+    let bounds = ctx.bounds()?;
+    let max_staleness = bounds.kt_staleness_in(policy.kt_max_staleness);
+    let required_witnesses = bounds.kt_witnesses_in(policy.witness_k);
     let mut status = rtk_labels::labels::KtStatus {
         head_at: marks.kt_at,
-        max_staleness: policy.kt_max_staleness,
-        required_witnesses: policy.witness_k,
+        max_staleness,
+        required_witnesses,
         independent_witnesses: 0,
     };
     if marks.kt_witnesses == 0 || group.witness_keys.is_empty() {
@@ -431,7 +434,7 @@ pub(crate) fn space_kt(
         .observed
         .iter()
         .map(|(_, at)| *at)
-        .filter(|at| at.is_fresh(ctx.now, policy.kt_max_staleness))
+        .filter(|at| at.is_fresh(ctx.now, max_staleness))
         .collect::<Vec<_>>();
     times.sort_unstable();
     times.dedup();
@@ -447,9 +450,9 @@ pub(crate) fn space_kt(
     if let Some(first) = times.first() {
         status.independent_witnesses = count(*first);
         // The latest time at which a whole independent quorum still signed.
-        if status.independent_witnesses >= policy.witness_k {
+        if status.independent_witnesses >= required_witnesses {
             for at in times.into_iter().rev() {
-                if count(at) >= policy.witness_k {
+                if count(at) >= required_witnesses {
                     status.head_at = status.head_at.min(Some(at));
                     break;
                 }

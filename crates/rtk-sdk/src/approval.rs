@@ -560,10 +560,11 @@ fn evaluate(
 /// Whether the revocation feed vouches for an approver's standing now. An approver whose standing
 /// cannot be checked within the feed's freshness bound fails closed (§6.9 step 7).
 pub(crate) fn standing_fresh(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    let bound = ctx.bounds()?.revocation_feed_freshness();
     let marks = facts::marks_in(ctx, space)?;
-    Ok(marks.revocation.is_some_and(|(_, at)| {
-        at.is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
-    }))
+    Ok(marks
+        .revocation
+        .is_some_and(|(_, at)| at.is_fresh(ctx.now, bound)))
 }
 
 /// What a decision is judged against: the exact operation, its arguments and scope, and who may

@@ -303,6 +303,12 @@ impl BoundUses {
             runtime.principal(),
             key.verifying_key().to_bytes(),
             now,
+            runtime
+                .endpoint()
+                .security_bounds()
+                .await
+                .map_err(crate::ops::domain)?
+                .longest_token(true),
         )?;
         let call = rtk_sdk::secret_driver::bound::signed_call(
             &key,

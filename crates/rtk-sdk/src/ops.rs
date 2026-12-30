@@ -3965,7 +3965,7 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
             held: held_target,
             feed: &feed,
             managed: &managed,
-            max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+            max_staleness: ctx.bounds()?.burn_sync_max_staleness(),
             devices: &roster,
             broker_key: &sequencer,
         },

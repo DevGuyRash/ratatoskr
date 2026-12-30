@@ -5,7 +5,7 @@ use rtk_crypto::{FileKeyStore, HpkeEnvelope, KeyStore, OsRng, X25519Secret};
 use rtk_custodian::protocol::{AcceptFacts, CreatorContext, GrantFacts};
 use rtk_proto::{CeremonyConfirmation, Proposal, SecretEnvelope, SecretPayload, Signed};
 use rtk_secrets::policy::{PolicyCredential, UsePolicy};
-use rtk_types::{HasOutcome, Outcome, SecretHandleId, Timestamp};
+use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -694,22 +694,21 @@ fn token(
     issuer: &rtk_policy::CapabilityIssuer,
     holder: [u8; 32],
     now: Timestamp,
+    longest: DurationMs,
 ) -> Result<Vec<u8>> {
     let credential = PolicyCredential::mint(
         policy.clone(),
         issuer,
         holder,
         now,
-        token_expiry(policy, now),
+        token_expiry(policy, now, longest),
         &mut OsRng,
     )
     .map_err(super::custody::domain)?;
     Ok(credential.token().to_bytes())
 }
-fn token_expiry(policy: &UsePolicy, now: Timestamp) -> Timestamp {
-    policy
-        .expires
-        .min(now.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME))
+fn token_expiry(policy: &UsePolicy, now: Timestamp, longest: DurationMs) -> Timestamp {
+    policy.expires.min(now.saturating_add(longest))
 }
 /// Refuse a use whose form is not `bound` where `who` is a bridge: a bridge uses its credentials
 /// "through the custodian's bound adapters" (§17.5, "Processes on an endpoint host"), and no
@@ -843,15 +842,23 @@ impl Usable {
         me: rtk_types::PrincipalId,
         holder: [u8; 32],
         now: Timestamp,
+        longest: DurationMs,
     ) -> Result<Vec<u8>> {
         let handle = self.policy.handle;
         let Some(root) = self.facts.recipient_root else {
             let issuer = open_issuer(keys, handle, &self.issuer, self.facts.creator_root)?;
-            return token(&self.policy, &issuer, holder, now);
+            return token(&self.policy, &issuer, holder, now, longest);
         };
         let issuer = open_issuer(keys, handle, &self.issuer, root)?;
-        rtk_sdk::secret_driver::bound::received_token(&self.policy, me, &issuer, holder, now)
-            .map_err(crate::ops::domain)
+        rtk_sdk::secret_driver::bound::received_token(
+            &self.policy,
+            me,
+            &issuer,
+            holder,
+            now,
+            longest,
+        )
+        .map_err(crate::ops::domain)
     }
 
     /// The pass-through grant of the clause `name`, if its creator's controllers gave one.
@@ -908,7 +915,13 @@ pub(crate) fn policy_bundle(
         policy: policy.clone(),
         root: None,
         relays: Vec::new(),
-        token: token(policy, issuer, holder, now)?,
+        token: token(
+            policy,
+            issuer,
+            holder,
+            now,
+            rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME,
+        )?,
         grant: None,
         activation: None,
         grants: Vec::new(),

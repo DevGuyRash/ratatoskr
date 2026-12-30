@@ -231,6 +231,12 @@ pub(crate) mod implementation {
                 .await
                 .map_err(domain)?;
             state.require().map_err(domain)?;
+            let longest = self
+                .endpoint
+                .security_bounds()
+                .await
+                .map_err(domain)?
+                .longest_token(true);
             let mut nonce = [0; 32];
             rand_core::RngCore::fill_bytes(&mut OsRng, &mut nonce);
             let mut parameters = typed.unwrap_or(&self.parameters).clone();
@@ -266,6 +272,7 @@ pub(crate) mod implementation {
                 self.principal,
                 self.key.verifying_key().to_bytes(),
                 self.endpoint.now(),
+                longest,
             )?;
             Ok(UseCall {
                 passport,

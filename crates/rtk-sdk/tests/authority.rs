@@ -683,6 +683,94 @@ async fn stale_authority_starts_no_effect_and_admits_no_device_while_reading_and
     s.b.close().await;
 }
 
+/// PRD §3.9, P17: what a deployment requires beyond the shipped bounds decides on the paths they
+/// bound, from the setting on, and no other endpoint is held to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deployments_stricter_bounds_hold_its_effects_and_its_tokens() {
+    use rtk_types::{Param, SecurityBounds, defaults::Value};
+    let start = SystemClock.now().as_millis() - DurationMs::from_mins(20).as_millis();
+    let clock = ManualClock::new(rtk_types::Timestamp::from_millis(start));
+    let s = setup(Arc::new(clock.clone()), 148).await;
+    let ca = TestCa::new();
+    let fake = ExternalFake::start(
+        &ca,
+        ExternalMode::Conforming {
+            retention: Duration::from_secs(30 * 24 * 3600),
+        },
+    )
+    .await;
+    let target = EffectTarget {
+        effect_url: fake.effect_url(),
+        lookup_url: Some(fake.outcome_url("")),
+        declaration: ExternalDeclaration {
+            durable_external_keys: true,
+            external_lookup: true,
+            external_retention: DurationMs::from_days(30),
+            duplicate_tolerant: false,
+        },
+    };
+    let network = loopback_network(&ca, s.pki.clock.clone(), &[port_of(&fake.effect_url())]);
+    let capability = token(&s.alice, s.space, CHARGE_E2).await;
+    let (request, _) = request(&s, CHARGE_E2, capability, vec![2]).await;
+
+    for (member, parameter, minutes) in [
+        (&s.bob, Param::RevocationFeedFreshness, 1),
+        (&s.alice, Param::CapabilityTokenLifetimeSensitive, 10),
+    ] {
+        let mut strict = SecurityBounds::default();
+        strict
+            .set(parameter, Value::Duration(DurationMs::from_mins(minutes)))
+            .unwrap();
+        member
+            .endpoint
+            .configure_security_bounds(strict)
+            .await
+            .unwrap();
+    }
+
+    // Two minutes: fresh by the shipped five minutes, and not by this deployment's one.
+    clock.advance(DurationMs::from_mins(2));
+    let system = HttpSystem::new(network, Limits::default(), target);
+    let runner = EffectRunner::new(s.bob.endpoint.clone());
+    runner
+        .claim(&s.b, s.space, request, Generation(1))
+        .await
+        .unwrap();
+    let refused = runner
+        .run(&s.b, s.space, request, &system)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::PolicyInputStale);
+    assert_eq!(fake.counts().requests, 0);
+
+    let grant = |minutes| {
+        s.alice.endpoint.grant_capability(
+            s.space,
+            s.alice.endpoint.device_key(),
+            BTreeSet::from([Right::new(CHARGE_E2).unwrap()]),
+            DurationMs::from_mins(minutes),
+        )
+    };
+    assert_eq!(
+        grant(11).await.unwrap_err().outcome(),
+        Outcome::BoundViolated {
+            parameter: Param::CapabilityTokenLifetimeSensitive
+        }
+    );
+    grant(10).await.unwrap();
+
+    // The same evidence is enough again once the deployment asks for no more than the shipped bound.
+    s.bob
+        .endpoint
+        .configure_security_bounds(SecurityBounds::default())
+        .await
+        .unwrap();
+    let outcome = runner.run(&s.b, s.space, request, &system).await.unwrap();
+    assert!(matches!(outcome, rtk_sdk::EffectOutcome::Done { .. }));
+    s.a.close().await;
+    s.b.close().await;
+}
+
 /// A clock whose next reader, once armed, is held after it has read the time.
 #[derive(Default)]
 struct HoldingClock {

@@ -586,7 +586,7 @@ impl Endpoint {
                 &[],
                 &trust.witnesses,
                 ctx.now,
-                rtk_types::defaults::KT_MAX_STALENESS,
+                ctx.bounds()?.kt_max_staleness(),
                 &trust.origin,
                 &trust.log_key,
             )?;

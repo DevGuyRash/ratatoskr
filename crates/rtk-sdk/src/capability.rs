@@ -12,6 +12,7 @@
 use std::collections::BTreeSet;
 
 use rtk_crypto::{KeyClass, StatementClass, VerifyingKey};
+use rtk_env::log::{Step, note};
 use rtk_policy::{CapabilityClaims, CapabilityIssuer, CapabilityRoot, CapabilityToken, Right};
 use rtk_proto::{ControlPayload, Payload, Signed};
 use rtk_types::{DeviceId, Outcome, PrincipalId, Seq, SpaceId, ThreadId, Timestamp};
@@ -194,6 +195,7 @@ pub(crate) fn mint(
             (own_issuer(ctx, record)?, issuer_name(ctx.inner.device))
         }
     };
+    require_lifetime(ctx, &what.rights, ctx.now, what.expires)?;
     let mut claims = CapabilityClaims::new(
         name,
         audience,
@@ -209,6 +211,38 @@ pub(crate) fn mint(
     claims.authority_generation = record.policy.authority_generation();
     let token = issuer.mint(&ctx.inner.registry, ctx.now, &claims, &mut *ctx.rng)?;
     Ok((token, issuer.root()?))
+}
+
+/// Refuse a token that lives longer than this deployment lets one with its rights live (§3.9),
+/// whoever issued it: a revocation reaches its holder that much later.
+pub(crate) fn require_lifetime(
+    ctx: &Ctx<'_>,
+    rights: &BTreeSet<Right>,
+    issued: Timestamp,
+    expires: Timestamp,
+) -> Result<()> {
+    let sensitive = rtk_policy::sensitive_lifetime(&ctx.inner.registry, rights);
+    let limit = ctx.bounds()?.longest_token(sensitive);
+    let lifetime = expires.saturating_since(issued);
+    if lifetime > limit {
+        note!(
+            Refused,
+            Step::Policy,
+            "a capability lives longer than this deployment allows",
+            lifetime,
+            limit,
+            sensitive
+        );
+        return Err(Outcome::BoundViolated {
+            parameter: if sensitive {
+                rtk_types::Param::CapabilityTokenLifetimeSensitive
+            } else {
+                rtk_types::Param::CapabilityTokenLifetime
+            },
+        }
+        .into());
+    }
+    Ok(())
 }
 
 /// The scopes of a token for `space`, narrowed to the named threads where there are any.

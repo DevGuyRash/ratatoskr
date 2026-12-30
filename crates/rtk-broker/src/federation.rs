@@ -471,7 +471,10 @@ pub enum PeerMessage {
         credential: Box<Signed<PrincipalCredential>>,
     },
     /// The current home restriction, or no standing for that exact pair.
-    RelayChecked { id: u64, probationary: Option<bool> },
+    RelayChecked {
+        id: u64,
+        probationary: Option<bool>,
+    },
 }
 
 impl PeerMessage {

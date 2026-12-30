@@ -511,11 +511,8 @@ impl Endpoint {
                 head.is_some_and(|(_, at)| at.is_fresh(ctx.now, bound))
             };
             if ctx.tx.exists(kind::SINGLETON, FEEDS_OWED)?
-                || !fresh(
-                    marks.revocation,
-                    rtk_types::defaults::REVOCATION_FEED_FRESHNESS,
-                )
-                || !fresh(marks.burn, rtk_types::defaults::BURN_SYNC_MAX_STALENESS)
+                || !fresh(marks.revocation, ctx.bounds()?.revocation_feed_freshness())
+                || !fresh(marks.burn, ctx.bounds()?.burn_sync_max_staleness())
             {
                 return Err(SdkError::Outcome(Outcome::PolicyInputStale));
             }

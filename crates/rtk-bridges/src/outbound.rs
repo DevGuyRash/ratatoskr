@@ -639,6 +639,7 @@ impl Delivery {
         mut checks: BridgeAuthorization,
         projections: &ProjectionStore,
         now: Timestamp,
+        freshness: rtk_types::DurationMs,
     ) -> Result<Self> {
         if matches!(registration.config.mode, Mode::Notify { .. })
             || input.message.space != registration.config.space
@@ -657,7 +658,7 @@ impl Delivery {
                 platform: registration.config.platform.name().into(),
             },
             Some(registration.config.id),
-            rtk_types::defaults::CONSENT_FRESHNESS,
+            freshness,
         ) {
             Ok(DerivativeExportDecision::Allowed) => Ok(()),
             Ok(_) => Err(Outcome::PolicyDenied),

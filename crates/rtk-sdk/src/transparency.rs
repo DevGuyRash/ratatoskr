@@ -66,9 +66,10 @@ fn expect(ctx: &crate::endpoint::Ctx<'_>, expected: &KtEntry) -> Result<()> {
             MonitorAlert::UnexpectedRecoveryKey { key, .. } => !accepted.contains(key),
         });
         if status.state == MonitorState::Alert && status.alerts.is_empty() {
+            let bound = ctx.bounds()?.kt_max_staleness();
             let fresh = crate::facts::marks(ctx.tx)?
                 .kt_at
-                .is_some_and(|at| at.is_fresh(ctx.now, rtk_types::defaults::KT_MAX_STALENESS));
+                .is_some_and(|at| at.is_fresh(ctx.now, bound));
             status.state = if fresh {
                 MonitorState::Fresh
             } else {
@@ -325,7 +326,7 @@ pub(crate) fn judge_checkpoint(
             consistency,
             &log.kt.witnesses,
             ctx.now,
-            rtk_types::defaults::KT_MAX_STALENESS,
+            ctx.bounds()?.kt_max_staleness(),
             &log.kt.origin,
             &log.kt.log_key,
         )?,
@@ -1111,7 +1112,7 @@ impl Endpoint {
                 &trust.witnesses,
                 Some(&direct),
                 ctx.now,
-                rtk_types::defaults::KT_MAX_STALENESS,
+                ctx.bounds()?.kt_max_staleness(),
                 &trust.origin,
                 &trust.log_key,
             )?;
@@ -1163,7 +1164,7 @@ impl Endpoint {
                 fresh
                     .expires_at()
                     .as_millis()
-                    .saturating_sub(rtk_types::defaults::KT_MAX_STALENESS.as_millis()),
+                    .saturating_sub(ctx.bounds()?.kt_max_staleness().as_millis()),
             ));
             marks.kt_witnesses = fresh.counted() as u64;
             marks.observed = fresh.observations().to_vec();

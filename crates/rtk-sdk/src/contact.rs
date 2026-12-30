@@ -444,7 +444,7 @@ fn current_device(ctx: &Ctx<'_>, principal: PrincipalId, device: DeviceId) -> Re
         &log.kt,
         trust,
         ctx.now,
-        rtk_types::defaults::KT_MAX_STALENESS,
+        ctx.bounds()?.kt_max_staleness(),
     ))?
     .is_ok())
 }

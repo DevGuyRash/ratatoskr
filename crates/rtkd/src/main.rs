@@ -2619,6 +2619,11 @@ async fn run(
             .configure_operational_defaults(config.operational().clone())
             .await
             .map_err(service_error)?;
+        endpoint
+            .endpoint()
+            .configure_security_bounds(config.security_bounds()?)
+            .await
+            .map_err(service_error)?;
         rtkd_core::consent::apply(&endpoint, &endpoint, config.consent()).await?;
         // As its org's identity authority, the daemon verifies a human's passkey assertions for
         // its configured WebAuthn relying party (§4.2); without one it enrolls no human.
@@ -2652,6 +2657,9 @@ async fn run(
         .await?;
         agents
             .configure_operational_defaults(config.operational())
+            .await?;
+        agents
+            .configure_security_bounds(config.security_bounds()?)
             .await?;
         let delegates = rtkd_core::delegates::Delegates::default();
         delegates.open(&state_dir, &endpoint, &agents).await?;

@@ -26,8 +26,7 @@ use crate::{Endpoint, Result, SdkError};
 use rtk_broker::wire::SecretRevocationAck;
 use rtk_proto::{SecretAuthority, SecretPayload};
 use rtk_types::{
-    DeviceId, Generation, MessageRef, Outcome, PrincipalId, SecretHandleId, Seq, SpaceId,
-    Timestamp, defaults,
+    DeviceId, Generation, MessageRef, Outcome, PrincipalId, SecretHandleId, Seq, SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -260,8 +259,8 @@ pub(crate) fn read_through(ctx: &Ctx<'_>, space: SpaceId, at: Timestamp, head: S
 }
 
 /// Whether `at` is no older than a revocation may be when it is acted on (§3.9).
-fn recent(ctx: &Ctx<'_>, at: Timestamp) -> bool {
-    at.is_fresh(ctx.now, defaults::REVOCATION_FEED_FRESHNESS)
+fn recent(ctx: &Ctx<'_>, at: Timestamp) -> Result<bool> {
+    Ok(at.is_fresh(ctx.now, ctx.bounds()?.revocation_feed_freshness()))
 }
 
 /// A complete, recent read, dated by the feed rather than the forwarding device.
@@ -273,7 +272,10 @@ pub(crate) fn read_at(ctx: &Ctx<'_>, space: SpaceId) -> Result<Option<Timestamp>
         return Ok(None);
     }
     let read: ReadThrough = ctx.tx.get(READ, space.as_bytes())?.unwrap_or_default();
-    Ok(read.at(record.cursor).filter(|at| recent(ctx, *at)))
+    match read.at(record.cursor) {
+        Some(at) if recent(ctx, at)? => Ok(Some(at)),
+        _ => Ok(None),
+    }
 }
 
 /// Whether this device has read the feed and the log of `record`'s space lately.
@@ -282,7 +284,10 @@ pub(crate) fn read_lately(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<bool> {
         .tx
         .get(READ, record.space.as_bytes())?
         .unwrap_or_default();
-    Ok(read.at(record.cursor).is_some_and(|at| recent(ctx, at)))
+    match read.at(record.cursor) {
+        Some(at) => recent(ctx, at),
+        None => Ok(false),
+    }
 }
 
 /// Record that `issuer` ended `handle` in `space`, whole or only its generations up to `through`.
@@ -447,7 +452,7 @@ pub(crate) fn standing(ctx: &Ctx<'_>, gift: &SecretGift) -> Result<SecretStandin
     };
     Ok(match read_at {
         Some(as_of)
-            if recent(ctx, as_of)
+            if recent(ctx, as_of)?
                 && (gift.device == ctx.inner.device || crate::secret_word::vouched(ctx, gift)?) =>
         {
             SecretStanding::Stands { as_of }

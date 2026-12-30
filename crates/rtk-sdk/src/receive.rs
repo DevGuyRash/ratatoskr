@@ -640,7 +640,7 @@ fn check_quote(ctx: &Ctx<'_>, record: &SpaceRecord, opened: &Opened) -> Result<(
                         }),
                         feed: &feed,
                         managed: &rtk_retention::derivatives::ManagedQuotes::default(),
-                        max_staleness: rtk_types::defaults::BURN_SYNC_MAX_STALENESS,
+                        max_staleness: ctx.bounds()?.burn_sync_max_staleness(),
                         devices: &roster,
                         broker_key: &crate::sequencer::key(ctx, held.header.statement.space)?,
                     },
@@ -989,6 +989,12 @@ pub(crate) fn operation_authority_constraints(
             .map(|error| error.outcome())
             .unwrap_or(Outcome::PolicyDenied)
     })?;
+    crate::capability::require_lifetime(
+        ctx,
+        &verification.rights,
+        verification.issued_at,
+        verification.expires,
+    )?;
     crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let rules = record.policy.rules(sender.principal).unwrap_or_default();
@@ -3092,6 +3098,7 @@ fn take_opened(
         }
         judge_item(ctx, record, opened, sender, Boundary::Dispatch)
     });
+    let revocations = ctx.bounds()?.revocation_feed_freshness();
     let validated = match judged.and_then(|judged| apply_consent(ctx, record, sender, judged)) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
@@ -3102,9 +3109,7 @@ fn take_opened(
             if let Some(deadline) = deadline
                 && (facts::marks_in(ctx, record.space)?
                     .revocation
-                    .is_none_or(|(_, read)| {
-                        at.saturating_since(read) > rtk_types::defaults::REVOCATION_FEED_FRESHNESS
-                    })
+                    .is_none_or(|(_, read)| at.saturating_since(read) > revocations)
                     || (header.statement.budget_claim.is_some()
                         && header.statement.policy_generation
                             <= space::header_generation(ctx.tx, record)?

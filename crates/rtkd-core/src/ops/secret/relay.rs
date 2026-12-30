@@ -526,6 +526,10 @@ pub(super) async fn relay(
             me,
             holder,
             sdk.now(),
+            sdk.security_bounds()
+                .await
+                .map_err(domain)?
+                .longest_token(true),
         )?,
         holder,
         facts: GateFacts {

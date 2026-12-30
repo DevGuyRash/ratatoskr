@@ -44,6 +44,8 @@ mod classes;
 pub mod defaults;
 pub mod operational;
 pub use operational::{OperationalDefaults, RateLimit};
+pub mod security_bounds;
+pub use security_bounds::SecurityBounds;
 mod error;
 mod ids;
 mod model;

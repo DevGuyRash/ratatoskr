@@ -217,13 +217,14 @@ pub(crate) fn required(tx: &Tx<'_>, record: &SpaceRecord) -> Result<Option<Durat
     if !exchange(tx, record.space)?.others {
         return Ok(None);
     }
+    let bounds = crate::operational::bounds(tx)?;
     Ok(match record.policy.verified_within {
         VerifiedWithin::Off => None,
         VerifiedWithin::Within(within) => Some(within),
         VerifiedWithin::ByLabel => (record.policy.policy.min_label
             == rtk_types::ConfidentialityLabel::HostConfidential
-            && witnesses_seen(tx)? >= record.policy.witness_k)
-            .then_some(record.policy.kt_max_staleness),
+            && witnesses_seen(tx)? >= bounds.kt_witnesses_in(record.policy.witness_k))
+        .then_some(bounds.kt_staleness_in(record.policy.kt_max_staleness)),
     })
 }
 
@@ -277,7 +278,7 @@ pub(crate) fn kt_conflict(
                             &[],
                             &trust.witnesses,
                             now,
-                            rtk_types::defaults::KT_MAX_STALENESS,
+                            crate::operational::bounds(tx)?.kt_max_staleness(),
                             &trust.origin,
                             &trust.log_key,
                         )?
@@ -311,6 +312,8 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
     let record = crate::space::load(ctx.tx, pair.left.checkpoint.statement.space)?;
     let founder = log_of_principal(ctx.tx, &ctx.inner.trust, record.policy.creator)?;
     let same_log = log.partner() == founder.partner();
+    let bounds = ctx.bounds()?;
+    let max_staleness = bounds.kt_staleness_in(record.policy.kt_max_staleness);
     let trust = log.kt;
     let state = rtk_kt::compare_views(
         &VerificationState::Unchecked,
@@ -323,7 +326,7 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         &trust.log_key,
         &trust.origin,
         now,
-        record.policy.kt_max_staleness,
+        max_staleness,
     )?;
     // A broker-relayed agreement cannot restore contact with the witnesses (§7.6).
     if matches!(state, VerificationState::Verified { .. }) {
@@ -334,12 +337,8 @@ fn compare(ctx: &Ctx<'_>, pair: &Compared, now: Timestamp) -> Result<Verificatio
         if crate::transparency::isolated(ctx, &record)?
             || (!record.group.witness_keys.is_empty()
                 && [&pair.left, &pair.right].iter().any(|view| {
-                    (pins.count_independent(
-                        &view.kt_checkpoint,
-                        now,
-                        record.policy.kt_max_staleness,
-                    ) as u64)
-                        < record.policy.witness_k
+                    (pins.count_independent(&view.kt_checkpoint, now, max_staleness) as u64)
+                        < bounds.kt_witnesses_in(record.policy.witness_k)
                 }))
         {
             return Ok(VerificationState::Stale {
@@ -518,7 +517,8 @@ fn read_view(
             Ok(rtk_kt::refresh_state(
                 &state,
                 ctx.now,
-                crate::space::load(ctx.tx, space)?.policy.kt_max_staleness,
+                ctx.bounds()?
+                    .kt_staleness_in(crate::space::load(ctx.tx, space)?.policy.kt_max_staleness),
             ))
         }
         None => Ok(VerificationState::Unchecked),
@@ -1076,12 +1076,13 @@ fn ask(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<Option<OutboxId>> {
 /// Whether the exchange specifically required for this send is still missing.
 pub(crate) fn waiting_for_peer(ctx: &Ctx<'_>, record: &SpaceRecord, id: OutboxId) -> Result<bool> {
     let state = exchange(ctx.tx, record.space)?;
+    let bound = ctx
+        .bounds()?
+        .kt_staleness_in(record.policy.kt_max_staleness);
     Ok(!state.before.is_some_and(|before| {
         before.entry == id
             && before.generation == record.policy.generation
-            && before
-                .agreed
-                .is_some_and(|at| at.is_fresh(ctx.now, record.policy.kt_max_staleness))
+            && before.agreed.is_some_and(|at| at.is_fresh(ctx.now, bound))
     }) || crate::transparency::isolated(ctx, record)?)
 }
 
@@ -1185,10 +1186,13 @@ impl Endpoint {
                 if !record.is_operational() || !exchange(ctx.tx, record.space)?.others {
                     continue;
                 }
+                let bounds = ctx.bounds()?;
                 let within = match required(ctx.tx, &record)? {
                     Some(within) => within,
-                    None if witnesses_seen(ctx.tx)? >= record.policy.witness_k => {
-                        record.policy.kt_max_staleness
+                    None if witnesses_seen(ctx.tx)?
+                        >= bounds.kt_witnesses_in(record.policy.witness_k) =>
+                    {
+                        bounds.kt_staleness_in(record.policy.kt_max_staleness)
                     }
                     None => continue,
                 };

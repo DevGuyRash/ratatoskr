@@ -41,6 +41,7 @@ pub fn received_token(
     issuer: &rtk_policy::CapabilityIssuer,
     holder: [u8; 32],
     now: Timestamp,
+    longest: rtk_types::DurationMs,
 ) -> Result<Vec<u8>> {
     let credential = PolicyCredential::mint_received(
         policy.clone(),
@@ -48,9 +49,7 @@ pub fn received_token(
         issuer,
         holder,
         now,
-        policy
-            .expires
-            .min(now.saturating_add(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME)),
+        policy.expires.min(now.saturating_add(longest)),
         &mut rtk_crypto::OsRng,
     )
     .map_err(domain)?;
@@ -123,7 +122,7 @@ pub async fn submit(
                     "secret.use".into(),
                     deadline
                         .saturating_since(endpoint.now())
-                        .min(rtk_types::defaults::CAPABILITY_TOKEN_LIFETIME),
+                        .min(endpoint.security_bounds().await?.longest_token(true)),
                 )
                 .await?;
             endpoint
