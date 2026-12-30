@@ -298,13 +298,13 @@ pub(super) async fn dispatch(
             Ok(reply)
         }
         (OperationId::MessageRead, Request::MessageRead(input)) => {
-            let mut view = read(&endpoint, input.message).await?;
+            let mut view = read_for_view(&endpoint, input.message).await?;
             if view.kind == rtk_types::Kind::External
                 && let Ok(client) = endpoint.sequencer().await
             {
                 // An offline or incomplete read leaves the conservative member attribution.
                 let _ = client.confirm_bridge_messages(input.message.space).await;
-                view = read(&endpoint, input.message).await?;
+                view = read_for_view(&endpoint, input.message).await?;
             }
             // Only this operation takes a view. A listing, a search or a locator never does.
             match view.state {
@@ -332,10 +332,7 @@ pub(super) async fn dispatch(
                         .send_modify(|value| *value = value.wrapping_add(1));
                 }
                 rtk_api::dto::MessageStateView::ViewConsumedUnconfirmed => {
-                    return Err(Error::refused(
-                        Outcome::ViewConsumedUnconfirmed,
-                        "a view was taken and not acknowledged",
-                    ));
+                    return Err(unconfirmed_view());
                 }
                 _ => {}
             }
@@ -1168,6 +1165,38 @@ pub(super) async fn entry(
         .await
         .map_err(domain)?
         .ok_or_else(|| Error::refused(Outcome::NotFound, "message history"))
+}
+
+fn unconfirmed_view() -> Error {
+    Error::refused(
+        Outcome::ViewConsumedUnconfirmed,
+        "a view was taken and not acknowledged",
+    )
+}
+
+/// Listings omit burned content. An explicit read still tells the reader why
+/// the last attempt cannot be repeated after an interruption (§8.4).
+async fn read_for_view(
+    endpoint: &EndpointRuntime,
+    message: rtk_types::MessageRef,
+) -> Result<rtk_api::dto::MessageView> {
+    match read(endpoint, message).await {
+        Err(error) if error.outcome() == Outcome::TargetBurned => {
+            let entry = endpoint
+                .endpoint()
+                .inbox_entry(message)
+                .await
+                .map_err(domain)?;
+            if entry.is_some_and(|entry| {
+                entry.message == message
+                    && entry.state == rtk_sdk::InboxState::ViewConsumedUnconfirmed
+            }) {
+                return Err(unconfirmed_view());
+            }
+            Err(error)
+        }
+        result => result,
+    }
 }
 
 pub(super) async fn read(

@@ -63,6 +63,8 @@ rtk inbox
 
 A completed `send` means the broker accepted the message. A recipient acknowledgment is a separate event. Keep the send's idempotency key for retries. If a command fails, check the exit code and the outcome before retrying. `--json` prints the stable response envelope for programs.
 
+For a `view-once` or `after-n-reads` message, listing the inbox spends no view. Each attempt to show the content counts, even if the agent fails or the daemon stops before acknowledgment. If you sent the message and see `view-consumed-unconfirmed`, the recipient may have missed it. Send a new message if they still need it. After the last attempt, recovery removes the recipient’s copy from the inbox and it can no longer be used to make a new report. A required retention floor delays deletion but keeps the copy hidden.
+
 Without a running daemon, add `--start-daemon` and the command starts one for itself.
 
 ### Give another agent work and get the answer back

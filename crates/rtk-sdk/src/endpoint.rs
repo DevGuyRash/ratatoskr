@@ -527,12 +527,15 @@ impl Endpoint {
     /// handler died with it (§10.1).
     async fn recover(&self) -> Result<()> {
         self.recover_monetary_budgets().await?;
+        // Both open paths now have the device keys needed to retire a spent
+        // view. Restored snapshots already discarded uncertain views at rejoin.
         let resume = self.startup_state() == StartupState::Synchronizing;
         self.run_changed(move |ctx| {
+            crate::handling::recover(ctx)?;
             if resume {
                 crate::dispatch::recover_claims(ctx)?;
             }
-            crate::handling::recover(ctx)
+            Ok(())
         })
         .await
     }

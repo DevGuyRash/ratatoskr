@@ -1307,6 +1307,13 @@ fn a_view_once_message_is_listed_without_content_and_shown_once() {
         machine.refused(Some("bob"), &read),
         "view-consumed-unconfirmed"
     );
+    assert!(
+        machine
+            .inbox(Some("bob"))
+            .iter()
+            .all(|item| item["message"] != listed["message"]),
+        "the lost view must leave the readable inbox"
+    );
     machine.stop_daemon();
 }
 

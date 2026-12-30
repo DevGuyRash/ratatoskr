@@ -556,7 +556,10 @@ pub(crate) fn burn_entry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> 
         if entry.kind == Kind::Progress {
             return ctx.tx.delete(kind::INBOX, &key);
         }
-        if !matches!(entry.state, InboxState::Dispatched(_)) {
+        if !matches!(
+            entry.state,
+            InboxState::Dispatched(_) | InboxState::ViewConsumedUnconfirmed
+        ) {
             entry.state = InboxState::BurnedBeforeDelivery;
         }
         entry.mentioned = false;
@@ -2254,14 +2257,8 @@ impl SealedBodyView {
 /// At startup: an attempt recorded but never confirmed is `view-consumed-unconfirmed` and is
 /// never re-injected (§8.4).
 pub(crate) fn recover_claims(ctx: &Ctx<'_>) -> Result<()> {
-    let tx = ctx.tx;
-    tx.delete_prefix(VIEW_PARTS, &[])?;
-    let claims: Vec<(Vec<u8>, ReadClaims)> = tx.scan(kind::CLAIM, &[])?;
-    for (key, mut claim) in claims {
-        if claim.recover_unconfirmed().is_some() {
-            tx.put(kind::CLAIM, &key, &claim)?;
-            unconfirmed(ctx, &key, &claim)?;
-        }
+    for (key, claim) in ctx.tx.scan::<ReadClaims>(kind::CLAIM, &[])? {
+        unconfirmed(ctx, &key, claim)?;
     }
     Ok(())
 }
@@ -2269,43 +2266,37 @@ pub(crate) fn recover_claims(ctx: &Ctx<'_>) -> Result<()> {
 /// If an agent took a view of `message` and failed before confirming it (§8.4), the view is
 /// `view-consumed-unconfirmed`, as after a restart. `false` when no view is out.
 pub(crate) fn view_unconfirmed(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
-    let tx = ctx.tx;
     let key = seq_key(message.space, message.seq);
-    let Some(mut claim) = tx.get::<ReadClaims>(kind::CLAIM, &key)? else {
+    let Some(claim) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? else {
         return Ok(false);
     };
-    if claim.recover_unconfirmed().is_none() {
-        return Ok(false);
-    }
-    tx.delete(VIEW_PARTS, &key)?;
-    tx.put(kind::CLAIM, &key, &claim)?;
-    unconfirmed(ctx, &key, &claim)?;
-    Ok(true)
+    unconfirmed(ctx, &key, claim)
 }
 
-fn unconfirmed(ctx: &Ctx<'_>, key: &[u8], claim: &ReadClaims) -> Result<()> {
+fn unconfirmed(ctx: &Ctx<'_>, key: &[u8], mut claim: ReadClaims) -> Result<bool> {
+    let Some(outcome) = claim.recover_unconfirmed() else {
+        return Ok(false);
+    };
     let tx = ctx.tx;
-    // Keep the uncertainty about presentation even after the last attempt
-    // retires the copy. Other devices count this attempt too.
+    let message = claim.target();
+    tx.delete(VIEW_PARTS, key)?;
+    tx.put(kind::CLAIM, key, &claim)?;
+    // Only the live attempt could use the last view. Retire it in the same
+    // transaction as the warning, even if the inbox entry was coalesced away.
     if claim.consumed() {
-        retire_local(ctx, claim.target(), LocalBurn::Consumed)?;
+        retire_local(ctx, message, LocalBurn::Consumed)?;
     }
-    if let Some(mut entry) = tx.get::<InboxEntry>(kind::INBOX, key)? {
+    if let Some(mut entry) = inbox_entry(tx, message)? {
         entry.state = InboxState::ViewConsumedUnconfirmed;
         store_entry(tx, &entry)?;
-        crate::activation::clear_unread(tx, entry.message.space, entry.message.seq)?;
-        // The sender learns that its content may not have reached anyone and may send it
-        // again (§8.4).
-        tx.put(
-            kind::DENIAL_OUT,
-            key,
-            &rtk_proto::Denial {
-                message: entry.message,
-                outcome: Outcome::ViewConsumedUnconfirmed,
-            },
-        )?;
     }
-    Ok(())
+    crate::activation::clear_unread(tx, message.space, message.seq)?;
+    tx.put(
+        kind::DENIAL_OUT,
+        key,
+        &rtk_proto::Denial { message, outcome },
+    )?;
+    Ok(true)
 }
 
 /// Queued reports by their storage keys: receipts and typed denials.

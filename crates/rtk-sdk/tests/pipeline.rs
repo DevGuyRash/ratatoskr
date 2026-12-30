@@ -860,7 +860,8 @@ async fn a_message_burned_before_dispatch_is_never_injected() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
-    let (pki, alice, mut bob, a, b, space, _broker) = burning_pair(Arc::new(SystemClock)).await;
+    let (pki, alice, mut bob, a, b, space, broker) = burning_pair(Arc::new(SystemClock)).await;
+    broker.forward_receipts();
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let mut first = None;
     for text in ["once", "once more"] {
@@ -887,6 +888,11 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
     let inbox = bob.endpoint.inbox().await.unwrap();
     let (one, two) = (inbox[0].message, inbox[1].message);
 
+    // Establish the broker's confirmed generation before working offline.
+    // Recovery of the second view will itself advance the local generation.
+    b.close().await;
+    bob.reopen(&pki).await;
+
     // The first is dispatched once and acknowledged: its copy burns.
     let dispatched = bob.endpoint.dispatch(one).await.unwrap();
     assert!(dispatched.message_value.requires_dispatch_record());
@@ -895,7 +901,6 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
 
     // The second is dispatched, and the endpoint dies before the agent confirms it.
     let _lost = bob.endpoint.dispatch(two).await.unwrap();
-    b.close().await;
     bob.reopen(&pki).await;
     let entry = bob.endpoint.inbox_entry(two).await.unwrap().unwrap();
     assert_eq!(entry.state, InboxState::ViewConsumedUnconfirmed);
@@ -913,6 +918,22 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
             Outcome::TargetBurned
         );
     }
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    b.connected(WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        alice.endpoint.denial(two).await.unwrap() == Some(Outcome::ViewConsumedUnconfirmed)
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .history_entry(two)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        HistoryStatus::Burned
+    );
+    b.close().await;
     a.close().await;
 }
 
