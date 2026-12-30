@@ -5184,6 +5184,41 @@ async fn unknown_effect(t: &Team, tag: u32) -> (RequestId, rtk_types::AttemptId)
     (request, attempt)
 }
 
+/// §10.2, §20.1. Replaying the same complete journal for a second delivery
+/// does not turn the first delivery into an evidence gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_reconciliations_in_one_space_see_the_complete_journal() {
+    let _serial = FAILPOINTS.lock().await;
+    let t = team(4185, PrincipalKind::Agent).await;
+    let (first, _) = unknown_effect(&t, 11).await;
+    let (second, _) = unknown_effect(&t, 12).await;
+    t.broker.serve_evidence();
+    let alice = EffectRunner::new(t.alice.endpoint.clone());
+    let settle = |request| {
+        alice.reconcile(
+            &t.a,
+            t.space,
+            request,
+            Resolution::ConfirmedDone,
+            String::new(),
+        )
+    };
+    let (one, two) = tokio::join!(settle(first), settle(second));
+    one.unwrap();
+    two.unwrap();
+    t.b.synchronize_evidence(t.space).await.unwrap();
+    let bob = EffectRunner::new(t.bob.endpoint.clone());
+    for request in [first, second] {
+        assert_eq!(
+            bob.standing(t.space, request).await.unwrap(),
+            rtk_sdk::EffectStanding::Done
+        );
+    }
+    t.a.close().await;
+    t.b.close().await;
+    t.c.close().await;
+}
+
 /// §20.1, §19 step 4. A device that made no attempt itself holds a copy of one and has no log to
 /// tell it of a gap; the broker does. With the token alone it gets a proposal and records nothing.
 /// An outcome that is unknown without any gap stays the reconciler's to settle (§10.2).
