@@ -787,7 +787,12 @@ impl Delegates {
                 delegates.record(&live, reason).await;
             }
             if program.stop().await.is_err() {
-                tracing::warn!(delegate = %live.delegate.principal, "delegate process did not stop cleanly");
+                rtk_crypto::log::note!(
+                    Warn,
+                    rtk_crypto::log::Step::Agent,
+                    "delegate process did not stop cleanly",
+                    outcome = Outcome::Failed
+                );
             }
             live.gone.cancel();
         });

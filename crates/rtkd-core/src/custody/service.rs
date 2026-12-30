@@ -209,7 +209,12 @@ pub async fn run_service(service: Service, stop: impl Future<Output = ()>) -> Re
         let ended = cancellation.clone();
         tokio::spawn(async move {
             outside.ended().await;
-            tracing::error!(target: "rtk_service", "the process beside this custodian ended");
+            rtk_crypto::log::note!(
+                Error,
+                rtk_crypto::log::Step::Custodian,
+                "the process beside this custodian ended",
+                outcome = Outcome::TargetUnavailable
+            );
             ended.cancel();
         });
     }
