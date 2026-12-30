@@ -927,6 +927,10 @@ pub(crate) fn removal_view(removal: &rtk_sdk::Removal) -> rtk_api::dto::SpaceRem
 
 pub fn space_view(info: &rtk_sdk::SpaceInfo) -> rtk_api::dto::SpaceView {
     rtk_api::dto::SpaceView {
+        handle_changes: info.handle_changes.iter().map(|change| rtk_api::dto::HandleChangeView {
+            principal: change.principal, from: change.from.clone(), to: change.to.clone(),
+            initiator: change.initiator.clone(), at: change.at,
+        }).collect(),
         member_classes: info.member_classes.iter().map(|row| rtk_api::dto::MemberClassView {
             principal: row.principal, device: row.device, endpoint_reach: row.endpoint_reach,
             declared_enforcement: row.declared_enforcement, declared_wake_tier: row.declared_wake_tier,

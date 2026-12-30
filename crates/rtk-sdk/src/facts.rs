@@ -1484,6 +1484,23 @@ fn record_verified(
     if facts.kt.len() > LONGEST {
         return Err(SdkError::Outcome(Outcome::Malformed));
     }
+    if let Some(proof) = facts
+        .kt
+        .iter()
+        .filter(|proof| {
+            proof
+                .lookup
+                .entry
+                .attributes
+                .iter()
+                .any(|a| matches!(a, rtk_kt::KtAttribute::HandleRename { .. }))
+        })
+        .max_by_key(|proof| proof.lookup.head.size)
+        && proof.witnessed_at(&log.kt, now).is_some()
+        && let Some(namespace) = crate::trust::root_in(tx, trust, credential.org)?.namespace()
+    {
+        crate::org_handles::remember(tx, &proof.lookup.entry, namespace, now)?;
+    }
     tx.put(kind::PEER, credential.principal_id.as_bytes(), &facts)
 }
 

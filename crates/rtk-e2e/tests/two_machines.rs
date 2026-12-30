@@ -965,6 +965,8 @@ fn only_a_member_can_opt_into_a_handle_forward() {
     let server = Server::set_up(rtk_testkit::free_port());
     let running = server.run();
     let (member, service, principal) = server.enroll_agent();
+    let (peer, peer_service, peer_id) = server.enroll_agent();
+    let space = open_direct(&member, &peer_id);
     let old = "orchard@example.org";
     let issue = json!({"principal":principal,"handle":old});
     server
@@ -1003,6 +1005,24 @@ fn only_a_member_can_opt_into_a_handle_forward() {
             && reason.contains(&until.as_millis().to_string()),
         "{lookup}"
     );
+    let rename =
+        json!({"principal":principal,"from":"meadow@example.org","to":"river@example.org"});
+    server
+        .machine
+        .done(&["handle", "rename", "--args", &rename.to_string()]);
+    let query = json!({"handle":"river@example.org"}).to_string();
+    peer.wait_for(&["handle", "resolve", "--args", &query], |answer| {
+        (answer["principal"] == principal).then_some(())
+    });
+    let view = peer.done(&["space", "get", &space]);
+    let changes = view["handle_changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["initiator"], "requested by the principal");
+    assert_eq!(changes[1]["from"], "meadow@example.org");
+    assert_eq!(changes[1]["to"], "river@example.org");
+    assert_eq!(changes[1]["principal"], principal);
+    assert_eq!(changes[1]["initiator"], "renamed by example.org");
+    peer_service.stop();
     service.stop();
     running.stop();
 }

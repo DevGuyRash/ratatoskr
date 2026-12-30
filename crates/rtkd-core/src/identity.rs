@@ -151,6 +151,17 @@ async fn maintain_endpoint(
     }
     let published =
         maintain_session(runtime.endpoint(), &client, authority.as_ref(), members).await;
+    // Each member learns renames from the home log, without telling the issuer which
+    // spaces they share. The same bounded refresh serves bridge member lookups.
+    if let Ok(spaces) = runtime.endpoint().spaces().await
+        && !spaces.is_empty()
+        && let Ok(source) = runtime.kt_reader().await
+    {
+        let _ = runtime
+            .endpoint()
+            .keep_member_lookups_with(&source, &spaces, Some(runtime.state_directory()))
+            .await;
+    }
     // Where a recovered device removed this one, the broker still says so, and until when this one
     // can object. `rtk daemon status` and every other command then tell the person.
     if let Err(error) = &published
@@ -1330,6 +1341,8 @@ pub(crate) fn controller_set(keys: &FileKeyStore) -> Result<rtk_proto::Controlle
 struct Named {
     principal: rtk_types::PrincipalId,
     handle: String,
+    organization_initiated: bool,
+    at: rtk_types::Timestamp,
     /// The one it replaces, and until when that says where the principal went.
     instead_of: Option<(String, Option<rtk_types::Timestamp>)>,
 }
@@ -1350,6 +1363,14 @@ impl Named {
             }
         }
         if !present {
+            if let Some((from, _)) = &self.instead_of {
+                entry.attributes.push(rtk_kt::KtAttribute::HandleRename {
+                    from: from.clone(),
+                    to: self.handle.clone(),
+                    organization_initiated: self.organization_initiated,
+                    at: self.at,
+                });
+            }
             entry
                 .attributes
                 .push(rtk_kt::KtAttribute::Handle(rtk_kt::HandleBinding {
@@ -1398,6 +1419,9 @@ pub(crate) async fn give_handle(
         ));
     }
     let client = runtime.sequencer().await?;
+    let organization_initiated = rename
+        .as_ref()
+        .is_none_or(|request| request.approval.is_none());
     let from = if let Some(mut request) = rename {
         if request.principal != principal || request.to != to {
             return Err(Error::denied("rename target"));
@@ -1438,6 +1462,8 @@ pub(crate) async fn give_handle(
         .map_err(domain)?;
     let named = Named {
         principal,
+        at: endpoint.now(),
+        organization_initiated,
         handle: handle.clone(),
         instead_of: from,
     };

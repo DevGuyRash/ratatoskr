@@ -128,3 +128,82 @@ fn apply(namespace: &mut HandleNamespace<'_>, change: &Given) -> Result<()> {
     }
     Ok(())
 }
+
+/// A change of name in a space. It grants no rights and changes no membership.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleChange {
+    pub principal: PrincipalId,
+    pub from: String,
+    pub to: String,
+    pub initiator: String,
+    pub at: rtk_types::Timestamp,
+}
+
+const CHANGES: &str = "member-handle-changes";
+
+/// Keep the authenticated history when the proof arrives. Its checkpoint aging out
+/// later does not erase events or make an old name usable for addressing.
+pub(crate) fn remember(
+    tx: &crate::store::Tx<'_>,
+    entry: &rtk_kt::KtEntry,
+    namespace: &str,
+    now: rtk_types::Timestamp,
+) -> Result<()> {
+    for attribute in &entry.attributes {
+        let rtk_kt::KtAttribute::HandleRename {
+            from,
+            to,
+            at,
+            organization_initiated,
+        } = attribute
+        else {
+            continue;
+        };
+        if *at > now
+            || ![from, to].into_iter().all(|name| {
+                normalize_handle(name)
+                    .is_ok_and(|handle| handle.org == namespace && handle.as_str() == *name)
+            })
+        {
+            continue;
+        }
+        let key = [entry.principal.as_bytes().as_slice(), from.as_bytes()].concat();
+        if !tx.exists(CHANGES, &key)? {
+            tx.put(
+                CHANGES,
+                &key,
+                &HandleChange {
+                    principal: entry.principal,
+                    from: from.clone(),
+                    to: to.clone(),
+                    at: *at,
+                    initiator: if *organization_initiated {
+                        format!("renamed by {namespace}")
+                    } else {
+                        "requested by the principal".to_owned()
+                    },
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Read each current member's events once, however many devices they have.
+pub(crate) fn changes(
+    ctx: &crate::endpoint::Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    roster: &[rtk_proto::DeviceCertificate],
+) -> Result<Vec<HandleChange>> {
+    let mut events = Vec::new();
+    let members: std::collections::BTreeSet<_> = roster.iter().map(|m| m.principal).collect();
+    for principal in members {
+        for (_, change) in ctx.tx.scan::<HandleChange>(CHANGES, principal.as_bytes())? {
+            if change.at >= record.opened_at {
+                events.push(change);
+            }
+        }
+    }
+    events.sort_by_key(|change| change.at);
+    Ok(events)
+}

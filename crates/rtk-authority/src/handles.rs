@@ -300,6 +300,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         } else {
             None
         };
+        let at = self.clock.now();
+        if let (Some(from), Some(to)) = (&old, &new) {
+            entry.attributes.push(KtAttribute::HandleRename {
+                from: from.clone(),
+                to: to.clone(),
+                organization_initiated: org_initiated,
+                at,
+            });
+        }
         let mut credential = record.enrollment.credential.statement.clone();
         credential.handle = new.clone();
         record.enrollment.credential = self.sign(credential).await?;
@@ -319,7 +328,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             old,
             new,
             organization_initiated: org_initiated,
-            at: self.clock.now(),
+            at,
         };
         tx.notifications
             .push(crate::AuthorityNotification::HandleChanged(event.clone()));

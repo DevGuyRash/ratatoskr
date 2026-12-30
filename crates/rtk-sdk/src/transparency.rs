@@ -668,7 +668,7 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
     ) -> Result<()> {
-        self.refresh_lookup(source, principal, TRIES).await
+        self.refresh_lookup(source, principal, TRIES, None).await
     }
 
     /// The same with at most `tries` questions.
@@ -677,16 +677,22 @@ impl Endpoint {
         source: &KtSource,
         principal: rtk_types::PrincipalId,
         tries: usize,
+        state: Option<&std::path::Path>,
     ) -> Result<()> {
         let source = self.log_source(source, principal).await?;
         let request = kt_lookup_request(principal)?;
-        let answer = look_up_within(
-            Reader::Monitor(&source.network),
-            &source.broker,
-            request,
-            tries,
-        )
-        .await;
+        let fetcher;
+        let reader = if let Some(state) = state {
+            fetcher = crate::public_fetch::PublicFetcher::new(
+                source.network.clone(),
+                state.to_owned(),
+                self.inner.clock.clone(),
+            )?;
+            Reader::Public(&fetcher)
+        } else {
+            Reader::Monitor(&source.network)
+        };
+        let answer = look_up_within(reader, &source.broker, request, tries).await;
         if let Err(SdkError::LookupLimited(_)) = answer {
             self.run(move |ctx| {
                 let log = crate::partner::log_of_principal(ctx.tx, &ctx.inner.trust, principal)?;
@@ -785,7 +791,7 @@ impl Endpoint {
                 Ok(due)
             })
             .await?;
-        self.refresh_all(source, due, TRIES).await;
+        self.refresh_all(source, due, TRIES, None).await;
         Ok(())
     }
 
@@ -819,7 +825,7 @@ impl Endpoint {
                 Ok(due)
             })
             .await?;
-        self.refresh_all(source, due, TRIES).await;
+        self.refresh_all(source, due, TRIES, None).await;
         self.run(move |ctx| Ok(old(ctx, &principals)?.len())).await
     }
 
@@ -832,6 +838,16 @@ impl Endpoint {
         &self,
         source: &KtSource,
         spaces: &[rtk_types::SpaceId],
+    ) -> Result<()> {
+        self.keep_member_lookups_with(source, spaces, None).await
+    }
+
+    /// As above, using the installation's public fetch settings when supplied.
+    pub async fn keep_member_lookups_with(
+        &self,
+        source: &KtSource,
+        spaces: &[rtk_types::SpaceId],
+        state: Option<&std::path::Path>,
     ) -> Result<()> {
         const AT_A_TIME: usize = 8;
         /// How long a member whose lookup did not become fresh is left before it is asked again.
@@ -903,7 +919,7 @@ impl Endpoint {
                 .await?;
             // One that the log grew under is due again anyway.
             let tries = if grown { 1 } else { TRIES };
-            self.refresh_all(source, due, tries).await;
+            self.refresh_all(source, due, tries, state).await;
         }
         Ok(())
     }
@@ -915,11 +931,12 @@ impl Endpoint {
         source: &KtSource,
         principals: Vec<rtk_types::PrincipalId>,
         tries: usize,
+        state: Option<&std::path::Path>,
     ) {
         use futures::{StreamExt, stream};
         stream::iter(principals)
             .for_each_concurrent(8, |principal| async move {
-                if let Err(error) = self.refresh_lookup(source, principal, tries).await {
+                if let Err(error) = self.refresh_lookup(source, principal, tries, state).await {
                     tracing::debug!(%principal, outcome = %rtk_types::HasOutcome::outcome(&error), "lookup not refreshed");
                 }
             })

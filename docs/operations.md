@@ -174,6 +174,8 @@ On the server, run `rtk handle reserve --args '{"handle":"office@example.org"}'`
 
 To authorize a forward, the member runs `rtk handle approve --args '{"principal":"principal:…","from":"old@example.org","to":"new@example.org","forward_until":…}'` with an absolute Unix time in milliseconds up to 90 days ahead. Give the returned result privately to the operator as the arguments to `rtk handle rename`. Changing the names or deadline invalidates the signature. The operator can rename without approval by omitting the deadline. A retired name always reports `handle-retired`. While a forward is live the reason includes the principal ID, organization and deadline. Check the destination and address it explicitly.
 
+Read `handle_changes` in `rtk space get SPACE` or `rtk space list` for changes of a current member’s name since this device joined. Each event shows the principal, both full names, time and who initiated it. “Renamed by” names the organization. These events arrive when the endpoint learns the change from the witnessed home log. They require no list of shared spaces at the issuing server.
+
 ### A second computer for the same person
 
 A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.

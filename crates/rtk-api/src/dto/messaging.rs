@@ -87,9 +87,23 @@ pub struct MemberClassView {
     pub declared_wake_tier: Option<WakeTier>,
 }
 
+/// A member kept the same principal through this rename (§25 F4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct HandleChangeView {
+    #[schemars(with = "Via<PrincipalId>")]
+    pub principal: PrincipalId,
+    pub from: String,
+    pub to: String,
+    pub initiator: String,
+    #[schemars(with = "Via<Timestamp>")]
+    pub at: Timestamp,
+}
+
 /// Current visible space and its earned label.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SpaceView {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handle_changes: Vec<HandleChangeView>,
     #[serde(default)]
     pub member_classes: Vec<MemberClassView>,
     /// Full applied template policy (§6.15). Older daemons omit it.
