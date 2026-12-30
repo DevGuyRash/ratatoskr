@@ -102,6 +102,7 @@ pub mod place;
 pub mod policy;
 mod pool;
 mod posts;
+mod projection;
 mod push;
 pub mod quorum;
 #[cfg(feature = "raft")]

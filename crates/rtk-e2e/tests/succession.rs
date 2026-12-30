@@ -203,6 +203,8 @@ struct World<P, J> {
     primary: P,
     authority: J,
     evidence: J,
+    /// The replacements that the next server asks about originals it does not have.
+    replacements: Vec<rtk_broker::LogSource>,
 }
 
 impl World<SqlitePrimaryStore, SqliteJournalStore> {
@@ -232,6 +234,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             clock,
             push: Arc::new(rtk_broker::RecordingPush::new()),
             pki,
+            replacements: Vec::new(),
         }
     }
 
@@ -269,6 +272,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             }),
         )
         .postgres(self.env.pg.is_some())
+        .replacements(self.replacements.clone())
         .trust(trusting(&self.pki).trust.unwrap());
         if seed != self.env.seed {
             builder = builder.surviving_files(self.env.path("first"));
@@ -479,6 +483,293 @@ fn one_missing_file_is_withheld_alone_on_postgresql() {
 /// §18.4 AT-SUC-11. One file is missing. Another one had ended by its own time and was swept
 /// while its message lives. The last message was deleted with its file. The takeover goes on
 /// with the rest, wherever it is interrupted.
+/// The original and its copy get different replacements. The person who made the copy never comes
+/// back, and the only other reader of the copy has never seen the original's space.
+#[test]
+fn a_copy_ends_with_its_original_after_both_spaces_moved() {
+    run_journey(|| copy_follows(true));
+}
+
+#[test]
+fn a_copy_stays_when_the_former_key_is_lost() {
+    run_journey(|| copy_follows(false));
+}
+
+async fn copy_follows(predecessor: bool) {
+    let mut world = World::new().await;
+    let first = world.start(world.env.seed, None).await.unwrap();
+    let mut author = Seat::new(&world.env, &world.pki, &first, 9265).await;
+    let copier = Seat::new(&world.env, &world.pki, &first, 9266).await;
+    let mut reader = Seat::new(&world.env, &world.pki, &first, 9267).await;
+    let mut spaces = Vec::new();
+    for (owner, seed) in [(&author, SECOND), (&reader, THIRD)] {
+        let endpoint = &owner.member.endpoint;
+        let template = world.pki.template(rtk_policy::SpaceTemplate::Team);
+        let space = endpoint
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        endpoint.publish_space(&owner.client, space).await.unwrap();
+        joins(owner, &copier, space).await;
+        name_successor_of(owner, space, seed).await;
+        spaces.push(space);
+    }
+    let [source, destination] = <[_; 2]>::try_from(spaces).unwrap();
+    let (original, copy) = copies(&world.pki, &author, &copier, &reader, source, destination).await;
+    for seat in [&author, &copier, &reader] {
+        seat.client.register_endpoint_state().await.unwrap();
+        seat.client.stop().await.unwrap();
+    }
+    first.shutdown().await;
+    if !predecessor {
+        std::fs::remove_file(world.env.path("first/broker.seed")).unwrap();
+    }
+
+    let second = moves(&world, &author, source, SECOND).await;
+    world.replacements.push(rtk_broker::LogSource {
+        origin: format!("https://{}", second.local_addr()),
+        ca: world.env.ca.cert_der().to_vec(),
+        addresses: vec![second.local_addr().ip()],
+    });
+    let third = moves(&world, &reader, destination, THIRD).await;
+    author.connect(&world, source, second.local_addr()).await;
+    let burn = author.member.endpoint.request_burn(original).await.unwrap();
+    author.client.burn(burn).await.unwrap();
+    // The first question about a copy is due by now.
+    world.clock.set(120_000);
+    reader
+        .connect(&world, destination, third.local_addr())
+        .await;
+    let holds = &reader.member.endpoint;
+    if predecessor {
+        // The copy has a file of its own, which moved with the copy's space.
+        let read = holds.read_attachment(copy, 0, 4096, &reader.client).await;
+        assert_eq!(read.unwrap().as_slice(), COPIED);
+        sdk::eventually(holds, || async {
+            reader.client.burn_copies().await.unwrap();
+            holds.projection_manifest(copy).await.is_err()
+        })
+        .await;
+        assert_eq!(
+            holds.projection_manifest(copy).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+        let read = holds.read_attachment(copy, 0, 4096, &reader.client).await;
+        assert_eq!(read.unwrap_err().outcome(), Outcome::TargetBurned);
+    } else {
+        // Nobody vouches for the replacement, so its word alone deletes nothing.
+        assert_eq!(reader.client.burn_copies().await.unwrap(), 0);
+        holds.projection_manifest(copy).await.unwrap();
+    }
+    assert_eq!(
+        holds.space_info(source).await.unwrap_err().outcome(),
+        Outcome::NotFound
+    );
+    for seat in [author, reader] {
+        seat.client.stop().await.unwrap();
+    }
+    third.shutdown().await;
+    second.shutdown().await;
+}
+
+const COPIED: &[u8] = b"the file of the original";
+
+/// Move `space` to the server of `seed` with the vote of its only administrator.
+async fn moves<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+    world: &World<P, J>,
+    owner: &Seat,
+    space: SpaceId,
+    seed: [u8; 32],
+) -> Broker<P, J> {
+    let proposal = world.propose(space, seed).await.unwrap();
+    let vote = owner.vote(&proposal).await;
+    let decision = Appointment {
+        continuity: None,
+        statement: vote.statement.decision.clone(),
+        votes: vec![vote],
+    };
+    let server = world.start(seed, Some(decision.clone())).await.unwrap();
+    let installed = server.installed(space).await.unwrap();
+    owner
+        .member
+        .endpoint
+        .adopt_succession(proposal, decision, installed)
+        .await
+        .unwrap();
+    server
+}
+
+/// `copier` posts a message of `author` in the space of `reader`, with the author's leave.
+async fn copies(
+    pki: &sdk::Pki,
+    author: &Seat,
+    copier: &Seat,
+    reader: &Seat,
+    source: SpaceId,
+    destination: SpaceId,
+) -> (rtk_types::MessageRef, rtk_types::MessageRef) {
+    use rtk_types::DurationMs;
+    let (from, by) = (&author.member.endpoint, &copier.member.endpoint);
+    let thread = from.space_info(source).await.unwrap().main_thread;
+    let mut compose = rtk_sdk::Compose::new(
+        source,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "the original".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.cross_post = rtk_proto::DerivativeValue::Allow;
+    let file = from
+        .prepare_attachment(
+            source,
+            std::io::Cursor::new(COPIED.to_vec()),
+            "copied.txt".into(),
+            "text/plain".into(),
+            4096,
+            &author.client,
+        )
+        .await
+        .unwrap();
+    compose.attachments.push(file);
+    let said = from.send(compose).await.unwrap();
+    author.client.wait_accepted(said, sdk::WAIT).await.unwrap();
+    let original = from.sent_ref(said).await.unwrap();
+    let consent = from.publish_derivative_consent(source, rtk_proto::DerivativeValue::Allow);
+    let consent = consent.await.unwrap();
+    author
+        .client
+        .wait_accepted(consent, sdk::WAIT)
+        .await
+        .unwrap();
+    let declassify = rtk_policy::Right::new("declassify").unwrap();
+    let audience: std::collections::BTreeSet<_> =
+        [copier.member.principal, reader.member.principal].into();
+    let rights = [
+        "read",
+        "send",
+        "claim",
+        "approval:sign",
+        "approval:verify",
+        "declassify",
+    ];
+    let granted = from
+        .publish_authority(
+            source,
+            copier.member.principal,
+            rtk_sdk::AuthorityRules {
+                rights: Some(
+                    rights
+                        .map(|right| rtk_policy::Right::new(right).unwrap())
+                        .into(),
+                ),
+                export_grants: vec![rtk_sdk::ExportGrant {
+                    right: declassify.clone(),
+                    source_thread: Some(thread),
+                    destination,
+                    audience: audience.clone(),
+                    issued_at: pki.now(),
+                    expiry: pki.now().saturating_add(DurationMs::from_mins(10)),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    author
+        .client
+        .wait_accepted(granted, sdk::WAIT)
+        .await
+        .unwrap();
+    let selection = rtk_sdk::ExportSelection {
+        sources: vec![original],
+        destination,
+        thread: by.space_info(destination).await.unwrap().main_thread,
+        selection_rule: "explicit message selection".into(),
+        audience,
+        projection: false,
+    };
+    let capability = from
+        .grant_capability(
+            source,
+            from.device_key(),
+            [declassify].into(),
+            DurationMs::from_mins(10),
+        )
+        .await
+        .unwrap();
+    let (asked, request) = from
+        .request(rtk_sdk::RequestSpec {
+            space: source,
+            thread,
+            op: "cross-post".into(),
+            args: rtk_codec::to_vec(&selection).unwrap(),
+            capability,
+            deadline: pki.now().saturating_add(DurationMs::from_mins(10)),
+            parent: None,
+            audience: rtk_proto::Audience::ThreadSubscribers,
+            wake: rtk_types::WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    let seq = author.client.wait_accepted(asked, sdk::WAIT).await.unwrap();
+    sdk::eventually(by, || async {
+        by.space_info(source).await.unwrap().cursor >= seq
+    })
+    .await;
+    let system = by
+        .export_system_with_blobs(selection, 4096, &copier.client)
+        .await
+        .unwrap();
+    let runner = rtk_sdk::EffectRunner::new(by.clone());
+    runner
+        .claim(&copier.client, source, request, Generation(1))
+        .await
+        .unwrap();
+    let unasked = runner.run(&copier.client, source, request, &system).await;
+    assert_eq!(unasked.unwrap_err().outcome(), Outcome::PolicyDenied);
+    let until = pki.now().saturating_add(DurationMs::from_mins(10));
+    let ask = by.approval_request(source, request).await.unwrap();
+    let approve = rtk_proto::ApprovalDecision::Approve;
+    let refused = by.approve(ask, approve, until).await.unwrap_err();
+    let SdkError::CeremonyRequired(proposal) = refused else {
+        panic!("a person must confirm the copy: {refused:?}")
+    };
+    let rendered = by.proposal(proposal).await.unwrap();
+    let yes = by
+        .confirm_proposal(
+            rendered.proposal,
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap();
+    let approved = by.approve_with_ceremony(proposal, yes).await.unwrap();
+    copier
+        .client
+        .wait_accepted(approved, sdk::WAIT)
+        .await
+        .unwrap();
+    let done = runner.run(&copier.client, source, request, &system).await;
+    let rtk_sdk::EffectOutcome::Done { response, .. } = done.unwrap() else {
+        panic!("the copy must be posted")
+    };
+    let posted: rtk_sdk::OutboxId = rtk_codec::from_slice(&response.body).unwrap();
+    copier
+        .client
+        .wait_accepted(posted, sdk::WAIT)
+        .await
+        .unwrap();
+    let copy = by.sent_ref(posted).await.unwrap();
+    let holds = &reader.member.endpoint;
+    sdk::eventually(holds, || async {
+        holds.projection_manifest(copy).await.is_ok()
+    })
+    .await;
+    (original, copy)
+}
+
 async fn files_part_ways<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
     world: World<P, J>,
     predecessor: bool,
@@ -790,8 +1081,12 @@ fn postgres_pending_transfer_requires_quorum() {
 }
 
 async fn name_successor(a: &Seat, space: SpaceId) {
+    name_successor_of(a, space, SECOND).await;
+}
+
+async fn name_successor_of(a: &Seat, space: SpaceId, seed: [u8; 32]) {
     let owner = &a.member.endpoint;
-    let successor = BrokerKeys::from_seed(&SECOND, "rtk.broker.kt")
+    let successor = BrokerKeys::from_seed(&seed, "rtk.broker.kt")
         .unwrap()
         .broker_id();
     let (id, _) = owner
@@ -1939,6 +2234,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
 ) {
     let World {
         listen: _,
+        replacements: _,
         push,
         clock,
         env,

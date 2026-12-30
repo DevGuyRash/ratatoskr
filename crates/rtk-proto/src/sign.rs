@@ -98,6 +98,9 @@ pub mod classes {
     /// A source sequencer confirms a global burn for one projection (§8.8).
     pub const PROJECTION_END: StatementClass =
         StatementClass::new("ratatoskr.projection-end", KeyClass::Broker);
+    /// A sequencer names the key that goes on from it in one space (§18.4).
+    pub const SEQUENCER_HANDOVER: StatementClass =
+        StatementClass::new("ratatoskr.sequencer-handover", KeyClass::Broker);
     /// Sequencer signature on a tombstone.
     pub const TOMBSTONE: StatementClass =
         StatementClass::new("ratatoskr.tombstone", KeyClass::Broker);
@@ -233,6 +236,7 @@ pub mod classes {
         BURN_REQUEST,
         TOMBSTONE,
         PROJECTION_END,
+        SEQUENCER_HANDOVER,
         CHECKPOINT,
         DEVICE_CERTIFICATE,
         DEVICE_CERTIFICATE_RECOVERY,

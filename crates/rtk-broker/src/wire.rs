@@ -873,6 +873,9 @@ pub struct CheckProjection {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectionStatus {
     pub end: Signed<rtk_proto::ProjectionEnd>,
+    /// Each former server's word for the one after it, oldest first (§18.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handovers: Vec<Signed<rtk_proto::SequencerHandover>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -498,6 +498,7 @@ async fn derivatives<P, J>(
                 &pki.broker,
             )
             .unwrap(),
+            handovers: Vec::new(),
         };
         let count = queries.clone();
         broker.answer(
@@ -739,6 +740,7 @@ async fn derivatives<P, J>(
     let mut proof = rtk_proto::ProjectionProof {
         answer: status,
         opening: question.salt,
+        handovers: Vec::new(),
     };
     assert!(proof.check_binding(&public).is_err());
     proof.opening = binding.opening;

@@ -2981,6 +2981,8 @@ where
                     )
                 })
             }
+            // It answers for no other conversation itself, and asks for its readers.
+            (AUTHORITY_CAP, wire::ops::CHECK_PROJECTION) if !shared.sources.is_empty() => true,
             _ => spaces_of(&frame)
                 .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|s| *s == only)),
         };
@@ -4256,41 +4258,14 @@ where
         }
         wire::ops::CHECK_PROJECTION => {
             let query: wire::CheckProjection = frame.open()?;
-            let selection = rtk_proto::ProjectionEnd::selection(query.salt, &query.sources)?;
-            let checked_at = shared.now();
-            let mut burned = false;
-            for source in query.sources {
-                let Some(bytes) = shared
-                    .journals
-                    .authority_state(
-                        rtk_proto::Scope::Space(source.space),
-                        crate::journal::burn_key(source.seq),
-                    )
-                    .await?
-                else {
-                    continue;
-                };
-                let notice: rtk_proto::BurnNotice = decode(&bytes)?;
-                if notice.space == source.space
-                    && notice.seq == source.seq
-                    && notice.header_digest == source.header_digest
-                    && notice.trigger_class != rtk_proto::BurnTriggerClass::PerPrincipal
-                {
-                    burned = true;
-                    break;
-                }
-            }
-            let key = shared.keys.signing();
-            let end = Signed::sign(
-                rtk_proto::ProjectionEnd {
-                    selection,
-                    sequencer: key.verifying_key(),
-                    checked_at,
-                    burned,
+            let status = match crate::projection::answer(shared, &query).await? {
+                Some(status) => status,
+                None => match crate::projection::relay(shared, &caller, &query).await? {
+                    Some(status) => status,
+                    None => crate::projection::unknown(shared, &query)?,
                 },
-                key,
-            )?;
-            Ok(vec![Frame::wrap(0, &wire::ProjectionStatus { end })?])
+            };
+            Ok(vec![Frame::wrap(0, &status)?])
         }
         wire::ops::PROJECTION_BURN => {
             let burn: wire::ProjectionBurn = frame.open()?;

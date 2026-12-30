@@ -1647,6 +1647,14 @@ where
                 now,
             )
             .await?;
+        crate::projection::hand_over(
+            &mut tx,
+            files.predecessor(previous.holder)?.as_ref(),
+            space,
+            key,
+            lease.generation,
+        )
+        .await?;
         history.decided_at = Some(at);
         history.devices.clone_from(&source.devices);
         tx.put(StateTable::Registers, history_key(), encode(&history)?)

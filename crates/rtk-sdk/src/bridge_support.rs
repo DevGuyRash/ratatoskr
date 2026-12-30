@@ -30,10 +30,15 @@ impl crate::BrokerClient {
         let answer: rtk_broker::wire::ProjectionStatus = self
             .request(&query, std::time::Duration::from_secs(5))
             .await?;
-        let end = answer.end.verify(&key)?;
-        if end.sequencer != key
-            || end.selection != rtk_proto::ProjectionEnd::selection(salt, &query.sources)?
-        {
+        let proof = rtk_proto::ProjectionProof::following(
+            answer.end,
+            answer.handovers,
+            Default::default(),
+            &key,
+            message.space,
+        )?;
+        let end = proof.answer.statement;
+        if end.selection != rtk_proto::ProjectionEnd::selection(salt, &query.sources)? {
             return Err(Outcome::TargetMismatch.into());
         }
         Ok(end.burned)

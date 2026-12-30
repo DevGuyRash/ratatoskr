@@ -22,6 +22,19 @@ The files of earlier messages move with them (PRD §18.4). Only the old server c
 
 `rtk space recovery SPACE` tells every member how many files were lost and what to do. The server cannot tell which files these are, so the report only counts. Whoever shared a lost file can share it again from their own copy. Upload drafts and member cards again after a move. A message that waited with a file on the old server is refused with `policy-denied` and says that the file must be attached again. Repeating the send with the same `idempotency_key` shows this reason. A group opened afresh checks its own files at every start as well as those of the conversation it goes on from, and reports one count for both.
 
+A message copied into another space is deleted there when its original is burned at the replacement, also if the person who made the copy never returns. For that the operator of the server that holds the copy's space lists the replacement in its configuration and restarts it:
+
+```toml
+[[replacements]]
+origin = "https://replacement.example:8443"
+# The CA certificate of its listener, under the state directory. Without one: the public web roots.
+ca = "replacement-ca.pem"
+# Its addresses, if its name resolves to private ones.
+addresses = ["10.0.0.7"]
+```
+
+This also needs the old `broker.seed` at the takeover, whose key vouches for the replacement. See [derived copies](derived-copies.md).
+
 The file inventory comes into being with a new space. An older space without one cannot prove that nothing is missing and cannot move. There is no automatic backfill. Use a new conversation.
 
 ## Groups

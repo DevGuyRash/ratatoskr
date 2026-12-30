@@ -3482,6 +3482,7 @@ impl BrokerClient {
             return Ok(());
         }
         let target = copy.message;
+        let source = copy.sources.first().ok_or(Outcome::Malformed)?.space;
         let Some(header) = self
             .endpoint
             .run(move |ctx| {
@@ -3517,10 +3518,13 @@ impl BrokerClient {
                 .await
                 .unwrap_or_else(|_| Err(Outcome::TimedOut.into()));
         let answer = answer.and_then(|reply| {
-            let proof = rtk_proto::ProjectionProof {
-                answer: reply.end,
-                opening: binding.opening,
-            };
+            let proof = rtk_proto::ProjectionProof::following(
+                reply.end,
+                reply.handovers,
+                binding.opening,
+                &binding.sequencer,
+                source,
+            )?;
             proof.check_binding(&header)?;
             Ok(proof)
         });
@@ -3588,10 +3592,20 @@ impl BrokerClient {
                 if !batch.is_empty() {
                     ctx.tx.put(POLL, poll, &ctx.now)?;
                 }
-                batch.retain(|(copy, _)| {
-                    copy.sources.iter().all(|source| route.serves(source.space))
-                });
-                Ok(batch)
+                let mut asked = Vec::with_capacity(batch.len());
+                for (copy, binding) in batch.drain(..) {
+                    // Whoever holds only the copy has no route to the original's server. The one
+                    // that serves the copy asks for them.
+                    let here = copy.sources.iter().all(|source| route.serves(source.space))
+                        || (route.serves(copy.message.space)
+                            && copy.sources.first().map_or(Ok(false), |source| {
+                                crate::space::find(ctx.tx, source.space).map(|held| held.is_none())
+                            })?);
+                    if here {
+                        asked.push((copy, binding));
+                    }
+                }
+                Ok(asked)
             })
             .await?;
         let deadline = tokio::time::Instant::now() + ROUND;

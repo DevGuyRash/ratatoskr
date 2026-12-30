@@ -2368,6 +2368,7 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
         let changed = rtk_proto::ProjectionProof {
             answer: changed,
             opening: end.opening,
+            handovers: Vec::new(),
         };
         assert!(changed.authorizes(&proof.signed_header).is_err());
         let mut other = proof.signed_header.clone();

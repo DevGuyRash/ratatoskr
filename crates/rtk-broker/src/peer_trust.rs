@@ -35,7 +35,7 @@ pub struct PeerKt {
     pub source: Option<LogSource>,
 }
 
-/// The public surface of an org's broker, where its log is read.
+/// The public surface of a broker, where an org's log is read or a single conversation asked for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogSource {
     /// `https://host:port`, without a trailing slash.
@@ -53,11 +53,11 @@ const MAX_ANSWER: usize = 256 * 1024;
 impl LogSource {
     /// The network that reaches this log and nothing else.
     pub(crate) fn network(&self, clock: Arc<dyn rtk_env::Clock>) -> BrokerResult<rtk_net::Network> {
-        let unusable = |_| BrokerError::Config("federation: unusable log address".into());
+        let unusable = |_| BrokerError::Config("unusable address of another server".into());
         let destination = rtk_net::Destination::parse(&self.origin).map_err(unusable)?;
         if destination.protocol() != rtk_net::Protocol::Https {
             return Err(BrokerError::Config(
-                "federation: a log is read over https".into(),
+                "another server is asked over https".into(),
             ));
         }
         let mut policy = rtk_net::NetworkPolicy::default();
@@ -85,6 +85,29 @@ impl LogSource {
             others: rtk_net::SystemDns::new().map_err(unusable)?,
         };
         Ok(rtk_net::Network::new(policy, Arc::new(dns), tls))
+    }
+
+    /// Send `body` to `path` of this server. `None`: it answered that it has nothing there.
+    pub(crate) async fn post(
+        &self,
+        network: &rtk_net::Network,
+        path: &str,
+        body: zeroize::Zeroizing<Vec<u8>>,
+        limits: rtk_net::Limits,
+    ) -> BrokerResult<Option<Vec<u8>>> {
+        let unavailable = || BrokerError::refused(Outcome::TargetUnavailable);
+        let destination = rtk_net::Destination::parse(&format!("{}{path}", self.origin))
+            .map_err(|_| unavailable())?;
+        let request = rtk_net::HttpRequest::new(http::Method::POST, destination, body);
+        let answer = network
+            .send(request, limits, rtk_net::SendProgress::default())
+            .await
+            .map_err(|_| unavailable())?;
+        match answer.status {
+            http::StatusCode::OK => Ok(Some(answer.body.to_vec())),
+            http::StatusCode::NOT_FOUND => Ok(None),
+            _ => Err(unavailable()),
+        }
     }
 
     async fn read(&self, network: &rtk_net::Network, path: &str) -> BrokerResult<Vec<u8>> {

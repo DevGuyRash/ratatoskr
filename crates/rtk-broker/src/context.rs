@@ -95,6 +95,8 @@ pub(crate) struct Shared<P, J> {
     pub(crate) audit: crate::audit::AuditStore,
     pub(crate) blobs: crate::blob::BlobStore,
     pub(crate) federation: Option<Arc<crate::federation::Federation>>,
+    /// Replacements that are asked for readers of copies (§8.8).
+    pub(crate) sources: crate::projection::Sources,
     pub(crate) pools: crate::pool::Pools,
     /// What the broker offers in capability negotiation (§23.4).
     pub(crate) offer: rtk_proto::CapabilityOffer,

@@ -35,6 +35,7 @@ pub struct BrokerBuilder<P, J> {
     appointment: Option<crate::succession::Appointment>,
     storage: Option<PathBuf>,
     former_seed: Option<PathBuf>,
+    replacements: Vec<crate::LogSource>,
     primary: P,
     authority: J,
     evidence: J,
@@ -118,6 +119,7 @@ where
             appointment: None,
             storage: None,
             former_seed: None,
+            replacements: Vec::new(),
             primary,
             authority,
             evidence,
@@ -383,6 +385,14 @@ where
         self.former_seed = directory;
         self
     }
+
+    /// Servers that took single conversations over and admit only their members (§18.4). This one
+    /// asks them on behalf of a reader who has a copy whether its original was deleted (§8.8).
+    pub fn replacements(mut self, servers: Vec<crate::LogSource>) -> Self {
+        self.replacements = servers;
+        self
+    }
+
     /// Repair and check the journals, then serve.
     pub fn start(self) -> futures::future::BoxFuture<'static, BrokerResult<Broker<P, J>>> {
         // Keep the layout of journal repair and succession out of every
@@ -708,7 +718,9 @@ where
             Some(federation) => Some(crate::federation::bind(federation).await?),
             None => None,
         };
+        let sources = crate::projection::Sources::new(self.replacements, &self.clock)?;
         let shared = Arc::new(Shared {
+            sources,
             appointed,
             archive,
             operator,

@@ -46,6 +46,10 @@ pub struct BrokerConfig {
     pub push: PushConfig,
     /// Peering with other brokers (§18), when this broker federates.
     pub federation: Option<FederationConfig>,
+    /// Servers that took single conversations over (§18.4). Readers of a copy ask them through
+    /// this server whether the original was deleted (§8.8).
+    #[serde(default)]
+    pub replacements: Vec<Replacement>,
     /// Automatic HTTP-01 certificate renewal (§4.9, §5); paths resolve under state.dir.
     #[cfg(feature = "acme")]
     pub acme: Option<rtk_net::renewal::AcmeConfig>,
@@ -787,6 +791,19 @@ pub struct PeerConfig {
     /// RCE map of org IDs to independently pinned [`crate::PeerKt`] evidence. Required for
     /// peering across orgs; cluster-only peers with no homed orgs need no such map.
     pub kt: Option<PathBuf>,
+}
+
+/// A server that took over a conversation, as this one reaches it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    /// `https://host:port`, without a trailing slash.
+    pub origin: String,
+    /// The CA certificate (PEM) of its listener. Without one: the public web roots.
+    pub ca: Option<PathBuf>,
+    /// The addresses of the host. Empty: the public ones its name resolves to.
+    #[serde(default)]
+    pub addresses: Vec<std::net::IpAddr>,
 }
 
 /// Push provider credentials. Without them, push registration answers `capability-absent`.

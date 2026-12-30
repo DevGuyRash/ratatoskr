@@ -805,6 +805,10 @@ impl Route {
         if self.space.is_none() && self.moved.is_empty() {
             return true;
         }
+        // This question names no space the asker works in, and its caller chose the connection.
+        if frame.is::<rtk_broker::wire::CheckProjection>() {
+            return true;
+        }
         // Creation is local at the explicitly selected service. It must never
         // participate in the broker's partnership forwarding or appointed dispatch.
         if frame.is::<rtk_broker::wire::SpaceCreate>() {

@@ -572,7 +572,7 @@ impl<'a> Files<'a> {
 
     /// An unreadable seed stops the move while it can still be repaired. An
     /// absent one means that the predecessor is gone.
-    fn predecessor(&self, broker: BrokerId) -> BrokerResult<Option<BrokerKeys>> {
+    pub(crate) fn predecessor(&self, broker: BrokerId) -> BrokerResult<Option<BrokerKeys>> {
         for dir in &self.former {
             if !crate::keys::has_seed(dir) {
                 continue;

@@ -152,6 +152,29 @@ pub(crate) fn certificates(pem: &[u8], what: &str) -> BrokerResult<Vec<Certifica
     Ok(certificates)
 }
 
+fn replacements(config: &BrokerConfig) -> BrokerResult<Vec<crate::LogSource>> {
+    let mut servers = Vec::new();
+    for server in &config.replacements {
+        let ca = match &server.ca {
+            None => Vec::new(),
+            Some(path) => {
+                let what = "CA certificate of a replacement";
+                let found = certificates(&read(&config.state_path(path))?, what)?;
+                let [ca] = found.as_slice() else {
+                    return Err(BrokerError::Config(format!("name exactly one {what}")));
+                };
+                ca.to_vec()
+            }
+        };
+        servers.push(crate::LogSource {
+            origin: server.origin.clone(),
+            ca,
+            addresses: server.addresses.clone(),
+        });
+    }
+    Ok(servers)
+}
+
 pub(crate) fn peer_key(text: &str) -> BrokerResult<rtk_crypto::VerifyingKey> {
     data_encoding::HEXLOWER_PERMISSIVE
         .decode(text.as_bytes())
@@ -1369,6 +1392,7 @@ where
         Some(settings) => broker.federation(settings),
         None => broker,
     };
+    let broker = broker.replacements(replacements(config)?);
     // Decode every operator file before opening the listener. A conflicting persisted entry
     // can still be found only after loading the hosted log; that failure must stop the broker.
     let entries: Vec<rtk_kt::KtEntry> = config
