@@ -43,6 +43,7 @@ crates/rtk-custodian/src/commit.rs 2
 crates/rtk-custodian/src/custodian.rs 4
 crates/rtk-custodian/src/ingest.rs 1
 crates/rtk-custodian/src/rotation.rs 1
+crates/rtk-custodian/src/sidecar/server.rs 1
 crates/rtk-custodian/src/store.rs 1
 crates/rtk-custodian/src/store_pg.rs 1
 crates/rtk-custodian/src/twin.rs 1
@@ -62,6 +63,7 @@ crates/rtk-sdk/src/calls.rs 1
 crates/rtk-sdk/src/chain.rs 1
 crates/rtk-sdk/src/conformance.rs 1
 crates/rtk-sdk/src/contact.rs 5
+crates/rtk-sdk/src/contradiction_notice.rs 1
 crates/rtk-sdk/src/credential_renewal.rs 3
 crates/rtk-sdk/src/declaration.rs 1
 crates/rtk-sdk/src/delegate.rs 1
@@ -95,12 +97,12 @@ crates/rtk-sdk/src/local_delegate.rs 1
 crates/rtk-sdk/src/missed.rs 1
 crates/rtk-sdk/src/native_broker.rs 1
 crates/rtk-sdk/src/openings.rs 3
-crates/rtk-sdk/src/ops.rs 9
+crates/rtk-sdk/src/ops.rs 10
 crates/rtk-sdk/src/org_reissue.rs 1
 crates/rtk-sdk/src/outbox.rs 1
 crates/rtk-sdk/src/partner.rs 2
 crates/rtk-sdk/src/push.rs 1
-crates/rtk-sdk/src/receive.rs 11
+crates/rtk-sdk/src/receive.rs 12
 crates/rtk-sdk/src/rejoin.rs 4
 crates/rtk-sdk/src/reminder.rs 3
 crates/rtk-sdk/src/reputation.rs 2
@@ -108,6 +110,7 @@ crates/rtk-sdk/src/request_close.rs 1
 crates/rtk-sdk/src/resumption.rs 1
 crates/rtk-sdk/src/secret_consent.rs 1
 crates/rtk-sdk/src/secret_delivery.rs 1
+crates/rtk-sdk/src/secret_driver/execution.rs 1
 crates/rtk-sdk/src/secret_driver/reception.rs 1
 crates/rtk-sdk/src/secret_gate.rs 1
 crates/rtk-sdk/src/secret_proof.rs 2
@@ -123,12 +126,13 @@ crates/rtkd-core/src/agent/briefing.rs 2
 crates/rtkd-core/src/agent/file_drop.rs 2
 crates/rtkd-core/src/agent/mod.rs 10
 crates/rtkd-core/src/agent/starter.rs 1
-crates/rtkd-core/src/bound_use.rs 1
+crates/rtkd-core/src/bound_use.rs 2
 crates/rtkd-core/src/bridge_callback.rs 4
 crates/rtkd-core/src/bridge_worker.rs 7
 crates/rtkd-core/src/calls.rs 7
 crates/rtkd-core/src/config.rs 2
 crates/rtkd-core/src/consent.rs 1
+crates/rtkd-core/src/contradictions.rs 1
 crates/rtkd-core/src/custody.rs 8
 crates/rtkd-core/src/custody/remote_host.rs 2
 crates/rtkd-core/src/custody/service.rs 4
@@ -138,7 +142,7 @@ crates/rtkd-core/src/delegates/cell.rs 1
 crates/rtkd-core/src/endpoint.rs 30
 crates/rtkd-core/src/extension/broker.rs 2
 crates/rtkd-core/src/extension/effect.rs 1
-crates/rtkd-core/src/identity.rs 27
+crates/rtkd-core/src/identity.rs 28
 crates/rtkd-core/src/identity_authority.rs 4
 crates/rtkd-core/src/link_duties.rs 6
 crates/rtkd-core/src/monitoring.rs 1
@@ -172,8 +176,9 @@ crates/rtkd-core/src/secret_proxy.rs 1
 crates/rtkd-core/src/secret_reception.rs 19
 crates/rtkd-core/src/secret_run.rs 1
 crates/rtkd-core/src/secret_state.rs 1
+crates/rtkd-core/src/secret_use.rs 1
 crates/rtkd-core/src/server.rs 1
 crates/rtkd-core/src/server/copies.rs 7
 crates/rtkd-core/src/service/windows.rs 2
-crates/rtkd-core/src/webhooks.rs 10
+crates/rtkd-core/src/webhooks.rs 9
 crates/rtkd-core/src/webhooks/ingest.rs 4
