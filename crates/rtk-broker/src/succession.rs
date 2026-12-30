@@ -79,7 +79,7 @@ pub enum HistoryGap {
     )]
     Different { position: u64 },
     #[error(
-        "The server signed conflicting records. Keep both records and alert the other members and the operator. Do not install saved votes. Compare the histories through a point no later than position {last_before}. This limit does not prove agreement. For a fresh group use rtk space recover. Each remaining member must agree separately to the last verified common checkpoint and the exact membership before the quorum appoints a different eligible server."
+        "The server signed conflicting records. Keep both records and alert the other members and the operator. Do not install saved votes. Compare the histories through a point no later than position {last_before}. This limit does not prove agreement. Use rtk space recover for a fresh encrypted group. Before the quorum appoints a different eligible server, each remaining member must agree separately to the last verified common checkpoint and the exact membership."
     )]
     Conflict { last_before: u64 },
     #[error(
