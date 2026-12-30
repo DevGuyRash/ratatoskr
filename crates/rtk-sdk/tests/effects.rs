@@ -2826,6 +2826,18 @@ async fn a_human_approval_needs_a_ceremony_from_a_verified_client_on_a_separated
         )
         .await
         .unwrap();
+    // Transparency alone says nothing about the wording or flows (§20.1).
+    let refused = t
+        .carol
+        .endpoint
+        .confirm_proposal(
+            rendered.proposal.clone(),
+            CeremonyDecision::Confirm,
+            CeremonyChannel::SeparateDevice,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.outcome(), Outcome::CeremonyRequired);
     // A shell on a CC-3 host is not a separated channel for a human approval (F1).
     let shell = t
         .carol
