@@ -15,6 +15,14 @@ use zeroize::Zeroizing;
 pub const LOSS_OF_CONTROL: &str =
     "this sink keeps what it receives. A burn-by hint is advisory, with no bound.";
 pub const RETENTION_NOTICE: &str = "A sink's own retention cannot be controlled.";
+/// What a sink can do with a ping (PRD §17.3 "Ping webhook").
+pub const PING_NOTICE: &str = "A ping is a signal and authorizes nothing: whoever reads the space after it needs their own access, through a gateway their own delegate capability.";
+/// The least time for which a sink keeps the event IDs it has seen (PRD §17.3 "Replay inside the
+/// window"). One that is redriven comes under its old ID later than that.
+pub const SINK_KEEPS_IDS: rtk_types::DurationMs = rtk_types::DurationMs::from_millis(
+    rtk_types::defaults::RETRY_HORIZON.as_millis()
+        + rtk_types::defaults::SIGNATURE_FRESHNESS.as_millis(),
+);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
@@ -538,10 +546,14 @@ impl Registration {
         self.pending = None;
     }
     /// Returns a signed, nonce-bound token for the origin administrator to serve. An echo at a
-    /// caller-controlled path cannot satisfy this challenge; GET never sends the token.
+    /// caller-controlled path cannot satisfy this challenge; GET never sends the token. It names the
+    /// Ed25519 key that signs deliveries from now on, so an origin that serves the token after a
+    /// rotation was given the new key with it (PRD §17.3 "Key rotation"). A shared secret is not named:
+    /// anybody can read the token.
     pub fn challenge(
         &mut self,
         signer: &SigningKey,
+        signing_key: Option<[u8; 32]>,
         rng: &mut dyn Rng,
         now: Timestamp,
     ) -> Result<&Challenge> {
@@ -559,6 +571,7 @@ impl Registration {
             issued: now,
             nonce,
             broker: self.config.kind != Kind::Egress,
+            signing_key,
         };
         let signed =
             Signed::sign(statement, signer).map_err(|_| Error::policy("challenge signer class"))?;
@@ -700,6 +713,8 @@ pub struct ChallengeStatement {
     pub issued: Timestamp,
     pub nonce: [u8; 32],
     pub broker: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<[u8; 32]>,
 }
 impl Statement for ChallengeStatement {
     fn statement_class(&self) -> StatementClass {

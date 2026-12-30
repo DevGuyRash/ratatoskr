@@ -49,6 +49,8 @@ Base64 is the standard alphabet with padding (`data_encoding::BASE64`).
 - Compare HMAC tags in constant time (`Mac::verify_slice`). Use `verify_strict` for Ed25519.
 - **Timestamp tolerance:** the spec says only "some allowable tolerance". Both reference libraries use 300 s in both directions (too old, and too far in the future), and the PRD fixes 5 minutes.
 - **Rotation:** sign with the old and new key and send both entries in one header.
+- **Deduplication:** a fresh timestamp does not stop somebody from sending a captured request again within its five minutes, and a retry has a fresh timestamp of its own. The sink keeps each `webhook-id` for at least the retry horizon plus the freshness window (24 hours and five minutes, `registration::SINK_KEEPS_IDS`) and acts once per ID. A redriven event comes under its old ID up to seven days after its horizon.
+- **Scope:** `webhook-id` belongs to webhook events (ping and egress). A member delivery is transport: each attempt carries the broker's own request proof (PRD §4.9) and no Standard Webhooks header, and the member deduplicates the frames by message ID.
 - Svix-powered senders use the same scheme under `svix-id`, `svix-timestamp` and `svix-signature` (verified in svix-server source). The ingest sender profile should name the header set.
 
 Core code (probe `src/sw.rs`, about 80 lines with parsing):
@@ -99,6 +101,8 @@ struct CloudEvent<'a, D: Serialize> {
 **PRD vs CloudEvents:**
 - The PRD's "fields, exactly" list for pings omits `specversion`, which CloudEvents requires. Include it; it discloses nothing.
 - The registrant-added `wake_granted` is **not a legal top-level CloudEvents attribute name** (underscore). Put `kind` and `wake_granted` inside `data`, as the probe does, or rename the extension to `wakegranted`. This needs a decision recorded in the spec.
+- **What a ping allows:** nothing. A sink that is no member treats it as a signal. A member that pulls afterwards does so with its own authorization, and a pull through a gateway needs that delegate's own capability. A forged ping therefore starts a look, never a model.
+- **Pings about burn-classed messages** leave out `cursor`, `kind` and `wake_granted`, so that the sink learns only that there was activity (PRD §17.3 "Burn and webhooks", 4).
 - **Age-encrypted egress:** the PRD says intermediaries see only ciphertext, so encrypt the whole CloudEvents JSON body. The Standard Webhooks signature then covers the ciphertext bytes, which first-party code handles (probe: v1a over a non-UTF-8 body). `data_base64` would leave the envelope in clear.
 
 ## 3. RFC 9421 HTTP Message Signatures (gateway delegates, §4.9)

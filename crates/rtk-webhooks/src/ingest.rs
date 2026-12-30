@@ -104,6 +104,17 @@ impl SenderProfile {
             max_body: defaults::INGEST_BODY_MAX_SIZE,
         }
     }
+    /// This profile as an endpoint publishes it.
+    pub fn publish(self, signer: &rtk_crypto::SigningKey) -> Result<Published> {
+        let signed =
+            Signed::sign(self, signer).map_err(|_| Error::policy("sender profile signer"))?;
+        let bytes =
+            rtk_codec::to_vec(&signed).map_err(|_| Error::malformed("sender profile encoding"))?;
+        Ok(Published {
+            signed: data_encoding::BASE64URL_NOPAD.encode(&bytes),
+            signer: signer.verifying_key().to_bytes(),
+        })
+    }
     fn validate(&self) -> Result<()> {
         if self.source.is_empty()
             || self.source.len() > 2048
@@ -250,6 +261,13 @@ impl VerifiedProfile {
         &self.0
     }
 }
+/// A deployment's signed profile of its own egress, and the key a registrant takes it from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Published {
+    /// The profile as unpadded base64url.
+    pub signed: String,
+    pub signer: [u8; 32],
+}
 /// The reviewed sender records shipped so far, in the order of §25 E4.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Sender {
@@ -301,6 +319,30 @@ impl Sender {
             Self::Github => VerifiedProfile::github(source),
             Self::Telnyx => VerifiedProfile::telnyx(source),
         }
+    }
+    /// The profile of a sender that may have published its own, for the registration whose events are
+    /// recorded under `source`. The sender signs as the registrant said it does, with its own terms.
+    pub fn declared(
+        self,
+        source: String,
+        published: Option<&Published>,
+    ) -> Result<VerifiedProfile> {
+        let reviewed = self.profile(source)?;
+        let Some(Published { signed, signer }) = published else {
+            return Ok(reviewed);
+        };
+        let bytes = data_encoding::BASE64URL_NOPAD
+            .decode(signed.as_bytes())
+            .map_err(|_| Error::malformed("sender profile encoding"))?;
+        let pin = VerifyingKey::from_bytes(signer).map_err(|_| Error::malformed("profile key"))?;
+        let mut profile = VerifiedProfile::decode_signed(&bytes, &pin)?;
+        if profile.0.scheme != reviewed.0.scheme {
+            return Err(Error::malformed(
+                "the sender's profile names another scheme",
+            ));
+        }
+        profile.0.source = reviewed.0.source;
+        Ok(profile)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -836,11 +878,25 @@ impl VerifiedIngest {
         requested.min(ingest_member_ceiling)
     }
     pub fn into_payload(mut self) -> Result<Payload> {
+        let body = std::mem::take(&mut self.payload.content);
+        self.wrapped(body)
+    }
+    /// The same for an event that may be too large for a message's own words. Such a body is given
+    /// back, to go with the message as its only attachment, and the message says so.
+    pub fn into_payload_within(mut self, bytes: usize) -> Result<(Payload, Option<Vec<u8>>)> {
+        if self.payload.content.len() <= bytes {
+            return Ok((self.into_payload()?, None));
+        }
+        let body = std::mem::take(&mut self.payload.content);
+        let words = format!("The event has {} bytes. It is the attachment.", body.len());
+        Ok((self.wrapped(words.into_bytes())?, Some(body)))
+    }
+    fn wrapped(mut self, body: Vec<u8>) -> Result<Payload> {
         let wrapped = rtk_codec::to_vec(&ProvenanceBody {
             provenance: self.provenance,
             forgeability: self.forgeability,
             trust: "untrusted".into(),
-            body: std::mem::take(&mut self.payload.content),
+            body,
         })
         .map_err(|_| Error::malformed("ingest provenance encoding"))?;
         self.payload.content = wrapped;

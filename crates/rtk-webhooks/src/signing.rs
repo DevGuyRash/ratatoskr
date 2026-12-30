@@ -24,6 +24,11 @@ pub enum MacInput<'a> {
     Github {
         body: &'a [u8],
     },
+    /// Slack signs its version, the time and the body together.
+    Slack {
+        timestamp: &'a str,
+        body: &'a [u8],
+    },
 }
 impl MacInput<'_> {
     /// Called inside the custodian; not an unrestricted signing operation.
@@ -35,6 +40,11 @@ impl MacInput<'_> {
                 body,
             } => signed_content(id, timestamp, body),
             Self::Github { body } => Ok(Zeroizing::new(body.to_vec())),
+            Self::Slack { timestamp, body } => {
+                let mut signed = Zeroizing::new(format!("v0:{timestamp}:").into_bytes());
+                signed.extend_from_slice(body);
+                Ok(signed)
+            }
         }
     }
 }

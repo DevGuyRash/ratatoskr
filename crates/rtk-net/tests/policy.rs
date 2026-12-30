@@ -226,3 +226,30 @@ fn starttls_mail_destinations_require_operator_port_grants() {
         );
     }
 }
+
+#[test]
+fn names_share_a_domain_when_one_owner_could_have_both() {
+    let shared = |one: &str, other: &str| {
+        let named = |host: &str| Destination::parse(&format!("https://{host}/")).unwrap();
+        named(one).shares_domain(&named(other))
+    };
+    for (one, other) in [
+        ("broker.example.org", "broker.example.org"),
+        ("broker.example.org", "hooks.example.org"),
+        ("example.org", "a.b.example.org"),
+        ("chat.firm.co.uk", "hooks.firm.co.uk"),
+        ("192.0.2.7", "192.0.2.7"),
+        ("localhost", "localhost"),
+    ] {
+        assert!(shared(one, other), "{one} and {other}");
+    }
+    for (one, other) in [
+        ("broker.example.org", "broker.example.net"),
+        ("chat.firm.co.uk", "chat.other.co.uk"),
+        // The last two numbers of an address are nobody's domain.
+        ("192.0.2.7", "198.51.2.7"),
+        ("localhost", "example.org"),
+    ] {
+        assert!(!shared(one, other), "{one} and {other}");
+    }
+}
