@@ -125,7 +125,7 @@ windows-service.workspace = true
 windows-sys.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { workspace = true, features = ["mount", "sched", "resource"] }
+nix = { workspace = true, features = ["mount", "sched", "resource", "term"] }
 landlock.workspace = true
 seccompiler.workspace = true
 rustix = { workspace = true, features = ["fs"] }

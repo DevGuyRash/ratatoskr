@@ -422,6 +422,20 @@ enum RemoteStep {
         release_trust: Option<PathBuf>,
         #[arg(long, requires = "release_trust")]
         conformance: Option<PathBuf>,
+        /// Linux. Absolute path to the trusted PKCS#11 module. Pipe the PIN on stdin
+        /// at init and serve. The HSM unlocks the store, whose keys live in memory while serving.
+        #[arg(long, requires_all = ["pkcs11_token","pkcs11_id"], conflicts_with = "secret_service")]
+        pkcs11_module: Option<PathBuf>,
+        /// Unique PKCS#11 token label.
+        #[arg(long, requires = "pkcs11_module")]
+        pkcs11_token: Option<String>,
+        /// Hexadecimal ID of a dedicated 256-bit HMAC key on that token.
+        #[arg(long, requires = "pkcs11_module")]
+        pkcs11_id: Option<String>,
+        /// Linux. Unlock from Secret Service with attribute ratatoskr-custodian=NAME.
+        /// Neither external source alone earns SC-1 or attests the hardware.
+        #[arg(long, value_name = "NAME")]
+        secret_service: Option<String>,
     },
     /// On the custodian's machine, after each update of this program: take the release signers'
     /// conformance record for the new build. A running custodian states its class with it when it
@@ -2038,7 +2052,25 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
             listen,
             release_trust,
             conformance,
+            pkcs11_module,
+            pkcs11_token,
+            pkcs11_id,
+            secret_service,
         } => {
+            use remote_host::KeySource;
+            let source = match (pkcs11_module, pkcs11_token, pkcs11_id, secret_service) {
+                (Some(module), Some(token), Some(id), None) => {
+                    KeySource::Pkcs11 { module, token, id }
+                }
+                (None, None, None, Some(name)) => KeySource::SecretService { name },
+                (None, None, None, None) => KeySource::Machine,
+                _ => {
+                    return Err(Error::refused(
+                        Outcome::Malformed,
+                        "choose one complete custodian key source",
+                    ));
+                }
+            };
             remote_host::init(
                 &state_dir,
                 &url,
@@ -2046,6 +2078,7 @@ async fn remote_custodian(step: RemoteStep) -> Result<()> {
                 listen,
                 release_trust.as_deref(),
                 conformance.as_deref(),
+                source,
             )
             .await
         }

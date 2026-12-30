@@ -176,6 +176,39 @@ fn a_key_file_moved_on_purpose_keeps_its_keys_and_counter() {
 
 #[cfg(unix)]
 #[test]
+fn rewrapping_retires_the_machine_key_and_preserves_the_bound_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.rce");
+    let local = MachineKey::load_or_create(&dir.path().join("machine.key")).unwrap();
+    let external = Passphrase::new("a different unlock for the restored store".into());
+    let here = machine("here");
+    let store = FileKeyStore::create(&path, Unlock::MachineKey(&local), AT_BOUND, &here).unwrap();
+    let key = SigningKey::generate(&mut SeededRng::from_u64(72), KeyClass::Device);
+    store.put_signing_key("device", &key).unwrap();
+    let counter = store.advance_state_counter().unwrap();
+    store.rewrap(Unlock::Passphrase(&external)).unwrap();
+    assert!(matches!(
+        FileKeyStore::open(&path, Unlock::MachineKey(&local), &here),
+        Err(KeyStoreError::UnlockFailed)
+    ));
+    assert!(matches!(
+        FileKeyStore::open(&path, Unlock::Passphrase(&external), &machine("elsewhere")),
+        Err(KeyStoreError::MachineBindingMismatch)
+    ));
+    let reopened = FileKeyStore::open(&path, Unlock::Passphrase(&external), &here).unwrap();
+    assert_eq!(reopened.state_counter(), counter);
+    assert_eq!(
+        reopened
+            .signing_key("device")
+            .unwrap()
+            .unwrap()
+            .verifying_key(),
+        key.verifying_key()
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn the_machine_key_is_private_and_stable() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("machine.key");

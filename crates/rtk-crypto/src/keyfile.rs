@@ -342,6 +342,16 @@ impl FileKeyStore {
         Self::unlock(path, unlock, Some(machine))
     }
 
+    /// Atomically replace the unlock secret of this open file (§4.4), preserving the
+    /// machine binding, parameters, entries and counter. Reopen after the change.
+    pub fn rewrap(mut self, unlock: Unlock<'_>) -> Result<(), KeyStoreError> {
+        self.wrap_key = self
+            .params
+            .argon2id
+            .derive_key(unlock.secret(), &self.params.salt)?;
+        self.persist(&lock(&self.state))
+    }
+
     /// Bind the key file at `path`, wrapped under `unlock`, to `machine` in place of the machine it
     /// was made on. Only for moving a whole installation deliberately (§19): everywhere else a key
     /// file from another machine is refused (§4.4).

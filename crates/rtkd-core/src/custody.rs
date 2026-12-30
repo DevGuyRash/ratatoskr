@@ -1731,34 +1731,43 @@ pub(crate) fn pool() -> Result<Arc<ComputePool>> {
     ))
 }
 pub(crate) fn key_store(path: &Path) -> Result<Arc<FileKeyStore>> {
-    key_store_under(path, MachineKey::load_or_create)
+    key_store_under(path, MachineKey::load_or_create, None)
 }
 fn key_store_under(
     path: &Path,
     machine_key: fn(&Path) -> std::result::Result<MachineKey, rtk_crypto::KeyStoreError>,
+    external: Option<rtk_crypto::Passphrase>,
 ) -> Result<Arc<FileKeyStore>> {
-    key_store_named(path, machine_key, "keys.rce")
+    key_store_named(path, machine_key, "keys.rce", external)
 }
 pub(crate) fn key_store_named(
     path: &Path,
     machine_key: fn(&Path) -> std::result::Result<MachineKey, rtk_crypto::KeyStoreError>,
     name: &str,
+    external: Option<rtk_crypto::Passphrase>,
 ) -> Result<Arc<FileKeyStore>> {
     rtk_ipc::ensure_secure_socket_dir(path)?;
     let machine = MachineId::detect().map_err(domain)?;
-    let key = machine_key(&path.join("machine.key")).map_err(domain)?;
-    let file = path.join(name);
-    let store = if file.exists() {
-        FileKeyStore::open(&file, Unlock::MachineKey(&key), &machine)
+    let key;
+    let unlock = if let Some(secret) = external.as_ref() {
+        Unlock::Passphrase(secret)
     } else {
-        FileKeyStore::create(
-            &file,
-            Unlock::MachineKey(&key),
-            Default::default(),
-            &machine,
-        )
+        key = machine_key(&path.join("machine.key")).map_err(domain)?;
+        Unlock::MachineKey(&key)
+    };
+    let file = path.join(name);
+    let store = if file.try_exists()? {
+        FileKeyStore::open(&file, unlock, &machine)
+    } else {
+        FileKeyStore::create(&file, unlock, Default::default(), &machine)
     }
-    .map_err(domain)?;
+    .map_err(|error| {
+        if external.is_some() && matches!(error, rtk_crypto::KeyStoreError::UnlockFailed) {
+            Error::refused(error.outcome(), "the external key could not unlock this custodian. Restore its original key and state")
+        } else {
+            domain(error)
+        }
+    })?;
     Ok(Arc::new(store))
 }
 
@@ -1800,6 +1809,7 @@ struct Opened {
 async fn open_role(
     state: &Path,
     installed: Option<CellBackend>,
+    external: Option<rtk_crypto::Passphrase>,
     conformance: impl FnOnce([u8; 32]) -> ConformanceInput,
     restart: CancellationToken,
 ) -> Result<Opened> {
@@ -1818,7 +1828,7 @@ async fn open_role(
     let machine_key = MachineKey::load_or_create;
     let (keys, build_digest) = compute
         .submit(move || {
-            let keys = key_store_under(&store_directory, machine_key)?;
+            let keys = key_store_under(&store_directory, machine_key, external)?;
             let digest =
                 crate::process::file_digest(std::fs::File::open(std::env::current_exe()?)?)?;
             Ok::<_, Error>((keys, digest))
@@ -2435,6 +2445,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         restores,
     } = open_role(
         &state,
+        None,
         None,
         |build| user_install(stated_at(&state, build), build),
         context.cancellation.clone(),
