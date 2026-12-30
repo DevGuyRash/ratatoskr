@@ -2699,6 +2699,127 @@ async fn ones_own_invitation_waits_for_a_device_that_was_just_linked() {
     team.close().await;
 }
 
+/// A phone already has a card when the laptop links. Only the laptop should be asked,
+/// even across a restart while waiting for its card (§4.3, §6.11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_invites_only_the_new_computer_to_the_note_to_self() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7481, 1).await;
+    let phone = team.link(ALICE, 7482).await;
+    let laptop = team.link_unseen(ALICE, 7483).await;
+    team.consult_log().await;
+    let notes = team.note_to_self(ALICE).await;
+    for who in [phone, laptop] {
+        team.answer(who, ConsentAction::Admission, ConsentDecision::Ask)
+            .await;
+    }
+    team.members[ALICE]
+        .endpoint
+        .invite_linked_computer(notes, team.members[laptop].device)
+        .await
+        .unwrap();
+    team.pass(ALICE).await.unwrap();
+    team.pass(phone).await.unwrap();
+    team.restart(ALICE).await;
+    team.until("the laptop alone is asked", async || {
+        !team.members[laptop]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert!(
+        team.members[phone]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sdk::accept_from_airlock(&team.members[laptop], notes).await;
+    assert_eq!(
+        team.settled(ALICE, ALICE).await,
+        IntroductionStatus::Accepted
+    );
+    assert!(team.is_in(laptop).await);
+    team.pass(phone).await.unwrap();
+    assert!(
+        team.members[phone]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    team.close().await;
+}
+
+/// A second link can finish while the first device is offline. The phone is not a target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_links_wait_for_their_own_computers() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7521, 1).await;
+    let phone = team.link(ALICE, 7522).await;
+    let first = team.link_unseen(ALICE, 7523).await;
+    team.consult_log().await;
+    let notes = team.note_to_self(ALICE).await;
+    let owner = team.members[ALICE].endpoint.clone();
+    owner
+        .invite_linked_computer(notes, team.members[first].device)
+        .await
+        .unwrap();
+    let second = team.link(ALICE, 7524).await;
+    team.consult_log().await;
+    owner
+        .invite_linked_computer(notes, team.members[second].device)
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        let _ = team.pass(ALICE).await;
+        let _ = team.pass(second).await;
+        let _ = team.pass(phone).await;
+        if team.is_in(second).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(team.is_in(second).await);
+    assert!(!team.is_in(phone).await && !team.is_asked(phone).await);
+    team.close().await;
+}
+
+/// The first computer waits for a link that was given up. An invitation by hand still has to
+/// reach the person's other computer (§4.3, §6.11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_by_hand_reaches_another_computer_than_the_linked_one() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7491, 1).await;
+    let given_up = team.link_unseen(ALICE, 7492).await;
+    team.consult_log().await;
+    let notes = team.note_to_self(ALICE).await;
+    team.members[ALICE]
+        .endpoint
+        .invite_linked_computer(notes, team.members[given_up].device)
+        .await
+        .unwrap();
+    team.pass(ALICE).await.unwrap();
+    let laptop = team.link(ALICE, 7493).await;
+    team.consult_log().await;
+    team.invite(ALICE, ALICE).await;
+    for _ in 0..60 {
+        let _ = team.pass(ALICE).await;
+        let _ = team.pass(laptop).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        team.is_in(laptop).await,
+        "the invitation by hand did nothing"
+    );
+    team.close().await;
+}
+
 /// A person's note-to-self is on every computer of theirs that they let into it (§6.11), also where
 /// that computer made one of its own before. The invitation counts as accepted once the computer is
 /// in, and as refused where it says no.

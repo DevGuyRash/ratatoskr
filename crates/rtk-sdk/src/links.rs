@@ -2538,6 +2538,15 @@ struct PasteState {
     note: Option<crate::OutboxId>,
 }
 
+pub(crate) fn paste_spaces(ctx: &Ctx<'_>) -> Result<BTreeSet<SpaceId>> {
+    Ok(ctx
+        .tx
+        .scan::<PasteState>(PASTE, &[])?
+        .into_iter()
+        .map(|(_, state)| state.space)
+        .collect())
+}
+
 impl Endpoint {
     /// Allocate the paste's note-to-self space once for the canonical paste `intent`.
     pub async fn prepare_paste(

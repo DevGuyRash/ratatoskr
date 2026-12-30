@@ -223,9 +223,10 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let decision = rtk_sdk::proposal_decision(&held.proposal).map_err(domain)?;
-            if let rtk_sdk::TypedDecision::Identity(_) = decision {
+            if let rtk_sdk::TypedDecision::Identity(identity) = decision {
                 let answer =
-                    crate::identity::confirm(&endpoint, input.proposal, confirmation).await;
+                    crate::identity::confirm(&endpoint, input.proposal, &identity, confirmation)
+                        .await;
                 context
                     .changes
                     .send_modify(|value| *value = value.wrapping_add(1));

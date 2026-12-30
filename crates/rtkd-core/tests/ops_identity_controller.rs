@@ -4083,7 +4083,7 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
     let a = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
     // Two more devices of the principal: one that will be lost, and a linked device that learned
     // of it before it was removed.
-    let (lost_dir, lost_runtime) = new_device(&f).await;
+    let (lost_dir, lost_runtime, lost_key) = new_device_with_key(&f).await;
     let lost = api::Api::start(lost_dir.path(), lost_runtime.clone()).await;
     let lost_device = approve_link(&f, &a, &lost)
         .await
@@ -4093,7 +4093,7 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
         .statement
         .device;
     lost.close().await;
-    drop(lost_runtime);
+
     let (d_dir, d_runtime) = new_device(&f).await;
     let d = api::Api::start(d_dir.path(), d_runtime.clone()).await;
     let approval = approve_link(&f, &a, &d).await;
@@ -4113,6 +4113,22 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
             .any(|certificate| certificate.device == lost_device)
     };
     assert!(listed().await);
+
+    // A pending link, confirmed by the device about to be removed, is still on the way.
+    let (_place, next) = new_device(&f).await;
+    let owner = d_runtime.endpoint();
+    let invitation = owner.link_invitation().await.unwrap();
+    let (offer, _) = next
+        .endpoint()
+        .link_offer(invitation.clone())
+        .await
+        .unwrap();
+    let proposed_link = owner.propose_link(invitation, offer).await.unwrap();
+    let rtk_sdk::LinkProposal::Pending(link) = proposed_link else {
+        panic!("a new link needs a ceremony");
+    };
+    let answer = confirmation(&d, lost_runtime.endpoint(), &lost_key, link).await;
+    drop(lost_runtime);
 
     // The first device removes the lost one (§4.6, first loss case) and publishes the shrunk set.
     let proposal = proposed(
@@ -4136,8 +4152,19 @@ async fn a_device_removed_by_one_device_stays_out_of_kt_when_another_publishes()
     );
     assert!(!listed().await);
 
-    // The linked device's maintenance learns the removal from the principal's journal before it
-    // publishes: the removed device never comes back.
+    // Before maintenance, the computer has not seen the removal. Confirmation itself
+    // must catch up, even though this is a signed separate-device answer.
+    assert!(owner.identity_certificate(lost_device).await.is_ok());
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            proposal: link,
+            confirmation: Some(answer),
+            secret_grants: vec![],
+        })
+        .await,
+        Outcome::NotAdmitted,
+    );
+    assert!(owner.identity_certificate(next.device()).await.is_err());
     rtkd_core::identity::maintain(&d_runtime).await.unwrap();
     assert!(!listed().await);
     assert!(

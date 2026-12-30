@@ -1,3 +1,4 @@
+pub use crate::computer::Computer;
 use crate::{
     DaemonLease, DriverTask, Invocation, NativeOpen, SurfaceClient, SurfaceError,
     daemon_state_for_socket, expected_uid_from_environment, json_arguments,
@@ -468,6 +469,11 @@ pub enum Command {
     Checkpoint(JsonArgs),
     /// Join an organization, invite somebody, and keep or use a recovery code.
     Enroll(EnrollArgs),
+    /// Link another computer to your identity with a comparison on a separate device.
+    Computer {
+        #[command(subcommand)]
+        command: Computer,
+    },
     /// Devices of a principal. Without a subcommand: what is gone if every device and the
     /// recovery code are lost.
     Device {
@@ -1939,6 +1945,11 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
         let artifact = match text.strip_prefix('@') {
             Some(path) => std::fs::read_to_string(path).map_err(|_| SurfaceError::Malformed)?,
             None => text.clone(),
+        };
+        let artifact = if field == "approval" {
+            crate::computer::unwrap_approval(&artifact)
+        } else {
+            artifact
         };
         let request = serde_json::json!({
             "new_device": false,
@@ -3785,6 +3796,7 @@ pub fn invocation(command: Command) -> Result<Option<Invocation>, (OperationId, 
         Command::Burn(args) => generic(OperationId::Burn, &args).map(Some),
         Command::BurnOwnCopy(args) => generic(OperationId::BurnOwnCopy, &args).map(Some),
         Command::Checkpoint(args) => generic(OperationId::Checkpoint, &args).map(Some),
+        Command::Computer { command } => crate::computer::begin(command).map(Some),
         Command::Enroll(args) => enroll_invocation(&args).map(Some),
         Command::Device { command: None } => {
             security_question(&SecurityQuestion::RecoveryLoss {}).map(Some)
@@ -3976,7 +3988,7 @@ fn operation_hint(command: &Command) -> OperationId {
         Command::Burn(_) => OperationId::Burn,
         Command::BurnOwnCopy(_) => OperationId::BurnOwnCopy,
         Command::Checkpoint(_) => OperationId::Checkpoint,
-        Command::Enroll(_) => OperationId::Enroll,
+        Command::Enroll(_) | Command::Computer { .. } => OperationId::Enroll,
         Command::Device { command } => command
             .as_ref()
             .map_or(OperationId::SecurityAnswer, DeviceCommand::operation),
@@ -5044,6 +5056,52 @@ where
         }
         registers_service = own && !args.no_service;
     }
+    let computer = match &cli.command {
+        Command::Computer { command } => Some(*command),
+        _ => None,
+    };
+    if computer.is_some() && (cli.json || cli.api_token_stdin || cli.agent.is_some()) {
+        let value = reported(
+            OperationId::Enroll,
+            Outcome::Malformed,
+            Some(
+                "This guided command uses the installation and reads handoffs from stdin. For automation use the invite, offer, approve and install steps of enroll.",
+            ),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
+    let joining = matches!(computer, Some(Computer::Join));
+    if joining {
+        let state = cli
+            .state_dir
+            .clone()
+            .unwrap_or_else(crate::default_state_dir);
+        if crate::workspace::daemon_device(&state).is_some() {
+            let value = reported(
+                OperationId::Enroll,
+                Outcome::PolicyDenied,
+                Some("This computer already has an identity. Run `rtk up` here to continue."),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+        let connected = std::fs::read_to_string(state.join("daemon.toml"))
+            .ok()
+            .and_then(|text| rtkd_core::config::DaemonConfig::from_toml(&text).ok())
+            .is_some_and(|config| config.broker_endpoint().is_some());
+        if !connected || cli.socket.is_some() || cli.service.is_some() {
+            let value = reported(
+                OperationId::Enroll,
+                Outcome::NotAdmitted,
+                Some(
+                    "Use a fresh state directory on the new computer and run `rtk connect` for the same server first. Run this command there without a service or socket.",
+                ),
+            );
+            emit_line(render(&value, cli.json));
+            return response_exit_code(&value);
+        }
+    }
     let approval = match &cli.command {
         Command::Enroll(args) => args.approve_device_code.clone(),
         _ => None,
@@ -5262,11 +5320,12 @@ where
         if let Some(crate::session::Decision::Consent(request)) = &mut invocation.decision {
             request.agent = agent.take().map(|agent| agent.name.to_owned());
         }
-        let start =
-            (cli.start_daemon || operation == OperationId::Up).then_some(crate::session::Start {
+        let start = (cli.start_daemon || joining || operation == OperationId::Up).then_some(
+            crate::session::Start {
                 share: false,
                 person,
-            });
+            },
+        );
         // Startup installs process-wide handlers even when we end up joining another
         // daemon. Listen across the handover so a signal there also ends the watch.
         if start.is_some() {
@@ -5317,6 +5376,17 @@ where
             }
         }
     };
+    if joining && lease.is_none() {
+        let value = reported(
+            operation,
+            Outcome::PolicyDenied,
+            Some(
+                "The new computer needs a fresh installation. Stop its daemon first so this command can restart it after linking.",
+            ),
+        );
+        emit_line(render(&value, cli.json));
+        return response_exit_code(&value);
+    }
     if operation != OperationId::DaemonStatus {
         warn_expiring(&client).await;
     }
@@ -5593,6 +5663,15 @@ where
                 return response_exit_code(&value);
             }
         };
+        if let Some(side) = computer
+            && value["reply"]["status"] == "completed"
+        {
+            let link = crate::computer::link(side, &client, call_timeout, &value);
+            value = match await_with_daemon_shutdown(&mut stop, &mut lease, link).await {
+                Ok(reply) => reply,
+                Err(()) => return 130,
+            };
+        }
         if matches!(
             operation,
             OperationId::SecretPut | OperationId::SecretRestore
@@ -5746,6 +5825,50 @@ where
                 if told.is_empty() { "" } else { " " },
             )
             .into();
+        }
+        if let Some(side) = computer
+            && value["reply"]["status"] == "completed"
+        {
+            match side {
+                Computer::Add => {
+                    if let Some(note) = value["reply"]["result"]["note"].as_str() {
+                        eprintln!("{note}");
+                    }
+                    eprintln!("Copy the whole approval block, including the backslashes.");
+                    if let Some(approval) = value["reply"]["result"]["approval"].as_str() {
+                        emit_line(crate::computer::wrap_approval(approval));
+                        shown = true;
+                    }
+                }
+                Computer::Join => {
+                    shown = true;
+                    if let Some(initial) = lease.take() {
+                        eprintln!(
+                            "Linked. If interrupted, run `rtk daemon run` and `rtk up` here to continue."
+                        );
+                        initial.shutdown().await;
+                        let state = cli
+                            .state_dir
+                            .clone()
+                            .unwrap_or_else(crate::default_state_dir);
+                        let mut restarted = None;
+                        let notes =
+                            crate::computer::open_notes(&state, &mut restarted, call_timeout);
+                        let reply = await_with_daemon_shutdown(&mut stop, &mut lease, notes).await;
+                        lease = restarted;
+                        match reply {
+                            Ok(reply) => value = reply,
+                            Err(()) => {
+                                if let Some(lease) = lease {
+                                    lease.shutdown().await;
+                                }
+                                return 130;
+                            }
+                        }
+                        shown = value["reply"]["status"] == "completed";
+                    }
+                }
+            }
         }
         if registers_service && value["reply"]["status"] == "completed" {
             // The service takes the state over from the daemon this command started.

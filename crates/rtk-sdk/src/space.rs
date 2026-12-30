@@ -1428,6 +1428,8 @@ pub struct AirlockItem {
     pub who: crate::Who,
     /// An introduction from a principal sharing no space with this one; otherwise an `ask`.
     pub introduction: bool,
+    /// Whether the membership lock is this principal's note-to-self (§6.11).
+    pub solo: bool,
     /// Whether it opens a direct space with the sender.
     pub direct: bool,
     /// What the inviter calls the space: untrusted.
@@ -1967,6 +1969,7 @@ impl Endpoint {
                     inviter: statement.inviter,
                     who: entry.who.clone(),
                     introduction: entry.introduction,
+                    solo: matches!(statement.group.membership, MembershipLock::Solo(_)),
                     direct: matches!(statement.group.membership, MembershipLock::Pair(..)),
                     name: statement.policy.name.clone(),
                     label: statement.policy.label,
@@ -2085,18 +2088,35 @@ impl Endpoint {
         .await
     }
 
-    /// Solo spaces this device still belongs to (§4.6). Selecting candidates from
-    /// the records avoids evaluating other spaces' labels and verification.
+    /// Solo spaces this device still belongs to (§4.6), including transient pastes.
     pub async fn solo_spaces(&self) -> Result<Vec<SpaceId>> {
-        self.run(|ctx| {
-            Ok(all(ctx.tx)?
-                .into_iter()
-                .filter(|record| {
-                    record.policy.kind == SpaceKind::Solo
-                        && !matches!(record.state, SpaceState::Rejoining | SpaceState::Removed)
-                })
-                .map(|record| record.space)
-                .collect())
+        self.solo_candidates(false).await.map(|(spaces, _)| spaces)
+    }
+
+    /// Usable note-to-self spaces and whether this device ever belonged to one (§4.6).
+    /// A transient paste is not a notebook, whatever its display name.
+    pub async fn note_spaces(&self) -> Result<(Vec<SpaceId>, bool)> {
+        self.solo_candidates(true).await
+    }
+
+    async fn solo_candidates(&self, notes_only: bool) -> Result<(Vec<SpaceId>, bool)> {
+        self.run(move |ctx| {
+            let pastes = if notes_only {
+                crate::links::paste_spaces(ctx)?
+            } else {
+                BTreeSet::new()
+            };
+            let mut usable = Vec::new();
+            let mut known = false;
+            for record in all(ctx.tx)? {
+                if record.policy.kind == SpaceKind::Solo && !pastes.contains(&record.space) {
+                    known = true;
+                    if !matches!(record.state, SpaceState::Rejoining | SpaceState::Removed) {
+                        usable.push(record.space);
+                    }
+                }
+            }
+            Ok((usable, known))
         })
         .await
     }

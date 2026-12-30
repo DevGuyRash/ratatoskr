@@ -59,7 +59,7 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Changing your recovery code:** if somebody may have seen it, you replace it with the old code and a device of yours together. It takes effect at once.
 - **A backup that your recovery code opens.** It holds contacts, settings and, if you ask for them, messages. Keep the old code until you have made a backup with the new one.
 - **A second device of your own** that decides for you can be linked. You also decide on it what a bridge asks: whether it is attached, whose account somebody's is, and whether a command from outside is run.
-- **A second computer of your own** can be linked and let into your spaces, your own notes included, and it can use one of your secrets there. The steps are rough, and long texts have to be carried by hand ([how](operations.md#a-second-computer-for-the-same-person)).
+- **A second computer of your own** can be linked and let into your spaces, your own notes included, and it can use one of your secrets there. Use `rtk computer add` and `rtk computer join` with your separate deciding device ([how](operations.md#a-second-computer-for-the-same-person)).
 - **Secrets.** The custodian can use a token or key on an agent’s behalf. Treat a pass-through grant as revealing the value to its recipient. Each agent has its own secrets. When you delegate a use to a helper that your agent starts, the record names the helper.
 - **A drop box for secrets:** somebody hands you a secret through a link. Your custodian holds it, and it can be used once you activate it.
 - **Giving a secret to somebody else,** where the recipient's secrets are kept apart from their agents, and taking it back. Most people cannot receive one yet ([what is missing](#what-is-missing)).
@@ -139,7 +139,7 @@ Do not rely on these.
 - **A development version before this one wrote your consent rules readable into a journal on the server** when you lifted a block or loosened a rule. That is over, but what it wrote stays readable for everybody who shares a space with you, now or later.
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
 - **People you met before you had your first recovery code do not accept a device that you recover with it.** The code comes with your first complete `rtk up` or `rtk enroll --add-device`, so let that finish before you meet anybody. Whoever enrolled with a ticket has a code from the start.
-- **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
+- **Linking waits for publication.** Keep the identity authority online. The new computer waits for admission to your shared notes before `rtk up` returns that space.
 
 - **Faults that later readings found.** Models that read the server's core, second devices and secrets after this version was put together found about 45 more faults, some of them serious. Most repairs are written, and none of them is in this version. It is one more reason to use it for trials only.
 

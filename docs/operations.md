@@ -242,37 +242,16 @@ An authority can register an `SshForge` source with the account and HTTPS URL of
 
 ### A second computer for the same person
 
-A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
+Use `rtk computer add` on the first computer and `rtk computer join` on the new one. Both can then write as you. The device that decides for you stays separate. [Set up that device](../crates/rtkd-core/README.md#second-device) first. Keep the first daemon running. On the new computer, use a fresh state directory, run `rtk connect connection.toml --fingerprint '…'` for the same server and leave the daemon stopped. Do not run `rtk up` there before linking.
 
-1. **New:** `rtk connect connection.toml --fingerprint '…'`, with the file and fingerprint of the same server.
-2. **First:** ask for an invitation, and carry the `invitation` from the answer to the new computer.
+1. Start both commands. **Finish confirmation within 15 minutes of the invitation.** Carry the invitation to the new computer, then carry its offer back. Use a channel outside the broker. Paste each line as it stands or enter `@FILE` for a file containing it. Keep the comparison code on the new computer.
+2. Take the next line from the first computer to `rtkd device confirm --state-dir DIR` on the separate device. **Compare the linking code on that device with the new computer's. Stop if they differ.** If they match, follow the separate device's prompt and bring its signed answer back to the first computer. If the proposal has expired or has not begun, check the clocks before trying again.
+3. The first computer waits for the organization's identity authority to publish the certificate. Paste the whole approval block on the new computer, including the backslashes and line breaks, or enter `@FILE` for a file containing the block. The new computer restarts its daemon and waits for an invitation to your note-to-self. If asked, use `rtkd device confirm --state-dir DIR` again to review that invitation and return the signed answer to the **new** computer. Linking alone gives it no space keys.
+4. Once it reports that the shared notes are ready, keep receiving with `rtk daemon run` on the new computer. Both computers now show the same `solo` in `rtk up`. New notes and blocks travel between them. For other spaces, invite your own ID with `rtk invite SPACE PRINCIPAL` where you may do so and review each invitation on the new computer. Earlier messages stay where they were.
 
-   ```sh
-   rtk enroll --args '{"new_device":false,"display_name":"","link":{"step":"invite"}}'
-   ```
+**If interrupted**, a confirmed link can wait for a separate authority to come online. Before installation, you can restart both commands with the same devices and state directories. Or save the line printed before confirmation and repeat that approve request on the first computer. An approval saved in a file can be installed with `rtk --start-daemon enroll --accept @FILE`. After installation, run `rtk daemon run` and, in another terminal, `rtk up` on the new computer. While it waits for the shared space, `rtk airlock list` shows pending invitations. If the invitation ended or another was in progress, invite your own ID into the first computer's `solo` space. That manual invitation goes to your eligible devices outside the space. A computer waiting to join makes no private copy. If the admitting device is revoked or the new computer was removed from the shared notes, it gets its own notes instead.
 
-3. **New:** answer it. Write this to `offer.json` and run `rtk --start-daemon enroll --args @offer.json`. Carry the `offer` back, and note the `code`.
-
-   ```json
-   {"new_device": false, "display_name": "", "link": {"step": "offer", "invitation": "INVITATION"}}
-   ```
-
-4. **First:** write this to `approve.json` and run `rtk enroll --args @approve.json`. It answers `ceremony-required` with a proposal. That is no error: the person has to decide.
-
-   ```json
-   {"new_device": false, "display_name": "", "link": {"step": "approve", "invitation": "INVITATION", "offer": "OFFER"}}
-   ```
-
-5. **Phone:** give what `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'` prints on the first computer to `rtkd device confirm --state-dir DIR`. **Confirm only if it shows the code from step 3.** Carry its answer back into a file and run `rtk confirm --args @FILE` on the first computer.
-6. **First:** run the command of step 4 again. Now it prints the `approval`.
-7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
-8. **The new computer is in none of the person's spaces yet.** Run `rtk up` on it first. Then, on the first one, run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. It can take a minute to appear there, and the invitation waits for it. On the first computer `rtk airlock list` says `accepted` once the new one is in. Messages from before do not come along.
-
-The space in which the person writes to themselves is the one that `rtk up` prints under `solo` on the first computer. Invite the new computer into it like into any other. The new one made such a space of its own at its first `rtk up`. Once it is in the first one's, `rtk up` prints the shared one on both. Whom the person blocks on one of them is then blocked on the other too. What was written into its own before stays there, on the new computer alone.
-
-It can take up to a minute until the server knows the new computer. Until then its commands answer `target-unavailable`: wait and repeat them.
-
-If a step says that a proposal has expired or is not valid yet, compare the clocks of the devices.
+**Through the daemon**, send `enroll` with `{"new_device":false,"display_name":"","link":{"step":"invite"}}` on the first computer. Change `link` to `{"step":"offer","invitation":"…"}` on the new computer and then `{"step":"approve","invitation":"…","offer":"…"}` on the first. For `ceremony-required`, give the result of `proposal.get` for the returned proposal ID to the person on their separate device. Submit its signed answer with `confirm`. Repeat `approve` until it returns `approval` (`verification-stale` means publication is pending). Send `{"step":"install","approval":"…"}` as `link` on the new computer. Restart that daemon. Call `up` there, repeating while `not-admitted` indicates the invitation is on its way. Handle `ceremony-required` for the note-to-self as above and repeat `up` for the shared space. The [program test](../crates/rtk-e2e/tests/secret_second_device.rs) exercises both paths.
 
 ### Secrets on a machine of their own
 
