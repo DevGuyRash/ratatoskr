@@ -1,6 +1,6 @@
 # calls-media: str0m forwarder + SFrame keyed from the MLS exporter
 
-Scope: `rtk-calls` (spec 04 §2.10/§3.17/§4.7, spec 19 B4-1..B4-10). Everything marked **verified** was compiled and run in the probe at `scratchpad/probes/calls-media` (rustc 1.98.1): three str0m endpoints and one ICE-lite str0m forwarder over loopback UDP in one process, SFrame base keys from a real openmls 0.9 group, a mid-call commit (epoch 1 to 2), and an end-to-end replay test. Run it with `cargo run` in that directory; it asserts every claim below and prints `OK`.
+Scope: `rtk-calls` (spec 04 §2.10/§3.17/§4.7, spec 19 B4-1..B4-10). Everything marked **verified** was compiled and run in the probe at `scratchpad/probes/calls-media` (rustc 1.98.1): three str0m endpoints and one ICE-lite str0m forwarder over loopback UDP in one process, SFrame base keys from a real openmls 0.9 group, a mid-call commit (epoch 1 to 2), and an end-to-end replay test. Run it with `cargo run` in that directory; the probe covers the historical measurements only.
 
 ## 1. Crates, versions, features, licenses
 
@@ -63,19 +63,15 @@ let pt = ef.validated_decrypt(&dec, &mut replay)?;     // replay: ReplayAttackPr
 - Keep one `MonotonicCounter` per sender for the whole call and never reset it on re-key. This is the simplest way to keep nonces unique.
 - Key `Debug` output redacts the secret (`secret: Secret { .. }`, **verified**), and the secret type is `ZeroizeOnDrop` (source).
 
-## 4. MLS exporter to SFrame key per epoch (RFC 9605 §5.2)
+## 4. MLS exporter and epoch transitions in this build
 
-The **verified** flow is: `rtkd` runs, after merging each commit:
+Checked 2026-12-30 against [RFC 9605](https://www.rfc-editor.org/rfc/rfc9605), [the MLS wrapper](../../crates/rtk-mls/src/group.rs) and [the media implementation](../../crates/rtk-calls/src/keys.rs). The §3 probe used a different exporter and KID layout. For interoperability use this profile.
 
-```rust
-let base_key = group.export_secret(provider.crypto(), "SFrame 1.0 Base Key", b"", SUITE.key_len())?; // 16 bytes
-```
+After each committed epoch, the daemon asks the active group for 32 bytes with label `ratatoskr.sframe.v1` and the RCE encoding of (space ID, epoch as u64, call ID as a byte slice). It sends the zeroizing root and `KeyContext` over authenticated IPC only to a participating device's media process. The context carries the call, space, epoch, local device, sorted MLS device IDs and reserved stream instance.
 
-`rtkd` then sends `{epoch: group.epoch().as_u64(), own_leaf: group.own_leaf_index().u32(), member_leaves: group.members().map(|m| m.index.u32()), base_key}` to the media process over IPC. Wrap `base_key` in `Zeroizing`, because openmls returns a plain `Vec<u8>`. The media process derives its own key with `derive_from(SUITE, MlsKeyId(0, epoch, own_leaf), base_key)` and one decryption key per other leaf. It holds no MLS state (B4-4/B4-10). `sframe`'s `derive_from_mls` with the `MlsExporter` trait does the same export, but it needs the group in-process, so don't use it in the media process.
+The AES-GCM-128/SHA-256 keys use `derive_from` with that root and the KID `(1u64 << 56) | (epoch << 16) | ordinal`. Ordinals start at zero in the full sorted device roster for that epoch. The epoch must fit 40 bits. The receiver checks the complete KID and validates replay before releasing plaintext.
 
-- **Verified:** all three members export an identical base key per epoch, a commit changes it, and every endpoint keeps decrypting across the switch.
-- KID layout is `context << (S+E) | leaf << E | epoch mod 2^E`. Use the MLS **leaf index** as the RFC's "index", because it stays constant while the device is a member. Fix S from the maximum tree width, not the member count, because leaf indices can exceed the group size when the tree has blanks. Make E and S constants of the call capability (§4.1).
-- On install, remove the keys of the old epoch with the same low E bits (an RFC MUST). Keep the immediately previous epoch only for a short grace period, and prune `ReplayAttackProtectionStore` with `.retain(..)`. The probe switched all endpoints at once. In reality the commit arrives at slightly different times, so frames whose KID is still unknown are dropped. That causes a brief audio glitch, which is acceptable.
+Installation requires a strictly newer epoch in the same call, space, device and stream. It immediately drops the previous keys and clears replay state. The sender counter continues across rotations. A restarted sender needs a fresh stream reservation. Late packets from replaced epochs and early packets from uninstalled epochs are dropped.
 
 ## 5. Hidden speaking mode (B4-5..B4-8): what was measured
 
@@ -92,11 +88,11 @@ let base_key = group.export_secret(provider.crypto(), "SFrame 1.0 Base Key", b""
 
 ## 6. What the crates cannot do, and the honest fallback
 
-- **Opus encoding:** str0m has no codec; the original probe used synthetic constant-size frames. `rtk-calls-media` now uses pinned `opus-pure` 0.2.2 for real 48 kHz mono PCM16 encode/decode at 20 ms and 32 kbit/s CBR, with DTX and in-band FEC off. Public-interface tests cover real-process waveform round trips, fixed-size silence/mute traffic and hostile packets; every encoded frame must still be exactly 80 bytes or the call fails closed. The driver holds outgoing datagrams until a fixed 2 ms offset from the media job's wake so normal encode-cost variation does not set the send instant; an amplified real-process timing test covers this, subject to overload and OS-scheduling limits documented in `crates/rtk-calls/README.md`. The dependency's unsafe SIMD surface and lineage are recorded in `docs/DEPENDENCIES.md`. This evidence is not an independent §22.4 review record: the production call gate remains closed with `capability-absent: unproven in this build`.
+- **Opus encoding:** str0m has no codec; the original probe used synthetic constant-size frames. `rtk-calls-media` now uses pinned `opus-pure` 0.2.2 for real 48 kHz mono PCM16 encode/decode at 20 ms and 32 kbit/s CBR, with DTX and in-band FEC off. Public-interface tests cover real-process waveform round trips, fixed-size silence/mute traffic and hostile packets; every encoded frame must still be exactly 80 bytes or the call fails closed. The driver holds outgoing datagrams until a fixed 2 ms offset from the media job's wake so normal encode-cost variation does not set the send instant; an amplified real-process timing test covers this, subject to overload and OS-scheduling limits documented in `crates/rtk-calls/README.md`. The dependency's unsafe SIMD surface and lineage are recorded in `docs/DEPENDENCIES.md`. This evidence is not an independent §22.4 review record: the call views report unreviewed media as unproven in this build.
 - **Video:** str0m 0.24 has no SFrame-aware packetization (the source has no SFrame references), and its VP8/H264 packetizers are codec-aware. Encrypted video would need RTP mode plus an SFrame RTP payload format (draft-ietf-avtcore-rtp-sframe) that you would write yourself. This was not probed. Fallback: audio only; video stays refused in hidden-mode calls (B4-9), which the PRD already allows.
 - **Participant cap from "measured bandwidth":** neither crate provides it. Use the arithmetic in §5 with a measured or tested downlink figure, then refuse joins above the cap (never switch modes).
 - **Join conformance (B4-6):** str0m has no join policy. The forwarder's signaling handler checks the token and roster, and should refuse offers containing `ssrc-audio-level` or `usedtx=1`. The forwarder's own config already omits `AudioLevel`, so that extension cannot be negotiated.
 
 ## 7. Metadata the forwarder learns (state it in the label and the operator statement)
 
-The plaintext SFrame header reveals the sender's MLS **leaf index**, the epoch LSBs, and the frame counter (RFC 9605 §7.1). SFrame has **no per-sender authentication** (RFC 9605 §7.2): any call member holds the epoch base key and can forge another member's KID. Media confidentiality from the forwarder holds, which matches the PRD's claim. Media authenticity between members is not provided and must not be claimed.
+The plaintext SFrame header reveals the sender's sorted device ordinal, the epoch, and the frame counter (RFC 9605 §7.1). SFrame has **no per-sender authentication** (RFC 9605 §7.2): any call member holds the epoch base key and can forge another member's KID. Media confidentiality from the forwarder holds, which matches the PRD's claim. Media authenticity between members is not provided and must not be claimed.
