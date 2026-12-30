@@ -969,6 +969,7 @@ async fn reputation_inputs_keep_signed_responses_and_burned_evidence_remains_an_
     let after = completed(b.call::<ops::ReputationInspect>(&page(team.space)).await);
     assert_eq!(after.items.len(), 1);
     assert!(!after.items[0].evidence_available);
+    assert_eq!(after.items[0].weight_permille, 500);
     assert_eq!(after.items[0].response, Some(reference));
     a.close().await;
     b.close().await;

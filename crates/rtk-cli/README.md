@@ -237,7 +237,7 @@ rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation
 
 ## Reputation
 
-`rtk reputation inspect --args '{"limit":20}'` shows the signals your endpoint derived about others, and those others derived about you. Each cites a message: one that was bounced or quarantined, a defect report, or a message in a verified report. A signal loses half its weight every thirty days, and says when its evidence is gone. Answer one about yourself with `rtk reputation respond`, giving its `evidence` and your `response`. There is no score.
+`rtk reputation inspect --args '{"limit":20}'` shows the signals your endpoint derived about others, and those others derived about you. Each cites a message: one that was bounced or quarantined, a defect report, or a message in a verified report. A signal starts at 1000 thousandths and loses half its weight every thirty days. When this endpoint cannot show the evidence, including after a burn, it marks the signal as an attestation and halves its remaining weight. Answer one about yourself with `rtk reputation respond`, giving its `evidence` and your `response`. There is no score.
 
 ## Confirming a decision
 

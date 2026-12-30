@@ -371,7 +371,12 @@ where
     );
     clock.advance(rtk_sdk::REPUTATION_HALF_LIFE);
     clock.advance(rtk_sdk::REPUTATION_HALF_LIFE);
-    assert_eq!(signals(&bob.endpoint).await[0].half_lives, 2);
+    let aged = signals(&bob.endpoint).await;
+    assert_eq!(aged[0].half_lives, 2);
+    assert!(
+        aged.iter()
+            .any(|view| view.signal.evidence == report && view.weight_permille() == 125)
+    );
     for _ in 0..8 {
         clock.advance(rtk_sdk::REPUTATION_HALF_LIFE);
     }

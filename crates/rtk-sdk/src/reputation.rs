@@ -95,6 +95,16 @@ pub struct ReputationView {
     pub response: Option<Signed<ReputationResponse>>,
 }
 
+impl ReputationView {
+    /// A bare attestation has half the local weight of checkable evidence of the same age.
+    pub fn weight_permille(&self) -> u16 {
+        let initial: u16 = if self.evidence_unavailable { 500 } else { 1000 };
+        initial
+            .checked_shr(u32::try_from(self.half_lives).unwrap_or(u32::MAX))
+            .unwrap_or(0)
+    }
+}
+
 fn signal_id(subject: PrincipalId, kind: SignalKind, evidence: MessageRef) -> Result<SignalId> {
     let digest = rtk_proto::tagged_digest(
         "ratatoskr.sdk.reputation-signal-id",

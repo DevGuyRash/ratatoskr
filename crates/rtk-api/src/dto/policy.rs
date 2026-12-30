@@ -142,7 +142,7 @@ pub struct ReputationInput {
     pub observation: ReputationObservation,
     #[schemars(with = "Via<Timestamp>")]
     pub observed_at: Timestamp,
-    /// The weight left after decay, in thousandths: it halves every thirty days.
+    /// Starts at 1000 with evidence or 500 for an attestation alone. Halves every thirty days.
     pub weight_permille: u16,
     /// Without its evidence a signal counts only as its observer's word.
     pub evidence_available: bool,
