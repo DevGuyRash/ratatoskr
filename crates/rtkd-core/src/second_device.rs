@@ -73,6 +73,7 @@ const HANDOVER: StatementClass =
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
     /// A service administrator will compare the answer and pin the backup signer too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub installed: bool,
     pub link: LinkInvitation,
     pub broker: RemoteBrokerProvision,
@@ -110,6 +111,7 @@ pub struct Answer {
     /// wrote down (§4.6).
     pub recovery: rtk_crypto::VerifyingKey,
     /// Only after the person wrote the code down, before the administrator compares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_key: Option<Signed<rtk_identity::BackupKeyBinding>>,
     /// Bound to the code compared in person, for private consent text.
     pub recipient: rtk_crypto::X25519Public,
@@ -203,6 +205,7 @@ pub struct Handover {
     /// The answer it belongs to.
     pub answer: [u8; 32],
     /// The code in this answer is now the one used for backups.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub backs_up: bool,
     pub approval: LinkApproval,
     pub journal: Vec<rtk_broker::wire::IdentityLog>,

@@ -61,6 +61,7 @@ pub struct Availability {
     pub version: u64,
     /// It can be started for a wake: a static capability, not a live state.
     pub dormant_capable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepts_introductions: Option<bool>,
     /// Its quiet hours, where it chose to show them.
     pub quiet_hours: Option<QuietHoursShown>,
@@ -72,6 +73,7 @@ pub struct Availability {
 struct Choice {
     dormant_capable: bool,
     show_quiet_hours: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     accepts_introductions: Option<bool>,
     shown: Option<QuietHoursShown>,
 }

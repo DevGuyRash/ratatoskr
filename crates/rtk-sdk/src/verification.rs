@@ -106,9 +106,9 @@ struct Exchange {
     asked_at: Option<Timestamp>,
     /// This device's latest comparison control.
     sent: Option<OutboxId>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     before: Option<Before>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     answer: bool,
 }
 

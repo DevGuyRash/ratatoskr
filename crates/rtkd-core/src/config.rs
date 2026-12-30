@@ -103,7 +103,7 @@ pub struct DaemonConfig(RawConfig);
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     propose_after_contradiction: bool,
     calls: CallConfig,
     install: InstallType,

@@ -1097,7 +1097,7 @@ pub(crate) struct Marks {
     /// How many independently operated witnesses cosigned that head, as verified here.
     #[serde(default)]
     pub kt_witnesses: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observed: Vec<([u8; 32], Timestamp)>,
 }
 
