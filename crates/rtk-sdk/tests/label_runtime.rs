@@ -29,6 +29,14 @@ fn destination(name: &str) -> Destination {
     d.id = d.expected_id().unwrap();
     d
 }
+fn diagnostics() -> Destination {
+    let mut d = Destination {
+        kind: DestinationKind::Telemetry,
+        ..destination(rtk_env::log::NOTICE)
+    };
+    d.id = d.expected_id().unwrap();
+    d
+}
 async fn declaration(
     member: &Member,
     space: rtk_types::SpaceId,
@@ -91,7 +99,7 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
             Generation(1),
             rtk_sdk::space_management::PolicyChange {
                 labels: Some(SpaceLabelPolicy {
-                    approved_destinations: Some(BTreeSet::from([allowed.id])),
+                    approved_destinations: Some(BTreeSet::from([allowed.id, diagnostics().id])),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -104,7 +112,18 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
         .publish_egress_declaration(declaration(&alice, space, vec![denied]).await, None)
         .await
         .unwrap();
-    let managed = declaration(&alice, space, vec![allowed.clone()]).await;
+    let mut managed = declaration(&alice, space, vec![allowed.clone()]).await;
+    let incomplete = attest(&pki, &managed);
+    assert_eq!(
+        alice
+            .endpoint
+            .publish_egress_declaration(managed.clone(), Some(incomplete))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    managed.destinations.push(diagnostics());
     let attestation = attest(&pki, &managed);
     let expired = alice
         .endpoint
@@ -137,8 +156,8 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
     assert_eq!(*published, seq);
     assert_eq!(signed.statement.policy_generation, Generation(2));
     assert_eq!(
-        signed.statement.destinations.as_slice(),
-        std::slice::from_ref(&allowed)
+        signed.statement.destinations,
+        [allowed.clone(), diagnostics()]
     );
     alice
         .endpoint
@@ -180,7 +199,7 @@ async fn queued_order(bundle: bool) {
         .unwrap();
     clock.advance(DurationMs::from_secs(1));
     let latest = destination("current provider");
-    let second = declaration(&alice, space, vec![latest.clone()]).await;
+    let second = declaration(&alice, space, vec![latest.clone(), diagnostics()]).await;
     let managed = bundle.then(|| (second.clone(), attest(&pki, &second)));
     let second = alice
         .endpoint
@@ -221,7 +240,7 @@ async fn queued_order(bundle: bool) {
     assert_eq!(inventory.declarations.len(), 1);
     let (published, signed) = &inventory.declarations[0];
     assert_eq!(*published, seq);
-    assert_eq!(signed.statement.destinations, vec![latest]);
+    assert_eq!(signed.statement.destinations, [latest, diagnostics()]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -372,8 +391,8 @@ async fn incremental_edits(export: bool) {
     assert_eq!(*at, seq);
     let d = &signed.statement;
     assert!(d.user_backup && d.backup_includes_custodian_keys);
-    assert_eq!(d.destinations.len(), 6);
-    for expected in [retained, first, second, bridge, extension] {
+    assert_eq!(d.destinations.len(), 7);
+    for expected in [retained, first, second, bridge, extension, diagnostics()] {
         assert!(d.destinations.contains(&expected));
     }
     assert!(
@@ -991,7 +1010,7 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
             Generation(1),
             rtk_sdk::space_management::PolicyChange {
                 labels: Some(SpaceLabelPolicy {
-                    approved_destinations: Some(BTreeSet::from([allowed.id])),
+                    approved_destinations: Some(BTreeSet::from([allowed.id, diagnostics().id])),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1097,7 +1116,7 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
         .endpoint
         .install_org_destinations(list(
             2,
-            BTreeSet::from([destination("approved local model").id]),
+            BTreeSet::from([destination("approved local model").id, diagnostics().id]),
         ))
         .await
         .unwrap();
@@ -1875,6 +1894,21 @@ async fn agent_checks_a_peer_destination_against_current_operator_policy() {
         .await
         .unwrap()
         .unwrap_or_default();
+    policy
+        .approved_destinations
+        .insert(rtk_env::log::NOTICE.into());
+    peer.endpoint
+        .set_agent_policy(policy.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        peer.endpoint
+            .send_text(space, thread, "provider still unapproved".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     policy.approved_destinations.insert("new provider".into());
     peer.endpoint.set_agent_policy(policy).await.unwrap();
     let id = peer

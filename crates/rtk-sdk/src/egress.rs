@@ -36,7 +36,10 @@ pub struct StandingPath {
     pub description: String,
 }
 /// Local diagnostic recipients are visible before the member signs (§7.5).
-pub(crate) fn with_diagnostics(mut d: EgressDeclaration) -> Result<EgressDeclaration> {
+pub(crate) fn with_diagnostics(
+    mut d: EgressDeclaration,
+    attested: bool,
+) -> Result<EgressDeclaration> {
     use rtk_labels::inventory::Destination;
     let mut recipient = Destination {
         id: DestinationId([0; 16]),
@@ -45,9 +48,14 @@ pub(crate) fn with_diagnostics(mut d: EgressDeclaration) -> Result<EgressDeclara
         placement: Placement::EndpointLocal,
     };
     recipient.id = recipient.expected_id().map_err(error)?;
-    if !d.destinations.iter().any(|v| {
+    let declared = d.destinations.iter().any(|v| {
         v.id == recipient.id || (v.kind == DestinationKind::Telemetry && v.name == recipient.name)
-    }) {
+    });
+    // The organization signed the exact declaration, including persistence.
+    if attested && (!declared || (rtk_env::log::DEVELOPMENT && !d.persists_plaintext_to_disk)) {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    if !declared {
         d.destinations.push(recipient);
     }
     d.persists_plaintext_to_disk |= rtk_env::log::DEVELOPMENT;
@@ -636,7 +644,7 @@ impl Endpoint {
                 return Err(Outcome::PolicyDenied.into());
             }
             let signed = Signed::sign(
-                crate::egress::with_diagnostics(declaration)?,
+                crate::egress::with_diagnostics(declaration, false)?,
                 ctx.inner.keys().signing(),
             )?;
             SequencedDeclaration::verify(

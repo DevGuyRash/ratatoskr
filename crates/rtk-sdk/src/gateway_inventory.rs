@@ -227,7 +227,7 @@ pub(crate) fn queue(
     let record = crate::space::load(ctx.tx, space)?;
     crate::local_delegate::reconcile(ctx, &mut declaration, org_attestation.is_some())?;
     let declaration = Signed::sign(
-        crate::egress::with_diagnostics(declaration)?,
+        crate::egress::with_diagnostics(declaration, org_attestation.is_some())?,
         ctx.inner.keys().signing(),
     )?;
     crate::egress::check_publication(ctx, space, &declaration)?;

@@ -931,7 +931,14 @@ async fn scenario(mut env: Env) {
         .verify(&member.endpoint.device_key())
         .unwrap();
     let destinations = &inventory.declaration.statement.destinations;
-    assert_eq!(destinations.len(), 7);
+    assert_eq!(destinations.len(), 8);
+    assert_eq!(
+        destinations
+            .iter()
+            .filter(|d| d.kind == rtk_labels::inventory::DestinationKind::Telemetry)
+            .count(),
+        1
+    );
     assert!(destinations.iter().any(|destination| {
         matches!(
             destination.kind,
