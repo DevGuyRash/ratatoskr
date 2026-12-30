@@ -447,15 +447,17 @@ pub(crate) async fn use_secret(
                 && let Some(peer) = context.custodian.as_ref()
             {
                 let uses = crate::bound_use::BoundUses::default();
-                if let Err(failure) = uses.record_denial(
-                    &context,
-                    peer,
-                    &record,
-                    &input.use_name,
-                    request,
-                    behalf.as_ref().map(|live| live.delegate.principal),
-                )
-                .await {
+                if let Err(failure) = uses
+                    .record_denial(
+                        &context,
+                        peer,
+                        &record,
+                        &input.use_name,
+                        request,
+                        behalf.as_ref().map(|live| live.delegate.principal),
+                    )
+                    .await
+                {
                     tracing::warn!(outcome = %failure.outcome(), "could not record secret use refusal");
                 }
             }

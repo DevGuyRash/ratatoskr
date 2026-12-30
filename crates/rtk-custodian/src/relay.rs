@@ -151,10 +151,15 @@ impl Custodian {
             .iter()
             .find(|s| s.custodian == me)
             .map_or(SliceId([0; 16]), |s| s.id);
-        let mut ledger = state.registry.ledgers().get(&record.lineage)
+        let mut ledger = state
+            .registry
+            .ledgers()
+            .get(&record.lineage)
             .cloned()
             .ok_or_else(|| Error::denied("lineage ledger missing"))?;
-        self.inner.designations.require_signed_version(state, child)?;
+        self.inner
+            .designations
+            .require_signed_version(state, child)?;
         let observed = self.held_capabilities(state, record);
         let winner = match &record.spend {
             Some(log) => log.winner(&child.digest()?),
@@ -322,7 +327,9 @@ impl Custodian {
                     if saved.binding != binding || saved.intent != call.intent {
                         return Err(Error::policy("relay request changed"));
                     }
-                    self.inner.designations.require_signed_version(&durable.state, &narrowing)?;
+                    self.inner
+                        .designations
+                        .require_signed_version(&durable.state, &narrowing)?;
                     let payload = saved
                         .payload
                         .clone()
@@ -340,14 +347,8 @@ impl Custodian {
                     return Ok((payload, *transferred, entry));
                 }
                 let record = txn.handle(&handle).cloned().ok_or_else(unknown)?;
-                let decided = self.decide_relay(
-                    &record,
-                    &durable.state,
-                    &call,
-                    &narrowing,
-                    leak,
-                    now,
-                )?;
+                let decided =
+                    self.decide_relay(&record, &durable.state, &call, &narrowing, leak, now)?;
                 let child = decided.child;
                 let parent = &record.bundle;
                 let certificate = Signed::sign(

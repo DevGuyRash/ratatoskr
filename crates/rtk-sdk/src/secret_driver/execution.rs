@@ -95,7 +95,8 @@ impl Endpoint {
                 input.request,
                 Some(delegate),
             )
-            .await {
+            .await
+            {
                 tracing::warn!(outcome = %failure.outcome(), "could not record gateway use refusal");
             }
         };

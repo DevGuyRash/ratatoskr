@@ -548,7 +548,9 @@ impl IssuerScope {
         Self {
             issuer: origin.as_str().to_owned(),
             // Twin independence still needs a usable subject and a bounded scope.
-            subject: subject.filter(|s| !s.trim().is_empty() && s.len() <= 512 && scope.len() <= 8192).map(str::to_owned),
+            subject: subject
+                .filter(|s| !s.trim().is_empty() && s.len() <= 512 && scope.len() <= 8192)
+                .map(str::to_owned),
             scopes: scope.split_ascii_whitespace().map(str::to_owned).collect(),
         }
     }

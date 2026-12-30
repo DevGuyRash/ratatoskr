@@ -656,7 +656,10 @@ impl Custodian {
         record: &crate::state::HandleRecord,
     ) -> rtk_secrets::custody::CapabilityEvidence {
         let mut evidence = self.observed_capabilities(&record.bundle.policy);
-        evidence.issuer_scope_mints |= self.inner.designations.held_scope_mints(state, record.version);
+        evidence.issuer_scope_mints |= self
+            .inner
+            .designations
+            .held_scope_mints(state, record.version);
         evidence
     }
 

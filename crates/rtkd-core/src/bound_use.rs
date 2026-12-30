@@ -262,7 +262,10 @@ impl BoundUses {
                 rand_core::RngCore::fill_bytes(&mut OsRng, &mut id);
                 rtk_types::RequestId::from_bytes(id)
             });
-            if let Err(failure) = self.record_denial(context, gate, &record, name, request, behalf).await {
+            if let Err(failure) = self
+                .record_denial(context, gate, &record, name, request, behalf)
+                .await
+            {
                 tracing::warn!(outcome = %failure.outcome(), "could not record secret use refusal");
             }
             return Err(Error::denied("credential has no such use"));
