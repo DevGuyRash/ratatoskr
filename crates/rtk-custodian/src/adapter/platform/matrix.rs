@@ -39,7 +39,7 @@ fn invitations<'a>(sync: &'a Value, account: &'a str) -> impl Iterator<Item = &'
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .filter(|(_, state)| {
+        .filter(move |(_, state)| {
             state
                 .pointer("/invite_state/events")
                 .and_then(Value::as_array)

@@ -823,6 +823,20 @@ impl CryptoStore for DeviceStore {
 #[allow(unexpected_cfgs)]
 mod tests {
     use super::*;
+
+    impl DeviceStore {
+        // The SDK suite checks account presence synchronously. Our in-memory
+        // index loads its account without waiting for an I/O operation.
+        fn get_static_account(&self) -> Option<Account> {
+            use futures::FutureExt;
+            self.index
+                .load_account()
+                .now_or_never()
+                .expect("the in-memory account is immediately available")
+                .unwrap()
+        }
+    }
+
     async fn get_store(name: &str, _passphrase: Option<&str>, clear: bool) -> DeviceStore {
         static DB: std::sync::OnceLock<Db> = std::sync::OnceLock::new();
         static KEY: std::sync::OnceLock<Arc<X25519Secret>> = std::sync::OnceLock::new();
