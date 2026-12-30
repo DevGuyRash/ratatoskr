@@ -337,6 +337,7 @@ async fn a_notice_is_unpinned_and_the_locator_key_rotated_by_those_who_may() {
     let notice = NoticeRequest {
         space: p.space,
         notice: rtk_proto::NoticePayload {
+            safety: false,
             text: "maintenance at noon".into(),
             scope: "space".into(),
             expiry: rtk_env::Clock::now(&rtk_env::SystemClock)

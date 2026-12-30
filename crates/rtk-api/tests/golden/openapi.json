@@ -12524,6 +12524,9 @@
                 "const": "notice",
                 "type": "string"
               },
+              "safety": {
+                "type": "boolean"
+              },
               "scope": {
                 "type": "string"
               },
@@ -12540,6 +12543,7 @@
             },
             "required": [
               "kind",
+              "safety",
               "scope",
               "expiry"
             ],
@@ -13484,6 +13488,10 @@
         "properties": {
           "expiry": {
             "$ref": "#/components/schemas/Timestamp"
+          },
+          "safety": {
+            "default": false,
+            "type": "boolean"
           },
           "scope": {
             "type": "string"

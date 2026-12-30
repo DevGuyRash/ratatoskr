@@ -233,6 +233,7 @@ fn notices_pins_supersession_burn_and_briefing_active_set() {
     let notice = |id, expiry| Notice {
         id: m(id),
         payload: NoticePayload {
+            safety: false,
             text: "notice".into(),
             scope: "all".into(),
             expiry: t(expiry),
@@ -240,7 +241,6 @@ fn notices_pins_supersession_burn_and_briefing_active_set() {
         },
         author: p(1),
         pin: true,
-        safety: false,
         burn: BurnClass::none(),
         retention: RetentionClass::default(),
     };
@@ -263,6 +263,7 @@ fn expired_notices_release_capacity_without_reviving_superseded_notices() {
     let notice = |id, expiry| Notice {
         id: m(id),
         payload: NoticePayload {
+            safety: false,
             text: "notice".into(),
             scope: "all".into(),
             expiry: t(expiry),
@@ -270,7 +271,6 @@ fn expired_notices_release_capacity_without_reviving_superseded_notices() {
         },
         author: p(1),
         pin: false,
-        safety: false,
         burn: BurnClass::none(),
         retention: RetentionClass::default(),
     };

@@ -56,11 +56,11 @@ fn late_commitments_and_expired_notices_do_not_claim_a_retention_ceiling() {
     let notice = Notice {
         id: m(1),
         author: p(1),
-        safety: false,
         pin: false,
         burn: BurnClass::none(),
         retention: RetentionClass::default(),
         payload: NoticePayload {
+            safety: false,
             text: "maintenance".into(),
             scope: "all".into(),
             expiry: t(10),

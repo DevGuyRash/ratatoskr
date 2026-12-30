@@ -489,7 +489,6 @@ pub struct Notice {
     pub payload: NoticePayload,
     pub author: PrincipalId,
     pub pin: bool,
-    pub safety: bool,
     pub burn: BurnClass,
     pub retention: RetentionClass,
 }
@@ -520,7 +519,7 @@ impl NoticeBoard {
         if self.notices.len() >= 65_536 {
             return Err(Outcome::Overloaded.into());
         }
-        if !post_right || (notice.safety && !admin) {
+        if !post_right || (notice.payload.safety && !admin) {
             return Err(Outcome::PolicyDenied.into());
         }
         if notice.payload.expiry <= now {

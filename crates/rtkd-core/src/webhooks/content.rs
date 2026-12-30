@@ -45,7 +45,8 @@ pub(super) fn render(
         Payload::Text(text) => text.text,
         Payload::Secret(secret) => return Some(Rendered::Secret(secret.handle.id())),
         Payload::Notice(notice) => format!(
-            "{}\nscope: {}\nexpires: {}",
+            "{}{}\nscope: {}\nexpires: {}",
+            if notice.safety { "Safety notice: " } else { "" },
             notice.text,
             notice.scope,
             rtk_webhooks::cloudevents::format_timestamp(notice.expiry).ok()?

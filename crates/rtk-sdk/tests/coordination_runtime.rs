@@ -2316,3 +2316,52 @@ async fn only_the_named_agent_can_publish_a_summary() {
         client.close().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_admins_can_send_safety_notices() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 1962, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, 1963, PrincipalKind::Agent).await;
+    common::introduce(&owner, &peer).await;
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = owner
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    common::join(&pki, &owner, &a, &peer, space).await;
+    let thread = owner.endpoint.space_info(space).await.unwrap().main_thread;
+    let payload: rtk_proto::NoticePayload = serde_json::from_value(serde_json::json!({
+        "text": "stop deployment", "safety": true, "scope": "space",
+        "expiry": pki.now().saturating_add(DurationMs::from_hours(1)), "supersedes": null
+    }))
+    .unwrap();
+    let compose = || Compose::new(space, thread, Payload::Notice(payload.clone()));
+    assert_eq!(
+        peer.endpoint.send(compose()).await.unwrap_err().outcome(),
+        Outcome::PolicyDenied
+    );
+    let id = owner.endpoint.send(compose()).await.unwrap();
+    let seq = a.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&peer.endpoint, || async {
+        peer.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let notices = peer.endpoint.briefing_notices().await.unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].1.text, "stop deployment");
+    let body = peer.endpoint.body(notices[0].1.message).await.unwrap();
+    let Payload::Notice(received) = body.payload else {
+        panic!("notice")
+    };
+    assert_eq!(serde_json::to_value(received).unwrap()["safety"], true);
+    a.close().await;
+    b.close().await;
+}

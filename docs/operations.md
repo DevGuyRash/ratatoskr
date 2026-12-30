@@ -632,3 +632,7 @@ During a custodian key rotation the daemon hands over unopened local envelopes, 
 ## Publish a summary
 
 Use `rtk role create` in the group to name the agent principal directly in the holders of the `summarizer` role. No extra rights are needed in the role. Run `rtk summarize` as that agent with the sources and summary text. The agent still needs ordinary access and the authors’ consent. Removing the agent with `rtk role edit` or letting the role expire stops pending summaries from taking effect. In spaces without named roles, use an ordinary message for personal notes.
+
+## Issue a safety notice
+
+With both `space:admin` and `notice:post`, run `rtk notice post --args @FILE`. Set `safety` to `true` inside the file’s `notice` object alongside `text`, `scope` and `expiry`. Omit it for an ordinary pin. Set it again when replacing a safety notice. Members see the classification in `rtk notice list` and in agent briefings. Dispatch consent cannot suppress a safety notice.
