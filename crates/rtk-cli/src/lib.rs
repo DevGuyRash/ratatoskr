@@ -1142,6 +1142,14 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
     reply.get("result").map_or_else(
         || "completed".to_owned(),
         |result| {
+            let decoded = if value["operation"] == OperationId::SecretGet.as_str()
+                || value["operation"] == OperationId::SecretList.as_str()
+            {
+                Some(display_handles(result.clone()))
+            } else {
+                None
+            };
+            let result = decoded.as_ref().unwrap_or(result);
             let text =
                 serde_json::to_string_pretty(result).unwrap_or_else(|_| "completed".to_owned());
             let above = proposal_text(result)
@@ -1168,6 +1176,27 @@ pub fn render(value: &serde_json::Value, json_mode: bool) -> String {
                 .join("\n")
         },
     )
+}
+
+/// Decode public handles for terminal readers. The JSON API retains its canonical artifact.
+fn display_handles(mut page: serde_json::Value) -> serde_json::Value {
+    let show = |view: &mut serde_json::Value| {
+        if let Ok(secret) = serde_json::from_value::<rtk_api::dto::SecretView>(view.clone())
+            && let Ok(handle) = secret.handle.decode()
+            && let Ok(fields) = serde_json::to_value(handle)
+        {
+            view["handle"] = fields;
+        }
+    };
+    if let Some(items) = page
+        .get_mut("items")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        items.iter_mut().for_each(show);
+    } else {
+        show(&mut page);
+    }
+    page
 }
 
 /// PRD §20.1: a proposal is shown in the fixed wording of its decision, which the confirming

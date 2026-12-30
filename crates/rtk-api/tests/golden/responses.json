@@ -9948,7 +9948,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.put/10"
+    "schema": "cli.json.secret.put/11"
   },
   "secret.relay": {
     "operation": "secret.relay",
@@ -9958,7 +9958,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.relay/9"
+    "schema": "cli.json.secret.relay/10"
   },
   "secret.reserve": {
     "operation": "secret.reserve",
@@ -9970,6 +9970,17 @@
       "status": "completed"
     },
     "schema": "cli.json.secret.reserve/3"
+  },
+  "secret.retire": {
+    "operation": "secret.retire",
+    "reply": {
+      "result": {
+        "evidence": "claimed revoked; this report retires nothing",
+        "live_values": 2
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.secret.retire/1"
   },
   "secret.reveal": {
     "operation": "secret.reveal",
@@ -9986,12 +9997,13 @@
     "operation": "secret.revoke",
     "reply": {
       "result": {
+        "advice": "rotate the credential at its source",
         "generation": 3,
         "seq": 7
       },
       "status": "completed"
     },
-    "schema": "cli.json.secret.revoke/3"
+    "schema": "cli.json.secret.revoke/4"
   },
   "secret.use": {
     "operation": "secret.use",

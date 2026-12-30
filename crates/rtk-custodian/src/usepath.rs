@@ -1445,6 +1445,7 @@ impl Custodian {
                                 stamp: admitted.count(),
                                 stage: AttemptStage::Journaled,
                                 settlement_url: None,
+                                issued_versions: Vec::new(),
                                 settlement_client: None,
                                 pair: None,
                             },

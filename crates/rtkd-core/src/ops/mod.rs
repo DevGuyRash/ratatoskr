@@ -737,8 +737,10 @@ async fn dispatch_scoped(
         | Accept
         | Reconcile => apart(move || request::dispatch(operation, request, context)),
         SecretPut | SecretList | SecretGet | SecretUse | SecretRelay | SecretForward
-        | SecretReserve | SecretPolicy | SecretRevoke | SecretReveal | SecretBackup
-        | SecretRestore | Run => apart(move || secret::dispatch(operation, request, context)),
+        | SecretReserve | SecretPolicy | SecretRetire | SecretRevoke | SecretReveal
+        | SecretBackup | SecretRestore | Run => {
+            apart(move || secret::dispatch(operation, request, context))
+        }
         RoleList
         | RoleGet
         | AuthorityGet

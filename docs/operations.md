@@ -683,6 +683,20 @@ A reviewed twin read requires two different authorization codes for the same sub
 
 If either response is lost, keep the original attempt. The custodian can return a completed pair or request closure of both issuer keys, retaining each confirmed closure across interruptions. A partial result never activates a pair. The issuer must answer for both keys before closure is complete.
 
+## Replacing a credential
+
+Give `secret put` the same handle in `rotates`. Generating or exchanging a new independent value adds a term to the recovery sum. At the live value limit, retire the old credential at the issuer or include `accept-unevidenced-recovery` in the policy acknowledgments. Check the current recovery sum and live count on the confirming device before accepting this exception. A changed sum requires a new decision.
+
+To keep the same partitioned limit across rotations, set `policy.budget` to `{"mode":"carry"}`. Keep the same recipients and custodian keys. Each custodian deducts prior uses and transfers from its original slice, including spending while approval was pending. An explicit new allocation starts fresh. Sequenced counts cannot carry across policy digests.
+
+### Revoking a replaced key
+
+On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","generation":1}'` to record a report about a frozen generation. It stays in the sum as “claimed revoked”. For an exchange with a [settlement endpoint](#when-an-exchange-ends-without-an-answer), add `"client_id":"PUBLIC_CLIENT_ID"` to ask that issuer to revoke the old credential. This closes both keys of an exchanged pair. Only an authenticated answer for the original issuance or an enforced issuer expiry removes a term. A failed request can be retried. Check the count in the result and the remaining terms with `rtk secret get --args '{"handle":"HANDLE"}'` or `rtk explain secret HANDLE`. The new generation stays in use.
+
+## Ending a shared credential
+
+Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.
+
 ## When an exchange ends without an answer
 
 An `exchange` has the custodian redeem an authorization code at an issuer, once. If the answer is lost, the issuer may have made a credential that nobody holds. The daemon first asks its custodian, which keeps what arrived, and finishes the secret if it is there. Otherwise only the issuer knows. After installation the daemon acknowledges the sealed answer so custody can discard its recovery copy. The attempt and its spent key remain on record. Losing that acknowledgement cannot redeem the code again.

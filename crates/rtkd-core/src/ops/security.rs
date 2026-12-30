@@ -824,7 +824,7 @@ pub(super) async fn revocation_observations(
                     }) {
                         contained.insert(*handle);
                     }
-                    if panel.echoed || contained.contains(handle) {
+                    if panel.echoed || contained.contains(handle) || !panel.advice.is_empty() {
                         rotate.insert(*handle);
                     }
                     held.insert(*handle);
