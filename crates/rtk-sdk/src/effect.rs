@@ -609,15 +609,17 @@ fn attempt_round(
     }
     epochs.sort_by_key(|entry| entry.record.statement.next_attempt_epoch);
     epochs.dedup_by(|a, b| a.record == b.record);
-    // Validate the whole chain, even for a lookup of an older attempt.
-    machine.restore_epochs(&epochs)?;
     if let Some(attempt) = for_attempt
         && let Some(index) = epochs
             .iter()
             .position(|entry| entry.record.statement.attempt_id == attempt)
     {
-        return Ok(index as u64);
+        // Validate even the decisions after this attempt, but recover it
+        // with only the decisions that preceded it.
+        machine.clone().restore_epochs(&epochs)?;
+        epochs.truncate(index);
     }
+    machine.restore_epochs(&epochs)?;
     Ok(machine.attempt_epoch())
 }
 
@@ -1279,17 +1281,18 @@ impl EffectRunner {
             .await
     }
 
-    /// A machine for this effect with every committed reconciliation's epoch replayed.
+    /// Recover a particular attempt, or replay all rounds for a new one.
     async fn machine(
         &self,
         log: &AttemptLog,
         classification: rtk_delivery::EffectClassification,
+        for_attempt: Option<AttemptId>,
     ) -> Result<EffectMachine> {
         let (space, request, effect) = (log.space, log.request, log.effect);
         self.endpoint
             .run(move |ctx| {
                 let mut machine = EffectMachine::new(effect, request, classification)?;
-                attempt_round(ctx, space, request, &mut machine, None)?;
+                attempt_round(ctx, space, request, &mut machine, for_attempt)?;
                 Ok(machine)
             })
             .await
@@ -1468,7 +1471,6 @@ impl EffectRunner {
             }
         }
         self.adopt_resolutions(&mut log).await?;
-        let mut machine = self.machine(&log, classification).await?;
         let effect_key = self.effect_key(space, request).await?;
         // Bind the exact guest input and its prepaid allowance, including for
         // re-invocations. A replacement cannot substitute a different body.
@@ -1582,8 +1584,17 @@ impl EffectRunner {
             }
         }
 
+        // Select the round after taking over the latest attempt. A former
+        // decision advances the next round but does not settle this one.
+        let decision = deciding(&log).cloned();
+        let recovering = log
+            .record
+            .as_ref()
+            .map(|r| r.statement.attempt_id)
+            .filter(|id| marked || (decision.is_none() && log.not_sent != Some(*id)));
+        let mut machine = self.machine(&log, classification, recovering).await?;
         if classification.class() == EffectClass::E2
-            && deciding(&log).is_none()
+            && decision.is_none()
             && let Some(first) = log.key_started
         {
             machine.limit_key_window(first);
@@ -1602,7 +1613,7 @@ impl EffectRunner {
 
         let step = async {
             // A reconciler's resolution decides first.
-            if !marked && let Some(resolution) = deciding(&log).cloned() {
+            if !marked && let Some(resolution) = decision {
                 match resolution.statement.resolution {
                     Resolution::ConfirmedDone => {
                         return run.finish(log, ResultStatus::Completed).await;
@@ -1709,6 +1720,15 @@ impl EffectRunner {
                     .await?;
                 let args = self.args(space, request).await?;
                 let mut action = RecoveryAction::Reconcile;
+                // With no local attempt the ordered copies supply the one
+                // whose recovery action we will use.
+                if machine.attempt_epoch() > 0
+                    && let Some(latest) = copies.last()
+                {
+                    machine = self
+                        .machine(&log, classification, Some(latest.statement.attempt_id))
+                        .await?;
+                }
                 for record in &copies {
                     let signer = self.binding(record.statement.executor, record).await?;
                     // Only the authenticated complete replay can establish completeness.
@@ -3345,6 +3365,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                             self.runner
                                 .classification(&self.held.op, self.system.declaration())
                                 .await?,
+                            None,
                         )
                         .await?;
                     step = self.attempt(*log, machine).await?;
@@ -3638,7 +3659,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         let changed = log.resolutions.len() != known
             || self
                 .runner
-                .machine(log, machine.classification())
+                .machine(log, machine.classification(), None)
                 .await?
                 .attempt_epoch()
                 != machine.attempt_epoch();
@@ -4038,10 +4059,19 @@ impl<S: ExternalSystem> Run<'_, S> {
                 if machine.lookup_result(LookupResult::NotFound, evidence_complete, now)?
                     == AttemptState::RetryReady
                 {
-                    // Not done, and still within the key's retention: retry under the same key.
+                    // The miss applies to the key we asked about. Only the
+                    // new attempt takes a later round, if one was recorded.
                     let mut log = log;
                     log.outcome = None;
                     log.outcome_acked = false;
+                    let next = self
+                        .runner
+                        .machine(&log, machine.classification(), None)
+                        .await?;
+                    if next.attempt_epoch() > machine.attempt_epoch() {
+                        machine = next;
+                        log.key_started = Some(now);
+                    }
                     Box::pin(self.attempt(log, machine)).await
                 } else {
                     Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
@@ -4089,6 +4119,7 @@ impl<S: ExternalSystem> Run<'_, S> {
                     self.runner
                         .classification(&self.held.op, self.system.declaration())
                         .await?,
+                    log.record.as_ref().map(|r| r.statement.attempt_id),
                 )
                 .await?;
             let permit = permit_of(&log, machine.external_key(&self.effect_key))?;

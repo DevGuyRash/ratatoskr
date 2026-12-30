@@ -233,8 +233,10 @@ impl EffectRunner {
         };
         let classification = self.classification(&held.op, declaration).await?;
         self.adopt_resolutions(&mut log).await?;
-        let mut machine = self.machine(&log, classification).await?;
         let record = log.record.clone().ok_or(Outcome::Fenced)?;
+        let mut machine = self
+            .machine(&log, classification, Some(record.statement.attempt_id))
+            .await?;
         let signer = self.binding(record.statement.executor, &record).await?;
         let action = machine.recover(
             record,
