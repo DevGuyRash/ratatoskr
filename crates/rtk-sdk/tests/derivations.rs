@@ -936,8 +936,9 @@ async fn derivatives<P, J>(
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projections_on_sqlite() {
-    let pki = common::system_pki();
-    derivatives(&pki, &pki.sqlite_broker(), None).await;
+    let clock = common::OffClock::default();
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    derivatives(&pki, &pki.sqlite_broker(), None, clock, None).await;
     // Only the sequencer runs ahead. The projector must use the source's
     // sequenced date even when its own clock has not reached that date yet.
     let readers = common::OffClock::default();
