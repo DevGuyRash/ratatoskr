@@ -829,7 +829,8 @@ pub(crate) fn merge_replay_state(
 /// Put a burn's notice back where it was sequenced, as [`SpaceActor::sequence_notices`] did.
 pub(crate) async fn replay_notice(
     tx: &mut impl rtk_store::ApplyTxn,
-    entry: &rtk_proto::JournalEntry,
+    generation: Generation,
+    dedup_key: rtk_proto::DedupKey,
     seq: Seq,
     notice: NoticeRecord,
 ) -> rtk_store::StoreResult<()> {
@@ -850,8 +851,8 @@ pub(crate) async fn replay_notice(
         rtk_store::SequencedItem {
             space,
             seq,
-            generation: entry.generation(),
-            dedup_key: notice_dedup_key(entry.position()).map_err(store_invalid)?,
+            generation,
+            dedup_key,
             ciphertext: record.encode().map_err(store_invalid)?,
         },
         recipients,
@@ -1602,6 +1603,23 @@ where
         Ok(lease)
     }
 
+    /// The lease for a decision that the journals carry, which a closed space takes too (§19): it
+    /// needs no position in the log, and members learn of it from what the journal feeds.
+    async fn decidable(&mut self) -> BrokerResult<SequencerLease> {
+        let lease = self.fence().await?;
+        self.settle_takeover().await?;
+        Ok(lease)
+    }
+
+    /// Whether the log up to `seq` is the one that members hold. From the gap on, another history
+    /// may have given the position to something else.
+    fn undisputed(&self, seq: Seq) -> BrokerResult<()> {
+        match self.state.gap {
+            Some(gap) if seq >= gap => Err(BrokerError::refused(Outcome::BrokerRecordRegressed)),
+            _ => Ok(()),
+        }
+    }
+
     /// The primary lacks messages that some member may hold (§19): the space can be read,
     /// and nothing may take a position in it.
     fn require_whole(&self) -> BrokerResult<()> {
@@ -1807,17 +1825,21 @@ where
             } => {
                 let result = match self.notice_fence().await {
                     Ok(lease) => {
-                        // The log of a closed space takes no notice. If it comes back, this one goes behind it.
-                        let open = self.state.gap.is_none();
-                        let slot = open.then(|| self.notice_slot(self.now()));
-                        let committed = crate::authority::commit_secret(
-                            &self.shared,
-                            lease,
-                            &credential,
-                            event,
-                            slot,
-                        )
-                        .await;
+                        let slot = self.notice_slot(self.now());
+                        let committed = match self.unplaced().await {
+                            Ok(earlier) => {
+                                crate::authority::commit_secret(
+                                    &self.shared,
+                                    lease,
+                                    &credential,
+                                    event,
+                                    slot,
+                                    earlier,
+                                )
+                                .await
+                            }
+                            Err(error) => Err(error),
+                        };
                         if matches!(
                             committed,
                             Ok(crate::wire::SecretRevocationAck::Committed { .. })
@@ -3018,11 +3040,16 @@ where
         decision: Option<(crate::metadata::Decision, Box<Prepared>)>,
     ) -> BrokerResult<SendReply> {
         self.member_write(&caller).await?;
+        let header = message.header.statement.clone();
+        let digest = message.header.digest()?;
+        if self.state.gap.is_some()
+            && let Some(accepted) = self.taken_before(&caller, &header, digest).await?
+        {
+            return Ok(SendReply::Accepted(Box::new(accepted)));
+        }
         let lease = self.writable().await?;
         let shared = self.shared.clone();
-        let header = message.header.statement.clone();
         rtk_env::log::link(Some(header.request_id), None, None);
-        let digest = message.header.digest()?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
         let key = SendKey {
             sender_device: caller.device,
@@ -3777,6 +3804,39 @@ where
     }
 
     /// The `send.accepted` result for the item at `seq`, re-derived from the stored record.
+    /// What a closed space took of `caller` before its gap (§19): sending it again asks for nothing
+    /// new, and the log members hold already answers it.
+    async fn taken_before(
+        &mut self,
+        caller: &Caller,
+        header: &rtk_proto::PublicHeader,
+        digest: rtk_types::HeaderDigest,
+    ) -> BrokerResult<Option<SendAccepted>> {
+        let lease = self.decidable().await?;
+        let dedup = send_dedup_key(&SendKey {
+            sender_device: caller.device,
+            space: self.space,
+            request: header.request_id,
+            idempotency_key: header.idempotency_key,
+        })?;
+        let mut tx = self.begin(lease).await?;
+        self.sync(&mut tx).await?;
+        let prior: Option<Acceptance> = tx
+            .get_dedup(dedup)
+            .await?
+            .map(|bytes| decode(&bytes))
+            .transpose()?;
+        drop(tx);
+        let Some(prior) = prior else {
+            return Ok(None);
+        };
+        self.undisputed(prior.seq)?;
+        if prior.header_digest != digest {
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
+        self.accepted(prior.seq, true).await.map(Some)
+    }
+
     async fn accepted(&self, seq: Seq, deduplicated: bool) -> BrokerResult<SendAccepted> {
         let items = self
             .shared
@@ -5944,6 +6004,7 @@ where
         };
         let validate = self.session_validation();
         let slot = self.notice_slot(report.at);
+        let earlier = self.unplaced().await?;
         let outcome = self
             .shared
             .journals
@@ -5952,7 +6013,8 @@ where
                 &event,
                 key,
                 crate::journal::AuthorityData {
-                    notice: Some(slot),
+                    notice: slot,
+                    earlier,
                     ..Default::default()
                 },
                 move |tx| {
@@ -5997,7 +6059,7 @@ where
             .await?;
         let record = match &outcome {
             rtk_store::AppendOutcome::Committed(_) => {
-                self.unpublished += 1;
+                self.unpublished += u64::from(slot.is_some());
                 report
             }
             rtk_store::AppendOutcome::Deduplicated(entry) => {
@@ -6130,6 +6192,8 @@ where
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
         let lease = self.notice_fence().await?;
+        // Its other half is a sealed message, which a closed log can't take: members would go on
+        // under the policy before.
         self.require_whole()?;
         self.member(&caller)?;
         self.require_open()?;
@@ -6193,6 +6257,7 @@ where
         let budget_slices = policy.budgets.clone();
         let validate = self.session_validation();
         let slot = self.notice_slot(now);
+        let earlier = self.unplaced().await?;
         let outcome = shared
             .journals
             .commit_authority_data(
@@ -6201,7 +6266,8 @@ where
                 event.dedup_key()?,
                 crate::journal::AuthorityData {
                     retention,
-                    notice: Some(slot),
+                    notice: slot,
+                    earlier,
                     ..Default::default()
                 },
                 move |tx| {
@@ -6216,7 +6282,8 @@ where
                         if generation != Some(expected) {
                             return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
                         }
-                        let state = crate::journal::notice_state(tx, Some(slot.seq)).await?;
+                        let state =
+                            crate::journal::notice_state(tx, slot.map(|slot| slot.seq)).await?;
                         if retention.is_some() && state.pending_floor != pending {
                             return Err(rtk_store::StoreError::Refused(Outcome::PolicyInputStale));
                         }
@@ -6227,7 +6294,8 @@ where
             .await?;
         // Its notice precedes those of the burns that the scan below may commit.
         self.notices_pending = true;
-        self.unpublished += u64::from(matches!(&outcome, rtk_store::AppendOutcome::Committed(_)));
+        self.unpublished +=
+            u64::from(slot.is_some() && matches!(&outcome, rtk_store::AppendOutcome::Committed(_)));
         self.policy = policy;
         // Committed whatever becomes of the steps below. A burn is refused while this differs from
         // what is stored.
@@ -6447,7 +6515,8 @@ where
         authorization: BurnAuthorization,
     ) -> BrokerResult<AuthorityAck> {
         self.member_write(&caller).await?;
-        let lease = self.writable().await?;
+        let lease = self.decidable().await?;
+        self.undisputed(target.seq)?;
         let shared = self.shared.clone();
         let now = self.now();
         if let BurnAuthorization::Explicit(request) = &authorization {
@@ -6590,6 +6659,7 @@ where
         drop(tx);
         let event = rtk_proto::AuthorityEvent::Burn(notice);
         let slot = self.notice_slot(now);
+        let earlier = self.unplaced().await?;
         rtk_env::failpoint!("broker.before_explicit_burn")
             .map_err(|_| BrokerError::refused(Outcome::PolicyDenied))?;
         let outcome = shared
@@ -6601,7 +6671,9 @@ where
                 crate::journal::AuthorityData {
                     delivery: Some(history),
                     burn_proof,
-                    notice: Some(slot),
+                    notice: slot,
+                    sequenced_at: slot.is_none().then_some(now),
+                    earlier,
                     ..Default::default()
                 },
                 move |tx| inputs.validate(tx),
@@ -6609,7 +6681,7 @@ where
             .await?;
         if matches!(&outcome, rtk_store::AppendOutcome::Committed(_)) {
             self.state.stamp(now);
-            self.unpublished += 1;
+            self.unpublished += u64::from(slot.is_some());
         }
         // Decided: no queued frame of the item is sent from now on.
         self.burns.burn(seq);
@@ -7494,12 +7566,13 @@ where
                         burn_proof: None,
                     },
                     None,
+                    None,
                 )],
                 None,
             )
             .await?;
         Ok(Accepted {
-            seq: seq.first().copied(),
+            seq: seq.first().map(|slot| slot.seq),
             data: None,
         })
     }
@@ -7772,12 +7845,27 @@ where
         Ok(lease)
     }
 
-    /// Where the notice of a decision goes that is committed now, at `now`.
-    fn notice_slot(&self, now: Timestamp) -> crate::journal::NoticeSlot {
-        crate::journal::NoticeSlot {
-            seq: Seq(self.state.next_seq.0.saturating_add(self.unpublished)),
-            at: self.state.time(now),
-        }
+    /// Where the notice of a decision goes that is committed now, at `now`. The log of a closed
+    /// space takes none. If it comes back, that notice goes behind it.
+    fn notice_slot(&self, now: Timestamp) -> Option<crate::journal::NoticeSlot> {
+        self.state
+            .gap
+            .is_none()
+            .then(|| crate::journal::NoticeSlot {
+                seq: Seq(self.state.next_seq.0.saturating_add(self.unpublished)),
+                at: self.state.time(now),
+            })
+    }
+
+    /// The notices that the next decision has to place, because no entry has.
+    async fn unplaced(&self) -> BrokerResult<Vec<crate::journal::Placed>> {
+        let held = self
+            .shared
+            .journals
+            .primary
+            .read_register(self.space, crate::journal::unplaced_key())
+            .await?;
+        held.map_or_else(|| Ok(Vec::new()), |bytes| decode(&bytes))
     }
 
     /// Publish outstanding authority notices in journal order, including
@@ -7827,6 +7915,7 @@ where
                             burn_proof: data.burn_proof,
                         },
                         data.notice,
+                        Some(entry.position()),
                     ));
                 }
             }
@@ -7842,21 +7931,25 @@ where
     }
 
     /// Append broker notices to the log in one sequenced transaction (advancing
-    /// `noticed_through` with them), then fan them out.
+    /// `noticed_through` with them), then fan them out. Each comes with the place its journal entry
+    /// names and the position of that entry, if there is one. Returns where they stand.
     async fn sequence_notices(
         &mut self,
         notices: Vec<(
             rtk_proto::DedupKey,
             NoticeRecord,
             Option<crate::journal::NoticeSlot>,
+            Option<u64>,
         )>,
         noticed_through: Option<u64>,
-    ) -> BrokerResult<Vec<Seq>> {
+    ) -> BrokerResult<Vec<crate::journal::NoticeSlot>> {
         let lease = self.writable().await?;
         let mut txn = self.begin(lease).await?;
         let mut state = self.sync(&mut txn).await?;
         let mut sequenced = Vec::new();
-        for (key, mut notice, slot) in notices {
+        let mut places = Vec::new();
+        let mut unplaced = Vec::new();
+        for (key, mut notice, slot, decision) in notices {
             // An acknowledgment and its resulting tombstone share one decision time.
             notice.accepted_at = match slot {
                 // As its journal entry says, so that a restore can sign the same again.
@@ -7869,7 +7962,20 @@ where
             notice.epoch = state.epoch;
             let record = LogRecord::Notice(notice);
             let item = txn.append_ciphertext(key, record.encode()?).await?;
+            // An earlier publication keeps the time it gave.
+            let at = match item.seq < state.next_seq {
+                true => LogRecord::decode(&item.ciphertext)?.accepted_at(),
+                false => record.accepted_at(),
+            };
+            let place = crate::journal::NoticeSlot { seq: item.seq, at };
+            places.push(place);
             if item.seq == state.next_seq {
+                if slot.is_none() && decision.is_some() {
+                    unplaced.push(crate::journal::Placed {
+                        decision,
+                        slot: place,
+                    });
+                }
                 // Realign together with the policy notice, including the checkpoint
                 // version that makes every actor reload under the fence.
                 if let LogRecord::Notice(NoticeRecord {
@@ -7902,6 +8008,15 @@ where
         if let Some(through) = noticed_through {
             state.noticed_through = state.noticed_through.max(through);
         }
+        if !unplaced.is_empty() {
+            let key = crate::journal::unplaced_key();
+            let mut held: Vec<crate::journal::Placed> = txn
+                .get(StateTable::Registers, key)
+                .await?
+                .map_or_else(|| Ok(Vec::new()), |bytes| decode(&bytes))?;
+            held.append(&mut unplaced);
+            txn.put(StateTable::Registers, key, encode(&held)?).await?;
+        }
         txn.put(StateTable::Registers, space_state_key(), encode(&state)?)
             .await?;
         if let Err(error) = txn.commit().await {
@@ -7913,11 +8028,10 @@ where
             return Err(error.into());
         }
         self.state = state;
-        let seqs = sequenced.iter().map(|(seq, _, _)| *seq).collect();
         for (seq, generation, record) in sequenced {
             self.publish(seq, generation, record).await;
         }
-        Ok(seqs)
+        Ok(places)
     }
 
     /// Hand a committed item to the fan-out (bounded; the sequencer machine's schedule keeps the

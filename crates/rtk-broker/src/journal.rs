@@ -62,6 +62,9 @@ pub(crate) struct AuthorityData {
     /// transparency log and the journal named them, each with its key then. Each may object to it,
     /// also once it is removed (§4.6).
     pub(crate) present: Option<Vec<rtk_proto::DeviceCertificate>>,
+    /// Notices that took their place in the log before this decision, and whose place no entry has
+    /// named yet. Without them a restore could not tell their positions from lost messages (§19).
+    pub(crate) earlier: Vec<Placed>,
     pub(crate) legacy_encoding: bool,
     pub(crate) retention: Option<rtk_types::RetentionClass>,
     pub(crate) card: Option<crate::authority::StoredCard>,
@@ -82,6 +85,21 @@ pub(crate) struct NoticeSlot {
     pub(crate) at: Timestamp,
 }
 
+/// A notice whose place a later entry names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Placed {
+    /// The journal position of the decision it is about: one that was made while the space was
+    /// closed. None: the receipts that this very burn follows from.
+    pub(crate) decision: Option<u64>,
+    pub(crate) slot: NoticeSlot,
+}
+
+/// Notices of decisions that no entry has placed yet, until the next decision does.
+pub(crate) fn unplaced_key() -> rtk_proto::DedupKey {
+    state_key("unplaced-notices", &[])
+}
+
 // Proof-free records keep their original schema; proofs use the extended schema.
 // This also preserves RCE's decode/re-encode equality for old persisted bytes (§4.2).
 impl Serialize for AuthorityData {
@@ -92,6 +110,7 @@ impl Serialize for AuthorityData {
             && self.retention.is_none()
             && self.acknowledgments.is_none()
             && self.notice.is_none()
+            && self.earlier.is_empty()
             && self.present.is_none();
         let mut fields = match legacy {
             true => serializer.serialize_struct(
@@ -103,6 +122,7 @@ impl Serialize for AuthorityData {
                 4 + usize::from(self.retention.is_some())
                     + usize::from(self.acknowledgments.is_some())
                     + usize::from(self.notice.is_some())
+                    + usize::from(!self.earlier.is_empty())
                     + usize::from(self.present.is_some())
                     + usize::from(self.sequenced_at.is_some()),
             )?,
@@ -115,6 +135,9 @@ impl Serialize for AuthorityData {
         fields.serialize_field("delivery", &self.delivery)?;
         if !legacy {
             fields.serialize_field("burn_proof", &self.burn_proof)?;
+        }
+        if !self.earlier.is_empty() {
+            fields.serialize_field("earlier", &self.earlier)?;
         }
         if self.notice.is_some() {
             fields.serialize_field("notice", &self.notice)?;
@@ -154,10 +177,17 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 let mut sequenced_at = None;
                 let mut present = None;
                 let mut notice = None;
+                let mut earlier = Vec::new();
                 let mut acknowledgments = None;
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "sequenced_at" => sequenced_at = map.next_value()?,
+                        "earlier" => {
+                            earlier = map.next_value::<Vec<Placed>>()?;
+                            if earlier.is_empty() {
+                                return Err(serde::de::Error::custom("empty places extension"));
+                            }
+                        }
                         "notice" => {
                             let value = map.next_value::<Option<NoticeSlot>>()?;
                             if value.is_none() {
@@ -202,6 +232,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                                     "credential",
                                     "delivery",
                                     "burn_proof",
+                                    "earlier",
                                     "notice",
                                     "present",
                                     "retention",
@@ -214,6 +245,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 Ok(AuthorityData {
                     sequenced_at,
                     notice,
+                    earlier,
                     acknowledgments,
                     present,
                     legacy_encoding: burn_proof.is_none(),
@@ -1633,6 +1665,8 @@ where
                     applied
                 };
             let end = journal.head(scope).await?;
+            // Decisions without a place of their own, until a later entry names it.
+            let mut unplaced = BTreeMap::new();
             while cursor.position < end.position {
                 let entries = journal.read_from(scope, cursor.position + 1, 128).await?;
                 let before = cursor.position;
@@ -1642,17 +1676,50 @@ where
                 {
                     cursor = rtk_proto::verify_chain(&cursor, std::slice::from_ref(entry))
                         .map_err(store_invalid)?;
+                    if cursor.position == applied.position && cursor.hash != applied.hash {
+                        return Err(StoreError::EvidenceGap);
+                    }
+                    if kind == JournalKind::Authority
+                        && let Some((event, data)) =
+                            recorded_event(entry.body()).map_err(store_invalid)?
+                    {
+                        for placed in &data.earlier {
+                            let slot = match placed.decision {
+                                None => ReplaySlot::Receipts(Box::new(entry.clone()), placed.slot),
+                                Some(position) => match unplaced.remove(&position) {
+                                    Some(decision) => ReplaySlot::Notice(decision, placed.slot),
+                                    // Its notice was published before the backup.
+                                    None => continue,
+                                },
+                            };
+                            if placed.slot.seq >= state.next_seq {
+                                claim(&mut slots, placed.slot.seq, slot);
+                            }
+                        }
+                        match data.notice {
+                            Some(slot) if slot.seq < state.next_seq => {}
+                            Some(slot) if cursor.position <= applied.position => {
+                                let notice = ReplaySlot::Notice(Box::new(entry.clone()), slot);
+                                claim(&mut slots, slot.seq, notice);
+                            }
+                            // Two servers wrote beside each other: a decision that the backup
+                            // still had to announce was given this place too.
+                            Some(slot) => {
+                                if let Some(held) = slots.get_mut(&slot.seq) {
+                                    *held = ReplaySlot::Contested;
+                                }
+                            }
+                            None => {
+                                if notice_of(scope, event, &data)
+                                    .map_err(store_invalid)?
+                                    .is_some()
+                                {
+                                    unplaced.insert(cursor.position, Box::new(entry.clone()));
+                                }
+                            }
+                        }
+                    }
                     if cursor.position <= applied.position {
-                        if cursor.position == applied.position && cursor.hash != applied.hash {
-                            return Err(StoreError::EvidenceGap);
-                        }
-                        let (_, data) = authority_record(entry.body()).map_err(store_invalid)?;
-                        if let Some(slot) = data.notice
-                            && slot.seq >= state.next_seq
-                        {
-                            let notice = ReplaySlot::Notice(Box::new(entry.clone()));
-                            claim(&mut slots, slot.seq, notice);
-                        }
                         continue;
                     }
                     let (seq, slot) = match kind {
@@ -2372,7 +2439,10 @@ pub(crate) async fn notice_state(
 /// What the unapplied journal entries say of positions the primary lacks.
 pub(crate) enum ReplaySlot {
     Burn(u64, Box<rtk_proto::SignedHeader>),
-    Notice(Box<JournalEntry>),
+    /// The notice of the decision in this entry.
+    Notice(Box<JournalEntry>, NoticeSlot),
+    /// The receipts that the burn in this entry follows from.
+    Receipts(Box<JournalEntry>, NoticeSlot),
     Settlement,
     /// Two entries name the position for different items, so neither accounts for it.
     Contested,
@@ -2435,12 +2505,15 @@ pub(crate) async fn replay_state(
                     break;
                 }
             }
-            Some(Some(ReplaySlot::Notice(entry))) => {
+            Some(Some(ReplaySlot::Notice(entry, slot))) => {
                 let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
                 let said = notice_of(entry.scope(), event, &data)
                     .map_err(store_invalid)?
                     .ok_or(StoreError::EvidenceGap)?;
-                publish_replayed(tx, entry, &mut state, said, data).await?;
+                publish_replayed(tx, entry, &mut state, said, data.burn_proof, *slot).await?;
+            }
+            Some(Some(ReplaySlot::Receipts(entry, slot))) => {
+                publish_receipts(tx, entry, &mut state, *slot).await?;
             }
             Some(Some(ReplaySlot::Settlement)) => {}
             _ => {
@@ -2566,17 +2639,51 @@ async fn publish_replayed(
     entry: &JournalEntry,
     state: &mut SpaceState,
     notice: crate::wire::Notice,
-    data: AuthorityData,
+    burn_proof: Option<
+        Box<(
+            rtk_proto::Signed<rtk_proto::Tombstone>,
+            rtk_proto::SignedAnnotation,
+        )>,
+    >,
+    slot: NoticeSlot,
 ) -> rtk_store::StoreResult<()> {
-    let slot = data.notice.ok_or(StoreError::EvidenceGap)?;
     let record = crate::wire::NoticeRecord {
         legacy_encoding: false,
         accepted_at: slot.at,
         epoch: state.epoch,
         notice,
-        burn_proof: data.burn_proof,
+        burn_proof,
     };
-    crate::space::replay_notice(tx, entry, state.next_seq, record).await?;
+    let key = crate::space::notice_dedup_key(entry.position()).map_err(store_invalid)?;
+    crate::space::replay_notice(tx, entry.generation(), key, state.next_seq, record).await?;
+    state.stamp(slot.at);
+    Ok(())
+}
+
+/// Say again, where it was said, which receipts the burn in `entry` follows from.
+async fn publish_receipts(
+    tx: &mut impl ApplyTxn,
+    entry: &JournalEntry,
+    state: &mut SpaceState,
+    slot: NoticeSlot,
+) -> rtk_store::StoreResult<()> {
+    let (_, data) = authority_record(entry.body()).map_err(store_invalid)?;
+    let (Some(proof), Some(acknowledgments)) = (&data.burn_proof, data.acknowledgments) else {
+        return Err(StoreError::EvidenceGap);
+    };
+    let target = proof.0.statement.message_ref().map_err(store_invalid)?;
+    let record = crate::wire::NoticeRecord {
+        legacy_encoding: false,
+        accepted_at: slot.at,
+        epoch: state.epoch,
+        notice: crate::wire::Notice::Acknowledged {
+            target,
+            acknowledgments,
+        },
+        burn_proof: None,
+    };
+    let key = crate::acknowledgment::notice_key(target).map_err(store_invalid)?;
+    crate::space::replay_notice(tx, entry.generation(), key, state.next_seq, record).await?;
     state.stamp(slot.at);
     Ok(())
 }
@@ -2614,7 +2721,7 @@ fn apply_replayed<'a, T: ApplyTxn>(
         let digest = said.digest().map_err(store_invalid)?;
         close_at_conflict(tx, &mut state, notice.seq, digest).await?;
         if state.gap.is_none() && state.next_seq == notice.seq {
-            publish_replayed(tx, entry, &mut state, said, data).await?;
+            publish_replayed(tx, entry, &mut state, said, data.burn_proof, notice).await?;
             state.next_seq.0 = notice.seq.0.checked_add(1).ok_or(StoreError::EvidenceGap)?;
         }
         tx.put_sequenced(
@@ -2642,6 +2749,17 @@ fn apply_with_slots<'a, T: ApplyTxn>(
             return tx.put(crate::kt::last_key(), store_encode(entry)?).await;
         }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+        if !data.earlier.is_empty()
+            && let Some(bytes) = tx
+                .get_sequenced(StateTable::Registers, unplaced_key())
+                .await?
+        {
+            // This entry names their places from now on.
+            let mut held: Vec<Placed> = decode(&bytes).map_err(store_invalid)?;
+            held.retain(|placed| !data.earlier.contains(placed));
+            tx.put_sequenced(StateTable::Registers, unplaced_key(), store_encode(&held)?)
+                .await?;
+        }
         if let Some(retention) = data.retention {
             let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
                 return Err(StoreError::Refused(Outcome::Malformed));

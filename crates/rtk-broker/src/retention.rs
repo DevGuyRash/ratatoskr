@@ -228,6 +228,8 @@ struct Fired {
     event: Option<(TriggerFacts, BurnAuthorization)>,
     /// The receipts that authorization follows from.
     acknowledgments: Option<Vec<Signed<rtk_proto::Receipt>>>,
+    /// Where the log says so, unless a restore closed it.
+    receipts: Option<crate::journal::NoticeSlot>,
     /// When a trigger will fire if nothing else happens: the end of a dispute window.
     due: Option<Timestamp>,
 }
@@ -236,6 +238,7 @@ impl Fired {
         Self {
             event: Some((facts, authorization)),
             acknowledgments: None,
+            receipts: None,
             due: None,
         }
     }
@@ -243,6 +246,7 @@ impl Fired {
         Self {
             event: None,
             acknowledgments: None,
+            receipts: None,
             due,
         }
     }
@@ -348,29 +352,34 @@ where
                     .collect::<Result<_, _>>()
                     .map_err(|e| BrokerError::from_outcome(&e))?;
                 // The evidence precedes the burn in the log. Its key makes a repetition harmless.
-                // A space that a restore closed takes neither: its caller holds the message back.
+                // The log of a space that a restore closed takes none. The journal holds the receipts
+                // with the burn, and members read them there.
+                let mut receipts = None;
                 if self.state.gap.is_none() {
                     if self.unpublished != 0 {
                         self.publish_notices().await?;
                     }
-                    self.sequence_notices(
-                        vec![(
-                            crate::acknowledgment::notice_key(target)?,
-                            NoticeRecord {
-                                legacy_encoding: false,
-                                accepted_at: now,
-                                epoch: self.state.epoch,
-                                burn_proof: None,
-                                notice: Notice::Acknowledged {
-                                    target,
-                                    acknowledgments: acknowledgments.clone(),
+                    let places = self
+                        .sequence_notices(
+                            vec![(
+                                crate::acknowledgment::notice_key(target)?,
+                                NoticeRecord {
+                                    legacy_encoding: false,
+                                    accepted_at: now,
+                                    epoch: self.state.epoch,
+                                    burn_proof: None,
+                                    notice: Notice::Acknowledged {
+                                        target,
+                                        acknowledgments: acknowledgments.clone(),
+                                    },
                                 },
-                            },
+                                None,
+                                None,
+                            )],
                             None,
-                        )],
-                        None,
-                    )
-                    .await?;
+                        )
+                        .await?;
+                    receipts = places.first().copied();
                 }
                 // The replacement itself keeps its own lifetime (§6.13).
                 if !triggers.contains(&BurnTrigger::AfterAck) {
@@ -378,6 +387,7 @@ where
                 }
                 return Ok(Fired {
                     acknowledgments: Some(acknowledgments),
+                    receipts,
                     ..Fired::now(
                         TriggerFacts::sequenced(target, BurnTrigger::AfterAck, now, generation),
                         BurnAuthorization::AcknowledgmentBased {
@@ -426,11 +436,6 @@ where
         // A storage fence can be shared by two actors. Snapshot the inputs
         // together, but never keep a writer while walking the retained log.
         let lease = self.fence().await?;
-        if full_scan && self.state.gap.is_some() {
-            // A deletion takes a position too. What is due is held back from readers instead.
-            self.retention_next = None;
-            return Ok(hidden);
-        }
         let mut tx = self.begin(lease).await?;
         let version = self.sync(&mut tx).await?.retention_version();
         self.closure = tx
@@ -569,11 +574,13 @@ where
                         continue;
                     }
                 };
-                if self.state.gap.is_some() {
+                // Another history may hold something else from the gap on: hold it back and decide
+                // nothing.
+                if self.undisputed(item.seq).is_err() {
                     hidden.insert(item.seq);
                     continue;
                 }
-                let lease = self.writable().await?;
+                let lease = self.decidable().await?;
                 let tombstone = Signed::sign(
                     rtk_proto::Tombstone {
                         seq: item.seq,
@@ -625,6 +632,7 @@ where
                 history.sign_burn(header.sender_device, now, shared.keys.signing(), ceiling)?;
                 drop(tx);
                 let slot = self.notice_slot(now);
+                let mut earlier = self.unplaced().await?;
                 // Another authorization may have come first.
                 let acknowledgments = fired.acknowledgments.filter(|_| {
                     matches!(
@@ -632,6 +640,14 @@ where
                         BurnAuthorization::AcknowledgmentBased { .. }
                     )
                 });
+                if acknowledgments.is_some()
+                    && let Some(slot) = fired.receipts
+                {
+                    earlier.push(crate::journal::Placed {
+                        decision: None,
+                        slot,
+                    });
+                }
                 let outcome = shared
                     .journals
                     .commit_authority_data(
@@ -641,7 +657,9 @@ where
                         crate::journal::AuthorityData {
                             delivery: Some(history),
                             burn_proof: Some(Box::new((tombstone, annotation))),
-                            notice: Some(slot),
+                            notice: slot,
+                            sequenced_at: slot.is_none().then_some(now),
+                            earlier,
                             acknowledgments,
                             ..Default::default()
                         },
@@ -649,7 +667,7 @@ where
                     )
                     .await?;
                 if matches!(outcome, rtk_store::AppendOutcome::Committed(_)) {
-                    self.unpublished += 1;
+                    self.unpublished += u64::from(slot.is_some());
                     // Taking the lease may have cleared it since the scan began.
                     self.notices_pending = true;
                 }

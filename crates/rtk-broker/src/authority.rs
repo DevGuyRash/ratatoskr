@@ -744,6 +744,7 @@ pub(crate) async fn commit_secret<P, J>(
     credential: &rtk_proto::Signed<rtk_proto::PrincipalCredential>,
     event: AuthorityEvent,
     notice: Option<crate::journal::NoticeSlot>,
+    earlier: Vec<crate::journal::Placed>,
 ) -> BrokerResult<crate::wire::SecretRevocationAck>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -801,6 +802,7 @@ where
                 // has a time. A later restore must not date it anew.
                 sequenced_at: notice.is_none().then(|| shared.now()),
                 notice,
+                earlier,
                 ..Default::default()
             },
             move |tx| {
