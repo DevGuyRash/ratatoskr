@@ -75,6 +75,7 @@ impl Custodian {
                     call.device,
                     &call.device_key,
                     call.evidence.as_deref(),
+                    None,
                 )
                 .await?;
             let held = |facts: &crate::protocol::GrantFacts| {

@@ -1620,19 +1620,44 @@ async fn installed_import_requires_the_creators_deciding_device() {
     let mut request = creator.request(&policy, IngestOrigin::Import, own, value.len(), now);
     request.recipients[0].principal = creator.principal;
     request.recipients[0].device = laptop.id;
-    let pending = custodian.put(&creator.context(), request, Zeroizing::new(value)).await;
-    assert!(matches!(pending, IngestAnswer::PendingActivation { .. }), "{pending:?}");
+    let pending = custodian
+        .put(&creator.context(), request, Zeroizing::new(value))
+        .await;
+    assert!(
+        matches!(pending, IngestAnswer::PendingActivation { .. }),
+        "{pending:?}"
+    );
 
     let activate = async |key: &SigningKey, proofs: &[KeyEvidence]| {
-        let mut statement = creator.confirm_with_grants(key, &policy, &[], now).statement;
+        let mut statement = creator
+            .confirm_with_grants(key, &policy, &[], now)
+            .statement;
         statement.class = CeremonyClass::SecretActivation;
         statement.proposal = rtk_custodian::ingest::proposal_id(&policy).unwrap();
-        custodian.activate_named(&creator.context(), policy.handle, &Signed::sign(statement, key).unwrap(), &key.verifying_key(), &[], proofs).await
+        custodian
+            .activate_named(
+                &creator.context(),
+                policy.handle,
+                &Signed::sign(statement, key).unwrap(),
+                &key.verifying_key(),
+                &[],
+                proofs,
+            )
+            .await
     };
     let proofs = &[evidence];
-    assert_eq!(activate(&device_key(), proofs).await, IngestAnswer::Refused(Outcome::CapabilityAbsent));
+    assert_eq!(
+        activate(&device_key(), proofs).await,
+        IngestAnswer::Refused(Outcome::CapabilityAbsent)
+    );
     custodian.pin_keys(org.pins());
-    assert_eq!(activate(&device_key(), proofs).await, IngestAnswer::Refused(Outcome::PolicyDenied));
-    assert_eq!(activate(&phone.key, &[]).await, IngestAnswer::Refused(Outcome::PolicyInputStale));
+    assert_eq!(
+        activate(&device_key(), proofs).await,
+        IngestAnswer::Refused(Outcome::PolicyDenied)
+    );
+    assert_eq!(
+        activate(&phone.key, &[]).await,
+        IngestAnswer::Refused(Outcome::PolicyInputStale)
+    );
     sealed(activate(&phone.key, proofs).await);
 }

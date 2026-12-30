@@ -99,7 +99,7 @@ fn cells(installation: &Installation) -> rtk_custodian::CellBackend {
 }
 
 /// The service whose custodian this is, as root configured it.
-pub(super) struct Administered(Service);
+pub(super) struct Administered(pub(super) Service);
 impl Administered {
     /// Whether root gave this custodian `key` as the one the person's recovery code opens (§7.9).
     /// Read at every use, so that a replaced code counts as soon as root says so.
@@ -293,7 +293,7 @@ pub(super) fn hand_off(socket: &Path, token: &ClientToken, _creator: u32) -> Res
 
 /// The client's side of the installed custodian that serves `service`.
 pub struct ServicePeer {
-    service: Service,
+    pub(super) service: Service,
     installation: Arc<Installation>,
     /// The custodian's user, which every connection to it must find.
     custodian: u32,

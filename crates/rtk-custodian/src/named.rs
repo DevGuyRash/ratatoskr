@@ -23,6 +23,14 @@ use rtk_proto::{CustodianRecipient, Signed};
 use rtk_types::{HasOutcome, Outcome, PrincipalId, defaults};
 use serde::{Deserialize, Serialize};
 
+/// Only the organization can attest the principal kind and current controller
+/// set needed for a reveal. A local admission establishes neither.
+pub(crate) struct DecidingDevice {
+    pub controllers: Vec<rtk_proto::KeyMaterial>,
+    pub kind: Option<rtk_proto::PrincipalKind>,
+    pub controller_set: Option<rtk_proto::ControllerSet>,
+}
+
 /// What root pinned for this custodian.
 #[derive(Clone, Debug)]
 pub struct KeyPins {
@@ -252,7 +260,24 @@ impl Custodian {
         device: rtk_types::DeviceId,
         key: &rtk_crypto::VerifyingKey,
         evidence: Option<&KeyEvidence>,
-    ) -> Result<NamedDevice> {
+        admitted: Option<&crate::ingest::ImportDevice>,
+    ) -> Result<DecidingDevice> {
+        if let Some(pin) = admitted {
+            if pin.principal != principal
+                || pin.device != device
+                || pin.key != *key
+                || pin.controllers.is_empty()
+            {
+                return Err(Error::policy(
+                    "confirmation differs from the administrator's admitted device",
+                ));
+            }
+            return Ok(DecidingDevice {
+                controllers: pin.controllers.clone(),
+                kind: None,
+                controller_set: None,
+            });
+        }
         self.can_check_named_keys()?;
         let evidence = evidence.ok_or_else(|| {
             Error::new(
@@ -296,7 +321,11 @@ impl Custodian {
                 "the confirming device holds no controller apart from the agents",
             ));
         }
-        Ok(named)
+        Ok(DecidingDevice {
+            controllers: named.controllers,
+            kind: named.kind,
+            controller_set: named.controller_set,
+        })
     }
 
     pub(crate) async fn certified_recipient(

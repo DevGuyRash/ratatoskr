@@ -53,7 +53,7 @@ pub(super) async fn answer(custodian: &Custodian, call: GateCall) -> GateAnswer 
                         &device_key,
                         &grants,
                         &evidence,
-                        true,
+                        crate::ingest::Entry::Remote,
                     )
                     .await
                     .unwrap_or_else(|error| IngestAnswer::Refused(error.outcome)),
