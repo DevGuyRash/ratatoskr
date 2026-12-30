@@ -2025,7 +2025,7 @@ fn normative_catalogs_and_status_registries_are_complete() {
     for field in ["space ID", "log position", "deletion", "deadline"] {
         assert!(carry.exposed.contains(field));
     }
-    assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 28);
+    assert_eq!(rtk_labels::guarantees::GUARANTEES.len(), 30);
     assert!(!rtk_labels::HOST_INVISIBLE.is_empty());
     assert!(!rtk_labels::HOST_CAPABILITIES.is_empty());
     assert!(
@@ -2063,6 +2063,8 @@ fn normative_catalogs_and_status_registries_are_complete() {
         "receipts",
         "budgets-cost-14-3",
         "burn-and-expiry",
+        "burn-receipts",
+        "burn-key-erasure",
         "exposure",
         "human-ceremonies",
         "wake",
