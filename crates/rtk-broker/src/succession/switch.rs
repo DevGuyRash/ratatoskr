@@ -513,7 +513,7 @@ where
     let decision = record.clone();
     let clock = shared.clock.clone();
     journals
-        .admit_reconciler(space, lease, caller.device, caller.key)
+        .admit_evidence_signer(space, lease, caller.device, caller.key)
         .await?;
     let outcome = journals
         .commit_evidence(space, lease, &event, move |tx| {
