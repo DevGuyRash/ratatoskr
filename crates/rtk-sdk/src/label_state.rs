@@ -890,6 +890,7 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         .collect();
     let mut operator_statements = input.operator.statements.clone();
     operator_statements.extend(crate::operator_labels::storage_facts(ctx, space)?);
+    operator_statements.extend(crate::transparency::operator_history(ctx)?);
     Ok(SpaceInventories {
         operator_statements,
         declarations: signed_declarations,
