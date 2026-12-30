@@ -183,17 +183,20 @@ where
         .as_deref()
         .map(crate::wire::decode::<Row>)
         .transpose()?;
-    if let Some(row) = &previous
-        && (row.granted.receipt == request.receipt || {
-            let mut claims = row.claims.clone();
-            claims.recover_unconfirmed();
-            claims.consumed()
-        })
-    {
-        if !row.claims.open_for(caller.device) || row.restore != restore_epoch(&mut tx).await? {
-            return Err(BrokerError::refused(Outcome::CasConflict));
+    if let Some(row) = &previous {
+        // A repeated receipt gets its grant again only while that view is open. Another receipt
+        // gets the last grant as evidence once no view is left.
+        if row.granted.receipt == request.receipt {
+            if !row.claims.open_for(caller.device) || row.restore != restore_epoch(&mut tx).await? {
+                return Err(BrokerError::refused(Outcome::CasConflict));
+            }
+            return Ok(row.granted.clone());
         }
-        return Ok(row.granted.clone());
+        let mut claims = row.claims.clone();
+        claims.recover_unconfirmed();
+        if claims.consumed() {
+            return Ok(row.granted.clone());
+        }
     }
     let attempt = Attempt {
         previous: previous.as_ref().map_or(0, |row| row.claims.attempts()),

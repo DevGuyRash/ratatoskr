@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use rtk_broker::read_claim::{READ_CLAIM, ReadClaimGrant, ReadClaimRequest};
+use rtk_broker::read_claim::{CLAIM_WITH_EVIDENCE, READ_CLAIM, ReadClaimGrant, ReadClaimRequest};
 use rtk_proto::{Frame, Issuer, Receipt, ReceiptKind, ReceiptSubject, SendAccepted, Signed};
 use rtk_types::{BurnClass, BurnTrigger, MessageRef, Outcome, PrincipalId};
 
@@ -34,10 +34,19 @@ async fn claim(
     principal: PrincipalId,
     receipt: Signed<Receipt>,
 ) -> Result<Signed<ReadClaimGrant>, Outcome> {
+    claim_by(client, READ_CLAIM, principal, receipt).await
+}
+
+async fn claim_by(
+    client: &mut Client,
+    op: &str,
+    principal: PrincipalId,
+    receipt: Signed<Receipt>,
+) -> Result<Signed<ReadClaimGrant>, Outcome> {
     let request = Signed::sign(ReadClaimRequest { principal, receipt }, &client.id.key).unwrap();
     let frame = client.corr_frame(Frame {
         cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
-        op: READ_CLAIM.into(),
+        op: op.into(),
         corr: 0,
         body: rtk_codec::to_vec(&request).unwrap(),
     });
@@ -445,16 +454,14 @@ async fn files_in_one_view(env: Env) {
             FileRead::seal(key, id.device, message, BlobGet { space, blob, index }).unwrap()
         };
         assert_eq!(refused(&a.call(&read(&left, 0)).await), Outcome::NotFound);
-        claim(&mut a, left.principal, receipt(&left, message))
-            .await
-            .unwrap();
+        let mut last = receipt(&left, message);
+        claim(&mut a, left.principal, last.clone()).await.unwrap();
         let first: BlobChunk = open_or_refusal(&a.call(&read(&left, 0)).await).unwrap();
         assert_eq!(first.chunk, chunks[0]);
         assert_eq!(refused(&b.call(&read(&right, 0)).await), Outcome::NotFound);
         if limit == 2 {
-            claim(&mut b, right.principal, receipt(&right, message))
-                .await
-                .unwrap();
+            last = receipt(&right, message);
+            claim(&mut b, right.principal, last.clone()).await.unwrap();
             assert_eq!(refused(&a.call(&read(&left, 1)).await), Outcome::NotFound);
             open_or_refusal::<Accepted>(&a.call(&ack(&left, message, 1)).await).unwrap();
         }
@@ -468,6 +475,23 @@ async fn files_in_one_view(env: Env) {
         assert_eq!(second.chunk, chunks[1]);
         open_or_refusal::<Accepted>(&viewer.call(&ack(id, message, limit)).await).unwrap();
         assert_eq!(refused(&viewer.call(&next).await), Outcome::NotFound);
+        // The closed view is not granted again. The other device gets the proof that none is left.
+        assert_eq!(
+            claim_by(viewer, CLAIM_WITH_EVIDENCE, id.principal, last.clone())
+                .await
+                .unwrap_err(),
+            Outcome::CasConflict
+        );
+        let (other, other_id) = if limit == 1 {
+            (&mut b, &right)
+        } else {
+            (&mut a, &left)
+        };
+        let asked = receipt(other_id, message);
+        let proof = claim_by(other, CLAIM_WITH_EVIDENCE, other_id.principal, asked)
+            .await
+            .unwrap();
+        assert_eq!(proof.verify(&broker.key).unwrap().receipt, last);
         assert_eq!(
             claim(&mut a, left.principal, receipt(&left, message))
                 .await
