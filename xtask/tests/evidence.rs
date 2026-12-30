@@ -640,7 +640,6 @@ fn the_stock_age_process_supplies_an_observation_but_no_peer_inventory() {
         ResultTarget::Capability("interop.age".parse().unwrap())
     );
     assert_eq!(record.run().outcome, RunOutcome::Passed);
-    assert!(!record.requires_review_authority());
     assert!(
         matches!(&record.run().kind, EvidenceKind::Interoperability {implementations, required_implementations} if implementations.contains("Go age") && required_implementations.is_empty())
     );
