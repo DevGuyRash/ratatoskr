@@ -68,6 +68,9 @@ pub struct InboxEntry {
     pub kind: Kind,
     /// Where it stands.
     pub state: InboxState,
+    /// Named audience, wake target or reply to this principal (§6.8).
+    #[serde(default)]
+    addressed: bool,
     /// A verified mention of this principal (§6.8).
     pub mentioned: bool,
     /// A verified reply to this principal's message (§6.7).
@@ -308,7 +311,7 @@ pub(crate) fn enqueue(
     let message = validated.annotation().statement.message_ref();
     let body = validated.body();
     let mentioned = !history_only && mention_flag(ctx, record, sender, validated)?;
-    let replied_to = match body.reply_to {
+    let (replied_to, reply_to_me) = match body.reply_to {
         Some(target) if target.space == record.space && !history_only => {
             // A tombstone still identifies the author for this reply's notification
             // (§6.7), but neither local flag may outlive the original (§11.9).
@@ -338,9 +341,9 @@ pub(crate) fn enqueue(
                     &message,
                 )?;
             }
-            consented
+            (consented, mine.is_some())
         }
-        _ => false,
+        _ => (false, false),
     };
     let bundled = bundle_state.is_some();
     let state = if let Some(state) = bundle_state {
@@ -386,6 +389,8 @@ pub(crate) fn enqueue(
             thread: header.thread,
             kind: header.kind.clone(),
             state,
+            addressed: reply_to_me || header.wake_targets.contains(&me)
+                || matches!(&header.audience, rtk_proto::Audience::Principals(names) if names.contains(&me)),
             mentioned,
             replied_to,
             bundled,
@@ -1259,28 +1264,8 @@ fn gate(
     let key = seq_key(message.space, message.seq);
     let header = validated.header().statement.clone();
     let annotation = validated.annotation().statement.clone();
-    // The rule keeps unaddressed traffic from prompting an agent. It stays readable (§6.8).
-    if !explicit
-        && record.policy.policy.respond_only_when_addressed
-        && ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent
-    {
-        let explicit_audience = matches!(&header.audience, rtk_proto::Audience::Principals(principals) if principals.contains(&me));
-        let reply_to_me = validated
-            .body()
-            .reply_to
-            .map(|m| {
-                receive::message(ctx.tx, m.space, m.seq)
-                    .map(|held| held.is_some_and(|h| h.reference() == m && h.sender == me))
-            })
-            .transpose()?
-            .unwrap_or(false);
-        if !explicit_audience
-            && !header.wake_targets.contains(&me)
-            && !entry.mentioned
-            && !reply_to_me
-        {
-            return Ok(Gate::Settled(InboxState::InboxOnly));
-        }
+    if !explicit && entry.context_only(addressed_only(ctx, &record)?) {
+        return Ok(Gate::Settled(InboxState::InboxOnly));
     }
 
     // Burn: a global burn from the burn feed, or a trigger that fired before dispatch.
@@ -1879,7 +1864,38 @@ fn rehearse(ctx: &mut Ctx<'_>, message: MessageRef) -> Result<std::result::Resul
     })
 }
 
+impl InboxEntry {
+    pub(crate) fn context_only(&self, addressed_only: bool) -> bool {
+        addressed_only && !self.addressed && !self.mentioned
+    }
+}
+
+const ADDRESSED_ONLY: &str = "respond-only-when-addressed";
+
+pub(crate) fn addressed_only(ctx: &Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
+    Ok(ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent
+        && (record.policy.policy.respond_only_when_addressed
+            || ctx.tx.exists(ADDRESSED_ONLY, record.space.as_bytes())?))
+}
+
 impl Endpoint {
+    /// Set this agent's local preference in one space (§6.8). Clearing it leaves
+    /// the shared policy in force.
+    pub async fn respond_only_when_addressed(&self, space: SpaceId, enabled: bool) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let record = space::load(ctx.tx, space)?;
+            if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent
+                || !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            if enabled {
+                ctx.tx.put(ADDRESSED_ONLY, space.as_bytes(), &true)
+            } else {
+                ctx.tx.delete(ADDRESSED_ONLY, space.as_bytes())
+            }
+        }).await
+    }
+
     /// The next message whose dispatch level warrants a model run, cleared through every gate.
     /// Entries the gates settle (inbox-only, held, burned) are updated on the way.
     pub async fn next_dispatch(&self) -> Result<Option<Dispatched>> {

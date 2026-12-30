@@ -1619,6 +1619,12 @@
     "response": "13ea2497dd4d2512b92bf625e7f93095f96aaefee6ae2d29a31fa66ee2705449",
     "schema": "cli.json.wake.quiet-hours/1"
   },
+  "wake.respond-only-when-addressed": {
+    "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
+    "request": "a7ff01450291d56ce1d878265938dfb94ad9262e26755b39d826782e2eb50f02",
+    "response": "423bf42e12bf162c4d7bc51d7f72bd04818e7eb8bd217d4aae381d0ef73739ea",
+    "schema": "cli.json.wake.respond-only-when-addressed/1"
+  },
   "wake.set-quiet-hours": {
     "outcomes": "2ddb3a2f4166a1d90ac6beee257e3e548349f900b1079244ac494ae36c4131d2",
     "request": "3b6a232687e8966bab32e79575d0bf2af6af581cadce2a070f7e173d9760c808",

@@ -67,6 +67,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::MentionResults(args) => unary::<ops::MentionResults>(client, args),
         Request::MentionPull(args) => unary::<ops::MentionPull>(client, args),
         Request::SubscriptionList(args) => unary::<ops::SubscriptionList>(client, args),
+        Request::AddressedOnly(args) => unary::<ops::AddressedOnly>(client, args),
         Request::QuietHoursSet(args) => unary::<ops::QuietHoursSet>(client, args),
         Request::QuietHoursGet(args) => unary::<ops::QuietHoursGet>(client, args),
         Request::QuorumArrange(args) => unary::<ops::QuorumArrange>(client, args),

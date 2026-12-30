@@ -90,6 +90,8 @@ pub enum ActivationEnd {
 /// A received message this principal has not acknowledged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unread {
+    /// Include as background without prompting the agent (§6.8).
+    pub context_only: bool,
     /// The inbox entry, with its flags.
     pub entry: InboxEntry,
     /// When the broker delivered it.
@@ -293,12 +295,13 @@ fn reclaim(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn unread_at(tx: &Tx<'_>, key: &[u8]) -> Result<Option<Unread>> {
+fn unread_at(tx: &Tx<'_>, key: &[u8], addressed_only: impl FnOnce(SpaceId) -> bool) -> Result<Option<Unread>> {
     let Some(entry) = tx.get::<InboxEntry>(kind::INBOX, key)? else {
         return Ok(None);
     };
     Ok(
         receive::message(tx, entry.message.space, entry.message.seq)?.map(|held| Unread {
+            context_only: entry.context_only(addressed_only(entry.message.space)),
             at: held.annotation.statement.delivered_at,
             limited_views: held.header.statement.burn_class.is_per_principal(),
             entry,
@@ -812,10 +815,10 @@ impl Endpoint {
                     run.messages.contains(message) || run.shown.contains(message)
                 })
             };
-            let spaces: std::collections::BTreeSet<SpaceId> = briefed_spaces(ctx)?
-                .into_iter()
-                .map(|record| record.space)
-                .collect();
+            let mut spaces = BTreeMap::new();
+            for record in briefed_spaces(ctx)? {
+                spaces.insert(record.space, dispatch::addressed_only(ctx, &record)?);
+            }
             let mut after: Option<Vec<u8>> = None;
             loop {
                 let rows: Vec<(Vec<u8>, Option<WakeTier>)> =
@@ -829,15 +832,15 @@ impl Endpoint {
                         page.presented += 1;
                         continue;
                     }
-                    let Some(unread) = unread_at(ctx.tx, &key)? else {
+                    let Some(unread) = unread_at(ctx.tx, &key, |space| spaces.get(&space).copied().unwrap_or(false))? else {
                         continue;
                     };
                     let message = unread.entry.message;
                     if given(&message) {
                         continue;
                     }
-                    page.fresh |= !unread.limited_views && spaces.contains(&message.space);
-                    if page.messages.len() >= limit || !spaces.contains(&message.space) {
+                    page.fresh |= !unread.context_only && !unread.limited_views && spaces.contains_key(&message.space);
+                    if page.messages.len() >= limit || !spaces.contains_key(&message.space) {
                         page.more += 1;
                         continue;
                     }
@@ -854,6 +857,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut unread = Vec::new();
             for record in briefed_spaces(ctx)? {
+                let only = dispatch::addressed_only(ctx, &record)?;
                 for (key, _) in ctx
                     .tx
                     .scan::<Option<WakeTier>>(UNREAD, record.space.as_bytes())?
@@ -861,7 +865,7 @@ impl Endpoint {
                     if unread.len() >= limit {
                         return Ok(unread);
                     }
-                    if let Some(message) = unread_at(ctx.tx, &key)? {
+                    if let Some(message) = unread_at(ctx.tx, &key, |_| only)? {
                         unread.push(message);
                     }
                 }

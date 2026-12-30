@@ -1249,7 +1249,7 @@ simple_group!(NoticeCommand { Post => NoticePost, Cancel => NoticeCancel, List =
 simple_group!(MentionCommand { Results => MentionResults, Pull => MentionPull });
 simple_group!(QuorumCommand { Arrange => QuorumArrange, List => QuorumList });
 simple_group!(LocatorCommand { Rotate => LocatorRotate });
-simple_group!(WakeCommand { QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
+simple_group!(WakeCommand { RespondOnlyWhenAddressed => AddressedOnly, QuietHours => QuietHoursGet, SetQuietHours => QuietHoursSet });
 simple_group!(ReminderCommand { Set => ReminderSet, List => ReminderList });
 #[derive(Subcommand, Debug)]
 pub enum DeviceCommand {
