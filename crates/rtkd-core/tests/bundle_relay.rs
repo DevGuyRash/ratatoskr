@@ -42,11 +42,17 @@ async fn a_connected_importer_carries_offline_sends_to_the_sequencer_once() {
 
     // Bob loses the sequencer and writes a send into a bundle addressed to it.
     bob.sequencer().await.unwrap().stop().await.unwrap();
-    let id = bob
-        .endpoint()
-        .send_text(space, thread, "written while offline".into())
-        .await
-        .unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "written while offline".into(),
+            supersedes: None,
+        }),
+    );
+    compose.wake = rtk_types::WakeLevel::Normal;
+    compose.wake_targets = [alice.principal()].into();
+    bob.endpoint().send(compose).await.unwrap();
     let bundles = bob
         .endpoint()
         .export_bundle(
@@ -104,7 +110,34 @@ async fn a_connected_importer_carries_offline_sends_to_the_sequencer_once() {
             .len(),
         1
     );
-    let _ = id;
+    // Read the original broker decision, even though the recipient was live.
+    let identity = bob.endpoint().identity().await.unwrap();
+    let message = outbound(&bundles[0], &bob.endpoint().device_key())
+        .pop()
+        .unwrap();
+    assert_eq!(
+        message.statement.header.statement.wake_requested,
+        rtk_types::WakeLevel::Normal
+    );
+    let prior = alice
+        .sequencer()
+        .await
+        .unwrap()
+        .request::<_, SendAccepted>(
+            &RelayedSend {
+                message,
+                certificate: identity.certificate,
+                credential: identity.credential,
+            },
+            governance::WAIT,
+        )
+        .await
+        .unwrap();
+    assert!(prior.deduplicated);
+    assert_eq!(
+        prior.annotation.statement.wake_granted,
+        rtk_types::WakeLevel::None
+    );
     courier.close().await;
     drop((alice, bob));
     fixture.close().await;

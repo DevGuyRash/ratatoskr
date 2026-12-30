@@ -2782,6 +2782,7 @@ async fn send_message<P, J>(
     caller: Caller,
     message: SendMessage,
     parent: Option<rtk_delivery::ParentAncestry>,
+    bundled: bool,
 ) -> BrokerResult<rtk_proto::SendAccepted>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -2800,6 +2801,7 @@ where
             caller: caller.clone(),
             message: message.clone(),
             parent,
+            bundled,
             decision: None,
             reply,
         })
@@ -2816,6 +2818,7 @@ where
         caller,
         message,
         parent,
+        bundled,
         decision: Some(decision),
         reply,
     })
@@ -2998,7 +3001,8 @@ where
             Ok(vec![Frame::wrap(0, &result)?])
         }
         (caps::SIGNATURE_BINDING, core_ops::SEND | wire::ops::SEND_RELAYED) => {
-            let (caller, message) = if frame.is::<wire::RelayedSend>() {
+            let bundled = frame.is::<wire::RelayedSend>();
+            let (caller, message) = if bundled {
                 let relayed: wire::RelayedSend = frame.open()?;
                 let sender = relayed_sender(shared, &caller, &relayed).await?;
                 let key = sender.key;
@@ -3017,7 +3021,7 @@ where
             };
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            let accepted = send_message(shared, session, caller, message, None).await?;
+            let accepted = send_message(shared, session, caller, message, None, bundled).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
@@ -3026,7 +3030,8 @@ where
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
-            let accepted = send_message(shared, session, caller, message, Some(parent)).await?;
+            let accepted =
+                send_message(shared, session, caller, message, Some(parent), false).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {

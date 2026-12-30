@@ -628,3 +628,7 @@ A PostgreSQL snapshot may take as long as needed while rows keep arriving. Five 
 The custodian proposes an hourly epoch. Each installed verifier refuses to sign an advance beyond its own current hour and journals its signed step with the head. Keep the clocks of the custodian and verifiers synchronized. A fast custodian alone cannot move the quorum into the future. A fast quorum together with a fast custodian, or a fast local bootstrap clock, can still defer the next allowance until time catches up. Rolling back the counter would renew spent allowance.
 
 During a custodian key rotation the daemon hands over unopened local envelopes, including those awaiting a confined first use. The custodian seals them to the new key along with any completed exchange answers that still await installation. The same policy and first-use checks still apply. If the unopened envelopes exceed the rotation request limit, use or retire some secrets before rotating.
+
+## Carry messages without a connection
+
+Use `rtk bundle export` on the disconnected device and `rtk bundle import` on a connected member’s device. Keep the files or QR parts in export order. The connected member forwards queued messages to the sequencer. Even if the recipient is online, a message sequenced from a bundle cannot wake them. For urgent work, check for a reply and follow up over a live connection.
