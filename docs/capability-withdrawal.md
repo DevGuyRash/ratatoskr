@@ -30,3 +30,5 @@ An already verified ping runs on the broker even when the registrant disconnects
 The local refusal is durable first. If the broker is unreachable, a direct withdrawal reports the error and a repeat can finish the removal. The notify worker also reconciles on startup and after a withdrawal arrives through a space. A remote broker can still send until it receives removal. An attempt already sent cannot be recalled.
 
 Use `reporting.franking` for message franking and `secret.adapter.<id>` for one specific bound-use grammar, for example `secret.adapter.jwt`. Each has its own review and pair coverage in the build manifest. An endpoint with the secret driver offers only the adapters its custodian library includes. An offer describes support and gives no assurance of opacity.
+
+A space may require `consent.manifest`, `consent.bridge-opt-in`, `webhook.ping`, `template.team` or `secret.s1` at creation. Each joining endpoint checks the authenticated requirements. S2 and its budgets require the secret driver, and R1 requires gateway support.

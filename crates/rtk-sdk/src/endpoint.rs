@@ -390,6 +390,21 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         "locator",
         "register",
         "reporting.franking",
+        "template.team",
+        "consent.manifest",
+        "consent.bridge-opt-in",
+        "webhook.ping",
+        "secret.s1",
+        #[cfg(feature = "secret-driver")]
+        "secret.s2.bound",
+        #[cfg(feature = "secret-driver")]
+        "secret.s2.contained",
+        #[cfg(feature = "secret-driver")]
+        "secret.budget.partitioned",
+        #[cfg(feature = "secret-driver")]
+        "secret.budget.sequenced",
+        #[cfg(feature = "gateway")]
+        "reach.r1",
         "link.l0",
         "link.l1",
         "link.l2",
