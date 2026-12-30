@@ -161,7 +161,7 @@
       "name": "Workspace on macos-15",
       "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
       "runs-on": "macos-15",
-      "timeout-minutes": 45,
+      "timeout-minutes": 90,
       "steps": [
         {
           "timeout-minutes": 10,
@@ -175,6 +175,13 @@
           "run": "rustup toolchain install"
         },
         {
+          "name": "Check user classes, delivery and retry after restart",
+          "env": {
+            "TESTS": "-p rtk-e2e --test first_use native_user_restart_and_retry -- --exact"
+          },
+          "run": "bash .github/run-tests.sh"
+        },
+        {
           "run": "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"
         }
       ]
@@ -183,7 +190,7 @@
       "name": "Workspace on windows-2025",
       "if": "${{ (inputs.tests || '[]') == '[]' && !inputs.windows && !inputs.linux && !inputs.macos && !inputs.windows_install }}",
       "runs-on": "windows-2025",
-      "timeout-minutes": 45,
+      "timeout-minutes": 90,
       "env": {
         "AWS_LC_SYS_PREBUILT_NASM": "1"
       },
@@ -203,6 +210,13 @@
         {
           "timeout-minutes": 10,
           "run": "rustup toolchain install"
+        },
+        {
+          "name": "Check user classes, delivery and retry after restart",
+          "env": {
+            "TESTS": "-p rtk-e2e --test first_use native_user_restart_and_retry -- --exact"
+          },
+          "run": "bash .github/run-tests.sh"
         },
         {
           "run": "cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings"

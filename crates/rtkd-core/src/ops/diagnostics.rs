@@ -586,7 +586,7 @@ async fn explain(
             }
             let mut result = metadata_result(input.target.clone());
             result.detail = Some(
-                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked, "undelivered": view.undelivered.iter().rev().take(128).map(|job| serde_json::json!({"state": job.state, "at": job.at})).collect::<Vec<_>>()}),
+                serde_json::json!({"registration": id, "kind": kind, "declared_at": message, "origin": origin, "expiry": expires, "revoked": revoked, "last_ping_possible_duplicates": view.last_ping_possible_duplicates, "undelivered": view.undelivered.iter().rev().take(128).map(|job| serde_json::json!({"state": job.state, "at": job.at})).collect::<Vec<_>>()}),
             );
             result
                 .unknown
@@ -1331,6 +1331,11 @@ async fn explain_endpoint(
         rtk_api::dto::ExplainResult {
             unknown: {
                 let mut missing = Vec::new();
+                if let Some(lost) = trace.reports_missing_through {
+                    missing.push(format!(
+                        "delivery reports in this space are incomplete through report {lost}"
+                    ));
+                }
                 if trace.roles.is_none() {
                     missing.push("role version at sequencing".into());
                 }

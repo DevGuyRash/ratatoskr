@@ -5,7 +5,7 @@ use rtk_proto::{Frame, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
 use rtk_types::{Outcome, SpaceId};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// A bounded sync request, authenticated by the member's session and device signature.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,12 +19,16 @@ impl Statement for SyncRequest {
         StatementClass::new("ratatoskr.gateway.sync-request/1", KeyClass::Device)
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Signed replay and claim snapshot. The primary's outstanding restore
+/// marks remain authoritative even after missing journal objects return.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceHead {
     pub space: SpaceId,
     pub nonce: [u8; 32],
     pub head: rtk_proto::JournalHead,
     pub at: rtk_types::Timestamp,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub gaps: BTreeSet<rtk_types::RequestId>,
     pub claims: std::collections::BTreeMap<rtk_types::RequestId, rtk_types::Generation>,
 }
 impl Statement for EvidenceHead {
@@ -196,13 +200,19 @@ where
     let final_page = entries
         .last()
         .is_none_or(|entry| entry.position() >= head.position);
+    let mut gaps = std::collections::BTreeSet::new();
     let claims = if final_page {
         let mut tx = shared
             .journals
             .primary
             .begin_apply(JournalKind::Evidence, Scope::Space(query.space), None)
             .await?;
-        let claims = tx.claims().await?;
+        // A reader can reconcile another holder's request. Include the same
+        // outstanding decisions for everyone allowed to replay this space,
+        // but keep the claim proof specific to the requesting device.
+        let all = tx.claims().await?;
+        // The backup may predate a claim whose mark was in a returned journal.
+        gaps.extend(rtk_store::locked_evidence_marks(&mut tx).await?.into_keys());
         drop(tx);
         // Nor what came before a claim that was made since. The caller goes on reading to this head.
         head = shared
@@ -210,7 +220,7 @@ where
             .evidence
             .head(Scope::Space(query.space))
             .await?;
-        relevant_claims(claims, caller.device)
+        relevant_claims(all, caller.device)
     } else {
         std::collections::BTreeMap::new()
     };
@@ -219,6 +229,7 @@ where
         nonce: query.nonce,
         head,
         at,
+        gaps,
         claims,
     };
     let key = shared.keys.signing().clone();

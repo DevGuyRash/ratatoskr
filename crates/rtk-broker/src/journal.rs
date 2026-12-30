@@ -1075,6 +1075,7 @@ where
         }
         self.ensure_registered(JournalKind::Evidence, Scope::Space(space))
             .await?;
+        let submitted = event.dedup_key()?;
         rtk_store::commit_evidence_event(
             &self.primary,
             &self.evidence,
@@ -1083,7 +1084,7 @@ where
             event,
             self.compute.clone(),
             validate,
-            &apply_evidence::<P::ApplyTxn>,
+            &move |tx, entry| evidence_with_slots(tx, entry, None, entry.dedup_key() == submitted),
         )
         .await
         .map_err(journal_error)
@@ -1607,7 +1608,7 @@ where
         let slots = Arc::new(slots);
         if kind == JournalKind::Evidence {
             return replay_journal(&self.primary, &self.evidence, kind, scope, &|tx, entry| {
-                evidence_with_slots(tx, entry, Some(slots.clone()))
+                evidence_with_slots(tx, entry, Some(slots.clone()), false)
             })
             .await;
         }
@@ -2670,6 +2671,28 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                 let (_, key) = revocation_state(target);
                 tx.put(key, store_encode(at)?).await
             }
+            AuthorityEvent::DeletionClaim {
+                sender,
+                receipt,
+                space,
+            } => {
+                if entry.scope() != Scope::Space(*space)
+                    || receipt.statement.kind() != rtk_proto::ReceiptKind::Burned
+                    || !matches!(receipt.statement.issuer(), rtk_proto::Issuer::Device(_))
+                    || !matches!(receipt.statement.subject(), rtk_proto::ReceiptSubject::Message(r) if r.space == *space)
+                {
+                    return Err(StoreError::Refused(Outcome::Malformed));
+                }
+                let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", receipt.as_ref())
+                    .map_err(store_invalid)?;
+                tx.put_sequenced(
+                    StateTable::Receipts,
+                    rtk_proto::DedupKey(digest),
+                    store_encode(receipt.as_ref())?,
+                )
+                .await?;
+                crate::reports::keep_burn(tx, *sender, receipt).await
+            }
             AuthorityEvent::ViewConsumed { space, counter } => {
                 crate::read_claim::apply(tx, *space, counter).await
             }
@@ -2820,21 +2843,16 @@ fn apply_with_slots<'a, T: ApplyTxn>(
 
 /// §6.6, §9.3. An intent alone says nothing about completion. Match the signed
 /// result to the original executor's attempt before attributing an export.
-async fn record_export<T: ApplyTxn>(
+async fn record_success<T: ApplyTxn>(
     tx: &mut T,
     entry: &JournalEntry,
     event: &EvidenceEvent,
+    submitted: bool,
 ) -> Result<(), StoreError> {
-    let (attempt, request, effect, time, executor) = match event {
+    let (attempt, request, effect, time, outcome) = match event {
         EvidenceEvent::Outcome(o) if o.statement.status == rtk_proto::OutcomeStatus::Done => {
             let r = &o.statement;
-            (
-                r.attempt_id,
-                r.request_id,
-                r.effect_id,
-                r.time,
-                Some((r.executor, r.claim_generation)),
-            )
+            (r.attempt_id, r.request_id, r.effect_id, r.time, Some(r))
         }
         EvidenceEvent::Reconciliation(o)
             if o.statement.resolution == rtk_proto::Resolution::ConfirmedDone =>
@@ -2848,11 +2866,31 @@ async fn record_export<T: ApplyTxn>(
         return Ok(());
     };
     let original: AttemptSummary = rtk_codec::from_slice(&bytes).map_err(store_invalid)?;
-    if original.external_delivery
-        && original.request == request
-        && original.effect_id == effect
-        && executor.is_none_or(|owner| owner == (original.executor, original.claim_generation))
+    if original.request != request
+        || original.effect_id != effect
+        || outcome.is_some_and(|record| {
+            !record.matches_holder(
+                original.executor,
+                original.claim_generation,
+                original.effect_class,
+            )
+        })
     {
+        return Ok(());
+    }
+    // §19 step 4. Only a newly submitted positive E2 outcome, fenced by
+    // the store against the current holder, resolves a restore mark. Mere
+    // replay of old outcomes during journal repair never does.
+    if submitted
+        && original.effect_class == rtk_types::EffectClass::E2
+        && outcome.is_some()
+        && tx.get(evidence_gap_id(request)).await?.is_some()
+    {
+        rtk_store::clear_evidence_gap(tx, request).await?;
+    }
+    // A later holder can confirm delivery. Attribute it to the original
+    // executor, with the same attempt ID as the audit deduplication key.
+    if original.external_delivery {
         rtk_store::audit::Observation {
             action: rtk_store::audit::Action::ExternalDelivery(attempt),
             actor: original.executor,
@@ -2890,6 +2928,19 @@ pub(crate) async fn check_reconciliation<T: ApplyTxn>(
         && (original.request != record.request_id || original.effect_id != record.effect_id)
     {
         return Err(refused());
+    }
+    // Whoever decided had not seen a later attempt. That one may have used the same outside key,
+    // which this decision would change for everybody who looks for it (§10.2).
+    let latest = tx
+        .get(state_key("latest-attempt", record.request_id.as_bytes()))
+        .await?;
+    // A decision naming no attempt is stale as soon as the first one lands.
+    // A named attempt may itself be missing after a restore (§19).
+    if latest.is_some_and(|latest| {
+        record.attempt_id == rtk_types::AttemptId::from_bytes([0; 16])
+            || (original.is_some() && latest != attempt)
+    }) {
+        return Err(StoreError::Refused(Outcome::PolicyInputStale));
     }
     if let Some(proof) = &record.ceremony {
         // The SDK authenticates the declaration. New settlements must carry it.
@@ -2942,13 +2993,14 @@ fn reconciliation_key(record: &rtk_proto::ReconciliationRecord) -> rtk_proto::De
 /// The evidence apply handler: record broker-visible attempt metadata, outcomes, reconciler
 /// resolutions (which clear an evidence-gap mark) and approval consumptions.
 fn apply_evidence<'a, T: ApplyTxn>(tx: &'a mut T, entry: &'a JournalEntry) -> ApplyFuture<'a> {
-    evidence_with_slots(tx, entry, None)
+    evidence_with_slots(tx, entry, None, false)
 }
 
 fn evidence_with_slots<'a, T: ApplyTxn>(
     tx: &'a mut T,
     entry: &'a JournalEntry,
     slots: Option<Arc<ReplaySlots>>,
+    submitted: bool,
 ) -> ApplyFuture<'a> {
     Box::pin(async move {
         if let Ok(envelope) = decode::<crate::e1::Envelope>(entry.body()) {
@@ -2968,7 +3020,7 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
             return rtk_store::apply_evidence_gaps(tx, &requests).await;
         }
         let event = EvidenceEvent::from_body(entry.body()).map_err(store_invalid)?;
-        record_export(tx, entry, &event).await?;
+        record_success(tx, entry, &event, submitted).await?;
         match &event {
             EvidenceEvent::Attempt(attempt) => {
                 let record = &attempt.record().statement;
@@ -3000,6 +3052,11 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
                 tx.put(
                     state_key("attempt", record.attempt_id.as_bytes()),
                     store_encode(&summary)?,
+                )
+                .await?;
+                tx.put(
+                    state_key("latest-attempt", record.request_id.as_bytes()),
+                    record.attempt_id.as_bytes().to_vec(),
                 )
                 .await
             }

@@ -596,6 +596,59 @@ impl Team {
     }
 }
 
+/// The real broker's 8,193-report boundary is exercised in delivery.rs.
+/// Here replay the first page after restoring a counter to zero. Its
+/// eviction of report one is new even though two was previously stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_keeps_a_report_gap_below_the_pre_restore_cursor() {
+    let team = Team::new().await;
+    let ep = &team.alice.endpoint;
+    let id = ep
+        .send_text(team.space, team.thread, "receipt history".into())
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let message = ep.sent_ref(id).await.unwrap();
+    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
+        unreachable!()
+    };
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+    for outcome in [Outcome::Overloaded, Outcome::PolicyDenied] {
+        broker.keep_denial(rtk_proto::Denial { message, outcome });
+    }
+    let client = BrokerClient::start(ep.clone(), broker.connector());
+    eventually(ep, || async { broker.kept_reads(team.space).contains(&2) }).await;
+    assert_eq!(
+        ep.message_trace(message)
+            .await
+            .unwrap()
+            .reports_missing_through,
+        None
+    );
+    client.close().await;
+    broker.lose_reports(team.space, 1);
+    let client = Arc::new(BrokerClient::start(ep.clone(), broker.connector()));
+    eventually(ep, || async { broker.kept_reads(team.space).contains(&3) }).await;
+    let socket = Socket::start(ep.clone(), client.clone(), &team.pki).await;
+    let report = completed(
+        socket
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Message(message),
+                diagram: false,
+            })
+            .await,
+    );
+    assert!(
+        report
+            .unknown
+            .iter()
+            .any(|field| field.contains("delivery reports") && field.ends_with("report 1"))
+    );
+    socket.close().await;
+    close_broker_client(client).await;
+}
+
 /// Publish `alice`'s new space at a real broker, and admit `bob` into it.
 async fn join_native(alice: &Member, a: &BrokerClient, bob: &Member, space: SpaceId) {
     alice.endpoint.publish_space(a, space).await.unwrap();

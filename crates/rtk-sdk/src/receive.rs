@@ -3317,6 +3317,16 @@ pub(crate) fn judge_again(
 /// content go, and quoting replies held here lose their excerpt of it; the metadata row stays
 /// for references (§8.5, §8.10, §6.7).
 pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    erase_copy(ctx, space, seq, true)
+}
+
+/// §8.1. Expiring an internal retry buffer is local housekeeping. Only
+/// message burns issue a signed deletion claim and drive an epoch update.
+pub(crate) fn retire_retry(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<()> {
+    erase_copy(ctx, space, seq, false)
+}
+
+fn erase_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq, burn: bool) -> Result<()> {
     let key = seq_key(space, seq);
     if let Some(mut record) = ctx.tx.get::<MessageRecord>(kind::MESSAGE, &key)?
         && record.status != MessageStatus::Burned
@@ -3337,7 +3347,10 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
         crate::quorum::forget(ctx, record.reference())?;
         crate::burn::derived(ctx.tx, &original, body.as_ref())?;
         crate::burn::redact_quotes_of(ctx.tx, record.reference())?;
-        if original.has_content() && original.header.statement.sender_device != ctx.inner.device {
+        if burn
+            && original.has_content()
+            && original.header.statement.sender_device != ctx.inner.device
+        {
             let claim = device_receipt(ctx, ReceiptKind::Burned, record.reference())?;
             crate::dispatch::queue_receipt(ctx, claim)?;
         }
@@ -3365,7 +3378,8 @@ pub(crate) fn burn_copy_only(ctx: &Ctx<'_>, space: SpaceId, seq: Seq) -> Result<
                         .is_some_and(|copy| copy.burned_globally())
             }
         };
-        if initiates_update
+        if burn
+            && initiates_update
             && let Some(mut space_record) = space::find(ctx.tx, space)?
             && space_record.is_followed()
             && space_record

@@ -5,15 +5,15 @@
 #![cfg(unix)]
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
-#[path = "support/witness.rs"]
-mod support;
 use common::*;
 use rtk_broker::wire::{AuthorityAck, KtPublication, KtPublish, KtPublished, RevokeSubmit};
 use rtk_proto::{AttemptAck, RevocationId, RevocationTarget};
 use rtk_types::{EffectClass, Generation, Outcome};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use support::witness;
+#[path = "support/object_journals.rs"]
+mod journals;
+use journals::{copy_directory, credentials, object_store, write_credentials};
 
 #[path = "../../rtk-store/tests/common/object_server.rs"]
 mod object_server;
@@ -207,46 +207,8 @@ async fn recovery_record(case: Record) {
 /// The broker's configuration over `store`, with `journal` as its journal section.
 fn configure(env: &Env, state: &Path, journal: &str) -> PathBuf {
     let path = write_config(env, state, "");
-    let text = std::fs::read_to_string(&path).unwrap();
-    let (before, rest) = text.split_once("[journal.authority]").unwrap();
-    let (_, after) = rest.split_once("[trust]").unwrap();
-    std::fs::write(&path, format!("{before}{journal}\n[trust]{after}")).unwrap();
+    journals::configure(&path, journal);
     path
-}
-
-fn object_store(endpoint: &str) -> String {
-    format!(
-        r#"
-[journal.object_store]
-endpoint = "{endpoint}/bucket/journals"
-region = "eu-central-1"
-credentials = "object-store.credentials"
-ca = "ca.pem"
-addresses = ["127.0.0.1"]
-retention_days = 37
-synchronous_ack_domains = ["zone-a", "zone-b"]
-[journal.object_store.primary]
-storage = ["broker-disk"]
-credentials = ["broker-user"]
-backup_repositories = ["backup-bucket"]
-[journal.object_store.journal]
-storage = ["journal-bucket"]
-credentials = ["journal-role"]
-"#
-    )
-}
-
-fn copy_directory(from: &Path, to: &Path) {
-    broker_directory(to);
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_directory(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), target).unwrap();
-        }
-    }
 }
 
 fn revoke(identity: &Identity) -> RevokeSubmit {
@@ -333,40 +295,7 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
         .unwrap()
         .try_into()
         .unwrap();
-    let registration = rtkd_core::roles::WitnessLogRegistration {
-        origin: "small.example/journals".into(),
-        key: rtk_broker::BrokerKeys::from_seed(&seed, "rtk.broker.kt")
-            .unwrap()
-            .transparency_key(),
-    };
-    let binary = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtkd", "rtkd"))
-        .await
-        .unwrap();
-    let (_one, _s1, w1, a1) = witness(&binary, 81, registration.clone(), &env.ca).await;
-    let (_two, _s2, w2, a2) = witness(&binary, 82, registration.clone(), &env.ca).await;
-    let witnessing = rtk_broker::witnessing::JournalWitnessing {
-        policy: rtk_kt::WitnessPolicy::new(
-            2,
-            vec![w1, w2],
-            rtk_kt::IndependenceStatement {
-                controlling_entity: "broker".into(),
-                administrators: vec!["broker-admin".into()],
-                hosting_account: "broker-account".into(),
-                state_backend: "broker-state".into(),
-                infrastructure: vec!["broker-infra".into()],
-            },
-        )
-        .unwrap(),
-        origin: registration.origin.clone(),
-        retained_heads: heads.clone(),
-        network: rtk_broker::witnessing::WitnessNetwork {
-            ca: vec![env.ca.cert_der().as_ref().to_vec()],
-            internal_destinations: vec![
-                (format!("https://{a1}"), vec![a1.ip()]),
-                (format!("https://{a2}"), vec![a2.ip()]),
-            ],
-        },
-    };
+    let (witnessing, _witnesses) = journals::witnesses(&env, &seed, &heads).await;
     std::fs::write(
         independent.path().join("witnessing.json"),
         serde_json::to_vec(&witnessing).unwrap(),
@@ -777,19 +706,6 @@ async fn checkpoint(env: &Env, broker: std::net::SocketAddr) -> rtk_kt::Checkpoi
 }
 
 /// Write a private credentials file and return the store's transport secret.
-fn credentials(state: &Path) -> String {
-    let access = rtk_testkit::credential_api::S3_ACCESS_KEY;
-    let secret = data_encoding::HEXLOWER.encode(&[random16(), random16()].concat());
-    write_credentials(state, access, &secret);
-    secret
-}
-fn write_credentials(state: &Path, access: &str, secret: &str) {
-    private_file(
-        &state.join("object-store.credentials"),
-        format!("{access}\n{secret}\n").as_bytes(),
-    );
-}
-
 /// The journal's head object, spelled out independently of the store's own type.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Head {

@@ -147,6 +147,10 @@ pub enum ReceiptSubject {
     Ping {
         /// The registration that owns the sink.
         registration: rtk_types::RegistrationId,
+        /// Earlier attempts that may also have arrived (§10.2).
+        /// Absent on historical receipts which did not attest a count.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        possible_duplicates: Option<u64>,
         /// The opaque CloudEvents identifier.
         event: String,
     },

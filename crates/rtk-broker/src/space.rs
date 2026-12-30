@@ -3181,6 +3181,28 @@ where
             txn.put(StateTable::Registers, wake_history_key(), encode(&history)?)
                 .await?;
         }
+        if let Some(action) = message.audit {
+            let expected = match action {
+                rtk_proto::SendAudit::GrantIssued => Kind::Control,
+                rtk_proto::SendAudit::Declassified => Kind::External,
+            };
+            if header.kind != expected || header.claimed_state_change.is_some() {
+                return Err(BrokerError::refused(Outcome::HeaderMismatch));
+            }
+            let target = MessageRef {
+                space: self.space,
+                seq: acceptance.seq,
+                header_digest: digest,
+            };
+            rtk_store::audit::Observation {
+                action: rtk_store::audit::Action::Reported(target, action),
+                actor: caller.device,
+                at: accepted_at,
+                generation: lease.generation,
+            }
+            .record(&mut txn)
+            .await?;
+        }
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
         let recipients = self
             .queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
@@ -5240,12 +5262,69 @@ where
         if receipts.iter().any(|signed| matches!(signed.statement.subject(), ReceiptSubject::Message(reference) if reference.seq >= state.next_seq)) {
             return Err(BrokerError::refused(Outcome::Malformed));
         }
+        // The signature and message binding have to survive primary loss.
+        // Resolve the original sender before relinquishing the writer, then
+        // apply each deletion claim only via the journal (also on retry).
+        // In the embedded restore exception (§5.1) ordinary traffic is
+        // available but authority writes are closed. Keep the entire
+        // batch on the primary path there, including deletion receipts.
+        let journal_deletions = self.shared.journals.mode() == crate::journal::ServingMode::Serving;
+        let mut pending = BTreeMap::new();
+        for signed in &receipts {
+            if journal_deletions
+                && signed.statement.kind() == ReceiptKind::Burned
+                && let ReceiptSubject::Message(target) = signed.statement.subject()
+                && !pending.contains_key(target)
+                && let Some(sender) =
+                    crate::reports::sender(&mut txn, target, true, Some((device, &self.roster)))
+                        .await?
+            {
+                pending.insert(*target, (sender, signed));
+            }
+        }
+        let mut claims = Vec::new();
+        if !pending.is_empty() {
+            drop(txn);
+            for (target, (sender, signed)) in pending {
+                let event = rtk_proto::AuthorityEvent::DeletionClaim {
+                    space,
+                    sender,
+                    receipt: Box::new(signed.clone()),
+                };
+                // A new observation time cannot make the same device delete
+                // the same copy again. Keep and forward only the first claim.
+                let key = rtk_proto::DedupKey(rtk_proto::tagged_digest(
+                    "ratatoskr.broker.deletion-claim",
+                    &(target, device),
+                )?);
+                let outcome = self
+                    .shared
+                    .journals
+                    .commit_authority_keyed(lease, &event, key, |_| Box::pin(async { Ok(()) }))
+                    .await?;
+                if !matches!(outcome, rtk_store::AppendOutcome::Deduplicated(_)) {
+                    claims.push((sender, signed.clone()));
+                }
+            }
+            txn = self.begin(lease).await?;
+            state = self.sync(&mut txn).await?;
+        }
         let mut delivered_through: Option<Seq> = None;
         let mut acknowledged = false;
         let mut reported: BTreeMap<DeviceId, Vec<Report>> = BTreeMap::new();
         for signed in &receipts {
+            if journal_deletions && signed.statement.kind() == ReceiptKind::Burned {
+                continue;
+            }
             if let ReceiptSubject::Message(reference) = signed.statement.subject()
-                && let Some(sender) = crate::reports::sender(&mut txn, reference, true).await?
+                && let Some(sender) = crate::reports::sender(
+                    &mut txn,
+                    reference,
+                    true,
+                    (signed.statement.kind() == ReceiptKind::Burned)
+                        .then_some((device, &self.roster)),
+                )
+                .await?
             {
                 if matches!(
                     signed.statement.kind(),
@@ -5351,6 +5430,9 @@ where
             self.state = state;
             self.retention_next = Some(now);
         }
+        for (sender, receipt) in claims {
+            reported.entry(sender).or_default().push(receipt.into());
+        }
         for (sender, reports) in reported {
             for report in reports {
                 if let Report::Receipt(receipt) = report {
@@ -5377,7 +5459,7 @@ where
         let lease = self.fence().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
-        let sender = crate::reports::sender(&mut txn, &denial.message, false)
+        let sender = crate::reports::sender(&mut txn, &denial.message, false, None)
             .await?
             .ok_or_else(BrokerError::not_found)?;
         crate::reports::keep(&mut txn, sender, &[denial.clone().into()]).await?;
@@ -5401,9 +5483,11 @@ where
         let lease = self.fence().await?;
         let mut txn = self.begin(lease).await?;
         self.sync(&mut txn).await?;
-        let (reports, through) = crate::reports::read(&mut txn, caller.device, taken).await?;
+        let (reports, through, lost_through) =
+            crate::reports::read(&mut txn, caller.device, taken).await?;
         txn.commit().await?;
         Ok(crate::wire::KeptReports {
+            lost_through,
             space: self.space,
             reports,
             through,

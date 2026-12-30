@@ -481,7 +481,11 @@ async fn disclose_backup(
             outcome => Error::refused(outcome, "custody backup disclosure"),
         })?
     {
-        EffectOutcome::Done { .. } => Ok(()),
+        EffectOutcome::Done { .. } | EffectOutcome::DoneWithoutAnswer { .. } => Ok(()),
+        EffectOutcome::OutcomeUnknown { reason } => Err(Error::refused(
+            Outcome::OutcomeUnknown { reason },
+            "whether the custody backup's disclosure was recorded must be reconciled",
+        )),
         _ => Err(Error::refused(
             Outcome::Failed,
             "the custody backup's disclosure was not recorded",

@@ -26,7 +26,8 @@ use crate::error::{Result, SdkError};
 
 // Includes files beside the database. Revision 3 uses bare IDs in filenames.
 // Revision 4 requires the signed retention-floor control in stored messages.
-const ENDPOINT_LAYOUT: u32 = 0x5254_4b04;
+// Revision 5 separates saved E2 inputs from the evidence log and indexes their expiry.
+const ENDPOINT_LAYOUT: u32 = 0x5254_4b05;
 pub(crate) const RECORD_VERSION_KEY: &[u8] = b"sdk-record-version";
 pub(crate) const LABEL_INPUT_CACHE: &str = "label-input-cache";
 
@@ -385,6 +386,7 @@ impl Db {
                 tx,
                 lookup: &lookup,
                 looking: preview,
+                replay_checks: Default::default(),
             }) {
                 Ok(value) => Ok(value),
                 Err(error) => {
@@ -412,6 +414,8 @@ pub(crate) struct Tx<'a> {
     lookup: &'a RecordLookup<'a>,
     /// This one only looks (§21.5): nothing may be saved in it, a cache included.
     pub(crate) looking: bool,
+    /// Requests whose replay inputs may have ended in this transaction.
+    pub(crate) replay_checks: std::cell::RefCell<std::collections::BTreeSet<Vec<u8>>>,
 }
 
 type RecordLookup<'a> = dyn Fn(&str, &[u8]) -> rusqlite::Result<Option<Vec<u8>>> + 'a;

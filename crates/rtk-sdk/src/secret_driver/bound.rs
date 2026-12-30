@@ -300,13 +300,13 @@ pub fn released_projection(
         {
             Ok(response.body)
         }
-        EffectOutcome::Done { .. } => Err(Outcome::OutcomeUnknown { reason: None }),
-        EffectOutcome::Recovered { record } => match record.statement.status {
-            rtk_proto::OutcomeStatus::FailedDefinite => Err(Outcome::Failed),
-            rtk_proto::OutcomeStatus::Done | rtk_proto::OutcomeStatus::Unknown => {
-                Err(Outcome::OutcomeUnknown { reason: None })
-            }
-        },
+        // It was performed, or an earlier attempt may have been, and nothing here says what came of it.
+        EffectOutcome::Done { .. }
+        | EffectOutcome::DoneWithoutAnswer { .. }
+        | EffectOutcome::Recovered { .. }
+        | EffectOutcome::FailedDefinite {
+            earlier_open: true, ..
+        } => Err(Outcome::OutcomeUnknown { reason: None }),
         EffectOutcome::FailedDefinite { response, .. } => Err(refusal(&response)),
         EffectOutcome::Abandoned => Err(Outcome::Failed),
         EffectOutcome::OutcomeUnknown { reason } => Err(Outcome::OutcomeUnknown { reason }),

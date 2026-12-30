@@ -396,6 +396,13 @@ pub async fn evidence_marks<P: crate::JournalApplier>(
     )
 }
 
+/// Outstanding marks in the same evidence transaction as the caller's claim snapshot.
+pub async fn locked_evidence_marks(
+    tx: &mut impl crate::ApplyTxn,
+) -> crate::StoreResult<BTreeMap<RequestId, GapSource>> {
+    read_index(tx.get(gap_index()).await?)
+}
+
 async fn save_index(
     tx: &mut impl crate::ApplyTxn,
     index: &BTreeMap<RequestId, GapSource>,
@@ -412,7 +419,7 @@ async fn record_gaps(
     if gaps.is_empty() {
         return Ok(());
     }
-    let mut index = read_index(tx.get(gap_index()).await?)?;
+    let mut index = locked_evidence_marks(tx).await?;
     let mut marks = BTreeMap::new();
     for gap in gaps {
         let current = index.entry(gap.request_id).or_insert(source);
@@ -448,7 +455,7 @@ pub async fn clear_evidence_gap(
     tx: &mut impl crate::ApplyTxn,
     request: RequestId,
 ) -> crate::StoreResult<()> {
-    let mut index = read_index(tx.get(gap_index()).await?)?;
+    let mut index = locked_evidence_marks(tx).await?;
     if index.remove(&request).is_some() {
         save_index(tx, &index).await?;
     }

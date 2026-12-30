@@ -20,6 +20,7 @@ struct Installation {
     /// A working directory for each agent: enrollment binds the one it runs in to its device.
     work: tempfile::TempDir,
     daemon: Option<Child>,
+    deadline: Option<Instant>,
 }
 
 impl Installation {
@@ -28,11 +29,20 @@ impl Installation {
             state: rtk_testkit::private_tempdir().unwrap(),
             work: rtk_testkit::private_tempdir().unwrap(),
             daemon: None,
+            deadline: None,
         }
     }
 
     fn command(&self, agent: Option<&str>, args: &[&str]) -> Command {
         let mut command = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"));
+        let seconds = self
+            .deadline
+            .map_or(300, |end| {
+                let left = end.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "native journey expired before {args:?}");
+                left.as_secs().max(1)
+            })
+            .to_string();
         let work = self.work.path().join(agent.unwrap_or("owner"));
         std::fs::create_dir_all(&work).unwrap();
         command
@@ -41,7 +51,7 @@ impl Installation {
             .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
             // The workspace check looks upwards from here: no identity of the checkout applies.
             .current_dir(work)
-            .args(["--json", "--timeout-seconds", "300", "--state-dir"])
+            .args(["--json", "--timeout-seconds", &seconds, "--state-dir"])
             .arg(self.state.path());
         if let Some(agent) = agent {
             command.args(["--agent", agent]);
@@ -1203,7 +1213,7 @@ fn an_agent_reads_the_request_it_is_sent_and_the_requester_reads_the_result() {
         result["content"],
         json!({
             "kind": "result", "request": request, "status": "completed",
-            "possible_duplicates": 0,
+            "possible_duplicates": 0, "output_unavailable": false,
             "output": {"form": "unvalidated", "value": output},
         })
     );
@@ -2611,4 +2621,72 @@ fn readme_handover_returns_the_answer_to_the_requester() {
     }
     assert!(answered);
     machine.stop_daemon();
+}
+
+/// PRD §17.5, §21.4. A user install on each tier-1 host. Retry an acknowledged
+/// message after a restart, then use a second message as a delivery barrier.
+#[test]
+fn native_user_restart_and_retry() {
+    let mut machine = Installation::new();
+    rtk_testkit::bin_path("rtkd", "rtkd");
+    rtk_testkit::bin_path("rtk-cli", "rtk");
+    machine.deadline = Some(Instant::now() + Duration::from_secs(85));
+    let worker = Some("worker");
+    let first = machine.done(None, &["up"]);
+    let second = machine.done(worker, &["up"]);
+    assert_ne!(first["principal"], second["principal"]);
+    let check = |up: &Value| {
+        let classes = &up["classes"];
+        assert_eq!(classes["custodian"], "SC-3", "{classes}");
+        assert_eq!(classes["controller"], "CC-3", "{classes}");
+        assert_eq!(classes["enforcement"], "X1", "{classes}");
+    };
+    check(&first);
+    check(&second);
+    machine.run_daemon();
+    let room = machine.done(None, &["dm", text(&second, "principal")]);
+    let space = text(&room, "space");
+    let key = rtk_types::RequestId::from_bytes([73; 16]).to_string();
+    let send = [
+        "send",
+        "--space",
+        space,
+        "--text",
+        "collect order",
+        "--idempotency-key",
+        &key,
+    ];
+    machine.done(None, &send);
+    let original = machine.receives(worker, "collect order");
+    assert_eq!(original["author"], first["principal"]);
+    machine.stop_daemon();
+    for (agent, identity) in [(None, &first), (worker, &second)] {
+        let resumed = machine.done(agent, &["up"]);
+        assert_eq!(resumed["principal"], identity["principal"]);
+        check(&resumed);
+    }
+    machine.run_daemon();
+    machine.done(None, &send);
+    machine.done(None, &["send", "--space", space, "--text", "end of orders"]);
+    machine.receives(worker, "end of orders");
+    let orders: Vec<_> = machine
+        .inbox(worker)
+        .into_iter()
+        .filter(|m| m["text"] == "collect order")
+        .collect();
+    assert_eq!(
+        orders.len(),
+        1,
+        "an acknowledged order was lost or delivered twice"
+    );
+    assert!(original["message"].is_object());
+    assert_eq!(orders[0]["message"], original["message"]);
+    machine.done(
+        worker,
+        &["send", "--space", space, "--text", "order collected"],
+    );
+    assert_eq!(
+        machine.receives(None, "order collected")["author"],
+        second["principal"]
+    );
 }

@@ -439,6 +439,26 @@ fn a_named_group_is_bound_to_the_completed_test_and_backend_skips_block_publicat
 }
 
 #[test]
+fn native_journey_report_keeps_missing_and_failed_cases_and_never_qualifies_w5() {
+    let dir = tempfile::tempdir().unwrap();
+    let programs = dir.path().join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    std::fs::write(programs.join("rtk-e2e.test.extensions.log"),
+        "test whole_journey::sqlite_pb1 ... ok\ntest whole_journey::postgres_pb2 ... FAILED\ntest whole_journey::sqlite_pb3 ... ignored, unavailable\ntest unrelated::postgres_pb1 ... ok\n").unwrap();
+    let result = evidence::publish_builds(&[], "test", dir.path(), Err("failed case".into()));
+    assert_eq!(result, Err("failed case".into()));
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("w5.json")).unwrap()).unwrap();
+    assert_eq!(report["status"], "open");
+    let cases = &report["native"];
+    assert_eq!(cases.as_object().unwrap().len(), 10);
+    assert_eq!(cases["sqlite_pb1"], "passed");
+    assert_eq!(cases["postgres_pb2"], "failed");
+    assert_eq!(cases["sqlite_pb3"], "skipped");
+    assert_eq!(cases["postgres_pb1"], "not observed");
+}
+
+#[test]
 fn reach_publication_requires_a_complete_class_in_one_run() {
     use xtask::ci::{Features, Outcome, Program, Record};
     let dir = tempfile::tempdir().unwrap();

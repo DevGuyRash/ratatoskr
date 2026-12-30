@@ -3021,12 +3021,15 @@ async fn handle_frame(
         }
     } else if frame.is::<Receipts>() {
         let receipts: Receipts = frame.open()?;
-        take_reports(endpoint, receipts, Vec::new()).await?;
+        take_reports(endpoint, receipts, Vec::new(), None).await?;
     } else if frame.is::<rtk_broker::wire::KeptReports>() {
         let page: rtk_broker::wire::KeptReports = frame.open()?;
         let Some((space, taken)) = inflight.kept_reads.remove(&frame.corr) else {
             return Ok(None);
         };
+        if page.space != space || page.lost_through.is_some_and(|lost| lost > page.through) {
+            return Err(Outcome::Malformed.into());
+        }
         let more = !page.reports.is_empty() && page.through > taken;
         let (mut receipts, mut denials) = (Vec::new(), Vec::new());
         for report in page.reports {
@@ -3038,7 +3041,10 @@ async fn handle_frame(
                 rtk_broker::wire::Report::Denial(_) => {}
             }
         }
-        take_reports(endpoint, Receipts { receipts }, denials).await?;
+        // An older primary can reuse report numbers. Never suppress an
+        // explicit eviction because an earlier connection reached that number.
+        let gap = page.lost_through.map(|lost| (space, lost));
+        take_reports(endpoint, Receipts { receipts }, denials, gap).await?;
         if more {
             inflight.kept.insert(space, page.through);
         }
@@ -3052,7 +3058,7 @@ async fn handle_frame(
         let none = Receipts {
             receipts: Vec::new(),
         };
-        take_reports(endpoint, none, vec![denial]).await?;
+        take_reports(endpoint, none, vec![denial], None).await?;
     } else if frame.is::<SessionClose>() {
         let close: SessionClose = frame.open()?;
         return Ok(Some(match close.reason {
@@ -3063,17 +3069,26 @@ async fn handle_frame(
     Ok(None)
 }
 
+pub(crate) const REPORT_GAP: &str = "reports-missing-through";
 const ACTIVATION_OVERLOAD: &str = "activation-overload";
 
 /// Take in what recipients reported of this device's messages, as it comes or from what the broker
 /// kept. Taking the same again changes nothing.
-async fn take_reports(endpoint: &Endpoint, receipts: Receipts, denials: Vec<Denial>) -> Result<()> {
-    if receipts.receipts.is_empty() && denials.is_empty() {
+async fn take_reports(
+    endpoint: &Endpoint,
+    receipts: Receipts,
+    denials: Vec<Denial>,
+    gap: Option<(SpaceId, u64)>,
+) -> Result<()> {
+    if receipts.receipts.is_empty() && denials.is_empty() && gap.is_none() {
         return Ok(());
     }
     endpoint.quorum_receipts(&receipts).await?;
     endpoint
         .run_changed(move |ctx| {
+            if let Some((space, lost)) = gap {
+                ctx.tx.put(REPORT_GAP, space.as_bytes(), &lost)?;
+            }
             for denial in denials {
                 // Slot pressure is historical, never a refusal or the outcome of a request.
                 // Replaying it must not overwrite a refusal from this or another recipient.

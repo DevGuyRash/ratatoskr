@@ -89,6 +89,7 @@ fn routed(deliver: &Deliver, principal: rtk_types::PrincipalId) -> Deliver {
 
 #[derive(Default)]
 struct State {
+    send_audit: BTreeMap<rtk_types::HeaderDigest, rtk_proto::SendAudit>,
     spaces: BTreeMap<SpaceId, SpaceLog>,
     sessions: BTreeMap<u64, SessionHandle>,
 }
@@ -102,7 +103,8 @@ struct Told {
     kept_reads: Vec<u64>,
     kept_probe: Option<OverloadProbe<u64>>,
     silent_kept: bool,
-    kept_denial: Option<Denial>,
+    lost_through: Option<u64>,
+    kept_denials: Vec<Denial>,
     silent_reads: bool,
     report_probe: Option<(DeviceId, Seq, OverloadProbe<()>)>,
     read_probe: Option<OverloadProbe<rtk_proto::CursorRead>>,
@@ -442,6 +444,11 @@ where
                 entries.push(entry);
             }
         }
+        self.show_journal(entries);
+    }
+
+    /// Show endpoints `entries` as the whole journal.
+    pub fn show_journal(&self, entries: Vec<rtk_proto::JournalEntry>) {
         *self.inner.shown_journal.lock().unwrap() = Some(entries);
     }
 
@@ -489,6 +496,7 @@ where
                     head,
                     at: self.inner.clock.now(),
                     claims: self.claim_generations(query.space).await,
+                    gaps: self.inner.gaps.lock().unwrap().clone(),
                 },
                 &self.inner.key,
             )
@@ -1141,6 +1149,16 @@ where
             .silent_kept = true;
     }
 
+    pub fn lose_reports(&self, space: SpaceId, through: u64) {
+        self.inner
+            .told
+            .lock()
+            .unwrap()
+            .entry(space)
+            .or_default()
+            .lost_through = Some(through);
+    }
+
     pub fn keep_denial(&self, denial: Denial) {
         let space = denial.message.space;
         self.inner
@@ -1149,7 +1167,8 @@ where
             .unwrap()
             .entry(space)
             .or_default()
-            .kept_denial = Some(denial);
+            .kept_denials
+            .push(denial);
     }
 
     pub fn kept_reads(&self, space: SpaceId) -> Vec<u64> {
@@ -1427,6 +1446,16 @@ where
     }
 
     /// The messages and commits sequenced in a space, in order.
+    pub async fn send_audit(&self, message: rtk_types::MessageRef) -> Option<rtk_proto::SendAudit> {
+        self.inner
+            .state
+            .lock()
+            .await
+            .send_audit
+            .get(&message.header_digest)
+            .copied()
+    }
+
     pub async fn log(&self, space: SpaceId) -> Vec<Deliver> {
         self.inner
             .primary
@@ -1459,6 +1488,7 @@ where
         let claims = self.claim_generations(space).await;
         let proof = Signed::sign(
             rtk_sdk::EvidenceHead {
+                gaps: Default::default(),
                 space,
                 nonce,
                 head,
@@ -1986,17 +2016,18 @@ where
                 return None;
             }
             let reports: Vec<_> = state
-                .kept_denial
-                .clone()
+                .kept_denials
+                .iter()
                 .filter(|_| taken == 0)
+                .cloned()
                 .map(Report::Denial)
-                .into_iter()
                 .collect();
-            let through = taken + reports.len() as u64;
+            let through = taken.max(state.lost_through.unwrap_or_default()) + reports.len() as u64;
             return Some(vec![
                 Frame::wrap(
                     frame.corr,
                     &KeptReports {
+                        lost_through: state.lost_through,
                         space,
                         reports,
                         through,
@@ -2086,6 +2117,7 @@ where
             }
             readmitted = rtk_broker::wire::readmitted_device(&commit.adds, &commit.removes);
             let send = SendMessage {
+                audit: None,
                 header: commit.header,
                 mls: commit.mls,
                 device_generation: commit.device_generation,
@@ -2694,6 +2726,43 @@ where
             &apply_nothing::<P::ApplyTxn>,
         )
         .await;
+        if let Ok(AppendOutcome::Committed(_)) = &result {
+            match &append.event {
+                EvidenceEvent::Reconciliation(record) => {
+                    self.inner
+                        .gaps
+                        .lock()
+                        .unwrap()
+                        .remove(&record.statement.request_id);
+                }
+                EvidenceEvent::Outcome(outcome)
+                    if outcome.statement.status == rtk_proto::OutcomeStatus::Done
+                        && self
+                            .inner
+                            .gaps
+                            .lock()
+                            .unwrap()
+                            .contains(&outcome.statement.request_id) =>
+                {
+                    let entries = self.evidence_entries(append.space).await;
+                    if entries.iter().any(|entry| {
+                        matches!(
+                            EvidenceEvent::from_body(entry.body()),
+                            Ok(EvidenceEvent::Attempt(a))
+                                if a.record().statement.effect_class == rtk_types::EffectClass::E2
+                                    && outcome.statement.matches_attempt(&a.record().statement)
+                        )
+                    }) {
+                        self.inner
+                            .gaps
+                            .lock()
+                            .unwrap()
+                            .remove(&outcome.statement.request_id);
+                    }
+                }
+                _ => {}
+            }
+        }
         if result.is_ok()
             && matches!(append.event, EvidenceEvent::Attempt(_))
             && let Some((clock, by)) = self.inner.after_attempt.lock().unwrap().take()
@@ -2781,6 +2850,9 @@ where
             }
             _ => BTreeSet::new(),
         };
+        if let Some(action) = send.audit {
+            state.send_audit.insert(digest, action);
+        }
         let log = state.spaces.get_mut(&header.space).unwrap();
         let request = SendRequest {
             sender_device: header.sender_device,

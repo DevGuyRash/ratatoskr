@@ -664,6 +664,7 @@ fn content(
             request: result.request,
             status: result.status,
             possible_duplicates: result.possible_duplicates,
+            output_unavailable: result.output_unavailable,
             output: untyped(&result.output),
         }),
         Payload::Progress(progress) => Content::with_text(

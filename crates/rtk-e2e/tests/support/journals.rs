@@ -288,13 +288,21 @@ async fn attempt_boundaries(backend: Backend) {
             )];
             let count = "SELECT count(*) FROM journal_entries WHERE scope = $1";
             let assert_applied = async |applied: bool| {
-                for sql in [
-                    "SELECT count(*) FROM journal_state WHERE kind = 'evidence' AND scope = $1",
-                    "SELECT count(*) FROM journal_progress WHERE kind = 'evidence' AND scope = $1 AND position = 1",
+                // The attempt itself, and that it is the request's latest: a decision about an
+                // earlier one is refused by that (§10.2).
+                for (sql, rows) in [
+                    (
+                        "SELECT count(*) FROM journal_state WHERE kind = 'evidence' AND scope = $1",
+                        2,
+                    ),
+                    (
+                        "SELECT count(*) FROM journal_progress WHERE kind = 'evidence' AND scope = $1 AND position = 1",
+                        1,
+                    ),
                 ] {
                     assert_eq!(
                         env.query_count(Db::Primary, sql, &scope).await,
-                        i64::from(applied),
+                        if applied { rows } else { 0 },
                         "{class:?} {boundary}: {sql}"
                     );
                 }

@@ -18,6 +18,7 @@ use rtk_proto::{AttemptAck, CursorEnd, CursorRead, RevocationId, RevocationTarge
 use rtk_types::{EffectClass, Generation, Outcome, PrincipalId, Seq, UnknownReason};
 
 on_both! {
+    an_authenticated_declassification_is_collected_once_at_acceptance => declassified;
     an_older_primary_never_serves_even_after_restore => older_layout;
     a_crash_between_append_and_apply_is_repaired_before_serving => crash_after_append;
     a_broken_authority_chain_starts_fail_closed_with_cursor_reads_only => broken_authority_chain;
@@ -26,6 +27,7 @@ on_both! {
     partner_marks_survive_a_narrower_inspection_and_replay_until_reconciled => partner_marks;
     a_return_starts_when_the_primary_knows_later_leases_than_the_journals => later_leases;
     a_gap_list_names_no_request_that_is_marked_no_more => settled_gaps;
+    only_positive_keyed_outcomes_retire_the_restore_mark => keyed_lookup;
     a_restore_over_local_journals_only_lets_members_read => local_restore;
     an_open_restore_stays_open_over_an_ordinary_restart => restore_stays_open;
     a_restored_broker_in_its_owners_daemon_lets_messages_flow => embedded_restore;
@@ -352,6 +354,10 @@ async fn partner_marks(env: Env) {
     });
     let answer = owner.call_frame(frame).await;
     let page: EvidencePage = rtk_codec::from_slice(&answer.body).unwrap();
+    assert_eq!(
+        page.head.verify(&replayed.key).unwrap().gaps,
+        std::collections::BTreeSet::from([closed])
+    );
     assert_eq!(page.entries.len(), 2);
     assert!(evidence_event(&page.entries[0]).unwrap().is_none());
     assert!(matches!(
@@ -944,6 +950,96 @@ async fn broken_authority_chain(env: Env) {
         "no link, service or sink was reached"
     );
     broker.stop().await;
+}
+
+/// §19 step 4. Use the actual primary restore marker, then submit the same
+/// kind of signed outcome for E2 and E3. The non-holder reads both heads.
+async fn keyed_lookup(env: Env) {
+    use rtk_broker::endpoint_evidence::{EvidencePage, SyncRequest};
+    use rtk_proto::{AttemptAppend, EvidenceEvent, Frame, OutcomeRecord, OutcomeStatus, Signed};
+    let broker = env.start(Start::default()).await;
+    let owner = env.org.identity();
+    let holder = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut bob = Client::connect(broker.addr, &env.ca, &holder).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let mut outcomes = Vec::new();
+    let mut pending = std::collections::BTreeSet::new();
+    for class in [EffectClass::E3, EffectClass::E2] {
+        let request = request_and_claim(&mut bob, space, class).await;
+        pending.insert(request);
+        let event = attempt(&holder, space, request, Generation(1), class);
+        open_or_refusal::<AttemptAck>(&bob.call(&event).await).unwrap();
+        let EvidenceEvent::Attempt(a) = event.event else {
+            unreachable!()
+        };
+        let record = &a.record().statement;
+        outcomes.push(OutcomeRecord {
+            attempt_id: record.attempt_id,
+            effect_id: record.effect_id,
+            request_id: request,
+            claim_generation: Generation(1),
+            executor: holder.device,
+            time: now(),
+            status: OutcomeStatus::Done,
+            details_seq: Some(Seq(1)),
+            disclosure_state: None,
+        });
+    }
+    let primary = Stores::main(&env).primary;
+    if let Some(pg) = &env.pg {
+        let db = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&primary, 4))
+            .await
+            .unwrap();
+        rtk_store::mark_evidence_gaps(&db, space, rtk_types::Timestamp::UNIX_EPOCH)
+            .await
+            .unwrap();
+    } else {
+        let db = rtk_store::SqlitePrimaryStore::open(env.path(&primary)).unwrap();
+        rtk_store::mark_evidence_gaps(&db, space, rtk_types::Timestamp::UNIX_EPOCH)
+            .await
+            .unwrap();
+    }
+    for step in 0..=2 {
+        if step > 0 {
+            let record = outcomes[step - 1].clone();
+            if step == 2 {
+                pending.remove(&record.request_id);
+            }
+            let result = AttemptAppend {
+                space,
+                event: EvidenceEvent::Outcome(Signed::sign(record, &holder.key).unwrap()),
+            };
+            open_or_refusal::<AttemptAck>(&bob.call(&result).await).unwrap();
+        }
+        let sync = SyncRequest {
+            space,
+            nonce: [random16(), random16()].concat().try_into().unwrap(),
+            after: 0,
+        };
+        let frame = alice.corr_frame(Frame {
+            cap: rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            op: "endpoint.evidence".into(),
+            corr: 0,
+            body: rtk_codec::to_vec(&Signed::sign(sync, &owner.key).unwrap()).unwrap(),
+        });
+        let page: EvidencePage =
+            rtk_codec::from_slice(&alice.call_frame(frame).await.body).unwrap();
+        let head = page.head.verify(&broker.key).unwrap();
+        assert!(head.claims.is_empty());
+        assert_eq!(head.gaps, pending);
+    }
+    alice.close().await;
+    bob.close().await;
+    broker.stop().await;
+
+    // The restart report and the signed reply must agree after the positive lookup.
+    let restarted = env.start(Start::default()).await;
+    assert_eq!(
+        restarted.report.evidence_gaps,
+        vec![(space, rtk_store::EvidenceGap::new(outcomes[0].request_id))]
+    );
+    restarted.stop().await;
 }
 
 /// An execution-evidence journal that lost its tail cannot be shown complete (§19 steps 3 and 4,
@@ -1922,6 +2018,43 @@ async fn recovery_by_a_device(env: Env) {
     let again = offered(&env, &mut recovered, genuine, false).await.unwrap();
     assert_eq!(again.statement, first.statement);
     assert_eq!(journal_end(&mut recovered).await, position);
+    use rtk_retention::audit::{AuditKind, AuditLog, AuditSubject};
+    // The bare replacement announcement made neither change. A second
+    // publication of the founder and a replay of the recovery add nothing.
+    for (scope, kind, subject) in [
+        (
+            kt_scope(&broker),
+            AuditKind::DeviceAdded,
+            AuditSubject::Device(device.device),
+        ),
+        (
+            Scope::Principal(founder.principal),
+            AuditKind::Recovery,
+            AuditSubject::Principal(founder.principal),
+        ),
+    ] {
+        let mut chain = AuditLog::new(scope);
+        let events: Vec<_> = broker
+            .running
+            .audit_records(scope)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| chain.apply(r, &broker.key).unwrap())
+            .filter(|event| event.kind == kind)
+            .collect();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.subject == subject)
+                .count(),
+            1
+        );
+        assert_eq!(
+            events.len(),
+            if kind == AuditKind::DeviceAdded { 2 } else { 1 }
+        );
+    }
 }
 
 /// §4.6: a code admits one device. The broker learns the first code from the first recovery, or that it
@@ -2531,6 +2664,41 @@ async fn embedded_restore(env: Env) {
         got.last().and_then(Item::body),
         Some(b"messages flow".to_vec())
     );
+    // Delivery evidence flows with the messages (§5.1, §9.2), a burn claim among it.
+    let receipts = [
+        rtk_proto::ReceiptKind::DeliveredToEndpoint,
+        rtk_proto::ReceiptKind::Burned,
+    ]
+    .map(|kind| {
+        let receipt = rtk_proto::Receipt::new(
+            kind,
+            rtk_proto::ReceiptSubject::Message(sent.annotation.statement.message_ref()),
+            rtk_proto::Issuer::Device(bob_id.device),
+            now(),
+        )
+        .unwrap();
+        rtk_proto::Signed::sign(receipt, &bob_id.key).unwrap()
+    })
+    .to_vec();
+    open_or_refusal::<rtk_broker::wire::Accepted>(
+        &bob.call(&rtk_proto::Receipts {
+            receipts: receipts.clone(),
+        })
+        .await,
+    )
+    .unwrap();
+    let page: rtk_broker::wire::KeptReports = open_or_refusal(
+        &alice
+            .call(&rtk_broker::wire::ReportsRead { space, taken: 0 })
+            .await,
+    )
+    .unwrap();
+    for signed in receipts {
+        assert!(
+            page.reports
+                .contains(&rtk_broker::wire::Report::Receipt(signed))
+        );
+    }
     alice.close().await;
     bob.close().await;
     broker.stop().await;
@@ -3180,6 +3348,40 @@ async fn a_device_removed_after_the_backup_fetches_no_attachment_after_the_resto
         }
     );
     phone.close().await;
+    broker.stop().await;
+}
+
+async fn declassified(env: Env) {
+    use rtk_retention::audit::{AuditKind, AuditSubject};
+    let broker = env.start(Start::default()).await;
+    let sender = env.org.identity();
+    let mut alice = Client::connect(broker.addr, &env.ca, &sender).await;
+    let recipient = env.org.identity();
+    let mut bob = Client::connect(broker.addr, &env.ca, &recipient).await;
+    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    bob.close().await;
+    let mut spec = Spec::text();
+    spec.kind = rtk_types::Kind::External;
+    let mut copy = message(&sender, space, 1, &spec, b"sealed projection");
+    copy.audit = Some(rtk_proto::SendAudit::Declassified);
+    let accepted: rtk_proto::SendAccepted = open_or_refusal(&alice.call(&copy).await).unwrap();
+    let again: rtk_proto::SendAccepted = open_or_refusal(&alice.call(&copy).await).unwrap();
+    assert!(again.deduplicated);
+    let exported: Vec<_> = broker
+        .audited(space)
+        .await
+        .into_iter()
+        .filter(|event| event.kind == AuditKind::Declassified)
+        .map(|event| (event.actor, event.subject))
+        .collect();
+    assert_eq!(
+        exported,
+        [(
+            Some(sender.device),
+            AuditSubject::Message(accepted.annotation.statement.message_ref())
+        )]
+    );
+    alice.close().await;
     broker.stop().await;
 }
 

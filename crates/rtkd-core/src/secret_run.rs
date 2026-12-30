@@ -857,7 +857,11 @@ pub(crate) mod implementation {
             rtk_sdk::EffectOutcome::Done { .. } => Ok(()),
             // The custodian's definite refusal (budget, rate, policy, revocation, expiry)
             // is the run's outcome, in the PRD's exact words.
-            rtk_sdk::EffectOutcome::FailedDefinite { response, .. } => {
+            rtk_sdk::EffectOutcome::FailedDefinite {
+                response,
+                result: Some(_),
+                ..
+            } => {
                 let answer: rtk_custodian::protocol::UseAnswer =
                     rtk_codec::from_slice(&response.body)
                         .map_err(|_| Error::malformed("secret effect answer"))?;
@@ -870,12 +874,16 @@ pub(crate) mod implementation {
                 Outcome::OutcomeUnknown { reason },
                 "secret effect outcome",
             )),
-            rtk_sdk::EffectOutcome::Recovered { .. } | rtk_sdk::EffectOutcome::Abandoned => {
-                Err(Error::refused(
-                    Outcome::Failed,
-                    "secret effect ended without this run's call",
-                ))
-            }
+            rtk_sdk::EffectOutcome::DoneWithoutAnswer { .. } => Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "the secret was used, and this run does not have the answer",
+            )),
+            rtk_sdk::EffectOutcome::FailedDefinite { result: None, .. }
+            | rtk_sdk::EffectOutcome::Recovered { .. }
+            | rtk_sdk::EffectOutcome::Abandoned => Err(Error::refused(
+                Outcome::OutcomeUnknown { reason: None },
+                "secret effect ended without this run's call",
+            )),
         }
     }
 

@@ -17,7 +17,7 @@ use super::{Saved, WAIT, public_url, saved};
 use crate::endpoint::Ctx;
 use crate::{
     BrokerClient, CallResult, EffectOutcome, EffectPermit, EffectRunner, Endpoint,
-    ExternalDeclaration, ExternalResponse, ExternalSystem, LookupAnswer, Result, SdkError,
+    ExternalDeclaration, ExternalResponse, ExternalSystem, LookupAnswer, Result,
 };
 use rtk_links::LinkVerb;
 use rtk_policy::{OperationDescriptor, OperationRegistry, Right};
@@ -146,8 +146,33 @@ struct State {
     create_outbox: crate::OutboxId,
     args: ShortenArgs,
     short: Option<ShortUrl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    without_url: Option<WithoutUrl>,
     delete: Option<(RequestId, crate::OutboxId)>,
     deleted: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum WithoutUrl {
+    Made,
+    Ended(Outcome),
+}
+
+impl WithoutUrl {
+    fn outcome(self) -> Outcome {
+        match self {
+            Self::Made => Outcome::OutcomeUnknown { reason: None },
+            Self::Ended(outcome) => outcome,
+        }
+    }
+}
+
+impl State {
+    fn made(&mut self, response: Option<&ExternalResponse>) {
+        self.short =
+            response.and_then(|r| parse_short(r, &self.args.origin).map(|(short, _)| short));
+        self.without_url = self.short.is_none().then_some(WithoutUrl::Made);
+    }
 }
 
 /// A call to a shortener whose end this endpoint has not recorded: what to ask about it.
@@ -270,12 +295,21 @@ fn released(response: &ExternalResponse, origin: &str, permit: &EffectPermit) ->
 impl Endpoint {
     /// The short URL of a link this endpoint shortened, while it exists.
     pub async fn link_short_url(&self, link: LinkId) -> Result<Option<ShortUrl>> {
+        Ok(self.link_shortening(link).await?.0)
+    }
+
+    /// The released URL and whether creation was confirmed without an address.
+    pub async fn link_shortening(&self, link: LinkId) -> Result<(Option<ShortUrl>, bool)> {
         self.run(move |ctx| {
-            Ok(ctx
-                .tx
-                .get::<State>(STATE, link.as_bytes())?
-                .filter(|state| !state.deleted)
-                .and_then(|state| state.short))
+            if let Some(state) = ctx.tx.get::<State>(STATE, link.as_bytes())?
+                && !state.deleted
+            {
+                return Ok((
+                    state.short,
+                    matches!(state.without_url, Some(WithoutUrl::Made)),
+                ));
+            }
+            Ok((None, false))
         })
         .await
     }
@@ -286,7 +320,7 @@ impl Endpoint {
             let mut open = Vec::new();
             for (_, state) in ctx.tx.scan::<State>(STATE, &[])? {
                 let request = match (&state.short, state.delete) {
-                    (None, _) => state.create,
+                    (None, _) if state.without_url.is_none() => state.create,
                     (Some(_), Some((delete, _))) if !state.deleted => delete,
                     _ => continue,
                 };
@@ -307,31 +341,39 @@ impl Endpoint {
         .await
     }
 
-    /// Take in what became of a call that is settled as done: a short URL is then shown with its
-    /// link and removed when the link ends, and a removed one is not removed again. Says whether
-    /// the call was settled so.
+    /// Retire a settled creation even if the address was lost or the call was
+    /// refused. A deletion still needs confirmation that the alias is gone.
     pub async fn keep_settled_shortening(&self, call: &OpenShortening) -> Result<bool> {
         let (space, request, link) = (call.space, call.request, call.args.link);
         let runner = EffectRunner::new(self.clone());
-        if runner.standing(space, request).await? != crate::EffectStanding::Done {
-            return Ok(false);
-        }
-        let response = runner.done_response(space, request).await?;
+        let standing = runner.standing(space, request).await?;
+        let answer = match standing {
+            crate::EffectStanding::Done => runner.done_response(space, request).await?,
+            crate::EffectStanding::Ended => None,
+            _ => return Ok(false),
+        };
         self.run_changed(move |ctx| {
             let mut state: State = ctx
                 .tx
                 .get(STATE, link.as_bytes())?
                 .ok_or(Outcome::NotFound)?;
             if state.create == request {
-                // A person may have confirmed it without knowing the short URL.
-                let Some((short, _)) =
-                    response.and_then(|response| parse_short(&response, &state.args.origin))
-                else {
-                    return Ok(false);
-                };
-                state.short = Some(short);
-            } else if state.delete.is_some_and(|(delete, _)| delete == request) {
+                if state.short.is_none() && state.without_url.is_none() {
+                    if standing == crate::EffectStanding::Done {
+                        state.made(answer.as_ref());
+                    } else {
+                        // Ended includes abandonment. A missing refusal cannot
+                        // be reconstructed from that standing alone.
+                        state.without_url =
+                            Some(WithoutUrl::Ended(Outcome::OutcomeUnknown { reason: None }));
+                    }
+                }
+            } else if state.delete.is_some_and(|(delete, _)| delete == request)
+                && standing == crate::EffectStanding::Done
+            {
                 state.deleted = true;
+            } else {
+                return Ok(false);
             }
             ctx.tx.put(STATE, link.as_bytes(), &state)?;
             Ok(true)
@@ -446,6 +488,7 @@ impl BrokerClient {
                     create_outbox: outbox,
                     args,
                     short: None,
+                    without_url: None,
                     delete: None,
                     deleted: false,
                 };
@@ -453,8 +496,11 @@ impl BrokerClient {
                 Ok((state, held.input.space))
             })
             .await?;
-        if let Some(short) = state.short.clone() {
+        if let Some(short) = state.short {
             return Ok(short);
+        }
+        if let Some(ended) = state.without_url {
+            return Err(ended.outcome().into());
         }
         let outcome = self
             .run_effect(
@@ -466,28 +512,37 @@ impl BrokerClient {
                 system,
             )
             .await?;
-        let response = match outcome {
-            EffectOutcome::Done { response, .. } => response,
-            EffectOutcome::FailedDefinite { response, .. } => {
-                return Err(refusal(&response).into());
-            }
-            _ => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
-        };
-        let origin = state.args.origin.clone();
-        let (short, _) = parse_short(&response, &origin)
-            .ok_or(SdkError::from(Outcome::OutcomeUnknown { reason: None }))?;
-        let kept = short.clone();
         self.endpoint
             .run_changed(move |ctx| {
                 let mut state: State = ctx
                     .tx
                     .get(STATE, link.as_bytes())?
                     .ok_or(Outcome::NotFound)?;
-                state.short = Some(kept);
-                ctx.tx.put(STATE, link.as_bytes(), &state)
+                match outcome {
+                    EffectOutcome::Done { response, .. } => state.made(Some(&response)),
+                    EffectOutcome::DoneWithoutAnswer { .. } | EffectOutcome::Recovered { .. } => {
+                        state.made(None)
+                    }
+                    EffectOutcome::FailedDefinite {
+                        response,
+                        earlier_open: false,
+                        ..
+                    } => {
+                        state.without_url = Some(WithoutUrl::Ended(refusal(&response)));
+                    }
+                    _ => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
+                }
+                ctx.tx.put(STATE, link.as_bytes(), &state)?;
+                // Commit the settlement even when there is no URL to return.
+                Ok(state.short.ok_or_else(|| {
+                    state.without_url.map_or(
+                        Outcome::OutcomeUnknown { reason: None },
+                        WithoutUrl::outcome,
+                    )
+                }))
             })
-            .await?;
-        Ok(short)
+            .await?
+            .map_err(Into::into)
     }
 
     /// Delete the short URL after the link's serving ended (§10.6): best-effort cleanup whose
@@ -546,8 +601,12 @@ impl BrokerClient {
             .run_effect(space, request, outbox, &origin, false, system)
             .await?
         {
-            EffectOutcome::Done { .. } => {}
-            EffectOutcome::FailedDefinite { response, .. } => return Err(refusal(&response).into()),
+            EffectOutcome::Done { .. } | EffectOutcome::DoneWithoutAnswer { .. } => {}
+            EffectOutcome::FailedDefinite {
+                response,
+                earlier_open: false,
+                ..
+            } => return Err(refusal(&response).into()),
             _ => return Err(Outcome::OutcomeUnknown { reason: None }.into()),
         }
         self.endpoint

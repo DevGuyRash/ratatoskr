@@ -187,6 +187,14 @@ fn every_full_check_lints_the_native_workspace_including_tests() {
         assert!(job.get("needs").is_none());
         assert!(job.get("continue-on-error").is_none());
         let steps = job["steps"].as_array().unwrap();
+        assert!(
+            steps.iter().any(|step| step["env"]["TESTS"]
+                == "-p rtk-e2e --test first_use native_user_restart_and_retry -- --exact"
+                && step["run"] == "bash .github/run-tests.sh"
+                && step.get("if").is_none()
+                && step.get("continue-on-error").is_none()),
+            "{system} must run the portable user journey and reject zero selected tests"
+        );
         let lint = steps.last().unwrap();
         assert!(lint.get("if").is_none());
         assert!(lint.get("continue-on-error").is_none());

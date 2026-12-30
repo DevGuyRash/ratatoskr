@@ -259,6 +259,7 @@ pub fn payloads(keys: &Keys) -> Vec<(&'static str, Payload)> {
             "result",
             Payload::Result(ResultPayload {
                 possible_duplicates: 0,
+                output_unavailable: false,
                 request: request(),
                 status: ResultStatus::Failed(Outcome::BudgetDenied),
                 output: vec![4],
@@ -1126,6 +1127,7 @@ pub fn bundle_items(keys: &Keys) -> Vec<BundleItem> {
         },
         BundleItem::Secret(secret_payload()),
         BundleItem::Outbound(SendMessage {
+            audit: None,
             header: sent.deliver.header,
             mls: vec![56; 16],
             device_generation: 12,

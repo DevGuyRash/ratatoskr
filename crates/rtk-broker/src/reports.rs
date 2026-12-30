@@ -23,6 +23,8 @@ const PAGE: u64 = 128;
 struct Range {
     first: u64,
     next: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lost_through: Option<u64>,
 }
 
 fn range_key(device: DeviceId) -> DedupKey {
@@ -41,7 +43,11 @@ async fn range<T: SequencedTxn>(txn: &mut T, device: DeviceId) -> BrokerResult<R
         .await?
         .map(|bytes| decode(&bytes))
         .transpose()?
-        .unwrap_or(Range { first: 1, next: 1 }))
+        .unwrap_or(Range {
+            first: 1,
+            next: 1,
+            lost_through: None,
+        }))
 }
 
 async fn set_range<T: SequencedTxn>(
@@ -75,6 +81,7 @@ pub(crate) async fn sender<T: SequencedTxn>(
     txn: &mut T,
     message: &MessageRef,
     after_burn: bool,
+    deletion: Option<(DeviceId, &crate::wire::Roster)>,
 ) -> BrokerResult<Option<DeviceId>> {
     let Some(item) = txn.ciphertext(message.seq).await? else {
         if !after_burn {
@@ -90,11 +97,20 @@ pub(crate) async fn sender<T: SequencedTxn>(
             .map(|bytes| decode::<crate::delivery_outcome::DeliveryHistory>(&bytes))
             .transpose()?;
         return Ok(history
-            .filter(|h| h.target == *message)
-            .and_then(|h| h.claim.map(|(sender, _)| sender)));
+            .filter(|h| {
+                h.target == *message
+                    && deletion.is_none_or(|(device, _)| h.delivered.contains(&device))
+            })
+            .and_then(|h| h.claim.map(|(sender, _)| sender))
+            .filter(|sender| deletion.is_none_or(|(device, _)| device != *sender)));
     };
     let record = LogRecord::decode(&item)?;
     if record.digest()? != message.header_digest {
+        return Ok(None);
+    }
+    if let Some((device, roster)) = deletion
+        && !crate::acknowledgment::audience(&record, message.seq, roster).contains(&device)
+    {
         return Ok(None);
     }
     Ok(record.sender())
@@ -117,6 +133,9 @@ pub(crate) async fn keep<T: SequencedTxn>(
         range.next = range.next.saturating_add(1);
     }
     let first = range.next.saturating_sub(MAX_KEPT);
+    if first > range.first {
+        range.lost_through = Some(first - 1);
+    }
     drop_until(txn, device, &mut range, first).await?;
     set_range(txn, device, range).await
 }
@@ -127,7 +146,7 @@ pub(crate) async fn read<T: SequencedTxn>(
     txn: &mut T,
     device: DeviceId,
     taken: u64,
-) -> BrokerResult<(Vec<Report>, u64)> {
+) -> BrokerResult<(Vec<Report>, u64, Option<u64>)> {
     let mut range = range(txn, device).await?;
     if range.first <= taken && taken < range.next {
         drop_until(txn, device, &mut range, taken + 1).await?;
@@ -141,9 +160,11 @@ pub(crate) async fn read<T: SequencedTxn>(
             .await?
         {
             reports.push(decode(&bytes)?);
+        } else {
+            return Err(crate::BrokerError::Failed("missing retained report"));
         }
     }
-    Ok((reports, end.saturating_sub(1)))
+    Ok((reports, end.saturating_sub(1), range.lost_through))
 }
 
 impl From<Denial> for Report {
@@ -172,7 +193,11 @@ pub(crate) async fn keep_burn<T: rtk_store::ApplyTxn>(
         .await?
         .map(|bytes| decode::<Range>(&bytes).map_err(store_invalid))
         .transpose()?
-        .unwrap_or(Range { first: 1, next: 1 });
+        .unwrap_or(Range {
+            first: 1,
+            next: 1,
+            lost_through: None,
+        });
     tx.put_sequenced(
         table,
         report_key(device, range.next),
@@ -181,6 +206,7 @@ pub(crate) async fn keep_burn<T: rtk_store::ApplyTxn>(
     .await?;
     range.next = range.next.saturating_add(1);
     if range.next.saturating_sub(range.first) > MAX_KEPT {
+        range.lost_through = Some(range.first);
         tx.delete_sequenced(table, report_key(device, range.first))
             .await?;
         range.first += 1;

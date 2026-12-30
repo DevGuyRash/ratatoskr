@@ -63,10 +63,20 @@ async fn run(
     let extensions = runtime.extensions()?;
     // Stopping one's own extension waits for nobody.
     if let Request::ExtRemove(input) = &request {
-        let instance = extensions
+        let (instance, open_effects) = extensions
             .remove(endpoint, runtime.sequencer(), input.space, &input.namespace)
             .await?;
-        return crate::api::completed(operation, dto::ExtensionRemoval { instance });
+        let warning = (!open_effects.is_empty()).then(|| {
+            "Calls of this extension are still open: nobody knows whether they took effect. This device sends nothing more for them. Another device that has the extension installed is not told of the removal and may still finish them. To prevent that, remove it there too.".to_owned()
+        });
+        return crate::api::completed(
+            operation,
+            dto::ExtensionRemoval {
+                instance,
+                open_effects,
+                warning,
+            },
+        );
     }
     let client = runtime.sequencer().await?;
     match request {
@@ -194,7 +204,15 @@ async fn run(
                 .ok_or_else(|| {
                     Error::refused(Outcome::OutcomeUnknown { reason: None }, "grant projection")
                 })?;
-            crate::api::completed(operation, super::request::view(snapshot))
+            let disclosure = matches!(input.capability, ExtensionCapability::Network { .. })
+                .then(|| "While the outcome is open, the request’s audience (all thread subscribers if the request names nobody) can read the address and content of outgoing calls saved for retry. An extension can send more than the request contained.".to_owned());
+            crate::api::completed(
+                operation,
+                dto::ExtensionGrantView {
+                    grant: super::request::view(snapshot),
+                    disclosure,
+                },
+            )
         }
         Request::ExtInvoke(input) => {
             let invoked = extensions
@@ -211,11 +229,12 @@ async fn run(
                 dto::ExtensionInvocation {
                     request: input.request,
                     completion: invoked.completion,
-                    value: invoked.result.value,
+                    answer_unavailable: invoked.result.is_none(),
+                    value: invoked.result.as_ref().map(|result| result.value),
                     output: invoked
                         .result
-                        .output
                         .iter()
+                        .flat_map(|result| &result.output)
                         .map(|item| dto::ExtensionOutput {
                             provenance: module(&item.provenance),
                             trust_floor: dto::ExtensionTrustFloor::External,

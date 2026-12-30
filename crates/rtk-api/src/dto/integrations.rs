@@ -207,6 +207,9 @@ pub struct LinkView {
     /// its fragment, which the shortener never sees.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub short_url: Option<String>,
+    /// The shortener made the link, but this endpoint does not know its short URL.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shortened_without_url: bool,
     /// Why a requested short URL is missing: the link itself is live without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<rtk_types::Outcome>>")]
@@ -699,6 +702,9 @@ pub enum PingField {
 /// Public registration state. A signing secret appears once, in the answer that made it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WebhookView {
+    /// Earlier attempts that may also have reached the sink, from this receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ping_possible_duplicates: Option<u64>,
     /// The ping registrant's latest broker-signed sink acceptance (§9.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ping_delivery: Option<Rce<rtk_proto::Signed<rtk_proto::Receipt>>>,

@@ -247,7 +247,7 @@ impl Daemon {
         let (_, token) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
         let authorization =
             zeroize::Zeroizing::new(token.authorization_header().as_str().to_owned());
-        let mut command = Command::new(executable);
+        let mut command = rtk_testkit::crash_command(executable);
         command
             .args(["run", "--state-dir"])
             .arg(state)

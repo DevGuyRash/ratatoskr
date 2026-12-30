@@ -911,7 +911,9 @@ impl<T: PlatformTransport> Bridge<T> {
             outcome = self.run(registration, &delivery, request).await;
         }
         match outcome? {
-            EffectOutcome::Done { .. } | EffectOutcome::Recovered { .. } => {
+            EffectOutcome::Done { .. }
+            | EffectOutcome::DoneWithoutAnswer { .. }
+            | EffectOutcome::Recovered { .. } => {
                 rtk_env::failpoint!("bridge.direct.accepted")
                     .map_err(|_| Error(Outcome::JournalUnavailable))?;
                 self.store.put(done_key, true).await

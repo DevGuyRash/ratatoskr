@@ -1020,14 +1020,22 @@ async fn cross_post_endpoint(
             None,
             Some("abandoned by reconciler"),
         ),
-        Ok(rtk_sdk::EffectOutcome::FailedDefinite { .. }) => {
-            crate::api::reported(operation, Outcome::Failed, None, None)
+        Ok(rtk_sdk::EffectOutcome::FailedDefinite { earlier_open, .. }) => {
+            let outcome = if earlier_open {
+                Outcome::OutcomeUnknown { reason: None }
+            } else {
+                Outcome::Failed
+            };
+            crate::api::reported(operation, outcome, None, None)
         }
-        Ok(rtk_sdk::EffectOutcome::Recovered { .. }) => crate::api::reported(
+        Ok(
+            rtk_sdk::EffectOutcome::DoneWithoutAnswer { .. }
+            | rtk_sdk::EffectOutcome::Recovered { .. },
+        ) => crate::api::reported(
             operation,
             Outcome::OutcomeUnknown { reason: None },
             None,
-            Some("effect recovered; response details unavailable"),
+            Some("it was sent; the message it became is not known here, so do not send it again"),
         ),
         Err(error) => Err(domain(error)),
     }

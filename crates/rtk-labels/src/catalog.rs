@@ -112,6 +112,8 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "Membership changes, the policy generation, budget claims, the burn and retention class, and franking commitments. That a space has exactly two principals (the look of a direct space, §6.11), and the shape of a bridged pair space (§6.11).",
     "Attempt-journal metadata: attempt IDs, claim generations, effect classes, executor devices, timestamps, coarse attempt status. Not arguments and not outcome details (§10.3). Includes attempts of secret uses that are E2 or E3 effects, never the value, the secret's name, its use policy, or its destination (§7.11).",
     "Authority-journal metadata: that an authority event of a given class (revocation, role change, controller-set change, bridge detachment) was committed for a scope, and when (§19).",
+    "The authority journal permanently keeps the first signed deletion claim per recipient device and message, including its observation time and the sending device (§9.2).",
+    "The authenticated sender identifies a grant issuance or a declassified projection on the accepted message. The audit records its device, message reference and time, the first publication of each device and the principal and time of a recorded recovery. The signal exposes no grantee, rights, source selection or content (§9.3).",
     "Burn notices: sequence number, header digest, trigger class of every burned message (§8.5).",
     "Link records and every fetch or redemption of a link (time, IP address, user agent), and the registry of broker-emitted webhooks including their sink URLs.",
     "Join requests to Listed and Unlisted spaces: who asked to join which space, and when (§13.9).",
