@@ -3304,6 +3304,13 @@ fn take_opened(
             }));
         }
     }
+    // Step 5 may discard the opening. A refused child still inherits its foreign parent's limits.
+    let parent_constraints = match &judged {
+        Ok(item) if annotation.statement.proven_parent.is_some() => {
+            item.opened.body().lineage.parent_constraints.clone()
+        }
+        _ => Vec::new(),
+    };
     let validated = match judged.and_then(|judged| apply_consent(ctx, record, sender, judged)) {
         Ok(validated) => validated,
         Err(Rejection::Local(error)) => return Err(error),
@@ -3388,6 +3395,7 @@ fn take_opened(
                         sender.principal,
                         deadline,
                         history_only,
+                        &parent_constraints,
                     )
                 });
                 if let Err(outcome) = verdict(recorded)? {

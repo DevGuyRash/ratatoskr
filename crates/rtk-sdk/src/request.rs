@@ -349,6 +349,7 @@ pub(crate) fn record_refused(
     requester: PrincipalId,
     deadline: Timestamp,
     history_only: bool,
+    parent_constraints: &[u8],
 ) -> Result<()> {
     let statement = &header.statement;
     if load(ctx.tx, statement.space, statement.request_id)?.is_some() {
@@ -367,7 +368,7 @@ pub(crate) fn record_refused(
     };
     crate::request_lifecycle::submit(ctx.tx, &record)?;
     store(ctx.tx, &record)?;
-    crate::safety::record_request(ctx, &record)
+    crate::safety::record_request(ctx, &record, parent_constraints)
 }
 
 /// Whether this member refused `held` when it came. It keeps no content of it then.
