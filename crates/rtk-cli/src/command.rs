@@ -4694,60 +4694,77 @@ fn workspace_refusal(
     (daemon != Some(device)).then_some((Outcome::PolicyDenied, crate::workspace::OTHER_DEVICE_HINT))
 }
 
-/// The client of the agent this session is. The hook sits in the user's settings and runs in
-/// every session; one that names no agent, by a credential, a name, an installation or an
-/// installed service, is nobody's here.
-async fn hook_client(cli: &Cli) -> Option<Result<SurfaceClient, (Outcome, String)>> {
-    if let Some(service) = cli.service.as_deref() {
-        return Some(
-            installed_service(service)
-                .map(|access| {
-                    SurfaceClient::new(
-                        &access.socket,
-                        access.server_uid,
-                        access.authorization.as_str().to_owned(),
-                    )
-                })
-                .map_err(|error| (error.outcome(), error.to_string())),
-        );
+async fn run_hook(cli: &Cli) -> Result<(), (Outcome, String)> {
+    let device = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| crate::workspace::find(&cwd))
+        .map(|path| crate::workspace::load(&path))
+        .transpose()
+        .map_err(|outcome| (outcome, crate::workspace::NEW_DEVICE_HINT.to_owned()))?;
+    let Some(client) = hook_client(cli, device).await? else {
+        return Ok(());
+    };
+    crate::adapter::hook(&client, device)
+        .await
+        .map_err(|(outcome, reason)| (outcome, reason.to_owned()))
+}
+
+/// The same installed hook runs in every session. An installation locates a daemon,
+/// but only a name, a token or a workspace binding selects an agent.
+async fn hook_client(
+    cli: &Cli,
+    device: Option<rtk_types::DeviceId>,
+) -> Result<Option<SurfaceClient>, (Outcome, String)> {
+    let token = std::env::var_os("RTK_API_TOKEN").is_some();
+    if cli.agent.is_none() && !token && device.is_none() {
+        return Ok(None);
+    }
+    if let Some(service) = cli.service.as_deref()
+        && !token
+    {
+        let access =
+            installed_service(service).map_err(|error| (error.outcome(), error.to_string()))?;
+        return Ok(Some(SurfaceClient::new(
+            &access.socket,
+            access.server_uid,
+            access.authorization.as_str().to_owned(),
+        )));
     }
     let socket = cli
         .socket
         .clone()
         .unwrap_or_else(|| socket_from_environment(cli.state_dir.as_deref()));
-    let explicit_socket = cli.socket.is_some() || std::env::var_os("RTK_API_SOCKET").is_some();
-    let client = match (
-        SurfaceClient::from_environment(&socket),
-        cli.agent.as_deref(),
-    ) {
-        (Err(error), _) => Err(error),
-        (Ok(Some(_)), Some(_)) => Err(SurfaceError::TwoAgents),
-        (Ok(Some(client)), None) => Ok(client),
-        (Ok(None), None) if cli.state_dir.is_none() => return None,
-        (Ok(None), agent) => {
-            let agent = agent.map(|name| crate::session::Agent {
-                name,
-                create: false,
-                ticket: None,
-            });
-            match daemon_state_for_socket(&socket, cli.state_dir.as_deref(), explicit_socket) {
-                Ok(state) => crate::session::connect(&state, agent, None)
-                    .await
-                    .map(|(client, _)| client),
-                Err(error) => Err(error),
-            }
+    let refused = |error: SurfaceError| (error.outcome(), error.to_string());
+    if let Some(client) = SurfaceClient::from_environment(&socket).map_err(refused)? {
+        if cli.agent.is_some() {
+            return Err(refused(SurfaceError::TwoAgents));
         }
+        return Ok(Some(client));
+    }
+    let state = daemon_state_for_socket(&socket, cli.state_dir.as_deref(), cli.socket.is_some())
+        .map_err(refused)?;
+    let name = match (&cli.agent, device) {
+        (Some(name), _) => Some(name.clone()),
+        (None, Some(device)) if crate::workspace::daemon_device(&state) == Some(device) => None,
+        (None, Some(device)) => Some(
+            rtkd_core::api::agent_name_for_device(&state, device).ok_or_else(|| {
+                (
+                    Outcome::PolicyDenied,
+                    crate::workspace::OTHER_DEVICE_HINT.to_owned(),
+                )
+            })?,
+        ),
+        (None, None) => return Ok(None),
     };
-    let refused = workspace_refusal(
-        &socket,
-        cli.state_dir.as_deref(),
-        cli.agent.as_deref(),
-        explicit_socket,
-    );
-    Some(match refused {
-        Some((outcome, reason)) => Err((outcome, reason.to_owned())),
-        None => client.map_err(|error| (error.outcome(), error.to_string())),
-    })
+    let agent = name.as_deref().map(|name| crate::session::Agent {
+        name,
+        create: false,
+        ticket: None,
+    });
+    crate::session::connect(&state, agent, None)
+        .await
+        .map(|(client, _)| Some(client))
+        .map_err(refused)
 }
 
 /// Execute one `rtk` process invocation and return the documented exit code.
@@ -4852,9 +4869,13 @@ where
         ..
     } = &cli.command
     {
-        return match hook_client(&cli).await {
-            Some(client) => crate::adapter::hook(client).await,
-            None => 0,
+        // Status 2 would tell the harness to block the user's prompt.
+        return match run_hook(&cli).await {
+            Ok(()) => 0,
+            Err((outcome, reason)) => {
+                eprintln!("rtk inbox hook: {outcome}: {reason}");
+                1
+            }
         };
     }
     if let Command::Adapter {

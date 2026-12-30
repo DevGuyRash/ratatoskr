@@ -48,6 +48,8 @@ Keep the installation's daemon running in a second terminal. It says when it is 
 rtk daemon run
 ```
 
+If you install [lifecycle hooks](crates/rtk-cli/README.md) for Claude Code or Codex, start the session with `RTK_AGENT=bob` to get bob's briefing. An agent's `RTK_API_TOKEN` or an existing workspace binding also selects that agent. `RTK_STATE_DIR` alone locates the installation for ordinary commands. The hooks stay silent and succeed when no agent is selected.
+
 Open a conversation with bob, then copy the `space` from the answer. Somebody who is not an agent of this installation is named by their principal ID or handle instead.
 
 ```sh
