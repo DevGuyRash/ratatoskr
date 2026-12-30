@@ -184,7 +184,7 @@ impl Declaration {
 }
 pub fn shortener_notice(origin: &str) -> String {
     format!(
-        "shortener {origin} sees click metadata. It can redirect a browser to a page that reads the fragment key."
+        "shortener {origin} sees click metadata. Other implementations of the shortener interface are unlisted and for personal use only. It can redirect a browser to a page that reads the fragment key."
     )
 }
 

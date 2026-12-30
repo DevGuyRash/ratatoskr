@@ -28,6 +28,7 @@ struct Instance {
     holder: Custodian,
     owner: Author,
     personal: Author,
+    other: Author,
 }
 
 fn effect(name: &str) -> EffectClass {
@@ -116,7 +117,8 @@ impl Instance {
         };
         let owner = author(1, &["create", "lookup", "delete"], SHARED);
         let personal = author(4, &["create"], "principal-own-instance");
-        for who in [&owner, &personal] {
+        let other = author(7, &["create", "lookup", "delete"], "unlisted");
+        for who in [&owner, &personal, &other] {
             import(
                 &holder,
                 &who.creator,
@@ -132,6 +134,7 @@ impl Instance {
             holder,
             owner,
             personal,
+            other,
         }
     }
 
@@ -232,6 +235,17 @@ async fn shared_uses_check_the_pinned_version_before_sending() {
     refusal(&i.create(&i.owner, "principal-own-instance").await);
     assert_eq!(i.fake.authenticated_requests(), 0);
     done(&i.create(&i.personal, "principal-own-instance").await);
+    // An unlisted compatible endpoint can be used with a distinct private credential.
+    refusal(&i.create(&i.owner, "unlisted").await);
+    refusal(&i.create(&i.other, SHARED).await);
+    let created = done(&i.create(&i.other, "unlisted").await);
+    let released: Value = serde_json::from_slice(&created).unwrap();
+    let url = released["short_url"].as_str().unwrap();
+    let remove = ParamMap::from([
+        ("hosting".into(), Parameter::Text("unlisted".into())),
+        ("short_url".into(), Parameter::Text(url.into())),
+    ]);
+    done(&i.send(&i.other, "delete", remove).await);
     let version = "4.5.0";
     i.fake.set_version(version);
     let (a, b) = tokio::join!(i.create(&i.owner, SHARED), i.create(&i.owner, SHARED));
