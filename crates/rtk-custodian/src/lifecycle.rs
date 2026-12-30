@@ -156,6 +156,8 @@ impl Custodian {
         handle: SecretHandleId,
         generation: Generation,
     ) -> Result<()> {
+        #[cfg(feature = "remote-custodian")]
+        self.cancel_entries(handle, |g| g == generation).await;
         self.transact(|txn, _| {
             if txn
                 .pending(&handle)
@@ -171,6 +173,8 @@ impl Custodian {
     /// Retire every envelope through `generation`, including an import still awaiting
     /// installation. Expiry, replacement and departure leave later generations open.
     pub async fn retire(&self, handle: SecretHandleId, generation: Generation) -> Result<()> {
+        #[cfg(feature = "remote-custodian")]
+        self.cancel_entries(handle, |g| g <= generation).await;
         let now = self.now();
         self.transact(|txn, durable| {
             if txn
@@ -206,6 +210,10 @@ impl Custodian {
     async fn lifecycle(&self, handle: SecretHandleId, event: LedgerEvent) -> Result<()> {
         let now = self.now();
         let keys = &self.inner.keys;
+        #[cfg(feature = "remote-custodian")]
+        let reserved = self.cancel_entries(handle, |_| true).await;
+        #[cfg(not(feature = "remote-custodian"))]
+        let reserved = false;
         self.transact(|txn, durable| {
             if txn.deferred(&handle).is_some() {
                 txn.remove_deferred(handle);
@@ -221,7 +229,7 @@ impl Custodian {
                 if txn.registry().slot_terminated(handle) {
                     return Ok(());
                 }
-                if staged {
+                if staged || reserved {
                     // A device-to-device import need not have a local registration.
                     txn.registry_mut().retire_slot(handle);
                 } else {

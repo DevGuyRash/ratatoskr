@@ -315,6 +315,7 @@ pub enum SecretInputSource {
     Stdin,
     Terminal,
     File,
+    Custodian,
 }
 
 impl SecretInputSource {
@@ -421,6 +422,16 @@ pub enum SecretPutResult {
     Handoff(SecretIngestPlan),
     /// A generated secret, sealed in custody and published to its space.
     Created(SecretCreated),
+    /// Waiting for local entry at the remote custodian. No value has been received.
+    Remote {
+        #[schemars(with = "Via<RequestId>")]
+        entry: RequestId,
+        #[schemars(with = "Via<ProposalId>")]
+        proposal: ProposalId,
+        #[schemars(with = "Via<Timestamp>")]
+        expires: Timestamp,
+        next: String,
+    },
 }
 
 /// A secret the custodian generated at `secret.put`: only its handle and public part leave

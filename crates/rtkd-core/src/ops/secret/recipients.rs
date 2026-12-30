@@ -270,7 +270,7 @@ pub(super) async fn activation_evidence(
                         .any(|key| recipient.custodian == (*key).into())
         })
         .collect();
-    if others.is_empty() {
+    if others.is_empty() && custodian.ingests_locally().is_ok() {
         return Ok(delivery);
     }
     // Refresh an offer that expired while the person was deciding. The

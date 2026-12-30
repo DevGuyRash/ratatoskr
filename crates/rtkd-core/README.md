@@ -382,9 +382,7 @@ rtkd remote-custodian init --state-dir /srv/custodian --url https://custodian.ex
 
 ### Put a secret into it
 
-To choose among devices, use the device ID from `rtk device list PRINCIPAL`. Add `"recipient_devices": {"principal:…": "device:…"}` to the metadata, with the same principal ID as in `recipients`. The daemon refuses the request if that device lacks a verified custodian in the space. Without a choice it selects the strongest eligible custodian, then the newest. Check the device ID and custodian key on the confirming device.
-
-You never type the value on the daemon's machine. You put it there from **another computer of yours**, sealed to the remote custodian ([link a second computer](../../docs/operations.md#a-second-computer-for-the-same-person) first). That computer runs a daemon with its own custodian and is in the same space. It can be the custodian's machine, with a state directory of its own for the daemon. For an Ed25519 key that signs JWTs, write this to `key.json`:
+Keep the value off the daemon's machine. You can enter it on the custodian's machine or send it sealed from another device. For an Ed25519 key that signs JWTs, write this to `key.json`:
 
 ```json
 {
@@ -409,6 +407,37 @@ You never type the value on the daemon's machine. You put it there from **anothe
   }
 }
 ```
+
+Replace the space, principal and expiry with yours. The expiry is in milliseconds since the Unix epoch. The key is a 32-byte seed.
+
+#### Local entry at the remote custodian
+
+First run `rtkd remote-custodian trust --state-dir DIR --connection connection.toml --fingerprint FINGERPRINT` on the custodian’s machine with the independently checked fingerprint and restart the service. Without those pins the custodian cannot verify the confirming device and refuses preparation with `capability-absent`.
+
+Set `origin` to `import` in that example. Name only the creating principal as recipient. On the daemon's machine run the first command below with metadata alone. An agent can instead call `secret.put` with `{"source":"custodian","metadata":…}`. The agent needs `secret:create`. A completed reply gives `entry`, `proposal` and `expires`. No value has been supplied yet.
+
+```sh
+rtk --json secret put --at-custodian --metadata @key.json
+```
+
+Carry the entry ID to the custodian's machine. There, as the account running `rtkd remote-custodian serve`, check the space, principal, destinations, uses and expiry before giving it a value. Anyone controlling the admitted daemon can propose a policy. Compare the proposal ID and the custodian key with the ones you intend to approve. Stop if they differ.
+
+```sh
+rtk --state-dir /srv/custodian secret put --entry ENTRY --preview
+rtk --state-dir /srv/custodian secret put --entry ENTRY --value-file seed.bin
+```
+
+The custodian accepts 1 byte through 1 MiB per value, up to 32 waiting plans and 8 simultaneous entry connections. A connection lasts at most three minutes. The command disconnects while you type, then reconnects and compares the entire plan before uploading. A changed plan stops the upload. The original deadline still applies.
+
+For other values you can omit `--value-file` to type one line with echo off on Unix or pipe exactly `value_len` bytes through standard input. Never give a value as an argument. Keep agents out of this account. The command lists what could see the value before sealing. It reports `imported, pending-activation` and the proposal ID, with an `Expires by` line in UTC. Return to the daemon's machine and run `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'`. Give the result to `rtkd device confirm --state-dir DIR` on your separate confirming device. Check the policy again there, then give its answer to `rtk confirm --args @FILE` at the daemon. Finish within 15 minutes of preparation or by the policy expiry if sooner.
+
+A custodian on the daemon's machine answers `capability-absent` to this request. For `unsupported-for-recipient` check SC-1 in `rtk daemon status`. A wrong, spent or expired entry ID gives `not-found`. Restarting the custodian forgets unused entries. Ask for a new one if needed. A short or long file gives `malformed` and you can correct it and retry the same entry. If the upload answer was lost, try the confirmation before preparing a replacement.
+
+#### From another computer of yours
+
+To choose among devices, use the device ID from `rtk device list PRINCIPAL`. Add `"recipient_devices": {"principal:…": "device:…"}` to the metadata, with the same principal ID as in `recipients`. The daemon refuses the request if that device lacks a verified custodian in the space. Without a choice it selects the strongest eligible custodian, then the newest. Check the device ID and custodian key on the confirming device.
+
+Keep `origin` as `import-from-device`. [Link a second computer](../../docs/operations.md#a-second-computer-for-the-same-person) that runs a daemon with its own custodian and belongs to the same space. On that computer run both commands.
 
 ```sh
 rtk --json secret put --metadata @key.json --value-file seed.bin

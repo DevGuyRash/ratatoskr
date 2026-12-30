@@ -1025,7 +1025,7 @@ catalogue! {
     StateWriters: "state.writers", 1, SpaceRequest => std::collections::BTreeMap<String, RegisterWriters>, Read, false, "Read which registers only some members may write, and who.";
     StateHistory: "state.history", 3, StateReadRequest => Page<StateValue>, Read, false, "Read retained register history.";
     StateWatch: "state.watch", 3, StateReadRequest => StateValue, Read, true, "Stream register updates over SSE.";
-    SecretPut: "secret.put", 10, SecretPutRequest => SecretPutResult, Secret, false, "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.";
+    SecretPut: "secret.put", 10, SecretPutRequest => SecretPutResult, Secret, false, "Prepare an import or have the custodian generate a secret. Use source custodian for local entry on the remote machine. Never send a value here.";
     SecretList: "secret.list", 4, PageRequest => Page<SecretView>, Read, false, "List canonical non-secret handles.";
     SecretGet: "secret.get", 4, SecretRequest => SecretView, Read, false, "Inspect a handle and its allowed uses, never its value.";
     SecretUse: "secret.use", 4, SecretUseRequest => SecretUseResult, Secret, false, "Use a handle through an authorized bound or contained adapter.";

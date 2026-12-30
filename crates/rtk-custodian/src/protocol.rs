@@ -43,6 +43,16 @@ pub enum ValueSource {
     File,
 }
 
+/// The exact policy and byte count shown before local entry (§7.11).
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryPreview {
+    pub space: rtk_types::SpaceId,
+    pub display_name: String,
+    pub expires: Timestamp,
+    pub policy: UsePolicy,
+    pub value_len: u64,
+}
+
 /// The local creator's authenticated context on the ingest socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreatorContext {
@@ -636,6 +646,22 @@ pub enum GateCall {
         generation: rtk_types::Generation,
         creator: rtk_types::PrincipalId,
     },
+    /// The authenticated daemon reserves local entry at its remote custodian (§7.11).
+    /// Only the custodian's own ingest listener accepts the value.
+    PlanEntry {
+        creator: CreatorContext,
+        request: IngestRequest,
+        expires: Timestamp,
+    },
+    /// The separate confirmation of that import, after local entry.
+    ActivateEntry {
+        creator: CreatorContext,
+        handle: SecretHandleId,
+        confirmation: Signed<CeremonyConfirmation>,
+        device_key: VerifyingKey,
+        grants: Vec<Signed<ControllerGrant>>,
+        evidence: crate::ingest::Delivery,
+    },
     /// §7.11 Only a locally approved recovery key, and never a partitioned slice.
     BackupCustody {
         recovery: X25519Public,
@@ -871,6 +897,10 @@ impl GateCall {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum GateAnswer {
     Recovery(rtk_secrets::registry::RecoveryDisclosure, Vec<String>),
+    /// A single-use reference to the policy awaiting local entry.
+    Entry(rtk_types::RequestId),
+    /// Only the sealed payload and public metadata can return from activation.
+    Activated(Box<IngestAnswer>),
     CustodyBackup(Box<(rtk_proto::CustodyBackup, crate::backup::BackupCoverage)>),
     NextCustodianKey(X25519Public),
     /// The next authority page to carry, including for an empty feed.

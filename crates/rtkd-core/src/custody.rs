@@ -825,7 +825,7 @@ impl CustodianPeer {
             #[cfg(feature = "remote-custodian")]
             Self::Remote(_) => Err(Error::refused(
                 Outcome::CapabilityAbsent,
-                "a remote custodian takes gate calls only; its ingest and cells stay on its own host",
+                "a remote custodian takes no value here. For import use secret put --at-custodian and enter the value on its machine",
             )),
         }
     }
@@ -939,6 +939,24 @@ impl CustodianPeer {
         grants: Vec<rtk_proto::Signed<rtk_secrets::policy::ControllerGrant>>,
         evidence: rtk_custodian::ingest::Delivery,
     ) -> Result<rtk_custodian::protocol::IngestAnswer> {
+        #[cfg(feature = "remote-custodian")]
+        if matches!(self, Self::Remote(_)) {
+            return match self
+                .gate(GateCall::ActivateEntry {
+                    creator,
+                    handle,
+                    confirmation,
+                    device_key,
+                    grants,
+                    evidence,
+                })
+                .await?
+            {
+                GateAnswer::Activated(answer) => Ok(*answer),
+                GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "remote activation")),
+                _ => Err(Error::malformed("remote activation reply")),
+            };
+        }
         match decode(
             &self
                 .command(encode(&Command::Activate {
@@ -1474,6 +1492,27 @@ impl CustodianPeer {
 }
 /// The §17.5 row a custodian on another machine constructs, as `rtk_labels::platform` names it.
 pub use rtk_custodian::REMOTE;
+
+/// The separate creator channel, only on the machine running remote-custodian serve.
+fn entry_socket(state: &Path) -> Result<PathBuf> {
+    let socket = state.join("remote-custodian/entry.sock");
+    #[cfg(unix)]
+    std::os::unix::net::SocketAddr::from_pathname(&socket).map_err(|_| {
+        Error::malformed(
+            "the entry socket path is too long. Choose a shorter --state-dir for the custodian",
+        )
+    })?;
+    Ok(socket)
+}
+
+/// Open the local entry channel as the OS user running the remote custodian.
+/// Neither the credential nor the socket name comes from the daemon.
+pub async fn connect_entry(state: &Path) -> Result<rtk_ipc::AuthenticatedStream> {
+    let socket = entry_socket(state)?;
+    let seed = crate::user_service::read_token(&socket.with_extension("token"))?;
+    let (_, token) = token_from_entropy(seed)?;
+    Ok(rtk_ipc::connect_local(socket, &token).await?)
+}
 
 /// A custodian that a stronger class than SC-3 is claimed for. The class is in force only once
 /// this device's principal publishes the custodian's statement in KT (§25 F2), so each identity

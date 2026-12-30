@@ -33519,7 +33519,8 @@
         "enum": [
           "stdin",
           "terminal",
-          "file"
+          "file",
+          "custodian"
         ],
         "type": "string"
       },
@@ -33935,6 +33936,30 @@
           {
             "$ref": "#/components/schemas/SecretCreated",
             "description": "A generated secret, sealed in custody and published to its space."
+          },
+          {
+            "description": "Waiting for local entry at the remote custodian. No value has been received.",
+            "properties": {
+              "entry": {
+                "$ref": "#/components/schemas/RequestId"
+              },
+              "expires": {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              "next": {
+                "type": "string"
+              },
+              "proposal": {
+                "$ref": "#/components/schemas/ProposalId"
+              }
+            },
+            "required": [
+              "entry",
+              "proposal",
+              "expires",
+              "next"
+            ],
+            "type": "object"
           }
         ],
         "description": "What `secret.put` produced: the custodian handoff for a value the CLI streams, or a secret\nthe custodian already created (§7.11 \"generate\", when its policy needs no ceremony)."
@@ -73544,7 +73569,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.",
+        "summary": "Prepare an import or have the custodian generate a secret. Use source custodian for local entry on the remote machine. Never send a value here.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.secret.put/10",
         "x-rtk-outcome-families": [

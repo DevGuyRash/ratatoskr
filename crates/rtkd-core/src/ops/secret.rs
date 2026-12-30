@@ -1,5 +1,6 @@
 use super::*;
 use crate::secret_state::Activation;
+use rtk_api::dto::SecretInputSource;
 use rtk_crypto::OsRng;
 use rtk_custodian::protocol::{CreatorContext, ValueSource};
 use rtk_proto::{CustodianRecipient, IngestOrigin, IngestRequest};
@@ -624,6 +625,41 @@ async fn stage_restore(
     custodian_request(connection, "/v1/restores", body).await
 }
 
+/// Shared by preflight and the creator. No value, grant or plan is consumed.
+pub(super) fn check_entry(
+    context: &DispatchContext,
+    input: &rtk_api::dto::SecretPutRequest,
+    principal: rtk_types::PrincipalId,
+) -> Result<()> {
+    let peer = peer(context)?;
+    if peer.ingests_locally().is_ok() {
+        return Err(Error::absent(
+            "local entry on another machine needs a configured remote custodian",
+        ));
+    }
+    if input.metadata.origin != IngestOrigin::Import
+        || input.metadata.recipients != [principal]
+        || input.generate.is_some()
+        || input.exchange.is_some()
+    {
+        return Err(Error::denied(
+            "for entry at the remote custodian use import and name only your own principal",
+        ));
+    }
+    if !(1..=rtk_custodian::serve::MAX_VALUE_BYTES).contains(&input.metadata.value_len) {
+        return Err(Error::malformed(
+            "supply value_len in bytes, from 1 byte through 1 MiB",
+        ));
+    }
+    #[cfg(feature = "remote-custodian")]
+    if let Some(reason) = peer.withheld() {
+        return Err(Error::refused(Outcome::UnsupportedForRecipient, reason));
+    }
+    peer.checks_named_keys().map_err(|_| Error::absent(
+        "run rtkd remote-custodian trust on the custodian's machine and restart it before preparing an entry",
+    ))
+}
+
 async fn prepare_put(
     input: rtk_api::dto::SecretPutRequest,
     endpoint: Arc<crate::endpoint::EndpointRuntime>,
@@ -653,6 +689,10 @@ async fn prepare_put(
     // Who else receives it: their custodians come from KT, never from the caller. An import for
     // others alone, or for this principal's other device, is one "from another device": this
     // custodian passes the value on and keeps no use of it.
+    let remote_entry = input.source == SecretInputSource::Custodian;
+    if remote_entry {
+        check_entry(&context, &input, principal)?;
+    }
     let mut metadata = input.metadata;
     let mut named = metadata.recipients.clone();
     named.sort_unstable();
@@ -841,11 +881,7 @@ async fn prepare_put(
     }
     let (record, request) = plan_record(
         &metadata,
-        match input.source {
-            rtk_api::dto::SecretInputSource::Stdin => ValueSource::Stdin,
-            rtk_api::dto::SecretInputSource::Terminal => ValueSource::Terminal,
-            rtk_api::dto::SecretInputSource::File => ValueSource::File,
-        },
+        input.source,
         created.as_ref(),
         &slot,
         current.as_ref(),
@@ -854,7 +890,7 @@ async fn prepare_put(
             local,
             carry,
         },
-        rtk_types::DurationMs::from_mins(15),
+        rtk_custodian::serve::IMPORT_PROPOSAL_LIFETIME,
         &endpoint,
         &context,
     )
@@ -869,10 +905,48 @@ async fn prepare_put(
         Some(write) => write,
         None => crate::secret_state::lock(policy.handle).await,
     };
+    // Reserve before saving. A refused entry must not leave an activation or
+    // block the next rotation. A lost reply leaves only a short-lived empty plan.
+    let entry = if remote_entry {
+        use rtk_custodian::protocol::{GateAnswer, GateCall};
+        match custodian
+            .gate(GateCall::PlanEntry {
+                creator: creator.clone(),
+                request: request.clone(),
+                expires: proposal.expiry,
+            })
+            .await?
+        {
+            GateAnswer::Entry(id) => Some(id),
+            GateAnswer::Refused(outcome) => {
+                return Err(Error::refused(
+                    outcome,
+                    "the remote custodian refused this entry plan",
+                ));
+            }
+            _ => return Err(Error::malformed("remote entry plan")),
+        }
+    } else {
+        None
+    };
     // A rotation waits beside the active generation, which stays usable until it activates.
     match input.rotates {
         None => crate::secret_state::save(&context.state_dir, &record)?,
         Some(_) => crate::secret_state::save_rotation(&context.state_dir, &record)?,
+    }
+    if let Some(entry) = entry {
+        return crate::api::completed(
+            OperationId::SecretPut,
+            rtk_api::dto::SecretPutResult::Remote {
+                entry,
+                proposal: proposal.id,
+                expires: proposal.expiry,
+                next: format!(
+                    "On the custodian's machine run rtk --state-dir DIR secret put --entry {entry}. Then confirm proposal {} on a separate device.",
+                    proposal.id
+                ),
+            },
+        );
     }
     if let Some(creation::Creation::Generate(spec)) = &created {
         // Nothing is uploaded. A generated value's creation needs a ceremony only for the
@@ -1025,7 +1099,7 @@ const OWN: Recipients = Recipients {
 #[allow(clippy::too_many_arguments)]
 async fn plan_record(
     metadata: &rtk_api::dto::SecretMetadataInput,
-    source: ValueSource,
+    source: SecretInputSource,
     created: Option<&creation::Creation>,
     slot: &Slot,
     current: Option<&crate::secret_state::Record>,
@@ -1047,8 +1121,11 @@ async fn plan_record(
         .custodian
         .as_ref()
         .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
-    // A value is created or ingested only by a custodian on this host (§17.5).
-    custodian.ingests_locally()?;
+    // Only a metadata reservation may cross machines. Drop boxes and all
+    // other creation paths still require a custodian on this host.
+    if source != SecretInputSource::Custodian {
+        custodian.ingests_locally()?;
+    }
     let info = custodian.describe().await?;
     let agent = endpoint
         .endpoint()
@@ -1287,7 +1364,12 @@ async fn plan_record(
     let creator = CreatorContext {
         principal,
         root,
-        source,
+        // The remote listener sets the actual source on its own machine.
+        source: match source {
+            SecretInputSource::Stdin | SecretInputSource::Custodian => ValueSource::Stdin,
+            SecretInputSource::File => ValueSource::File,
+            SecretInputSource::Terminal => ValueSource::Terminal,
+        },
         unconfined_same_user_agent: context.classes.enforcement != rtk_types::EnforcementClass::X2,
     };
     // An import's proposal decides the bare policy; any other path's, the creation too.
@@ -1326,11 +1408,7 @@ async fn plan_record(
         .map_err(domain)?,
     };
     let proposal = rtk_proto::Proposal {
-        id: rtk_types::ProposalId::from_bytes(
-            policy.digest().map_err(domain)?[..16]
-                .try_into()
-                .map_err(|_| Error::malformed("activation proposal"))?,
-        ),
+        id: rtk_custodian::ingest::proposal_id(&policy).map_err(domain)?,
         class: rtk_proto::CeremonyClass::SecretActivation,
         principal,
         decision,
@@ -1390,7 +1468,7 @@ pub(crate) async fn plan_deposit(
     crate::secret_state::require_not_ended(&context.state_dir, handle)?;
     let (mut record, mut request) = plan_record(
         metadata,
-        ValueSource::Stdin,
+        SecretInputSource::Stdin,
         None,
         &slot,
         None,
@@ -1481,7 +1559,7 @@ pub(crate) async fn check_intake(
     let slot = Slot::new(principal, random())?;
     plan_record(
         metadata,
-        ValueSource::Stdin,
+        SecretInputSource::Stdin,
         None,
         &slot,
         None,

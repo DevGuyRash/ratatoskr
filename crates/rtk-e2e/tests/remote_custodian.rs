@@ -252,6 +252,300 @@ async fn journey(driver: &str) {
     }
 }
 
+/// PRD §7.11. The machine marks and separate operators are simulated. The daemon, both CLI invocations,
+/// TLS gate, local ingest, separate confirmation and signing adapter all run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_entry_at_the_remote_custodian() {
+    let unrelated = Canary::generate(&mut rand_core::OsRng);
+    let mut desk = secret::Fixture::of_person(common::Backend::Sqlite, &unrelated).await;
+    let rtkd = desk.binary.clone();
+    let cli = support::binary("rtk-cli", "rtk").await;
+    let mut metadata = documented_key();
+    metadata["origin"] = "import".into();
+    metadata["space"] = json!(desk.up.solo.space);
+    metadata["recipients"] = json!([desk.up.principal]);
+    metadata["policy"]["expiry"] = json!(
+        rtk_env::Clock::now(&rtk_env::SystemClock)
+            .saturating_add(rtk_types::DurationMs::from_days(1))
+    );
+    let plan = async |daemon: &Daemon| {
+        rtk(
+            daemon,
+            &[
+                "secret",
+                "put",
+                "--at-custodian",
+                "--metadata",
+                &metadata.to_string(),
+            ],
+        )
+        .await
+    };
+    let local = plan(&desk.daemon).await;
+    assert_eq!(local["outcome"], "capability-absent", "{local}");
+
+    drop(desk.daemon.process.take());
+    let state = desk.daemon.state.path();
+    let directory = rtk_testkit::private_tempdir().unwrap();
+    let (home, port, answer, owner) =
+        tokio::task::block_in_place(|| remote::placed(&rtkd, directory.path(), state));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = home.clone();
+    let serving = tokio::spawn(async move {
+        rtkd_core::custody::remote_host::serve_fixture(&server, async {
+            let _ = stopped.await;
+        })
+        .await
+    });
+    eventually("the custodian listener", async || {
+        if tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_ok()
+        {
+            Ok(())
+        } else {
+            Err(json!({"server_stopped": serving.is_finished()}))
+        }
+    })
+    .await;
+    let connected = tokio::task::block_in_place(|| {
+        remote::step(
+            &rtkd,
+            &[
+                "connect",
+                "--owner",
+                &owner,
+                "--code",
+                answer["code"].as_str().unwrap(),
+            ],
+            state,
+            answer["handover"].as_str(),
+        )
+    });
+    assert_eq!(connected["reached"], true, "{connected}");
+    desk.restart(None).await;
+    reports(&desk.daemon, CustodianClass::Sc1).await;
+    // An agent talks to the same metadata-only operation. No sending to a
+    // different device or supplying a value as a JSON field.
+    let mut request = json!({"source":"custodian", "metadata":metadata});
+    request["metadata"]["origin"] = "import-from-device".into();
+    let refused = desk
+        .daemon
+        .call::<ops::SecretPut>(&serde_json::from_value(request.clone()).unwrap())
+        .await;
+    assert!(matches!(
+        refused.reply,
+        Reply::Reported {
+            outcome: rtk_types::Outcome::PolicyDenied,
+            ..
+        }
+    ));
+    request["metadata"]["origin"] = "import".into();
+    request["value"] = Value::Null;
+    assert!(serde_json::from_value::<SecretPutRequest>(request).is_err());
+    let prepared = plan(&desk.daemon).await;
+    assert_eq!(prepared["status"], "completed", "{prepared}");
+    let result = &prepared["result"];
+    assert!(result.get("custodian_socket").is_none());
+    let proposal = serde_json::from_value(result["proposal"].clone()).unwrap();
+    let view = completed(
+        desk.daemon
+            .call::<ops::ProposalGet>(&ProposalRequest { proposal })
+            .await,
+    );
+    let proposal = view.proposal.decode().unwrap();
+    let (policy, _) = rtkd_core::ops::secret::activation_decision(&proposal.decision).unwrap();
+    let handle = policy.handle;
+
+    let mut random = [0; 16];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
+    let seed = zeroize::Zeroizing::new(data_encoding::HEXLOWER.encode(&random).into_bytes());
+    let key = ed25519_dalek::SigningKey::from_bytes(seed.as_slice().try_into().unwrap());
+    let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
+    let file = home.join("seed");
+    let enter = |id: &str| {
+        let answer = std::process::Command::new(&cli)
+            .env_clear()
+            .args(["--json", "--state-dir"])
+            .arg(&home)
+            .args(["secret", "put", "--entry", id, "--value-file"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        for bytes in [&answer.stdout, &answer.stderr] {
+            assert!(
+                !bytes
+                    .windows(seed.len())
+                    .any(|chunk| chunk == seed.as_slice())
+            );
+        }
+        let reply: Value = serde_json::from_slice(&answer.stdout).unwrap();
+        reply["reply"].clone()
+    };
+    let other = rtk_types::RequestId::from_bytes([0; 16]).to_string();
+    assert_eq!(enter(&other)["outcome"], "not-found");
+    let entry = result["entry"].as_str().unwrap();
+    let too_long = std::process::Command::new(&cli)
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(home.join("a".repeat(110)))
+        .args(["secret", "put", "--entry", entry, "--preview"])
+        .output()
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&too_long.stdout).unwrap();
+    assert_eq!(refused["reply"]["outcome"], "malformed", "{refused}");
+    assert!(
+        refused["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("shorter --state-dir")
+    );
+    let preview = std::process::Command::new(&cli)
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(&home)
+        .args(["secret", "put", "--entry", entry, "--preview"])
+        .output()
+        .unwrap();
+    let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview["proposal"], result["proposal"], "{preview}");
+    assert_eq!(preview["import"]["policy"], json!(policy));
+    assert_eq!(preview["import"]["value_len"], seed.len());
+    std::fs::write(&file, &seed[..seed.len() - 1]).unwrap();
+    assert_eq!(enter(entry)["outcome"], "malformed");
+    std::fs::write(&file, &*seed).unwrap();
+    check_reconnected_upload(&cli, &file, entry, &preview["import"]).await;
+    let pending = enter(entry);
+    assert_eq!(
+        pending["outcome"], "imported, pending-activation",
+        "{pending}"
+    );
+    let reason = pending["reason"].as_str().unwrap();
+    let expires: rtk_types::Timestamp = serde_json::from_value(result["expires"].clone()).unwrap();
+    assert!(reason.contains("backup"));
+    assert!(reason.contains(&format!("\nExpires by {}", expires.rfc3339())));
+    assert!(!reason.contains("generate") && !reason.contains("exchange"));
+    assert_eq!(pending["proposal_id"], result["proposal"]);
+    assert_eq!(enter(entry)["outcome"], "not-found");
+    let space = desk.up.solo.space;
+    assert_ne!(
+        signs(&desk.daemon, space, handle).await["status"],
+        "completed"
+    );
+    let confirmation = desk.confirm(&proposal).await;
+    completed(desk.daemon.call::<ops::Confirm>(&confirmation).await);
+    let used = signs(&desk.daemon, space, handle).await;
+    assert_eq!(used["status"], "completed", "{used}");
+    let (body, signature) = used["result"]["output"]["token"]
+        .as_str()
+        .unwrap()
+        .rsplit_once('.')
+        .unwrap();
+    let signature = data_encoding::BASE64URL_NOPAD
+        .decode(signature.as_bytes())
+        .unwrap();
+    key.verifying_key()
+        .verify_strict(
+            body.as_bytes(),
+            &ed25519_dalek::Signature::from_slice(&signature).unwrap(),
+        )
+        .unwrap();
+    secret::scan_endpoint(&scanner, desk.daemon.process.as_ref().unwrap().child.id());
+    desk.stop().await;
+    assert!(
+        scanner
+            .scan_dir(desk.daemon.state.path())
+            .unwrap()
+            .is_empty()
+    );
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+}
+
+/// Exercise the CLI against a local IPC peer that changes the policy between
+/// previews, then one that keeps it but refuses the value on entropy grounds.
+async fn check_reconnected_upload(
+    cli: &std::path::Path,
+    file: &std::path::Path,
+    entry: &str,
+    preview: &Value,
+) {
+    use rtk_custodian::protocol::{EntryPreview, IngestAnswer};
+    use std::io::Write;
+
+    let home = rtk_testkit::private_tempdir().unwrap();
+    let socket = home.path().join("remote-custodian/entry.sock");
+    let mut seed = zeroize::Zeroizing::new([0; 32]);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
+    let (tokens, _) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
+    let listener = rtk_ipc::IpcListener::bind(
+        &socket,
+        rtk_ipc::PeerAuthorization::for_current_user(tokens),
+    )
+    .await
+    .unwrap();
+    rtk_crypto::private_fs::create(socket.with_extension("token"))
+        .unwrap()
+        .write_all(&*seed)
+        .unwrap();
+
+    for changed in [true, false] {
+        let mut plan: EntryPreview = serde_json::from_value(preview.clone()).unwrap();
+        let peer = async {
+            for second in [false, true] {
+                let mut stream = listener
+                    .accept()
+                    .await
+                    .unwrap()
+                    .authenticate()
+                    .await
+                    .unwrap();
+                stream.recv().await.unwrap();
+                if second && changed {
+                    plan.policy.expires = plan.expires;
+                }
+                stream
+                    .send(&rtk_codec::to_vec(&plan).unwrap())
+                    .await
+                    .unwrap();
+                let bytes = stream.recv_secret(plan.value_len as usize).await;
+                if !second || changed {
+                    assert!(bytes.is_err(), "no value before checking the second policy");
+                } else {
+                    assert_eq!(bytes.unwrap().len() as u64, plan.value_len);
+                    let refusal = IngestAnswer::Refused(rtk_types::Outcome::BoundViolated {
+                        parameter: rtk_types::Param::QL,
+                    });
+                    stream
+                        .send(&rtk_codec::to_vec(&refusal).unwrap())
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let mut command = tokio::process::Command::new(cli);
+        command
+            .env_clear()
+            .kill_on_drop(true)
+            .args(["--json", "--state-dir"])
+            .arg(home.path())
+            .args(["secret", "put", "--entry", entry, "--value-file"])
+            .arg(file);
+        let ((), output) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(peer, command.output())
+        })
+        .await
+        .unwrap();
+        let reply: Value = serde_json::from_slice(&output.unwrap().stdout).unwrap();
+        let reason = reply["reply"]["reason"].as_str().unwrap();
+        assert!(reason.contains(if changed {
+            "plan changed"
+        } else {
+            "stronger value"
+        }));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn custody_outage_retries_remote_files_without_local_fallback() {
     let rtkd = support::binary("rtkd", "rtkd").await;

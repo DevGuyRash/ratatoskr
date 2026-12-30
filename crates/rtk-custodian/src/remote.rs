@@ -8,6 +8,10 @@
 //! independent custody. The shipped service checks a signed physical control declaration before
 //! claiming SC-1 and the client checks its pinned declaration against the live installation.
 //! Each class-dependent call also needs the exact statement published in KT (§25 F2).
+mod entry;
+pub(crate) use entry::Entries;
+pub use entry::serve_entries;
+
 use crate::protocol::{CustodianIdentity, GateAnswer, GateCall, MAX_CALL_BYTES};
 use crate::{Custodian, Error, NetworkConfig, Result};
 use rtk_env::Clock;
@@ -404,5 +408,5 @@ async fn authorized(
         };
         return result.unwrap_or_else(|e| GateAnswer::Refused(e.outcome));
     }
-    crate::serve::answer_gate(custodian, call).await
+    entry::answer(custodian, call).await
 }

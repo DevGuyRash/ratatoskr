@@ -18489,7 +18489,8 @@
           "enum": [
             "stdin",
             "terminal",
-            "file"
+            "file",
+            "custodian"
           ],
           "type": "string"
         },
@@ -26366,7 +26367,7 @@
   },
   {
     "name": "secret_put",
-    "description": "Prepare metadata-only ingestion and stream the value directly to the custodian, or have the custodian generate it.",
+    "description": "Prepare an import or have the custodian generate a secret. Use source custodian for local entry on the remote machine. Never send a value here.",
     "inputSchema": {
       "$defs": {
         "BoundUseInput": {
@@ -26879,7 +26880,8 @@
           "enum": [
             "stdin",
             "terminal",
-            "file"
+            "file",
+            "custodian"
           ],
           "type": "string"
         },

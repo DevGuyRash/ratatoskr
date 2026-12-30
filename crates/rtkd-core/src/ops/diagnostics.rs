@@ -2812,6 +2812,9 @@ async fn preflight_other(
             )
         }
         PreflightAction::Secret(secret) => {
+            if secret.source == SecretInputSource::Custodian {
+                super::secret::check_entry(context, secret, runtime.principal())?;
+            }
             let metadata = &secret.metadata;
             // What `secret.put` refuses a bridge.
             let unbound = crate::secret_state::require_bound(runtime.enrolls_as(), false)
