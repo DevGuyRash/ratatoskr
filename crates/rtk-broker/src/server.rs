@@ -1571,6 +1571,16 @@ where
             Err(error) => return enrollment_failure(error),
         },
     };
+    if let Some(status) = reply.status
+        && let Err(error) = crate::authority::principal_status(
+            shared,
+            &server.sessions,
+            crate::wire::PrincipalStatusSubmit { status },
+        )
+        .await
+    {
+        return enrollment_failure(error);
+    }
     if let Some(listing) = reply.admission {
         match crate::kt::list(shared, listing).await {
             Ok(()) => {}
