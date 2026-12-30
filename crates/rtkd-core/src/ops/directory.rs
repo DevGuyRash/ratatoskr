@@ -250,7 +250,7 @@ fn card_edit(card: rtk_api::dto::CardEdit) -> Result<rtk_sdk::CardEdit> {
 }
 
 /// Refuse a caller that is an agent of this daemon: the card says what its controller declares.
-async fn require_controller(context: &DispatchContext) -> Result<()> {
+pub(super) async fn require_controller(context: &DispatchContext) -> Result<()> {
     match context.caller {
         Some(caller)
             if context.agents.is_managed().await
@@ -258,7 +258,7 @@ async fn require_controller(context: &DispatchContext) -> Result<()> {
         {
             Err(Error::refused(
                 Outcome::PolicyDenied,
-                "a controller lists its principal",
+                "the principal’s controller is required",
             ))
         }
         _ => Ok(()),
@@ -267,7 +267,7 @@ async fn require_controller(context: &DispatchContext) -> Result<()> {
 
 /// The endpoint of `principal` and its state directory: the caller's own, or for the daemon's
 /// owner an agent this daemon runs.
-async fn subject(
+pub(super) async fn subject(
     context: &DispatchContext,
     principal: Option<rtk_types::PrincipalId>,
 ) -> Result<(Arc<EndpointRuntime>, std::path::PathBuf)> {
@@ -280,5 +280,5 @@ async fn subject(
         .agents
         .runtime_of(principal)
         .await
-        .ok_or_else(|| Error::refused(Outcome::NotFound, "listing principal"))
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "managed principal"))
 }

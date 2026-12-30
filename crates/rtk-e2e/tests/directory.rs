@@ -262,6 +262,20 @@ async fn an_agent_reads_its_listing_and_only_the_daemons_owner_changes_it() {
         .await
         .unwrap();
     assert_eq!(completed(up).principal, agent.principal);
+    let request = HandleRenameRequest {
+        principal: agent.principal,
+        from: "old@example.org".into(),
+        to: "new@example.org".into(),
+        approval: None,
+        forward_until: None,
+    };
+    let refused = client
+        .call::<ops::HandleApprove>(&request, support::WAIT)
+        .await
+        .unwrap();
+    assert_eq!(refused.reply.outcome(), Some(&Outcome::PolicyDenied));
+    let signed = completed(daemon.call::<ops::HandleApprove>(&request).await);
+    assert!(signed.approval.is_some());
     let named = ListingEditRequest {
         principal: Some(agent.principal),
         ..Default::default()

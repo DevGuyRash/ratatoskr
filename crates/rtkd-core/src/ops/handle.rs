@@ -32,6 +32,11 @@ pub(super) async fn dispatch(
     context: Arc<DispatchContext>,
 ) -> Result<Value> {
     let runtime = context.endpoint()?;
+    if operation != OperationId::HandleResolve
+        && !matches!(&request, Request::HandleSuccessor(input) if input.action == rtk_api::dto::SuccessorAction::Verify)
+    {
+        super::directory::require_controller(&context).await?;
+    }
     match (operation, request) {
         (OperationId::HandleResolve, Request::HandleResolve(input)) => {
             let canonical = rtk_identity::normalize_handle(&input.handle)
@@ -48,7 +53,22 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::HandleSuccessor, Request::HandleSuccessor(input)) => {
-            successor(operation, &runtime, input).await
+            let signer = if input.action == rtk_api::dto::SuccessorAction::Sign
+                && ![input.from_principal, input.to_principal].contains(&runtime.principal())
+            {
+                let requested = match &input.proof {
+                    Some(proof) if !proof.decode().map_err(domain)?.from_signatures.is_empty() => {
+                        input.to_principal
+                    }
+                    _ => input.from_principal,
+                };
+                super::directory::subject(&context, Some(requested))
+                    .await?
+                    .0
+            } else {
+                runtime
+            };
+            successor(operation, &signer, input).await
         }
         (OperationId::HandleReserve, Request::HandleReserve(input)) => {
             crate::identity::org_authority(&runtime)
@@ -71,9 +91,11 @@ pub(super) async fn dispatch(
                 .map_err(domain)?
                 .as_str();
             let handle = if local(&handle) {
+                let (runtime, state) =
+                    super::directory::subject(&context, Some(input.principal)).await?;
                 crate::identity_authority::handle(
                     &runtime,
-                    &context.state_dir,
+                    &state,
                     input.principal,
                     rtk_authority::HandleAction::Issue {
                         principal: input.principal,
@@ -117,7 +139,9 @@ pub(super) async fn dispatch(
             input.from = old.as_str();
             input.to = new.as_str();
             if operation == OperationId::HandleApprove {
-                if input.principal != runtime.principal() || local(&input.from) {
+                let (runtime, _) =
+                    super::directory::subject(&context, Some(input.principal)).await?;
+                if local(&input.from) {
                     return Err(Error::denied("only the named domain member can approve"));
                 }
                 let set = runtime.endpoint().controller_set().await.map_err(domain)?;
@@ -134,9 +158,10 @@ pub(super) async fn dispatch(
             }
             let principal = input.principal;
             let handle = if local(&new.as_str()) {
+                let (runtime, state) = super::directory::subject(&context, Some(principal)).await?;
                 crate::identity_authority::handle(
                     &runtime,
-                    &context.state_dir,
+                    &state,
                     input.principal,
                     rtk_authority::HandleAction::Rename {
                         principal,
