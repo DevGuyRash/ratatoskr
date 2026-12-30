@@ -117,13 +117,6 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
     );
     let original = first.statement.clone();
     alice.endpoint.monitor_operator(first).await.unwrap();
-    let label = alice.endpoint.space_info(space).await.unwrap().label_text;
-    assert_eq!(
-        label
-            .matches("https://broker.example/v1/operator-statement")
-            .count(),
-        1
-    );
     let facts = alice
         .endpoint
         .space_inventories(space)
@@ -179,14 +172,6 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         "removing a declaration cannot remove the retained adverse label input"
     );
 
-    // A new proof of the old leaf under the new head is not a return to those terms.
-    let mut replay = changed.clone();
-    replay.statement = original.clone();
-    replay.inclusion.log_index = 0;
-    replay.inclusion.inclusion_proof = log.inclusion(0).unwrap();
-    replay.consistency.clear();
-    assert!(alice.endpoint.monitor_operator(replay).await.is_err());
-
     let dated = pki
         .now()
         .checked_sub(rtk_types::DurationMs::from_secs(30))
@@ -204,16 +189,28 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
         .unwrap();
     returned.consistency.clear();
     returned.inclusion.checkpoint = witnessed(&log, &common::release::log_key(), pki.now());
-    alice.endpoint.monitor_operator(returned).await.unwrap();
+    alice
+        .endpoint
+        .monitor_operator(returned.clone())
+        .await
+        .unwrap();
     let before = alice.endpoint.transparency_status().await.unwrap();
     assert_eq!(before.operator_changes.len(), 3);
+    // A new proof of the old leaf under the new head is not a return to those terms.
+    let mut replay = returned;
+    replay.statement = changed.statement.clone();
+    replay.inclusion.log_index = 1;
+    replay.inclusion.inclusion_proof = log.inclusion(1).unwrap();
+    replay.consistency.clear();
+    assert!(alice.endpoint.monitor_operator(replay).await.is_err());
+
     alice.endpoint.monitoring_unavailable().await.unwrap();
     alice.reopen(&pki).await;
     let after = alice.endpoint.transparency_status().await.unwrap();
     assert_eq!(after.operator_changes, before.operator_changes);
     let events = serde_json::to_value(after.operator_changes).unwrap();
-    for i in 0..3 {
-        assert_eq!(events[i]["log_index"], i);
+    for (i, event) in events.as_array().unwrap().iter().enumerate() {
+        assert_eq!(event["log_index"], i);
     }
     assert_eq!(events[0]["digest"], serde_json::json!(original_digest));
     assert_eq!(events[2]["digest"], events[0]["digest"]);
@@ -224,6 +221,13 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
     assert_eq!(events[2]["statement"]["jurisdiction"], "test jurisdiction");
     assert_eq!(events[2]["witnessed_by"], dated.as_millis() / 1000 * 1000);
     assert!(events[2]["observed_at"].as_u64().unwrap() > dated.as_millis());
+    let label = alice.endpoint.space_info(space).await.unwrap().label_text;
+    assert_eq!(
+        label
+            .matches("https://broker.example/v1/operator-statement")
+            .count(),
+        1
+    );
     let facts = alice
         .endpoint
         .space_inventories(space)

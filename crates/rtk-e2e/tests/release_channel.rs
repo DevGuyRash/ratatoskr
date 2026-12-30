@@ -1255,7 +1255,13 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
         &path("operator.rce"),
     ])
     .unwrap();
-    let publication: rtk_broker::OperatorRelease =
+    // Decode the handoff independently of the producing command.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Publication {
+        inclusion: rtk_broker::OperatorInclusion,
+        consistency: std::collections::BTreeMap<u64, Vec<u8>>,
+    }
+    let publication: Publication =
         rtk_codec::from_slice(&std::fs::read(path("operator.rce")).unwrap()).unwrap();
     let proof = publication.inclusion;
     let channel: ReleaseConfiguration =
