@@ -952,7 +952,8 @@ async fn offline_founder_keeps_serving_and_changes_authority() {
     let second = operator.public_bootstrap();
     assert_eq!(first.anchor.root, second.anchor.root);
     assert_ne!(first.identity.authority.key, second.identity.authority.key);
-    let _member = Member::enroll(&operator).await;
+    let mut member = Member::enroll(&operator).await;
+    drop(member.daemon.process.take());
     drop(operator.process.take());
     assert!(step(&rtkd, &renew, None, true, None).is_err());
     std::fs::rename(&away, &keys).unwrap();
@@ -966,5 +967,31 @@ async fn offline_founder_keeps_serving_and_changes_authority() {
     assert_eq!(
         first.identity.credential.statement.principal_id,
         third.identity.credential.statement.principal_id
+    );
+
+    member.daemon.restart().await;
+    let up = member.up().await;
+    assert_eq!(up["status"], "completed", "{up}");
+    drop(operator.process.take());
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(
+        third.identity.credential.statement.expiry,
+    ));
+    let runtime = rtkd_core::endpoint::EndpointRuntime::open_at(
+        &state,
+        &rtkd_core::endpoint::EnrollAs::Person,
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    let renewed = runtime.endpoint().identity().await.unwrap();
+    assert!(renewed.credential.statement.expiry > third.identity.credential.statement.expiry);
+    assert_eq!(renewed.authority, third.identity.authority);
+    clock.advance(rtk_types::DurationMs::from_days(329));
+    assert!(rtkd_core::renewal::renew_own(&runtime).await.unwrap());
+    assert!(
+        rtkd_core::renewal::overdue(&runtime)
+            .await
+            .iter()
+            .any(|notice| !notice.lapsed && notice.remedy.contains("rtkd org-root renew"))
     );
 }

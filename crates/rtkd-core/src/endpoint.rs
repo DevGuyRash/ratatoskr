@@ -612,8 +612,27 @@ impl EndpointRuntime {
         #[cfg(unix)]
         std::fs::create_dir_all(state_dir)?;
         let keystore = open_keystore(state_dir)?;
-        let replaced = crate::founded_root::FoundedRoot::settle(&keystore, state_dir)?.map(|r| r.0);
-        let root = signing_key(keystore.as_ref(), ROOT_KEY, KeyClass::OrgRoot)?;
+        let online = crate::founded_root::online(state_dir)?;
+        let (root, replaced) = if let Some(online) = &online {
+            let anchor = online.settle(state_dir, &keystore)?;
+            let mut pin = crate::org_root::anchor_pin(&anchor);
+            pin.rotations = crate::founded_root::rotations(state_dir)?;
+            (anchor.root, Some(pin))
+        } else {
+            let replaced =
+                crate::founded_root::FoundedRoot::settle(&keystore, state_dir)?.map(|r| r.0);
+            let root = match keystore.signing_key(ROOT_KEY).map_err(domain)? {
+                Some(root) => root,
+                None if state_dir.join("endpoint-bootstrap.rce").try_exists()? => {
+                    return Err(Error::refused(
+                        Outcome::TargetUnavailable,
+                        crate::founded_root::NEED_ROOT,
+                    ));
+                }
+                None => signing_key(keystore.as_ref(), ROOT_KEY, KeyClass::OrgRoot)?,
+            };
+            (root.verifying_key(), replaced)
+        };
         let authority = signing_key(
             keystore.as_ref(),
             AUTHORITY_KEY,
@@ -622,17 +641,6 @@ impl EndpointRuntime {
         let release = signing_key(keystore.as_ref(), RELEASE_KEY, KeyClass::ReleaseSigner)?;
         let org = load_org(&state_dir.join(ORG_FILE))?;
         let now = clock.now();
-        let authority_certificate = IdentityAuthorityKeyCertificate::sign(
-            org,
-            authority.verifying_key(),
-            Timestamp::from_millis(
-                now.as_millis()
-                    .saturating_sub(DurationMs::from_hours(1).as_millis()),
-            ),
-            now.saturating_add(rtk_identity::CREDENTIAL_LIFETIME),
-            &root,
-        )
-        .map_err(domain)?;
         let broker = state_dir.join("broker");
         let local_trust = TrustAnchors {
             kt: match &monitoring {
@@ -642,7 +650,7 @@ impl EndpointRuntime {
             },
             org_roots: vec![match &replaced {
                 Some(replaced) => replaced.anchor.org_root().map_err(domain)?,
-                None => OrgRoot::new(org, root.verifying_key()),
+                None => OrgRoot::new(org, root),
             }],
             broker: rtk_sdk::local_broker::key(&broker)
                 .map_err(|error| assembly(error, BROKER_KEYS))?,
@@ -737,8 +745,24 @@ impl EndpointRuntime {
         // waits to be enrolled there (a ticket, a link, a recovery) instead of enrolling itself.
         let own_org = remote
             .as_ref()
-            .is_none_or(|provision| provision.anchor.root == root.verifying_key());
+            .is_none_or(|provision| provision.anchor.root == root);
         if own_org && endpoint.identity().await.is_err() {
+            let root_key = keystore
+                .signing_key(ROOT_KEY)
+                .map_err(domain)?
+                .ok_or_else(|| Error::denied(crate::founded_root::NEED_ROOT))?;
+            let authority_certificate = IdentityAuthorityKeyCertificate::sign(
+                org,
+                authority.verifying_key(),
+                Timestamp::from_millis(
+                    now.as_millis()
+                        .saturating_sub(DurationMs::from_hours(1).as_millis()),
+                ),
+                now.saturating_add(rtk_identity::CREDENTIAL_LIFETIME),
+                &root_key,
+            )
+            .map_err(domain)?;
+
             let (principal, nonce) = crate::identity::new_principal(org)?;
             let (mut ticket, token) = EnrollmentTicket::issue_default(
                 TicketIssuer::Org(org),
@@ -806,7 +830,7 @@ impl EndpointRuntime {
         }
         let bootstrap_root = remote
             .as_ref()
-            .map_or(root.verifying_key(), |provision| provision.anchor.root);
+            .map_or(root, |provision| provision.anchor.root);
         let mut runtime = Self::from_endpoint(
             endpoint,
             release,
@@ -822,6 +846,15 @@ impl EndpointRuntime {
         runtime.replaced = replaced.map(Arc::new);
         // What cannot be renewed leaves the daemon able to open and say so.
         if let Err(error) = crate::renewal::renew_own(&runtime).await {
+            if online.is_some()
+                && runtime
+                    .endpoint
+                    .identity()
+                    .await
+                    .is_ok_and(|id| id.authority.key != authority.verifying_key())
+            {
+                return Err(error);
+            }
             tracing::warn!(outcome = %error.outcome(), "this installation's own credential was not renewed");
         }
         if let Some(catalog) = catalog {
@@ -1312,10 +1345,12 @@ impl EndpointRuntime {
 
     fn anchor(&self, identity: &Identity) -> rtk_sdk::local_broker::TrustAnchor {
         if let Some(replaced) = &self.replaced {
-            return rtk_sdk::local_broker::TrustAnchor {
-                authorities: vec![identity.authority.clone()],
-                ..replaced.anchor.clone()
-            };
+            let mut anchor = replaced.anchor.clone();
+            anchor
+                .authorities
+                .retain(|old| old.key != identity.authority.key);
+            anchor.authorities.insert(0, identity.authority.clone());
+            return anchor;
         }
         rtk_sdk::local_broker::TrustAnchor {
             org: identity.credential.statement.org,

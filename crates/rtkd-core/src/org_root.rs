@@ -40,12 +40,12 @@ use rtk_types::{DurationMs, OrgId, Outcome, PrincipalId, Timestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::Path;
 
-const ROOT: &str = "org-root";
+pub(crate) const ROOT: &str = "org-root";
 const SIGNER: &str = "org-signer";
 pub(crate) const MAX_TEXT: usize = 2 * 1024 * 1024;
 /// How long an online authority certificate lasts. [`renew`] extends it under the same root, and a
 /// rotation or replacement of the root does as well.
-const AUTHORITY_LIFETIME: DurationMs = DurationMs::from_days(365);
+pub(crate) const AUTHORITY_LIFETIME: DurationMs = DurationMs::from_days(365);
 
 /// What `certify` is told about a new org. All of it is public.
 #[derive(Clone, Debug, Serialize, Deserialize)]
