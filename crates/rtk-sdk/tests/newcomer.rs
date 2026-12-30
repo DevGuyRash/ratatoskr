@@ -4584,16 +4584,6 @@ impl Team {
         .await;
         assert_eq!(self.state(member).await, SpaceState::Active);
     }
-    /// The same, where `member` waits before it asks once more.
-    async fn may_return_after(&self, clock: &ManualClock, member: &Member, by: &Member) {
-        eventually(&member.endpoint, || async {
-            clock.advance(DurationMs::from_mins(1));
-            self.sees_what_is_current(&[&self.alice, member]).await;
-            let asked = member.endpoint.rejoin_request(self.space, by.principal);
-            asked.await.is_ok()
-        })
-        .await;
-    }
     /// The state `member` holds now, as it would state it, whatever it lacks.
     async fn digest(&self, member: &Member) -> Vec<u8> {
         member.endpoint.false_anchor(self.space).await.unwrap()
@@ -6732,7 +6722,12 @@ async fn a_stop_after_the_commit_that_lets_a_device_in_again_does_not_stay_hidde
         t.alice_back(spare).await;
         if invented {
             // What Mallory named may explain why Alice holds another state. He takes hers in time.
-            t.may_return_after(&clock, &t.bob, &t.alice).await;
+            // Let Alice see the admission, then pass the first return's one-hour
+            // cooldown without fitting sixty feed refreshes into the polling timeout.
+            t.caught_up(&[&t.alice, &t.bob]).await;
+            clock.advance(DurationMs::from_hours(1));
+            t.sees_what_is_current(&[&t.alice, &t.bob]).await;
+            t.may_return(&t.bob, &t.alice).await;
             assert!(t.held(&t.bob).await);
             let welcome = returning(&t, &t.bob, (&t.alice, &t.a)).await;
             t.bob.endpoint.accept_welcome(welcome).await.unwrap();
