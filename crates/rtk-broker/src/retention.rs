@@ -340,7 +340,7 @@ where
         // The after-ack path sequences an acknowledgment notice before a
         // burn. An archive cannot publish that notice or accept new acks.
         if self.shared.archive_for(self.space).is_some() {
-            return Ok(Fired { event: None, due });
+            return Ok(Fired::waits(due));
         }
         let recipients = crate::acknowledgment::recipients(record, target.seq, &self.roster);
         if !recipients.is_empty()
