@@ -2381,3 +2381,76 @@ async fn unanswered_submission_keeps_its_original_deadline_across_restart() {
     assert!(!status.accepted);
     assert!(status.result.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn target_restrictions_use_the_signed_request_audience_at_the_tool_gate() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let author = Member::enroll(&pki, 893, PrincipalKind::Human).await;
+    let member = Member::enroll(&pki, 1893, PrincipalKind::Human).await;
+    common::introduce(&author, &member).await;
+    let source_client = BrokerClient::start(author.endpoint.clone(), broker.connector());
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    source_client.connected(WAIT).await.unwrap();
+    client.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &author, &source_client, &member).await;
+    let thread = author.endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = author
+        .endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(30))
+        .await
+        .unwrap();
+    let (id, request) = author
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: author
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_hours(1)),
+            parent: None,
+            audience: Audience::Principals([member.principal].into()),
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    source_client.wait_accepted(id, WAIT).await.unwrap();
+    for target in [member.principal, author.principal] {
+        let constraint = rtk_policy::Constraint::Target(target);
+        let id = author
+            .endpoint
+            .add_request_constraints(space, request, [constraint.clone()].into())
+            .await
+            .unwrap();
+        source_client.wait_accepted(id, WAIT).await.unwrap();
+        common::eventually(&member.endpoint, || async {
+            member
+                .endpoint
+                .inherited_constraints(space, request)
+                .await
+                .is_ok_and(|c| c.as_set().contains(&constraint))
+        })
+        .await;
+        let message = member
+            .endpoint
+            .request_trace_message(request)
+            .await
+            .unwrap();
+        let decision = member
+            .endpoint
+            .authorize_tool(message, "send".into(), Vec::new())
+            .await;
+        if target == member.principal {
+            decision.unwrap();
+        } else {
+            assert_eq!(decision.unwrap_err().outcome(), Outcome::PolicyDenied);
+        }
+    }
+    client.close().await;
+    source_client.close().await;
+}

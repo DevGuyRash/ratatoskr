@@ -2379,6 +2379,7 @@ async fn preflight_other(
         action.thread = Some(request.thread);
         action.wake_requested = request.wake;
         let (audience, wake) = super::request::routing(request)?;
+        action.target = audience.sole_target();
         (
             ActionKind::Send(wake),
             Some((

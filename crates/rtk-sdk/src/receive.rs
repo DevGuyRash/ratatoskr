@@ -778,6 +778,7 @@ pub(crate) fn authority(
     let operation = OperationRequest {
         space: Some(record.space),
         thread: Some(header.thread),
+        target: header.audience.sole_target(),
         wake_requested: header.wake_requested,
         budget: header.budget_claim.as_ref().map(|c| c.ledger.clone()),
         ..OperationRequest::new(op.to_owned(), args.to_vec())
