@@ -2721,6 +2721,20 @@ async fn fresh_journey(env: Env, loss: Loss) {
             json!([])
         );
     }
+    // The protocol client continues the daemon's sender chain in this group.
+    let checkpoint = if different {
+        let request = rtk_api::dto::CheckpointRequest {
+            space: dest.parse().unwrap(),
+        };
+        Some(
+            completed(a.call::<ops::Checkpoint>(&request).await)
+                .checkpoint
+                .decode()
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     // Once every agreed Add is complete, check the serving broker itself.
     // Stop the original device so a duplicate session cannot explain a refusal.
     drop(a.process.take());
@@ -2740,7 +2754,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
         .await
         .close()
         .await;
-    if different {
+    if let Some(checkpoint) = checkpoint {
         drop(b.process.take());
         let broker = rtk_proto::BrokerId::from_bytes(
             data_encoding::HEXLOWER
@@ -2749,7 +2763,7 @@ async fn fresh_journey(env: Env, loss: Loss) {
                 .try_into()
                 .unwrap(),
         );
-        fresh_landing(&env, addr, broker, &member, dest.parse().unwrap(), last).await;
+        fresh_landing(&env, addr, broker, &member, checkpoint, last).await;
     }
 }
 
@@ -2761,11 +2775,18 @@ async fn fresh_landing(
     addr: std::net::SocketAddr,
     broker: rtk_proto::BrokerId,
     member: &common::Identity,
-    space: rtk_types::SpaceId,
+    checkpoint: rtk_proto::Signed<rtk_proto::Checkpoint>,
     old_end: rtk_types::Seq,
 ) {
     use rtk_links::{LinkLevel, deposits::*, dropbox, endpoint};
     use rtk_proto::Signed;
+    let checked = checkpoint.verify(&member.key.verifying_key()).unwrap();
+    let space = checked.space;
+    let sender = checked
+        .chain_heads
+        .iter()
+        .find(|head| head.sender == member.device)
+        .unwrap();
     let mut client =
         common::Client::connect_offering(addr, &env.ca, member, &["link.l1".parse().unwrap()])
             .await;
@@ -2852,8 +2873,9 @@ async fn fresh_landing(
         request: task.request(),
         ..common::Spec::text()
     };
-    // This group was opened at epoch zero and had just one Add.
-    let message = common::message(member, space, 1, &spec, b"first deposit");
+    let body = b"first deposit";
+    let header = common::altered_header(member, space, &spec, body, |h| h.prev_link = sender.link);
+    let message = common::message_with(header, space, checked.epoch, body);
     let accepted: rtk_proto::SendAccepted =
         common::open_or_refusal(&client.call(&message).await).unwrap();
     assert!(accepted.annotation.statement.seq < old_end);
