@@ -479,9 +479,9 @@ where
                     {
                         crate::router::AuthorityChange::PrincipalStatus(record.status)
                     } else {
-                        crate::router::AuthorityChange::Core(
+                        crate::router::AuthorityChange::Core(Box::new(
                             crate::journal::authority_record(entry.body())?.0,
-                        )
+                        ))
                     };
                     Ok(crate::router::CommittedAuthority {
                         head: entry.head(),

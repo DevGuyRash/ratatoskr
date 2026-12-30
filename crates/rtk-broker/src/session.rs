@@ -132,19 +132,21 @@ fn authority_diagnostics(entries: Vec<crate::CommittedAuthority>) -> wire::Autho
     let heads = entries.iter().map(|entry| entry.head).collect();
     let events = entries
         .into_iter()
-        .filter_map(|entry| match entry.change {
+        .filter_map(|entry| {
+            let crate::AuthorityChange::Core(event) = entry.change else {
+                return None;
+            };
             // These statements may carry private tokens or consent manifests. A head is enough
             // to expose their commit position without disclosing the statement body.
-            crate::AuthorityChange::Core(
+            match *event {
                 rtk_proto::AuthorityEvent::PolicyGeneration { .. }
                 | rtk_proto::AuthorityEvent::ConsentFilterChange { .. }
                 | rtk_proto::AuthorityEvent::QuietHoursChange { .. }
                 | rtk_proto::AuthorityEvent::ControllerSetChange(_)
                 | rtk_proto::AuthorityEvent::ControllerVeto(_)
-                | rtk_proto::AuthorityEvent::IdentityRecord { .. },
-            ) => None,
-            crate::AuthorityChange::Core(event) => Some((entry.head, event)),
-            _ => None,
+                | rtk_proto::AuthorityEvent::IdentityRecord { .. } => None,
+                event => Some((entry.head, event)),
+            }
         })
         .collect();
     wire::AuthorityHeads { heads, events }
