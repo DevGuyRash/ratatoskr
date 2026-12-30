@@ -82,7 +82,7 @@ pub fn open(layout: &Layout, listen: SocketAddr, address: SocketAddr) -> Result<
     configure(layout)
 }
 
-fn own_name(connection: &Connection) -> Result<String> {
+pub(super) fn own_name(connection: &Connection) -> Result<String> {
     let domain = connection
         .domain()
         .ok_or_else(|| Error::malformed("the organization's domain"))?;
@@ -154,7 +154,7 @@ pub async fn add(
         ));
     }
     rtk_sdk::provision::certificate_from_pem(&reached.certificate_authority).map_err(domain)?;
-    let checkpoint = upkeep::reach(&partner).await.map_err(|_| {
+    let (checkpoint, _) = upkeep::reach(&partner).await.map_err(|_| {
         Error::refused(
             Outcome::TargetUnavailable,
             "the partner's server does not answer at the address in its connection file: it has to run while you add it",

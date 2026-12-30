@@ -537,6 +537,20 @@ impl Connection {
         }
     }
 
+    /// Expiry of the authenticated leaf on this connection, including resumed TLS sessions.
+    pub fn peer_certificate_expiry(&self) -> Result<rtk_types::Timestamp> {
+        let Transport::Tls(stream) = &self.stream else {
+            return Err(Error::new(ErrorKind::CapabilityAbsent));
+        };
+        let leaf = stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .ok_or_else(|| Error::new(ErrorKind::Tls))?;
+        crate::tls::certificate_expiry(leaf.as_ref())
+    }
+
     pub fn peer_addr(&self) -> SocketAddr {
         self.peer
     }
