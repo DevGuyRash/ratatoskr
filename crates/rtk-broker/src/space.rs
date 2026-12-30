@@ -5667,6 +5667,13 @@ where
         txn.put(StateTable::Registers, roster_key(), encode(&roster)?)
             .await?;
         for device in &removed {
+            // Enrollment tickets cannot outlive the leaf that could answer them (§13.8).
+            txn.put(
+                StateTable::Registers,
+                rtk_links::tickets::departure_key(*device),
+                encode(&acceptance.seq)?,
+            )
+            .await?;
             for key in [readmission_key(*device), leaving_key(*device)] {
                 txn.delete(StateTable::Registers, key).await?;
             }

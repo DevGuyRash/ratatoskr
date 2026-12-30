@@ -393,7 +393,7 @@ where
                 if row.declaration().level != level {
                     return Err(BrokerError::not_found());
                 }
-                rtk_codec::to_vec(&row.info(shared.now()))?
+                rtk_codec::to_vec(&self.link_info(&shared, &row).await?)?
             }
             endpoint::INVENTORY => {
                 // Only the visibility decision belongs in the short window.
@@ -473,7 +473,10 @@ where
                     .list(query.after, usize::from(query.limit))
                     .await
                     .map_err(|e| BrokerError::from_outcome(&e))?;
-                let infos: Vec<LinkInfo> = rows.iter().map(|row| row.info(shared.now())).collect();
+                let mut infos = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    infos.push(self.link_info(&shared, row).await?);
+                }
                 rtk_codec::to_vec(&infos)?
             }
             endpoint::REVOKE => {
@@ -568,6 +571,24 @@ where
             corr: request.frame.corr,
             body,
         })
+    }
+
+    /// A device revocation can reach the broker before the room removes the leaf.
+    /// List and explain agree with the inventory even during that interval.
+    async fn link_info(
+        &self,
+        shared: &Shared<P, J>,
+        row: &rtk_links::machine::LinkRecord,
+    ) -> BrokerResult<LinkInfo> {
+        let mut info = row.info(shared.now());
+        let d = row.declaration();
+        if info.state == State::Live
+            && d.verb == rtk_links::LinkVerb::Enroll
+            && shared.is_revoked(d.creator, d.device).await?
+        {
+            info.state = State::ServingRevoked;
+        }
+        Ok(info)
     }
 
     /// End `link` journal-first through the space's sequencer, whose authority applier is the

@@ -1580,6 +1580,9 @@ pub(crate) fn known_sealed(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
 /// A direct space proposed by this endpoint, created only once the peer's join is admitted.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ProposedSpace {
+    /// Recheck a delayed creation against root rotation, withdrawal and grant expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    org_template: Option<Box<TemplateDocument>>,
     pub space: SpaceId,
     pub main_thread: ThreadId,
     pub policy: SpacePolicy,
@@ -2998,7 +3001,7 @@ fn initial_policy(
             },
             ..Default::default()
         },
-        name: template.template.id().to_owned(),
+        name: template.id().to_owned(),
         retention_options: None,
         template: template.template,
         label: label_for(&template.policy),
@@ -3071,6 +3074,8 @@ pub(crate) fn plan_edited_space(
     let identity = ctx.identity()?;
     let me = identity.certificate.statement.principal;
     verify_template(ctx, &template)?;
+    let org_template =
+        matches!(template.publisher, TemplatePublisher::Org(_)).then(|| Box::new(template.clone()));
     if let Some(policy) = edited {
         template.policy = policy;
     }
@@ -3118,6 +3123,7 @@ pub(crate) fn plan_edited_space(
         ctx.inner.keys().signing(),
     )?;
     Ok(ProposedSpace {
+        org_template,
         space,
         main_thread,
         policy,
@@ -3150,7 +3156,11 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     // requirement or the space's kind implies it (§23.4).
     crate::withdrawal::require_mandatory(ctx.tx)?;
     // The proposal may have been stored before the withdrawal.
-    crate::withdrawal::require_named(ctx.tx, planned.policy.template.id())?;
+    if let Some(template) = &planned.org_template {
+        verify_template(ctx, template)?;
+    } else {
+        crate::withdrawal::require_named(ctx.tx, planned.policy.template.id())?;
+    }
     crate::withdrawal::require_usable(ctx.tx, &planned.group.required)?;
     let identity = ctx.identity()?;
     let keys = ctx.inner.keys();
@@ -3200,7 +3210,43 @@ pub(crate) fn materialize(ctx: &mut Ctx<'_>, planned: ProposedSpace) -> Result<S
     Ok(space)
 }
 
+impl Endpoint {
+    /// Check the publisher before displaying a document. An external publisher's
+    /// document may be inspected even when the reader may not apply it (§6.15).
+    pub async fn check_template_publisher(&self, template: TemplateDocument) -> Result<()> {
+        self.run(move |ctx| verify_publisher(ctx, &template)).await
+    }
+}
+
 pub(crate) fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
+    verify_publisher(ctx, template)?;
+    let TemplatePublisher::Org(publisher) = template.publisher else {
+        return Ok(());
+    };
+    let home = ctx.identity()?.credential.statement.org;
+    let principal = ctx.principal()?;
+    if !facts::is_active(ctx, principal, ctx.inner.device)? {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    if publisher != home {
+        let root = crate::trust::root(ctx, home)?;
+        if root.is_compromised()
+            || !template.has_publisher_grant(
+                &ctx.inner.registry,
+                ctx.now,
+                principal,
+                home,
+                root.generation(),
+                &root.key(),
+            )
+        {
+            return Err(SdkError::TemplateGrantRequired(publisher));
+        }
+    }
+    Ok(())
+}
+
+fn verify_publisher(ctx: &Ctx<'_>, template: &TemplateDocument) -> Result<()> {
     crate::withdrawal::require_named(ctx.tx, template.template.id())?;
     match template.publisher {
         TemplatePublisher::Release => {
@@ -3216,7 +3262,17 @@ pub(crate) fn verify_template(ctx: &Ctx<'_>, template: &TemplateDocument) -> Res
                 Err(SdkError::Outcome(Outcome::SignatureInvalid))
             }
         }
-        TemplatePublisher::Org(_) => Err(SdkError::OrganizationTemplateUnavailable),
+        TemplatePublisher::Org(org) => {
+            let root = crate::trust::root(ctx, org)?;
+            if root.is_compromised() {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            template
+                .verify(&root.key())
+                .map_err(|_| SdkError::Outcome(Outcome::SignatureInvalid))?;
+            template.validate()?;
+            crate::withdrawal::require_named(ctx.tx, template.id())
+        }
     }
 }
 

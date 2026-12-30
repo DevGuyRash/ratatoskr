@@ -4192,3 +4192,118 @@ async fn disclosure_explanation_requires_more_than_a_routed_header() {
     close_broker_client(team.a).await;
     close_broker_client(team.b).await;
 }
+
+/// Local API, §6.15. The directory supplies documents. Only the pinned keys
+/// can vouch for them, including when a document changes after preview.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn installed_organization_templates_are_shown_previewed_and_rechecked() {
+    use rtk_policy::{TemplateDocument, TemplatePublisher};
+    let mut pki = common::system_pki();
+    let peer = pki.peer_org(89);
+    let team = Team::with_pki(pki).await;
+    let socket = Socket::start(team.alice.endpoint.clone(), team.a.clone(), &team.pki).await;
+    let path = socket._directory.path().join("templates.rce");
+    let install = |documents: &[TemplateDocument]| {
+        std::fs::write(&path, rtk_codec::to_vec(documents).unwrap()).unwrap();
+    };
+    let mut document = TemplateDocument::builtin(SpaceTemplate::Team);
+    document.publisher = TemplatePublisher::Org(team.pki.org);
+    document.custom_id = Some("template.workgroup".into());
+    document.policy.webhooks_allowed = false;
+    let document = document.sign(&team.pki.root).unwrap();
+    install(std::slice::from_ref(&document));
+    let template = TemplateRequest {
+        template: "template.workgroup".parse().unwrap(),
+    };
+    let view = completed(socket.call::<ops::TemplateGet>(&template).await);
+    assert!(view.description.contains(&team.pki.org.to_string()));
+    assert_eq!(view.document.decode().unwrap(), document);
+    let listed = completed(
+        socket
+            .call::<ops::TemplateList>(&PageRequest {
+                space: None,
+                cursor: None,
+                limit: 20,
+            })
+            .await,
+    );
+    assert!(listed.items.contains(&view));
+    let create: SpaceCreateRequest = serde_json::from_value(serde_json::json!({
+        "name": "Working group", "template": "template.workgroup",
+        "confidentiality": "sealed", "discoverability": "private",
+        "required_capabilities": [], "history_policy": "none"
+    }))
+    .unwrap();
+    let preview = completed(
+        socket
+            .call::<ops::Preflight>(&PreflightRequest {
+                action: PreflightAction::Template(TemplateApplyRequest { create }),
+                cached_only: true,
+            })
+            .await,
+    );
+    assert!(!preview.template_policy.unwrap().webhooks_allowed);
+    let apply = TemplateApplyRequest {
+        create: preview.space_creation.unwrap(),
+    };
+    let mut changed = document.clone();
+    changed.policy.webhooks_allowed = true;
+    install(&[changed]);
+    refused(
+        socket.call::<ops::TemplateApply>(&apply).await,
+        Outcome::SignatureInvalid,
+    );
+    install(&[document.clone(), document.clone()]);
+    refused(
+        socket.call::<ops::TemplateGet>(&template).await,
+        Outcome::Malformed,
+    );
+    install(&[document]);
+    let created = completed(socket.call::<ops::TemplateApply>(&apply).await);
+    assert_eq!(created.label, preview.label);
+    assert!(!created.template_policy.unwrap().webhooks_allowed);
+    let read = completed(
+        socket
+            .call::<ops::SpaceGet>(&SpaceRequest {
+                space: created.space,
+            })
+            .await,
+    );
+    assert!(!read.template_policy.unwrap().webhooks_allowed);
+    // A known publisher can be inspected before it can be applied. The publisher
+    // cannot grant the user that right. Only the user's own organization can.
+    let mut foreign = TemplateDocument::builtin(SpaceTemplate::Team);
+    foreign.custom_id = Some(template.template.to_string());
+    foreign.publisher = TemplatePublisher::Org(peer.org);
+    let mut foreign = foreign.sign(&peer.root).unwrap();
+    install(std::slice::from_ref(&foreign));
+    let view = completed(socket.call::<ops::TemplateGet>(&template).await);
+    assert!(view.description.contains(&peer.org.to_string()));
+    refused(
+        socket.call::<ops::TemplateApply>(&apply).await,
+        Outcome::PolicyDenied,
+    );
+    let grant = rtk_policy::ScopedGrant::new(
+        &common::operations(),
+        team.alice.principal,
+        Right::new("template:apply").unwrap(),
+        rtk_policy::GrantTarget::TemplatePublisher {
+            issuer: team.pki.org,
+            publisher: peer.org,
+        },
+        team.pki.now(),
+        team.pki.now().saturating_add(DurationMs::from_mins(5)),
+        Generation(0),
+    )
+    .unwrap();
+    foreign.apply_grant = Some(rtk_proto::Signed::sign(grant, &team.pki.root).unwrap());
+    install(&[foreign]);
+    let mut partner = apply;
+    partner.create.policy = None;
+    partner.create.name = "Partner group".into();
+    let from_partner = completed(socket.call::<ops::TemplateApply>(&partner).await);
+    assert!(from_partner.template_policy.unwrap().webhooks_allowed);
+    socket.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}

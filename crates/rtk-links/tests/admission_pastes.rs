@@ -1190,7 +1190,11 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         let reply = (verb == LinkVerb::Enroll).then(|| b"approval".to_vec());
         let finish = |consume: Signed<wire::ConsumeTicket>, reply: Option<Vec<u8>>| {
             store.consume_ticket(
-                tickets::TicketConsume { consume, reply },
+                tickets::TicketConsume {
+                    consume,
+                    reply,
+                    check_only: false,
+                },
                 certificate(),
                 ready_facts(&facts()),
                 &broker,
@@ -1244,12 +1248,27 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
                 Outcome::NotAdmitted
             );
         }
+        let reconcile = || {
+            store.consume_ticket(
+                tickets::TicketConsume {
+                    consume: consume.clone(),
+                    reply: None,
+                    check_only: true,
+                },
+                certificate(),
+                ready_facts(&facts()),
+                &broker,
+            )
+        };
+        assert_eq!(reconcile().await.unwrap_err().outcome(), Outcome::NotAdmitted);
+        assert_eq!(store.inspect(id(n)).await.unwrap().redemptions(), 0);
         // The creator's retry of a lost answer is no second redemption.
         for _ in 0..2 {
             finish(consume.clone(), None).await.unwrap();
         }
         let row = store.inspect(id(n)).await.unwrap();
         assert_eq!((row.state(NOW), row.redemptions()), (State::Consumed, 1));
+        reconcile().await.unwrap();
         // What was enrolled follows the consumption, once, and from the creator's device alone.
         let answer = |reply: &[u8], from| {
             let answer = tickets::TicketReply {
@@ -1266,6 +1285,9 @@ async fn ticket_reservation_is_bound_once_and_enrollment_is_probationary() {
         );
         let first = answer(b"approval", device()).await;
         assert_eq!(first.is_ok(), verb == LinkVerb::Enroll);
+        if verb == LinkVerb::Enroll {
+            assert_eq!(reconcile().await.unwrap_err().outcome(), Outcome::NotAdmitted);
+        }
         assert_eq!(answer(b"late", device()).await.is_ok(), first.is_ok());
         assert!(
             store

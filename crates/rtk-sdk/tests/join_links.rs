@@ -1070,13 +1070,13 @@ async fn enrollment_answer(
 }
 
 /// A device that belongs to nobody yet.
-async fn new_device(world: &World, seed: u64) -> Endpoint {
+async fn new_device<P>(world: &World<P>, seed: u64) -> Endpoint {
     new_device_at(world, seed, world.pki.clock.clone()).await
 }
 
 /// As [`new_device`], with a clock of its own.
-async fn new_device_at(
-    world: &World,
+async fn new_device_at<P>(
+    world: &World<P>,
     seed: u64,
     clock: std::sync::Arc<dyn rtk_env::Clock>,
 ) -> Endpoint {
@@ -1088,8 +1088,8 @@ async fn new_device_at(
 }
 
 /// `device` redeems the enrollment link behind `url` for an agent: who it will be, and the code.
-async fn redeem_enrollment(
-    world: &World,
+async fn redeem_enrollment<P>(
+    world: &World<P>,
     device: &Endpoint,
     url: &str,
 ) -> (PrincipalId, LinkRedemption) {
@@ -1099,8 +1099,8 @@ async fn redeem_enrollment(
 }
 
 /// What `device` presents to become the agent behind the enrollment link `url`.
-async fn present(
-    world: &World,
+async fn present<P>(
+    world: &World<P>,
     device: &Endpoint,
     url: &str,
 ) -> (LinkId, PrincipalId, rtk_identity::TicketPresentation) {
@@ -1119,7 +1119,7 @@ async fn present(
     (link, principal, *presentation)
 }
 
-fn enrollment(world: &World, space: SpaceId) -> LinkCreate {
+fn enrollment<P>(world: &World<P>, space: SpaceId) -> LinkCreate {
     let mut input = request(world, space, &[], true);
     input.verb = rtk_links::LinkVerb::Enroll;
     input.join = None;
@@ -2055,4 +2055,158 @@ async fn reissued_guest() {
     client.stop().await.ok();
     bob_client.stop().await.ok();
     shutdown(world).await;
+}
+/// The broker knows even the links made after the restored snapshot. A replacement leaf
+/// cannot turn a reservation into a use. A use already taken still belongs to one device.
+async fn restored_creator<
+    P: rtk_store::PrimaryStore + rtk_store::JournalApplier + Clone + 'static,
+>(
+    world: World<P>,
+) {
+    use rtk_links::machine::State;
+    let space = bare_space(&world).await;
+    let (mut bob, client) = second_member(&world, space, 751).await;
+    empower(
+        &world,
+        space,
+        &bob,
+        &["read", "send", "invite", "declassify", "link:create:L1"],
+    )
+    .await;
+    let authority = &world.pki.authority;
+    let network = world.holder();
+    let mut snapshot = None;
+    let mut claims = Vec::new();
+    for i in 0..4 {
+        let mut input = enrollment(&world, space);
+        input.enroll.as_mut().unwrap().approve_on_redeem = false;
+        let prepared = bob
+            .endpoint
+            .prepare_link(input, world.origin(), None)
+            .await
+            .unwrap();
+        let created = client.create_link(prepared.link).await.unwrap();
+        let link = prepared.link;
+        let credential = LinkCredential::parse(&created.credential.unwrap()).unwrap();
+        let url = credential.share_url().unwrap().to_string();
+        let device = new_device(&world, 760 + i).await;
+        let (principal, _) = redeem_enrollment(&world, &device, &url).await;
+        assert!(
+            device
+                .enrollment_link_answer(link, &network)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        if i != 3 {
+            bob.endpoint.drive_pending_joins(&client).await.unwrap();
+            let taken = client.approved_enrollments(authority).await.unwrap();
+            let pending = taken.iter().find(|e| e.link == link).unwrap();
+            if i == 1 {
+                snapshot = Some(bob.snapshot());
+                let approval = bob
+                    .endpoint
+                    .enroll_redeemer(pending, authority.clone())
+                    .await
+                    .unwrap();
+                client.answer_enrollment(link, approval).await.unwrap();
+            }
+        }
+        claims.push((link, device, principal, url));
+    }
+    common::stopped(&client).await;
+    bob.restore(&world.pki, &snapshot.unwrap()).await;
+    assert_eq!(
+        bob.endpoint.startup_state(),
+        rtk_sdk::StartupState::Restored
+    );
+    let client = connect(&world, &bob);
+    client.connected(WAIT).await.unwrap();
+    let alice = &world.alice.endpoint;
+    let request = bob
+        .endpoint
+        .rejoin_request(space, world.alice.principal)
+        .await
+        .unwrap();
+    let pending = alice.readmit(request).await.unwrap();
+    world
+        .client
+        .wait_accepted(pending.commit, WAIT)
+        .await
+        .unwrap();
+    bob.endpoint
+        .accept_welcome(alice.welcome(pending).await.unwrap())
+        .await
+        .unwrap();
+
+    let taken = client.approved_enrollments(authority).await.unwrap();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].link, claims[0].0);
+    let approval = bob
+        .endpoint
+        .enroll_redeemer(&taken[0], authority.clone())
+        .await
+        .unwrap();
+    client
+        .answer_enrollment(taken[0].link, approval)
+        .await
+        .unwrap();
+    let live = client.link_inventory(space).await.unwrap();
+    let rows = client
+        .link_list(space, None, 16, world.origin())
+        .await
+        .unwrap();
+    for (i, (link, device, principal, url)) in claims.into_iter().enumerate() {
+        assert!(!live.contains_key(&link));
+        let row = rows.iter().find(|r| r.declaration.link == link).unwrap();
+        assert!(world.fetch(&url, true).await.is_err());
+        if i == 3 {
+            assert_eq!(row.state, State::ServingRevoked);
+            assert_eq!(row.redemptions, 0);
+            assert!(ticket_gone(&device, link, &network).await);
+            continue;
+        }
+        assert_eq!((row.state, row.redemptions), (State::Consumed, 1));
+        let answer = device.enrollment_link_answer(link, &network).await;
+        if i == 2 {
+            assert_eq!(
+                refused(answer.map(drop)),
+                Outcome::OutcomeUnknown { reason: None }
+            );
+            assert!(bob.endpoint.identity_facts(principal).await.is_err());
+        } else {
+            let Some(rtk_sdk::LinkAnswer::Approval(approval)) = answer.unwrap() else {
+                panic!("the authority's answer survives");
+            };
+            assert_eq!(
+                device
+                    .install_link(*approval)
+                    .await
+                    .unwrap()
+                    .credential
+                    .statement
+                    .principal_id,
+                principal
+            );
+        }
+    }
+    client.stop().await.ok();
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_enrollment_creator_sqlite() {
+    restored_creator(world().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_enrollment_creator_postgres() {
+    let Some((primary, _journal, _cluster)) = common::pg::stores().await else {
+        return;
+    };
+    let pki = broker_pki();
+    let clock = pki.clock.clone();
+    let alice = Member::enroll(&pki, 311, PrincipalKind::Human).await;
+    restored_creator(with_primary(pki, alice, tempfile::tempdir().unwrap(), primary, clock).await)
+        .await;
 }

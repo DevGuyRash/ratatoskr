@@ -694,6 +694,14 @@ pub async fn compromise(directory: &Path, since: Timestamp) -> Result<()> {
     declare(&mut input, statement, &root).await
 }
 
+/// Publish templates using the current offline root (§6.15).
+#[cfg(any(unix, windows))]
+pub async fn templates(directory: &Path, out: &Path) -> Result<()> {
+    let mut input = DeviceInput::stdin();
+    let (anchor, root) = present(&mut input, directory).await?;
+    crate::templates::sign(&mut input, &anchor, &root, out).await
+}
+
 /// Sign the list of the org's partners with the root in `directory` ([`crate::partners`]).
 #[cfg(any(unix, windows))]
 pub async fn partners(directory: &Path, files: &[std::path::PathBuf], out: &Path) -> Result<()> {

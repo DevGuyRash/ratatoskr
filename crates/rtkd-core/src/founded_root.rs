@@ -317,6 +317,12 @@ pub async fn compromise(state: &Path, since: Timestamp) -> Result<()> {
     .await
 }
 
+/// Publish templates with the root of this stopped daemon's org (§6.15).
+pub async fn templates(state: &Path, out: &Path) -> Result<()> {
+    let (_runtime, root, anchor) = founder(state).await?;
+    crate::templates::sign(&mut DeviceInput::stdin(), &anchor, &root, out).await
+}
+
 /// Sign the list of partners of the org this stopped daemon founded ([`crate::partners`]).
 pub async fn partners(state: &Path, files: &[std::path::PathBuf], out: &Path) -> Result<()> {
     let (_runtime, root, anchor) = founder(state).await?;

@@ -119,6 +119,7 @@ async fn every_get_and_post_path_includes_fact_lookup_in_the_uniform_floor() {
         store
             .consume_ticket(
                 rtk_links::tickets::TicketConsume {
+                    check_only: false,
                     consume: grant,
                     reply: None
                 },

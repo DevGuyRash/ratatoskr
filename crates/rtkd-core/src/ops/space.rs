@@ -58,28 +58,22 @@ pub(super) async fn dispatch(
             .await
         }
         (OperationId::TemplateList, Request::TemplateList(input)) => {
-            let templates = [
-                SpaceTemplate::Direct,
-                SpaceTemplate::Solo,
-                SpaceTemplate::Team,
-                SpaceTemplate::Swarm,
-                SpaceTemplate::Incident,
-                SpaceTemplate::Community,
-                SpaceTemplate::Forum,
-                SpaceTemplate::Announce,
-                SpaceTemplate::Paste,
-            ];
-            let items = templates
+            let mut items = SpaceTemplate::ALL
                 .into_iter()
-                .map(|template| {
-                    let document = endpoint.release_template(template)?;
-                    template_view(&document)
-                })
+                .map(|template| template_view(&endpoint.release_template(template)?))
                 .collect::<Result<Vec<_>>>()?;
+            for document in crate::templates::installed(endpoint.state_directory()).await? {
+                endpoint
+                    .endpoint()
+                    .check_template_publisher(document.clone())
+                    .await
+                    .map_err(domain)?;
+                items.push(template_view(&document)?);
+            }
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::TemplateGet, Request::TemplateGet(input)) => {
-            let template = template_for(&endpoint, &input.template)?;
+            let template = template_for(&endpoint, &input.template).await?;
             crate::api::completed(operation, template_view(&template)?)
         }
         (OperationId::SpaceUpdate, Request::SpaceUpdate(input)) => {
@@ -416,7 +410,7 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::SpaceFork, Request::SpaceFork(input)) => {
-            let template = template_for(&endpoint, &input.create.template)?;
+            let template = template_for(&endpoint, &input.create.template).await?;
             let options = creation_options(&endpoint, input.create).await?;
             let client = endpoint.sequencer().await.ok();
             let space = match endpoint
@@ -469,38 +463,38 @@ pub(super) async fn dispatch(
     }
 }
 
-pub(super) fn template_for(
+async fn template_for(
     endpoint: &EndpointRuntime,
     id: &rtk_types::CapabilityId,
 ) -> Result<rtk_policy::TemplateDocument> {
-    let template = match id.as_str() {
-        "template.direct" => SpaceTemplate::Direct,
-        "template.solo" => SpaceTemplate::Solo,
-        "template.team" => SpaceTemplate::Team,
-        "template.swarm" => SpaceTemplate::Swarm,
-        "template.incident" => SpaceTemplate::Incident,
-        "template.community" => SpaceTemplate::Community,
-        "template.forum" => SpaceTemplate::Forum,
-        "template.announce" => SpaceTemplate::Announce,
-        "template.paste" => SpaceTemplate::Paste,
-        _ => {
-            return Err(Error::refused(
-                Outcome::NotFound,
-                "Unknown template. This build cannot check an organization's template yet.",
-            ));
-        }
-    };
-    endpoint.release_template(template)
+    if let Some(template) = SpaceTemplate::named(id.as_str()) {
+        return endpoint.release_template(template);
+    }
+    let document = crate::templates::installed(endpoint.state_directory())
+        .await?
+        .into_iter()
+        .find(|document| document.id() == id.as_str())
+        .ok_or_else(|| Error::refused(Outcome::NotFound, "Unknown template."))?;
+    endpoint
+        .endpoint()
+        .check_template_publisher(document.clone())
+        .await
+        .map_err(domain)?;
+    Ok(document)
 }
 
 fn template_view(template: &rtk_policy::TemplateDocument) -> Result<rtk_api::dto::TemplateView> {
     Ok(rtk_api::dto::TemplateView {
         id: template
-            .template
             .id()
             .parse()
             .map_err(|_| Error::malformed("template id"))?,
-        description: template.template.description().to_owned(),
+        description: match template.publisher {
+            rtk_policy::TemplatePublisher::Release => template.template.description().to_owned(),
+            rtk_policy::TemplatePublisher::Org(org) => {
+                format!("Published by {org}. Based on {}.", template.template.id())
+            }
+        },
         confidentiality: template.policy.confidentiality,
         discoverability: template.policy.discoverability,
         required_capabilities: match template.template {
@@ -1439,7 +1433,7 @@ pub(super) async fn creation_plan(
     SpaceKind,
     rtk_sdk::space_management::CreationOptions,
 )> {
-    let template = template_for(endpoint, &input.template)?;
+    let template = template_for(endpoint, &input.template).await?;
     let options = creation_options(endpoint, input).await?;
     let kind = match template.template {
         SpaceTemplate::Solo => SpaceKind::Solo,

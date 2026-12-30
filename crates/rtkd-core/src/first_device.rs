@@ -422,6 +422,7 @@ async fn answered(
                 return Err(Error::denied("an organization's ticket is for an agent"));
             }
             Ok(None) => {}
+            Err(error @ rtk_sdk::SdkError::EnrollmentUnresolved) => return Err(domain(error)),
             Err(error) => match HasOutcome::outcome(&error) {
                 Outcome::NotFound => {
                     return Err(Error::refused(

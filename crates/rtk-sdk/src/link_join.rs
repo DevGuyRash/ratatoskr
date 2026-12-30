@@ -964,12 +964,17 @@ impl BrokerClient {
         &self,
         consume: Signed<rtk_links::wire::ConsumeTicket>,
         reply: Option<Vec<u8>>,
+        check_only: bool,
     ) -> Result<()> {
         self.domain_request(
             // As for a poll, whichever level the link has.
             crate::links::capability(LinkLevel::L1)?,
             tickets::CONSUME.into(),
-            tickets::TicketConsume { consume, reply },
+            tickets::TicketConsume {
+                consume,
+                reply,
+                check_only,
+            },
         )
         .await?;
         Ok(())

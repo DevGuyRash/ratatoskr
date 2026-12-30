@@ -349,6 +349,7 @@ fn discard_restored_state(tx: &Tx<'_>) -> Result<()> {
     tx.delete(kind::SINGLETON, LOGS_RESTORED)?;
     tx.discard_mls_state()?;
     views_unknown(tx, None)?;
+    crate::link_enroll::restored(tx, None)?;
     // A restored device has no high-water marks: it resynchronizes every feed (§4.6, §5.1).
     facts::put_marks(tx, &facts::Marks::default())?;
     for org in crate::partner::orgs(tx)? {
@@ -383,6 +384,7 @@ pub(crate) fn give_up_with(ctx: &mut crate::endpoint::Ctx<'_>, partner: &Partner
         crate::endpoint::with_mls(ctx, |p, _| Ok(rtk_mls::Group::from_space(space).retire(p)?))?;
         crate::evidence::resume_in(ctx.tx, space)?;
         views_unknown(ctx.tx, Some(space))?;
+        crate::link_enroll::restored(ctx.tx, Some(space))?;
         ctx.tx.delete(FLOW, space.as_bytes())?;
         ctx.tx.delete(READMITTERS, space.as_bytes())?;
         crate::permission::forget_in(ctx.tx, space)?;

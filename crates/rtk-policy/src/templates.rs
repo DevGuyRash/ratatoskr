@@ -14,7 +14,7 @@ pub const RELEASE_TEMPLATE: StatementClass =
     StatementClass::new("ratatoskr.template.release", KeyClass::ReleaseSigner);
 /// Org-publisher domain for org templates.
 pub const ORG_TEMPLATE: StatementClass =
-    StatementClass::new("ratatoskr.template.org", KeyClass::Controller);
+    StatementClass::new("ratatoskr.template.org", KeyClass::OrgRoot);
 
 /// Built-in signed template names from §6.15.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -32,6 +32,23 @@ pub enum SpaceTemplate {
 }
 
 impl SpaceTemplate {
+    /// Reserved release names (§6.15).
+    pub const ALL: [Self; 9] = [
+        Self::Direct,
+        Self::Solo,
+        Self::Team,
+        Self::Swarm,
+        Self::Incident,
+        Self::Community,
+        Self::Forum,
+        Self::Announce,
+        Self::Paste,
+    ];
+
+    pub fn named(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|template| template.id() == id)
+    }
+
     /// Stable capability-style template ID.
     pub const fn id(self) -> &'static str {
         match self {
@@ -468,6 +485,10 @@ pub struct TemplateDocument {
     pub custom_id: Option<String>,
     pub policy: TemplatePolicy,
     pub publisher: TemplatePublisher,
+    /// A separate signature by the grantee's own org. The publisher does not
+    /// decide who may apply its policy in another organization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_grant: Option<rtk_proto::Signed<crate::ScopedGrant>>,
     #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
@@ -487,14 +508,50 @@ impl TemplateDocument {
             custom_id: None,
             policy: template.policy(),
             publisher: TemplatePublisher::Release,
+            apply_grant: None,
             signature: Vec::new(),
         }
     }
 
+    /// The name of the signed document, distinct from its base policy.
+    pub fn id(&self) -> &str {
+        self.custom_id.as_deref().unwrap_or(self.template.id())
+    }
+
+    /// The home org's grant for an external publisher. Both roots and the
+    /// grantee's identity come from the endpoint's current trust state.
+    pub fn has_publisher_grant(
+        &self,
+        registry: &crate::OperationRegistry,
+        now: Timestamp,
+        principal: rtk_types::PrincipalId,
+        home: rtk_types::OrgId,
+        generation: u64,
+        root: &VerifyingKey,
+    ) -> bool {
+        let TemplatePublisher::Org(publisher) = self.publisher else {
+            return false;
+        };
+        self.apply_grant
+            .as_ref()
+            .and_then(|signed| signed.verify(root).ok())
+            .is_some_and(|grant| {
+                grant.right.as_str() == "template:apply"
+                    && grant.target
+                        == (crate::GrantTarget::TemplatePublisher {
+                            issuer: home,
+                            publisher,
+                        })
+                    && grant.authority_generation == rtk_types::Generation(generation)
+                    && grant.active_for(registry, now, principal)
+            })
+    }
+
     /// Sign a template with its publisher's key. Release templates use a release signer; org
-    /// templates use a controller key.
+    /// templates use the org root.
     pub fn sign(mut self, key: &SigningKey) -> Result<Self, PolicyError> {
         self.signature.clear();
+        let grant = self.apply_grant.take();
         let class = match self.publisher {
             TemplatePublisher::Release => RELEASE_TEMPLATE,
             TemplatePublisher::Org(_) => ORG_TEMPLATE,
@@ -503,6 +560,7 @@ impl TemplateDocument {
             .sign(class, &self)
             .map_err(|_| PolicyError::SignatureInvalid)?;
         self.signature = signature.to_bytes().to_vec();
+        self.apply_grant = grant;
         Ok(self)
     }
 
@@ -515,6 +573,7 @@ impl TemplateDocument {
             .map_err(|_| PolicyError::SignatureInvalid)?;
         let mut unsigned = self.clone();
         unsigned.signature.clear();
+        unsigned.apply_grant = None;
         let class = match self.publisher {
             TemplatePublisher::Release => RELEASE_TEMPLATE,
             TemplatePublisher::Org(_) => ORG_TEMPLATE,
@@ -525,13 +584,13 @@ impl TemplateDocument {
 
     /// Validate the floor and policy shape before loading.
     pub fn validate(&self) -> Result<(), PolicyError> {
-        if self.signature.len() != 64
-            || matches!(self.publisher, TemplatePublisher::Org(_))
-                && !self
-                    .custom_id
-                    .as_deref()
-                    .is_some_and(|id| !id.trim().is_empty())
-        {
+        let named = match self.publisher {
+            TemplatePublisher::Release => self.custom_id.is_none() && self.apply_grant.is_none(),
+            TemplatePublisher::Org(_) => self.custom_id.as_deref().is_some_and(|id| {
+                id.parse::<rtk_types::CapabilityId>().is_ok() && SpaceTemplate::named(id).is_none()
+            }),
+        };
+        if self.signature.len() != 64 || !named {
             return Err(PolicyError::InvalidTemplate);
         }
         if self.policy.floor.without_separation() {

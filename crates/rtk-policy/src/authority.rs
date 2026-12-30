@@ -368,6 +368,12 @@ pub struct ScopedGrant {
     pub authority_generation: Generation,
 }
 
+impl rtk_proto::Statement for ScopedGrant {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.template.apply/1", KeyClass::OrgRoot)
+    }
+}
+
 impl ScopedGrant {
     /// Construct a grant after enforcing its lifetime bound.
     pub fn new(
@@ -422,17 +428,30 @@ impl ScopedGrant {
         principal: PrincipalId,
         operation: &OperationRequest,
     ) -> bool {
+        self.active_for(registry, now, principal) && self.target.matches(operation)
+    }
+
+    pub(crate) fn active_for(
+        &self,
+        registry: &crate::OperationRegistry,
+        now: Timestamp,
+        principal: PrincipalId,
+    ) -> bool {
         self.validate_lifetime(registry).is_ok()
             && self.grantee == principal
             && now >= self.issued_at
             && now <= self.expiry
-            && self.target.matches(operation)
     }
 }
 
 /// The target part of a scoped grant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GrantTarget {
+    /// Applying templates before the space exists (§6.15). Never a right within a space.
+    TemplatePublisher {
+        issuer: rtk_types::OrgId,
+        publisher: rtk_types::OrgId,
+    },
     /// One space.
     Space(SpaceId),
     /// One thread in one space.
@@ -450,6 +469,7 @@ pub enum GrantTarget {
 impl GrantTarget {
     pub fn matches(&self, operation: &OperationRequest) -> bool {
         match self {
+            Self::TemplatePublisher { .. } => false,
             Self::Space(space) => operation.space == Some(*space),
             Self::Thread(space, thread) => {
                 operation.space == Some(*space) && operation.thread == Some(*thread)

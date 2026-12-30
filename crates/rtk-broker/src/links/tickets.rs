@@ -41,10 +41,23 @@ where
             return Err(BrokerError::not_found());
         }
         let facts = facts(shared, declaration).await?;
-        let reservation = store
+        let mut reservation = store
             .reserve_ticket(submission, ip, async { Ok(facts) }, &signer.compute)
             .await
             .map_err(refused)?;
+        // Revocation can precede removal from the roster. A recorded reply still
+        // wins, even after revocation, and only its original holder can fetch it.
+        if declaration.verb == LinkVerb::Enroll
+            && matches!(
+                reservation.answer,
+                rtk_links::tickets::TicketAnswer::Consumed { reply: None }
+            )
+            && shared
+                .is_revoked(declaration.creator, declaration.device)
+                .await?
+        {
+            reservation.answer = rtk_links::tickets::TicketAnswer::OutcomeUnknown;
+        }
         if declaration.verb == LinkVerb::JoinGuest {
             // A prior reservation may have answered without a new store commit.
             rtk_links::serving::begin_effect();

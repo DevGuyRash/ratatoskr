@@ -236,6 +236,7 @@ impl Ticket {
             ..certificate()
         };
         let consume = tickets::TicketConsume {
+            check_only: false,
             consume,
             reply: None,
         };

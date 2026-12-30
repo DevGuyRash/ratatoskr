@@ -192,7 +192,10 @@ fn validate_rules(
         .clone()
         .unwrap_or_else(|| record.policy.rights_at(principal, ctx.now));
     for grant in &rules.grants {
-        if grant.grantee != principal
+        if matches!(
+            grant.target,
+            rtk_policy::GrantTarget::TemplatePublisher { .. }
+        ) || grant.grantee != principal
             || grant.issued_at > ctx.now.saturating_add(crate::governance::CLOCK_SKEW)
         {
             return Err(Outcome::PolicyDenied.into());

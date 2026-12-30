@@ -127,14 +127,19 @@ pub enum SdkError {
     /// without hearing of it (§4.3, §7.7): `policy-input-stale`.
     #[error("policy-input-stale: {}", MAY_BE_BEHIND)]
     MayBeBehind,
-    /// No publisher-to-controller binding is available for §6.15.
-    #[error("This build cannot check an organization's template yet.")]
-    OrganizationTemplateUnavailable,
     /// A re-issue already led to an enrollment, possibly since the last backup.
     #[error(
         "The replacement {0} already enrolled. If the member is still active and lost everything, re-identify them and request a re-issue for {0}."
     )]
     ReplacementEnrolled(rtk_types::PrincipalId),
+    /// The creator disappeared after consumption but before posting an answer.
+    #[error(
+        "The link was used. Ask the organization to check whether it enrolled this device before trying another link."
+    )]
+    EnrollmentUnresolved,
+    /// The publisher is known but the principal lacks a matching home-org grant.
+    #[error("Your organization must grant you template:apply for publisher {0}.")]
+    TemplateGrantRequired(rtk_types::OrgId),
     /// The high-risk rights of this device are withheld (§4.6): `policy-denied`, and why.
     #[error("policy-denied: {0}")]
     Withheld(Withheld),
@@ -335,9 +340,10 @@ impl HasOutcome for SdkError {
             SdkError::Failpoint(_) => Outcome::Failed,
             SdkError::Invalid(_) => Outcome::Malformed,
             SdkError::CeremonyRequired(_) => Outcome::CeremonyRequired,
-            SdkError::SpaceIsPublic
-            | SdkError::ReplacementEnrolled(_)
-            | SdkError::OrganizationTemplateUnavailable => Outcome::PolicyDenied,
+            SdkError::EnrollmentUnresolved => Outcome::OutcomeUnknown { reason: None },
+            SdkError::ReplacementEnrolled(_)
+            | SdkError::SpaceIsPublic
+            | SdkError::TemplateGrantRequired(_) => Outcome::PolicyDenied,
             SdkError::HandlingBegun => Outcome::CasConflict,
             SdkError::Withheld(_) => Outcome::PolicyDenied,
             SdkError::MayBeBehind => Outcome::PolicyInputStale,
@@ -366,7 +372,7 @@ impl HasOutcome for SdkError {
                 Some("Check the configured independent witnesses and refresh the key log. Retry with a fresh checkpoint signed by the required witnesses.".into()),
             SdkError::OriginalUnknown(_) | SdkError::RecoveryStep { .. } | SdkError::AudienceChanged(..) | SdkError::CardsPending => Some(self.to_string()),
             SdkError::SuccessionHistory(gap) => gap.explanation(),
-            SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::EnrollmentUnresolved | SdkError::TemplateGrantRequired(_) => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),
             Self::Retention(rtk_retention::Error::DefaultCeilingBelowFloor) => Some(self.to_string()),
