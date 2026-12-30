@@ -170,7 +170,9 @@ impl Declaration {
             text.push_str(". Only age protects the exported box. The source space's MLS profile ends at export. Use a native client or local decryptor. In a browser the host's scripts can read the fragment key.");
         }
         if self.level == LinkLevel::L2 {
-            text.push_str(" Anyone with the full URL and box can guess the passphrase offline. Use a generated passphrase and share it separately.");
+            text.push_str(" With the full URL the holder can unwrap the outer layer and guess the passphrase offline. ");
+            text.push_str(rtk_crypto::WEAK_PASSPHRASE_WARNING);
+            text.push_str(" Use a generated passphrase and share it separately.");
         }
         if let Some(short) = self.shortener_disclosure() {
             text.push(' ');
@@ -348,6 +350,51 @@ pub fn prepare_with_defaults(
     registry: &OperationRegistry,
     settings: &OperationalDefaults,
 ) -> Result<CreationPlan> {
+    resolve(spec, authority, now, registry, settings)?
+        .authorize(authority.confirmed_scope, authority.approved_scope)
+}
+
+/// A proposed disclosure can be rendered and signed, but never activated (§6.9).
+pub struct CreationDraft(CreationPlan);
+
+impl CreationDraft {
+    pub fn declaration(&self) -> &Declaration {
+        self.0.declaration()
+    }
+
+    /// Only the execution driver supplies these verified decisions. They must cover
+    /// the exact same immutable scope and destination as this proposal.
+    pub fn authorize(
+        self,
+        confirmed_scope: Option<[u8; 32]>,
+        approved_scope: Option<[u8; 32]>,
+    ) -> Result<CreationPlan> {
+        let declaration = &self.0.declaration;
+        let operation = &self.0.operation;
+        let scope_digest = declaration.confirmation_scope()?;
+        if operation.ceremony_required && confirmed_scope != Some(scope_digest) {
+            let mut id = [0; 16];
+            id.copy_from_slice(&scope_digest[..16]);
+            return Err(Error {
+                confirmation_scope: Some(scope_digest),
+                ..Error::ceremony(ProposalId::from_bytes(id))
+            });
+        }
+        let scope_digest = declaration.scope.digest()?;
+        if operation.approval_required && approved_scope != Some(scope_digest) {
+            return Err(Error::denied());
+        }
+        Ok(self.0)
+    }
+}
+
+pub fn resolve(
+    spec: CreateSpec,
+    authority: &CreationAuthority,
+    now: Timestamp,
+    registry: &OperationRegistry,
+    settings: &OperationalDefaults,
+) -> Result<CreationDraft> {
     settings
         .validate()
         .map_err(|o| Error::new(o, "operational settings"))?;
@@ -570,24 +617,11 @@ pub fn prepare_with_defaults(
         serving_only: earliest.is_some(),
         admission_key: spec.admission_key,
     };
-    let scope_digest = declaration.confirmation_scope()?;
-    if operation.ceremony_required && authority.confirmed_scope != Some(scope_digest) {
-        let mut id = [0; 16];
-        id.copy_from_slice(&scope_digest[..16]);
-        return Err(Error {
-            confirmation_scope: Some(scope_digest),
-            ..Error::ceremony(ProposalId::from_bytes(id))
-        });
-    }
-    let scope_digest = declaration.scope.digest()?;
-    if operation.approval_required && authority.approved_scope != Some(scope_digest) {
-        return Err(Error::denied());
-    }
-    Ok(CreationPlan {
+    Ok(CreationDraft(CreationPlan {
         decision,
         operation,
         declaration,
-    })
+    }))
 }
 /// The immutable selection that a gateway can check in one read (§13.8).
 pub const MAX_GATEWAY_SOURCES: usize = 64;

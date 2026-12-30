@@ -312,6 +312,15 @@ pub(crate) fn required(record: &SpaceRecord, descriptor: &rtk_policy::OperationD
         || (record.policy.policy.approvals_on_e3 && descriptor.effect_class == EffectClass::E3)
 }
 
+/// A human with approval:sign may confirm their own gateway link unless the
+/// space requires independent E3 approval (§6.9, §13.5). No other operation changes.
+pub(crate) fn excluded_requester(
+    record: &SpaceRecord,
+    held: &RequestRecord,
+) -> Option<PrincipalId> {
+    (held.op != "link:create:L3" || record.policy.policy.approvals_on_e3).then_some(held.requester)
+}
+
 /// The approvers a space's policy names (§6.9): the members holding `approval:sign`, never one of
 /// `excluded`, such as the requester itself.
 pub(crate) fn named_approvers(
@@ -544,7 +553,7 @@ fn evaluate(
         schema: &descriptor.args_schema_id,
         scope: ceremony::operation_scope(op, args, held.message())?,
         request,
-        named: named_approvers(record, &[held.requester], ctx.now),
+        named: named_approvers(record, excluded_requester(record, held).as_slice(), ctx.now),
         threshold: record.policy.approval_threshold.max(1),
         human_required: descriptor.ceremony_required,
         at: ctx.now,

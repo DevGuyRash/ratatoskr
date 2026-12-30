@@ -1402,6 +1402,26 @@ async fn grant_l3(world: &World, space: SpaceId) {
     world.client.wait_accepted(update, WAIT).await.unwrap();
 }
 
+async fn confirm_gateway(world: &World, link: rtk_types::LinkId) {
+    let Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) = world.client.create_link(link).await
+    else {
+        panic!("L3 creation must ask before disclosing");
+    };
+    let endpoint = &world.alice.endpoint;
+    let text = endpoint.proposal(proposal).await.unwrap().text;
+    assert!(
+        text.contains("https://gateway.example") && text.contains("Sources"),
+        "{text}"
+    );
+    assert!(endpoint.gateway_handoff(link).await.is_err());
+    let confirmation = common::confirmed(&world.alice, proposal).await;
+    let outbox = endpoint
+        .approve_with_ceremony(proposal, confirmation)
+        .await
+        .unwrap();
+    world.client.wait_accepted(outbox, WAIT).await.unwrap();
+}
+
 fn independent_gateway(principal: rtk_types::PrincipalId) -> rtk_sdk::links::NamedGateway {
     rtk_sdk::links::NamedGateway {
         principal,
@@ -1446,6 +1466,7 @@ async fn an_l3_link_is_created_for_its_gateway_to_import_and_ends_when_revoked()
     })
     .await;
     let prepared = prepared.into_inner().unwrap().unwrap();
+    confirm_gateway(&world, prepared.link).await;
     let created = world.client.create_link(prepared.link).await.unwrap();
     assert_eq!(created.summary.state, State::Live);
     let handoff = endpoint.gateway_handoff(prepared.link).await.unwrap();
@@ -1962,6 +1983,8 @@ async fn a_revocation_ends_the_links_path_in_another_members_label() {
         "request:root",
         "space:admin",
         "link:create:L3",
+        "approval:sign",
+        "approval:verify",
     ];
     let update = world
         .alice
@@ -2007,6 +2030,7 @@ async fn a_revocation_ends_the_links_path_in_another_members_label() {
     })
     .await;
     let link = prepared.into_inner().unwrap().unwrap().link;
+    confirm_gateway(&world, link).await;
     world.client.create_link(link).await.unwrap();
     common::eventually(&bob.endpoint, || async {
         counts_link(&bob.endpoint, space, link).await

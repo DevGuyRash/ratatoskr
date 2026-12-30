@@ -492,7 +492,10 @@ pub(crate) fn can_answer(
         EGRESS_OP => decidable::<EgressWebhook>(request, asker, member, ctx.now),
         _ => match crate::request::load(ctx.tx, space, request.request)? {
             Some(held) => {
-                held.requester != member && held.result.is_none() && ctx.now < held.deadline
+                let record = space::load(ctx.tx, space)?;
+                approval::excluded_requester(&record, &held) != Some(member)
+                    && held.result.is_none()
+                    && ctx.now < held.deadline
             }
             None => {
                 crate::safety::header_record(ctx, space, request.request)?

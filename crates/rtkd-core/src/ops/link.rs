@@ -743,6 +743,7 @@ async fn create(
     create_native(
         operation,
         Native {
+            default_expiry: input.expiry.is_none(),
             link: rtk_sdk::links::LinkCreate {
                 space: input.space,
                 level: input.level,
@@ -858,6 +859,7 @@ async fn intake_of(
 
 /// One planned creation and what the daemon keeps or does beside it.
 struct Native {
+    default_expiry: bool,
     link: rtk_sdk::links::LinkCreate,
     pass: Option<zeroize::Zeroizing<Vec<u8>>>,
     gateway: Option<rtk_sdk::links::NamedGateway>,
@@ -872,6 +874,7 @@ async fn create_native(
     context: &Arc<DispatchContext>,
 ) -> Result<Value> {
     let Native {
+        default_expiry,
         link: native,
         pass,
         gateway,
@@ -893,6 +896,12 @@ async fn create_native(
     }
     let shortener = native.shortener.clone();
     let prepared = match gateway {
+        Some(gateway) if default_expiry => {
+            endpoint
+                .endpoint()
+                .prepare_default_gateway_link(native, origin, gateway)
+                .await
+        }
         Some(gateway) => {
             endpoint
                 .endpoint()
@@ -908,6 +917,18 @@ async fn create_native(
     }
     let created = match client.create_link(prepared.link).await {
         Ok(created) => created,
+        Err(rtk_sdk::SdkError::Outcome(Outcome::DurablyQueued))
+            if prepared.declaration.level == rtk_types::LinkLevel::L3 =>
+        {
+            return crate::api::reported(
+                operation,
+                Outcome::DurablyQueued,
+                None,
+                Some(
+                    "Gateway link awaiting a human decision. Approvers can use rtk approval list. Repeat the same creation after confirmation.",
+                ),
+            );
+        }
         Err(rtk_sdk::SdkError::CeremonyRequired(proposal)) => {
             return crate::api::reported(
                 operation,
@@ -1084,6 +1105,7 @@ async fn paste(
     create_native(
         operation,
         Native {
+            default_expiry: false,
             link: rtk_sdk::links::LinkCreate {
                 space,
                 level: if pass.is_some() {

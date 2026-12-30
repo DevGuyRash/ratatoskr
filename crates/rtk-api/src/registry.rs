@@ -234,6 +234,7 @@ impl OperationSpec {
         use OperationId::*;
         match self.id {
             Join => result.push(F::TargetMismatch),
+            LinkCreate => result.push(F::DurablyQueued),
             ThreadCreate | SpaceCreate | TemplateApply => {
                 result.push(F::BurnConflictsRetentionFloor)
             }

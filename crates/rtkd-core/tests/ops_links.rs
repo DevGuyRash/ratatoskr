@@ -2,7 +2,6 @@
 //! Links and pastes through the daemon's local API (PRD §13.4–13.10): the creator receives its
 //! shareable URL only as a private handoff in its own transfer namespace, a holder opens the
 //! served box with the URL alone, and the lifecycle (read, list, revoke) is the broker's own.
-#[cfg(feature = "egress-proxy")]
 #[path = "support/governance.rs"]
 mod governance;
 #[path = "support/ops_l_api.rs"]
@@ -796,32 +795,11 @@ async fn refused_shortener() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
-    let (state, runtime, server, _, _) = support::broker_runtime().await;
-    let api = Api::start(state.path(), runtime.clone()).await;
+    let fixture = governance::Fixture::community_of_a_person().await;
+    let runtime = &fixture.members[0];
+    let api = Api::start(fixture.dirs[0].path(), runtime.clone()).await;
     let client = runtime.sequencer().await.unwrap();
-    // A gateway is a member of its own, and roles are for spaces that have members.
-    let mut policy =
-        rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Community).policy;
-    policy.floor.max_separation = rtk_types::ControllerSeparation::Cc3;
-    let space = rtk_api::dto::SpaceCreateRequest {
-        name: "served by a gateway".into(),
-        template: "template.community".parse().unwrap(),
-        confidentiality: policy.confidentiality,
-        discoverability: policy.discoverability,
-        required_capabilities: vec![],
-        required_proven: Vec::new(),
-        keep_little: false,
-        default_burn: None,
-        retention: None,
-        policy: Some(policy),
-        profile: Default::default(),
-        history_policy: Default::default(),
-        archive_custodians: vec![],
-        witnesses: None,
-        kt_max_staleness: None,
-        verified_within: None,
-    };
-    let space = completed(api.call::<ops::SpaceCreate>(&space).await).space;
+    let space = fixture.space;
     let info = runtime.endpoint().space_info(space).await.unwrap();
     let mut compose = rtk_sdk::Compose::new(
         space,
@@ -850,14 +828,9 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         space,
         level: LinkLevel::L3,
         verb: rtk_policy::LinkVerb::View,
-        mode: Some(rtk_policy::RetrievalMode::Repeatable),
+        mode: None,
         messages: vec![sent],
-        expiry: Some(
-            runtime
-                .endpoint()
-                .now()
-                .saturating_add(rtk_types::DurationMs::from_hours(2)),
-        ),
+        expiry: None,
         rights: vec![],
         gateway: Some(runtime.principal()),
         approval: None,
@@ -911,6 +884,42 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         role.reply
     );
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let proposal = loop {
+        match api.call::<ops::LinkCreate>(&request).await.reply {
+            Reply::Reported {
+                outcome: Outcome::CeremonyRequired,
+                proposal_id: Some(id),
+                ..
+            } => break id,
+            Reply::Completed { .. } => panic!("gateway served without approval"),
+            reply => assert!(tokio::time::Instant::now() < deadline, "{reply:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let rendered = runtime.endpoint().proposal(proposal).await.unwrap();
+    assert!(rendered.text.contains("gateway operator"));
+    assert!(rendered.text.contains("gateway account"));
+    let signed = rtk_proto::Signed::sign(
+        rtk_proto::CeremonyConfirmation {
+            proposal,
+            class: rendered.proposal.class,
+            rendered: rendered.digest,
+            decision: rtk_proto::CeremonyDecision::Confirm,
+            channel: rtk_proto::CeremonyChannel::SeparateDevice,
+            device: runtime.device(),
+            confirmed_at: runtime.endpoint().now(),
+        },
+        &fixture.devices[0],
+    )
+    .unwrap();
+    completed(
+        api.call::<ops::Confirm>(&ConfirmRequest {
+            proposal,
+            confirmation: Some(Rce::new(&signed).unwrap()),
+            secret_grants: vec![],
+        })
+        .await,
+    );
     let created = loop {
         match api.call::<ops::LinkCreate>(&request).await.reply {
             Reply::Completed { result } => break result,
@@ -919,6 +928,7 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     assert_eq!(created.level, LinkLevel::L3);
+    assert_eq!(created.mode, rtk_policy::RetrievalMode::Once);
     let bytes = take(
         &api,
         created.credential_transfer.unwrap(),
@@ -932,7 +942,8 @@ async fn an_l3_link_is_handed_to_its_gateway_through_the_local_api() {
     let creation: rtk_proto::Signed<rtk_links::wire::CreateRequest> =
         serde_json::from_value(handoff.creation).unwrap();
     drop(creation);
-    server.shutdown().await;
+    api.close().await;
+    fixture.close().await;
 }
 
 /// The custodian's side of a shortener use in this test: the reviewed `shlink` adapter's plan and
