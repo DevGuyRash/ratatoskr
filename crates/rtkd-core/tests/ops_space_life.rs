@@ -1877,7 +1877,7 @@ async fn a_member_that_was_away_learns_the_closure(closure: Closure) {
         held.is_some()
     })
     .await;
-    let target = held.unwrap().message;
+    let target = held.unwrap().message.unwrap();
     drop(life.api.remove(2));
     drop(life.f.members.remove(2));
 
