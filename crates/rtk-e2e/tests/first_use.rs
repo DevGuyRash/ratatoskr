@@ -541,6 +541,10 @@ fn agents_stop_answering_each_other_and_quiet_hours_hold_back_a_wake() {
     let explain = json!({"target": message, "diagram": false}).to_string();
     let explained = machine.done(None, &["explain", "--args", &explain]);
     assert_eq!(
+        explained["detail"]["sender_privacy"],
+        "Where sender privacy matters: a deployment that needs it runs Ratatoskr over an anonymity network and accepts that the broker still sees which authenticated device submitted each message."
+    );
+    assert_eq!(
         explained["wake"]["outcome"],
         "wake-denied: recipient-policy"
     );

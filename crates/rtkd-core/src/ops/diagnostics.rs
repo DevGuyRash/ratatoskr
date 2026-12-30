@@ -1350,6 +1350,8 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                detail["sender_privacy"] =
+                    Value::String(rtk_policy::SENDER_PRIVACY_STATEMENT.into());
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
