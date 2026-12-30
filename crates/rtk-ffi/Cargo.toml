@@ -11,6 +11,16 @@ publish.workspace = true
 [lib]
 crate-type = ["rlib", "staticlib", "cdylib"]
 
+# What an endpoint in the host's process can do, as in the shipped `rtkd`. What needs a process of
+# its own stays out. A small frontend builds with `--no-default-features`.
+[features]
+default = ["calls", "lan", "notify", "ohttp", "openpgp"]
+calls = ["rtkd-core/calls"]
+lan = ["rtkd-core/lan"]
+notify = ["rtkd-core/notify"]
+ohttp = ["rtkd-core/ohttp"]
+openpgp = ["rtkd-core/openpgp"]
+
 [dependencies]
 rtk-sdk.workspace = true
 rtkd-core.workspace = true

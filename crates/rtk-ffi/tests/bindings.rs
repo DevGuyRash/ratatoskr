@@ -49,8 +49,7 @@ fn a_python_program_uses_the_generated_bindings() {
         .filter_map(|name| name.as_str().map(PathBuf::from))
         .find(|name| name.ends_with("librtk_ffi.so"))
         .unwrap();
-    let state = directory.path().join("state");
-    rtk_crypto::private_fs::create_dir_all(&state).unwrap();
+    let state = rtk_testkit::private_tempdir().unwrap();
     let output = Command::new("python3")
         .arg("-B")
         .arg(concat!(
@@ -58,7 +57,7 @@ fn a_python_program_uses_the_generated_bindings() {
             "/tests/support/client.py"
         ))
         .arg(library)
-        .arg(&state)
+        .arg(state.path())
         .env("PYTHONPATH", &bindings)
         .output()
         .unwrap();

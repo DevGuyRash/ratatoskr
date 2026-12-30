@@ -155,7 +155,8 @@ impl Operations {
         request: Request,
         secret: Option<Zeroizing<Vec<u8>>>,
     ) -> Result<Value, Outcome> {
-        tokio::spawn(async move { self.carry_out(request, secret).await })
+        let context = rtk_api::operation_context(request.operation(), log::Context::client());
+        tokio::spawn(context.scope(async move { self.carry_out(request, secret).await }))
             .await
             .unwrap_or(Err(Outcome::OutcomeUnknown { reason: None }))
     }
@@ -203,7 +204,6 @@ impl Operations {
                 Refused,
                 Step::Api,
                 "operation returned a refusal to the host program",
-                operation = operation.as_str(),
                 outcome = outcome
             );
         }
