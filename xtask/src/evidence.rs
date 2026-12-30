@@ -468,3 +468,73 @@ fn test_result(
     };
     rtk_codec::to_vec(&run).map_err(|e| e.to_string())
 }
+
+/// §22.2. Require a fresh full run on *every* release, including replacements
+/// inside a provider that leave the package name and version unchanged. Called
+/// only after the complete CI verdict on the freshly emptied results directory.
+pub fn require_release_runs(results: &Path) -> Result<(), String> {
+    let gaps = crate::results::unproven(results)?;
+    if !gaps.is_empty() {
+        return Err(gaps.join("\n"));
+    }
+    let log_passed = |program: &str, case: &str| {
+        let path = results.join("programs").join(format!("{program}.log"));
+        let log = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let expected = format!("test {case} ... ok");
+        if !log.lines().any(|line| line == expected) {
+            return Err(format!("{program}: missing passing release case {case}"));
+        }
+        Ok(())
+    };
+    for (program, case) in [
+        (
+            "rtk-mls.test.lifecycle",
+            "three_members_aad_removal_exporters_and_epoch_stale",
+        ),
+        (
+            "rtk-store.test.apply_state",
+            "sqlite_domain_tables_and_burn_commit_with_journal_progress",
+        ),
+        (
+            "rtk-wasm.test.runtime.all-features",
+            "differential_numeric_results_and_traps",
+        ),
+        (
+            "rtk-wasm.test.runtime.all-features",
+            "differential_structural_and_resource_corpus",
+        ),
+    ] {
+        log_passed(program, case)?;
+    }
+    let mut pending = std::collections::BTreeSet::new();
+    for &(package, suite, case, target) in CASES {
+        log_passed(&format!("{package}.test.{suite}"), case)?;
+        pending.insert((case.to_owned(), target.to_owned()));
+    }
+    for entry in std::fs::read_dir(results.join("capability-runs")).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        for record in read_records(&path, false)? {
+            let run = record.run();
+            if run.outcome != RunOutcome::Passed {
+                return Err(format!("release case {} did not pass", run.case));
+            }
+            use rtk_labels::evidence::ResultTarget;
+            let target = match &run.target {
+                ResultTarget::Capability(id) => id.to_string(),
+                ResultTarget::Group(group) => group.clone(),
+                _ => continue,
+            };
+            if run.kind == EvidenceKind::Implementation
+                && run
+                    .configuration
+                    .starts_with("default-features;test-executable;")
+            {
+                pending.remove(&(run.case.clone(), target));
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(format!("missing release evidence: {pending:?}"));
+    }
+    Ok(())
+}

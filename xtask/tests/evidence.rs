@@ -522,3 +522,18 @@ fn reach_publication_requires_a_complete_class_in_one_run() {
         serde_json::from_slice(&std::fs::read(root.join("tested-agents.json")).unwrap()).unwrap();
     assert_eq!(failed["tested"], serde_json::json!({}));
 }
+
+#[test]
+fn release_requires_the_provider_runs_even_with_no_claims() {
+    let directory = tempfile::tempdir().unwrap();
+    let logs = directory.path().join("programs");
+    std::fs::create_dir(&logs).unwrap();
+    let check = || evidence::require_release_runs(directory.path()).unwrap_err();
+    assert!(check().contains("rtk-mls.test.lifecycle"));
+    let log = logs.join("rtk-mls.test.lifecycle.log");
+    let case = "test three_members_aad_removal_exporters_and_epoch_stale ... ";
+    std::fs::write(&log, format!("{case}ignored\n")).unwrap();
+    assert!(check().contains("missing passing release case"));
+    std::fs::write(&log, format!("{case}ok\n")).unwrap();
+    assert!(check().contains("rtk-store.test.apply_state"));
+}
