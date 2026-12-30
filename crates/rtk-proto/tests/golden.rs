@@ -339,6 +339,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 2,
                 &SendMessage {
+                    parent_proof: None,
                     header: sent.deliver.header.clone(),
                     mls: vec![0xee; 8],
                     device_generation: 12,

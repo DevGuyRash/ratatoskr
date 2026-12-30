@@ -733,16 +733,7 @@ pub struct Readmitters {
     pub principals: Vec<PrincipalId>,
 }
 
-/// A sequenced parent request's proof, from the broker that sequenced it: its broker-signed
-/// annotation and its sender-signed header (§6.4: ancestry across brokers is checked against a
-/// signed receipt).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParentProof {
-    /// The parent's delivery annotation, signed by its sequencer.
-    pub annotation: SignedAnnotation,
-    /// The parent's header.
-    pub header: SignedHeader,
-}
+pub use rtk_proto::ParentProof;
 
 /// A child request whose parent another broker sequenced, with the parent's proof.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

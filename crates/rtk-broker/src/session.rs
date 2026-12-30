@@ -3000,9 +3000,12 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &result)?])
         }
-        (caps::SIGNATURE_BINDING, core_ops::SEND | wire::ops::SEND_RELAYED) => {
+        (
+            caps::SIGNATURE_BINDING,
+            core_ops::SEND | wire::ops::SEND_RELAYED | wire::ops::SEND_CHILD,
+        ) => {
             let bundled = frame.is::<wire::RelayedSend>();
-            let (caller, message) = if bundled {
+            let (caller, mut message) = if bundled {
                 let relayed: wire::RelayedSend = frame.open()?;
                 // Authenticate the whole send before asking a partner about the device.
                 let relayed = run_compute(shared, move || {
@@ -3016,22 +3019,26 @@ where
                 let sender = relayed_sender(shared, session, &relayed).await?;
                 let message = relayed.message.statement;
                 (sender, message)
+            } else if frame.is::<wire::ChildSend>() {
+                let child: wire::ChildSend = frame.open()?;
+                let mut message = child.message;
+                if message.parent_proof.is_some() {
+                    return Err(BrokerError::refused(Outcome::Malformed));
+                }
+                message.parent_proof = Some(Box::new(child.parent));
+                (caller, message)
             } else {
                 (caller, frame.open::<SendMessage>()?)
             };
             check_header(shared, &caller, &message.header).await?;
+            let parent = match message.parent_proof.take() {
+                Some(proof) => {
+                    Some(verify_parent(shared, &message.header.statement, *proof).await?)
+                }
+                None => None,
+            };
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            let accepted = send_message(shared, session, caller, message, None, bundled).await?;
-            Ok(vec![Frame::wrap(0, &accepted)?])
-        }
-        (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
-            let child: wire::ChildSend = frame.open()?;
-            let message = child.message;
-            check_header(shared, &caller, &message.header).await?;
-            crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
-            let accepted =
-                send_message(shared, session, caller, message, Some(parent), false).await?;
+            let accepted = send_message(shared, session, caller, message, parent, bundled).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {

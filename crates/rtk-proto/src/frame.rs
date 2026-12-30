@@ -155,6 +155,17 @@ pub mod ops {
     pub const OVERLOADED: &str = "overloaded";
 }
 
+/// A sequenced parent request's proof, from the broker that sequenced it: its broker-signed
+/// annotation and its sender-signed header (§6.4: ancestry across brokers is checked against a
+/// signed receipt).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentProof {
+    /// The parent's delivery annotation, signed by its sequencer.
+    pub annotation: SignedAnnotation,
+    /// The parent's header.
+    pub header: SignedHeader,
+}
+
 /// Submit a message (§5): the sender-signed header and the MLS message. The device's monotonic
 /// state generation rides along, signed with the frame batch (§4.6).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +178,10 @@ pub struct SendMessage {
     pub mls: Vec<u8>,
     /// The device's monotonic state generation.
     pub device_generation: u64,
+    /// The receipt for a parent on another sequencer (§6.4). In a bundle
+    /// the device signs this together with the child, including its presence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_proof: Option<Box<ParentProof>>,
 }
 
 /// The broker accepted a send: the `accepted-by-broker` receipt, the annotation with the

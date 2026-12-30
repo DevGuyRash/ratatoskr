@@ -2499,6 +2499,7 @@ pub(crate) fn for_release(
         crate::transparent::epoch(&record, &header.statement.kind, &mls)?;
     }
     Ok(Some(SendMessage {
+        parent_proof: None,
         header,
         mls,
         device_generation: generation,
