@@ -1520,12 +1520,35 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         team.bob.endpoint.history(team.space).await.unwrap().len(),
         before
     );
+    let own = completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Wake(message),
+            diagram: false,
+        })
+        .await,
+    );
+    let sequenced = own
+        .lifecycle
+        .iter()
+        .find(|step| step.stage == TraceStage::Sequenced)
+        .unwrap();
+    assert!(
+        own.lifecycle
+            .iter()
+            .any(|step| step.stage == TraceStage::Accepted && step.at == sequenced.at)
+    );
     let explanation = completed(
         b.call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::Wake(message),
             diagram: true,
         })
         .await,
+    );
+    assert!(
+        explanation
+            .lifecycle
+            .iter()
+            .any(|step| step.stage == TraceStage::Validated)
     );
     assert_eq!(explanation.generation, Some(Generation(1)));
     assert_eq!(
@@ -1599,14 +1622,27 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         .unwrap();
     team.a.wait_accepted(id, WAIT).await.unwrap();
     team.settle().await;
-    refused(
-        b.call::<ops::Explain>(&ExplainRequest {
-            target: ExplainTarget::Message(message),
-            diagram: false,
-        })
-        .await,
-        Outcome::NotVisible,
-    );
+    for reference in [
+        message,
+        rtk_types::MessageRef {
+            space: rtk_types::SpaceId::from_bytes([239; 16]),
+            ..message
+        },
+    ] {
+        for target in [
+            ExplainTarget::Message(reference),
+            ExplainTarget::Wake(reference),
+        ] {
+            refused(
+                b.call::<ops::Explain>(&ExplainRequest {
+                    target,
+                    diagram: true,
+                })
+                .await,
+                Outcome::NotFound,
+            );
+        }
+    }
     a.close().await;
     b.close().await;
     close_broker_client(team.a).await;
@@ -2754,13 +2790,47 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
         assert!(observed.entries.iter().any(|entry| matches!(
             rtk_broker::endpoint_evidence::evidence_event(entry).unwrap(), Some(rtk_proto::EvidenceEvent::Attempt(attempt)) if attempt.record().statement.request_id == request
         )), "native journal has no request attempt");
+        let sent = team.alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&team.alice.endpoint, || async {
+            team.alice
+                .endpoint
+                .receipts(sent)
+                .await
+                .unwrap()
+                .iter()
+                .any(|receipt| receipt.kind() == rtk_proto::ReceiptKind::Validated)
+        })
+        .await;
+        let sent_trace = completed(
+            a.call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Message(sent),
+                diagram: false,
+            })
+            .await,
+        );
+        let validation = sent_trace
+            .receipts
+            .iter()
+            .find(|r| r.kind == "validated")
+            .unwrap();
+        assert!(
+            sent_trace
+                .lifecycle
+                .iter()
+                .any(|event| event.stage == TraceStage::Validated && event.at == validation.at)
+        );
+        // A recovery already in progress must still own its challenge and cursor
+        // after independent live explanations, even if they finish concurrently.
+        team.alice
+            .endpoint
+            .begin_evidence_replay(team.space)
+            .await
+            .unwrap();
         for api in [&a, &b] {
             let input = ExplainRequest {
                 target: ExplainTarget::Request(request),
                 diagram: true,
             };
-            // Each call opens its own local API connection. Poll all three together so
-            // their on-demand replays contend for this endpoint's one space cursor.
             let explanations = tokio::join!(
                 api.call::<ops::Explain>(&input),
                 api.call::<ops::Explain>(&input),
@@ -2801,6 +2871,10 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
                         .iter()
                         .any(|item| item.contains("role version"))
                 );
+                assert_eq!(
+                    detail["authority_events"].as_array().unwrap().len(),
+                    explanation.authority.len()
+                );
                 assert!(!explanation.authority.is_empty());
                 assert!(
                     explanation
@@ -2817,6 +2891,14 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
                 );
             }
         }
+        let cursor = team
+            .alice
+            .endpoint
+            .replay_evidence(team.space, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(cursor.position, 0);
+        team.a.synchronize_evidence(team.space).await.unwrap();
         let request_message = team.alice.endpoint.sent_ref(id).await.unwrap();
         let locator = team
             .bob
@@ -3481,6 +3563,35 @@ async fn webhook_removal_checks_owner_and_kind_and_returns_the_durable_head() {
         .unwrap();
     assert_eq!(head[0].head.generation, committed.generation);
     assert_eq!(head[0].head.position, committed.seq.0);
+    let id = team
+        .alice
+        .endpoint
+        .send_text(team.space, team.thread, "after removal".into())
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let message = team.alice.endpoint.sent_ref(id).await.unwrap();
+    for target in [
+        ExplainTarget::Message(message),
+        ExplainTarget::Wake(message),
+    ] {
+        let result = completed(
+            a.call::<ops::Explain>(&ExplainRequest {
+                target,
+                diagram: true,
+            })
+            .await,
+        );
+        let index = result
+            .authority
+            .iter()
+            .position(|item| item.decode().unwrap() == head[0].head)
+            .unwrap();
+        assert_eq!(
+            result.detail.unwrap()["authority_events"][index],
+            serde_json::json!({"position":committed.seq.0,"generation":committed.generation,"category":"registration-removal"})
+        );
+    }
     assert_eq!(
         completed(a.call::<ops::WebhookRemove>(&lookup).await),
         committed
@@ -3813,4 +3924,242 @@ fn policy_for_report(team: &Team, payload: &rtk_proto::SecretPayload) -> Vec<u8>
     }
     .encode()
     .unwrap()
+}
+
+/// §21.1 keeps the version at each delegation even after further edits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_explanation_keeps_per_hop_versions_and_lower_settlement() {
+    let team = Team::new().await;
+    let ServiceBroker::Memory { _broker: broker } = &team._broker else {
+        unreachable!()
+    };
+    let endpoint = &team.alice.endpoint;
+    let space = team.space;
+    let mut requests = Vec::new();
+    for version in 0..3 {
+        let change = endpoint
+            .write_role(
+                space,
+                rtk_sdk::RoleWrite {
+                    role: "reviewers".into(),
+                    expected: Generation(version),
+                    rights: [Right::new("send").unwrap()].into(),
+                    holders: [team.alice.principal].into(),
+                    constraints: Default::default(),
+                    parents: Vec::new(),
+                    expires: None,
+                    reason: format!("review round {version}"),
+                    stop: Default::default(),
+                },
+                if version == 0 {
+                    rtk_sdk::RoleMutation::Create
+                } else {
+                    rtk_sdk::RoleMutation::Edit
+                },
+            )
+            .await
+            .unwrap();
+        team.a.wait_accepted(change, WAIT).await.unwrap();
+        eventually(endpoint, || async {
+            endpoint
+                .role_record(space, "reviewers".into())
+                .await
+                .is_ok_and(|role| role.version == Generation(version + 1))
+        })
+        .await;
+        let capability = endpoint
+            .request_capability(space, "send".into(), DurationMs::from_hours(2))
+            .await
+            .unwrap();
+        let (id, request) = endpoint
+            .request_with_budget(
+                rtk_sdk::RequestSpec {
+                    space,
+                    thread: team.thread,
+                    op: "send".into(),
+                    args: Vec::new(),
+                    capability,
+                    deadline: team.pki.now().saturating_add(DurationMs::from_hours(1)),
+                    parent: requests.last().copied(),
+                    audience: Audience::ThreadSubscribers,
+                    wake: WakeLevel::None,
+                    wake_targets: Default::default(),
+                },
+                (version == 2).then(|| rtk_proto::BudgetClaim {
+                    ledger: "tokens".into(),
+                    amount: 17,
+                }),
+            )
+            .await
+            .unwrap();
+        team.a.wait_accepted(id, WAIT).await.unwrap();
+        requests.push(request);
+    }
+    let request = requests[2];
+    let header = broker
+        .log(space)
+        .await
+        .into_iter()
+        .find(|entry| entry.header.statement.request_id == request)
+        .unwrap()
+        .header
+        .statement;
+    let reservation = broker.signs(rtk_sdk::BudgetReservation {
+        space,
+        request,
+        ledger: "tokens".into(),
+        maximum: 17,
+        commitment: header.content_commitment,
+        policy_generation: endpoint.space_info(space).await.unwrap().policy_generation,
+        reserved_at: team.pki.now(),
+        expires: team.pki.now().saturating_add(DurationMs::from_hours(1)),
+    });
+    for member in [&team.alice, &team.bob] {
+        member
+            .endpoint
+            .record_budget_reservation(reservation.clone())
+            .await
+            .unwrap();
+    }
+    let seq = broker
+        .sequence_notice(
+            space,
+            rtk_broker::wire::Notice::BudgetSettled {
+                request,
+                ledger: "tokens".into(),
+                settlement: rtk_broker::budget::Settlement::Usage { actual: 7 },
+            },
+            None,
+        )
+        .await;
+    eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let (a, b) = team.sockets().await;
+    let trace = completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Request(request),
+            diagram: false,
+        })
+        .await,
+    );
+    assert_eq!(
+        trace.budgets,
+        vec![BudgetTrace {
+            request,
+            reserved: 17,
+            settled: Some(7),
+            unit: "tokens".into()
+        }]
+    );
+    assert_eq!(trace.role_version, Some(Generation(3)));
+    assert_eq!(trace.delegations.len(), 2);
+    for (index, hop) in trace.delegations.iter().enumerate() {
+        assert_eq!(hop.request, requests[index]);
+        assert_eq!(hop.principal, team.alice.principal);
+        assert_eq!(hop.generation, Generation(1));
+        assert_eq!(hop.role_version, Some(Generation(index as u64 + 1)));
+    }
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disclosure_explanation_requires_more_than_a_routed_header() {
+    use rtk_crypto::KeyStore;
+    let team = Team::new().await;
+    let mut compose = Compose::new(
+        team.space,
+        team.thread,
+        Payload::Text(TextPayload {
+            text: "addressed only to the sender".into(),
+            supersedes: None,
+        }),
+    );
+    compose.audience = Audience::Principals([team.alice.principal].into());
+    let id = team.alice.endpoint.send(compose).await.unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    team.settle().await;
+    let message = team.alice.endpoint.sent_ref(id).await.unwrap();
+    assert_eq!(
+        team.bob
+            .endpoint
+            .message_trace(message)
+            .await
+            .unwrap()
+            .entry
+            .status,
+        rtk_sdk::HistoryStatus::NotAddressed
+    );
+    let ledger_id = rtk_proto::LedgerId::from_bytes([76; 16]);
+    let signed = rtk_proto::Signed::sign(
+        rtk_proto::DisclosureIntent {
+            ledger_id,
+            attempt_id: rtk_types::AttemptId::from_bytes([77; 16]),
+            space: team.space,
+            object: rtk_proto::DisclosedObject::Message(message),
+            path: rtk_proto::DisclosurePath::Projection,
+            recipient_class: rtk_proto::RecipientClass::NamedSink,
+            host_operated: false,
+            actor: team.alice.device,
+            time: team.pki.now(),
+            expiry: None,
+        },
+        &team
+            .alice
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let id = team
+        .alice
+        .endpoint
+        .send(Compose::new(
+            team.space,
+            team.thread,
+            Payload::Control(rtk_proto::ControlPayload::Domain {
+                name: "rtk-sdk.disclosure".into(),
+                body: rtk_codec::to_vec(&signed).unwrap(),
+            }),
+        ))
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    team.settle().await;
+    let control = team.alice.endpoint.sent_ref(id).await.unwrap();
+    assert!(team.bob.endpoint.refusal(control).await.unwrap().is_none());
+    let (a, b) = team.sockets().await;
+    let input = ExplainRequest {
+        target: ExplainTarget::Disclosure(ledger_id.into()),
+        diagram: true,
+    };
+    assert!(
+        completed(a.call::<ops::Explain>(&input).await)
+            .mermaid
+            .is_some()
+    );
+    refused(b.call::<ops::Explain>(&input).await, Outcome::NotFound);
+    assert!(
+        team.bob
+            .endpoint
+            .disclosures(team.space, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    team.alice.endpoint.burn_local(message).await.unwrap();
+    assert!(
+        completed(a.call::<ops::Explain>(&input).await)
+            .detail
+            .is_some()
+    );
+    a.close().await;
+    b.close().await;
+    close_broker_client(team.a).await;
+    close_broker_client(team.b).await;
 }

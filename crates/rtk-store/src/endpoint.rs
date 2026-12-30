@@ -79,20 +79,31 @@ impl EndpointStore {
         &self,
         apply: impl FnOnce(&Transaction<'_>) -> StoreResult<T>,
     ) -> StoreResult<T> {
+        self.simulate(|tx| {
+            let before = tx.total_changes();
+            let value = apply(tx)?;
+            if tx.total_changes() != before {
+                return Err(StoreError::Invalid(
+                    "write during endpoint inspection".into(),
+                ));
+            }
+            Ok(value)
+        })
+    }
+
+    /// Evaluate a diagnostic replay in a disposable transaction (§21.1).
+    /// As with inspect, even a successful evaluation never commits.
+    pub fn simulate<T>(
+        &self,
+        apply: impl FnOnce(&Transaction<'_>) -> StoreResult<T>,
+    ) -> StoreResult<T> {
         let mut connection = self
             .connection
             .lock()
             .map_err(|_| StoreError::Backend("endpoint mutex poisoned".into()))?;
         let tx = connection.transaction().map_err(sqlite_error)?;
-        let before = tx.total_changes();
         let value = apply(&tx)?;
-        let changed = tx.total_changes() != before;
         tx.rollback().map_err(sqlite_error)?;
-        if changed {
-            return Err(StoreError::Invalid(
-                "write during endpoint inspection".into(),
-            ));
-        }
         Ok(value)
     }
 

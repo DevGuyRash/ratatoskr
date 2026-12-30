@@ -199,6 +199,45 @@ fn journal_key(ctx: &Ctx<'_>, principal: PrincipalId) -> Result<rtk_crypto::Veri
     Ok(partner.broker.broker)
 }
 
+pub(crate) fn device_events(
+    ctx: &Ctx<'_>,
+    principal: PrincipalId,
+    device: rtk_types::DeviceId,
+) -> Result<Vec<rtk_explain::explain::DeviceEvent>> {
+    let mut events = Vec::new();
+    for notice in entries_of(ctx.tx, principal, ctx.principal()? == principal)? {
+        if !matches!(notice.event, AuthorityEvent::IdentityRecord { .. }) {
+            continue;
+        }
+        let IdentityEvent::Record(IdentityRecord::DeviceSet(change)) = verify(ctx, &notice)? else {
+            continue;
+        };
+        if change.principal() != principal {
+            return Err(crate::store::corrupt("device journal principal"));
+        }
+        let category = match change {
+            DeviceSetChange::Admitted { certificate, .. }
+                if certificate.statement.device == device =>
+            {
+                "device-admitted"
+            }
+            DeviceSetChange::Removed { removal, .. } if removal.statement.device == device => {
+                "device-removal"
+            }
+            DeviceSetChange::KeyRotated { rotation, .. } if rotation.device == device => {
+                "device-key-rotated"
+            }
+            _ => continue,
+        };
+        events.push(rtk_explain::explain::DeviceEvent {
+            position: notice.receipt.statement.position,
+            at: notice.receipt.statement.sequenced_at,
+            category,
+        });
+    }
+    Ok(events)
+}
+
 fn verify(ctx: &Ctx<'_>, notice: &IdentityNotice) -> Result<IdentityEvent> {
     let key = journal_key(ctx, notice.receipt.statement.principal)?;
     verify_with(&key, notice)

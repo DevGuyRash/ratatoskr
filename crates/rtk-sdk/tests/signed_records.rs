@@ -590,6 +590,53 @@ async fn disclosure(
 }
 
 #[tokio::test]
+async fn a_space_reader_cannot_explain_or_list_an_unheld_range() {
+    let (pki, broker, member, space) = holder(8217).await;
+    let visible = disclosure(&pki, &member, &broker, space).await;
+    let hidden = rtk_proto::LedgerId::from_bytes([12; 16]);
+    let intent = Signed::sign(
+        rtk_proto::DisclosureIntent {
+            ledger_id: hidden,
+            attempt_id: rtk_types::AttemptId::from_bytes([13; 16]),
+            object: rtk_proto::DisclosedObject::ThreadRange {
+                thread: member.endpoint.space_info(space).await.unwrap().main_thread,
+                from: rtk_types::Seq(1),
+                to: rtk_types::Seq(100),
+            },
+            ..visible.statement.clone()
+        },
+        &member
+            .keystore
+            .signing_key(rtk_sdk::DEVICE_KEY)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    applies(
+        &member,
+        repeat(
+            &member,
+            &broker,
+            space,
+            "rtk-sdk.disclosure",
+            rtk_codec::to_vec(&intent).unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert!(matches!(
+        member
+            .endpoint
+            .explain_metadata(rtk_explain::explain::Target::Disclosure(hidden))
+            .await,
+        Err(SdkError::Outcome(rtk_types::Outcome::NotFound))
+    ));
+    let page = member.endpoint.disclosures(space, None, 1).await.unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].intent, visible);
+}
+
+#[tokio::test]
 async fn disclosure_repeat_checks_the_stored_signature() {
     let (_pki, broker, member, space) = holder(8116).await;
     let intent = disclosure(&_pki, &member, &broker, space).await;

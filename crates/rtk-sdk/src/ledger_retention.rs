@@ -255,6 +255,66 @@ pub(crate) fn maintain(inner: &Inner, now: Timestamp, rng: &mut dyn rtk_crypto::
     }
     Ok(())
 }
+/// A header routed without its body is insufficient (§6.3, §7.10). A local
+/// burn preserves the certificate authenticated at opening. A header-only
+/// tombstone never had that certificate.
+fn visible_object(held: &crate::receive::MessageRecord) -> bool {
+    held.has_content()
+        || (matches!(
+            held.status,
+            crate::receive::MessageStatus::Burned | crate::receive::MessageStatus::Commit
+        ) && held.sender_certificate.is_some()
+            && held.refused_at.is_none())
+}
+
+/// A range is in space sequence order. Missing positions might belong to
+/// the thread, so require coverage of the interval and a matching object.
+pub(crate) fn access(
+    ctx: &Ctx<'_>,
+    intent: &rtk_proto::DisclosureIntent,
+) -> Result<rtk_labels::ledger::DisclosureAccess> {
+    use rtk_proto::DisclosedObject;
+    let space = intent.space;
+    let record = crate::space::load(ctx.tx, space)?;
+    let principal = ctx.principal()?;
+    let member = record.policy.holds_at(principal, "read", ctx.now);
+    let inspect_disclosure = record
+        .policy
+        .holds_at(principal, "inspect:disclosure", ctx.now);
+    let object_visible = member
+        && !inspect_disclosure
+        && match &intent.object {
+            DisclosedObject::Message(message) => {
+                message.space == space
+                    && crate::receive::message(ctx.tx, space, message.seq)?
+                        .is_some_and(|held| held.reference() == *message && visible_object(&held))
+            }
+            DisclosedObject::ThreadRange { thread, from, to } => {
+                let mut matched = false;
+                for position in from.0..=to.0 {
+                    let Some(held) =
+                        crate::receive::message(ctx.tx, space, rtk_types::Seq(position))?
+                    else {
+                        return Ok(Default::default());
+                    };
+                    if held.header.statement.thread == *thread {
+                        if !visible_object(&held) {
+                            return Ok(Default::default());
+                        }
+                        matched = true;
+                    }
+                }
+                matched
+            }
+            DisclosedObject::Space => true,
+        };
+    Ok(rtk_labels::ledger::DisclosureAccess {
+        member,
+        object_visible,
+        inspect_disclosure,
+    })
+}
+
 impl Endpoint {
     /// Run the idempotent C1 maintenance pass. The daemon calls this at UTC day boundaries
     /// even when no API request arrives. An admitted compute-pool pass runs to completion.
@@ -284,33 +344,8 @@ impl Endpoint {
             let entry = book
                 .entry(ledger)
                 .ok_or(SdkError::from(Outcome::NotFound))?;
-            let policy = crate::space::load(ctx.tx, space)?;
-            let principal = ctx.principal()?;
-            let member = policy.policy.holds_at(principal, "read", ctx.now);
-            let visible = match &entry.intent().object {
-                rtk_proto::DisclosedObject::Message(message) => {
-                    crate::receive::message(ctx.tx, message.space, message.seq)?
-                        .is_some_and(|held| held.reference() == *message)
-                }
-                rtk_proto::DisclosedObject::ThreadRange { thread, .. } => ctx.tx.exists(
-                    crate::store::kind::THREAD,
-                    &crate::space::thread_key(space, *thread),
-                )?,
-                rtk_proto::DisclosedObject::Space => member,
-            };
-            book.visible_entry(
-                ledger,
-                rtk_labels::ledger::DisclosureAccess {
-                    member,
-                    object_visible: visible,
-                    inspect_disclosure: policy.policy.holds_at(
-                        principal,
-                        "inspect:disclosure",
-                        ctx.now,
-                    ),
-                },
-            )
-            .map_err(|e| SdkError::from(e.outcome()))?;
+            book.visible_entry(ledger, access(ctx, entry.intent())?)
+                .map_err(|e| SdkError::from(e.outcome()))?;
             let storage = key(space, ledger);
             let Some(record) = ctx.tx.get::<DetailRecord>(DETAILS, &storage)? else {
                 return Ok(DetailView::Reduced);

@@ -92,6 +92,12 @@ pub struct DisclosureAccess {
     pub inspect_disclosure: bool,
 }
 
+impl DisclosureAccess {
+    pub fn permits(self) -> bool {
+        self.inspect_disclosure || (self.member && self.object_visible)
+    }
+}
+
 /// A content-free endpoint declaration for UX-6. Broker observations remain separate receipts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisclosureEntryView {
@@ -380,7 +386,7 @@ impl DisclosureLedger {
         id: LedgerId,
         access: DisclosureAccess,
     ) -> Result<DisclosureEntryView, Error> {
-        if !access.inspect_disclosure && !(access.member && access.object_visible) {
+        if !access.permits() {
             return Err(Error::new(Outcome::NotFound, "disclosure entry"));
         }
         let entry = self

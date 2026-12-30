@@ -1845,7 +1845,7 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
         compromised_since: Some(now),
         journal_position: None,
     };
-    f.members[0]
+    let ack = f.members[0]
         .endpoint()
         .publish_device_revocation(&f.members[0].sequencer().await.unwrap(), &revocation)
         .await
@@ -1882,6 +1882,9 @@ async fn explain_external_key_bindings_and_controller_suspect_ranges_use_retaine
         } => result,
         other => panic!("revoked key metadata must remain visible: {other:?}"),
     };
+    let head = result.authority.last().unwrap().decode().unwrap();
+    assert_eq!(head.position, ack.position);
+    assert_eq!(result.generation, Some(head.generation));
     assert!(result.key.as_ref().unwrap().revoked);
     let detail = result.detail.unwrap();
     assert_eq!(detail["role_binding_evidence"], "unreviewed");

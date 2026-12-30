@@ -182,7 +182,12 @@ fn serialize_category<S: serde::Serializer>(
     v: &rtk_proto::AuthorityCategory,
     s: S,
 ) -> Result<S::Ok, S::Error> {
-    s.serialize_str(match v {
+    s.serialize_str(authority_category(*v))
+}
+
+/// Public, content-free name for the journal category (§19).
+pub fn authority_category(v: rtk_proto::AuthorityCategory) -> &'static str {
+    match v {
         rtk_proto::AuthorityCategory::Revocation => "revocation",
         rtk_proto::AuthorityCategory::RoleDowngrade => "role-downgrade",
         rtk_proto::AuthorityCategory::ControllerSet => "controller-set",
@@ -197,7 +202,7 @@ fn serialize_category<S: serde::Serializer>(
         rtk_proto::AuthorityCategory::RegistrationRemoval => "registration-removal",
         rtk_proto::AuthorityCategory::ConsentFilter => "consent-filter",
         rtk_proto::AuthorityCategory::RequestForceClose => "request-force-close",
-    })
+    }
 }
 impl AuthorityTrace {
     pub fn from_event(
@@ -412,8 +417,17 @@ pub struct DeviceReport {
     pub enforcement_scope: Option<&'static str>,
     pub id: DeviceId,
     pub principal: PrincipalId,
+    pub events: Vec<DeviceEvent>,
     pub revoked_at: Option<Timestamp>,
 }
+/// Only the matching device's verified receipt metadata, never the identity record.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeviceEvent {
+    pub position: u64,
+    pub at: Timestamp,
+    pub category: &'static str,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ControllerKey {
     pub id: ControllerKeyId,

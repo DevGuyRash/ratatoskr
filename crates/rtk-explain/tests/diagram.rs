@@ -21,6 +21,7 @@ fn report(text: String) -> ExplainReport {
         &Item::Device(DeviceReport {
             declared: None,
             enforcement_scope: None,
+            events: vec![],
             id: DeviceId::from_bytes([1; 16]),
             principal: principal(1),
             revoked_at: None,
@@ -49,6 +50,7 @@ fn large_traces_and_labels_fit_default_mermaid_limits_with_visible_omissions() {
     let item = Item::Device(DeviceReport {
         declared: None,
         enforcement_scope: None,
+        events: vec![],
         id: DeviceId::from_bytes([1; 16]),
         principal: principal(1),
         revoked_at: None,

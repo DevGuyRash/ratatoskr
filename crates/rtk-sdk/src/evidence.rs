@@ -9,6 +9,79 @@ use tokio::sync::OwnedMutexGuard;
 pub(crate) type ReplayLocks = crate::endpoint::SharedLocks<SpaceId>;
 
 impl crate::BrokerClient {
+    async fn evidence_page(
+        &self,
+        space: SpaceId,
+        nonce: [u8; 32],
+        after: u64,
+    ) -> Result<(
+        Vec<JournalEntry>,
+        Signed<EvidenceHead>,
+        rtk_crypto::VerifyingKey,
+    )> {
+        let frame = self
+            .domain_request(
+                rtk_proto::caps::SIGNATURE_BINDING
+                    .parse()
+                    .map_err(|_| SdkError::from(Outcome::Malformed))?,
+                "endpoint.evidence".into(),
+                rtk_broker::endpoint_evidence::SyncRequest {
+                    space,
+                    nonce,
+                    after,
+                },
+            )
+            .await?;
+        let page: rtk_broker::endpoint_evidence::EvidencePage = rtk_codec::from_slice(&frame.body)?;
+        let proof: Signed<EvidenceHead> = rtk_codec::from_slice(&rtk_codec::to_vec(&page.head)?)?;
+        let sequencer = self
+            .endpoint
+            .run(move |ctx| crate::sequencer::key(ctx, space))
+            .await?;
+        let statement = proof.verify(&sequencer)?;
+        if statement.space != space || statement.nonce != nonce {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        Ok((page.entries, proof, sequencer))
+    }
+
+    /// Stage only decoded evidence, checking every link before using the signed end.
+    /// Bound the disposable copy independently of the durable recovery path.
+    pub(crate) async fn diagnostic_replay(&self, space: SpaceId) -> Result<DiagnosticReplay> {
+        let nonce = self.endpoint.run(move |ctx| Ok(ctx.random())).await?;
+        let mut cursor = JournalHead::genesis(Scope::Space(space));
+        let mut events = Vec::new();
+        let mut remaining = 64 * 1024 * 1024_usize;
+        loop {
+            let (entries, proof, _) = self.evidence_page(space, nonce, cursor.position).await?;
+            if entries.len() > 128 {
+                return Err(Outcome::Overloaded.into());
+            }
+            cursor = rtk_proto::verify_chain(&cursor, &entries)?;
+            for entry in &entries {
+                if let Some(event) =
+                    rtk_broker::endpoint_evidence::evidence_event(entry).map_err(|_| gap())?
+                {
+                    remaining = remaining
+                        .checked_sub(entry.body().len())
+                        .ok_or(SdkError::from(Outcome::Overloaded))?;
+                    events.push((rtk_types::Seq(entry.position()), event));
+                }
+            }
+            if cursor.position == proof.statement.head.position {
+                return Ok(DiagnosticReplay {
+                    nonce,
+                    cursor,
+                    proof,
+                    events,
+                });
+            }
+            if entries.is_empty() || cursor.position > proof.statement.head.position {
+                return Err(Outcome::JournalUnavailable.into());
+            }
+        }
+    }
+
     /// Replay a space's journal from genesis through its authenticated head (§10.3, §19).
     /// This is O(space history) and writes recovered evidence and approval consumption to
     /// the endpoint store. Concurrent replays of a space share a lock.
@@ -24,33 +97,10 @@ impl crate::BrokerClient {
         let nonce = self.endpoint.begin_evidence_replay(space).await?;
         let mut after = 0;
         loop {
-            let frame = self
-                .domain_request(
-                    rtk_proto::caps::SIGNATURE_BINDING
-                        .parse()
-                        .map_err(|_| SdkError::from(Outcome::Malformed))?,
-                    "endpoint.evidence".into(),
-                    rtk_broker::endpoint_evidence::SyncRequest {
-                        space,
-                        nonce,
-                        after,
-                    },
-                )
-                .await?;
-            let page: rtk_broker::endpoint_evidence::EvidencePage =
-                rtk_codec::from_slice(&frame.body)?;
-            let proof: Signed<EvidenceHead> =
-                rtk_codec::from_slice(&rtk_codec::to_vec(&page.head)?)?;
-            let sequencer = self
-                .endpoint
-                .run(move |ctx| crate::sequencer::key(ctx, space))
-                .await?;
-            let statement = proof.verify(&sequencer)?;
-            if statement.space != space || statement.nonce != nonce {
-                return Err(Outcome::SignatureInvalid.into());
-            }
+            let (entries, proof, sequencer) = self.evidence_page(space, nonce, after).await?;
+            let statement = &proof.statement;
             self.endpoint.inner.observe_clock(&sequencer, statement.at);
-            let head = self.endpoint.replay_evidence(space, page.entries).await?;
+            let head = self.endpoint.replay_evidence(space, entries).await?;
             if head.position == statement.head.position {
                 self.endpoint.finish_evidence_replay(proof, None).await?;
                 return Ok(replay);
@@ -333,27 +383,7 @@ impl Endpoint {
                     .tx
                     .get(CURSOR, value.space.as_bytes())?
                     .ok_or_else(gap)?;
-                if nonce != Some(value.nonce)
-                    || value.head.scope != Scope::Space(value.space)
-                    || cursor.position != value.head.position
-                    || cursor.hash != value.head.hash
-                    || cursor.generation > value.head.generation
-                    || !value
-                        .at
-                        .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
-                {
-                    return Err(gap());
-                }
-                if let Some(old) = ctx
-                    .tx
-                    .get::<EvidenceHead>(LAST_COMPLETE, value.space.as_bytes())?
-                    && (old.head.position > value.head.position
-                        || old.head.generation > value.head.generation
-                        || (old.head.position == value.head.position
-                            && old.head.hash != value.head.hash))
-                {
-                    return Err(gap());
-                }
+                check_head(ctx, value, nonce, cursor)?;
                 if let Some(witnessed) = witnessed {
                     // A journal is witnessed by the witnesses of its own broker's log.
                     let log = match crate::sequencer::partner(ctx.tx, value.space)? {
@@ -417,6 +447,59 @@ impl Endpoint {
                 None => return Ok(()),
             }
         }
+    }
+}
+
+fn check_head(
+    ctx: &Ctx<'_>,
+    value: &EvidenceHead,
+    nonce: Option<[u8; 32]>,
+    cursor: JournalHead,
+) -> Result<()> {
+    if nonce != Some(value.nonce)
+        || value.head.scope != Scope::Space(value.space)
+        || cursor.position != value.head.position
+        || cursor.hash != value.head.hash
+        || cursor.generation > value.head.generation
+        || !value
+            .at
+            .is_fresh(ctx.now, rtk_types::defaults::REVOCATION_FEED_FRESHNESS)
+    {
+        return Err(gap());
+    }
+    if let Some(old) = ctx
+        .tx
+        .get::<EvidenceHead>(LAST_COMPLETE, value.space.as_bytes())?
+        && (old.head.position > value.head.position
+            || old.head.generation > value.head.generation
+            || (old.head.position == value.head.position && old.head.hash != value.head.hash))
+    {
+        return Err(gap());
+    }
+    Ok(())
+}
+
+pub(crate) struct DiagnosticReplay {
+    nonce: [u8; 32],
+    cursor: JournalHead,
+    proof: Signed<EvidenceHead>,
+    events: Vec<(rtk_types::Seq, EvidenceEvent)>,
+}
+
+impl DiagnosticReplay {
+    pub(crate) fn apply(self, ctx: &Ctx<'_>, space: SpaceId) -> Result<()> {
+        let value = self.proof.verify(&crate::sequencer::key(ctx, space)?)?;
+        if value.space != space {
+            return Err(gap());
+        }
+        check_head(ctx, value, Some(self.nonce), self.cursor)?;
+        ctx.tx.delete(COMPLETE, space.as_bytes())?;
+        ctx.tx.put(NONCE, space.as_bytes(), &value.nonce)?;
+        for (position, event) in self.events {
+            apply_event(ctx, space, event, position)?;
+        }
+        ctx.tx.put(COMPLETE, space.as_bytes(), value)?;
+        ctx.tx.delete(NONCE, space.as_bytes())
     }
 }
 

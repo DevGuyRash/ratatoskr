@@ -494,6 +494,7 @@ pub(crate) fn install(
 
 #[derive(Clone, Copy)]
 pub(crate) enum Preview {
+    Evidence,
     Cached,
     Current(rtk_proto::CursorEnd),
 }
@@ -520,6 +521,13 @@ impl Endpoint {
         } else {
             PREVIEW.scope(Preview::Cached, reads).await
         }
+    }
+
+    pub(crate) async fn simulate_evidence<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut Ctx<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        PREVIEW.scope(Preview::Evidence, self.run(apply)).await
     }
 
     /// Require the transaction that evaluates the action to cover the observed log head.
@@ -1285,7 +1293,7 @@ impl Inner {
         let durable_generation = std::cell::Cell::new(None);
         let startup_change = std::cell::Cell::new(None);
         let regression_change = std::cell::Cell::new(None);
-        let result = self.db.transaction(preview.is_some(), |tx| {
+        let result = self.db.transaction(preview, |tx| {
             rejoin::require_unsuspected(tx)?;
             if self.is_duplicate(tx)? {
                 return Err(Outcome::DeviceDuplicate.into());

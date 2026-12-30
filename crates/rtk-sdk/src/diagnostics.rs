@@ -9,6 +9,15 @@ pub struct RoleObservation {
     pub binding_seq: Option<rtk_types::Seq>,
 }
 
+/// The authorized trace and request evidence as observed in the same replay (§21.1).
+pub struct MessageExplanation {
+    pub receipts: Vec<rtk_proto::Receipt>,
+    pub report: rtk_explain::explain::ExplainReport,
+    pub attempts: Vec<rtk_proto::Signed<rtk_proto::AttemptRecord>>,
+    pub outcomes: Vec<rtk_proto::Signed<rtk_proto::OutcomeRecord>>,
+    pub evidence_gap: bool,
+}
+
 pub struct MessageTrace {
     /// This sender's space-wide report history has a gap through this position.
     pub reports_missing_through: Option<u64>,
@@ -127,6 +136,7 @@ impl Endpoint {
                     Item::Device(DeviceReport {
                         declared,
                         enforcement_scope,
+                        events: crate::identity_journal::device_events(ctx, principal, device)?,
                         id: device,
                         principal,
                         revoked_at,
@@ -270,17 +280,14 @@ impl Endpoint {
                         if intent.statement.ledger_id != id {
                             continue;
                         }
-                        let record = crate::space::load(ctx.tx, intent.statement.space)?;
-                        if !record.policy.holds_at(me, "read", ctx.now)
-                            && !record.policy.holds_at(me, "inspect:disclosure", ctx.now)
-                        {
-                            return Err(Outcome::NotFound.into());
+                        if !crate::ledger_retention::access(ctx, &intent.statement)?.permits() {
+                            continue;
                         }
                         let outcome: Option<rtk_proto::Signed<rtk_proto::OutcomeRecord>> =
                             ctx.tx.get(
                                 crate::evidence::OUTCOME,
                                 &crate::evidence::outcome_key(
-                                    record.space,
+                                    intent.statement.space,
                                     intent.statement.attempt_id,
                                 ),
                             )?;
@@ -447,7 +454,10 @@ impl Endpoint {
     /// still applies, including to observations retained after a burn or removal.
     pub async fn message_trace(&self, reference: MessageRef) -> Result<MessageTrace> {
         self.run(move |ctx| {
-            let held = readable_message(ctx, reference)?;
+            let held = readable_message(ctx, reference).map_err(|error| match error {
+                SdkError::Outcome(Outcome::NotVisible) => SdkError::Outcome(Outcome::NotFound),
+                other => other,
+            })?;
             let own = held.header.statement.sender_device == ctx.inner.device;
             let roles = held
                 .roles
@@ -520,6 +530,31 @@ impl Endpoint {
         wake: bool,
         request: Option<RequestId>,
     ) -> Result<rtk_explain::explain::ExplainReport> {
+        Ok(self
+            .diagnose_message(reference, wake, request, None)
+            .await?
+            .report)
+    }
+
+    /// With a live client, verify the journal and evaluate it only in a transaction
+    /// that always rolls back. Without one, report the local observations alone.
+    pub async fn diagnose_message(
+        &self,
+        reference: MessageRef,
+        wake: bool,
+        request: Option<RequestId>,
+        client: Option<&crate::BrokerClient>,
+    ) -> Result<MessageExplanation> {
+        Self::preview_reads(self.diagnose(reference, wake, request, client)).await
+    }
+
+    async fn diagnose(
+        &self,
+        reference: MessageRef,
+        wake: bool,
+        request: Option<RequestId>,
+        client: Option<&crate::BrokerClient>,
+    ) -> Result<MessageExplanation> {
         let observed = self.message_trace(reference).await?;
         let mut trace = rtk_explain::explain::Trace {
             authority_generation: Some(observed.generation),
@@ -531,12 +566,10 @@ impl Endpoint {
             }],
             ..Default::default()
         };
-        if observed.received_at != observed.entry.at
-            && matches!(
-                observed.entry.status,
-                crate::HistoryStatus::Own | crate::HistoryStatus::Validated
-            )
-        {
+        if matches!(
+            observed.entry.status,
+            crate::HistoryStatus::Own | crate::HistoryStatus::Validated
+        ) {
             trace.lifecycle.push(rtk_explain::explain::LifecycleEvent {
                 stage: if observed.entry.status == crate::HistoryStatus::Own {
                     rtk_explain::explain::Stage::Accepted
@@ -547,7 +580,8 @@ impl Endpoint {
                 outcome: None,
             });
         }
-        for receipt in self.receipts(reference).await? {
+        let receipts = self.receipts(reference).await?;
+        for receipt in &receipts {
             for (_, outcome) in receipt.expiry() {
                 trace
                     .denials
@@ -585,9 +619,20 @@ impl Endpoint {
                 .denials
                 .push(rtk_explain::explain::Denial::Outcome(Outcome::TargetBurned));
         }
-        let item = if let Some(request) = request {
-            let report = self
-                .run(move |ctx| {
+        let replay = match client {
+            Some(client) => Some(client.diagnostic_replay(reference.space).await?),
+            None => None,
+        };
+        let (item, attempts, outcomes, evidence_gap) = self
+            .simulate_evidence(move |ctx| {
+                readable_message(ctx, reference)?;
+                if let Some(replay) = replay {
+                    replay.apply(ctx, reference.space)?;
+                }
+                let mut attempts = Vec::new();
+                let mut outcomes = Vec::new();
+                let mut evidence_gap = false;
+                let item = if let Some(request) = request {
                     let held = crate::request::require(ctx.tx, reference.space, request)?;
                     if held.message() != reference {
                         return Err(Outcome::TargetMismatch.into());
@@ -598,23 +643,36 @@ impl Endpoint {
                     report.final_outcome = report
                         .final_outcome
                         .or(snapshot.outcome.filter(|o| *o != Outcome::DurablyQueued));
-                    Ok(report)
-                })
-                .await?;
-            rtk_explain::explain::Item::Request(report)
-        } else if wake {
-            rtk_explain::explain::Item::Wake(rtk_explain::explain::WakeReport {
-                message: reference,
+                    attempts =
+                        crate::EffectRunner::attempt_records_in(ctx, reference.space, request)?;
+                    outcomes = crate::EffectRunner::outcome_records_in(
+                        ctx,
+                        reference.space,
+                        request,
+                        &attempts,
+                    )?;
+                    evidence_gap =
+                        crate::Endpoint::effect_inbox_in(ctx, Some(reference.space), false)?
+                            .effects
+                            .iter()
+                            .any(|effect| effect.request == request && effect.evidence_gap);
+                    rtk_explain::explain::Item::Request(report)
+                } else if wake {
+                    rtk_explain::explain::Item::Wake(rtk_explain::explain::WakeReport {
+                        message: reference,
+                    })
+                } else {
+                    rtk_explain::explain::Item::Message(rtk_explain::explain::MessageReport {
+                        disclosures: crate::Endpoint::message_disclosures_in(ctx, reference)?,
+                        message: reference,
+                        kind: observed.entry.kind,
+                        burn: observed.burn,
+                    })
+                };
+                Ok((item, attempts, outcomes, evidence_gap))
             })
-        } else {
-            rtk_explain::explain::Item::Message(rtk_explain::explain::MessageReport {
-                disclosures: self.message_disclosures(reference).await?,
-                message: reference,
-                kind: observed.entry.kind,
-                burn: observed.burn,
-            })
-        };
-        rtk_explain::explain::assemble(
+            .await?;
+        let report = rtk_explain::explain::assemble(
             rtk_explain::SnapshotId(rtk_crypto::sha256(&rtk_codec::to_vec(&(
                 reference,
                 observed.generation,
@@ -625,7 +683,14 @@ impl Endpoint {
             &item,
             &trace,
         )
-        .map_err(|error| error.0.into())
+        .map_err(|error| SdkError::from(error.0))?;
+        Ok(MessageExplanation {
+            receipts,
+            report,
+            attempts,
+            outcomes,
+            evidence_gap,
+        })
     }
 
     /// Resolve a request only among locally held, readable records. An ID reused in more

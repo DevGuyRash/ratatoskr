@@ -240,6 +240,7 @@ fn all_items() -> Vec<Item> {
         Item::Device(DeviceReport {
             declared: None,
             enforcement_scope: None,
+            events: vec![],
             id: DeviceId::from_bytes([1; 16]),
             principal: principal(1),
             revoked_at: None,

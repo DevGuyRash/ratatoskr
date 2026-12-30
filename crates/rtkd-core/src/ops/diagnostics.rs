@@ -34,9 +34,14 @@ pub(super) async fn dispatch(
                 .await?;
             crate::api::completed(operation, evidence)
         }
-        (OperationId::Explain, Request::Explain(input)) => {
-            explain(operation, input, &context).await
-        }
+        (OperationId::Explain, Request::Explain(input)) => explain(operation, input, &context)
+            .await
+            .map_err(|error| match error.outcome() {
+                Outcome::NotVisible | Outcome::NotFound => {
+                    Error::refused(Outcome::NotFound, "explain target")
+                }
+                _ => error,
+            }),
         (OperationId::Preflight, Request::Preflight(input)) => {
             preflight(operation, input, &context).await
         }
@@ -341,17 +346,18 @@ async fn explain(
     let runtime = context.endpoint()?;
     let endpoint = runtime.endpoint();
     let target = input.target.clone();
-    let evidence = if let rtk_api::dto::ExplainTarget::Request(request) = &target {
+    if let rtk_api::dto::ExplainTarget::Request(request) = &target {
         let snapshot = endpoint
             .request_trace_snapshot(*request)
             .await
             .map_err(domain)?;
-        let Some(message) = snapshot.message else {
+        if snapshot.message.is_none() {
             let item = rtk_explain::explain::Item::Request(rtk_explain::explain::RequestReport {
                 id: *request,
                 state: snapshot.state,
                 final_outcome: snapshot.outcome,
                 possible_duplicates: 0,
+                reconciliations: Vec::new(),
             });
             let report = assemble_metadata(endpoint, &item)?;
             let mut result = metadata_result(target.clone());
@@ -363,21 +369,8 @@ async fn explain(
                 result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
             }
             return crate::api::completed(operation, result);
-        };
-        // Check caller visibility before fetching a space's execution evidence. The local
-        // attempt log belongs to the executor; every reader needs the journal's current head,
-        // including readers who cached an earlier attempt without its eventual outcome.
-        endpoint.message_trace(message).await.map_err(domain)?;
-        Some(read_execution_evidence(&runtime, message.space, *request).await?)
-    } else {
-        None
-    };
-    let mut missing = if let rtk_api::dto::ExplainTarget::Message(message) = &target {
-        endpoint.message_trace(*message).await.map_err(domain)?;
-        super::security::synchronize(&runtime, &[message.space]).await
-    } else {
-        Vec::new()
-    };
+        }
+    }
     let mut value = match &target {
         rtk_api::dto::ExplainTarget::Budget(id) => {
             let ledger = id.decode().map_err(|_| Error::malformed("budget ledger"))?;
@@ -398,7 +391,7 @@ async fn explain(
         rtk_api::dto::ExplainTarget::Key(id) => {
             match external_key_metadata(operation, *id, input.diagram, context).await? {
                 Some(value) => value,
-                None => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
+                None => explain_endpoint(operation, input.clone(), endpoint, &runtime).await?,
             }
         }
 
@@ -517,6 +510,7 @@ async fn explain(
                 serde_json::to_value(report.detail())
                     .map_err(|_| Error::malformed("revocation detail"))?,
             );
+            result.generation = Some(head.generation);
             result.authority = vec![
                 rtk_api::dto::Rce::new(&head)
                     .map_err(|_| Error::malformed("revocation position"))?,
@@ -855,9 +849,9 @@ async fn explain(
         }
         rtk_api::dto::ExplainTarget::Bound(rtk_types::Param::VQuorum) => {
             let observed = diagnostic_endpoint(context, endpoint).await;
-            explain_endpoint(operation, input.clone(), &observed, evidence).await?
+            explain_endpoint(operation, input.clone(), &observed, &runtime).await?
         }
-        _ => explain_endpoint(operation, input.clone(), endpoint, evidence).await?,
+        _ => explain_endpoint(operation, input.clone(), endpoint, &runtime).await?,
     };
     if matches!(
         target,
@@ -866,6 +860,39 @@ async fn explain(
         let client = runtime.sequencer().await?;
         let entries =
             authority_pages(&client, rtk_proto::Scope::Principal(runtime.principal())).await?;
+        let mut heads = Vec::new();
+        let mut summaries = Vec::new();
+        for (head, event) in &entries {
+            let Some(rtk_proto::AuthorityEvent::Revocation {
+                target: rtk_proto::RevocationTarget::ExternalBinding { principal, key },
+                compromised_since,
+                ..
+            }) = event
+            else {
+                continue;
+            };
+            let relevant = match target {
+                rtk_api::dto::ExplainTarget::Controller(owner) => {
+                    *principal == owner && compromised_since.is_some()
+                }
+                rtk_api::dto::ExplainTarget::Key(id) => {
+                    *principal == runtime.principal() && *key == id.into()
+                }
+                _ => false,
+            };
+            if relevant {
+                heads.push(
+                    rtk_api::dto::Rce::new(head)
+                        .map_err(|_| Error::malformed("binding authority head"))?,
+                );
+                summaries.push(authority_summary(head, event.as_ref()));
+                value["reply"]["result"]["generation"] = serde_json::json!(head.generation);
+            }
+        }
+        if !heads.is_empty() {
+            value["reply"]["result"]["authority"] = serde_json::json!(heads);
+            value["reply"]["result"]["detail"]["authority_events"] = Value::Array(summaries);
+        }
         if let rtk_api::dto::ExplainTarget::Controller(principal) = target {
             let ranges = entries
                 .iter()
@@ -890,13 +917,8 @@ async fn explain(
             value["reply"]["result"]["controller"]["suspect_ranges"] = serde_json::to_value(ranges)
                 .map_err(|_| Error::malformed("controller suspect ranges"))?;
         }
-        if let rtk_api::dto::ExplainTarget::Key(key) = target {
-            let revoked = entries.iter().any(|(_, event)| {
-                matches!(event, Some(rtk_proto::AuthorityEvent::Revocation {
-                target: rtk_proto::RevocationTarget::ExternalBinding { principal, key: held }, ..
-            }) if *principal == runtime.principal() && *held == key.into())
-            });
-            let revoked = revoked
+        if matches!(target, rtk_api::dto::ExplainTarget::Key(_)) {
+            let revoked = !heads.is_empty()
                 || value["reply"]["result"]["key"]["revoked"]
                     .as_bool()
                     .unwrap_or(false);
@@ -913,50 +935,6 @@ async fn explain(
             }
         }
     }
-    let space = match target {
-        rtk_api::dto::ExplainTarget::Message(message)
-        | rtk_api::dto::ExplainTarget::Wake(message) => Some(message.space),
-        rtk_api::dto::ExplainTarget::Request(request) => Some(
-            endpoint
-                .request_trace_message(request)
-                .await
-                .map_err(domain)?
-                .space,
-        ),
-        _ => None,
-    };
-    if let Some(space) = space {
-        let entries = async {
-            let client = runtime.sequencer().await?;
-            authority_pages(&client, rtk_proto::Scope::Space(space)).await
-        }
-        .await;
-        let result = &mut value["reply"]["result"];
-        match entries {
-            Ok(entries) => {
-                let generation: Option<rtk_types::Generation> =
-                    serde_json::from_value(result["generation"].clone())
-                        .map_err(|_| Error::malformed("authority generation"))?;
-                let heads = entries
-                    .iter()
-                    .filter(|(head, _)| Some(head.generation) == generation)
-                    .map(|(head, _)| {
-                        rtk_api::dto::Rce::new(head).map_err(|_| Error::malformed("authority head"))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                result["authority"] =
-                    serde_json::to_value(heads).map_err(|_| Error::malformed("authority heads"))?;
-            }
-            Err(error) if offline(&error) => missing.push("authority journal positions".into()),
-            Err(error) => return Err(error),
-        }
-        // The answer leaves an empty list out, and indexing a missing field would add a null.
-        if !missing.is_empty() {
-            let mut unknown = result["unknown"].as_array().cloned().unwrap_or_default();
-            unknown.extend(missing.into_iter().map(Value::String));
-            result["unknown"] = Value::Array(unknown);
-        }
-    }
     if input.diagram && value["reply"]["result"].is_object() {
         value["reply"]["result"]["mermaid"] = Value::Null;
         let diagram =
@@ -966,6 +944,108 @@ async fn explain(
     Ok(value)
 }
 
+/// Keep positions paired even when the broker withholds an event. Never
+/// serialize a document, token, revocation target or other statement body.
+fn authority_summary(
+    head: &rtk_proto::JournalHead,
+    event: Option<&rtk_proto::AuthorityEvent>,
+) -> Value {
+    let category = match event {
+        Some(rtk_proto::AuthorityEvent::RegistrationDeclared { .. }) => "registration-declared",
+        Some(event) => rtk_explain::explain::authority_category(event.category()),
+        None => "withheld",
+    };
+    serde_json::json!({"position":head.position,"generation":head.generation,"category":category})
+}
+
+/// A device has no single space role. Only its owner can read the principal
+/// journal heads. Peers retain verified notice positions without a generation.
+async fn device_authority(
+    runtime: &EndpointRuntime,
+    device: &rtk_explain::explain::DeviceReport,
+    result: &mut rtk_api::dto::ExplainResult,
+) -> Result<()> {
+    use rtk_proto::{AuthorityEvent, RevocationTarget};
+    if device.principal != runtime.principal() {
+        result
+            .unknown
+            .push("principal journal heads and generations".into());
+        return Ok(());
+    }
+    let removal = runtime
+        .endpoint()
+        .removal_position(device.id)
+        .await
+        .map_err(domain)?;
+    if let Some(position) = removal
+        && let Some(detail) = &mut result.detail
+    {
+        detail["device"]["revocation_position"] = serde_json::json!(position);
+    }
+    let entries = async {
+        let client = runtime.sequencer().await?;
+        authority_pages(&client, rtk_proto::Scope::Principal(device.principal)).await
+    }
+    .await;
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(error) if offline(&error) => {
+            result
+                .unknown
+                .push("principal journal heads and generations".into());
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    let mut events = Vec::new();
+    for (head, event) in entries {
+        let category = match &event {
+            Some(AuthorityEvent::Revocation {
+                target:
+                    RevocationTarget::Device {
+                        principal,
+                        device: id,
+                    },
+                ..
+            }) if *principal == device.principal && *id == device.id => "revocation",
+            Some(AuthorityEvent::DeviceRemoval {
+                principal,
+                device: id,
+            }) if *principal == device.principal && *id == device.id => "device-removal",
+            Some(AuthorityEvent::CustodianKeyRevocation {
+                principal,
+                device: id,
+                ..
+            }) if *principal == device.principal && *id == device.id => "custodian-key-revocation",
+            None => {
+                let Some(observed) = device
+                    .events
+                    .iter()
+                    .find(|event| event.position == head.position)
+                else {
+                    continue;
+                };
+                observed.category
+            }
+            _ => continue,
+        };
+        result.generation = Some(head.generation);
+        result.authority.push(
+            rtk_api::dto::Rce::new(&head).map_err(|_| Error::malformed("device authority head"))?,
+        );
+        events.push(serde_json::json!({"category":category,"position":head.position,"generation":head.generation}));
+    }
+    if result.authority.is_empty() {
+        result
+            .unknown
+            .push("device journal position and generation".into());
+    }
+    if let Some(detail) = &mut result.detail {
+        detail["authority_events"] = Value::Array(events);
+    }
+    Ok(())
+}
+
 fn offline(error: &Error) -> bool {
     matches!(
         error.outcome(),
@@ -973,55 +1053,6 @@ fn offline(error: &Error) -> bool {
     )
 }
 
-#[derive(Default)]
-struct ExecutionEvidence {
-    cached: bool,
-    attempts: Vec<rtk_proto::Signed<rtk_proto::AttemptRecord>>,
-    outcomes: std::collections::BTreeMap<
-        rtk_types::AttemptId,
-        rtk_proto::Signed<rtk_proto::OutcomeRecord>,
-    >,
-}
-
-/// Refresh the SDK's authenticated evidence, then read its verified request records
-/// (PRD §10.3, §19, §21.1). Each refresh is O(space history) and writes recovered
-/// attempts, outcomes, approval consumption and the completeness proof to local state.
-async fn read_execution_evidence(
-    runtime: &EndpointRuntime,
-    space: rtk_types::SpaceId,
-    request: rtk_types::RequestId,
-) -> Result<ExecutionEvidence> {
-    let endpoint = runtime.endpoint();
-    let cached = match async {
-        runtime
-            .sequencer()
-            .await?
-            .synchronize_evidence(space)
-            .await
-            .map_err(domain)
-    }
-    .await
-    {
-        Ok(_) => false,
-        Err(error) if offline(&error) => true,
-        Err(error) => return Err(error),
-    };
-    let runner = rtk_sdk::EffectRunner::new(endpoint.clone());
-    Ok(ExecutionEvidence {
-        cached,
-        attempts: runner
-            .attempt_records(space, request)
-            .await
-            .map_err(domain)?,
-        outcomes: runner
-            .outcome_records(space, request)
-            .await
-            .map_err(domain)?
-            .into_iter()
-            .map(|record| (record.statement.attempt_id, record))
-            .collect(),
-    })
-}
 pub(super) fn delivered(at: rtk_types::Timestamp) -> rtk_api::dto::TraceStep {
     rtk_api::dto::TraceStep {
         stage: rtk_api::dto::TraceStage::Delivered,
@@ -1304,7 +1335,7 @@ async fn explain_endpoint(
     operation: OperationId,
     input: rtk_api::dto::ExplainRequest,
     endpoint: &rtk_sdk::Endpoint,
-    evidence: Option<ExecutionEvidence>,
+    runtime: &EndpointRuntime,
 ) -> Result<Value> {
     if operation != OperationId::Explain {
         return Err(Error::malformed("explain operation"));
@@ -1368,6 +1399,9 @@ async fn explain_endpoint(
         }
         if let Some(rtk_explain::explain::Item::Bound(bound)) = report.detail() {
             result.bounds = unavailable_guarantees(&bound.guarantees)?;
+        }
+        if let Some(rtk_explain::explain::Item::Device(device)) = report.detail() {
+            device_authority(runtime, device, &mut result).await?;
         }
         result.denials = report
             .trace()
@@ -1511,30 +1545,9 @@ async fn explain_endpoint(
         _ => return Err(Error::refused(Outcome::NotFound, "explain target")),
     };
     let trace = endpoint.message_trace(message).await.map_err(domain)?;
-    let ExecutionEvidence {
-        cached,
-        attempts: attempt_records,
-        outcomes: outcome_records,
-    } = evidence.unwrap_or_default();
     let entry = &trace.entry;
-    let mut lifecycle = vec![rtk_api::dto::TraceStep {
-        stage: rtk_api::dto::TraceStage::Sequenced,
-        at: entry.at,
-        outcome: None,
-    }];
     let mut denials = Vec::new();
     match &entry.status {
-        HistoryStatus::Validated | HistoryStatus::Own if trace.received_at != entry.at => {
-            lifecycle.push(rtk_api::dto::TraceStep {
-                stage: if entry.status == HistoryStatus::Own {
-                    rtk_api::dto::TraceStage::Accepted
-                } else {
-                    rtk_api::dto::TraceStage::Validated
-                },
-                at: trace.received_at,
-                outcome: None,
-            });
-        }
         HistoryStatus::Validated | HistoryStatus::Own => {}
         HistoryStatus::Denied(outcome) => denials.push(rtk_api::dto::DenialTrace {
             retry_after: None,
@@ -1585,7 +1598,43 @@ async fn explain_endpoint(
             meaning: Some(meaning),
         });
     }
-    let receipts = endpoint.receipts(message).await.map_err(domain)?;
+    let wake = matches!(input.target, rtk_api::dto::ExplainTarget::Wake(_));
+    let client = match runtime.sequencer().await {
+        Ok(client) => Some(client),
+        Err(error) if offline(&error) => None,
+        Err(error) => return Err(error),
+    };
+    let evidence = client.as_deref().filter(|_| !wake);
+    let mut cached = !wake && evidence.is_none();
+    let live = endpoint.diagnose_message(message, wake, request_target, evidence);
+    let answer = if evidence.is_some() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), live)
+            .await
+            .map_err(|_| Error::refused(Outcome::TimedOut, "evidence journal"))
+            .and_then(|answer| answer.map_err(domain))
+    } else {
+        live.await.map_err(domain)
+    };
+    let rtk_sdk::MessageExplanation {
+        report: assembled,
+        receipts,
+        attempts: attempt_records,
+        outcomes: outcome_records,
+        evidence_gap,
+    } = match answer {
+        Ok(answer) => answer,
+        Err(error)
+            if evidence.is_some()
+                && (offline(&error) || error.outcome() == Outcome::Overloaded) =>
+        {
+            cached = true;
+            endpoint
+                .diagnose_message(message, wake, request_target, None)
+                .await
+                .map_err(domain)?
+        }
+        Err(error) => return Err(error),
+    };
     let mut device_receipts = Vec::new();
     for receipt in &receipts {
         // §9.2. The SDK verified the broker's deletion claim. Its tombstone is
@@ -1604,31 +1653,29 @@ async fn explain_endpoint(
             continue;
         }
         device_receipts.push(receipt_trace(receipt)?);
-        let stage = match receipt.kind() {
-            rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
-            rtk_proto::ReceiptKind::Validated => rtk_api::dto::TraceStage::Validated,
-            rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
-            rtk_proto::ReceiptKind::InjectedIntoContext => rtk_api::dto::TraceStage::Injected,
-            rtk_proto::ReceiptKind::AcknowledgedByAgent
-            | rtk_proto::ReceiptKind::AcknowledgedByEndpoint => {
-                rtk_api::dto::TraceStage::Acknowledged
-            }
-            _ => continue,
-        };
-        lifecycle.push(rtk_api::dto::TraceStep {
-            stage,
-            at: receipt.observed_at(),
-            outcome: None,
-        });
     }
-    let assembled = endpoint
-        .explain_message(
-            message,
-            matches!(input.target, rtk_api::dto::ExplainTarget::Wake(_)),
-            request_target,
-        )
-        .await
-        .map_err(domain)?;
+    let lifecycle = assembled
+        .trace()
+        .lifecycle
+        .iter()
+        .map(|event| {
+            use rtk_api::dto::TraceStage;
+            use rtk_explain::explain::Stage;
+            rtk_api::dto::TraceStep {
+                stage: match event.stage {
+                    Stage::Accepted => TraceStage::Accepted,
+                    Stage::Sequenced => TraceStage::Sequenced,
+                    Stage::Delivered => TraceStage::Delivered,
+                    Stage::Validated => TraceStage::Validated,
+                    Stage::Dispatched => TraceStage::Dispatched,
+                    Stage::Injected => TraceStage::Injected,
+                    Stage::Acknowledged => TraceStage::Acknowledged,
+                },
+                at: event.at,
+                outcome: event.outcome.clone(),
+            }
+        })
+        .collect();
     let mermaid = if input.diagram {
         Some(rtk_explain::diagram::mermaid(&assembled).map_err(domain)?)
     } else {
@@ -1642,24 +1689,15 @@ async fn explain_endpoint(
     } else {
         (None, None)
     };
-    if let Some(request) = request_target {
-        for effect in endpoint
-            .unknown_effects(Some(message.space))
-            .await
-            .map_err(domain)?
-            .effects
-        {
-            if effect.request == request && effect.evidence_gap {
-                denials.push(rtk_api::dto::DenialTrace {
-                    retry_after: None,
-                    outcome: Outcome::OutcomeUnknown {
-                        reason: Some(rtk_types::UnknownReason::EvidenceGap),
-                    },
-                    published_reason: None,
-                    meaning: None,
-                });
-            }
-        }
+    if evidence_gap {
+        denials.push(rtk_api::dto::DenialTrace {
+            retry_after: None,
+            outcome: Outcome::OutcomeUnknown {
+                reason: Some(rtk_types::UnknownReason::EvidenceGap),
+            },
+            published_reason: None,
+            meaning: None,
+        });
     }
     let settled = if let Some(request) = request_target {
         endpoint
@@ -1681,7 +1719,7 @@ async fn explain_endpoint(
         })
         .collect::<Result<Vec<_>>>()?;
     let outcomes = outcome_records
-        .values()
+        .iter()
         .map(|record| {
             rtk_api::dto::Rce::new(&record.statement)
                 .map_err(|_| Error::malformed("outcome record"))
@@ -1735,11 +1773,33 @@ async fn explain_endpoint(
             });
         }
     }
+    let mut missing = Vec::new();
+    let mut authority = Vec::new();
+    let mut events = Vec::new();
+    if let Some(client) = client {
+        match authority_pages(&client, rtk_proto::Scope::Space(message.space)).await {
+            Ok(entries) => {
+                for (head, event) in entries {
+                    if head.generation != trace.generation {
+                        continue;
+                    }
+                    authority.push(
+                        rtk_api::dto::Rce::new(&head)
+                            .map_err(|_| Error::malformed("authority head"))?,
+                    );
+                    events.push(authority_summary(&head, event.as_ref()));
+                }
+            }
+            Err(error) if offline(&error) => missing.push("authority journal positions".into()),
+            Err(error) => return Err(error),
+        }
+    } else {
+        missing.push("authority journal positions".into());
+    }
     crate::api::completed(
         operation,
         rtk_api::dto::ExplainResult {
             unknown: {
-                let mut missing = Vec::new();
                 if let Some(lost) = trace.reports_missing_through {
                     missing.push(format!(
                         "delivery reports in this space are incomplete through report {lost}"
@@ -1756,7 +1816,14 @@ async fn explain_endpoint(
                     missing.push("role binding authority entry".into());
                 }
                 if cached {
-                    missing.push("current attempt and outcome journal".into());
+                    missing.push(
+                        if request_target.is_some() {
+                            "current attempt and outcome journal"
+                        } else {
+                            "current disclosure evidence journal"
+                        }
+                        .into(),
+                    );
                 }
                 missing
             },
@@ -1822,6 +1889,7 @@ async fn explain_endpoint(
                 if !attempt_records.is_empty() {
                     detail["effect_assurance"] = rtk_labels::guarantees::EFFECT_ASSURANCE.into();
                 }
+                detail["authority_events"] = Value::Array(events);
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
@@ -1844,7 +1912,7 @@ async fn explain_endpoint(
             budgets,
             attempts,
             outcomes,
-            authority: Vec::new(),
+            authority,
             burns: endpoint
                 .message_tombstones(message)
                 .await

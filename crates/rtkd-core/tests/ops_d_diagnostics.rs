@@ -495,6 +495,63 @@ async fn preflight_reports_cached_state_when_no_live_broker_can_be_read() {
     assert_eq!(fallback, expected);
     assert!(fallback.cached_only && fallback.advisory);
     api.close().await;
+    #[cfg(target_os = "linux")]
+    {
+        // Run both halves of the socket API on one isolated runtime. A renderer
+        // that tries an Internet socket must fail the test even if it ignores errors.
+        let local = offline.clone();
+        let path = offline_state.path().to_owned();
+        std::thread::spawn(move || {
+            use seccompiler::{
+                SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+                SeccompRule,
+            };
+            let rules = [nix::libc::AF_INET, nix::libc::AF_INET6]
+                .into_iter()
+                .map(|family| {
+                    SeccompRule::new(vec![
+                        SeccompCondition::new(
+                            0,
+                            SeccompCmpArgLen::Dword,
+                            SeccompCmpOp::Eq,
+                            family as u64,
+                        )
+                        .unwrap(),
+                    ])
+                    .unwrap()
+                })
+                .collect();
+            let filter = SeccompFilter::new(
+                [(nix::libc::SYS_socket, rules)].into_iter().collect(),
+                SeccompAction::Allow,
+                SeccompAction::Trap,
+                std::env::consts::ARCH.try_into().unwrap(),
+            )
+            .unwrap();
+            let program: seccompiler::BpfProgram = filter.try_into().unwrap();
+            seccompiler::apply_filter(&program).unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let api = Api::start(&path, local.clone()).await;
+                    let result = completed(
+                        api.call::<ops::Explain>(&ExplainRequest {
+                            target: ExplainTarget::Device(local.endpoint().device()),
+                            diagram: true,
+                        })
+                        .await,
+                    );
+                    let diagram = result.mermaid.unwrap();
+                    assert!(diagram.starts_with("flowchart TD"));
+                    assert!(diagram.contains("device"));
+                    api.close().await;
+                });
+        })
+        .join()
+        .unwrap();
+    }
     drop(offline);
     drop(runtime);
     drop(state);
@@ -738,6 +795,7 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     );
     assert_eq!(result.authority.len(), 1);
     let head = result.authority[0].decode().unwrap();
+    assert_eq!(result.generation, Some(head.generation));
     assert_eq!(head.scope, rtk_proto::Scope::Principal(runtime.principal()));
     assert!(head.position > 0);
     let trace = result.revocation.unwrap();

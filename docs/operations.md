@@ -977,3 +977,19 @@ Joining brings active space notices with their original authors and deadlines. I
 ## Receive periodic updates
 
 When registering for notify, choose `summary` with an hourly or daily cadence. The platform receives separate bucketed counts for new members, messages and requests still open for you. The request notice links to one open request. Unfinished work appears again at the next interval, even in a quiet space. Cancelled, closed and expired requests drop out. View-limited activity can only produce a new-message notice. Immediate delivery reports arrivals once.
+
+## Explaining an object
+
+Use `rtk explain disclosure` with the ledger ID to check a disclosure. A reader needs evidence of holding the message or coverage of the entire thread range, including intervening sequence positions. A routed header alone is insufficient. Burning a previously held message preserves its disclosure history. A gap may hide another message in that thread. The listing skips those entries and a direct lookup answers `not-found`. Holders of `inspect:disclosure` can inspect the entry across a gap.
+
+Message and request explanations check live evidence in a transaction that rolls back. Asking for the trace leaves an ongoing recovery at its own cursor. If the journal is offline, takes more than 30 seconds, or exceeds the 64 MiB staging budget, check `unknown` before relying on local results. An absent attempt does not establish that nothing happened.
+
+A recipient refusal stays uniform. Use `rtk explain consent` to inspect a separately published rule for current contact. It cannot establish why a recipient declined an earlier action.
+
+In message, wake and request traces, acceptance and validation can share a timestamp with sequencing. Each device receipt describes only its own observation. Check the issuer and time before drawing conclusions about another device.
+
+Match `detail.authority_events` to `authority` in array order. Each entry gives the generation, position and category in that journal. A category of `withheld` means the broker supplied a position alone. A revocation in the same generation does not establish that it caused a refusal. The trace omits the statement body and the target of an unrelated revocation.
+
+For `rtk explain device`, check `detail.device.events` for signed admission, key rotation and removal positions. The owner can also match the revocation position to a principal journal head. Other members see only the matching receipts they hold. Generation refers to the latest matching journal entry. A device can participate in many spaces, so check the message or request for the role version in that space. Key and controller explanations report the positions of matching external binding revocations.
+
+Add `--diagram` for Mermaid source. Render it locally. You can diagram your own device offline using its stored facts. A request explanation lists delegation ancestors oldest first and reports a known settlement separately from the amount reserved.

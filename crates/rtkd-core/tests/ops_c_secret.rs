@@ -864,6 +864,89 @@ async fn secret_revoke_is_committed_by_the_daemons_own_broker() {
             .any(|line| line.contains("Rotate") && line.contains(&handle.to_string()))
     );
     assert_eq!(trace.outstanding_tokens_until, None);
+    let space = up.solo.space;
+    let text = "checking the journal";
+    let send = MessageSendRequest {
+        space,
+        thread: None,
+        text: text.into(),
+        idempotency_key: RequestId::from_bytes([71; 16]),
+        reply_to: None,
+        automatic: None,
+        quote: None,
+        mentions: Vec::new(),
+        role_mentions: Vec::new(),
+        refs: Vec::new(),
+        attachments: Vec::new(),
+        wake: WakeLevel::None,
+        wake_targets: Vec::new(),
+        retention: None,
+        burn: None,
+        derivative_policy: None,
+    };
+    let response = daemon
+        .client
+        .call::<ops::MessageSend>(&send, DEADLINE)
+        .await
+        .unwrap();
+    assert!(matches!(
+        response.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+    ));
+    let message = tokio::time::timeout(DEADLINE, async {
+        loop {
+            let page = completed(
+                daemon
+                    .client
+                    .call::<ops::MessageSearch>(
+                        &SearchRequest {
+                            space: Some(space),
+                            query: text.into(),
+                            page: PageRequest {
+                                space: Some(space),
+                                cursor: None,
+                                limit: 16,
+                            },
+                        },
+                        DEADLINE,
+                    )
+                    .await
+                    .unwrap(),
+            );
+            if let Some(item) = page.items.first() {
+                break item.message;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let explanation = completed(
+        daemon
+            .client
+            .call::<ops::Explain>(
+                &ExplainRequest {
+                    target: ExplainTarget::Message(message),
+                    diagram: true,
+                },
+                DEADLINE,
+            )
+            .await
+            .unwrap(),
+    );
+    let index = explanation
+        .authority
+        .iter()
+        .position(|head| head.decode().unwrap().position == first.0)
+        .unwrap();
+    let detail = explanation.detail.unwrap();
+    assert_eq!(detail["authority_events"][index]["category"], "revocation");
+    assert_eq!(detail["authority_events"][index]["position"], first.0);
+    assert!(!detail.to_string().contains(&handle.to_string()));
     let unknown = daemon
         .client
         .call::<ops::SecretRevoke>(
