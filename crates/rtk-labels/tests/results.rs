@@ -445,3 +445,20 @@ fn runtime_evidence_requires_the_selected_engines_full_suites_and_both_compariso
         "unproven in this build"
     );
 }
+
+#[test]
+fn adapters_and_franking_have_independent_review_and_pair_obligations() {
+    let manifest = EvidenceManifest::new([1; 32], "release");
+    let jwt: rtk_types::CapabilityId = "secret.adapter.jwt".parse().unwrap();
+    let reporting: rtk_types::CapabilityId = "reporting.franking".parse().unwrap();
+    for id in [&jwt, &reporting] {
+        assert!(manifest.capabilities[id].records(EvidenceStatus::Unreviewed));
+    }
+    assert!(
+        manifest
+            .pairs
+            .iter()
+            .any(|pair| pair.first == reporting && pair.second == jwt && !pair.covered)
+    );
+    manifest.validate().unwrap();
+}

@@ -389,6 +389,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
         "register",
+        "reporting.franking",
         "link.l0",
         "link.l1",
         "link.l2",
@@ -397,6 +398,15 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
     ] {
         if let Some(def) = rtk_types::capabilities::lookup(extra)
             && !def.is_withdrawn()
+        {
+            ids.insert(def.capability_id());
+        }
+    }
+    #[cfg(feature = "secret-driver")]
+    for def in rtk_types::capabilities::all() {
+        if let Some(adapter) = def.id().strip_prefix("secret.adapter.")
+            && !def.is_withdrawn()
+            && rtk_custodian::adapter::built(adapter).is_some()
         {
             ids.insert(def.capability_id());
         }
