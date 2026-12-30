@@ -1005,11 +1005,12 @@ impl Endpoint {
             let mut notices = Vec::new();
             for record in briefed_spaces(ctx)? {
                 notices.extend(
-                    crate::ops::active_notices(ctx, record.space)?
+                    crate::ops::briefing_notices(ctx, record.space)?
                         .into_iter()
                         .map(|notice| (record.space, notice)),
                 );
             }
+            notices.sort_by_key(|(_, notice)| !notice.safety);
             Ok(notices)
         })
         .await

@@ -107,6 +107,170 @@ pub(crate) fn consent_config(
     ))
 }
 
+fn keep_notice(
+    tx: &Tx<'_>,
+    message: MessageRef,
+    author: PrincipalId,
+    notice: &NoticePayload,
+) -> Result<()> {
+    tx.put_with_secret(
+        kind::NOTICE,
+        &seq_key(message.space, message.seq),
+        &NoticeRecord {
+            message,
+            author,
+            safety: notice.safety,
+            scope: notice.scope.clone(),
+            expiry: notice.expiry,
+            cancelled: false,
+        },
+        Some(notice.text.as_bytes()),
+    )
+}
+
+/// Scopes select briefings, not access to the space's notice board. An unqualified
+/// description such as "build" still addresses everyone in the space.
+pub(crate) fn briefing_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<NoticeView>> {
+    let me = ctx.principal()?;
+    let policy = space::load(ctx.tx, space)?.policy;
+    let mut notices = active_notices(ctx, space)?;
+    notices.retain(|notice| match notice.scope.split_once(':') {
+        Some(("role", name)) => policy
+            .roles_of(me, Some(ctx.now))
+            .any(|role| role.role == name),
+        Some(("principal", id)) => id == me.to_string(),
+        Some(_) => false,
+        None => true,
+    });
+    notices.sort_by_key(|notice| !notice.safety);
+    Ok(notices)
+}
+
+/// The welcome carries only the standing notice itself, never ordinary conversation,
+/// quoted history, delegated content or attachment keys. Keep its original signatures
+/// and dates so all subsequent reads and burns use the ordinary message path.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct StandingNotice {
+    pub author: PrincipalId,
+    header: SignedHeader,
+    annotation: SignedAnnotation,
+    #[serde(with = "serde_bytes")]
+    plaintext: Vec<u8>,
+}
+
+impl Drop for StandingNotice {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.plaintext);
+    }
+}
+
+fn plain_notice(header: &rtk_proto::PublicHeader, body: &SealedBody) -> bool {
+    header.kind == Kind::Notice
+        && header.audience == rtk_proto::Audience::ThreadSubscribers
+        && matches!(body.payload, Payload::Notice(_))
+        && body.mentions.is_empty()
+        && body.attachments.is_empty()
+        && body.quote.is_none()
+        && body.effect_key.is_none()
+        && body.refs.is_empty()
+        && body.reply_to.is_none()
+        && body.lineage.derived_from.is_empty()
+}
+
+pub(crate) fn standing_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<StandingNotice>> {
+    let mut notices = Vec::new();
+    for notice in active_notices(ctx, space)? {
+        let held = receive::held(ctx.tx, notice.message)?;
+        let plaintext = receive::held_plaintext(ctx.tx, &held)?;
+        let body = crate::store::stored_body(&plaintext)?;
+        if plain_notice(&held.header.statement, &body) {
+            notices.push(StandingNotice {
+                author: held.sender,
+                header: held.header,
+                annotation: held.annotation,
+                plaintext: plaintext.to_vec(),
+            });
+        }
+    }
+    Ok(notices)
+}
+
+pub(crate) fn install_notices(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    commit: Seq,
+    notices: &[StandingNotice],
+) -> Result<()> {
+    let mut active = BTreeSet::new();
+    for notice in notices {
+        let at = crate::sequencer::verify_item(ctx, &notice.annotation)?;
+        let message = at.message_ref();
+        let header = &notice.header.statement;
+        let body = SealedBody::from_plaintext(&notice.plaintext)?;
+        if at.space != space
+            || header.space != space
+            || at.seq >= commit
+            || !active.insert(message)
+            || notice.header.digest()? != at.header_digest
+            || !plain_notice(header, &body)
+            || !crate::facts::load(ctx.tx, notice.author)?.is_some_and(|facts| {
+                facts
+                    .keys_of(header.sender_device)
+                    .any(|key| notice.header.verify(key).is_ok())
+            })
+            || rtk_crypto::verify_opening(
+                &header.content_commitment,
+                &body.franking_key,
+                &header.commitment_input()?,
+                &body.encode()?,
+            )
+            .is_err()
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        let Payload::Notice(payload) = &body.payload else {
+            return Err(Outcome::HeaderMismatch.into());
+        };
+        let held = receive::MessageRecord {
+            header: notice.header.clone(),
+            annotation: notice.annotation.clone(),
+            sender: notice.author,
+            sender_certificate: None,
+            mls: Vec::new(),
+            status: MessageStatus::HistoryOnly,
+            received_at: ctx.now,
+            superseded_by: None,
+            refused_at: None,
+            roles: None,
+        };
+        if receive::message(ctx.tx, space, at.seq)?.is_some()
+            || crate::facts::burn_notice(ctx.tx, space, at.seq)?.is_some()
+            || crate::dispatch::views_limited(&held)
+            || payload.expiry <= ctx.now
+        {
+            continue;
+        }
+        ctx.tx.put_with_secret(
+            kind::MESSAGE,
+            &seq_key(space, at.seq),
+            &held,
+            Some(&notice.plaintext),
+        )?;
+        keep_notice(ctx.tx, message, notice.author, payload)?;
+    }
+    // A returning device may have missed a cancellation.
+    for (key, mut old) in ctx
+        .tx
+        .scan::<NoticeRecord>(kind::NOTICE, space.as_bytes())?
+    {
+        if old.message.seq < commit && !old.cancelled && !active.contains(&old.message) {
+            old.cancelled = true;
+            ctx.tx.put(kind::NOTICE, &key, &old)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<NoticeView>> {
     let all: Vec<(Vec<u8>, NoticeRecord)> = ctx.tx.scan(kind::NOTICE, space.as_bytes())?;
     let mut active = Vec::new();
@@ -1186,37 +1350,13 @@ pub(crate) fn apply_sequenced(
                         if !notice.text.is_empty()
                             && record.policy.holds_at(sender, "notice:post", at)
                         {
-                            ctx.tx.put_with_secret(
-                                kind::NOTICE,
-                                &seq_key(record.space, message.seq),
-                                &NoticeRecord {
-                                    message,
-                                    author: sender,
-                                    safety: notice.safety,
-                                    scope: notice.scope.clone(),
-                                    expiry: notice.expiry,
-                                    cancelled: false,
-                                },
-                                Some(notice.text.as_bytes()),
-                            )?;
+                            keep_notice(ctx.tx, message, sender, notice)?;
                         }
                     }
                 }
                 Some(_) => {}
                 None if record.policy.holds_at(sender, "notice:post", at) => {
-                    ctx.tx.put_with_secret(
-                        kind::NOTICE,
-                        &seq_key(record.space, message.seq),
-                        &NoticeRecord {
-                            message,
-                            author: sender,
-                            safety: notice.safety,
-                            scope: notice.scope.clone(),
-                            expiry: notice.expiry,
-                            cancelled: false,
-                        },
-                        Some(notice.text.as_bytes()),
-                    )?;
+                    keep_notice(ctx.tx, message, sender, notice)?;
                 }
                 None => {}
             }

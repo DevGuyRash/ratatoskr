@@ -2365,3 +2365,68 @@ async fn only_admins_can_send_safety_notices() {
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joining_brings_only_live_notices_and_briefings_follow_scope() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 1964, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, 1965, PrincipalKind::Human).await;
+    common::introduce(&owner, &peer).await;
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = owner
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    let thread = owner.endpoint.space_info(space).await.unwrap().main_thread;
+    let expiry = pki.now().saturating_add(DurationMs::from_hours(1));
+    let post = async |text: &str, scope: &str| {
+        let id = owner
+            .endpoint
+            .post_notice(space, thread, text.into(), scope.into(), expiry)
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        owner.endpoint.sent_ref(id).await.unwrap()
+    };
+    let old = post("old", "space").await;
+    let replacement = owner
+        .endpoint
+        .post_notice_superseding(space, thread, "freeze".into(), "space".into(), expiry, old)
+        .await
+        .unwrap();
+    a.wait_accepted(replacement, WAIT).await.unwrap();
+    let current = owner.endpoint.sent_ref(replacement).await.unwrap();
+    post("operators", "role:operator").await;
+    post("personal", &format!("principal:{}", peer.principal)).await;
+    common::join(&pki, &owner, &a, &peer, space).await;
+    assert_eq!(peer.endpoint.notices(space).await.unwrap().len(), 3);
+    assert!(peer.endpoint.body(old).await.is_err());
+    let briefing = peer.endpoint.briefing_notices().await.unwrap();
+    assert_eq!(
+        briefing
+            .iter()
+            .map(|(_, item)| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["freeze", "personal"]
+    );
+    assert_eq!(briefing[0].1.message, current);
+    let cancel = owner.endpoint.cancel_notice(current, thread).await.unwrap();
+    let seq = a.wait_accepted(cancel, WAIT).await.unwrap();
+    common::eventually(&peer.endpoint, || async {
+        peer.endpoint.space_info(space).await.unwrap().cursor >= seq
+    })
+    .await;
+    let remaining = peer.endpoint.briefing_notices().await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].1.text, "personal");
+    a.close().await;
+    b.close().await;
+}
