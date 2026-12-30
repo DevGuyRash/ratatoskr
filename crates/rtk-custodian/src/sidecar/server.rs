@@ -127,7 +127,7 @@ struct Session {
     tier_l: bool,
     /// The uses a typed session's tool may name: every reveal-equivalent operation of the
     /// mounted adapter the policy allows (§7.11 bound uses). Other sessions name their own.
-    uses: std::collections::BTreeSet<String>,
+    uses: std::collections::BTreeMap<String, rtk_secrets::policy::UseClause>,
     /// The session's uses are veiled: each answers one charged symbol, and none takes a
     /// document (§7.11 veiled uses).
     veiled: bool,
@@ -146,6 +146,33 @@ struct Session {
     authorize: mpsc::Sender<PendingUse>,
 }
 impl Session {
+    /// A mounted session already authenticated its cell. Keep the rejection in
+    /// custody and in the durable queue read by the endpoint, before any effect.
+    async fn deny(&self, name: &str, error: Error) -> Error {
+        let recorded = self
+            .custodian
+            .transact(|txn, durable| {
+                let cell = durable
+                    .state
+                    .cells
+                    .values()
+                    .find(|cell| cell.key == self.cell_key && !cell.destroyed)
+                    .ok_or_else(|| Error::denied("proxy cell ended"))?;
+                let record = txn.handle(&self.handle).ok_or(Outcome::NotFound)?;
+                let entry = record.refusal(
+                    cell.principal,
+                    name,
+                    error.outcome.clone(),
+                    self.custodian.now(),
+                );
+                let signed = txn.record(&self.custodian.inner.keys, entry)?;
+                txn.put_unposted(signed.statement.seq, cell.principal);
+                Ok(())
+            })
+            .await;
+        recorded.err().unwrap_or(error)
+    }
+
     fn refused(&self) -> std::sync::MutexGuard<'_, Option<Outcome>> {
         self.refused
             .lock()
@@ -514,7 +541,7 @@ impl EgressProxy {
                                 && other.class
                                     == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
                         })
-                        .map(|other| other.name.clone())
+                        .map(|other| (other.name.clone(), other.clone()))
                         .collect(),
                     // Every veiled use of the policy.
                     (_, Route::Typed) => record
@@ -526,9 +553,9 @@ impl EgressProxy {
                             other.form.is_veiled()
                                 && other.class == rtk_types::UseClass::Veiled
                         })
-                        .map(|other| other.name.clone())
+                        .map(|other| (other.name.clone(), other.clone()))
                         .collect(),
-                    _ => std::collections::BTreeSet::from([clause.name.clone()]),
+                    _ => std::collections::BTreeMap::from([(clause.name.clone(), clause.clone())]),
                 };
                 Ok((origin, record.clone(), route, tier_l, uses))
             })
@@ -887,6 +914,15 @@ async fn request_use(
     } else {
         request.encode()?
     };
+    if credential_required && !resigned {
+        let clause = session
+            .uses
+            .get(&session.use_name)
+            .ok_or_else(crate::adapter::schema::outside)?;
+        if let Err(error) = super::check_request(&content, clause) {
+            return Err(session.deny(&session.use_name, error).await);
+        }
+    }
     let content_digest = rtk_crypto::sha256(&content);
     let approval_digest = if resigned {
         content_digest
@@ -1087,10 +1123,17 @@ async fn typed_use(
         serde_json::from_slice(&body).map_err(|_| Error::malformed("typed secret use"))?;
     // Any operation of the mounted adapter the policy allows; the gate and the passport carry
     // the one named.
-    if !session.uses.contains(&typed.use_name) {
-        return Err(crate::adapter::schema::outside());
-    }
-    let parameters = crate::adapter::typed_parameters(typed.parameters)?;
+    let Some(clause) = session.uses.get(&typed.use_name) else {
+        return Err(session
+            .deny(&typed.use_name, crate::adapter::schema::outside())
+            .await);
+    };
+    let parameters = match crate::adapter::typed_parameters(typed.parameters) {
+        Err(error) if matches!(error.outcome, Outcome::SecretUseDenied { .. }) => {
+            return Err(session.deny(&typed.use_name, error).await);
+        }
+        result => result?,
+    };
     let content = typed
         .content_base64
         .map(|content| data_encoding::BASE64.decode(content.as_bytes()))
@@ -1098,7 +1141,9 @@ async fn typed_use(
         .map_err(|_| Error::malformed("typed secret use content"))?;
     // A veiled use takes nothing from the tool: its program and arguments are the policy's.
     if session.veiled && (content.is_some() || !parameters.is_empty()) {
-        return Err(crate::adapter::schema::outside());
+        return Err(session
+            .deny(&typed.use_name, crate::adapter::schema::outside())
+            .await);
     }
     // What crosses to the gate are the decoded parameter names and values, as the gate signs
     // and journals them, so those are what is checked: JSON escapes are already undone here.
@@ -1131,6 +1176,9 @@ async fn typed_use(
             "content_sha256".into(),
             Parameter::Text(data_encoding::HEXLOWER.encode(digest)),
         );
+    }
+    if let Err(error) = clause.validate_before_reservation(&signed) {
+        return Err(session.deny(&typed.use_name, error.into()).await);
     }
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();

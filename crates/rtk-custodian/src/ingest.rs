@@ -409,6 +409,7 @@ impl Custodian {
         let issued = self
             .redeem_code(
                 &spec,
+                &policy.evidence,
                 spec.ext_key,
                 spec.code.expose(),
                 spec.code_verifier.as_ref().map(SecretText::expose),
@@ -474,6 +475,7 @@ impl Custodian {
                     twin.request.clone(),
                     self.redeem_code(
                         spec,
+                        &PolicyBundle::decode(&twin.request.policy)?.policy.evidence,
                         crate::settle::companion_key(spec.ext_key)?,
                         twin.code.expose(),
                         twin.code_verifier.as_ref().map(SecretText::expose),
@@ -627,6 +629,7 @@ impl Custodian {
     async fn redeem_code(
         &self,
         spec: &ExchangeSpec,
+        evidence: &rtk_secrets::custody::CapabilityEvidence,
         key: rtk_proto::ExtKey,
         code: &str,
         verifier: Option<&str>,
@@ -635,6 +638,7 @@ impl Custodian {
             .network(None)
             .ok_or_else(|| Error::new(Outcome::CapabilityAbsent, "no network configured"))?;
         let destination = rtk_net::Destination::parse(&spec.token_url)?;
+        let issuer = destination.origin().clone();
         let mut form = format!(
             "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}",
             form_encode(code),
@@ -688,6 +692,16 @@ impl Custodian {
         // It issued something, and nobody holds it.
         let token = crate::issuer::decode(&response.body)
             .map_err(|_| Error::unknown("the issuer's credential cannot be read"))?;
+        // A subject is needed for twin comparison, never for the custody floor.
+        if token.scope.as_ref().is_some_and(|scope| {
+            self.inner
+                .designations
+                .unsigned_minting_scope(&issuer, scope.as_str(), evidence)
+        }) {
+            return Err(Error::unknown(
+                "issuer reported minting authority outside the signed floor",
+            ));
+        }
         let scope = match (&token.subject, &token.scope) {
             (Some(subject), Some(scope))
                 if !subject.trim().is_empty() && subject.len() <= 512 && scope.len() <= 8192 =>
@@ -1128,6 +1142,7 @@ impl Custodian {
             return Err(Outcome::CapabilityAbsent.into());
         }
         self.check_bridge_policy(policy, request.origin)?;
+        self.inner.designations.require_signed(policy)?;
         policy.validate(self.now())?;
         crate::adapter::slack_sockets::check(&policy.uses)?;
         if policy.creator != creator.principal || policy.evidence.kind != request.kind {
@@ -1401,6 +1416,7 @@ impl Custodian {
         origin: IngestOrigin,
         importer: rtk_types::PrincipalId,
     ) -> Result<SecretPayload> {
+        self.inner.designations.require_signed(&bundle.policy)?;
         let now = self.now();
         let mut envelopes = Vec::with_capacity(recipients.len());
         for recipient in recipients {
@@ -1417,7 +1433,17 @@ impl Custodian {
             envelopes.push(envelope::seal(value, &bundle.policy, &recipient, space)?);
         }
         let state = UseState::new(&bundle.policy, now)?;
-        let handle = creation_handle(&bundle.policy, &state, display_name, origin, importer);
+        let basis = rtk_secrets::custody::KindBasis::observed(
+            crate::entropy::recognize(value.expose()).is_some(),
+        );
+        let handle = creation_handle(
+            &bundle.policy,
+            &state,
+            display_name,
+            origin,
+            importer,
+            basis,
+        );
         Ok(SecretPayload {
             handle,
             envelopes,
@@ -1446,8 +1472,10 @@ fn creation_handle(
     display_name: &str,
     origin: IngestOrigin,
     importer: rtk_types::PrincipalId,
+    basis: rtk_secrets::custody::KindBasis,
 ) -> SecretHandle {
     let mut labels = vec![
+        basis.label().to_owned(),
         rtk_secrets::labels::count_claim(policy.budget.mode).to_owned(),
         rtk_secrets::labels::CHARGED_SCOPE.to_owned(),
         creation_label(origin, importer),

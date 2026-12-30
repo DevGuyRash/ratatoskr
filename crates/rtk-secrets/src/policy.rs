@@ -168,6 +168,20 @@ pub struct UseClause {
     pub twin: Option<VersionId>,
 }
 impl UseClause {
+    /// Check caller input before a provider reservation exists. Full admission
+    /// checks the reservation digest the gate adds after the journal step.
+    pub fn validate_before_reservation(
+        &self,
+        parameters: &BTreeMap<String, Parameter>,
+    ) -> Result<()> {
+        if !self.parameters.contains_key("reservation_sha256") {
+            return self.validate_parameters(parameters);
+        }
+        let mut clause = self.clone();
+        clause.parameters.remove("reservation_sha256");
+        clause.validate_parameters(parameters)
+    }
+
     pub fn validate_parameters(&self, parameters: &BTreeMap<String, Parameter>) -> Result<()> {
         if self.parameters.len() != parameters.len()
             || self

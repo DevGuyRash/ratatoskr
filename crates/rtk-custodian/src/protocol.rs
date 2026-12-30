@@ -826,6 +826,13 @@ pub enum GateCall {
     },
     /// The current §3.9 rollback anchor verdict, independent of any handle.
     VQuorum,
+    /// Classify every proposed use before the creator signs the policy (§25 F2).
+    Classify {
+        uses: Vec<rtk_secrets::policy::UseClause>,
+        evidence: rtk_secrets::custody::CapabilityEvidence,
+    },
+    /// A gate refused the request before journaling. No token, parameters or effect.
+    RecordDenial(Box<Signed<UseRequest>>),
 }
 impl GateCall {
     /// Whether this call puts a value into the custodian's care or uses one there, for which a
@@ -843,6 +850,7 @@ impl GateCall {
                 | Self::Ledger { .. }
                 | Self::Unposted { .. }
                 | Self::Queued { .. }
+                | Self::Classify { .. }
                 | Self::AdapterClasses { .. }
                 | Self::CancelGeneration { .. }
                 | Self::Conformance
@@ -920,6 +928,7 @@ pub enum GateAnswer {
     Attempted(AttemptReport),
     /// Whether the operator-independent rollback bound holds (§3.9).
     VQuorum(bool),
+    Classified(rtk_secrets::custody::CapabilityEvidence),
 }
 
 /// The custodian's public identity for KT and the endpoint.

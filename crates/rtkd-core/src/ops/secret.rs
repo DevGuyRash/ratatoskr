@@ -1123,7 +1123,9 @@ async fn plan_record(
         slot,
         // Whether another host builds the cell is for its custodian to say at the use.
         !local || !matches!(info.t_cell, rtk_custodian::TCellStatus::Unavailable { .. }),
-    )?;
+        custodian,
+    )
+    .await?;
     if policy.acknowledgments.accept_unevidenced_recovery {
         use rtk_custodian::protocol::{GateAnswer, GateCall};
         let previous = current.filter(|_| created.is_some()).ok_or_else(|| {
@@ -1522,7 +1524,7 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// Creation and narrowing use the same adapter grammar and exact destinations.
-fn use_clauses(
+pub(super) fn use_clauses(
     input: &rtk_api::dto::SecretPolicyInput,
     generation: Option<Generation>,
 ) -> Result<Vec<UseClause>> {
@@ -1613,13 +1615,45 @@ fn use_clauses(
     Ok(uses)
 }
 
-fn policy_from_input(
+/// Ask the custodian before signing or predicting the floor. It enforces the same
+/// designations independently when the gate brings back a signed policy.
+pub(super) async fn classify(
+    custodian: &crate::custody::CustodianPeer,
+    input: &rtk_api::dto::SecretMetadataInput,
+    uses: &[UseClause],
+) -> Result<CapabilityEvidence> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    let evidence = CapabilityEvidence {
+        kind: input.kind,
+        recognized_kind: None,
+        policy_decrypts: false,
+        policy_mints: false,
+        destination_mints: false,
+        issuer_scope_mints: false,
+        creator_declares_minting: input.creator_declares_minting,
+        production: input.production,
+    };
+    match custodian
+        .gate(GateCall::Classify {
+            uses: uses.to_vec(),
+            evidence,
+        })
+        .await?
+    {
+        GateAnswer::Classified(evidence) => Ok(evidence),
+        GateAnswer::Refused(outcome) => Err(Error::refused(outcome, "custody classification")),
+        _ => Err(Error::malformed("custody classification reply")),
+    }
+}
+
+async fn policy_from_input(
     input: &rtk_api::dto::SecretMetadataInput,
     principal: rtk_types::PrincipalId,
     recipients: Vec<Recipient>,
     previous: Option<&UsePolicy>,
     slot: &Slot,
     t_cell: bool,
+    custodian: &crate::custody::CustodianPeer,
 ) -> Result<UsePolicy> {
     // Veiled execution needs the T-CELL hardware cell (§7.11). Creating a secret that can never
     // be used is refused.
@@ -1711,21 +1745,13 @@ fn policy_from_input(
             }
         }
     }
+    let evidence = classify(custodian, input, &uses).await?;
     Ok(UsePolicy {
         handle,
         lineage: slot.lineage,
         creator: principal,
         generation: slot.generation,
-        evidence: CapabilityEvidence {
-            kind: input.kind,
-            recognized_kind: None,
-            policy_decrypts: false,
-            policy_mints: false,
-            destination_mints: false,
-            issuer_scope_mints: false,
-            creator_declares_minting: input.creator_declares_minting,
-            production: input.production,
-        },
+        evidence,
         recipients,
         uses,
         relay: (!input.policy.relay_to.is_empty()).then(|| rtk_secrets::policy::RelayPolicy {

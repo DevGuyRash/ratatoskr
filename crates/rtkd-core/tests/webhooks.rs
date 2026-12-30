@@ -1608,6 +1608,41 @@ async fn local_use() {
         Outcome::SecretUseDenied { .. }
     ));
     assert_eq!(r.sink.deliveries().len(), 1, "one delivery so far");
+    let denied: Vec<_> = custody
+        .custodian
+        .ledger(handle, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|signed| signed.statement)
+        .filter(|entry| matches!(entry.outcome, Some(Outcome::SecretUseDenied { .. })))
+        .map(|entry| (entry.use_name, entry.attempt, entry.stamp))
+        .collect();
+    assert!(
+        denied
+            .iter()
+            .any(|(name, attempt, stamp)| name == "unknown-use"
+                && attempt.is_none()
+                && stamp.is_none()),
+        "missing refused use: {denied:?}"
+    );
+    assert!(
+        denied.iter().any(
+            |(name, attempt, stamp)| name == "bound:webhook-v1:deliver_event"
+                && attempt.is_none()
+                && stamp.is_none()
+        ),
+        "missing path refusal: {denied:?}"
+    );
+    assert!(
+        !rtk_sdk::secret_driver::bound::begun(
+            &rtk_sdk::EffectRunner::new(alice.clone()),
+            r.base.space,
+            rtk_types::RequestId::from_bytes([4; 16])
+        )
+        .await,
+        "the refused path never entered the effect journal"
+    );
 
     // The sink takes the event, and this endpoint fails before it records that: nobody may read
     // that nothing happened, now or by asking again.

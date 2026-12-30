@@ -382,6 +382,7 @@ impl Custodian {
             )
             .await?;
         if recipient.principal != policy.creator {
+            self.check_named_floor(policy, &named)?;
             let missing = || {
                 Error::new(
                     Outcome::PolicyInputStale,
@@ -421,5 +422,29 @@ impl Custodian {
             }
         }
         Ok(current)
+    }
+}
+
+impl Custodian {
+    /// The certified class is an upper bound. The receiver checks its actual
+    /// path and execution class again before opening and using the envelope.
+    pub(crate) fn check_named_floor(
+        &self,
+        policy: &rtk_secrets::policy::UsePolicy,
+        named: &NamedDevice,
+    ) -> Result<()> {
+        use rtk_secrets::custody::{ClassBasis, Custody, check_s2};
+        let certificate = named.custodian.as_ref().ok_or(Outcome::PolicyInputStale)?;
+        check_s2(
+            policy,
+            &self.observed_capabilities(policy),
+            named.kind == Some(rtk_proto::PrincipalKind::Agent),
+            rtk_types::EnforcementClass::X1,
+            Custody {
+                class: certificate.statement.custodian_class,
+                basis: ClassBasis::Declared,
+            },
+        )?;
+        Ok(())
     }
 }

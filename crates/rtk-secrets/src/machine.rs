@@ -99,6 +99,30 @@ pub struct ContainedRequest<'a> {
     pub method: Option<&'a str>,
     pub path: Option<&'a str>,
 }
+impl ContainedRequest<'_> {
+    /// The same placement and route check before journaling and at admission (§7.11).
+    pub fn check(&self, allowed: &UseForm) -> Result<()> {
+        if let UseForm::Contained {
+            form,
+            position,
+            method,
+            path_prefix,
+        } = allowed
+            && self.form == *form
+            && self.position == position
+            && method.as_deref().is_none_or(|m| self.method == Some(m))
+            && path_prefix.as_deref().is_none_or(|prefix| {
+                self.path
+                    .is_some_and(|path| crate::policy::path_within(prefix, path))
+            })
+        {
+            return Ok(());
+        }
+        Err(Error::denied(
+            "contained form, position, method or path denied",
+        ))
+    }
+}
 pub struct UseContext<'a> {
     /// Current independent capability observations and the operation registry's effect class.
     pub observed_capabilities: &'a crate::custody::CapabilityEvidence,
@@ -680,29 +704,12 @@ impl UseState {
                     charged = false;
                 }
             }
-            UseForm::Contained {
-                form,
-                position,
-                method,
-                path_prefix,
-            } => {
+            UseForm::Contained { .. } => {
                 let actual = context
                     .contained
                     .as_ref()
                     .ok_or_else(|| Error::denied("contained request evidence missing"))?;
-                if actual.form != *form
-                    || actual.position != position
-                    || method.as_deref().is_some_and(|m| actual.method != Some(m))
-                    || path_prefix.as_deref().is_some_and(|prefix| {
-                        actual
-                            .path
-                            .is_none_or(|path| !crate::policy::path_within(prefix, path))
-                    })
-                {
-                    return Err(Error::denied(
-                        "contained form, position, method or path denied",
-                    ));
-                }
+                actual.check(&clause.form)?;
                 if p.high_value {
                     return Err(Error::denied("high-value pass-through refused"));
                 }

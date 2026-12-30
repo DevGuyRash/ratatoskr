@@ -202,6 +202,7 @@ fn contained(
     let request = request
         .encode()
         .map_err(|error| Error::refused(error.outcome, "the contained use's request"))?;
+    rtk_custodian::sidecar::check_request(&request, clause).map_err(domain)?;
     Ok(BoundUse::contained(clause.name.clone(), request))
 }
 #[cfg(not(feature = "egress-proxy"))]
@@ -378,32 +379,30 @@ pub(crate) async fn preview(
             "secret use path",
         ));
     }
-    let mut asked = Asked::read(input, Named::read(input, None), context).await?;
+    let asked = Asked::read(input, Named::read(input, None), context).await?;
     if let Some(reason) = confirmation(&asked.record, &asked.clause)? {
         return Err(Error::refused(Outcome::CeremonyRequired, reason));
     }
     if input.deadline.min(asked.record.policy.expires) <= context.endpoint()?.endpoint().now() {
         return Err(Error::refused(Outcome::TimedOut, "secret use deadline"));
     }
+    validate_parameters(&asked)?;
     if let Some((operation, ledger)) = asked.provider {
-        asked.clause.parameters.remove("reservation_sha256");
-        let mut parameters = asked.wanted.parameters().clone();
-        parameters.remove("reservation_sha256");
-        asked
-            .clause
-            .validate_parameters(&parameters)
-            .map_err(domain)?;
         let UseForm::Bound { adapter, .. } = &asked.clause.form else {
             return Err(outside("a provider call requires a bound use"));
         };
-        let (cost, model) = provider_budget::cost_input(adapter, operation, Some(&parameters))?;
+        let (cost, model) =
+            provider_budget::cost_input(adapter, operation, Some(asked.wanted.parameters()))?;
         return Ok(Some((ledger, cost, model)));
     }
+    Ok(None)
+}
+
+fn validate_parameters(asked: &Asked) -> Result<()> {
     asked
         .clause
-        .validate_parameters(asked.wanted.parameters())
-        .map_err(domain)?;
-    Ok(None)
+        .validate_before_reservation(asked.wanted.parameters())
+        .map_err(domain)
 }
 
 pub(crate) async fn use_secret(
@@ -445,6 +444,14 @@ pub(crate) async fn use_secret(
             rtk_sdk::secret_driver::bound::recorded(&runner, input.space, request).await;
         return Err(Error::refused(outcome, reason));
     }
+    // A new call must fit the creator's constraints before asking for authority,
+    // submitting an effect or reserving anything. A replay reads its prior result.
+    let asked = asked.and_then(|asked| {
+        if !begun && asked.record.payload.is_some() {
+            validate_parameters(&asked)?;
+        }
+        Ok(asked)
+    });
     let Asked {
         record,
         clause,
@@ -453,6 +460,25 @@ pub(crate) async fn use_secret(
         journaled,
     } = match asked {
         Err(_) if !separate => return Err(unsupported()),
+        Err(error) if matches!(error.outcome(), Outcome::SecretUseDenied { .. }) => {
+            let record = crate::bound_use::usable(&context, input.handle).await?;
+            if record.space == input.space
+                && record.payload.is_some()
+                && let Some(peer) = context.custodian.as_ref()
+            {
+                let uses = crate::bound_use::BoundUses::default();
+                uses.record_denial(
+                    &context,
+                    peer,
+                    &record,
+                    &input.use_name,
+                    request,
+                    behalf.as_ref().map(|live| live.delegate.principal),
+                )
+                .await?;
+            }
+            return Err(error);
+        }
         asked => asked?,
     };
     let handle = record.policy.handle;

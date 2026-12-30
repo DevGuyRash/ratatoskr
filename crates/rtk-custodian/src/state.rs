@@ -88,6 +88,8 @@ pub(crate) struct Deferred {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct HandleRecord {
     pub display_name: String,
+    /// This custodian recognized the format of this generation at acceptance (§25 F2).
+    pub recognized: bool,
     pub space: SpaceId,
     /// The creator's capability root, pinned when the secret was accepted.
     pub creator_root: CapabilityRoot,

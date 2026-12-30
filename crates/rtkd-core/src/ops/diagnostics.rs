@@ -2877,16 +2877,12 @@ async fn preflight_other(
                     "secret use policy is empty",
                 ));
             }
-            let evidence = rtk_secrets::custody::CapabilityEvidence {
-                kind: metadata.kind,
-                recognized_kind: None,
-                policy_decrypts: false,
-                policy_mints: false,
-                destination_mints: false,
-                issuer_scope_mints: false,
-                creator_declares_minting: metadata.creator_declares_minting,
-                production: metadata.production,
-            };
+            let peer = context
+                .custodian
+                .as_ref()
+                .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+            let uses = super::secret::use_clauses(&metadata.policy, None)?;
+            let evidence = super::secret::classify(peer, metadata, &uses).await?;
             for (principal, kind, declaration) in endpoint
                 .preflight_recipient_classes(space, metadata.recipients.clone())
                 .await

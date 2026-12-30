@@ -1898,6 +1898,7 @@ async fn open_role(
             cells: installed.unwrap_or_else(|| cells(&directory)),
             rng: Box::new(rand_core::OsRng),
             gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+            designations: rtk_custodian::Designations::load(&directory).map_err(domain)?,
             reviewed_adapters: Default::default(),
         },
         &directory,

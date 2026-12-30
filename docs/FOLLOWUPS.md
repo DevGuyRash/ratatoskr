@@ -472,6 +472,9 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 
 ## Secrets and custodians
 
+- **Independent use evidence** (§7.11). Custody verifies the passport and creator policy and keeps its own spend and use records. The gate still supplies the effective authority, approval and stop decisions and the external attempt identifiers. A compromised gate can misreport these. A receipt from the independent journal and current authority evidence bound to the exact operation are still missing.
+- **Deployment assurance** (§7.11, §17.5, §25 F2). A separate container has no verified SC-2 construction here. Use a qualifying system install or a remote custodian. The installed services have no vendor-backed measured key release or renewal. They report declared custody and cannot satisfy a requirement for attestation.
+
 - **Deployment limits of shared credentials** (PRD §7.11; `rtkd-core/src/ops/secret/recipients.rs`, `rtkd-core/src/secret_reception.rs`). Each has a typed refusal. *By hand:* give each person or agent a credential of its own.
   - **Two people with ordinary installs cannot share yet.** The custodian of an ordinary install runs under the same account as the agents (SC-3), and the PRD lets no secret that agents must not read go there (`unsupported-for-recipient`). Whoever receives one needs a custodian apart from their agents, today the system install on Linux. The tests take a remote custodian as standing on another machine. None has a recipient with an installed one.
   - An in-space secret waits (`policy-input-stale`) once the device that made it has been off for three days, or has a clock that is far off. No other device of its creator can speak for it.

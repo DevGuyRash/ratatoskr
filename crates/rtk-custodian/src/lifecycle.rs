@@ -365,6 +365,8 @@ impl Custodian {
             let recovery = state.registry.recovery(record.bundle.policy.handle, self.now());
             let mut observed_policy = record.bundle.policy.clone();
             observed_policy.evidence = self.observed_capabilities(&record.bundle.policy);
+            // Only the custodian's own observation corroborates a creator's declaration.
+            observed_policy.evidence.recognized_kind = record.recognized.then_some(observed_policy.evidence.kind);
             let mut panel = handle_panel(
                 record.display_name.clone(),
                 &observed_policy,

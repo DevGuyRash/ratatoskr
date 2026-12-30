@@ -157,6 +157,7 @@ impl Custodian {
         let mut ledger = ledger
             .cloned()
             .ok_or_else(|| Error::denied("lineage ledger missing"))?;
+        self.inner.designations.require_signed(child)?;
         let observed = self.observed_capabilities(parent);
         let winner = match &record.spend {
             Some(log) => log.winner(&child.digest()?),
@@ -425,6 +426,9 @@ impl Custodian {
                         child.expires,
                         vec![
                             rtk_secrets::labels::count_claim(child.budget.mode).to_owned(),
+                            rtk_secrets::custody::KindBasis::observed(record.recognized)
+                                .label()
+                                .to_owned(),
                             crate::ingest::creation_label(record.origin, record.importer),
                         ],
                     ),

@@ -129,6 +129,7 @@ impl Custody {
             // A platform credential's adapter is listed as reviewed, so its class is MRA-3. A
             // shipped custodian lists no review: its creator accepts each use as
             // reveal-equivalent instead, as the webhook secrets here do.
+            designations: Default::default(),
             reviewed_adapters: ["bridge-platform"]
                 .map(rtk_custodian::adapter::review_identity)
                 .into(),

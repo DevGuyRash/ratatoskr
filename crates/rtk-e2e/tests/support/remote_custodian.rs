@@ -195,6 +195,7 @@ async fn snapshot(directory: &Path) -> String {
         cells: CellBackend::Unavailable,
         rng: Box::new(OsRng),
         gate_minted_lifetime: CustodianConfig::DEFAULT_GATE_MINTED_LIFETIME,
+        designations: Default::default(),
         reviewed_adapters: Default::default(),
     })
     .await

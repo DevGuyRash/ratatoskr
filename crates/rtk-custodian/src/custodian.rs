@@ -50,6 +50,8 @@ pub struct CustodianConfig {
     pub rng: Box<dyn Rng + Send>,
     /// Lifetime of gate-minted expiring credentials (§3.9: 24 h default, at most 7 days).
     pub gate_minted_lifetime: DurationMs,
+    /// Operator-installed origin and issuer scope classifications (§25 F2).
+    pub designations: crate::Designations,
     /// Exact `adapter::review_identity` keys with a recorded independent review (§22.3, §22.4). Empty in this build: every
     /// adapter is `unreviewed`, so its uses are admitted only as signed MRA-4 and never labeled
     /// opaque.
@@ -93,6 +95,7 @@ pub(crate) struct Inner {
     #[cfg(feature = "test-support")]
     recipients_vouched: std::sync::atomic::AtomicBool,
     pub cells: CellBackend,
+    pub designations: crate::Designations,
     pub adapters: Registry,
     pub gate_minted_lifetime: DurationMs,
     // Runtime-owned, bounded uses finish durable writes even when their caller disconnects.
@@ -159,6 +162,7 @@ impl Custodian {
             cells,
             mut rng,
             gate_minted_lifetime,
+            designations,
             reviewed_adapters,
         } = config;
         rtk_types::Param::GateMintedAuthorityLifetime
@@ -241,6 +245,7 @@ impl Custodian {
                     #[cfg(feature = "test-support")]
                     recipients_vouched: Default::default(),
                     cells,
+                    designations,
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
                     generations: Default::default(),
@@ -308,6 +313,7 @@ impl Custodian {
             #[cfg(feature = "test-support")]
             recipients_vouched: Default::default(),
             cells,
+            designations,
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
             generations: Default::default(),
@@ -640,7 +646,11 @@ impl Custodian {
         &self,
         policy: &rtk_secrets::policy::UsePolicy,
     ) -> rtk_secrets::custody::CapabilityEvidence {
-        crate::adapter::observed_capabilities(policy)
+        let mut evidence = crate::adapter::observed_capabilities(policy);
+        self.inner
+            .designations
+            .classify(&policy.uses, &mut evidence);
+        evidence
     }
 
     /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and
