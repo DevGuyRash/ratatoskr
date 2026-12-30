@@ -3018,11 +3018,7 @@ async fn preflight_other(
                     Ok((snapshot, decision)) => {
                         provider_snapshot =
                             Some((snapshot, decision.as_ref().ok().copied().flatten()));
-                        match decision {
-                            Ok(Some(_)) => None,
-                            Ok(None) => None,
-                            Err(outcome) => Some(outcome),
-                        }
+                        decision.err()
                     }
                     Err(error) => Some(error.outcome()),
                 },
@@ -3151,7 +3147,7 @@ async fn preflight_other(
             &(result.snapshot.0, snapshot),
         )
         .map_err(domain)?;
-        if maximum.is_none() && result.secrets.iter().all(|s| s.outcome.is_none()) {
+        if maximum.is_none() && secrets.iter().all(|s| s.outcome.is_none()) {
             result
                 .unknown
                 .push("advisory ledger has no defensible maximum".into());

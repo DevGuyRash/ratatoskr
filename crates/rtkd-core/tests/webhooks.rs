@@ -4294,36 +4294,53 @@ async fn provider_call() {
     let handle = made(3).await;
     let ledger = BudgetId([7; 16]);
     let endpoint = &r.base.alice.endpoint;
-    for command in [
-        BudgetCommand::Create {
-            ledger,
-            mode: rtk_delivery::BudgetMode::Strict,
-            control: rtk_delivery::CredentialControl::Controlled,
-            ceiling: 10_000_000,
-            concurrency: 4,
+    let advisory = BudgetId([8; 16]);
+    let price = |version, output_price| rtk_delivery::PriceTable {
+        version: rtk_types::Generation(version),
+        input_price: 1,
+        output_price,
+    };
+    let binding = |ledger, prices| BudgetCommand::BindProvider {
+        report_key: None,
+        model: rtk_delivery::ProviderModel {
+            adapter: "openai".into(),
+            model: "gpt-test".into(),
         },
-        BudgetCommand::BindProvider {
-            report_key: None,
-            model: rtk_delivery::ProviderModel {
-                adapter: "openai".into(),
-                model: "gpt-test".into(),
-            },
-            limits: rtk_delivery::CostInput {
-                max_input: Some(262_144),
-                max_output: Some(4096),
-                provider_output_cap: true,
-                tool_cost: Some(0),
-            },
-            ledger,
-            prices: Some(rtk_delivery::PriceTable {
-                version: rtk_types::Generation(1),
-                input_price: 1,
-                output_price: 10,
-            }),
+        limits: rtk_delivery::CostInput {
+            max_input: Some(262_144),
+            max_output: Some(4096),
+            provider_output_cap: true,
+            tool_cost: Some(0),
         },
+        ledger,
+        prices,
+    };
+    for (ledger, mode) in [
+        (ledger, rtk_delivery::BudgetMode::Strict),
+        (advisory, rtk_delivery::BudgetMode::Advisory),
     ] {
-        endpoint.monetary_budget(command).await.unwrap();
+        endpoint
+            .monetary_budget(BudgetCommand::Create {
+                ledger,
+                mode,
+                control: rtk_delivery::CredentialControl::Controlled,
+                ceiling: 10_000_000,
+                concurrency: 4,
+            })
+            .await
+            .unwrap();
     }
+    endpoint
+        .monetary_budget(BudgetCommand::Prices {
+            ledger,
+            prices: price(1, 99),
+        })
+        .await
+        .unwrap();
+    endpoint
+        .monetary_budget(binding(advisory, None))
+        .await
+        .unwrap();
     let conversation = rtk_codec::to_vec(&Conversation {
         stream: false,
         messages: vec![Message {
@@ -4332,18 +4349,18 @@ async fn provider_call() {
         }],
     })
     .unwrap();
-    let arguments = |budgeted: bool| {
+    let arguments = |budget: Option<BudgetId>| {
         let mut arguments = serde_json::json!({
             "parameters": {"model": "gpt-test", "max_tokens": 64},
             "content_base64": data_encoding::BASE64.encode(&conversation),
         });
-        if budgeted {
+        if let Some(ledger) = budget {
             arguments["budget"] = serde_json::to_value(Rce::new(&ledger).unwrap()).unwrap();
         }
         arguments
     };
-    let call = async |id, budgeted| {
-        let arguments = arguments(budgeted);
+    let call = async |id, budgeted: bool| {
+        let arguments = arguments(budgeted.then_some(ledger));
         use_through_api(
             &context,
             space,
@@ -4359,29 +4376,56 @@ async fn provider_call() {
         (view.reserved, view.settled, view.disputed)
     };
 
-    let preview = rtk_api::dto::PreflightRequest {
-        action: rtk_api::dto::PreflightAction::SecretUse(rtk_api::dto::SecretUseRequest {
-            space,
-            request: rtk_types::RequestId::from_bytes([3; 16]),
-            handle,
-            use_name: "bound:openai:generate".into(),
-            args: arguments(true),
-            deadline: endpoint.now().saturating_add(DurationMs::from_mins(5)),
-        }),
-        cached_only: true,
+    let preview = async |handle, id, ledger| {
+        let preview = rtk_api::dto::PreflightRequest {
+            action: rtk_api::dto::PreflightAction::SecretUse(rtk_api::dto::SecretUseRequest {
+                space,
+                request: rtk_types::RequestId::from_bytes([id; 16]),
+                handle,
+                use_name: "bound:openai:generate".into(),
+                args: arguments(Some(ledger)),
+                deadline: endpoint.now().saturating_add(DurationMs::from_mins(5)),
+            }),
+            cached_only: true,
+        };
+        let answer = rtkd_core::ops::dispatch(
+            rtk_api::OperationId::Preflight,
+            rtk_api::Request::Preflight(preview),
+            context.clone(),
+        )
+        .await
+        .unwrap();
+        completed(
+            serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::PreflightResult>>(answer)
+                .unwrap()
+                .reply,
+        )
     };
-    let answer = rtkd_core::ops::dispatch(
-        rtk_api::OperationId::Preflight,
-        rtk_api::Request::Preflight(preview),
-        context.clone(),
-    )
-    .await
-    .unwrap();
-    let quote = completed(
-        serde_json::from_value::<rtk_api::dto::Response<rtk_api::dto::PreflightResult>>(answer)
-            .unwrap()
-            .reply,
-    );
+    // A ledger price alone cannot price generation. A binding with no prices
+    // is a different case, permitted only on the advisory ledger.
+    let missing = preview(handle, 6, ledger).await;
+    assert_eq!(missing.secrets[0].outcome, Some(Outcome::BudgetUnboundable));
+    let warning = "advisory ledger has no defensible maximum";
+    assert!(!missing.unknown.iter().any(|item| item == warning));
+    assert_eq!(outcome(call(6, true).await), Outcome::BudgetUnboundable);
+    let advisory_handle = made(1).await;
+    let unpriced = preview(advisory_handle, 7, advisory).await;
+    assert_eq!(unpriced.secrets[0].outcome, None);
+    assert_eq!(unpriced.reservation_maximum, None);
+    assert!(unpriced.unknown.iter().any(|item| item == warning));
+
+    endpoint
+        .monetary_budget(binding(ledger, Some(price(1, 5))))
+        .await
+        .unwrap();
+    let first = preview(handle, 3, ledger).await;
+    assert_eq!(first.reservation_maximum, Some(262_144 + 64 * 5));
+    endpoint
+        .monetary_budget(binding(ledger, Some(price(2, 10))))
+        .await
+        .unwrap();
+    let quote = preview(handle, 3, ledger).await;
+    assert_ne!(first.snapshot, quote.snapshot);
     assert_eq!(quote.reservation_maximum, Some(262_144 + 64 * 10));
     assert_eq!(amounts().await, (0, 0, 0));
     assert_eq!(outcome(call(1, false).await), Outcome::BudgetDenied);
@@ -4463,6 +4507,18 @@ async fn provider_call() {
     );
     assert_eq!(api.completions(), [64, 64, 64]);
     assert_eq!(amounts().await, held, "its reservation is released");
+
+    let unpriced_call = use_through_api(
+        &context,
+        space,
+        advisory_handle,
+        7,
+        "bound:openai:generate",
+        arguments(Some(advisory)),
+    )
+    .await;
+    assert_eq!(completed(unpriced_call).output, answered);
+    assert_eq!(api.completions(), [64, 64, 64, 64]);
 
     assert!(!holds(&context.state_dir, key.as_bytes()));
     drop(context);
