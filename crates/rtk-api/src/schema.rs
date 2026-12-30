@@ -812,7 +812,8 @@ impl WireSchema for rtk_labels::evidence::EvidenceKind {
 serde_enums!(rtk_labels::evidence::RunOutcome;
     rtk_labels::evidence::RunOutcome::Passed,
     rtk_labels::evidence::RunOutcome::Failed,
-    rtk_labels::evidence::RunOutcome::Skipped);
+    rtk_labels::evidence::RunOutcome::Skipped,
+    rtk_labels::evidence::RunOutcome::NotApplicable);
 
 #[derive(JsonSchema)]
 #[allow(dead_code)]

@@ -72,3 +72,5 @@ The release workflow needs six machines of its own, one per platform, prepared t
 [Make a release](../docs/RELEASING.md#what-the-owner-has-to-supply) lists what a first release still needs.
 
 The operational drills in `src/evidence.rs` cover restore and journal loss, PostgreSQL promotion, sequencer succession on both backends, device loss, controller recovery and certificate renewal failure. Inspect the scoped manifests for the executed programs. Filtering out a required companion case leaves a skipped record and prevents operational credit. Passing a drill does not transfer its result to a different executable.
+
+For a drill without a result, `outcome` is `NotApplicable` when the platform excludes the suite and `Skipped` when an applicable case was omitted. Neither earns credit. An ignored test remains skipped.

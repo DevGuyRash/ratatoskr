@@ -232,7 +232,7 @@ fn after_tests(
 
 /// Explicit capability bindings for behavioral suites. A name is included only when the test
 /// exercises that capability's public contract; a passing crate never proves all its features.
-const CASES: &[(&str, &str, &str, &str)] = &[
+const PEERS: &[(&str, &str, &str, &str)] = &[
     (
         "rtk-links",
         "boxes_locators",
@@ -251,6 +251,9 @@ const CASES: &[(&str, &str, &str, &str)] = &[
         "curl_and_stock_age_fetch_descriptor_and_deposit_armored_ciphertext",
         "interop.tls",
     ),
+];
+
+const CASES: &[(&str, &str, &str, &str)] = &[
     (
         "rtk-types",
         "bounds",
@@ -373,10 +376,9 @@ pub fn run_tests_observed(
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    let envelope = match std::env::var("RTK_EVIDENCE_PG_MAJOR") {
-        Ok(major) => format!("{envelope};postgres={major}"),
-        Err(_) => envelope.to_owned(),
-    };
+    let postgres = std::env::var("RTK_EVIDENCE_PG_MAJOR")
+        .map(|major| format!(";postgres={major}"))
+        .unwrap_or_default();
     let mut command = crate::workspace::cargo();
     command
         .args(args)
@@ -407,7 +409,7 @@ pub fn run_tests_observed(
                     value["target"]["name"].as_str(),
                     value["executable"].as_str(),
                 ) {
-                    for (expected, suite, _, _) in CASES.iter().chain(DRILLS) {
+                    for (expected, suite, _, _) in CASES.iter().chain(DRILLS).chain(PEERS) {
                         if target == *suite
                             && value["target"]["src_path"].as_str().is_some_and(|path| {
                                 std::path::Path::new(path)
@@ -430,7 +432,7 @@ pub fn run_tests_observed(
                             match std::fs::read(executable) {
                                 Ok(bytes) => {
                                     let features = value["features"].to_string();
-                                    artifacts.insert(((*expected).into(),target.into()),(rtk_crypto::sha256(&bytes),format!("{envelope};test-executable;features={features};{}-{}",std::env::consts::ARCH,std::env::consts::OS)));
+                                    artifacts.insert(((*expected).into(),target.into()),(rtk_crypto::sha256(&bytes),format!("{envelope};test-executable;features={features}{postgres};{}-{}",std::env::consts::ARCH,std::env::consts::OS)));
                                 }
                                 Err(e) => collection = Err(format!("test artifact: {e}")),
                             }
@@ -455,7 +457,7 @@ pub fn run_tests_observed(
                 s if s.starts_with("ignored") => RunOutcome::Skipped,
                 _ => continue,
             };
-            for (package, suite, expected, target) in CASES.iter().chain(DRILLS) {
+            for (package, suite, expected, target) in CASES.iter().chain(DRILLS).chain(PEERS) {
                 if case != *expected {
                     continue;
                 }
@@ -473,7 +475,7 @@ pub fn run_tests_observed(
         }
     }
     let status = child.wait().map_err(|e| e.to_string())?;
-    for (package, suite, case, target) in CASES.iter().chain(DRILLS) {
+    for (package, suite, case, target) in CASES.iter().chain(DRILLS).chain(PEERS) {
         if !completed.contains(&((*package).into(), (*suite).into(), (*case).into()))
             && let Some((hash, configuration)) =
                 artifacts.get(&((*package).into(), (*suite).into()))
@@ -484,7 +486,7 @@ pub fn run_tests_observed(
                 configuration,
                 case,
                 target,
-                RunOutcome::Skipped,
+                omitted_case(suite, std::env::consts::OS),
             )?;
         }
     }
@@ -493,6 +495,18 @@ pub fn run_tests_observed(
     }
     collection
 }
+/// Outcome when Cargo built a suite but no completion arrived for the
+/// mapped case. Mirror the suite-level cfg, never infer it from a failure.
+pub fn omitted_case(suite: &str, os: &str) -> RunOutcome {
+    match suite {
+        "recovery" if os != "linux" => RunOutcome::NotApplicable,
+        "object_journal" | "network_lifecycle" | "ops_identity_controller" if os == "windows" => {
+            RunOutcome::NotApplicable
+        }
+        _ => RunOutcome::Skipped,
+    }
+}
+
 fn write_test_result(
     results: &Path,
     hash: [u8; 32],

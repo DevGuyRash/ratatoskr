@@ -13,6 +13,8 @@ pub enum RunOutcome {
     Passed,
     Failed,
     Skipped,
+    /// This platform excludes the exercise. Like a skip, this grants no credit.
+    NotApplicable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

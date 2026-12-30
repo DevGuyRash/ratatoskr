@@ -644,3 +644,31 @@ fn the_stock_age_process_supplies_an_observation_but_no_peer_inventory() {
         matches!(&record.run().kind, EvidenceKind::Interoperability {implementations, required_implementations} if implementations.contains("Go age") && required_implementations.is_empty())
     );
 }
+
+#[test]
+fn a_platform_exclusion_is_distinct_from_a_missing_drill() {
+    for suite in [
+        "recovery",
+        "object_journal",
+        "network_lifecycle",
+        "ops_identity_controller",
+    ] {
+        assert_eq!(evidence::omitted_case(suite, "linux"), RunOutcome::Skipped);
+        assert_eq!(
+            evidence::omitted_case(suite, "windows"),
+            RunOutcome::NotApplicable
+        );
+    }
+    assert_eq!(
+        evidence::omitted_case("recovery", "macos"),
+        RunOutcome::NotApplicable
+    );
+    assert_eq!(
+        evidence::omitted_case("object_journal", "macos"),
+        RunOutcome::Skipped
+    );
+    assert_eq!(
+        evidence::omitted_case("topology", "windows"),
+        RunOutcome::Skipped
+    );
+}
