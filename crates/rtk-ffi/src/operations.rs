@@ -272,6 +272,7 @@ pub(crate) async fn execute(
             Some(MessageStateView::ViewConsumedUnconfirmed) => {
                 return Err(Outcome::ViewConsumedUnconfirmed.into());
             }
+            Some(MessageStateView::OfflineStale) => return Err(Outcome::OfflineStale.into()),
             Some(_) => {
                 // Another device of this person holds it too: the broker counts for all of them.
                 if endpoint.view_shared(message).await? {
@@ -359,7 +360,7 @@ fn render_body(body: SealedBodyView) -> Result<Value, SdkError> {
     } else {
         None
     };
-    Ok(object! {
+    let mut value = object! {
         "payload" => payload,
         "shared" => body.shared.map(|shared| rtk_api::dto::SharedFrom {
             original: shared.original,
@@ -376,7 +377,11 @@ fn render_body(body: SealedBodyView) -> Result<Value, SdkError> {
         "reply_depth" => body.reply_depth,
         "mentions" => body.mentions,
         "refs" => body.refs,
-    })
+    };
+    if body.offline_stale {
+        value["state"] = encoded(MessageStateView::OfflineStale)?;
+    }
+    Ok(value)
 }
 
 fn render_control(control: rtk_proto::ControlPayload) -> Result<Value, SdkError> {

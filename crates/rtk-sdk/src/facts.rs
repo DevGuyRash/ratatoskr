@@ -1130,7 +1130,7 @@ fn kept_at(name: &[u8], at: Option<rtk_types::OrgId>) -> Vec<u8> {
 }
 
 /// How far this endpoint has read the feeds of the partner's broker `at`; none for one never read.
-fn partner_marks(tx: &Tx<'_>, at: &Partner) -> Result<Marks> {
+pub(crate) fn partner_marks(tx: &Tx<'_>, at: &Partner) -> Result<Marks> {
     Ok(tx
         .get(kind::SINGLETON, &kept_at(MARKS, Some(at.org)))?
         .unwrap_or_default())
@@ -1943,6 +1943,7 @@ fn apply_heads(
         &private_heads,
         &(revocation_private, burn_private),
     )?;
+    crate::bundle::release_synchronized(ctx)?;
     Ok(())
 }
 

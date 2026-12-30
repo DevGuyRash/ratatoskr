@@ -195,8 +195,8 @@ pub use error::ProtoError;
 pub use frame::{
     AttemptAck, AttemptAppend, CursorEnd, CursorRead, Deliver, Denial, Frame, FrameBody,
     FrameTransport, GenerationExchange, JoinedDelivery, MAX_FRAME_LEN, MemoryTransport, Overloaded,
-    PeerGeneration, Receipts, Refused, SendAccepted, SendAudit, SendMessage, TransportError, caps,
-    ops,
+    ParentProof, PeerGeneration, Receipts, Refused, SendAccepted, SendAudit, SendMessage,
+    TransportError, caps, ops,
 };
 pub use header::{
     AncestryDigest, Audience, BudgetClaim, CLAIM_LEASE, CapabilityRef, ChainLink,

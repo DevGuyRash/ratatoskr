@@ -1530,7 +1530,8 @@ async fn explain_endpoint(
             published_reason: None,
             meaning: None,
         }),
-        HistoryStatus::Commit
+        HistoryStatus::OfflineStale
+        | HistoryStatus::Commit
         | HistoryStatus::HistoryOnly
         | HistoryStatus::NotAddressed
         | HistoryStatus::Withheld => {}

@@ -2851,6 +2851,7 @@ async fn send_message<P, J>(
     caller: Caller,
     message: SendMessage,
     parent: Option<rtk_delivery::ParentAncestry>,
+    bundled: bool,
 ) -> BrokerResult<rtk_proto::SendAccepted>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -2869,6 +2870,7 @@ where
             caller: caller.clone(),
             message: message.clone(),
             parent,
+            bundled,
             decision: None,
             reply,
         })
@@ -2885,6 +2887,7 @@ where
         caller,
         message,
         parent,
+        bundled,
         decision: Some(decision),
         reply,
     })
@@ -3072,41 +3075,45 @@ where
             .await?;
             Ok(vec![Frame::wrap(0, &result)?])
         }
-        (caps::SIGNATURE_BINDING, core_ops::SEND | wire::ops::SEND_RELAYED) => {
-            let (caller, message) = if frame.is::<wire::RelayedSend>() {
+        (
+            caps::SIGNATURE_BINDING,
+            core_ops::SEND | wire::ops::SEND_RELAYED | wire::ops::SEND_CHILD,
+        ) => {
+            let bundled = frame.is::<wire::RelayedSend>();
+            let (caller, mut message) = if bundled {
                 let relayed: wire::RelayedSend = frame.open()?;
-                let sender = relayed_sender(shared, &caller, &relayed).await?;
-                let key = sender.key;
-                // The signature binds the generation and MLS bytes as well as the header (§5.1).
-                let message = run_compute(shared, move || {
+                // Authenticate the whole send before asking a partner about the device.
+                let relayed = run_compute(shared, move || {
                     relayed
                         .message
-                        .verify(&key)
-                        .cloned()
-                        .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))
+                        .verify(&relayed.certificate.statement.device_key)
+                        .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
+                    Ok(relayed)
                 })
                 .await?;
+                let sender = relayed_sender(shared, session, &relayed).await?;
+                let message = relayed.message.statement;
                 (sender, message)
+            } else if frame.is::<wire::ChildSend>() {
+                let child: wire::ChildSend = frame.open()?;
+                let mut message = child.message;
+                if message.parent_proof.is_some() {
+                    return Err(BrokerError::refused(Outcome::Malformed));
+                }
+                message.parent_proof = Some(Box::new(child.parent));
+                (caller, message)
             } else {
                 (caller, frame.open::<SendMessage>()?)
             };
             check_header(shared, &caller, &message.header).await?;
+            let parent = match message.parent_proof.take() {
+                Some(proof) => {
+                    Some(verify_parent(shared, &message.header.statement, *proof).await?)
+                }
+                None => None,
+            };
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            let accepted = send_message(shared, session, caller, message, None).await?;
-            Ok(vec![Frame::wrap(0, &accepted)?])
-        }
-        (caps::SIGNATURE_BINDING, wire::ops::SEND_CHILD) => {
-            let child: wire::ChildSend = frame.open()?;
-            let message = child.message;
-            check_header(shared, &caller, &message.header).await?;
-            crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
-            if message.header.statement.kind != rtk_types::Kind::Request
-                || message.header.statement.space == child.parent.header.statement.space
-            {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            }
-            let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
-            let accepted = send_message(shared, session, caller, message, Some(parent)).await?;
+            let accepted = send_message(shared, session, caller, message, parent, bundled).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::SPACE_SEARCH) => {
@@ -5111,6 +5118,9 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    if child.kind != rtk_types::Kind::Request || child.space == proof.header.statement.space {
+        return Err(BrokerError::refused(Outcome::PolicyDenied));
+    }
     let mut keys = vec![shared.keys.verifying_key()];
     if let Some(federation) = &shared.federation {
         keys.extend(federation.peer_keys().copied());
@@ -5139,11 +5149,10 @@ where
 }
 
 /// The sender of a relayed send (§5.1), authenticated as its session would be: a current
-/// credential, a certificate it covers that is not revoked, and a principal this broker homes.
-/// Its signed header, checked next, is its proof of possession. `relay` is whoever brought it.
+/// credential and a certificate its home still accepts. The file carrier proves neither.
 async fn relayed_sender<P, J>(
     shared: &Arc<Shared<P, J>>,
-    relay: &Caller,
+    session: &Session,
     relayed: &wire::RelayedSend,
 ) -> BrokerResult<Caller>
 where
@@ -5152,35 +5161,57 @@ where
 {
     let now = shared.now();
     let certificate = relayed.certificate.statement.clone();
-    let credential = verify_credential(shared, &relayed.credential, now).await?;
-    // What another broker relays is taken with the present credential only: its sender's own session
-    // is where a renewal is read.
-    if credential.principal_id != certificate.principal
-        || credential != relayed.credential.statement
-        || credential.expiry <= now
-    {
-        return Err(BrokerError::refused(Outcome::NotAdmitted));
-    }
-    if shared
+    let presented = &relayed.credential.statement;
+    let (credential, home_probationary) = if let Some(federation) = shared
         .federation
         .as_ref()
-        .is_some_and(|federation| federation.home_of(credential.org).is_some())
+        .filter(|federation| federation.home_of(presented.org).is_some())
     {
+        let space = relayed.message.statement.header.statement.space;
+        let sender = (certificate.principal, certificate.device);
+        if crate::space::listed(shared, sender, space)
+            .await?
+            .is_none_or(|entry| entry.certificate != relayed.certificate)
+        {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+        let verified = verify_origin(
+            shared,
+            &relayed.certificate,
+            &relayed.credential,
+            shared.now(),
+            true,
+        )
+        .await?;
+        let _place = session.peer_slots.reserve(&shared.limits)?;
+        let probationary = federation
+            .check_relay(relayed.certificate.clone(), relayed.credential.clone())
+            .await?;
+        (verified, probationary)
+    } else {
+        let credential = verify_credential(shared, &relayed.credential, now).await?;
+        if credential != *presented || credential.principal_id != certificate.principal {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+        // A device may be heard of here for the first time through its courier.
+        let asker = crate::limits::Subject::Principal(session.caller.principal);
+        enlist(shared, asker, &certificate).await?;
+        verify_certificate(shared, &relayed.certificate, &credential, now, false).await?;
+        if shared
+            .is_revoked(certificate.principal, certificate.device)
+            .await?
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
+        (credential, false)
+    };
+    if credential != *presented || credential.expiry <= shared.now() {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
     }
-    // A device may be heard of here for the first time through somebody who carried its message.
-    let asker = crate::limits::Subject::Principal(relay.principal);
-    enlist(shared, asker, &certificate).await?;
-    verify_certificate(shared, &relayed.certificate, &credential, now, false).await?;
-    if shared
-        .is_revoked(certificate.principal, certificate.device)
-        .await?
-    {
-        return Err(BrokerError::refused(Outcome::PolicyDenied));
-    }
-    let probationary = shared
-        .probationary(credential.org, credential.principal_id)
-        .await?;
+    let probationary = home_probationary
+        || shared
+            .probationary(credential.org, credential.principal_id)
+            .await?;
     Ok(Caller {
         device: certificate.device,
         principal: certificate.principal,

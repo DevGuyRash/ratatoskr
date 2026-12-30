@@ -149,3 +149,4 @@
 "opaque.rs rtk-authority::OpaqueRegistrationUpload.previous: added u64 without a known default and omission pair" = "One-time authorization must bind the previous generation before replacing a backup. Pending registrations restart."
 "budget.rs rtk-secrets::BudgetPolicy.carry: Option<BTreeMap<SliceId, u64>> -> Option<BTreeMap<SliceId, u64>> serialize_with=serialize_carry deserialize_with=deserialize_carry" = "JSON uses ordered pairs for byte-array keys. The signed RCE map is unchanged."
 "org_handles.rs rtk-sdk::Given.principal: PrincipalId -> Option<PrincipalId> default skip_serializing_if=Option::is_none with=present" = "Existing assignments retain their untagged principal ID. A private reservation omits the field."
+"wire.rs rtk-broker::ParentProof: removed type named { annotation: SignedAnnotation, header: SignedHeader }" = "Moved unchanged to rtk-proto and re-exported from the broker so a signed bundle can carry the same proof as a live child."

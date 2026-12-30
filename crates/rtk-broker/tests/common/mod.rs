@@ -2347,6 +2347,7 @@ pub fn message(id: &Identity, space: SpaceId, epoch: u64, spec: &Spec, body: &[u
     let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
     SendMessage {
         audit: None,
+        parent_proof: None,
         header,
         mls,
         device_generation: 1,
@@ -2380,6 +2381,7 @@ pub fn clear_message(
         .unwrap();
     SendMessage {
         audit: None,
+        parent_proof: None,
         header,
         mls,
         device_generation: 1,
@@ -2391,6 +2393,7 @@ pub fn message_with(header: SignedHeader, space: SpaceId, epoch: u64, body: &[u8
     let mls = mls_private(space, epoch, 1, &header.aad().unwrap(), body);
     SendMessage {
         audit: None,
+        parent_proof: None,
         header,
         mls,
         device_generation: 1,

@@ -139,6 +139,7 @@ fn remade(
         .unwrap();
     SendMessage {
         audit: None,
+        parent_proof: None,
         header,
         mls,
         device_generation: message.device_generation,

@@ -2635,6 +2635,7 @@ pub(crate) fn for_release(
     }
     Ok(Some(SendMessage {
         audit,
+        parent_proof: None,
         header,
         mls,
         device_generation: generation,

@@ -915,3 +915,17 @@ Before restarting a broker with changed terms, run `rtkd release operator-digest
 A private broker without an external line keeps its own release log in `operator-log.db`. Keep it with broker state. A change back to earlier terms is a new entry. With journal witnesses configured, the statement and proof return HTTP 503 until those witnesses co-sign. Members connecting with the independently witnessed connection file monitor this private line automatically unless they have an explicit monitoring configuration. Otherwise the host dates the checkpoint itself, which provides no independent assurance. Inspect the signed terms at `/v1/operator-statement` and the proof at `/v1/operator-statement/inclusion`. A release monitor can use the broker URL ending in `/v1/operator-statement` for consistency proofs. Pin the release log and witnesses independently. A host's claims about retention and its own behavior remain advisory.
 
 Run `rtkd transparency-status --state-dir STATE` on a monitoring device. Each entry in `operator_changes` gives the full declaration, digest, release log origin and zero-based index. Times are Unix milliseconds. The checkpoint shows the declaration was in the log by `witnessed_by`. The device first saw that transition at `observed_at`. The sequence includes the first verified statement and returns to previous terms. It covers observations by this device, so it can miss intermediate declarations while offline. The space inventory and the answer to “Who can see this message?” show the baseline and the fields that changed. A failed check leaves earlier observations intact.
+
+## Carry messages without a connection
+
+Use `rtk bundle export` on the disconnected device and `rtk bundle import` on a connected member’s device. Keep the files or QR parts in export order. The connected member forwards queued messages to the sequencer. Even if the recipient is online, a message sequenced from a bundle cannot wake them. For urgent work, check for a reply and follow up over a live connection.
+
+If the inbox or a message shows `offline-stale`, this device is missing authoritative information. Ordinary text remains readable. Reconnect and let the device synchronize before taking a counted view. The warning clears automatically for each synchronized space. Content marked `history-only` stays history.
+
+If import reports `epoch-stale`, reconnect the original sending device. Its outbox can encrypt the message again after learning the winning membership change. Carrying the old file again cannot update it. Check the membership before repeating a refused admission.
+
+For conditional register writes, the sequencer’s order decides which write wins. A courier can successfully deliver both files. On reconnect, the losing writer sees `cas-conflict` and should read the current value before deciding whether to write again.
+
+A file does not extend a request’s deadline. `timed-out (state unknown)` means the requester lacks a definite result. Check what happened before repeating work that could have an external effect.
+
+When the sender belongs to a partner organization, the sequencer asks the sender’s home server whether the device is still admitted. If the home server is unreachable, keep the file and retry import when the servers can communicate.

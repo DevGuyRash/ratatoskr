@@ -2512,6 +2512,7 @@ pub(crate) fn sealed_view(
         }
         None => SealedBodyView::of(body, reply, reply_meta),
     };
+    view.offline_stale = crate::bundle::offline_stale(ctx.tx, message)?;
     if let Payload::Result(result) = &mut view.payload {
         result.status = crate::request::told(ctx, message.space, result)?;
     }
@@ -2530,6 +2531,8 @@ pub(crate) fn sealed_view(
 /// The sealed structure of a held message for local surfaces. A secret shows only its handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedBodyView {
+    /// Imported before this endpoint synchronized its feeds (§5.1).
+    pub offline_stale: bool,
     /// Sender-authenticated derived-from references and trust floor (§14.8).
     pub lineage: rtk_proto::MessageLineage,
     /// Public attachment metadata; keys remain inside the SDK.
@@ -2574,6 +2577,7 @@ impl SealedBodyView {
             other => other.clone(),
         };
         SealedBodyView {
+            offline_stale: false,
             lineage: body.lineage.clone(),
             attachments: body
                 .attachments

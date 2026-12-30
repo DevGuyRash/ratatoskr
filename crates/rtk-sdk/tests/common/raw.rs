@@ -240,6 +240,7 @@ impl RawDevice {
         });
         SendMessage {
             audit: None,
+            parent_proof: None,
             header: signed,
             mls,
             device_generation: 1,
@@ -287,6 +288,7 @@ impl RawDevice {
         });
         SendMessage {
             audit: None,
+            parent_proof: None,
             header: signed,
             mls,
             device_generation: 1,
@@ -309,6 +311,7 @@ impl RawDevice {
         });
         SendMessage {
             audit: None,
+            parent_proof: None,
             header: signed,
             mls,
             device_generation: 1,

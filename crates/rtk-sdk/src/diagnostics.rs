@@ -502,6 +502,7 @@ impl Endpoint {
                 requested: held.header.statement.wake_requested,
                 granted: crate::outbox::effective_wake(ctx.tx, &held.annotation.statement)?,
                 entry: crate::receive::HistoryEntry::of(
+                    ctx.tx,
                     held,
                     crate::space::find(ctx.tx, reference.space)?.as_ref(),
                 )?,

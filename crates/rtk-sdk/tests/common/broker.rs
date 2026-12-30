@@ -2124,6 +2124,7 @@ where
             readmitted = rtk_broker::wire::readmitted_device(&commit.adds, &commit.removes);
             let send = SendMessage {
                 audit: None,
+                parent_proof: None,
                 header: commit.header,
                 mls: commit.mls,
                 device_generation: commit.device_generation,

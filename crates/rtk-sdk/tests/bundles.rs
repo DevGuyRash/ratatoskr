@@ -225,17 +225,12 @@ async fn a_bundle_older_than_the_importers_marks_is_stale_and_its_content_histor
     assert!(bob.endpoint.next_dispatch().await.unwrap().is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable() {
-    let _serial = FAILPOINTS.lock().await;
-    let pki = common::system_pki();
-    let alice = Member::enroll(&pki, 75, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 76, PrincipalKind::Human).await;
-    let broker = pki.sqlite_broker();
-    let (space, _) = offline_history_at(&pki, &broker, &alice, &bob, 0).await;
-    // While Bob is offline Alice sends a typed E2 request; it reaches him only in a bundle.
-    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-    a.connected(WAIT).await.unwrap();
+async fn charge(
+    alice: &Member,
+    bob: &Member,
+    space: SpaceId,
+    duration: DurationMs,
+) -> (rtk_sdk::OutboxId, rtk_types::RequestId) {
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let capability = alice
         .endpoint
@@ -247,7 +242,7 @@ async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable(
         )
         .await
         .unwrap();
-    let (sent, request) = alice
+    alice
         .endpoint
         .request(RequestSpec {
             space,
@@ -255,17 +250,105 @@ async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable(
             op: CHARGE_E2.into(),
             args: rtk_codec::to_vec(&3u32).unwrap(),
             capability,
-            deadline: alice
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_hours(1)),
+            deadline: alice.endpoint.now().saturating_add(duration),
             parent: None,
             audience: Audience::ThreadSubscribers,
             wake: WakeLevel::Normal,
             wake_targets: BTreeSet::from([bob.principal]),
         })
         .await
+        .unwrap()
+}
+
+/// §5.1 T-BUN-13. Carry a queued request to the broker at its deadline,
+/// then carry the sequenced copy to the disconnected recipient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_requester_sees_timeout_even_at_the_instant_an_overdue_file_is_sequenced() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    let _serial = FAILPOINTS.lock().await;
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 81, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 82, PrincipalKind::Human).await;
+    let (space, _) = offline_history_at(&pki, &broker, &alice, &bob, 0).await;
+    let before = alice.endpoint.space_info(space).await.unwrap().cursor;
+    let duration = DurationMs::from_mins(1);
+    let (id, request) = charge(&alice, &bob, space, duration).await;
+    let file = alice
+        .endpoint
+        .export_bundle(space, before, rtk_proto::MAX_BUNDLE_LEN, 100)
+        .await
+        .unwrap()
+        .remove(0);
+    let bundle = UnverifiedBundle::decode(&file)
+        .unwrap()
+        .verify(&alice.endpoint.device_key())
         .unwrap();
+    let send = bundle
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            BundleItem::SignedOutbound(send) => Some(send.statement.clone()),
+            _ => None,
+        })
+        .unwrap();
+    clock.advance(duration);
+    let accepted: rtk_proto::SendAccepted = broker
+        .sequence_raw(alice.device, send)
+        .await
+        .open()
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    assert_eq!(
+        a.wait_accepted(id, WAIT).await.unwrap(),
+        accepted.annotation.statement.seq
+    );
+    let snapshot = alice
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.outcome, Some(Outcome::TimedOut));
+    assert!(!snapshot.accepted);
+    let file = alice
+        .endpoint
+        .export_bundle(space, before, rtk_proto::MAX_BUNDLE_LEN, 100)
+        .await
+        .unwrap()
+        .remove(0);
+    let report = bob.endpoint.import_bundle(file).await.unwrap();
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|item| item.outcome == Some(Outcome::TimedOut)),
+        "{report:?}"
+    );
+    assert!(
+        bob.endpoint
+            .inbox_entry(snapshot.message)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 75, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 76, PrincipalKind::Human).await;
+    let broker = pki.sqlite_broker();
+    let (space, _) = offline_history_at(&pki, &broker, &alice, &bob, 0).await;
+    // While Bob is offline Alice sends a typed E2 request; it reaches him only in a bundle.
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let (sent, request) = charge(&alice, &bob, space, DurationMs::from_hours(1)).await;
     a.wait_accepted(sent, WAIT).await.unwrap();
     let message = alice.endpoint.sent_ref(sent).await.unwrap();
     a.close().await;
@@ -318,18 +401,77 @@ async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable(
     b.close().await;
 }
 
+async fn without_kt(pki: &Pki, seed: u64) -> Member {
+    let mut partial = pki.feeds(1);
+    partial.statement.kt_head = None;
+    partial.statement.kt_at = None;
+    partial = rtk_proto::Signed::sign(partial.statement, &pki.broker).unwrap();
+    Member::enroll_with_feeds(pki, seed, PrincipalKind::Human, partial).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_item_buffered_across_feed_sync_needs_no_second_sync() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 83, PrincipalKind::Human).await;
+    let bob = without_kt(&pki, 84).await;
+    let (space, sent) = offline_history(&pki, &alice, &bob, 2).await;
+    let files = alice
+        .endpoint
+        .export_bundle_with_options(
+            space,
+            Seq(sent[0].seq.0 - 1),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+    let tail = bob.endpoint.import_bundle(files[1].clone()).await.unwrap();
+    assert_eq!(tail.freshness, Some(Outcome::OfflineStale));
+    assert_eq!(tail.items[0].waiting_for, Some((space, sent[0].seq)));
+    bob.endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+    bob.endpoint.import_bundle(files[0].clone()).await.unwrap();
+    assert_eq!(
+        bob.endpoint
+            .inbox_entry(sent[1])
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        InboxState::InboxOnly
+    );
+    assert_eq!(text_of(&bob, sent[1]).await, "offline 1");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs() {
     let _serial = FAILPOINTS.lock().await;
     let pki = common::system_pki();
     let alice = Member::enroll(&pki, 67, PrincipalKind::Human).await;
     // Bob never obtained a KT head (T-BUN-3: an endpoint without marks).
-    let mut partial = pki.feeds(1);
-    partial.statement.kt_head = None;
-    partial.statement.kt_at = None;
-    partial = rtk_proto::Signed::sign(partial.statement, &pki.broker).unwrap();
-    let bob = Member::enroll_with_feeds(&pki, 68, PrincipalKind::Human, partial).await;
-    let (space, sent) = offline_history(&pki, &alice, &bob, 2).await;
+    let bob = without_kt(&pki, 68).await;
+    let broker = pki.sqlite_broker();
+    let (space, mut sent) = offline_history_at(&pki, &broker, &alice, &bob, 1).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut once = rtk_sdk::Compose::new(
+        space,
+        thread,
+        Payload::Text(rtk_proto::TextPayload {
+            text: "read once".into(),
+            supersedes: None,
+        }),
+    );
+    once.burn = Some(rtk_proto::HeaderBurnClass {
+        triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::ViewOnce]),
+        hide_until_floor: false,
+    });
+    let id = alice.endpoint.send(once).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    sent.push(alice.endpoint.sent_ref(id).await.unwrap());
+    a.close().await;
     let bundle = alice
         .endpoint
         .export_bundle(space, Seq(0), rtk_proto::MAX_BUNDLE_LEN, 100_000)
@@ -346,6 +488,12 @@ async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs()
     for message in &sent {
         let entry = bob.endpoint.inbox_entry(*message).await.unwrap().unwrap();
         assert_eq!(entry.state, InboxState::Held(Outcome::OfflineStale));
+        #[cfg(feature = "surface")]
+        {
+            let view = bob.endpoint.message_view(*message).await.unwrap();
+            assert_eq!(serde_json::to_value(view.state).unwrap(), "offline-stale");
+            assert_eq!(view.text.is_some(), *message == sent[0]);
+        }
     }
     assert!(matches!(
         bob.endpoint.release_offline_stale().await,
@@ -353,7 +501,26 @@ async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs()
     ));
     // Synchronized from an authoritative source: the marking clears.
     bob.endpoint.apply_feeds(pki.feeds(2)).await.unwrap();
-    assert_eq!(bob.endpoint.release_offline_stale().await.unwrap(), 2);
+    for message in &sent {
+        let entry = bob.endpoint.inbox_entry(*message).await.unwrap().unwrap();
+        assert_eq!(entry.state, InboxState::InboxOnly);
+    }
+    #[cfg(feature = "surface")]
+    {
+        assert_eq!(
+            bob.endpoint.message_view(sent[0]).await.unwrap().state,
+            rtk_api::dto::MessageStateView::Validated
+        );
+        assert_eq!(
+            bob.endpoint
+                .take_view(sent[1])
+                .await
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("read once")
+        );
+    }
     assert_eq!(text_of(&bob, sent[0]).await, "offline 0");
 }
 

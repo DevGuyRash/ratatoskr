@@ -1870,8 +1870,16 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 .flatten();
             // Keep the signed grant as evidence. It never schedules work from a file,
             // even when this delivery waited behind a gap across a restart (§5.1).
-            let bundle_state = crate::InboxState::bundle_hold(freshness.as_ref())
-                .or_else(|| bundled.then_some(crate::InboxState::InboxOnly));
+            // A gap can outlast the missing feeds. Check before this item
+            // advances the generation, and never promote history to live work.
+            let bundle_state = match crate::InboxState::bundle_hold(freshness.as_ref()) {
+                Some(crate::InboxState::Held(Outcome::OfflineStale))
+                    if crate::bundle::synchronized(ctx, statement.space)? =>
+                {
+                    Some(crate::InboxState::InboxOnly)
+                }
+                state => state.or_else(|| bundled.then_some(crate::InboxState::InboxOnly)),
+            };
             let live = bundle_state.is_none();
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             ctx.unjudged.set(false);
@@ -3238,6 +3246,13 @@ fn take_opened(
         ctx.unjudged.set(false);
     }
     receipts.push(device_receipt(ctx, ReceiptKind::Validated, message)?);
+    if bundle_state == Some(crate::InboxState::Held(Outcome::OfflineStale)) {
+        ctx.tx.put(
+            crate::bundle::OFFLINE,
+            &seq_key(message.space, message.seq),
+            &message,
+        )?;
+    }
     crate::dispatch::enqueue(ctx, record, &validated, sender.principal, bundle_state)?;
     Ok(Processed::Done(DeliveryReport {
         message,
@@ -3378,6 +3393,7 @@ fn erase_copy(ctx: &Ctx<'_>, space: SpaceId, seq: Seq, burn: bool) -> Result<()>
         if let Some(body) = &body {
             crate::missed::burned(ctx.tx, space, seq, body)?;
         }
+        ctx.tx.delete(crate::bundle::OFFLINE, &key)?;
         let original = record.clone();
         record.status = MessageStatus::Burned;
         record.erase_frame();
@@ -3494,6 +3510,8 @@ pub(crate) fn apply_burn_notice(ctx: &Ctx<'_>, notice: &BurnNotice) -> Result<()
 /// How a held message stands in this endpoint's history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HistoryStatus {
+    /// Validated offline while awaiting authoritative feeds (§5.1).
+    OfflineStale,
     /// Passed validation steps 1–5.
     Validated,
     /// Refused before injection with this typed outcome; only a metadata row is kept.
@@ -3533,7 +3551,11 @@ pub struct HistoryEntry {
 
 impl HistoryEntry {
     /// The row of `record`, a message of `space`.
-    pub(crate) fn of(record: MessageRecord, space: Option<&SpaceRecord>) -> Result<Self> {
+    pub(crate) fn of(
+        tx: &Tx<'_>,
+        record: MessageRecord,
+        space: Option<&SpaceRecord>,
+    ) -> Result<Self> {
         let host_readable = match space {
             Some(space) => crate::transparent::travels(space, &record.header.statement.kind)?,
             None => false,
@@ -3546,6 +3568,11 @@ impl HistoryEntry {
             thread: record.header.statement.thread,
             host_readable,
             status: match record.status {
+                MessageStatus::Validated
+                    if crate::bundle::offline_stale(tx, record.reference())? =>
+                {
+                    HistoryStatus::OfflineStale
+                }
                 MessageStatus::Validated => HistoryStatus::Validated,
                 MessageStatus::Denied(outcome) => HistoryStatus::Denied(outcome),
                 MessageStatus::Own => HistoryStatus::Own,
@@ -3680,7 +3707,7 @@ impl Endpoint {
                 ctx.tx.scan(kind::MESSAGE, space.as_bytes())?;
             let space = space::find(ctx.tx, space)?;
             rows.into_iter()
-                .map(|(_, record)| HistoryEntry::of(record, space.as_ref()))
+                .map(|(_, record)| HistoryEntry::of(ctx.tx, record, space.as_ref()))
                 .collect()
         })
         .await
@@ -3693,7 +3720,7 @@ impl Endpoint {
             let space = space::find(ctx.tx, reference.space)?;
             self::message(ctx.tx, reference.space, reference.seq)?
                 .filter(|record| record.reference() == reference)
-                .map(|record| HistoryEntry::of(record, space.as_ref()))
+                .map(|record| HistoryEntry::of(ctx.tx, record, space.as_ref()))
                 .transpose()
         })
         .await

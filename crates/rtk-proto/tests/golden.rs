@@ -355,6 +355,7 @@ fn all_vectors() -> Vectors {
                 2,
                 &SendMessage {
                     audit: None,
+                    parent_proof: None,
                     header: sent.deliver.header.clone(),
                     mls: vec![0xee; 8],
                     device_generation: 12,

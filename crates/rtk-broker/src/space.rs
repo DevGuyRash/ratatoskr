@@ -135,6 +135,7 @@ pub(crate) enum Command {
         message: SendMessage,
         /// A parent sequenced by another broker, already proven.
         parent: Option<ParentAncestry>,
+        bundled: bool,
         /// None checks the submission and returns only a prior receipt.
         decision: Option<crate::metadata::Decision>,
         reply: oneshot::Sender<BrokerResult<Option<SendAccepted>>>,
@@ -1860,10 +1861,11 @@ where
                 caller,
                 message,
                 parent,
+                bundled,
                 decision,
                 reply,
             } => {
-                let result = self.send(caller, message, parent, decision).await;
+                let result = self.send(caller, message, parent, bundled, decision).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }
@@ -2879,6 +2881,7 @@ where
         mut caller: Caller,
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
+        bundled: bool,
         decision: Option<crate::metadata::Decision>,
     ) -> BrokerResult<Option<SendAccepted>> {
         self.member_write(&caller).await?;
@@ -3073,8 +3076,13 @@ where
         }
         self.check_dispatch_consent(&mut txn, &caller, &header, now)
             .await?;
-        let (grants, joins, wake, pending_wakes) = self
-            .grant_wakes(
+        // File transport has unbounded latency (§5.1). Keep the signed header intact,
+        // but never spend a budget, join a wake or issue a grant for a bundled send.
+        let (grants, joins, wake, pending_wakes) = if bundled {
+            WakeRequest::new(header.wake_requested, header.wake_targets.iter().copied())?;
+            (BTreeMap::new(), BTreeMap::new(), None, None)
+        } else {
+            self.grant_wakes(
                 &caller,
                 &header,
                 &role_rights,
@@ -3082,7 +3090,8 @@ where
                 accepted_at,
                 policy_decision.wake_ceiling.unwrap_or(WakeLevel::Interrupt),
             )
-            .await?;
+            .await?
+        };
         let request = SendRequest {
             sender_device: caller.device,
             space: self.space,

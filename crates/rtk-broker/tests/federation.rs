@@ -6830,6 +6830,18 @@ async fn cross_broker_ancestry(env: Env) {
         ("forged", forged),
         ("another request's receipt", mismatched),
     ] {
+        let mut carried = child(0);
+        carried.parent_proof = Some(Box::new(parent.clone()));
+        let relay = rtk_broker::wire::RelayedSend {
+            message: Signed::sign(carried, &bob_id.key).unwrap(),
+            certificate: bob_id.certificate.clone(),
+            credential: bob_id.credential.clone(),
+        };
+        assert_eq!(
+            refused(&bob.call(&relay).await),
+            Outcome::PolicyDenied,
+            "{what}"
+        );
         let reply = bob
             .call(&ChildSend {
                 message: child(0),

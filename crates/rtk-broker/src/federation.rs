@@ -463,6 +463,15 @@ pub enum PeerMessage {
         #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
+    /// A courier brought a send from a member homed at this peer (§5.1, §18.1).
+    /// Check only the presented device and credential. No space or message travels here.
+    CheckRelay {
+        id: u64,
+        certificate: Box<Signed<DeviceCertificate>>,
+        credential: Box<Signed<PrincipalCredential>>,
+    },
+    /// The current home restriction, or no standing for that exact pair.
+    RelayChecked { id: u64, probationary: Option<bool> },
 }
 
 impl PeerMessage {
@@ -1487,6 +1496,31 @@ impl Federation {
                 ..
             }) => Err(BrokerError::refused(outcome)),
             _ => Err(unavailable()),
+        }
+    }
+
+    /// The home must confirm the sender as for a proxied session. Only a
+    /// correlated answer on the authenticated link to that home counts.
+    pub(crate) async fn check_relay(
+        &self,
+        certificate: Signed<DeviceCertificate>,
+        credential: Signed<PrincipalCredential>,
+    ) -> BrokerResult<bool> {
+        let peer = self
+            .unique_route(|peer| peer.orgs.contains(&credential.statement.org))?
+            .ok_or_else(|| BrokerError::refused(Outcome::TargetUnavailable))?;
+        match self
+            .ask(peer, |id| PeerMessage::CheckRelay {
+                id,
+                certificate: Box::new(certificate),
+                credential: Box::new(credential),
+            })
+            .await
+        {
+            Ok(PeerMessage::RelayChecked { probationary, .. }) => {
+                probationary.ok_or_else(|| BrokerError::refused(Outcome::NotAdmitted))
+            }
+            _ => Err(BrokerError::refused(Outcome::TargetUnavailable)),
         }
     }
 
@@ -2722,6 +2756,7 @@ where
         | PeerMessage::Response { id, .. }
         | PeerMessage::Found { id, .. }
         | PeerMessage::LookupUnavailable { id }
+        | PeerMessage::RelayChecked { id, .. }
         | PeerMessage::AdmissionValidated { id, .. }
         | PeerMessage::Journal { id, .. } => federation.answer(peer, id, message),
         PeerMessage::Locate { id, space, path } => {
@@ -3027,6 +3062,42 @@ where
                     refused: Some(Outcome::NotFound),
                 },
             );
+        }
+        PeerMessage::CheckRelay {
+            id,
+            certificate,
+            credential,
+        } => {
+            let Ok(permit) = budget.clone().try_acquire_owned() else {
+                return true;
+            };
+            let shared = shared.clone();
+            let federation = federation.clone();
+            shared.clone().tracker.spawn(async move {
+                let _permit = permit;
+                let checked = async {
+                    shared.journals.require_not_fail_closed()?;
+                    let sender = crate::session::verify_origin(
+                        &shared,
+                        &certificate,
+                        &credential,
+                        shared.now(),
+                        false,
+                    )
+                    .await?;
+                    if sender != credential.statement {
+                        return Err(BrokerError::refused(Outcome::NotAdmitted));
+                    }
+                    shared.probationary(sender.org, sender.principal_id).await
+                }
+                .await;
+                let probationary = match checked {
+                    Ok(value) => Some(value),
+                    Err(BrokerError::Refused(_)) => None,
+                    Err(_) => return,
+                };
+                federation.notify(peer, PeerMessage::RelayChecked { id, probationary });
+            });
         }
         PeerMessage::ValidateAdmission {
             id,

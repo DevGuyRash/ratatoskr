@@ -150,11 +150,7 @@ fn restricted(ctx: &Ctx<'_>, item: &BundleItem, freshness: Option<&Outcome>) -> 
             .is_some_and(|held| {
                 held.reference() == message && held.status == MessageStatus::HistoryOnly
             }),
-        Some(Outcome::OfflineStale) => {
-            dispatch::inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
-                entry.message == message && entry.state == InboxState::Held(Outcome::OfflineStale)
-            })
-        }
+        Some(Outcome::OfflineStale) => offline_stale(ctx.tx, message)?,
         _ => false,
     })
 }
@@ -173,7 +169,12 @@ pub(crate) fn zero_head() -> FeedHead {
 /// hash. A space's own journal is the same for all of its members, and holds every burn and every
 /// revocation that this feed brings about the space.
 fn high_water(ctx: &Ctx<'_>, space: SpaceId) -> Result<HighWaterMarks> {
-    let marks = facts::marks_in(ctx, space)?;
+    // Compare the same log at both ends. Two home logs of equal size
+    // routinely have different roots, which would look like a fork.
+    let marks = match crate::sequencer::partner(ctx.tx, space)? {
+        Some(partner) => facts::partner_marks(ctx.tx, &partner)?,
+        None => facts::stored_marks(ctx.tx)?,
+    };
     let read = crate::secret_gate::space_feed_head(ctx, space)?;
     let record = space::find(ctx.tx, space)?;
     Ok(HighWaterMarks {
@@ -998,23 +999,55 @@ impl Endpoint {
     /// Release content imported `offline-stale` once every mark is synchronized.
     pub async fn release_offline_stale(&self) -> Result<usize> {
         self.run_changed(|ctx| {
-            let marks = facts::marks(ctx.tx)?;
-            if marks.revocation.is_none() || marks.burn.is_none() || marks.kt.is_none() {
-                return Err(SdkError::Outcome(Outcome::OfflineStale));
-            }
-            let entries: Vec<(Vec<u8>, dispatch::InboxEntry)> = ctx.tx.scan(kind::INBOX, &[])?;
-            let mut released = 0;
-            for (_, mut entry) in entries {
-                if entry.state == InboxState::Held(Outcome::OfflineStale) {
-                    entry.state = InboxState::InboxOnly;
-                    dispatch::store_entry(ctx.tx, &entry)?;
-                    released += 1;
-                }
+            let released = release_synchronized(ctx)?;
+            if released == 0 && ctx.tx.any_with_prefix(OFFLINE, &[])? {
+                return Err(Outcome::OfflineStale.into());
             }
             Ok(released)
         })
         .await
     }
+}
+
+// Some validated messages have no inbox row. Keep the warning on the message
+// and visit only these rows when the endpoint receives authoritative heads.
+pub(crate) const OFFLINE: &str = "offline-stale";
+
+pub(crate) fn offline_stale(
+    tx: &crate::store::Tx<'_>,
+    message: rtk_types::MessageRef,
+) -> Result<bool> {
+    Ok(tx.get::<rtk_types::MessageRef>(
+        OFFLINE,
+        &crate::store::seq_key(message.space, message.seq),
+    )? == Some(message))
+}
+
+pub(crate) fn synchronized(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(FreshnessStamp::missing(&high_water(ctx, space)?).is_empty())
+}
+
+pub(crate) fn release_synchronized(ctx: &Ctx<'_>) -> Result<usize> {
+    let mut released = 0;
+    let mut last = None;
+    for (key, message) in ctx.tx.scan::<rtk_types::MessageRef>(OFFLINE, &[])? {
+        if last.is_none_or(|(space, _)| space != message.space) {
+            last = Some((message.space, synchronized(ctx, message.space)?));
+        }
+        if !matches!(last, Some((_, true))) {
+            continue;
+        }
+        if let Some(mut entry) = dispatch::inbox_entry(ctx.tx, message)?
+            && entry.message == message
+            && entry.state == InboxState::Held(Outcome::OfflineStale)
+        {
+            entry.state = InboxState::InboxOnly;
+            dispatch::store_entry(ctx.tx, &entry)?;
+        }
+        ctx.tx.delete(OFFLINE, &key)?;
+        released += 1;
+    }
+    Ok(released)
 }
 
 impl Endpoint {
