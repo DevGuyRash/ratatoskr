@@ -1190,10 +1190,32 @@ async fn forks_execute_at_the_same_label_and_consume_approval_when_the_label_wea
             .await,
         Outcome::PolicyDenied,
     );
-    let rights = ["read", "send", "project", "declassify"]
+    let rights: std::collections::BTreeSet<_> = ["read", "send", "project", "declassify"]
         .into_iter()
         .map(|right| rtk_policy::Right::new(right).unwrap())
         .collect();
+    // A grant alone is insufficient when this device cannot meet the source floor.
+    let mut restricted = rtk_sdk::AuthorityRules {
+        rights: Some(rights.clone()),
+        ..Default::default()
+    };
+    restricted.minimums.require(
+        rtk_policy::Right::new("declassify").unwrap(),
+        rtk_types::EnforcementClass::X2,
+    );
+    a.publish_authority(source, alice.runtime.principal(), restricted)
+        .await
+        .unwrap();
+    receipts.drain(a, None).await;
+    refuse(
+        alice
+            .call::<ops::SpaceFork>(&ForkRequest {
+                create: create.clone(),
+                sources: vec![reference],
+            })
+            .await,
+        Outcome::PolicyDenied,
+    );
     a.publish_authority(
         source,
         alice.runtime.principal(),

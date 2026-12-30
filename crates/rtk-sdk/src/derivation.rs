@@ -1762,6 +1762,49 @@ fn check_selection(plan: &ExportSelection) -> Result<()> {
     Ok(())
 }
 
+/// Both broad fork rights and destination-specific grants obey the device floors (§12.6).
+pub(crate) fn export_floor(
+    ctx: &Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+    project: bool,
+    declassify: bool,
+) -> Result<()> {
+    let me = ctx.principal()?;
+    let device = ctx.inner.device;
+    let mut rights = BTreeSet::new();
+    if project {
+        rights.insert(rtk_policy::Right::new("project")?);
+    }
+    if declassify {
+        rights.insert(rtk_policy::Right::new("declassify")?);
+    }
+    if record.policy.kind == crate::SpaceKind::Group {
+        crate::posture::floor(
+            ctx.tx,
+            ctx.now,
+            &ctx.inner.trust,
+            &record.policy.policy,
+            me,
+            device,
+            &rights,
+        )?;
+    }
+    if let Some(rules) = record.policy.rules(me) {
+        let member = crate::authority::device_member(ctx, me, device, &rules)?.unwrap_or_default();
+        if !rules.minimums.permits(&rights, &member) {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Disclosure,
+                "export device below source enforcement minimum",
+                project = project,
+                declassify = declassify
+            );
+            return Err(Outcome::PolicyDenied.into());
+        }
+    }
+    Ok(())
+}
+
 /// Apply the owning delivery machine's complete §6.6 weakening test to authenticated inputs.
 /// Planning a new fork and releasing its copies use exactly the same decision.
 pub(crate) fn requires_declassification(
@@ -2330,6 +2373,7 @@ fn prepare(
         destination_label,
         &plan.audience,
     )?;
+    export_floor(ctx, &record, plan.projection, !new_fork || weaker)?;
     let members = crate::space::roster(ctx, plan.destination)?;
     // A third party's relationship to the source operator needs the operator inventory
     // supplied by the service assembler. Unknown provenance cannot be asserted independent.
