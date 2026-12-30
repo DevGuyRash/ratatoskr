@@ -372,6 +372,19 @@ async fn backup(
     let recovery = super::backup::recipient(&endpoint, input.recovery_key).await??;
     // Sealed for the recovery code, a value is out of every later end's reach: only what stands now
     // goes in.
+    let rotations = if endpoint.is_installed() {
+        endpoint
+            .endpoint()
+            .identity_facts(endpoint.principal())
+            .await
+            .map_err(domain)?
+            .recovery_changes
+            .into_iter()
+            .map(|change| change.rotation)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let custodian = peer(&context)?;
     let mut endpoints = std::collections::BTreeMap::new();
     let mut standing = rtk_custodian::backup::Standing::new();
@@ -398,7 +411,7 @@ async fn backup(
         endpoints.insert(who, agent);
     }
     let (backup, coverage) = custodian
-        .backup(recovery, input.declaration, standing)
+        .backup(recovery, rotations, input.declaration, standing)
         .await?;
     omitted.extend(coverage.omitted);
     omitted_secrets.extend(coverage.omitted_secrets);

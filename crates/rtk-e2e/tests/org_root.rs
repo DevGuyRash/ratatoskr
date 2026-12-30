@@ -10,8 +10,6 @@ use org_commands::{host, step};
 #[path = "support/authority.rs"]
 #[allow(dead_code)]
 mod authority;
-#[path = "support/recovery_client.rs"]
-mod recovery_client;
 #[path = "support/second_device.rs"]
 mod second_device;
 use authority as support;
@@ -192,7 +190,7 @@ fn recovered_with(code: &str, request: &Value) -> (String, String) {
 fn carried(step: &[&str], code: &str, request: &Value) -> (String, String) {
     let mut command = Command::new(support::binary());
     command.args(step).env_clear();
-    let mut client = recovery_client::Client::start(command);
+    let mut client = second_device::recovery_client::Client::start(command);
     client.say(request["handover"].as_str().unwrap());
     client.next();
     let (sheet, proof) = client.spend(code);

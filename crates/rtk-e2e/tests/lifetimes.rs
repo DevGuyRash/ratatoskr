@@ -8,17 +8,15 @@
 #![cfg(target_os = "linux")]
 #[path = "support/moved_clock.rs"]
 mod moved_clock;
-#[path = "support/recovery_client.rs"]
-mod recovery_client;
 #[path = "support/second_device.rs"]
 mod second_device;
 
 use moved_clock::MovedClock;
 use nix::sys::signal::Signal;
-use recovery_client::Client;
 use rtk_api::dto::Rce;
 use rtk_labels::inventory::CryptographicMembershipInventory;
 use second_device::SecondDevice;
+use second_device::recovery_client::Client;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -1117,6 +1115,24 @@ fn a_person_changes_their_code_while_they_have_it_and_their_devices() {
         .done(None, &["enroll", "--changed-code", &first]);
     let note = text(&repeated, "note");
     assert!(note.contains("no longer") && !note.contains("make a new backup"));
+
+    // The change itself carries what the new code seals to, even across a restart.
+    person.home.stop();
+    person.home.start();
+    let args = json!({"declaration": rtk_custodian::keys::BACKUP_DECLARATION}).to_string();
+    let made = person
+        .home
+        .done(None, &["secret", "backup", "--args", &args]);
+    let sealed: rtk_api::dto::Rce<rtk_proto::CustodyBackup> =
+        serde_json::from_value(made["backup"].clone()).unwrap();
+    let backup = sealed.decode().unwrap();
+    let opens = |paper: &str| {
+        let bytes = rtkd_core::recovery::typed(paper).unwrap();
+        let code = rtk_identity::RecoveryCode::from_bytes(bytes.as_ref()).unwrap();
+        rtk_custodian::backup::unwrap_key(&backup, &code.backup_key()).is_ok()
+    };
+    assert!(opens(&written));
+    assert!(!opens(&person.written));
 
     // Whoever types the old one is told before anything new is shown.
     let ask = person.home.done(None, &["enroll", "--change-code"]);

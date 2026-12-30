@@ -482,7 +482,7 @@ impl Access {
 pub(super) fn operator_file(service: Service) -> PathBuf {
     Path::new(OPERATOR).join(format!("{}.authorization", service.name()))
 }
-pub(super) fn credential_file(service: Service, name: &str) -> PathBuf {
+pub(crate) fn credential_file(service: Service, name: &str) -> PathBuf {
     Path::new(CREDENTIALS).join(format!("{}.{name}", service.name()))
 }
 

@@ -47,7 +47,8 @@ enum DeviceStep {
         #[arg(long)]
         key: String,
     },
-    /// Answer `rtk enroll --add-device`: makes this device's keys and new controller keys.
+    /// Answer `rtk enroll --add-device`. For a system install, write down the recovery
+    /// sheet before carrying back the final answer and comparison code. Keep the sheet private.
     Join {
         /// A directory of its own for this device's keys.
         #[arg(long)]
@@ -176,11 +177,24 @@ enum RecoveryStep {
         sealed: SealedCode,
     },
     /// Type the code to say what backups are sealed to, so that it opens them: `rtk backup create
-    /// --recovery-key` takes what this prints, once for each code.
+    /// --recovery-key` takes what this prints where admission supplied no key.
     BackupKey {
         /// Your identity, as the sheet with the code names it.
         #[arg(long)]
         principal: rtk_types::PrincipalId,
+    },
+    /// As administrator, give one backup and its private key directly to the empty
+    /// installed custodian. It restarts to adopt them. Keep the key away from agents.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    RestoreCustody {
+        #[arg(long)]
+        service: String,
+        /// The output of rtk --json secret backup.
+        #[arg(long)]
+        backup: PathBuf,
+        /// The administrator-only file from recovery open-backup.
+        #[arg(long)]
+        key_file: PathBuf,
     },
     /// Type the code to unwrap the key of one backup, which `rtk backup restore --key-file` or
     /// `rtk secret restore --key-file` takes. It is the code that was in force when the backup was
@@ -949,8 +963,7 @@ struct InstallArgs {
     /// The partner organizations a service trusts, as `rtkd org-root partners` signed them.
     #[arg(long = "partner-orgs", value_name = "SERVICE=FILE")]
     partner_orgs: Vec<String>,
-    /// What `rtkd recovery backup-key` printed: the only key a service's custodian seals a backup of
-    /// its secrets to.
+    /// What `rtkd recovery backup-key` printed, for a service without a compared recovery signer.
     #[arg(long = "backup-key", value_name = "SERVICE=FILE")]
     backup_keys: Vec<String>,
 }
@@ -1219,6 +1232,19 @@ fn execute(cli: Cli) -> Result<()> {
                 }
                 RecoveryStep::BackupKey { principal } => {
                     rtkd_core::recovery::backup_key(principal).await
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                RecoveryStep::RestoreCustody {
+                    service,
+                    backup,
+                    key_file,
+                } => {
+                    rtkd_core::recovery::restore_custody(
+                        Service::parse(&service)?,
+                        &backup,
+                        &key_file,
+                    )
+                    .await
                 }
                 RecoveryStep::OpenBackup { backup, key_file } => {
                     rtkd_core::recovery::open_backup(&backup, &key_file).await

@@ -33,6 +33,8 @@ pub use install::{SystemInstaller, uninstall};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use installation::configuration;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use installation::credential_file;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use installation::{Access, Installation, administered, adopt, credential, own_installer};
 #[cfg(windows)]
 mod windows;
@@ -48,6 +50,8 @@ pub use macos::{await_custodian, notify_ready};
 pub use systemd::notify_ready;
 #[cfg(windows)]
 use windows::configuration;
+#[cfg(windows)]
+pub(crate) use windows::credential_file;
 #[cfg(windows)]
 pub(crate) use windows::leave_token;
 #[cfg(windows)]

@@ -213,7 +213,11 @@ pub(super) async fn recipient(
     use rtk_sdk::BackupRecipient;
     let sdk = endpoint.endpoint();
     // Another device of the person may have replaced the code since this one last read the journal.
-    if let Ok(client) = endpoint.sequencer().await
+    if endpoint.is_installed() {
+        let client = endpoint.sequencer().await?;
+        sdk.sync_identity(&client).await.map_err(|error| Error::refused(error.outcome(),
+            "the installed service could not check which recovery code counts. Reconnect to the server and retry the backup"))?;
+    } else if let Ok(client) = endpoint.sequencer().await
         && let Err(error) = sdk.sync_identity(&client).await
     {
         tracing::debug!(outcome = %error.outcome(), "the identity journal was not read");

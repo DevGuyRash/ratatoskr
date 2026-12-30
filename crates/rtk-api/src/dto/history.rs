@@ -89,8 +89,7 @@ pub struct BackupCreateRequest {
     #[serde(default)]
     pub history: BackupHistory,
     /// What the recovery code says backups are sealed to, as `rtkd recovery backup-key` prints it.
-    /// It is needed once for each code, and only where the code was not made here: this device
-    /// remembers it. Every backup is sealed to that key while it is known.
+    /// Only needed if the device has no signed binding from admission or a code change.
     #[serde(default)]
     #[schemars(
         description = "Canonical RCE artifact: Signed<BackupKeyBinding>. Verified against the recovery signer in force."

@@ -45,6 +45,7 @@ fn signed_rotation(
     device: &SigningKey,
 ) -> (Signed<RecoveryKeyRotation>, Signature) {
     let statement = RecoveryKeyRotation {
+        backup_key: Some(Box::new(next.bind_backup_key(principal).unwrap())),
         principal,
         new_key: next.verifying_key(),
         rotated_at: Timestamp::from_millis(time),
@@ -90,6 +91,25 @@ fn recovery_rotation_requires_both_current_signers_and_refuses_replay_and_reuse(
         DeviceSet::from_initial(certificate, &key.verifying_key(), Some(old.verifying_key()))
             .unwrap();
     let (signed, approval) = signed_rotation(principal, &next, 10, &old, &key);
+    // Both parties approved the rotation, but the binding came from another
+    // code, or the new code named another principal.
+    for binding in [
+        old.bind_backup_key(principal).unwrap(),
+        next.bind_backup_key(PrincipalId::from_bytes([99; 16]))
+            .unwrap(),
+    ] {
+        let mut wrong = signed.clone();
+        wrong.statement.backup_key = Some(Box::new(binding));
+        wrong.signature = old.sign(&wrong.statement).unwrap();
+        let approved = key
+            .sign(DEVICE_SET_RECOVERY_KEY_ROTATION, &wrong.statement)
+            .unwrap();
+        assert_eq!(
+            set.rotate_recovery_key(wrong, approved, &key.verifying_key()),
+            Err(IdentityError::SignatureInvalid)
+        );
+        assert_eq!(set.recovery_key(), Some(old.verifying_key()));
+    }
     for (recovery_sig, device_sig) in [
         (Signature::from_bytes(&[0; 64]), approval),
         (signed.signature, Signature::from_bytes(&[0; 64])),

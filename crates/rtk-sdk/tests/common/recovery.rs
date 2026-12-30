@@ -91,6 +91,7 @@ impl Device {
     ) -> IdentityRecord {
         let recovered = &certificate.statement;
         let rotation = RecoveryKeyRotation {
+            backup_key: None,
             principal: recovered.principal,
             new_key: next.verifying_key(),
             rotated_at: recovered.issued_at,

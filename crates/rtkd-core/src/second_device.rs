@@ -72,6 +72,8 @@ const HANDOVER: StatementClass =
 /// What the daemon shows the second device. All of it is public.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Invitation {
+    /// A service administrator will compare the answer and pin the backup signer too.
+    pub installed: bool,
     pub link: LinkInvitation,
     pub broker: RemoteBrokerProvision,
     /// The log the identity it gets is proved in.
@@ -107,6 +109,8 @@ pub struct Answer {
     /// The recovery code made here, which takes the place of the one the daemon made and nobody
     /// wrote down (§4.6).
     pub recovery: rtk_crypto::VerifyingKey,
+    /// Only after the person wrote the code down, before the administrator compares.
+    pub backup_key: Option<Signed<rtk_identity::BackupKeyBinding>>,
     /// Bound to the code compared in person, for private consent text.
     pub recipient: rtk_crypto::X25519Public,
 }
@@ -198,6 +202,8 @@ impl Answer {
 pub struct Handover {
     /// The answer it belongs to.
     pub answer: [u8; 32],
+    /// The code in this answer is now the one used for backups.
+    pub backs_up: bool,
     pub approval: LinkApproval,
     pub journal: Vec<rtk_broker::wire::IdentityLog>,
     /// What the sealed consent statements in it say (§12.9).
@@ -299,6 +305,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
         Err(error) => return Err(domain(error)),
     };
     let invitation = Invitation {
+        installed: runtime.is_installed(),
         link: endpoint.link_invitation().await.map_err(domain)?,
         broker: runtime.broker_provision().await?,
         log: endpoint.kt_trust().clone(),
@@ -325,7 +332,8 @@ pub async fn join(state: &Path) -> Result<()> {
         let (answer, code) = again(&answered)?;
         return print(&serde_json::json!({ "handover": answer, "code": code }));
     }
-    let invitation = invitation(&read().await?)?;
+    let mut input = DeviceInput::stdin();
+    let invitation = invitation(&carried(&mut input).await?)?;
     let runtime = begin(
         state,
         &invitation.statement.broker,
@@ -333,7 +341,17 @@ pub async fn join(state: &Path) -> Result<()> {
     )
     .await?;
     let host = host_mark(invitation.statement.link.principal);
-    let (answer, code) = answer(&runtime, invitation, host).await?;
+    // The comparison is the administrator's last contact with this device. Never send
+    // a backup recipient in it before the person has the paper.
+    let paper = if invitation.statement.installed {
+        let principal = invitation.statement.link.principal;
+        let next = crate::recovery::fresh();
+        crate::recovery::written_down(&mut input, principal, &next).await?;
+        Some(rtk_identity::RecoveryCode::from_bytes(next.as_ref()).map_err(domain)?)
+    } else {
+        None
+    };
+    let (answer, code) = make_answer(&runtime, invitation, host, paper).await?;
     print(&serde_json::json!({ "handover": answer, "code": code }))
 }
 
@@ -387,6 +405,15 @@ pub async fn answer(
     invitation: Signed<Invitation>,
     host: HostMark,
 ) -> Result<(String, String)> {
+    make_answer(runtime, invitation, host, None).await
+}
+
+async fn make_answer(
+    runtime: &EndpointRuntime,
+    invitation: Signed<Invitation>,
+    host: HostMark,
+    paper: Option<rtk_identity::RecoveryCode>,
+) -> Result<(String, String)> {
     if let Some(answered) = answered(runtime.state_directory())? {
         return again(&answered);
     }
@@ -430,6 +457,19 @@ pub async fn answer(
         .standing_for(principal, host, stated)
         .await
         .map_err(domain)?;
+    let (recovery, backup_key) = match paper {
+        Some(code) => (
+            code.verifying_key(),
+            Some(code.bind_backup_key(principal).map_err(domain)?),
+        ),
+        None => (
+            endpoint
+                .make_recovery_code(principal)
+                .await
+                .map_err(domain)?,
+            None,
+        ),
+    };
     let keys = runtime.identity_keys()?;
     let recipient = match keys.agreement_key(RECIPIENT).map_err(domain)? {
         Some(key) => key,
@@ -445,10 +485,8 @@ pub async fn answer(
         offer,
         standing,
         changes,
-        recovery: endpoint
-            .make_recovery_code(principal)
-            .await
-            .map_err(domain)?,
+        recovery,
+        backup_key,
     };
     // The hand-over is checked against what was answered here, not against what comes with it.
     runtime.save_public(ANSWERED, &rtk_codec::to_vec(&answer).map_err(domain)?)?;
@@ -456,7 +494,7 @@ pub async fn answer(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-fn require_root() -> Result<()> {
+pub(crate) fn require_root() -> Result<()> {
     // On Windows the service itself tells an administrator by the pipe they could open.
     #[cfg(unix)]
     if !nix::unistd::geteuid().is_root() {
@@ -514,6 +552,7 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
     // Nobody else is asked for the answer or told to wait.
     require_root()?;
     let answer = read().await?;
+    let checked = compared(&answer, &code)?;
     let request = rtk_api::dto::EnrollRequest {
         new_device: false,
         principal: None,
@@ -525,6 +564,26 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
         "rtkd: the server has to record this identity's recovery code before another device is let in; this waits for it"
     );
     let result = asked_as_root::<rtk_api::ops::Enroll>(service, &request).await?;
+    if let Some(binding) = &checked.backup_key {
+        let handover: Signed<Handover> = parse(
+            result
+                .handover
+                .as_deref()
+                .ok_or_else(|| Error::malformed("device admission"))?,
+            "device admission",
+        )?;
+        let confirmed = handover
+            .verify(&checked.invitation.statement.link.approving_key)
+            .map_err(domain)?;
+        if confirmed.answer != checked.digest()? {
+            return Err(Error::denied(
+                "the approval belongs to another device answer",
+            ));
+        }
+        if confirmed.backs_up {
+            crate::custody::pin_recovery(service, checked.recovery, binding.clone()).await?;
+        }
+    }
     print(&serde_json::json!({ "handover": result.handover, "note": result.note }))
 }
 
@@ -615,6 +674,23 @@ pub(crate) struct Admitted {
     pub note: String,
 }
 
+fn compared(answer: &str, code: &str) -> Result<Answer> {
+    let answer: Answer = parse(answer, "second device answer")?;
+    let plain = |code: &str| {
+        code.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase()
+    };
+    if plain(&answer.code()?) != plain(code) {
+        return Err(Error::refused(
+            Outcome::PolicyDenied,
+            "the code differs from the one this answer makes: something changed it on its way, or it is another device's",
+        ));
+    }
+    Ok(answer)
+}
+
 /// On the daemon: link the device that answered, change the controller set to the keys made on
 /// it, and destroy the ones held here. `code` is what the person read on the second device.
 /// Repeating it with the same answer goes on where it stopped.
@@ -634,19 +710,7 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
             ),
         ));
     }
-    let answer: Answer = parse(answer, "second device answer")?;
-    let plain = |code: &str| {
-        code.chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
-    if plain(&answer.code()?) != plain(code) {
-        return Err(Error::refused(
-            Outcome::PolicyDenied,
-            "the code differs from the one this answer makes: something changed it on its way, or it is another device's",
-        ));
-    }
+    let answer = compared(answer, code)?;
     // Everything is checked before anything is journaled.
     answer.check(&endpoint.device_key())?;
     // The new device puts its own code in the place of this one below.
@@ -702,14 +766,24 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     {
         tracing::warn!(target: "rtk_service", %error, "the controllers' new class waits for the next maintenance round");
     }
+    let mut backs_up = false;
     if pending.is_none() {
         // Whoever can read this machine's key store could recover with the code made here, and make
         // keys of their own the controllers (§12.9).
         let replaced = endpoint
-            .replace_unreleased_code(&client, answer.recovery)
+            .replace_unreleased_code(&client, answer.recovery, answer.backup_key.clone())
             .await
             .map_err(domain)?;
-        if replaced {
+        if let Some(binding) = &answer.backup_key {
+            if endpoint.backup_recipient().await.map_err(domain)?
+                == rtk_sdk::BackupRecipient::Code(binding.statement.key)
+            {
+                backs_up = true;
+                note.push_str(" The recovery code this machine made is destroyed. The code you wrote down during device join now opens new backups.");
+            } else {
+                note.push_str(" The code you wrote down during device join did not take effect. Keep the previous paper.");
+            }
+        } else if replaced {
             note.push_str(" The recovery code this machine made is destroyed. The new device shows you another in the next step: write it down.");
         }
     }
@@ -722,6 +796,7 @@ pub(crate) async fn admit(runtime: &EndpointRuntime, answer: &str, code: &str) -
     }
     let handover = Handover {
         answer: answer.digest()?,
+        backs_up,
         approval,
         journal: crate::device_handover::journal(runtime, runtime.principal()).await?,
         openings: rtk_crypto::hpke_seal(

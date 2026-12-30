@@ -7,8 +7,6 @@ mod common;
 mod org_daemons;
 #[path = "support/provisioned.rs"]
 mod provisioned;
-#[path = "support/recovery_client.rs"]
-mod recovery_client;
 #[path = "support/second_device.rs"]
 mod second_device;
 mod support;
@@ -16,8 +14,8 @@ mod support;
 use org_daemons::{
     attach, blank, decided, done, enrolled, eventually, phone_of, reply, take_on, text,
 };
-use recovery_client::Client;
 use rtk_api::{dto::UpRequest, ops};
+use second_device::recovery_client::Client;
 use serde_json::{Value, json};
 use std::{
     io::Write,
