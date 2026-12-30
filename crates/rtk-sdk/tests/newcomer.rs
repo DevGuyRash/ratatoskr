@@ -5625,6 +5625,9 @@ async fn an_accepted_message_shows_an_agent_that_one_before_it_is_missing() {
         t.info_cursor(&t.alice).await > next
     })
     .await;
+    // Wait for a reply on the sending session after the broker sent the acceptance.
+    c.refresh_authority().await.unwrap();
+    assert!(t.info_cursor(&agent).await < next);
     assert!(!t.held(&agent).await);
     clock.advance(DurationMs::from_secs(5));
     eventually(&agent.endpoint, || async { t.held(&agent).await }).await;

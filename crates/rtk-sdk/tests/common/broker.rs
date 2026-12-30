@@ -3113,9 +3113,21 @@ where
                 .insert(acceptance.seq);
         }
         self.inner.accepted.fetch_add(1, Ordering::SeqCst);
+        let replacement = self
+            .inner
+            .told
+            .lock()
+            .unwrap()
+            .get(&header.space)
+            .and_then(|told| told.instead.get(&acceptance.seq))
+            .cloned();
         for (number, handle) in &state.sessions {
             if Some(*number) != session && handle.spaces.contains(&header.space) {
-                let frame = delivery_frame(&deliver, handle.principal, joined, &self.inner.key);
+                let frame = match &replacement {
+                    Some(None) => continue,
+                    Some(Some(notice)) => Frame::wrap(0, notice).unwrap(),
+                    None => delivery_frame(&deliver, handle.principal, joined, &self.inner.key),
+                };
                 let _ = handle.outbound.try_send(frame);
             }
         }
