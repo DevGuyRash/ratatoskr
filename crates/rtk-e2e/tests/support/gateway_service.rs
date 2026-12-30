@@ -248,23 +248,29 @@ impl Curl {
         authorization: Option<&str>,
         body: Option<&str>,
     ) -> (u16, String) {
-        self.run_with(path, authorization, body, None)
+        let (status, body, _) = self.run_with(path, authorization, body, None);
+        (status, body)
     }
 
-    fn run_with(
+    pub fn run_with(
         &self,
         path: &str,
         authorization: Option<&str>,
         body: Option<&str>,
         idempotency_key: Option<&str>,
-    ) -> (u16, String) {
+    ) -> (u16, String, String) {
         use std::io::Write;
         let mut command = Command::new("curl");
         command
             .env_clear()
             .args(["--silent", "--show-error", "--max-time", "60", "--cacert"])
             .arg(&self.ca)
-            .args(["--write-out", "\n%{http_code}", "--config", "-"])
+            .args([
+                "--write-out",
+                "\n%{http_code}\n%header{ratatoskr-link}",
+                "--config",
+                "-",
+            ])
             .arg(format!("{}{path}", self.origin))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
@@ -290,8 +296,9 @@ impl Curl {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "curl {path}: {}", output.status);
         let text = String::from_utf8(output.stdout).unwrap();
+        let (text, guide) = text.rsplit_once('\n').unwrap();
         let (body, status) = text.rsplit_once('\n').unwrap();
-        (status.parse().unwrap(), body.to_owned())
+        (status.parse().unwrap(), body.to_owned(), guide.to_owned())
     }
 
     pub fn get(&self, path: &str) -> (u16, String) {
@@ -310,7 +317,8 @@ impl Curl {
         content: &str,
         idempotency_key: Option<&str>,
     ) -> (u16, String) {
-        self.run_with(path, authorization, Some(content), idempotency_key)
+        let (status, body, _) = self.run_with(path, authorization, Some(content), idempotency_key);
+        (status, body)
     }
 
     /// One REST operation: its reply, or the refusal that came before any operation ran.

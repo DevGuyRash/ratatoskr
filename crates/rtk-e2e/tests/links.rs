@@ -349,6 +349,8 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
     // A valid age envelope alone cannot vouch for the contents.
     let parsed = OpenUrl::parse(url).unwrap();
     let fetched = agent.fetch(parsed.destination().url()).await.unwrap();
+    let guide = fetched.headers["ratatoskr-link"].to_str().unwrap();
+    assert!(guide.contains("L1 view repeatable") && guide.contains("age"));
     let identity: age::x25519::Identity = parsed.fragment.identity_text().parse().unwrap();
     let mut altered = zeroize::Zeroizing::new(age::decrypt(&identity, &fetched.body).unwrap());
     *altered.last_mut().unwrap() ^= 1;
@@ -381,6 +383,8 @@ async fn rtk_paste_prints_a_url_that_opens_once_and_a_passphrase_makes_it_l2() {
     // a passphrase the reader must distinguish excessive work from a missing factor.
     let parsed = OpenUrl::parse(url).unwrap();
     let fetched = agent.fetch(parsed.destination().url()).await.unwrap();
+    let guide = fetched.headers["ratatoskr-link"].to_str().unwrap();
+    assert!(guide.contains("L2 view repeatable") && guide.contains("passphrase"));
     let identity: age::x25519::Identity = parsed.fragment.identity_text().parse().unwrap();
     let middle = age::decrypt(&identity, &fetched.body).unwrap();
     let salt = middle.windows(3).position(|w| w == b" s=").unwrap();
