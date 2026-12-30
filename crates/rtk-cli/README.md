@@ -341,3 +341,9 @@ Use `rtk reminder set --args '{"at":1893456000000,"note":"check the handoff"}'` 
 State watches emit each validated SSE response immediately. `--timeout-seconds` bounds connection setup and idle reads; it does not bound the entire watch lifetime. The CLI emits any terminal transport error after the responses already received and retains the canonical exit code. MCP stdio streams send standard `notifications/progress` messages when the caller supplies `_meta.progressToken`, and return a bounded batch of observed responses plus the terminal typed outcome when their 60-second call budget expires.
 
 Secret values and stdin bearer lines are read through an owned file descriptor, using preallocated zeroizing storage. Values go directly to the trusted custodian socket, after both the plan-socket and peer-UID checks. A custodian refusal replaces the metadata-plan result with its exact outcome. Generated send idempotency keys are printed on stderr before the local exchange so an unknown outcome can be retried with the same key (PRD §4.10).
+
+## Before giving a delegate access
+
+Check the rights, threads, expiry and secret handles in `rtk delegate list`. A D1 delegate receives scoped plaintext. D2 can reach the parent's state. Signatures identify the delegate. A compromised parent exposes its own content and all scoped content of its D1 and D2 delegates, plus every secret value with SC-3. A handle lets the delegate ask the parent's gate and custodian for uses allowed by policy. If any use is contained, assume the delegate can extract the value.
+
+A remote GD relies on the gateway to enforce its scope. Anyone who steals a bearer credential can act as that delegate. A compromised gateway exposes everything it read for all delegates and every secret its custodian held for them.

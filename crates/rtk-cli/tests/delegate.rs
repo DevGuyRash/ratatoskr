@@ -295,6 +295,9 @@ async fn a_confined_subagent_does_its_task_and_reaches_nothing_else() {
     assert_eq!(code, 0, "{ran}");
     let view: DelegateView = serde_json::from_value(ran["reply"]["result"].clone()).unwrap();
     assert_eq!(view.class, DelegateClass::D1, "{view:?}");
+    assert!(view.isolation.contains("SC-3"));
+    assert!(view.isolation.contains("every secret value"));
+    assert!(view.isolation.contains("extract the value"));
     assert!(view.started && view.credential_file.is_none());
     assert_eq!(view.state, DelegateState::Exited);
     let said = answers(&view);
@@ -370,6 +373,9 @@ async fn an_unconfined_delegate_proves_its_key_and_loses_everything_when_revoked
     let view = parent.create(&["read", "send"], "10m", &[]).await;
     assert_eq!(view.class, DelegateClass::D2);
     assert!(view.isolation.contains("attribution only"));
+    assert!(view.isolation.contains("SC-3"));
+    assert!(view.isolation.contains("every secret value"));
+    assert!(view.isolation.contains("extract the value"));
     let file = PathBuf::from(view.credential_file.clone().unwrap());
     let read = json!({"message": parent.task}).to_string();
     let (task, code) = as_delegate(&file, &["message", "read", "--args", &read]).await;
