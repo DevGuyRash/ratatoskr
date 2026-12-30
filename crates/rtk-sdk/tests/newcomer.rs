@@ -11681,3 +11681,68 @@ async fn request_gap(seed: u64, departed: bool) {
     assert!(!history.iter().any(|entry| entry.message.seq == missing));
     t.close(vec![c, d]).await;
 }
+
+/// Only the named earlier publication stops closing one thread. A newcomer
+/// learns the same decision, and a later narrowing still counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_reopens_one_thread_for_existing_and_later_members() {
+    let t = team(14_501).await;
+    t.broker
+        .serve_journal_pages(common::broker::JournalPage::Kept);
+    common::confirm_growth(&t.alice, t.space).await;
+    let author = &t.alice.endpoint;
+    let main = author.space_info(t.space).await.unwrap().main_thread;
+    let aside = author.create_thread(t.space, "aside".into()).await.unwrap();
+    closes(&t, &t.alice, aside).await;
+    let seq = closes(&t, &t.alice, main).await;
+    t.caught_up(&[&t.bob]).await;
+    let said = says(&t, (&t.alice, &t.a), main).await;
+    t.caught_up(&[&t.bob]).await;
+    let denied = Err(Outcome::DeclinedByRecipientPolicy);
+    assert_eq!(quotes(&t, &t.bob, said).await, denied);
+    let mut next = common::consent::manifest(&t.alice).await;
+    next.rules
+        .retain(|r| r.scope() != rtk_proto::ConsentScope::Thread(t.space, main));
+    next.base_version = Some(next.version);
+    next.version += 1;
+    let replace = rtk_proto::ControllerStatementBody::ConsentReplace(next);
+    common::consent::submits(&t.alice, &t.a, common::consent::decided(&t.alice, replace)).await;
+
+    let held = author
+        .derivative_narrowing(t.space, t.alice.principal)
+        .await
+        .unwrap()
+        .unwrap();
+    let digest = rtk_proto::tagged_digest("ratatoskr.sdk.copy-base", &held).unwrap();
+    let body = serde_json::from_value(serde_json::json!({"lift-thread": {
+        "space": t.space, "generation": author.space_info(t.space).await.unwrap().policy_generation,
+        "thread": main, "position": seq, "digest": digest
+    }}))
+    .unwrap();
+    assert_eq!(author.thread_release(t.space, main).await.unwrap(), body);
+    let signed = common::consent::as_it_reads(&t.alice, body);
+    let id = author
+        .widen_derivative_consent(signed.clone())
+        .await
+        .unwrap();
+    t.a.wait_accepted(id, WAIT).await.unwrap();
+    let (later, c) = carol_of(&t, 14_503).await;
+    t.admit(&later).await;
+    let all = [&t.alice, &t.bob, &later];
+    t.caught_up(&all).await;
+    for member in all {
+        common::confirm_growth(member, t.space).await;
+    }
+    let opened = says(&t, (&t.alice, &t.a), main).await;
+    let closed = says(&t, (&t.alice, &t.a), aside).await;
+    t.caught_up(&all).await;
+    for member in [&t.bob, &later] {
+        assert_eq!(quotes(&t, member, opened).await, Ok(()));
+        assert_eq!(quotes(&t, member, closed).await, denied);
+    }
+    closes(&t, &t.alice, main).await;
+    t.caught_up(&all).await;
+    assert!(author.widen_derivative_consent(signed).await.is_err());
+    assert_eq!(quotes(&t, &later, opened).await, denied);
+    t.close(vec![c]).await;
+}
