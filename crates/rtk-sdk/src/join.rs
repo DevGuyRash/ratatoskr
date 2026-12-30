@@ -923,8 +923,15 @@ fn space_card(
         let info = rtk_mls::Group::from_space(record.space).info(provider, validation)?;
         Ok((info.members, info.epoch))
     })?;
-    let label =
-        crate::space::earned_label(ctx, record.space, &record.policy, &roster, epoch)?.label;
+    let label = crate::space::earned_label(
+        ctx,
+        record.space,
+        &record.policy,
+        &record.group.history,
+        &roster,
+        epoch,
+    )?
+    .label;
     let inventories = crate::label_state::inventories(ctx, record.space)?;
     let card = record.policy.card.clone();
     Ok(rtk_proto::Card {

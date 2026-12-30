@@ -25,6 +25,8 @@ pub struct ArchiveReadRequest {
 /// receives from the custodians what the space sequenced without it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ArchiveView {
+    #[serde(default)]
+    pub notices: Vec<String>,
     #[schemars(with = "Vec<Via<PrincipalId>>")]
     pub custodians: Vec<PrincipalId>,
     #[schemars(with = "Via<DurationMs>")]

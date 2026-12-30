@@ -247,6 +247,7 @@ pub struct ArchivedMessage {
 /// This endpoint's archive of a space.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpaceArchive {
+    pub notices: Vec<String>,
     pub custodians: Vec<PrincipalId>,
     pub retention: DurationMs,
     /// Whether this endpoint's principal is a declared custodian.
@@ -272,6 +273,34 @@ fn archive_id(space: SpaceId) -> Result<ArchiveId> {
     let mut id = [0; 16];
     id.copy_from_slice(&digest[..16]);
     Ok(ArchiveId(id))
+}
+
+/// An archive key lives on each declared custodian device. Only an
+/// operated device identifies a third party that holds that key (§4.6).
+pub(crate) fn operator<'a>(
+    history: &HistoryPolicy,
+    device: &'a rtk_proto::DeviceCertificate,
+) -> Option<&'a rtk_types::OperatingParty> {
+    if let HistoryPolicy::Archive { custodians, .. } = history
+        && custodians.contains(&device.principal)
+        && let rtk_types::KeyCustody::OperatedBy(party) = &device.key_custody
+    {
+        return Some(party);
+    }
+    None
+}
+
+pub(crate) fn notices<'a>(
+    history: &HistoryPolicy,
+    roster: impl IntoIterator<Item = &'a rtk_proto::DeviceCertificate>,
+) -> Vec<String> {
+    roster
+        .into_iter()
+        .filter_map(|device| operator(history, device))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|party| format!("{party} can read archived content."))
+        .collect()
 }
 
 fn policy(record: &SpaceRecord) -> Option<(Vec<PrincipalId>, DurationMs)> {
@@ -519,6 +548,12 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
     let mut state = state(ctx, record)?;
     let started = !state.disclosed;
     if started {
+        let hosts = crate::label_state::host_parties(ctx, space, &record.policy)?;
+        let host_operated = operator(
+            &record.group.history,
+            &ctx.identity()?.certificate.statement,
+        )
+        .is_some_and(|party| hosts.contains(party));
         // The space reads in its ledger who archives it before anything is archived (§7.10).
         crate::derivation::disclose_locally(
             ctx,
@@ -526,7 +561,7 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
                 space,
                 path: DisclosurePath::Archive,
                 recipient_class: RecipientClass::Custodian,
-                host_operated: false,
+                host_operated,
                 expiry: None,
                 operation: "archive",
             },
@@ -1247,6 +1282,7 @@ impl Endpoint {
             let waiting = unanswered(ctx, &record, &custodians)?;
             let unanswered: BTreeSet<PrincipalId> = waiting.iter().map(|(_, p)| *p).collect();
             Ok(SpaceArchive {
+                notices: notices(&record.group.history, &space::roster(ctx, space)?),
                 custodian: custodians.contains(&me),
                 epoch: epoch_number(ctx, archive_id(space)?)?,
                 complete: record.state == SpaceState::Active && unanswered.is_empty(),

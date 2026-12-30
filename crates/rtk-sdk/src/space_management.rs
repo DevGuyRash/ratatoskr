@@ -366,8 +366,15 @@ impl Endpoint {
                 Group::check_creation(&creator, &planned.group, validation)?;
                 Ok(())
             })?;
-            let earned_label =
-                space::earned_label(ctx, planned.space, &planned.policy, &[creator], 0)?.label;
+            let earned_label = space::earned_label(
+                ctx,
+                planned.space,
+                &planned.policy,
+                &planned.group.history,
+                &[creator],
+                0,
+            )?
+            .label;
             let policy = planned.policy;
             let retention = RetentionClass::new(policy.retention_floor, policy.retention_ceiling)
                 .ok_or(Outcome::PolicyDenied)?;
@@ -433,8 +440,15 @@ impl Endpoint {
             }
             let planned = plan_named(ctx, template, SpaceKind::Group, options)?;
             let certificate = ctx.identity()?.certificate.statement.clone();
-            let destination_label =
-                space::earned_label(ctx, planned.space, &planned.policy, &[certificate], 0)?.label;
+            let destination_label = space::earned_label(
+                ctx,
+                planned.space,
+                &planned.policy,
+                &planned.group.history,
+                &[certificate],
+                0,
+            )?
+            .label;
             let audience = BTreeSet::from([ctx.principal()?]);
             let mut weaker = crate::derivation::requires_declassification(
                 ctx,

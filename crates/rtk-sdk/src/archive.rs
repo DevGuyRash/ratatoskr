@@ -291,15 +291,21 @@ impl Endpoint {
             return Err(Outcome::Malformed.into());
         }
         let checked = plan.clone();
-        self.run(move |ctx| {
+        let host_operated = self.run(move |ctx| {
             validate(ctx, &checked)?;
             for source in &checked.sources {
                 source_bytes(ctx, &checked, *source)?;
             }
-            Ok(())
+            let record = crate::space::load(ctx.tx, checked.space)?;
+            let hosts = crate::label_state::host_parties(ctx, checked.space, &record.policy)?;
+            Ok(crate::space::roster(ctx, checked.space)?.iter().any(|device| {
+                checked.custodians.iter().any(|c| c.statement.device == device.device)
+                    && matches!(&device.key_custody, rtk_types::KeyCustody::OperatedBy(party) if hosts.contains(party))
+            }))
         })
         .await?;
         Ok(ArchiveSystem {
+            host_operated,
             endpoint: self.clone(),
             target: format!(
                 "ratatoskr:archive/{}",
@@ -654,6 +660,7 @@ fn package(
     )?)
 }
 pub struct ArchiveSystem {
+    host_operated: bool,
     endpoint: Endpoint,
     plan: ArchivePlan,
     target: String,
@@ -675,7 +682,7 @@ impl ExternalSystem for ArchiveSystem {
             object: DisclosedObject::Space,
             path: DisclosurePath::Archive,
             recipient_class: RecipientClass::Custodian,
-            host_operated: false,
+            host_operated: self.host_operated,
             expiry: None,
         })
     }

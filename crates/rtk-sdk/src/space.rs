@@ -2964,7 +2964,14 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         Some(snapshot) => (snapshot.epoch, snapshot.members),
         None => (0, Vec::new()),
     };
-    let label = earned_label(ctx, record.space, &record.policy, &roster, epoch)?;
+    let label = earned_label(
+        ctx,
+        record.space,
+        &record.policy,
+        &record.group.history,
+        &roster,
+        epoch,
+    )?;
     let (shown_label, label_text) = match bridged_label(&record.group.membership) {
         Some((shown, mut text)) => {
             label.append_device_disclosures(&mut text);
@@ -2995,7 +3002,10 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
-    for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
+    for line in crate::space_archive::notices(&record.group.history, &roster)
+        .into_iter()
+        .chain(crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure())
+    {
         label_text.push('\n');
         label_text.push_str(&line);
     }
@@ -3070,6 +3080,7 @@ pub(crate) fn earned_label(
     ctx: &Ctx<'_>,
     space: SpaceId,
     policy: &SpacePolicy,
+    history: &rtk_mls::HistoryPolicy,
     roster: &[DeviceCertificate],
     epoch: u64,
 ) -> Result<rtk_labels::LabelDecision> {
@@ -3091,7 +3102,8 @@ pub(crate) fn earned_label(
         &generations,
         ctx.now,
     );
-    let facts = crate::runtime_facts::facts(ctx, &declarations, policy, &input, &inventory)?;
+    let facts =
+        crate::runtime_facts::facts(ctx, &declarations, policy, history, &input, &inventory)?;
     let mut decision = rtk_labels::labels::evaluate(&input, ctx.now);
     rtk_labels::combinations::apply_reductions(&mut decision, &facts);
     crate::label_state::history(ctx.tx, space)?.qualify_current(
