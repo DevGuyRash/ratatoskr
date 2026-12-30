@@ -636,6 +636,15 @@ async fn link_and_revocation_explanations_read_the_brokers_own_lifecycle_records
     assert_eq!(registration.fetches, 0);
     assert_eq!(registration.redemptions, 0);
     assert!(!registration.revoked);
+    for limit in [
+        "redirect a browser",
+        "does not prove opening",
+        "cannot recall",
+        "QR code",
+        "mirror bridge",
+    ] {
+        assert!(registration.declaration.contains(limit), "{limit}");
+    }
     // The shortener operator is named in the link's disclosure (§13.7).
     assert!(
         registration

@@ -4787,6 +4787,12 @@ mod shortener {
             created.summary.declaration.shortener.as_deref(),
             Some(shop.fake.url().as_str())
         );
+        let destinations = alice
+            .space_inventories(shop.space)
+            .await
+            .unwrap()
+            .shorteners;
+        assert_eq!(destinations.get(&link), Some(&shop.fake.url()));
         let line = created.summary.declaration.shortener_disclosure().unwrap();
         assert!(
             line.contains(&shop.fake.url()) && line.contains("click metadata"),

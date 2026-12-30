@@ -634,14 +634,7 @@ async fn explain(
                 kind: Some(rtk_api::dto::RegistrationKind::Link(declaration.verb)),
                 mode: Some(rtk_api::dto::RegistrationMode::Link(declaration.mode)),
                 // The shortener operator is named in the link's disclosure (§13.7).
-                declaration: [
-                    Some(declaration.audience().to_owned()),
-                    declaration.shortener_disclosure(),
-                ]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" "),
+                declaration: declaration.sharing_notice(),
                 deliveries: vec![],
                 notices: vec![],
                 redemptions: observed.redemptions,
@@ -659,7 +652,20 @@ async fn explain(
                 verb: declaration.verb,
                 retrieval: declaration.mode,
                 registration: registration_report(observed.revoked),
-                fetches: Default::default(),
+                fetches: observed
+                    .ip_classes
+                    .iter()
+                    .map(|(class, count)| {
+                        use rtk_explain::explain::CoarseIpClass;
+                        let class = match class.as_str() {
+                            "public" => CoarseIpClass::Public,
+                            "private" => CoarseIpClass::Private,
+                            "oblivious" => CoarseIpClass::Oblivious,
+                            _ => CoarseIpClass::Unknown,
+                        };
+                        (class, *count)
+                    })
+                    .collect(),
             });
             if input.diagram {
                 result.mermaid = Some(

@@ -310,6 +310,8 @@ fn link_view(
 ) -> rtk_api::dto::LinkView {
     let d = summary.declaration;
     rtk_api::dto::LinkView {
+        sharing_notice: d.sharing_notice(),
+        skipped: d.skipped.len(),
         credential_transfer: transfer.map(|(id, _)| id),
         credential_size: transfer.map(|(_, size)| size),
         link: d.link,
@@ -1228,7 +1230,8 @@ async fn open(
         .collect::<Result<Vec<_>>>()?;
     crate::api::completed(
         operation,
-        rtk_api::dto::Page {
+        rtk_api::dto::LinkSnapshotView {
+            skipped: snapshot.skipped.len(),
             items,
             next_cursor: None,
         },

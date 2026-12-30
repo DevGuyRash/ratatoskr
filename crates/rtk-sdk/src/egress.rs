@@ -26,6 +26,9 @@ pub struct EgressGrowth {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StandingPath {
+    /// A shortener receives click metadata. Keep it separate from plaintext destinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortener: Option<String>,
     pub id: rtk_labels::ledger::ExportedObjectId,
     pub destination: Option<rtk_labels::inventory::Destination>,
     /// Always `None`, and ignored: a join link is part of the space's state
@@ -902,6 +905,7 @@ pub(crate) fn record_link_declaration(
         return Err(Outcome::PolicyDenied.into());
     }
     let path = StandingPath {
+        shortener: declaration.shortener.clone(),
         id: rtk_labels::ledger::ExportedObjectId::Link(declaration.link),
         destination,
         join: None,

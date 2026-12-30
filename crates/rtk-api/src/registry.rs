@@ -1003,8 +1003,8 @@ catalogue! {
     LinkCreate: "link.create", 10, LinkCreateRequest => LinkView, Link, false, "Create a declared link. Omitted retrieval mode and lifetime use the defaults for this level and verb.";
     LinkGet: "link.get", 9, LinkRequest => LinkView, Read, false, "Read public link metadata.";
     LinkList: "link.list", 9, PageRequest => Page<LinkView>, Read, false, "List links visible to the caller.";
-    LinkOpen: "link.open", 10, LinkOpenRequest => Page<MessageView>, Link, false, "Open a link using an existing scoped credential reference.";
-    LinkRedeem: "link.redeem", 10, LinkOpenRequest => Page<MessageView>, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
+    LinkOpen: "link.open", 10, LinkOpenRequest => LinkSnapshotView, Link, false, "Open a link using an existing scoped credential reference.";
+    LinkRedeem: "link.redeem", 10, LinkOpenRequest => LinkSnapshotView, Link, false, "Explicitly redeem a once-mode link; GET never consumes it.";
     LinkPost: "link.post", 3, LinkPostRequest => Committed, Link, false, "Post ciphertext to a drop box under send idempotency.";
     LinkRevoke: "link.revoke", 3, LinkRevokeRequest => Committed, Link, false, "Revoke future link service without claiming recall, and optionally remove a join link's guests.";
     Paste: "paste", 12, PasteRequest => LinkView, Link, false, "Create an authenticated transient-space paste; anonymous pastes do not exist.";

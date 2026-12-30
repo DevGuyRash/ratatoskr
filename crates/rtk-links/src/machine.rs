@@ -160,11 +160,32 @@ impl Declaration {
         audience(self.level, self.verb, self.approve_on_redeem)
     }
     pub fn shortener_disclosure(&self) -> Option<String> {
-        self.shortener
-            .as_ref()
-            .map(|origin| format!("shortener {origin} sees click metadata."))
+        self.shortener.as_deref().map(shortener_notice)
+    }
+
+    /// The limits of sharing and of the broker's observations (§7.2, §13.4–8).
+    pub fn sharing_notice(&self) -> String {
+        let mut text = self.audience().to_owned();
+        if matches!(self.level, LinkLevel::L1 | LinkLevel::L2) {
+            text.push_str(". Only age protects the exported box. The source space's MLS profile ends at export. Use a native client or local decryptor. In a browser the host's scripts can read the fragment key.");
+        }
+        if self.level == LinkLevel::L2 {
+            text.push_str(" Anyone with the full URL and box can guess the passphrase offline. Use a generated passphrase and share it separately.");
+        }
+        if let Some(short) = self.shortener_disclosure() {
+            text.push(' ');
+            text.push_str(&short);
+        }
+        text.push_str(" A fetch does not prove opening or decryption. Expiry and revocation cannot recall acquired copies or keys. A QR code shares the whole link. A mirror bridge or host-readable chat exposes the link to its operator.");
+        text
     }
 }
+pub fn shortener_notice(origin: &str) -> String {
+    format!(
+        "shortener {origin} sees click metadata. It can redirect a browser to a page that reads the fragment key."
+    )
+}
+
 pub(crate) fn audience(level: LinkLevel, verb: LinkVerb, approve_on_redeem: bool) -> &'static str {
     match (verb, approve_on_redeem) {
         (LinkVerb::JoinGuest, true) => {

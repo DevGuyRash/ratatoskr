@@ -69,6 +69,16 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         .await
         .unwrap();
     let sent = runtime.endpoint().sent_ref(id).await.unwrap();
+    let withheld = runtime
+        .endpoint()
+        .send_text(space, info.main_thread, "keep this inside".into())
+        .await
+        .unwrap();
+    client
+        .wait_accepted(withheld, Duration::from_secs(20))
+        .await
+        .unwrap();
+    let withheld = runtime.endpoint().sent_ref(withheld).await.unwrap();
     let expiry = runtime
         .endpoint()
         .now()
@@ -81,7 +91,7 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         level: LinkLevel::L1,
         verb: rtk_policy::LinkVerb::View,
         mode: Some(rtk_policy::RetrievalMode::Repeatable),
-        messages: vec![sent],
+        messages: vec![sent, withheld],
         expiry: Some(expiry),
         rights: vec![],
         gateway: None,
@@ -173,6 +183,8 @@ async fn a_member_creates_reads_lists_and_revokes_a_link_through_the_local_api()
         })
         .await,
     );
+    assert_eq!(created.skipped, 1);
+    assert_eq!(opened.skipped, 1);
     assert_eq!(opened.items.len(), 1);
     assert_eq!(opened.items[0].text.as_deref(), Some(text));
     assert_eq!(opened.items[0].on_behalf_of, None);
@@ -363,6 +375,17 @@ async fn a_paste_is_a_declared_ledgered_link_of_a_note_and_burns_after_one_read(
         .await,
     );
     assert_eq!(secured.level, LinkLevel::L2);
+    assert!(
+        secured
+            .sharing_notice
+            .contains("guess the passphrase offline")
+    );
+    assert!(secured.sharing_notice.contains("browser"));
+    assert!(
+        secured
+            .sharing_notice
+            .contains("MLS profile ends at export")
+    );
     let credential = take(
         &api,
         secured.credential_transfer.unwrap(),

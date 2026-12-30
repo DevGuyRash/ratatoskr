@@ -3532,6 +3532,10 @@ fn emit_native_open(
     opened: rtk_links::linkbox::OpenedBox,
     json_mode: bool,
 ) -> i32 {
+    let snapshot = (opened.provenance.statement.view_kind
+        == Some(rtk_links::linkbox::ViewKind::Snapshot))
+    .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
+    .flatten();
     if json_mode {
         let value = serde_json::json!({
             "operation": operation,
@@ -3545,6 +3549,7 @@ fn emit_native_open(
                 "outcome": null,
                 "result": {
                     "content": opened.content.as_slice(),
+                    "skipped": snapshot.as_ref().map(|value| value.skipped.len()),
                     "provenance": opened.provenance,
                 },
                 "proposal_id": null,
@@ -3555,11 +3560,7 @@ fn emit_native_open(
         emit_line(render(&value, true));
     } else {
         let mut stdout = io::stdout().lock();
-        let rendered = (opened.provenance.statement.view_kind
-            == Some(rtk_links::linkbox::ViewKind::Snapshot))
-        .then(|| rtk_links::snapshot::Snapshot::decode(&opened.content).ok())
-        .flatten()
-        .map(|snapshot| render_snapshot(&snapshot));
+        let rendered = snapshot.as_ref().map(render_snapshot);
         let content = rendered.as_deref().unwrap_or(&opened.content);
         if let Err(error) = stdout.write_all(content).and_then(|()| stdout.flush()) {
             eprintln!("Cannot write opened content: {error}");
@@ -6018,6 +6019,11 @@ where
         if matches!(operation, OperationId::Paste | OperationId::LinkCreate)
             && value["reply"]["status"] == "completed"
         {
+            if !cli.json
+                && let Some(notice) = value["reply"]["result"]["sharing_notice"].as_str()
+            {
+                eprintln!("{notice}");
+            }
             match crate::link::deliver(&client, &mut value, call_timeout).await {
                 Ok(Some(url)) => {
                     let passphrase = invocation.passphrase.take();

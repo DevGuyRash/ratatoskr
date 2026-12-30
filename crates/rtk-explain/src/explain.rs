@@ -535,6 +535,7 @@ pub enum RegistrationState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CoarseIpClass {
+    Oblivious,
     Public,
     Private,
     Loopback,
