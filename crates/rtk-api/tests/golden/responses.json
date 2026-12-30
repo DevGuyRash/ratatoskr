@@ -7639,11 +7639,16 @@
         ],
         "generation": 5,
         "key": {
+          "attestations": [],
           "bindings": [],
           "external_status_checked_at": 1000,
+          "external_status_warning": null,
+          "fingerprint": null,
+          "forge_advisories": [],
           "key": "0101010101010101010101010101010101010101010101010101010101010101",
           "material": "B2VkMjU1MTkQoYYO4B+g2tF1Q7QfpW9OCYcIEAAZ9ffOwfxZsswP7A==",
-          "revoked": false
+          "revoked": false,
+          "signer_disclosure": null
         },
         "lifecycle": [
           {
@@ -8297,11 +8302,16 @@
       "result": {
         "items": [
           {
+            "attestations": [],
             "bindings": [],
             "external_status_checked_at": 1000,
+            "external_status_warning": null,
+            "fingerprint": null,
+            "forge_advisories": [],
             "key": "0101010101010101010101010101010101010101010101010101010101010101",
             "material": "B2VkMjU1MTkQoYYO4B+g2tF1Q7QfpW9OCYcIEAAZ9ffOwfxZsswP7A==",
-            "revoked": false
+            "revoked": false,
+            "signer_disclosure": null
           }
         ],
         "next_cursor": "page-2"
