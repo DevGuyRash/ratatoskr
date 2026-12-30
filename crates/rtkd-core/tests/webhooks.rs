@@ -2010,6 +2010,53 @@ async fn agent_approver() {
     r.close().await;
 }
 
+#[test]
+fn short_e2_window_explains_the_effective_stance() {
+    world::on_large_stack(short_window);
+}
+
+async fn short_window() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start("", None).await;
+    r.grant(&["webhook:register:egress"]).await;
+    let request = WebhookRegisterRequest {
+        stance: WebhookStance::E2 {
+            outcome_lookup_url: r.url.clone(),
+            idempotency_window: DurationMs::from_days(8),
+        },
+        ..r.request(WebhookKind::Egress)
+    };
+    let preview = rtk_api::dto::PreflightRequest {
+        action: rtk_api::dto::PreflightAction::Webhook(request.clone()),
+        cached_only: true,
+    };
+    let prediction = completed(r.alice.call::<ops::Preflight>(&preview).await.reply)
+        .registration
+        .unwrap();
+    assert_eq!(
+        prediction.mode,
+        Some(rtk_api::dto::RegistrationMode::Webhook(
+            WebhookStance::E3AtMostOnce
+        ))
+    );
+    assert!(prediction.disclosure.contains("retry and redrive"));
+    let view = approved(&r, &request).await;
+    assert_eq!(view.stance, WebhookStance::E3AtMostOnce);
+    for text in [
+        view.declaration.unwrap(),
+        r.explain(view.registration)
+            .await
+            .registration
+            .unwrap()
+            .declaration,
+    ] {
+        assert!(text.contains("E3 at-most-once"), "{text}");
+        assert!(text.contains("retry and redrive"), "{text}");
+        assert!(text.contains("691200000 ms"), "{text}");
+    }
+    r.close().await;
+}
+
 /// Alice asks for an egress webhook; her own confirmation is not the space's approval, and Bob's
 /// daemon turns the request she sent into his decision.
 async fn approved(r: &Running, request: &WebhookRegisterRequest) -> WebhookView {

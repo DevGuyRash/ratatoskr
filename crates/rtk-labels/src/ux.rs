@@ -1303,6 +1303,10 @@ impl SecurityAnswer {
                         line.assurance.as_deref().unwrap_or("not established")
                     ),
                 };
+                if line.id == "effects" {
+                    text.push_str(". ");
+                    text.push_str(&line.statement);
+                }
                 if !line.unchecked.is_empty() {
                     text.push_str(". Not checked here: ");
                     text.push_str(&line.unchecked.join(", "));

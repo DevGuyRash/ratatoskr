@@ -156,7 +156,7 @@ async fn short_e2_window_is_registered_as_e3_at_most_once() {
         idempotency_window: DurationMs::from_days(8),
     };
     let reg = f.with_config(cfg).await;
-    assert_eq!(reg.config().stance, Stance::AtMostOnce);
+    assert!(matches!(reg.config().stance, Stance::ShortWindow { .. }));
     let mut signing = keys();
     let job = f.job(&reg, 1, &mut signing).await;
     assert_eq!(
@@ -1885,7 +1885,7 @@ async fn configured_webhook_retention_covers_implemented_and_requested_horizons(
     .unwrap();
     // C1's still-implemented 24-hour retry plus 7-day redrive window exceeds
     // this sink's seven days. Requesting two hours cannot silently strengthen E3 to E2.
-    assert_eq!(reg.config().stance, Stance::AtMostOnce);
+    assert!(matches!(reg.config().stance, Stance::ShortWindow { .. }));
     let payload = event(&reg, 1);
     let error = dispatcher::DeliveryJob::new(
         &reg,

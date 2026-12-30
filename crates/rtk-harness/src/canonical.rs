@@ -6,7 +6,7 @@ use crate::{
     Error,
     network::{Network, NetworkEvent, NetworkFaults, Packet},
     scenario::*,
-    store::{Backup, CommitFault, SqliteHarnessStore},
+    store::{CommitFault, HarnessStore, PrimaryFixture},
     trace::{
         Binding, Checks, ClaimInput, Contract, Decision, EffectInput, Input, ReplaySecrets,
         SequencerInput, StoredSend, TraceDriver, WakeInput, trace_digest,
@@ -145,14 +145,14 @@ impl External {
         self.effects.iter().filter(|k| **k == key).count() > 1
     }
 }
-struct World {
+struct World<B: PrimaryFixture> {
     seed: u64,
     schedule: FaultSchedule,
     fixtures: Fixtures,
     custody: custody::Custody,
     rng: SeededRng,
     clock: ManualClock,
-    store: SqliteHarnessStore,
+    store: HarnessStore<B>,
     driver: TraceDriver,
     external: [External; 2],
     captures: Vec<Capture>,
@@ -169,11 +169,12 @@ struct World {
     lost_messages: BTreeMap<rtk_delivery::SendKey, Outcome>,
     broker_regressed: bool,
 }
-impl World {
-    fn new(seed: u64, schedule: FaultSchedule) -> Result<Self, Error> {
+impl<B: PrimaryFixture> World<B> {
+    fn new(seed: u64, schedule: FaultSchedule, database: B) -> Result<Self, Error> {
         let mut rng = SeededRng::from_u64(seed);
         let fixtures = Fixtures::new(&mut rng)?;
-        let store = SqliteHarnessStore::new(
+        let store = HarnessStore::with_database(
+            database,
             fixtures.revocation.scope(),
             Scope::Space(fixtures.space),
             fixtures.lease,
@@ -1333,7 +1334,7 @@ impl World {
             .collect())
     }
 
-    fn broker_restore(&mut self, backup: &Backup) -> Result<(), Error> {
+    fn broker_restore(&mut self, backup: &B::Snapshot) -> Result<(), Error> {
         if self.schedule.restore == RestoreVariant::None {
             return Ok(());
         }
@@ -1992,10 +1993,22 @@ fn unknown(gap: bool) -> Outcome {
     }
 }
 pub(crate) fn run(seed: u64, schedule: FaultSchedule) -> Result<CaseReport, Error> {
+    run_on(seed, schedule, sqlite()?)
+}
+
+pub(crate) fn sqlite() -> Result<tempfile::TempDir, Error> {
+    tempfile::tempdir().map_err(|_| Error::Refused(Outcome::JournalUnavailable))
+}
+
+pub(crate) fn run_on(
+    seed: u64,
+    schedule: FaultSchedule,
+    database: impl PrimaryFixture,
+) -> Result<CaseReport, Error> {
     if !schedule.valid_restore_point() {
         return Err(Error::Malformed);
     }
-    let mut world = World::new(seed, schedule)?;
+    let mut world = World::new(seed, schedule, database)?;
     if let Err(error) = world.execute() {
         world.check("driver completed every transition", false);
         world.capture("driver-failure", &error.to_string())?;
@@ -2029,6 +2042,6 @@ pub(crate) fn check_case(case: &CaseReport) -> Result<crate::TraceCheck, Error> 
 pub(crate) fn canonical_gaps() -> Vec<String> {
     [
         "AT-CAN-07/08: W5 remains open. Native keyed extensions do not prove bound-use HTTP, custodian relay, partitioned spending or projection across takeover and restore",
-        "INV-73: PostgreSQL and complete service/adversarial/federation fault combinations require their real drivers",
+        "INV-73: complete service/adversarial/federation fault combinations require their real drivers",
     ].map(str::to_owned).to_vec()
 }

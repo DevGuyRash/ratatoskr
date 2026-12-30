@@ -56,6 +56,11 @@ impl EffectScope {
 pub enum Stance {
     #[default]
     AtMostOnce,
+    /// E3 at-most-once, retaining the reason for approval and Explain (§10.2).
+    ShortWindow {
+        offered: DurationMs,
+        horizon: DurationMs,
+    },
     DuplicateTolerant,
     E2 {
         lookup_url: String,
@@ -128,7 +133,13 @@ impl Config {
             text.push_str(" this sink may treat deliveries as authority");
         }
         match &self.stance {
-            Stance::AtMostOnce => {}
+            Stance::AtMostOnce => text.push_str(" E3 at-most-once."),
+            Stance::ShortWindow { .. } => {
+                if let Some(reason) = self.stance.downgrade_reason() {
+                    text.push(' ');
+                    text.push_str(&reason);
+                }
+            }
             Stance::DuplicateTolerant => text.push_str(" duplicates possible"),
             Stance::E2 {
                 lookup_url,
@@ -255,6 +266,33 @@ pub(crate) fn retention_horizons(
         settings.redrive_window.max(defaults::REDRIVE_WINDOW),
     )
 }
+impl Stance {
+    pub fn qualified(self, settings: &rtk_types::OperationalDefaults) -> Self {
+        let (retry, redrive) = retention_horizons(settings);
+        let horizon = retry.saturating_add(redrive);
+        match self {
+            Self::E2 {
+                idempotency_window, ..
+            } if idempotency_window <= horizon => Self::ShortWindow {
+                offered: idempotency_window,
+                horizon,
+            },
+            stance => stance,
+        }
+    }
+
+    pub fn downgrade_reason(&self) -> Option<String> {
+        let Self::ShortWindow { offered, horizon } = self else {
+            return None;
+        };
+        Some(format!(
+            "E3 at-most-once because the E2 key window ({} ms) must exceed retry and redrive ({} ms). An ambiguous delivery needs reconciliation.",
+            offered.as_millis(),
+            horizon.as_millis()
+        ))
+    }
+}
+
 impl Registration {
     pub async fn propose(
         config: Config,
@@ -294,11 +332,7 @@ impl Registration {
             ));
         }
         let (retry_horizon, redrive_window) = retention_horizons(&operational);
-        if matches!(&config.stance, Stance::E2 { idempotency_window, .. }
-            if *idempotency_window <= retry_horizon.saturating_add(redrive_window))
-        {
-            config.stance = Stance::AtMostOnce;
-        }
+        config.stance = config.stance.qualified(&operational);
         if config.kind == Kind::Egress {
             checks
                 .standing_approval
@@ -308,7 +342,12 @@ impl Registration {
                     .scope_right_and_approval
                     .map_err(|o| Error::new(o, "effect scope authority"))?;
             }
-            if config.scope == EffectScope::Unknown && config.stance != Stance::AtMostOnce {
+            if config.scope == EffectScope::Unknown
+                && !matches!(
+                    config.stance,
+                    Stance::AtMostOnce | Stance::ShortWindow { .. }
+                )
+            {
                 return Err(Error::policy("unknown scope is at-most-once"));
             }
         }

@@ -150,6 +150,11 @@ impl ExternalFake {
         ledger.requests.len()
     }
 
+    /// The current claim at a fence-checking receiver serving a single request (§10.4).
+    pub fn require_generation(&self, generation: rtk_types::Generation) {
+        lock(&self.state).generation = Some(generation);
+    }
+
     /// Fence a missing key, including any delayed POST, and attest final absence
     /// on subsequent lookups. A normal 404 makes no such promise.
     pub fn confirm_absence(&self, key: &str) {
@@ -197,6 +202,7 @@ struct Shared {
 
 #[derive(Default)]
 struct Ledger {
+    generation: Option<rtk_types::Generation>,
     counts: ExternalCounts,
     lookup_outage: bool,
     requests: Vec<ExternalRequest>,
@@ -246,6 +252,17 @@ async fn effect(
         let mut ledger = lock(&shared.ledger);
         ledger.requests.push(ExternalRequest::Send(key.clone()));
         ledger.counts.requests += 1;
+        if let Some(current) = ledger.generation {
+            let token = headers
+                .get("fencing-token")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok());
+            match token {
+                None => return status_response(400),
+                Some(generation) if generation != current.0 => return status_response(403),
+                _ => {}
+            }
+        }
         if key.as_ref().is_some_and(|k| ledger.absent.contains(k)) {
             return status_response(409);
         }

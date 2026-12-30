@@ -10,11 +10,26 @@ use rtk_webhooks::registration::{EffectScope, Kind, Stance};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+pub(super) fn stance(stance: &WebhookStance) -> Stance {
+    match stance {
+        WebhookStance::E3AtMostOnce => Stance::AtMostOnce,
+        WebhookStance::DuplicateTolerant => Stance::DuplicateTolerant,
+        WebhookStance::E2 {
+            outcome_lookup_url,
+            idempotency_window,
+        } => Stance::E2 {
+            lookup_url: outcome_lookup_url.clone(),
+            idempotency_window: *idempotency_window,
+        },
+    }
+}
+
 pub(super) struct Observed {
     pub message: Option<MessageRef>,
     pub view: WebhookView,
     pub deliveries: Vec<rtk_api::dto::TraceStep>,
     pub origin: String,
+    pub downgrade: Option<String>,
     pub expires: Timestamp,
     pub revoked: bool,
     own_transport: bool,
@@ -130,8 +145,9 @@ async fn declarations(
         } else {
             declaration.approval_text
         };
+        let downgrade = config.stance.downgrade_reason();
         let stance = match config.stance {
-            Stance::AtMostOnce => WebhookStance::E3AtMostOnce,
+            Stance::AtMostOnce | Stance::ShortWindow { .. } => WebhookStance::E3AtMostOnce,
             Stance::DuplicateTolerant => WebhookStance::DuplicateTolerant,
             Stance::E2 {
                 lookup_url,
@@ -199,6 +215,7 @@ async fn declarations(
         entries.insert(
             key,
             Observed {
+                downgrade,
                 message: Some(message),
                 view,
                 origin: destination.origin().as_str().to_owned(),
@@ -335,6 +352,7 @@ fn transport(space: SpaceId, status: MemberHookStatus) -> Result<Observed> {
         undelivered: Vec::new(),
     };
     Ok(Observed {
+        downgrade: None,
         message: None,
         view,
         origin,

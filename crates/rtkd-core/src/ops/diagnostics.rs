@@ -750,6 +750,7 @@ async fn explain(
         rtk_api::dto::ExplainTarget::Webhook(id) => {
             let super::webhook::Observed {
                 mut deliveries,
+                downgrade,
                 message,
                 view,
                 origin,
@@ -799,7 +800,8 @@ async fn explain(
                 level: None,
                 kind: Some(rtk_api::dto::RegistrationKind::Webhook(kind.clone())),
                 mode: Some(rtk_api::dto::RegistrationMode::Webhook(stance)),
-                declaration: origin,
+                declaration: downgrade
+                    .map_or_else(|| origin.clone(), |reason| format!("{origin} {reason}")),
                 notices: if kind == rtk_api::dto::WebhookKind::Ping {
                     deliveries.clone()
                 } else {
@@ -1801,6 +1803,9 @@ async fn explain_endpoint(
                         .map_err(domain)?
                         .reporting_label(),
                 );
+                if !attempt_records.is_empty() {
+                    detail["effect_assurance"] = rtk_labels::guarantees::EFFECT_ASSURANCE.into();
+                }
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
@@ -2661,17 +2666,27 @@ async fn preflight_other(
                     }
                 }
             }
+            let mut mode = webhook.stance.clone();
+            let mut disclosure = String::from(if webhook.kind == WebhookKind::Ping {
+                "content-free activity ping"
+            } else {
+                "the declared webhook recipient keeps what it receives"
+            });
+            if webhook.kind == WebhookKind::Egress
+                && let Some(reason) = super::webhook::stance(&mode)
+                    .qualified(&Default::default())
+                    .downgrade_reason()
+            {
+                mode = WebhookStance::E3AtMostOnce;
+                disclosure.push_str(". ");
+                disclosure.push_str(&reason);
+            }
             registration = Some(RegistrationPrediction {
                 level: None,
                 kind: Some(RegistrationKind::Webhook(webhook.kind.clone())),
-                mode: Some(RegistrationMode::Webhook(webhook.stance.clone())),
+                mode: Some(RegistrationMode::Webhook(mode)),
                 readers: webhook.device.map(|_| me).into_iter().collect(),
-                disclosure: if matches!(webhook.kind, WebhookKind::Ping) {
-                    "content-free activity ping"
-                } else {
-                    "the declared webhook recipient keeps what it receives"
-                }
-                .into(),
+                disclosure,
                 withheld_authors,
                 forbidding_rule: registration_error.as_ref().map(|error| {
                     error

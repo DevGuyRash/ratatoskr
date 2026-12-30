@@ -11,8 +11,8 @@
 //! [`run_scenarios`] reports execution and explicit gaps for every permanent H-* scenario;
 //! [`coverage`] plans parameter pairs without treating planned rows as executed evidence.
 //!
-//! Storage uses the production SQLite backend and rtk-store commit/replay functions, with
-//! per-run independent journal faults. Real process/OS faults, PostgreSQL, custodian adapters
+//! Storage uses production SQLite and PostgreSQL backends and shared commit/replay functions, with
+//! per-run independent journal faults. Real process/OS faults, custodian adapters
 //! and unavailable identity/policy/service assemblies still require their owners and `rtk-e2e`.
 #![forbid(unsafe_code)]
 

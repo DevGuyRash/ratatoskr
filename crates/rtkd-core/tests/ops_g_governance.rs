@@ -2121,6 +2121,28 @@ async fn security_questions_about_a_shared_space_are_answered_from_its_state() {
         panic!("UX-18")
     };
     assert_eq!(answer.guarantees.len(), 28);
+    let effects = answer
+        .guarantees
+        .iter()
+        .find(|line| line.id == "effects")
+        .unwrap();
+    for text in [&*effects.statement, guarantee.text()] {
+        for label in [
+            "E1",
+            "E2",
+            "enforced-conditional",
+            "key-retention window",
+            "E3",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+    }
+    assert!(
+        effects.conditions.iter().any(|(condition, holds)| condition
+            .contains("external system honors")
+            && holds.is_none())
+    );
+    assert_ne!(effects.in_force, Some(true));
     let authenticity = answer
         .guarantees
         .iter()

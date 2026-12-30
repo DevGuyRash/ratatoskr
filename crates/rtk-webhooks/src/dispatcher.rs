@@ -351,7 +351,7 @@ fn classification(registration: &Registration) -> Result<EffectClassification> {
             rtk_types::DurationMs::ZERO,
             false,
         ),
-        Stance::AtMostOnce => (
+        Stance::AtMostOnce | Stance::ShortWindow { .. } => (
             EffectClass::E3,
             E3Stance::AtMostOnce,
             rtk_types::DurationMs::ZERO,

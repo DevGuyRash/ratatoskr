@@ -277,19 +277,6 @@ fn scope(scope: &ExternalEffectScope) -> EffectScope {
         ExternalEffectScope::Unknown => EffectScope::Unknown,
     }
 }
-fn stance(stance: &WebhookStance) -> Stance {
-    match stance {
-        WebhookStance::E3AtMostOnce => Stance::AtMostOnce,
-        WebhookStance::DuplicateTolerant => Stance::DuplicateTolerant,
-        WebhookStance::E2 {
-            outcome_lookup_url,
-            idempotency_window,
-        } => Stance::E2 {
-            lookup_url: outcome_lookup_url.clone(),
-            idempotency_window: *idempotency_window,
-        },
-    }
-}
 /// The registration as its registrant's endpoint and every reader of its declaration know it.
 fn config(
     runtime: &EndpointRuntime,
@@ -320,7 +307,7 @@ fn config(
         sink_generation: Generation(1),
         capability: rtk_proto::CapabilityRef(Vec::new()),
         scope: scope(&input.scope),
-        stance: stance(&input.stance),
+        stance: super::stance(&input.stance),
         selector: input.selector.clone().unwrap_or_else(|| "all".into()),
         expires: expiry(input, now)?,
         signing_mode: match input.signing {
@@ -631,7 +618,10 @@ async fn register_egress(
         || asked.sink_url != held.sink_url
         || asked.selector != held.selector
         || asked.scope != held.scope
-        || (asked.stance != held.stance && held.stance != Stance::AtMostOnce)
+        || asked
+            .stance
+            .qualified(hook.registration.operational_defaults())
+            != held.stance
         || input.age_recipient != hook.age_recipient
         || asked.signing_mode != held.signing_mode
         || asked.operator != held.operator

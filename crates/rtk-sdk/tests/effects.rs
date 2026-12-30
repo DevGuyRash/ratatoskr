@@ -889,6 +889,32 @@ async fn takeover(
     takeover_at(&pki, &clock, &broker, op, target, mode, between).await;
 }
 
+/// Keep a copy of a POST in transit across takeover (§10.4).
+struct DelayedCopy<'a> {
+    system: &'a HttpSystem,
+    sent: std::sync::OnceLock<(rtk_sdk::EffectPermit, Vec<u8>)>,
+}
+impl rtk_sdk::ExternalSystem for DelayedCopy<'_> {
+    fn declaration(&self) -> ExternalDeclaration {
+        self.system.declaration()
+    }
+    fn target(&self) -> &str {
+        self.system.target()
+    }
+    async fn call(
+        &self,
+        permit: &rtk_sdk::EffectPermit,
+        op: &str,
+        args: &[u8],
+    ) -> rtk_sdk::CallResult {
+        self.sent.set((*permit, args.to_vec())).unwrap();
+        self.system.call(permit, op, args).await
+    }
+    async fn lookup(&self, permit: &rtk_sdk::EffectPermit) -> rtk_sdk::LookupAnswer {
+        self.system.lookup(permit).await
+    }
+}
+
 async fn takeover_at<P, J>(
     pki: &Pki,
     clock: &ManualClock,
@@ -987,6 +1013,14 @@ async fn takeover_at<P, J>(
         .claim(&b, space, request, Generation(1))
         .await
         .unwrap();
+    let delayed = DelayedCopy {
+        system: &system,
+        sent: Default::default(),
+    };
+    let fenced = op == CHARGE_E2 && between == Between::Nothing;
+    if fenced {
+        fake.require_generation(Generation(1));
+    }
     let mut b = Some(b);
     if transient_lookup {
         b.take().unwrap().close().await;
@@ -1009,7 +1043,12 @@ async fn takeover_at<P, J>(
         };
         failpoints::set(end, Action::Error);
         let sent = b.as_ref().unwrap();
-        assert!(runner.run(sent, space, request, &system).await.is_err());
+        let stopped = if fenced {
+            runner.run(sent, space, request, &delayed).await
+        } else {
+            runner.run(sent, space, request, &system).await
+        };
+        assert!(stopped.is_err());
         failpoints::remove(end);
     }
     let performed = u64::from(between != Between::ReturnUncalled);
@@ -1077,6 +1116,22 @@ async fn takeover_at<P, J>(
         .claim(&c, space, request, Generation(2))
         .await
         .unwrap();
+    if fenced {
+        use rtk_sdk::{CallResult, ExternalSystem};
+        fake.require_generation(Generation(2));
+        let (permit, args) = delayed.sent.get().unwrap();
+        assert_eq!(permit.claim_generation, Generation(1));
+        let stale = system.call(permit, op, args).await;
+        assert!(matches!(
+            stale,
+            CallResult::Refused(ExternalResponse {
+                status: Some(403),
+                ..
+            })
+        ));
+        assert_eq!(fake.counts().requests, 2);
+        assert_eq!(fake.counts().replayed, 0, "fencing precedes key replay");
+    }
     if transient_lookup {
         broker.replay_evidence(&carol.endpoint, space).await;
         let unknown = replacement

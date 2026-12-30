@@ -343,6 +343,9 @@ pub struct CatalogEntry {
 const ROLLBACK_ANCHOR: &str = "the V or hardware rollback anchor is available";
 const INDEPENDENT_QUORUM: &str = "the independent V quorum or hardware counter is available";
 
+/// Class semantics, independent of whether this deployment meets their conditions (§10.2).
+pub const EFFECT_ASSURANCE: &str = "E1 exactly-once is enforced for fenced, deduplicated internal transactions with durable commits. E2 exactly-once is enforced-conditional on the external system honoring its idempotency contract within the key-retention window. E3 has no exactly-once guarantee. The independent journal preserves attempt evidence across broker restoration (§10.3, §19).";
+
 pub const GUARANTEES: &[CatalogEntry] = &[
     CatalogEntry {
         id: "confidentiality",
@@ -695,12 +698,15 @@ pub const GUARANTEES: &[CatalogEntry] = &[
     CatalogEntry {
         id: "effects",
         assurance: AssuranceLevel::EnforcedConditional,
-        statement: "No unconditional exactly-once claim. Evidence that an attempt happened survives broker restoration (§10.3, §19).",
+        statement: EFFECT_ASSURANCE,
         scope: "external effects and their attempt evidence",
         issuer: "the effect runner and independent evidence journal",
         failure_mode: "an effect is acknowledged without a durable attempt or is silently retried",
         component: "the journal-first effect protocol",
-        conditions: &["the independent evidence journal is reachable"],
+        conditions: &[
+            "the independent evidence journal is reachable",
+            "for E2 exactly-once (enforced-conditional), the external system honors its idempotency contract within the key-retention window",
+        ],
         detector: "the reconciler and evidence journal",
         procedure: "replay attempt, outcome, and reconciliation records",
         detection_latency: "at append and restore",
