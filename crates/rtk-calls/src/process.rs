@@ -211,6 +211,14 @@ impl State {
                 Control::RecordingStatus => Response::Recording {
                     frames: self.recording.as_ref().ok_or(Error::Inactive)?.status()?,
                 },
+                Control::MuteSources(muted) => {
+                    let Engine::Media(endpoint) = &mut self.engine else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    self.audio.retain(|frame| !muted.contains(&frame.sender));
+                    endpoint.mute_sources(muted);
+                    Response::Ack
+                }
                 Control::SetMuted(muted) => {
                     let Engine::Media(endpoint) = &mut self.engine else {
                         return Err(Error::PolicyDenied);

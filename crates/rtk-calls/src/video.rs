@@ -130,6 +130,11 @@ impl Video {
         }
     }
 
+    pub fn discard(&mut self, muted: &std::collections::BTreeSet<DeviceId>) {
+        self.partial.retain(|id, _| !muted.contains(id));
+        self.ready.retain(|frame| !muted.contains(&frame.sender));
+    }
+
     pub fn read(&mut self) -> Vec<Picture> {
         self.ready.drain(..).collect()
     }

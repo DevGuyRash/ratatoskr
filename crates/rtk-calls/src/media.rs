@@ -11,7 +11,7 @@ use rtk_types::DeviceId;
 #[cfg(feature = "test-support")]
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
     time::{Duration, Instant},
@@ -198,6 +198,7 @@ pub struct Endpoint {
     receive_cap: usize,
     audio: VecDeque<PcmFrame>,
     video: crate::video::Video,
+    muted_sources: BTreeSet<DeviceId>,
     muted: bool,
 }
 impl Endpoint {
@@ -261,6 +262,7 @@ impl Endpoint {
             receive_cap: cap - 1,
             audio: VecDeque::new(),
             video: Default::default(),
+            muted_sources: BTreeSet::new(),
             muted: false,
         };
         let out = endpoint.output(batch, now)?;
@@ -309,6 +311,12 @@ impl Endpoint {
             .retain(|device, _| context.members.contains(device));
         Ok(())
     }
+    pub(crate) fn mute_sources(&mut self, muted: BTreeSet<DeviceId>) {
+        self.decoders.retain(|id, _| !muted.contains(id));
+        self.video.discard(&muted);
+        self.muted_sources = muted;
+    }
+
     pub fn queue_video(&mut self, pixels: Vec<u8>) -> Result<(), Error> {
         if self.is_closed() {
             return Err(Error::Inactive);
@@ -549,6 +557,11 @@ impl Endpoint {
                 .decrypt_slot(&media.data)
             {
                 Ok((sender, plaintext)) => {
+                    // Trust the local sequenced mute even when the sender is behind.
+                    // Do this before decoding, recording or queuing either medium.
+                    if self.muted_sources.contains(&sender) {
+                        continue;
+                    }
                     let slot = now.duration_since(self.decode_clock).as_millis()
                         / u128::from(FRAME_MILLIS);
                     if slot != self.decode_slot {

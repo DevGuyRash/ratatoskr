@@ -267,6 +267,7 @@ struct Media {
     joining: Option<OutboxId>,
     answered: bool,
     silenced: bool,
+    muted_sources: std::collections::BTreeSet<DeviceId>,
     recording: Option<rtk_proto::LedgerId>,
     connected: bool,
     /// Since when the process has had no connection to the forwarder.
@@ -1139,6 +1140,7 @@ impl Worker {
                     joining: Some(id),
                     answered: false,
                     silenced: false,
+                    muted_sources: Default::default(),
                     recording: None,
                     connected: false,
                     lost: None,
@@ -1313,6 +1315,7 @@ impl Worker {
             .call_standing(announcement)
             .await
             .map_err(domain)?;
+        let state = self.session(announcement).await?;
         let live = self.calls.get_mut(&announcement.space).ok_or_else(absent)?;
         match &standing {
             CallStanding::Out(_) if live.media.as_ref().is_some_and(|m| m.joining.is_some()) => {
@@ -1333,6 +1336,7 @@ impl Worker {
         }
         let voice = voice(&standing, live.quiet);
         let media = live.media.as_mut().ok_or_else(absent)?;
+        mute_sources(media, &state).await?;
         // Whether a telephone's voice may go on is decided with each turn of its own exchange.
         if voice != dto::CallVoice::Sending || media.told.is_none() {
             silence(media, voice != dto::CallVoice::Sending).await?;
@@ -1579,6 +1583,7 @@ impl Worker {
         let quiet = voice(&standing, live.quiet) != dto::CallVoice::Sending;
         if let Some(media) = joined_media(live)
             && let Err(error) = async {
+                mute_sources(media, state).await?;
                 let quiet = quiet || media.withheld(state);
                 silence(media, quiet).await?;
                 match keys {
@@ -1873,6 +1878,25 @@ fn voice(standing: &CallStanding, quiet: bool) -> dto::CallVoice {
         CallStanding::Speaking => dto::CallVoice::Sending,
     }
 }
+async fn mute_sources(media: &mut Media, state: &CallSession) -> Result<()> {
+    if state.muted != media.muted_sources {
+        media
+            .component
+            .control(Control::MuteSources(state.muted.clone()))
+            .await
+            .map_err(domain)?;
+        rtk_env::log::note!(
+            Change,
+            rtk_env::log::Step::Media,
+            "receiver applied sequenced mutes before playback and recording",
+            from = media.muted_sources.len(),
+            to = state.muted.len()
+        );
+        media.muted_sources.clone_from(&state.muted);
+    }
+    Ok(())
+}
+
 /// Hidden mode keeps sending encoded silence, so going quiet changes nothing the forwarder sees.
 async fn silence(media: &mut Media, quiet: bool) -> Result<()> {
     if media.silenced != quiet {

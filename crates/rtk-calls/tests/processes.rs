@@ -252,6 +252,29 @@ async fn known_waveform_crosses_two_media_processes_as_opus() {
         .fold(-1.0_f64, f64::max);
     assert!(best > 0.95, "decoded waveform correlation {best}");
     assert!(forwarder.stats().await.forwarded >= 25);
+    // Only the listener learned the moderator's mute. The sender keeps talking.
+    assert!(matches!(
+        media[0].control(Control::SetVoice(Voice::Speaking)).await,
+        Response::Ack
+    ));
+    assert!(matches!(
+        media[1]
+            .control(Control::MuteSources([sender].into()))
+            .await,
+        Response::Ack
+    ));
+    let before = forwarder.stats().await.forwarded;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(forwarder.stats().await.forwarded > before);
+    assert!(
+        matches!(media[1].control(Control::ReadAudio).await, Response::Audio(frames) if frames.is_empty())
+    );
+    assert!(matches!(
+        media[1]
+            .control(Control::MuteSources(Default::default()))
+            .await,
+        Response::Ack
+    ));
     // Muting is a production operation, and the peer still gets clocked silence.
     assert!(matches!(
         media[0].control(Control::SetMuted(true)).await,

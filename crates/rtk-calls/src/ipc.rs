@@ -28,6 +28,7 @@ pub enum Control {
     #[cfg(feature = "test-support")]
     SetVoice(Voice),
     SetMuted(bool),
+    MuteSources(std::collections::BTreeSet<DeviceId>),
     /// Media process only: write the decoded plaintext of every stream, this endpoint's own
     /// included, into a new private directory. The daemon sends this only after the
     /// declared, ledgered and announced recording (§6.14); the forwarder always refuses it.
