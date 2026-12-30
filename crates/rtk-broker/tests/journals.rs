@@ -182,8 +182,33 @@ async fn partner_marks(env: Env) {
         &[scope_bytes(scope)],
     )
     .await;
-    let failed = start_recovery(&env, Stores::main(&env), options()).await;
+    // Both the imported head and a later checkpoint see the same short journal.
+    let mut later = head;
+    later.generation = head.generation.next().unwrap();
+    let failed = start_recovery(
+        &env,
+        Stores::main(&env),
+        Start {
+            witnessed: Some(witnessed_pair(&[], &[later], &log_key(7))),
+            ..Start::default()
+        },
+    )
+    .await;
     assert_ne!(failed.mode, ServingMode::Serving);
+    let behind = (
+        rtk_store::JournalKind::Evidence,
+        scope,
+        rtk_store::RestoreFailure::BehindWitness,
+    );
+    assert_eq!(
+        failed
+            .report
+            .failures
+            .iter()
+            .filter(|f| **f == behind)
+            .count(),
+        1
+    );
     assert!(pending.exists());
     assert!(report().contains(&closed.to_string()));
     failed.stop().await;
