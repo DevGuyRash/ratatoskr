@@ -1751,6 +1751,7 @@ pub(crate) fn requires_declassification(
         let body = crate::receive::held_body(ctx.tx, &held)?;
         let record = crate::space::load(ctx.tx, source.space)?;
         let info = crate::space::info(ctx, source.space)?;
+        let class = crate::space_management::source_class(ctx.tx, &record, &held)?;
         let plan = rtk_delivery::cross_post_decision(&rtk_delivery::DerivationInput {
             source_space: source.space,
             target_space: destination_space,
@@ -1772,8 +1773,8 @@ pub(crate) fn requires_declassification(
                 rtk_delivery::TaintLineage {
                     derived_from: body.lineage.derived_from,
                     trust_floor: body.lineage.trust_floor,
-                    retention: held.header.statement.retention_class,
-                    burn: held.header.statement.burn_class.triggers,
+                    retention: class.retention,
+                    burn: class.burn.triggers,
                 },
             )],
             // The caller checks authorization, consent and burn before releasing a copy;

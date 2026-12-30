@@ -4710,3 +4710,71 @@ mod shortener {
         shutdown(shop.world).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_snapshot_ends_at_the_confirmed_limit_on_its_old_source() {
+    let world = world().await;
+    let (space, message) = space_with_message(&world, "earlier").await;
+    let endpoint = &world.alice.endpoint;
+    let sent = endpoint.message_facts(message).await.unwrap().at;
+    let before = endpoint.space_info(space).await.unwrap().policy_generation;
+    let after = DurationMs::from_hours(1);
+    let trigger = rtk_types::BurnTrigger::AfterDuration { after };
+    let (id, generation) = endpoint
+        .change_space_policy(
+            space,
+            before,
+            rtk_sdk::space_management::PolicyChange {
+                tighten_existing: true,
+                default_burn: Some(rtk_proto::HeaderBurnClass {
+                    triggers: rtk_types::BurnClass::new([trigger]),
+                    hide_until_floor: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().policy_generation == generation
+    })
+    .await;
+    assert_eq!(
+        endpoint
+            .message_facts(message)
+            .await
+            .unwrap()
+            .burn
+            .triggers(),
+        &[trigger]
+    );
+    assert_eq!(
+        endpoint
+            .message_trace(message)
+            .await
+            .unwrap()
+            .burn
+            .triggers
+            .triggers(),
+        &[trigger]
+    );
+    assert!(
+        !endpoint
+            .backup_history(Some(space))
+            .await
+            .unwrap()
+            .contains(&message)
+    );
+    let made = made_over(
+        &world,
+        space,
+        message,
+        LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        None,
+    )
+    .await;
+    assert_eq!(made.prepared.declaration.expiry, sent.saturating_add(after));
+    shutdown(world).await;
+}

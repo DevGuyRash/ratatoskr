@@ -795,12 +795,16 @@ impl Endpoint {
                 group: group.clone(),
                 statement,
             };
+            let body = rtk_codec::to_vec(&change)?;
+            if body.len() > MAX_CHANGE {
+                return Err(Outcome::Malformed.into());
+            }
             let mut compose = Compose::new(
                 space,
                 record.main_thread,
                 Payload::Control(ControlPayload::Domain {
                     name: CONTROL.into(),
-                    body: rtk_codec::to_vec(&change)?,
+                    body,
                 }),
             );
             if let Some(raise) = raised_floor(&record.policy, &change.policy)? {

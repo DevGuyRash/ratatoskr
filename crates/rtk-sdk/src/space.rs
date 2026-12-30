@@ -940,6 +940,7 @@ pub(crate) fn store(tx: &Tx<'_>, record: &SpaceRecord) -> Result<()> {
                     .skip(old.policy.tightenings.len())
                 {
                     crate::dispatch::schedule_tightening(tx, record.space, *rule)?;
+                    crate::backup::tighten(tx, record.space, *rule)?;
                 }
                 if old.policy.retention_floor != record.policy.retention_floor
                     || old.policy.retention_ceiling != record.policy.retention_ceiling

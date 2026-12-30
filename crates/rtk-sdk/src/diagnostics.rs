@@ -463,6 +463,7 @@ impl Endpoint {
                         .collect::<Result<Vec<_>>>()
                 })
                 .transpose()?;
+            let record = crate::space::load(ctx.tx, reference.space)?;
             let trace = MessageTrace {
                 roles,
                 wake_outcome: if own {
@@ -473,16 +474,17 @@ impl Endpoint {
                 } else {
                     None
                 },
-                burn: held.header.statement.burn_class.clone(),
+                burn: rtk_retention::policy::timed_class(
+                    &record.policy.tightenings,
+                    reference.seq,
+                    &held.header.statement,
+                ),
                 received_at: held.received_at,
                 generation: held.annotation.statement.generation,
                 policy_generation: held.header.statement.policy_generation,
                 requested: held.header.statement.wake_requested,
                 granted: held.annotation.statement.wake_granted,
-                entry: crate::receive::HistoryEntry::of(
-                    held,
-                    crate::space::find(ctx.tx, reference.space)?.as_ref(),
-                )?,
+                entry: crate::receive::HistoryEntry::of(held, Some(&record))?,
             };
             Ok(trace)
         })

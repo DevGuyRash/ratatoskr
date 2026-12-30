@@ -664,8 +664,30 @@ const EXPIRY: &str = "backup-expiry";
 /// Messages held only from a restored backup, by position.
 const HISTORY: &str = "backup-history";
 
-/// A burn reaches a restored copy as it does any other this endpoint holds; the backup itself
-/// keeps its own until it expires (§8.10).
+/// Restored copies can exist without a chat row on this device (§7.9).
+pub(crate) fn tighten(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    rule: rtk_retention::policy::Tightening,
+) -> Result<()> {
+    for (key, (_, header, annotation)) in
+        tx.scan::<(Timestamp, SignedHeader, SignedAnnotation)>(HISTORY, space.as_bytes())?
+    {
+        let seq = annotation.statement.seq;
+        if seq > rule.through {
+            break;
+        }
+        if !rtk_retention::policy::timed_class(&[rule], seq, &header.statement)
+            .triggers
+            .is_none()
+        {
+            tx.delete(HISTORY, &key)?;
+        }
+    }
+    Ok(())
+}
+
+/// A burn reaches restored copies. The original backup keeps its own expiry (§8.10).
 pub(crate) fn burn(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<()> {
     tx.delete(HISTORY, &seq_key(message.space, message.seq))
 }
@@ -787,6 +809,15 @@ fn restore_history(
         .unwrap_or(expires);
         if until <= ctx.now
             || !statement.burn_class.triggers.is_none()
+            || crate::space::find(ctx.tx, source.space)?.is_some_and(|space| {
+                !rtk_retention::policy::timed_class(
+                    &space.policy.tightenings,
+                    source.seq,
+                    statement,
+                )
+                .triggers
+                .is_none()
+            })
             || crate::facts::withdrawn(ctx, source.space, source.seq)?
         {
             continue;
