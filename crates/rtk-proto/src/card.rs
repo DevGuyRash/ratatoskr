@@ -3,33 +3,12 @@
 //! tier class of the declared availability; quiet hours and the dormant-capable declaration stay
 //! in the sealed in-space projection.
 
+use rtk_codec::present;
 use rtk_crypto::{StatementClass, X25519Public};
 use rtk_types::{CapabilityId, ConfidentialityLabel, PrincipalId, SpaceId, Timestamp, WakeTier};
 use serde::{Deserialize, Serialize};
 
 use crate::sign::{Statement, classes};
-
-// Keep the original bytes (and signatures) for fields formerly always supplied.
-// An absent declaration omits the key. A present one has no Option tag.
-mod present {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error as _};
-
-    pub fn serialize<T: Serialize, S: Serializer>(
-        value: &Option<T>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        value
-            .as_ref()
-            .ok_or_else(|| S::Error::custom("missing card field"))?
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Option<T>, D::Error> {
-        T::deserialize(deserializer).map(Some)
-    }
-}
 
 /// What the card describes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

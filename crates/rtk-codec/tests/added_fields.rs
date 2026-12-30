@@ -111,3 +111,30 @@ fn a_newer_field_written_with_its_default_is_refused() {
     .unwrap();
     assert_eq!(from_slice::<Updated>(&bytes), Err(Error::NonCanonical));
 }
+
+#[test]
+fn making_a_field_optional_preserves_the_original_untagged_value() {
+    #[derive(Serialize, Deserialize)]
+    struct Before {
+        principal: [u8; 32],
+    }
+    #[derive(Serialize, Deserialize)]
+    struct After {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "rtk_codec::present"
+        )]
+        principal: Option<[u8; 32]>,
+    }
+
+    let old = Before { principal: [9; 32] };
+    let bytes = to_vec(&old).unwrap();
+    let assigned: After = from_slice(&bytes).unwrap();
+    assert_eq!(assigned.principal, Some(old.principal));
+    assert_eq!(to_vec(&assigned).unwrap(), bytes);
+
+    let reserved = to_vec(&After { principal: None }).unwrap();
+    assert!(from_slice::<Before>(&reserved).is_err());
+    assert_eq!(from_slice::<After>(&reserved).unwrap().principal, None);
+}

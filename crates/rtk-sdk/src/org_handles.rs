@@ -4,6 +4,7 @@
 //! confusable one never, and a retired one stays retired. This module keeps what was given, in
 //! order, and replays it through them. The log carries the binding to everybody else.
 
+use rtk_codec::present;
 use rtk_identity::{HandleNamespace, RenameInitiator, normalize_handle};
 use rtk_types::{Outcome, PrincipalId};
 use serde::{Deserialize, Serialize};
@@ -17,11 +18,14 @@ const GIVEN: &[u8] = b"org-handles";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Given {
     /// No principal for a private reservation.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "present")]
     principal: Option<PrincipalId>,
     handle: String,
     /// The principal's handle until then, which nobody gets again.
     instead_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     forward_until: Option<rtk_types::Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     successor: Option<PrincipalId>,
 }
 
