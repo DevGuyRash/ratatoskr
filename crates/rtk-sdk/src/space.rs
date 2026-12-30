@@ -2968,6 +2968,7 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
     let (shown_label, label_text) = match bridged_label(&record.group.membership) {
         Some((shown, mut text)) => {
             label.append_device_disclosures(&mut text);
+            label.append_operator_statements(&mut text);
             (shown, text)
         }
         None => {
@@ -2995,10 +2996,6 @@ fn describe(ctx: &mut Ctx<'_>, space: SpaceId, strict: bool) -> Result<SpaceInfo
         "{label_text}\n{}",
         crate::reporting::label_line(&record.policy)
     );
-    for line in crate::operator_labels::Route::current(ctx, space, Some(&roster))?.disclosure() {
-        label_text.push('\n');
-        label_text.push_str(&line);
-    }
     if record.policy.kind == SpaceKind::Group {
         label_text.push('\n');
         label_text.push_str(&controller_label(&record.policy));

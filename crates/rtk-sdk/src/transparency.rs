@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 const STATUS: &[u8] = b"transparency-status";
 const EXPECTED: &[u8] = b"expected-own-kt-entry";
-const OPERATORS: &str = "monitored-operator";
+pub(crate) const OPERATORS: &str = "monitored-operator";
 
 /// The entry this endpoint's owner approved, or its own enrollment, with the custodian this
 /// device itself certified: §7.6 alerts on a custodian key the principal's endpoints did not add.
@@ -238,9 +238,6 @@ pub(crate) fn operator_effects(
     tx: &Tx<'_>,
 ) -> Result<rtk_labels::labels::OperatorStatementEffects> {
     let mut effects = rtk_labels::labels::OperatorStatementEffects::default();
-    for (_, observation) in tx.scan::<OperatorObservation>(OPERATORS, &[])? {
-        effects.statements.push(observation.reference);
-    }
     // A broker cannot raise assurance by deleting a previously declared adverse fact.
     if let Some(status) = tx.get::<TransparencyStatus>(kind::SINGLETON, STATUS)? {
         for event in status.operator_changes {
@@ -449,7 +446,8 @@ impl Endpoint {
         )
         .await?;
         self.record_broker_operator_statement(rtk_codec::from_slice(&bytes)?, None, None)
-            .await
+            .await?;
+        self.record_broker_origin(broker).await
     }
 
     /// One bounded monitoring cycle. The driver owns scheduling; every witness connection

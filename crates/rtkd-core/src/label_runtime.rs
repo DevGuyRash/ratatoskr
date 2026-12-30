@@ -36,6 +36,10 @@ impl EndpointRuntime {
     /// The SDK projects the authenticated observation into every space's history (§3.8).
     pub async fn refresh_broker_operator_labels(&self) -> Result<()> {
         let origin = self.broker_origin().await?;
+        self.endpoint()
+            .record_broker_origin(&origin)
+            .await
+            .map_err(domain)?;
         let mut url =
             url::Url::parse(&origin).map_err(|_| crate::Error::malformed("broker origin"))?;
         url.set_path("/v1/operator-statement");

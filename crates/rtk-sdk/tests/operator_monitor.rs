@@ -117,6 +117,13 @@ async fn operator_changes_need_exact_logged_statements_and_cannot_erase_adverse_
     );
     let original = first.statement.clone();
     alice.endpoint.monitor_operator(first).await.unwrap();
+    let label = alice.endpoint.space_info(space).await.unwrap().label_text;
+    assert_eq!(
+        label
+            .matches("https://broker.example/v1/operator-statement")
+            .count(),
+        1
+    );
     let facts = alice
         .endpoint
         .space_inventories(space)

@@ -8,6 +8,8 @@ use rtk_labels::labels::OperatorStatementEffects;
 use rtk_proto::{BrokerId, DeviceCertificate};
 use rtk_types::{Outcome, SpaceId};
 use std::collections::BTreeSet;
+pub(crate) const HOME_ORIGIN: &str = "label-broker-origin";
+
 impl Endpoint {
     /// The service assembler records whether this endpoint's sequencer is its own broker
     /// process (PRD §3.5, §7.6). This deployment fact grants no witness independence.
@@ -15,6 +17,20 @@ impl Endpoint {
         self.run_changed(move |ctx| ctx.tx.put("label-member-embedded", b"current", &embedded))
             .await
     }
+    /// Remember the authenticated home route for space labels, even when the
+    /// statement itself is temporarily unavailable (§3.8).
+    pub async fn record_broker_origin(&self, origin: &str) -> Result<()> {
+        let origin = rtk_net::Origin::parse(origin)?.as_str().to_owned();
+        if !origin.starts_with("https://") {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run_changed(move |ctx| {
+            ctx.tx
+                .put(HOME_ORIGIN, &ctx.inner.trust.broker.to_bytes(), &origin)
+        })
+        .await
+    }
+
     /// Was the most recently authenticated sequencer this member's own process (§17.5)?
     pub async fn member_embedded_sequencer(&self) -> Result<bool> {
         self.run(|ctx| embedded(ctx.tx)).await
@@ -59,6 +75,7 @@ impl Endpoint {
 /// sequences the space or has a member in the current MLS roster.
 pub(crate) struct Route {
     home: VerifyingKey,
+    home_reference: String,
     sequencer: VerifyingKey,
     others: Vec<(VerifyingKey, String)>,
 }
@@ -111,8 +128,19 @@ impl Route {
                 }
             }
         }
+        let home_reference = match ctx.tx.get::<String>(HOME_ORIGIN, &home.to_bytes())? {
+            Some(origin) => format!("{origin}/v1/operator-statement"),
+            None => ctx
+                .tx
+                .get::<crate::OperatorObservation>(
+                    crate::transparency::OPERATORS,
+                    &home.to_bytes(),
+                )?
+                .map_or_else(|| "/v1/operator-statement".to_owned(), |o| o.reference),
+        };
         Ok(Self {
             home,
+            home_reference,
             sequencer,
             others,
         })
@@ -174,16 +202,22 @@ impl Route {
     }
 
     pub(crate) fn disclosure(&self) -> Vec<String> {
-        if self.home == self.sequencer && self.others.is_empty() {
-            return Vec::new();
+        let mut lines = Vec::new();
+        if self.home != self.sequencer || !self.others.is_empty() {
+            lines.push(exposure(
+                self.home != self.sequencer,
+                BrokerId::from_key(&self.sequencer),
+            ));
         }
-        let mut lines = vec![exposure(
-            self.home != self.sequencer,
-            BrokerId::from_key(&self.sequencer),
-        )];
+        let role = if self.home == self.sequencer {
+            "Your home broker and sequencer"
+        } else {
+            "Your home broker"
+        };
         lines.push(format!(
-            "Your home broker {:?} — operator statement /v1/operator-statement",
-            BrokerId::from_key(&self.home)
+            "{role} {:?} — operator statement {}",
+            BrokerId::from_key(&self.home),
+            self.home_reference
         ));
         for (key, origin) in &self.others {
             let role = if *key == self.sequencer {

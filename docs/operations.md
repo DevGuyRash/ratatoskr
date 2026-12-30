@@ -629,7 +629,9 @@ The custodian proposes an hourly epoch. Each installed verifier refuses to sign 
 
 During a custodian key rotation the daemon hands over unopened local envelopes, including those awaiting a confined first use. The custodian seals them to the new key along with any completed exchange answers that still await installation. The same policy and first-use checks still apply. If the unopened envelopes exceed the rotation request limit, use or retire some secrets before rotating.
 
-### Publishing an operator statement
+### Finding and publishing an operator statement
+
+Use `rtk space get --args '{"space":"SPACE_ID"}'` to find the operator statement link beside the home broker and sequencer. A route through partner brokers lists their links too. An offline SDK with only the broker key gives the path relative to that broker. Use `rtk space inventory` with the same arguments for the declarations and verified changes held here.
 
 Before restarting a broker with changed terms, run `rtkd release operator-digest --config broker.toml`. Give only the printed digest to the release log operator. On that log's machine run `rtkd release operator --state-dir STATE --channel channel.rce --digest DIGEST --output operator.rce` with the same witness addresses and CA options as for `release publish`. Set `inclusion = "operator.rce"` under `[operator]` and place the returned file in the broker state directory. Repeat to refresh the checkpoint before the monitor's freshness limit. Restart with the new file. Removing the proof after selecting an external release line stops startup.
 
