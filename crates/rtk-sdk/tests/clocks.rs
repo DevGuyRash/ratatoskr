@@ -595,6 +595,7 @@ async fn what_is_made_of_a_message_goes_out_though_the_clock_is_behind() {
         client.wait_accepted(sent, WAIT).await.unwrap();
         let sources = vec![bob.sent_ref(sent).await.unwrap()];
         let copy = bob.export_system(rtk_sdk::ExportSelection {
+            separate_export: false,
             sources,
             destination: to,
             thread: here,

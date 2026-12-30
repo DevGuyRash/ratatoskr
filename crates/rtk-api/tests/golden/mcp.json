@@ -10365,6 +10365,10 @@
             "idempotency_key": {
               "$ref": "#/$defs/RequestId"
             },
+            "separate_export": {
+              "description": "Require explicit approval for a separate export that can outlive the source under destination policy.",
+              "type": "boolean"
+            },
             "sources": {
               "items": {
                 "$ref": "#/$defs/MessageRef"
@@ -10437,6 +10441,10 @@
         },
         "idempotency_key": {
           "$ref": "#/$defs/RequestId"
+        },
+        "separate_export": {
+          "description": "Require explicit approval for a separate export that can outlive the source under destination policy.",
+          "type": "boolean"
         },
         "sources": {
           "items": {

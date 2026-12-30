@@ -562,6 +562,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
                 sequencer: pki.broker.verifying_key(),
             }),
             selection: rtk_sdk::ExportSelection {
+                separate_export: false,
                 sources: vec![message],
                 destination: space,
                 thread: info.main_thread,

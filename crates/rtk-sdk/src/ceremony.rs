@@ -1017,8 +1017,16 @@ pub(crate) fn render_arguments(value: &HumanApprovalDecision) -> Result<String> 
     match value.approval.op_id.as_str() {
         "fork" | "cross-post" => {
             let plan: crate::ExportSelection = rtk_codec::from_slice(&value.args)?;
+            if plan.separate_export && (plan.projection || value.approval.op_id != "cross-post") {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            let warning = if plan.separate_export {
+                "Approve a separate export under destination retention. It may outlive the source indefinitely. Burning the source will not erase this copy.\n"
+            } else {
+                ""
+            };
             Ok(format!(
-                "Sources:\n{}Destination space: {}; thread: {}\nAudience: {}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
+                "{warning}Sources:\n{}Destination space: {}; thread: {}\nAudience: {}\nSeparately keyed projection: {}. The projector is a declassification authority; recipients cannot detect leaks of excluded source content.\n",
                 render_sources(&plan.sources),
                 plan.destination,
                 plan.thread,

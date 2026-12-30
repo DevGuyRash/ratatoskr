@@ -765,6 +765,9 @@ pub struct MessageEditRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MessageCopyRequest {
+    /// Require explicit approval for a separate export that can outlive the source under destination policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub separate_export: bool,
     #[schemars(with = "Vec<Via<MessageRef>>")]
     pub sources: Vec<MessageRef>,
     #[schemars(with = "Via<SpaceId>")]

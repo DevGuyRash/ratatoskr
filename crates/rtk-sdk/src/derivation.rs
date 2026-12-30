@@ -63,6 +63,7 @@ const BURNS: &str = "derived-copy-burns";
 /// A copy or its provenance arriving after a verified source burn, until the end of this item.
 const LATE: &str = "late-copy-burn";
 const MANIFEST: &str = "projection-manifest";
+const SEPARATE_EXPORT: &str = "approved-separate-export";
 /// The control that tells the members of a transparent space where a copy in it came from: the
 /// signed statement the copy itself only gives without its source. Controls stay sealed there.
 pub(crate) const PROVENANCE_CONTROL: &str = "rtk-sdk.copy-provenance";
@@ -1752,7 +1753,8 @@ pub(crate) fn held_manifest(
 }
 
 fn check_selection(plan: &ExportSelection) -> Result<()> {
-    if plan.sources.is_empty()
+    if (plan.separate_export && plan.projection)
+        || plan.sources.is_empty()
         || plan.sources.len() > 64
         || plan.selection_rule.len() > 1024
         || plan.audience.len() > 1024
@@ -2006,6 +2008,7 @@ pub(crate) fn seed_fork(
     let mut last = None;
     for (source, sources) in groups {
         let plan = ExportSelection {
+            separate_export: false,
             sources,
             destination,
             thread,
@@ -2295,6 +2298,16 @@ fn attribute(
     let sources = &manifest.statement.selection.sources;
     let key = seq_key(reference.space, reference.seq);
     let header = crate::receive::held(ctx.tx, reference)?.header.statement;
+    if manifest.statement.selection.separate_export {
+        if !manifest.statement.declassified
+            || manifest.statement.selection.projection
+            || manifest.statement.binding.is_some()
+            || header.claimed_state_change.is_some()
+        {
+            return Err(Outcome::Malformed.into());
+        }
+        return ctx.tx.put(MANIFEST, &key, manifest);
+    }
     let Some(rtk_proto::StateChange::FollowBurn { files, .. }) = header.claimed_state_change else {
         return Err(Outcome::Malformed.into());
     };
@@ -2601,7 +2614,12 @@ fn prepare_for(
         });
     }
     let at = rtk_retention::derivatives::made_at(&classes, ctx.now);
-    let (triggers, retention) = rtk_retention::derivatives::inherit(&classes, at)?;
+    let (triggers, retention) = if plan.separate_export {
+        let envelope = crate::space_management::thread_envelope(ctx.tx, &dest, plan.thread)?;
+        (rtk_types::BurnClass::default(), envelope.retention)
+    } else {
+        rtk_retention::derivatives::inherit(&classes, at)?
+    };
     if retention
         .ceiling()
         .is_some_and(|c| dest.policy.retention_floor > c)
@@ -2619,14 +2637,34 @@ fn prepare_for(
         hide_until_floor: false,
     };
     rtk_retention::policy::check_send(&dest.policy.envelope()?, &burn, at)?;
-    let binding = rtk_proto::ProjectionBinding {
-        salt: ctx.random(),
-        opening: ctx.random(),
-        sequencer: crate::sequencer::key(ctx, source)?,
+    let binding = if plan.separate_export {
+        None
+    } else {
+        Some(rtk_proto::ProjectionBinding {
+            salt: ctx.random(),
+            opening: ctx.random(),
+            sequencer: crate::sequencer::key(ctx, source)?,
+        })
     };
-    let manifest = ProjectionManifest { binding:Some(binding), selection: plan.clone(), projector: ctx.inner.device, source_policy: record.policy.generation, destination_policy: dest.policy.generation, retention, burn,
-        at: ctx.now, content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?, attachments, declassified: weaker, host_operated,
-        limitation: "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into() };
+    let manifest = ProjectionManifest {
+        binding,
+        selection: plan.clone(),
+        projector: ctx.inner.device,
+        source_policy: record.policy.generation,
+        destination_policy: dest.policy.generation,
+        retention,
+        burn,
+        at: ctx.now,
+        content_digest: rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?,
+        attachments,
+        declassified: weaker || plan.separate_export,
+        host_operated,
+        limitation: if plan.separate_export {
+            "Separate export. Source expiry and burn do not erase this copy.".into()
+        } else {
+            "The projector is a declassification authority. Recipients cannot detect leaks of excluded source content.".into()
+        },
+    };
     Ok((payloads, manifest))
 }
 
@@ -2708,12 +2746,32 @@ impl ExternalSystem for ExportSystem {
                 let retained = manifest.retention;
                 let mut burn = manifest.burn.clone();
                 let event = permit.effect.to_string();
-                let binding = manifest.binding.ok_or(Outcome::Malformed)?;
+                let binding = manifest.binding;
                 let copy = carry(ctx, manifest, payloads, permit.space, event)?;
                 let mut compose =
                     Compose::new(plan.destination, plan.thread, Payload::External(copy));
                 compose.attachments = attachments;
-                bind_burn(binding, &mut compose, &plan.sources)?;
+                if plan.separate_export {
+                    if op != "cross-post" || plan.projection {
+                        return Err(Outcome::PolicyDenied.into());
+                    }
+                    // This is a new object. Its signed manifest preserves provenance.
+                    // Queued drafts still die with their sources before release.
+                    rtk_env::log::note!(
+                        Change,
+                        rtk_env::log::Step::Disclosure,
+                        "approved export follows destination lifetime",
+                        from = false,
+                        to = true,
+                        sources = plan.sources.len()
+                    );
+                } else {
+                    bind_burn(
+                        binding.ok_or(Outcome::Malformed)?,
+                        &mut compose,
+                        &plan.sources,
+                    )?;
+                }
                 compose.retention = Some(retained);
                 // Retention ceilings become absolute inherited triggers so waiting in the outbox
                 // cannot reset the source's lifetime.
@@ -2727,6 +2785,9 @@ impl ExternalSystem for ExportSystem {
                 let id = crate::outbox::queue(ctx, compose)?;
                 if plan.projection {
                     declare_projection(ctx, permit.space, plan.destination, id)?;
+                }
+                if plan.separate_export {
+                    ctx.tx.put(SEPARATE_EXPORT, &id.0, &permit.effect)?;
                 }
                 ctx.tx.put(EXPORTED, &permit.ext_key.0, &id)?;
                 for source in &plan.sources {
@@ -2906,7 +2967,11 @@ pub(crate) fn source_spaces(ctx: &Ctx<'_>, body: &SealedBody) -> Result<BTreeSet
         .iter()
         .map(|source| source.space)
         .collect();
-    if let Some((copy, event)) = unnamed(body)? {
+    if let Payload::External(value) = &body.payload
+        && value.source.starts_with(rtk_delivery::UNNAMED_SOURCE)
+    {
+        let copy = DerivedContent::decode(&value.content)?;
+        let event = &value.event_id;
         let full = full_statement(ctx, &copy, event)?;
         spaces.extend(
             full.statement
@@ -3958,6 +4023,20 @@ pub(crate) fn send_check(ctx: &mut Ctx<'_>, id: OutboxId, payload: &Payload) -> 
             }
         };
     }
+    if let Payload::External(value) = payload
+        && value.source.starts_with(rtk_delivery::UNNAMED_SOURCE)
+        && DerivedContent::decode(&value.content)?
+            .manifest
+            .statement
+            .selection
+            .separate_export
+        && !ctx
+            .tx
+            .get::<rtk_types::EffectId>(SEPARATE_EXPORT, &id.0)?
+            .is_some_and(|effect| effect.to_string() == value.event_id)
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     check_export(ctx, payload)
 }
 
@@ -3985,6 +4064,7 @@ pub(crate) fn check_export(ctx: &mut Ctx<'_>, payload: &Payload) -> Result<()> {
     if current.source_policy != old.source_policy
         || current.destination_policy != old.destination_policy
         || current.host_operated != old.host_operated
+        || (plan.separate_export && (current.retention != old.retention || !old.declassified))
         || rtk_proto::tagged_digest("ratatoskr.sdk.derivative-content", &payloads)?
             != old.content_digest
     {

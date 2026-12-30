@@ -13738,6 +13738,10 @@
           "idempotency_key": {
             "$ref": "#/components/schemas/RequestId"
           },
+          "separate_export": {
+            "description": "Require explicit approval for a separate export that can outlive the source under destination policy.",
+            "type": "boolean"
+          },
           "sources": {
             "items": {
               "$ref": "#/components/schemas/MessageRef"

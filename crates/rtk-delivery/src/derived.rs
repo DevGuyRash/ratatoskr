@@ -57,6 +57,9 @@ impl AttachmentInfo {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportSelection {
+    /// Explicit §8.8 retention exception bound into the cross-post approval. Never a projection.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub separate_export: bool,
     /// All sources belong to one source space; each is authenticated and currently readable.
     pub sources: Vec<MessageRef>,
     pub destination: SpaceId,

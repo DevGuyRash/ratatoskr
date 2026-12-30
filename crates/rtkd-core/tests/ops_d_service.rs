@@ -103,6 +103,7 @@ async fn diagnostic_and_message_boundaries_are_typed_over_the_local_api() {
     outcome(
         daemon
             .call::<ops::MessageCrossPost>(&MessageCopyRequest {
+                separate_export: false,
                 sources: vec![missing],
                 destination: SpaceId::from_bytes([0x43; 16]),
                 thread: Some(ThreadId::from_bytes([0x44; 16])),

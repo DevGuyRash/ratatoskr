@@ -21,6 +21,7 @@ fn content(payloads: Vec<Payload>) -> DerivedContent {
             ProjectionManifest {
                 binding: None,
                 selection: ExportSelection {
+                    separate_export: false,
                     sources: vec![source],
                     destination: SpaceId::from_bytes([2; 16]),
                     thread: ThreadId::from_bytes([2; 16]),
