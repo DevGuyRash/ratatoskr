@@ -1451,7 +1451,28 @@ async fn durable_workflow_checks_claims_real_results_and_dependencies_after_rest
     let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
     client.connected(WAIT).await.unwrap();
     let first = submit(&member, &client, space, None).await;
-    let second = submit(&member, &client, space, Some(first)).await;
+    let capability = member
+        .endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(30))
+        .await
+        .unwrap();
+    let (id, second) = member
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability: capability.clone(),
+            deadline: pki.now().saturating_add(DurationMs::from_hours(1)),
+            parent: Some(first),
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    client.wait_accepted(id, WAIT).await.unwrap();
     let workflow = rtk_types::RequestId::from_bytes([91; 16]);
     let id = member
         .endpoint
@@ -1628,6 +1649,34 @@ async fn durable_workflow_checks_claims_real_results_and_dependencies_after_rest
         .await
         .unwrap();
     client.wait_accepted(id, WAIT).await.unwrap();
+    // Step two has never begun. Reclaim its expired lease so that only
+    // revocation, not fencing or a missing dependency, prevents execution.
+    runner
+        .claim(&client, space, second, Generation(2))
+        .await
+        .unwrap();
+    member
+        .endpoint
+        .revoke_grant(space, capability)
+        .await
+        .unwrap();
+    assert_eq!(
+        member
+            .endpoint
+            .coordinate(
+                space,
+                C::BeginStep {
+                    workflow,
+                    request: second,
+                    generation: Generation(2),
+                    resume: false,
+                }
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     let already_claimed = submit(&member, &client, space, None).await;
     runner
         .claim(&client, space, already_claimed, Generation(1))
@@ -1927,6 +1976,26 @@ async fn uncertain_workflow_effects_hold_compensation_until_journaled_reconcilia
     let next = submit(&member, &client, space, None).await;
     let undo = submit(&member, &client, space, None).await;
     let workflow = rtk_types::RequestId::from_bytes([95; 16]);
+    assert_eq!(
+        member
+            .endpoint
+            .coordinate(
+                space,
+                C::CreateWorkflow {
+                    workflow,
+                    steps: vec![WorkflowStep {
+                        request,
+                        effect_class: rtk_types::EffectClass::E3,
+                        compensation: None,
+                        dependencies: Default::default(),
+                    }],
+                }
+            )
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
     apply_coordination(
         &member,
         &client,
