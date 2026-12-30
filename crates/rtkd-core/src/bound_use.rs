@@ -293,7 +293,7 @@ impl BoundUses {
             record.policy.carry_key.as_ref().map(|_| record.gift),
         )
         .await;
-        #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+        #[cfg(any(feature = "notify", all(any(unix, windows), feature = "egress-proxy")))]
         if let Err(error) = &carried
             && error.outcome() == Outcome::PolicyInputStale
             && let Some(peer) = context.custodian.as_ref()

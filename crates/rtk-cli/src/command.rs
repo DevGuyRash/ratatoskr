@@ -3303,9 +3303,19 @@ fn refused_install(error: &rtkd_core::Error) -> Value {
 }
 
 /// How this account operates a service of the system install (§17.5).
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 use rtkd_core::service::Access;
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+)))]
 struct Access {
     socket: PathBuf,
     server_uid: u32,
@@ -3313,11 +3323,21 @@ struct Access {
     authorization: Zeroizing<String>,
 }
 fn installed_service(name: &str) -> rtkd_core::Result<Access> {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     {
         Access::load(rtkd_core::service::Service::parse(name)?)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
     {
         let _ = name;
         Err(rtkd_core::Error::refused(
@@ -3329,7 +3349,12 @@ fn installed_service(name: &str) -> rtkd_core::Result<Access> {
 
 /// The first `rtk install --system` is the native installer in `rtkd`, run here by the same user
 /// with the same options: root installs, anyone else is refused before anything changes.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 async fn install_system(options: &[std::ffi::OsString]) -> Value {
     // This file and the `rtkd` beside it are where the operator's agents may write. Once root has
     // an executable of its own, root runs that one.
@@ -4916,6 +4941,52 @@ fn operation_hint_from_args(args: &[std::ffi::OsString]) -> OperationId {
     rtk_api::operation(&operation).map_or(OperationId::Up, |spec| spec.id)
 }
 
+/// Hand `secret` to the custodian that the daemon's completed answer to `secret.put` or
+/// `secret.restore` names, and answer with what the custodian did. The value goes to the ingest
+/// API alone (PRD §17.5); any other answer is returned as it is.
+pub async fn ingest_secret(
+    operation: OperationId,
+    mut value: Value,
+    secret: Zeroizing<Vec<u8>>,
+    installed_custodian: Option<u32>,
+) -> Value {
+    let route = match operation {
+        OperationId::SecretRestore => "restores",
+        OperationId::SecretPut => "imports",
+        _ => return value,
+    };
+    if value["reply"]["status"] != "completed" {
+        return value;
+    }
+    let Ok(plan) = serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
+    else {
+        return value;
+    };
+    let answer = match stream_secret_plan(secret, &plan, route, installed_custodian).await {
+        Ok(answer) => answer,
+        Err(error) => return reported(operation, error.outcome(), Some("custodian ingestion")),
+    };
+    if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
+        return reported(operation, error.outcome(), Some("custodian ingestion"));
+    }
+    if value["reply"]["outcome"] == serde_json::json!(Outcome::ImportedPendingActivation) {
+        match serde_json::to_value(&plan) {
+            Ok(result) => {
+                value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
+                value["reply"]["result"] = result;
+            }
+            Err(_) => {
+                return reported(
+                    operation,
+                    Outcome::Failed,
+                    Some("custodian handoff encoding"),
+                );
+            }
+        }
+    }
+    value
+}
+
 async fn stream_secret_plan(
     value: Zeroizing<Vec<u8>>,
     plan: &SecretIngestPlan,
@@ -5513,7 +5584,12 @@ where
         emit_line(render(&value, cli.json));
         return response_exit_code(&value);
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if let Command::Install(args) = &cli.command
         && args.system
         && args.args.is_none()
@@ -6250,49 +6326,13 @@ where
                 Err(()) => return 130,
             };
         }
-        if matches!(
-            operation,
-            OperationId::SecretPut | OperationId::SecretRestore
-        ) && value["reply"]["status"] == "completed"
-            && let Some(secret_value) = invocation.secret_value.take()
-            && let Ok(plan) =
-                serde_json::from_value::<SecretIngestPlan>(value["reply"]["result"].clone())
-        {
-            let route = if operation == OperationId::SecretRestore {
-                "restores"
-            } else {
-                "imports"
-            };
+        if let Some(secret_value) = invocation.secret_value.take() {
             let custodian = installed.as_ref().map(|installed| installed.custodian_uid);
-            match stream_secret_plan(secret_value, &plan, route, custodian).await {
-                Ok(answer) => {
-                    if let Err(error) = apply_ingest_answer(operation, &mut value, answer) {
-                        value = reported(operation, error.outcome(), Some("custodian ingestion"));
-                    } else if value["reply"]["outcome"]
-                        == serde_json::json!(Outcome::ImportedPendingActivation)
-                    {
-                        match serde_json::to_value(&plan) {
-                            Ok(result) => {
-                                value["reply"]["proposal_id"] = serde_json::json!(plan.proposal);
-                                value["reply"]["result"] = result;
-                                if let Some(secret) = invocation.shown_once.take() {
-                                    value["reply"]["result"]["webhook_secret"] =
-                                        Value::String(secret.to_string());
-                                }
-                            }
-                            Err(_) => {
-                                value = reported(
-                                    operation,
-                                    Outcome::Failed,
-                                    Some("custodian handoff encoding"),
-                                );
-                            }
-                        }
-                    }
-                }
-                Err(error) => {
-                    value = reported(operation, error.outcome(), Some("custodian ingestion"))
-                }
+            value = ingest_secret(operation, value, secret_value, custodian).await;
+            if value["reply"]["outcome"] == serde_json::json!(Outcome::ImportedPendingActivation)
+                && let Some(secret) = invocation.shown_once.take()
+            {
+                value["reply"]["result"]["webhook_secret"] = Value::String(secret.to_string());
             }
         }
         if let Some(path) = invocation.replace_backup.as_deref()

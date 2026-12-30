@@ -177,7 +177,7 @@ The installed service runs under an account of its own and starts nothing in you
    pass_environment = ["CODEX_HOME"]   # further variables of your session
    ```
 
-3. `systemctl --user enable --now rtkd-starter`
+3. `systemctl --user enable --now rtkd-starter`. On macOS and Windows the installer has done this.
 
 The service never names a program, and a `command` in its configuration starts nothing. Until your session is there, wakes wait in the inbox and `rtk --service endpoint adapter status` says so. An agent ends with your session. To have agents woken while you are not logged in, an administrator runs `loginctl enable-linger` for your account. After you point `agents.toml` at another program because one failed to start, the next try can take up to five minutes. An agent started this way counts as X0, also when it is confined: that it is confined is only your account's word to the service. A confined agent's workspace must not hold `~/.config/ratatoskr`, and it finds `rtk` where the `PATH` of your session has it.
 

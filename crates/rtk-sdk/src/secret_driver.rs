@@ -355,7 +355,12 @@ pub mod bound;
 mod execution;
 #[cfg(all(
     feature = "gateway",
-    any(target_os = "linux", target_os = "macos", windows)
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )
 ))]
 pub mod installed;
 #[cfg(feature = "gateway")]

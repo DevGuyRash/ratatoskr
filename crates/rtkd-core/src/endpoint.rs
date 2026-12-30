@@ -94,6 +94,7 @@ pub struct EndpointRuntime {
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -962,7 +963,9 @@ impl EndpointRuntime {
             }
             tracing::warn!(outcome = %error.outcome(), "this installation's own credential was not renewed");
         }
-        if let Some(catalog) = catalog {
+        if let Some(catalog) = catalog
+            && let Some(program) = extension_host()
+        {
             // Provisioning a module is the operator's decision that this endpoint executes
             // its operations and accepts the grants of its capabilities.
             runtime.provisioned_operations = catalog.dispatchable_operations();
@@ -973,7 +976,7 @@ impl EndpointRuntime {
                 .map_err(domain)?;
             runtime.extensions = Some(Arc::new(crate::extension::Extensions::new(
                 catalog,
-                std::env::current_exe()?,
+                program,
                 state_dir.to_owned(),
             )?));
         }
@@ -1069,6 +1072,7 @@ impl EndpointRuntime {
             #[cfg(any(
                 target_os = "linux",
                 target_os = "macos",
+                target_os = "freebsd",
                 windows,
                 feature = "remote-custodian"
             ))]
@@ -1104,13 +1108,24 @@ impl EndpointRuntime {
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
     pub fn with_custodian(self, custodian: crate::custody::Separated) -> Self {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         let installed = matches!(custodian, crate::custody::Separated::Service(_));
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
         let installed = false;
         // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
@@ -1120,7 +1135,12 @@ impl EndpointRuntime {
         }
     }
     /// The custodian of the system install this daemon belongs to, if it does.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
         match self.custodian.get() {
             Some(crate::custody::Separated::Service(peer)) => Some(peer),
@@ -1130,6 +1150,7 @@ impl EndpointRuntime {
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -1147,7 +1168,12 @@ impl EndpointRuntime {
         if let Some(configured) = config.broker_endpoint() {
             return Ok(Some(configured.to_owned()));
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         if self.installed_custodian().is_some() {
             return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
         }
@@ -1180,7 +1206,12 @@ impl EndpointRuntime {
     /// start and without a session behind it, trying again until it can or `stop` is cancelled;
     /// the broker client then keeps the session. The custodian's class waits for this
     /// principal's KT entry, so the identity is maintained at once.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub async fn attach_provisioned(&self, stop: tokio_util::sync::CancellationToken) {
         let mut wait = std::time::Duration::from_secs(1);
         loop {
@@ -1366,6 +1397,28 @@ impl EndpointRuntime {
         if let Some(monitor) = self.monitor.lock().await.take() {
             monitor.shutdown().await;
         }
+    }
+
+    /// Take the broker session a host program opened with its own connector, so that operations
+    /// reach the broker through it. One that is attached already stays.
+    pub async fn attach_client(&self, client: Arc<rtk_sdk::BrokerClient>) -> Result<()> {
+        let mut slot = self.broker.lock().await;
+        if slot.is_some() {
+            return Err(Error::refused(
+                rtk_types::Outcome::CasConflict,
+                "a broker session is attached",
+            ));
+        }
+        let listed = crate::partners::Listed::AtStart(None);
+        *slot = Some(BrokerSession::new(
+            &self.endpoint,
+            client,
+            None,
+            None,
+            None,
+            listed,
+        ));
+        Ok(())
     }
 
     /// Stop background work and retire the session when the daemon exits.
@@ -1932,7 +1985,7 @@ impl EndpointRuntime {
         let connector = rtk_sdk::local_broker::connector(&directory, port, self.endpoint.clock())
             .map_err(|error| assembly(error, "embedded broker connector"))?;
         drop(listener);
-        let mut command = std::process::Command::new(std::env::current_exe()?);
+        let mut command = std::process::Command::new(crate::process::program()?);
         command.arg("broker");
         #[cfg(target_os = "linux")]
         command
@@ -2912,6 +2965,21 @@ pub(crate) fn partner_anchor(state: &Path) -> Result<Option<rtk_sdk::local_broke
         return Err(Error::malformed("organization of endpoint bootstrap"));
     }
     Ok(Some(bootstrap.anchor))
+}
+
+/// The program that runs an extension's process. A host program of the library has none, so the
+/// extensions of an endpoint it opened stay unavailable there and nobody is told otherwise.
+fn extension_host() -> Option<PathBuf> {
+    crate::process::program()
+        .inspect_err(|error| {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Extension,
+                "provisioned extensions need the daemon's process",
+                outcome = error.outcome()
+            );
+        })
+        .ok()
 }
 
 pub(crate) fn load_remote_provision(state_dir: &Path) -> Result<Option<RemoteBrokerProvision>> {

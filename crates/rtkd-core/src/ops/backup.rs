@@ -44,14 +44,24 @@ pub(super) async fn dispatch(
 }
 
 fn system_install(context: &DispatchContext) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     {
         matches!(
             context.custodian,
             Some(crate::custody::CustodianPeer::Service(_))
         )
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
     {
         let _ = context;
         false

@@ -61,10 +61,9 @@ pub(super) fn run(
             dm && refused(
                 rtk_secrets::custody::check_recipient(&evidence, recipient),
                 Outcome::UnsupportedForRecipient,
-            ) && classes
-                .row
-                .is_some_and(|r| r.tier_one && r.sandbox_built == matches!(os, Platform::Linux))
-                && classes.sc.class == rtk_types::CustodianClass::Sc3
+            ) && classes.row.is_some_and(|r| {
+                r.tier_one && r.sandbox.is_none() == matches!(os, Platform::Windows)
+            }) && classes.sc.class == rtk_types::CustodianClass::Sc3
                 && classes.x.class == rtk_types::EnforcementClass::X1
                 && classes.cc.class == rtk_types::ControllerSeparation::Cc3,
         ));

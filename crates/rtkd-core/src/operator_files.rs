@@ -194,7 +194,12 @@ impl OperatorFile {
 
     /// Replace the file `shown` was read from with its value, once its reader accepts it.
     pub fn write(self, path: &Path, shown: Shown) -> Result<()> {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         self.require_own(path)?;
         let mut value = shown.value;
         text_to_bytes(&mut value)?;
@@ -226,7 +231,12 @@ impl OperatorFile {
 
     /// An installed service takes the administrator's copy of some files at every start. A change
     /// to the service's own copy would be gone then, so it is refused.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     fn require_own(self, path: &Path) -> Result<()> {
         let kind = match self {
             Self::KtTrust => "kt-trust",

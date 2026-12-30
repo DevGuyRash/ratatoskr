@@ -13,7 +13,12 @@
 pub(crate) mod briefing;
 mod file_drop;
 pub mod keeper;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub mod starter;
 
 use crate::api::RunBinding;
@@ -133,12 +138,13 @@ pub enum Host {
     /// Under the daemon's own account, started by it.
     Here,
     /// In the operator's session, started there for the installed service (§17.5).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     Session(Arc<starter::Starter>),
-    /// Nowhere: this is an installed service, and nothing on this system starts them in the
-    /// operator's session (§17.5).
-    #[cfg(any(target_os = "macos", windows))]
-    Nowhere,
 }
 
 /// A run's record: its state, and whether there is a record at all.
@@ -177,15 +183,23 @@ impl Host {
     ) -> Result<Found> {
         match self {
             Self::Here => Found::of(&directory(state_dir, run), Some(endpoint)),
-            #[cfg(any(target_os = "macos", windows))]
-            Self::Nowhere => Found::of(&directory(state_dir, run), Some(endpoint)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Session(starter) => starter.find(run).await,
         }
     }
     /// Wait until something can start agents again.
     async fn connected(&self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         if let Self::Session(starter) = self {
             let _ = starter.connected().wait_for(|connected| *connected).await;
         }
@@ -194,9 +208,12 @@ impl Host {
     async fn discard(&self, state_dir: &Path, run: ActivationId) {
         match self {
             Self::Here => discard(&directory(state_dir, run)),
-            #[cfg(any(target_os = "macos", windows))]
-            Self::Nowhere => discard(&directory(state_dir, run)),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Session(starter) => {
                 if let Err(error) = starter.discard(run).await {
                     tracing::warn!(%error, "an agent run's record was not removed");
@@ -214,7 +231,15 @@ struct Agent {
     config: AgentConfig,
     host: Host,
     /// What its user calls it; `None` is the installation's own agent.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )),
+        allow(dead_code)
+    )]
     name: Option<String>,
 }
 impl Agent {
@@ -225,9 +250,12 @@ impl Agent {
                 let _ = adapters;
                 true
             }
-            #[cfg(any(target_os = "macos", windows))]
-            Host::Nowhere => false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             Host::Session(starter) => {
                 let connected = *starter.connected().borrow();
                 adapters.update(self.runtime.principal(), |view| {
@@ -268,7 +296,12 @@ impl AgentWorker {
             stop: CancellationToken::new(),
             tasks: JoinSet::new(),
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         if let Host::Session(starter) = &host {
             let listening = starter.clone().listen(context.clone(), worker.stop.clone());
             worker.tasks.spawn(listening);
@@ -314,13 +347,7 @@ impl AgentWorker {
                 host: host.clone(),
                 name,
             };
-            #[cfg(any(target_os = "macos", windows))]
-            let nowhere = matches!(host, Host::Nowhere);
-            #[cfg(not(any(target_os = "macos", windows)))]
-            let nowhere = false;
-            let obstacle = if nowhere {
-                Some("the system install starts no agent under its service account".to_owned())
-            } else if !host.is_here() {
+            let obstacle = if !host.is_here() {
                 // This file can be written through the service's API, and by the service.
                 agent.config.command.is_some().then(|| {
                     "on a system install its `command` and `workspace` belong in the operator's own agents.toml, and not in the service's configuration".to_owned()
@@ -410,7 +437,7 @@ async fn confinement<'a>(
     #[cfg(target_os = "linux")]
     {
         let probed = tokio::task::spawn_blocking(|| {
-            crate::sandbox::SandboxLauncher::new(std::env::current_exe()?).probe()
+            crate::sandbox::SandboxLauncher::new(crate::process::program()?).probe()
         })
         .await;
         match probed {
@@ -421,7 +448,23 @@ async fn confinement<'a>(
             _ => Err("sandbox probe".into()),
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    // Where this decides, the daemon starts its agents itself: a user install (§17.5).
+    #[cfg(any(target_os = "freebsd", windows))]
+    return Err("this system confines agents only in a system install".into());
+    #[cfg(target_os = "macos")]
+    {
+        let support = match crate::sandbox::machine::Runtime::installed() {
+            Ok(runtime) => runtime.probe().await,
+            Err(error) => return Err(error.context().unwrap_or("virtual machine").to_owned()),
+        };
+        support.failed_layer.map_or(Ok(()), Err)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    )))]
     Err("agent confinement is not built for this platform".into())
 }
 
@@ -799,7 +842,12 @@ impl Ended {
 /// A run that is ready to start, for its host.
 enum Ready {
     Here(Box<(Activation, std::process::Command)>),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     Session(Arc<starter::Starter>, Box<starter::Order>),
 }
 impl Ready {
@@ -817,7 +865,12 @@ impl Ready {
                         .map_err(|error| format!("its keeper could not start: {error}")),
                 )
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Session(starter, order) => {
                 let run = order.run;
                 Ok(starter
@@ -832,14 +885,24 @@ impl Ready {
 /// A run in progress, wherever it is.
 enum Process {
     Here(Run),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     Session(Arc<starter::Starter>, ActivationId),
 }
 impl Process {
     async fn poll(&mut self) -> Result<Recovered> {
         match self {
             Self::Here(run) => run.poll().map_err(domain),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Session(starter, run) => Ok(starter.find(*run).await?.state),
         }
     }
@@ -848,7 +911,12 @@ impl Process {
     fn class(&self) -> Option<RunClass> {
         match self {
             Self::Here(run) => run.class(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Session(..) => None,
         }
     }
@@ -858,7 +926,12 @@ impl Process {
                 run.stop();
                 Ok(())
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "freebsd",
+                windows
+            ))]
             Self::Session(starter, run) => starter.stop(*run).await,
         }
     }
@@ -897,16 +970,14 @@ async fn prepare(
                 settings(context, agent, token).await?,
                 directory(&agent.state_dir, run),
             ),
-            keeper(&std::env::current_exe()?),
+            keeper(&crate::process::program()?),
         ))),
-        #[cfg(any(target_os = "macos", windows))]
-        Host::Nowhere => {
-            return Err(Error::refused(
-                Outcome::CapabilityAbsent,
-                "starting an agent of a system install on this system",
-            ));
-        }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         Host::Session(starter) => {
             // Once the run counts as started, a session that is gone counts against its wakes.
             starter.pulse().await?;
@@ -1032,6 +1103,8 @@ fn keeper(executable: &Path) -> std::process::Command {
         .envs(crate::process::child_environment())
         .envs(rtk_env::log::child_env())
         .stderr(std::process::Stdio::inherit());
+    #[cfg(any(target_os = "macos", windows))]
+    keeper.envs(crate::sandbox::machine::account_environment());
     keeper
 }
 

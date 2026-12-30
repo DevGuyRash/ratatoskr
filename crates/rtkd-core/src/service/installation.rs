@@ -211,7 +211,7 @@ fn record<T: Serialize + for<'de> Deserialize<'de>>(path: &str) -> Result<T> {
         .map_err(|_| Error::refused(Outcome::SignatureInvalid, "installed signed record"))
 }
 
-fn uid(name: &str) -> Result<u32> {
+pub(super) fn uid(name: &str) -> Result<u32> {
     nix::unistd::User::from_name(name)
         .map_err(|_| Error::absent("installed account lookup"))?
         .map(|user| user.uid.as_raw())
@@ -250,8 +250,8 @@ pub struct Installation {
     build: [u8; 32],
     /// The files whose recorded digest was checked, and what they looked like then.
     checked: Mutex<BTreeMap<PathBuf, Stamp>>,
-    #[cfg(target_os = "macos")]
-    grants: super::macos::Grants,
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    grants: super::plain::Grants,
 }
 impl Installation {
     /// Read the installation this host has, without yet verifying it.
@@ -270,7 +270,7 @@ impl Installation {
             build,
             receipt,
             checked: Mutex::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             grants: Default::default(),
         })
     }
@@ -366,6 +366,38 @@ impl Installation {
         }
         Ok(program)
     }
+    /// Whether `uid` is an account of this installation's services and custodians.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub(crate) fn is_service(&self, uid: u32) -> bool {
+        self.accounts()
+            .is_ok_and(|accounts| accounts.contains(&uid))
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    fn accounts(&self) -> Result<Vec<u32>> {
+        let mut accounts = Vec::new();
+        for service in self.receipt.services()? {
+            accounts.extend([self.service_uid(service)?, self.custodian_uid(service)?]);
+        }
+        Ok(accounts)
+    }
+    /// The account of the sandbox launcher, where this installation has one.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub(crate) fn launcher_uid(&self) -> Result<u32> {
+        if cfg!(target_os = "macos") && !self.receipt.files.contains_key(&super::agent_image()) {
+            return Err(Error::absent(super::NO_AGENT_IMAGE));
+        }
+        Ok(0)
+    }
+    /// Who may order a machine. On FreeBSD nobody but the launcher can make one, so the operator's
+    /// own agents need it too.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    pub(crate) fn launcher_clients(&self) -> Result<Vec<u32>> {
+        let mut accounts = self.accounts()?;
+        if cfg!(target_os = "freebsd") {
+            accounts.push(self.operator);
+        }
+        Ok(accounts)
+    }
     /// SHA-256 of the installed executable.
     pub fn build(&self) -> [u8; 32] {
         self.build
@@ -405,7 +437,7 @@ impl Installation {
             }
             checked.insert(path.clone(), now);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         self.grants.refuse(
             self.receipt
                 .files
@@ -427,8 +459,8 @@ impl Installation {
     pub fn verify_self(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         let own = "/proc/self/exe";
-        #[cfg(target_os = "macos")]
-        let own = std::env::current_exe()?;
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        let own = crate::process::program()?;
         if file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(
                 "this process is not running the installed executable",

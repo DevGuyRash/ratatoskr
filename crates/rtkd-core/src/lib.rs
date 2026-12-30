@@ -82,7 +82,7 @@ pub mod process;
 mod provider;
 #[cfg(any(
     all(any(unix, windows), feature = "notify"),
-    all(target_os = "linux", feature = "egress-proxy")
+    all(any(unix, windows), feature = "egress-proxy")
 ))]
 pub(crate) mod provider_budget;
 #[cfg(any(unix, windows))]
@@ -105,7 +105,7 @@ pub mod second_device;
 pub mod secret_confirmation;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_ends;
-#[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+#[cfg(all(any(unix, windows), feature = "egress-proxy"))]
 pub(crate) mod secret_proxy;
 #[cfg(any(unix, windows))]
 pub(crate) mod secret_reception;

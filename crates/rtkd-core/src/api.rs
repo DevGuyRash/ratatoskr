@@ -1692,7 +1692,12 @@ impl<E: ApiExecutor> LocalApi<E> {
     }
     /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
     /// caller is only by an elevation the operator's agents cannot make.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub async fn bind_installed(
         socket: impl AsRef<FsPath>,
         operator: u32,
@@ -1818,44 +1823,75 @@ impl<E> Drop for LocalApi<E> {
     }
 }
 
-/// Serve the listener inside a confined delegate's sandbox until that delegate ends. Nothing
-/// outside the sandbox can connect to it, and the kernel names the user behind each connection:
-/// this daemon's own, which the sandbox runs as.
+/// Serve what comes from inside a confined delegate's sandbox until that delegate ends. Nothing
+/// outside the sandbox can take part: a machine's streams come from it alone, and behind each
+/// connection to a listener the kernel names the user, this daemon's own, which the sandbox runs
+/// as.
 async fn serve_door<E: ApiExecutor>(door: Door, shared: Arc<Shared<E>>) {
-    let Door {
-        live,
-        listener,
-        namespace_init,
-    } = door;
-    let (Ok(address), Ok(listener)) = (listener.local_addr(), TcpListener::from_std(listener))
-    else {
-        return;
-    };
+    use crate::delegates::DoorConnections;
+    let Door { live, connections } = door;
     let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            biased;
-            () = live.ended.cancelled() => break,
-            () = shared.shutdown.cancelled() => break,
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            accepted = listener.accept(), if tasks.len() < MAX_DOOR_CONNECTIONS => match accepted {
-                Ok((socket, peer)) if door_peer(namespace_init, peer, address) == Some(rtk_ipc::current_user_id()) => {
-                    let mut state = Connection::new(shared.clone(), None);
-                    state.door = Some(live.clone());
-                    tasks.spawn(rtk_env::log::task(rtk_env::log::Step::Listener,connection(socket, state)));
-                }
-                Ok(_) => {}
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-            },
+    let state = || {
+        let mut state = Connection::new(shared.clone(), None);
+        state.door = Some(live.clone());
+        state
+    };
+    let room = async |tasks: &mut JoinSet<()>| {
+        while tasks.len() >= MAX_DOOR_CONNECTIONS {
+            tasks.join_next().await;
         }
+    };
+    let serving = async {
+        match connections {
+            #[cfg(target_os = "linux")]
+            DoorConnections::Listener {
+                listener,
+                namespace_init,
+            } => {
+                let (Ok(address), Ok(listener)) =
+                    (listener.local_addr(), TcpListener::from_std(listener))
+                else {
+                    return;
+                };
+                loop {
+                    room(&mut tasks).await;
+                    match listener.accept().await {
+                        Ok((socket, peer))
+                            if crate::delegates::peer_uid(namespace_init, peer, address)
+                                == Some(rtk_ipc::current_user_id()) =>
+                        {
+                            tasks.spawn(rtk_env::log::task(
+                                rtk_env::log::Step::Listener,
+                                connection(socket, state()),
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    }
+                    while tasks.try_join_next().is_some() {}
+                }
+            }
+            DoorConnections::Machine(mut opened) => {
+                while let Some(stream) = opened.recv().await {
+                    room(&mut tasks).await;
+                    tasks.spawn(rtk_env::log::task(
+                        rtk_env::log::Step::Listener,
+                        connection(stream, state()),
+                    ));
+                    while tasks.try_join_next().is_some() {}
+                }
+                // The machine has ended, and the delegate's end follows.
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        () = live.ended.cancelled() => {}
+        () = shared.shutdown.cancelled() => {}
+        () = serving => {}
     }
     tasks.shutdown().await;
-}
-#[cfg(target_os = "linux")]
-use crate::delegates::peer_uid as door_peer;
-#[cfg(not(target_os = "linux"))]
-fn door_peer(_: u32, _: SocketAddr, _: SocketAddr) -> Option<u32> {
-    None
 }
 
 async fn connection<
@@ -2267,6 +2303,17 @@ pub fn reported(
     reported_with_retry(operation, outcome, proposal, reason, None)
 }
 
+/// The answer that states why `operation` was refused with `error`.
+pub fn refusal(operation: OperationId, error: &Error) -> Result<Value> {
+    reported_with_retry(
+        operation,
+        error.outcome(),
+        error.proposal(),
+        error.reason(),
+        error.retry_after(),
+    )
+}
+
 /// The operation did what was asked, with `result`, and `reason` says what is left to do about it.
 pub(crate) fn done_but<T: serde::Serialize>(
     operation: OperationId,
@@ -2374,13 +2421,7 @@ async fn execute<E: ApiExecutor>(
     let result = tokio::time::timeout(deadline, answer).await;
     let value = match result {
         Ok(Ok(value)) => value,
-        Ok(Err(error)) => reported_with_retry(
-            id,
-            error.outcome(),
-            error.proposal(),
-            error.reason(),
-            error.retry_after(),
-        )?,
+        Ok(Err(error)) => refusal(id, &error)?,
         Err(_) if id == OperationId::Enroll => {
             reported(id, Outcome::TimedOut, None, Some(ENROLL_TIMEOUT))?
         }

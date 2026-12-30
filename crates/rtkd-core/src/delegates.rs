@@ -22,7 +22,6 @@ pub const CREDENTIAL_ENV: &str = "RTK_CREDENTIAL_FILE";
 /// Live delegates of one agent.
 const MAX_LIVE: usize = 32;
 /// How many finished programs keep their exit code and the end of their output.
-#[cfg(target_os = "linux")]
 const MAX_FINISHED: usize = 32;
 /// Requests a delegate can make within one signature window.
 const REPLAY_ENTRIES: usize = 16 * 1024;
@@ -159,12 +158,20 @@ pub(crate) struct Finished {
     pub output: String,
 }
 
-/// The listener inside a D1 delegate's sandbox, for the local API to serve.
+/// What comes from inside a D1 delegate's sandbox, for the local API to serve.
 pub struct Door {
     pub live: Arc<Live>,
-    pub listener: std::net::TcpListener,
-    /// The sandbox's first process, whose network namespace the listener is in.
-    pub namespace_init: u32,
+    pub connections: DoorConnections,
+}
+pub enum DoorConnections {
+    #[cfg(target_os = "linux")]
+    Listener {
+        listener: std::net::TcpListener,
+        /// The sandbox's first process, whose network namespace the listener is in.
+        namespace_init: u32,
+    },
+    /// The streams of a machine that has no other way out.
+    Machine(tokio::sync::mpsc::Receiver<tokio::io::DuplexStream>),
 }
 
 #[derive(Clone)]
@@ -173,8 +180,6 @@ struct Inner {
     tokens: rtk_ipc::TokenRegistry,
     live: Mutex<BTreeMap<rtk_ipc::TokenId, Arc<Live>>>,
     finished: Mutex<Vec<(PrincipalId, Finished)>>,
-    // Delegates start on Linux only.
-    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     doors: tokio::sync::mpsc::Sender<Door>,
     opened: Mutex<Option<tokio::sync::mpsc::Receiver<Door>>>,
     tasks: TaskTracker,
@@ -211,7 +216,6 @@ impl Delegates {
     }
 
     /// Where the daemon keeps what no confined program may reach.
-    #[cfg(target_os = "linux")]
     fn private_directories(&self) -> impl Iterator<Item = &Path> {
         let socket = self.0.socket.get().and_then(|socket| socket.parent());
         self.0
@@ -366,7 +370,7 @@ impl Live {
         !self.ended.is_cancelled() && self.now() < self.delegate.scope.expires
     }
     /// Refuse what an ended delegate asked for while it still could.
-    #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+    #[cfg(any(feature = "notify", all(any(unix, windows), feature = "egress-proxy")))]
     pub(crate) fn require_active(&self) -> Result<()> {
         if self.active() {
             Ok(())
@@ -376,7 +380,7 @@ impl Live {
     }
     /// The thread its uses of secrets are journaled in: the space's `main` one if it is among its
     /// own.
-    #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+    #[cfg(any(feature = "notify", all(any(unix, windows), feature = "egress-proxy")))]
     pub(crate) fn journal_thread(&self, main: rtk_types::ThreadId) -> rtk_types::ThreadId {
         let threads = &self.delegate.scope.threads;
         if threads.contains(&main) {
@@ -482,8 +486,8 @@ impl Delegates {
             None => (None, None),
             Some(program) => match cell::confine(program, &parent).await {
                 Ok(cell) => (Some(cell), None),
-                Err(cell::Unavailable::Isolation(reason)) => (None, Some(reason)),
-                Err(cell::Unavailable::Refused(error)) => return Err(error),
+                Err(Unavailable::Isolation(reason)) => (None, Some(reason)),
+                Err(Unavailable::Refused(error)) => return Err(error),
             },
         };
         // The credential file is this account's. An installed service serves another one (§17.5).
@@ -652,44 +656,147 @@ mod cell;
 #[cfg(target_os = "linux")]
 pub use cell::peer_uid;
 #[cfg(not(target_os = "linux"))]
-mod cell {
-    //! No sandbox is built for this platform, so no delegate on it is D1 (§17.5).
-    use super::*;
-    pub(super) enum Unavailable {
-        Isolation(String),
-        #[allow(dead_code)]
-        Refused(Error),
+#[path = "delegates/machine.rs"]
+mod cell;
+
+/// Why a program was not confined.
+enum Unavailable {
+    /// This machine cannot build the sandbox, so the delegate is D2.
+    Isolation(String),
+    /// The program or its workspace is no good in any class.
+    Refused(Error),
+}
+impl From<Error> for Unavailable {
+    fn from(error: Error) -> Self {
+        Self::Refused(error)
     }
-    pub(super) enum Cell {}
-    impl Cell {
-        pub fn class(&self) -> rtk_types::DelegateClass {
-            match *self {}
+}
+
+const CREDENTIAL_FILE: &str = "rtk-credential.json";
+/// How much of the end of a program's output is kept for the parent.
+const OUTPUT: usize = 64 * 1024;
+/// How long the last of a program's output may take after it ended.
+const LAST_OUTPUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// What a confined program is given before it starts.
+fn bootstrap(
+    programs: &str,
+    home: Option<&str>,
+    credential: &DelegateCredential,
+) -> Result<crate::sandbox::ToolBootstrap> {
+    Ok(crate::sandbox::ToolBootstrap {
+        environment: [
+            ("PATH", programs),
+            ("LANG", "C.UTF-8"),
+            ("HOME", home.unwrap_or("/tmp")),
+            (CREDENTIAL_ENV, &format!("/tmp/{CREDENTIAL_FILE}")),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .into(),
+        files: [(CREDENTIAL_FILE.to_owned(), encode(credential)?.to_string())].into(),
+    })
+}
+
+/// A confined program that runs.
+trait Running: Send + 'static {
+    /// How it ended, once it has.
+    fn ended(&mut self) -> Result<Option<Option<i32>>>;
+    /// End it and everything it started.
+    fn stop(self) -> impl Future<Output = Result<()>> + Send;
+}
+
+impl Delegates {
+    /// What the sandbox keeps away must not come back in through the workspace.
+    fn check_workspace(&self, workspace: &Path) -> Result<()> {
+        for kept in self.private_directories() {
+            let kept = kept.canonicalize()?;
+            if kept.starts_with(workspace) || workspace.starts_with(&kept) {
+                return Err(Error::denied("the workspace holds the daemon's own state"));
+            }
         }
-        pub fn address(&self) -> Result<SocketAddr> {
-            match *self {}
-        }
+        Ok(())
     }
-    pub(super) async fn confine(
-        _program: rtk_api::dto::DelegateProgram,
-        _parent: &DispatchContext,
-    ) -> std::result::Result<Cell, Unavailable> {
-        Err(Unavailable::Isolation(
-            crate::platform::classify(
-                &crate::platform::HostProbe::unsupported(crate::platform::Platform::current()),
-                Default::default(),
-            )
-            .d1_unavailable
-            .map_or_else(String::new, |unavailable| unavailable.reason),
-        ))
+    /// Have the local API serve what comes from inside the delegate's sandbox.
+    fn admit(&self, live: &Arc<Live>, connections: DoorConnections) -> Result<()> {
+        self.0
+            .doors
+            .try_send(Door {
+                live: live.clone(),
+                connections,
+            })
+            .map_err(|_| Error::refused(Outcome::TargetUnavailable, "local API"))
     }
-    impl Delegates {
-        pub(super) async fn start(
-            &self,
-            _live: Arc<Live>,
-            cell: Cell,
-            _credential: DelegateCredential,
-        ) -> Result<()> {
-            match cell {}
-        }
+    /// Stay with a program until it or its delegate has ended, and keep the end of its output.
+    fn attend(
+        &self,
+        live: Arc<Live>,
+        mut gate: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        mut program: impl Running,
+    ) {
+        use tokio::io::AsyncReadExt;
+        let delegates = self.clone();
+        self.0.tasks.spawn(async move {
+            let mut output = Vec::new();
+            let mut buffer = vec![0; 8192];
+            let mut open = true;
+            let mut exit = None;
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            let expiry = expiry(&live);
+            tokio::pin!(expiry);
+            let reason = loop {
+                tokio::select! {
+                    biased;
+                    () = live.ended.cancelled() => break None,
+                    () = &mut expiry => break Some(DelegateEnd::Expired),
+                    read = gate.read(&mut buffer), if open => match read {
+                        Ok(0) | Err(_) => open = false,
+                        Ok(length) => keep_end(&mut output, &buffer[..length]),
+                    },
+                    _ = tick.tick() => match program.ended() {
+                        Ok(None) => {}
+                        Ok(Some(code)) => {
+                            exit = code;
+                            break Some(DelegateEnd::Exited);
+                        }
+                        Err(_) => break Some(DelegateEnd::Exited),
+                    },
+                }
+            };
+            while open
+                && let Ok(Ok(length)) =
+                    tokio::time::timeout(LAST_OUTPUT, gate.read(&mut buffer)).await
+                && length > 0
+                && !live.ended.is_cancelled()
+            {
+                keep_end(&mut output, &buffer[..length]);
+            }
+            {
+                let mut finished = locked(&delegates.0.finished);
+                if finished.len() >= MAX_FINISHED {
+                    finished.remove(0);
+                }
+                finished.push((
+                    live.delegate.principal,
+                    Finished {
+                        exit,
+                        output: String::from_utf8_lossy(&output).into_owned(),
+                    },
+                ));
+            }
+            if let Some(reason) = reason {
+                delegates.record(&live, reason).await;
+            }
+            if program.stop().await.is_err() {
+                tracing::warn!(delegate = %live.delegate.principal, "delegate process did not stop cleanly");
+            }
+            live.gone.cancel();
+        });
+    }
+}
+
+fn keep_end(output: &mut Vec<u8>, more: &[u8]) {
+    output.extend_from_slice(more);
+    if output.len() > OUTPUT {
+        output.drain(..output.len() - OUTPUT);
     }
 }

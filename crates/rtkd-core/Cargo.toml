@@ -103,7 +103,7 @@ serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
 tokio-rustls.workspace = true
 toml = { workspace = true, features = ["display"] }
@@ -124,6 +124,9 @@ windows-permissions.workspace = true
 windows-registry.workspace = true
 windows-service.workspace = true
 windows-sys.workspace = true
+
+[target.'cfg(target_os = "freebsd")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["mount", "sched", "resource", "term"] }
@@ -155,6 +158,10 @@ ssh-key.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["ptrace", "uio"] }
+
+[[test]]
+name = "agent_machine"
+harness = false
 
 [[test]]
 name = "processes"

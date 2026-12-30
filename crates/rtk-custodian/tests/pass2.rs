@@ -775,7 +775,9 @@ async fn a_tier_l_value_longer_than_the_comparison_bound_is_never_compared() {
     let (authorize, _pending) = rtk_custodian::sidecar::authorization_channel();
     let session = rtk_custodian::sidecar::EgressProxy::new(
         custodian.clone(),
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        rtk_custodian::sidecar::ToolConnections::Listener(
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        ),
         contained.handle,
         header.name.clone(),
         cell.key.verifying_key(),
@@ -1329,7 +1331,7 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = EgressProxy::new(
         custodian.clone(),
-        listener,
+        rtk_custodian::sidecar::ToolConnections::Listener(listener),
         p.handle,
         clause.name.clone(),
         cell.key.verifying_key(),
@@ -1496,6 +1498,62 @@ async fn proxy_terminates_tls_and_substitutes_only_at_the_pin_for_a_long_lived_s
     tasks.shutdown().await;
 }
 
+/// A tool in a machine without a network reaches its session over that machine's streams (§17.5), and
+/// the session holds it to the same destinations as one that comes in by a listener.
+#[tokio::test]
+async fn a_machines_streams_reach_only_the_sessions_destination() {
+    use rtk_custodian::sidecar::{EgressProxy, ToolConnections, authorization_channel};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = Fake::start(&ca, |_| Reply::Raw(200, vec![], vec![])).await;
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    let custodian = Custodian::open(config).await.unwrap();
+    let creator = Creator::new(1);
+    let (p, clause) = pass_through_policy(&custodian, &creator, fake.destination(), 5, env.now());
+    import(&custodian, &creator, &p, b"4271", env.now()).await;
+    let cell = Cell::register(&custodian, env.now()).await;
+    let address = "127.0.0.1:41000".parse().unwrap();
+    let (machine, opened) = tokio::sync::mpsc::channel(4);
+    let proxy = EgressProxy::new(
+        custodian.clone(),
+        ToolConnections::Machine { address, opened },
+        p.handle,
+        clause.name.clone(),
+        cell.key.verifying_key(),
+        p.expires,
+        authorization_channel().0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(proxy.info().address, address);
+    let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(proxy.serve(async {
+        let _ = shutdown.await;
+    }));
+    let allowed = fake.origin.trim_start_matches("https://").to_owned();
+    for (destination, expected) in [("example.com:443", b"403"), (allowed.as_str(), b"200")] {
+        let (mut tool, inside) = tokio::io::duplex(8 * 1024);
+        machine.send(inside).await.unwrap();
+        tool.write_all(
+            format!("CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut status = [0; 12];
+        tool.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status[9..], expected, "{destination}");
+    }
+    // A machine that ended makes no more connections, and the session waits for its gate.
+    drop(machine);
+    tokio::task::yield_now().await;
+    assert!(!serving.is_finished());
+    stop.send(()).unwrap();
+    serving.await.unwrap().unwrap();
+    assert!(fake.seen().is_empty());
+}
+
 /// Open a pass-through proxy session as the gate would, without a request channel.
 async fn output_session(
     custodian: &Custodian,
@@ -1507,7 +1565,7 @@ async fn output_session(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     rtk_custodian::sidecar::EgressProxy::new(
         custodian.clone(),
-        listener,
+        rtk_custodian::sidecar::ToolConnections::Listener(listener),
         handle,
         use_name.into(),
         cell_key,
@@ -1549,7 +1607,7 @@ impl LiveSession {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = EgressProxy::new(
             custodian.clone(),
-            listener,
+            rtk_custodian::sidecar::ToolConnections::Listener(listener),
             p.handle,
             clause.name.clone(),
             cell.key.verifying_key(),

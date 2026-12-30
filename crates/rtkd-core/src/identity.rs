@@ -118,6 +118,7 @@ async fn maintain_endpoint(
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -180,6 +181,7 @@ async fn maintain_endpoint(
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -208,7 +210,12 @@ async fn maintain_endpoint(
     {
         tracing::warn!(target: "rtk_service", %error, "the organization did not declare this device");
     }
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if custodian_published
         && let Some(peer) = runtime.installed_custodian()
         && peer.checks_keys()

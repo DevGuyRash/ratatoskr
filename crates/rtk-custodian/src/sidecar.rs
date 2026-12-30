@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 mod server;
 pub use server::{
-    EgressProxy, OutputCollector, PendingUse, ProxyInfo, ProxyPermit, TYPED_USE_PATH, ToolOutput,
-    authorization_channel,
+    EgressProxy, OutputCollector, PendingUse, ProxyInfo, ProxyPermit, TYPED_USE_PATH,
+    ToolConnections, ToolOutput, authorization_channel,
 };
 
 pub const MAX_HTTP_BYTES: usize = 512 * 1024;
