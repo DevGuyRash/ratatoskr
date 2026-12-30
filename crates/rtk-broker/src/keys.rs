@@ -3,9 +3,10 @@
 //! One 32-byte seed, kept in `broker.seed` (mode `0600`, refused when group or others can read
 //! it), derives the node's keys by HKDF-SHA-256 under a distinct label: the broker-class
 //! signing key (delivery annotations, `accepted-by-broker` receipts, session challenges, the
-//! operator statement), the franking MAC key (§9.4), key-transparency VRF and checkpoint keys,
-//! and private member-feed anchors (§8.5). The seed is created from the operating system's
-//! generator the first time the broker starts. Derived keys live only in zeroizing containers
+//! operator statement) and the franking MAC key (§9.4). The seed is created from the operating
+//! system's generator the first time the broker starts. A cluster uses a separately provisioned
+//! `cluster.seed` for key transparency, the private member-feed anchors (§8.5) and enrollment.
+//! A standalone node derives these from its own seed. Derived keys live only in zeroizing containers
 //! with no `Debug` or serialization.
 //!
 //! A signing key is derived by seeding [`SeededRng`] with its HKDF output and generating the key

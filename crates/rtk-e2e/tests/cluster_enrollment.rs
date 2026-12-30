@@ -25,6 +25,7 @@ on_both! {
     removal_at_a_closes_b => remove;
     replaced_key_at_a_stops_working_at_b => rotate;
     expulsion_at_a_reaches_live_and_returning_nodes => expel;
+    an_unverifiable_journal_is_not_an_empty_log => wrong_key;
 }
 
 struct Node {
@@ -400,5 +401,35 @@ async fn expel(env: Env) {
     operator.close().await;
     for node in [a, b, c] {
         node.process.stop().await;
+    }
+}
+
+async fn wrong_key(env: Env) {
+    let [a, b, c] = cluster(&env, None).await;
+    // C has not served a client or a checkpoint. It must discover A's
+    // publication even if it returns with a different log key.
+    c.process.stop().await;
+    private_file(
+        &c.dir.join("cluster.seed"),
+        &[random16(), random16()].concat(),
+    );
+    let cold = Process::spawn(&c.dir.join("broker.toml"), None, false).await;
+    let reply = Https::new(cold.addr, &env.ca)
+        .request("GET", "/v1/kt/checkpoint", vec![], &[])
+        .await;
+    assert_eq!(reply.status, 503);
+    let id = env.org.identity();
+    assert_eq!(
+        Client::establish(cold.addr, &env.ca, &id, Binding::Exporter)
+            .await
+            .err(),
+        Some(Outcome::JournalUnavailable)
+    );
+    Client::connect(b.process.addr, &env.ca, &id)
+        .await
+        .close()
+        .await;
+    for process in [a.process, b.process, cold] {
+        process.stop().await;
     }
 }
