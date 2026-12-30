@@ -224,8 +224,33 @@ async fn swarm_reservation_arrives_with_the_request_and_exhausts_the_space_slice
     let w = world::broker_world(PrincipalKind::Agent, rtk_types::KeyCustody::PrincipalHeld).await;
     let space = world::bare_space_of(&w, rtk_policy::SpaceTemplate::Swarm).await;
     let (peer, client) = world::second_member(&w, space, 8191).await;
+    let (other, other_client) = world::second_member(&w, space, 8192).await;
     let sender = &w.alice.endpoint;
-    for endpoint in [sender, &peer.endpoint] {
+    sender.acknowledge_membership(space, None).await.unwrap();
+    let role = sender
+        .write_role(
+            space,
+            rtk_sdk::RoleWrite {
+                role: "workers".into(),
+                expected: rtk_types::Generation(0),
+                holders: [peer.principal, other.principal].into(),
+                rights: Default::default(),
+                constraints: Default::default(),
+                parents: Vec::new(),
+                expires: None,
+                reason: "share work".into(),
+                stop: Default::default(),
+            },
+            rtk_sdk::RoleMutation::Create,
+        )
+        .await
+        .unwrap();
+    let ready = w.client.wait_accepted(role, WAIT).await.unwrap();
+    for endpoint in [&peer.endpoint, &other.endpoint] {
+        common::eventually(endpoint, || async {
+            endpoint.space_info(space).await.unwrap().cursor >= ready
+        })
+        .await;
         endpoint.acknowledge_membership(space, None).await.unwrap();
     }
     common::permit_spend(&w.alice, &w.client, space).await;
@@ -245,60 +270,81 @@ async fn swarm_reservation_arrives_with_the_request_and_exhausts_the_space_slice
         .allocate_space_budget(&w.client, parent, child, space, 10, 1)
         .await
         .unwrap();
-    for endpoint in [sender, &peer.endpoint] {
+    for endpoint in [sender, &peer.endpoint, &other.endpoint] {
         common::eventually(endpoint, || async {
             endpoint.space_budget(space, child).await.unwrap().is_some()
         })
         .await;
     }
     let thread = sender.space_info(space).await.unwrap().main_thread;
-    let submit = async |amount| {
+    let submit = async |amount, role: bool| {
         let capability = sender
             .request_capability(space, "send".into(), DurationMs::from_mins(10))
             .await
             .unwrap();
+        let mut spec = rtk_sdk::RequestSpec {
+            space,
+            thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: sender.now().saturating_add(DurationMs::from_mins(10)),
+            parent: None,
+            audience: rtk_proto::Audience::Principals([peer.principal].into_iter().collect()),
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        };
+        let budget = Some(rtk_proto::BudgetClaim {
+            ledger: "38".repeat(16),
+            amount,
+        });
+        if !role {
+            return sender.request_with_budget(spec, budget).await.unwrap();
+        }
+        spec.audience = rtk_proto::Audience::ThreadSubscribers;
+        spec.wake = WakeLevel::Normal;
         sender
-            .request_with_budget(
-                rtk_sdk::RequestSpec {
-                    space,
-                    thread,
-                    op: "send".into(),
-                    args: Vec::new(),
-                    capability,
-                    deadline: sender.now().saturating_add(DurationMs::from_mins(10)),
-                    parent: None,
-                    audience: rtk_proto::Audience::Principals(
-                        [peer.principal].into_iter().collect(),
-                    ),
-                    wake: WakeLevel::None,
-                    wake_targets: Default::default(),
+            .request_addressed_idempotent(
+                spec,
+                None,
+                rtk_types::RequestId::from_bytes([57; 16]),
+                [58; 32],
+                rtk_sdk::RequestTerms {
+                    budget,
+                    role: Some(rtk_api::dto::RoleAddress {
+                        name: "workers".into(),
+                        multicast: false,
+                    }),
+                    ..Default::default()
                 },
-                Some(rtk_proto::BudgetClaim {
-                    ledger: "38".repeat(16),
-                    amount,
-                }),
             )
             .await
             .unwrap()
     };
-    let (outbox, request) = submit(7).await;
+    let (outbox, request) = submit(7, true).await;
     let seq = w.client.wait_accepted(outbox, WAIT).await.unwrap();
     let reference = sender.sent_ref(outbox).await.unwrap();
-    common::eventually(&peer.endpoint, || async {
-        peer.endpoint.space_info(space).await.unwrap().cursor >= seq
-    })
-    .await;
-    peer.endpoint
-        .authorize_tool(reference, "send".into(), Vec::new())
-        .await
-        .unwrap();
-    let (_, proof) = peer
-        .endpoint
-        .request_diagnostic_policy(space, request)
-        .await
-        .unwrap();
-    assert_eq!(proof.unwrap().maximum, 7);
-    let (over, _) = submit(4).await;
+    let mut woken = 0;
+    for worker in [&peer.endpoint, &other.endpoint] {
+        common::eventually(worker, || async {
+            worker.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        worker
+            .authorize_tool(reference, "send".into(), Vec::new())
+            .await
+            .unwrap();
+        let (_, proof) = worker
+            .request_diagnostic_policy(space, request)
+            .await
+            .unwrap();
+        assert_eq!(proof.unwrap().maximum, 7);
+        if worker.message_trace(reference).await.unwrap().granted == WakeLevel::Normal {
+            woken += 1;
+        }
+    }
+    assert_eq!(woken, 1);
+    let (over, _) = submit(4, false).await;
     assert_eq!(
         w.client
             .wait_accepted(over, WAIT)
@@ -352,8 +398,9 @@ async fn swarm_reservation_arrives_with_the_request_and_exhausts_the_space_slice
         )
     })
     .await;
-    let (remaining, _) = submit(3).await;
+    let (remaining, _) = submit(3, false).await;
     w.client.wait_accepted(remaining, WAIT).await.unwrap();
+    other_client.close().await;
     client.close().await;
     world::shutdown(w).await;
 }
