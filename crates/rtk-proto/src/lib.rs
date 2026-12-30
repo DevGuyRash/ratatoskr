@@ -179,10 +179,10 @@ pub use custodian::{
     SecretAuthority, SecretReceipt, UseEffect, UseRequest, UseResult, secret_handle_id,
 };
 pub use effect::{
-    ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,
-    DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey, GapResolution,
-    OutcomeRecord, OutcomeStatus, RecipientClass, ReconciliationCeremony, ReconciliationCommit,
-    ReconciliationRecord, Resolution,
+    ApprovalConsumption, ArgsCommitment, AttemptCommit, AttemptEvent, AttemptRecord,
+    DisclosedObject, DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey,
+    GapResolution, OutcomeRecord, OutcomeStatus, RecipientClass, ReconciliationCeremony,
+    ReconciliationCommit, ReconciliationRecord, Resolution,
 };
 pub use error::ProtoError;
 pub use frame::{

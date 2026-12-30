@@ -663,6 +663,22 @@ impl TryFrom<RawAttemptEvent> for AttemptEvent {
     }
 }
 
+/// Proof of a durable attempt append (§7.11, §10.3). The event digest covers
+/// the signed attempt, any disclosure intent and every consumed approval.
+/// Deduplication does not change the committed fact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptCommit {
+    pub space: SpaceId,
+    pub position: u64,
+    pub event: crate::DedupKey,
+}
+
+impl Statement for AttemptCommit {
+    fn statement_class(&self) -> StatementClass {
+        StatementClass::new("ratatoskr.attempt.commit", rtk_crypto::KeyClass::Broker)
+    }
+}
+
 /// The broker attests that this exact signed reconciliation passed its journal fence.
 /// A sealed notification alone cannot establish that a role acted before a gap or decision.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

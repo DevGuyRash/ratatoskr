@@ -6952,7 +6952,23 @@ where
         } else {
             None
         };
+        let commit = if matches!(&event, EvidenceEvent::Attempt(_)) {
+            Some(
+                Signed::sign(
+                    rtk_proto::AttemptCommit {
+                        space: self.space,
+                        position,
+                        event: event.dedup_key()?,
+                    },
+                    shared.keys.signing(),
+                )?
+                .signature,
+            )
+        } else {
+            None
+        };
         Ok(AttemptAck {
+            commit,
             reconciliation,
             attempt_id,
             position,

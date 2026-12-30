@@ -2662,6 +2662,7 @@ where
             Ok(AppendOutcome::Committed(head)) => Frame::wrap(
                 corr,
                 &AttemptAck {
+                    commit: None,
                     reconciliation,
                     attempt_id,
                     position: head.position,
@@ -2672,6 +2673,7 @@ where
             Ok(AppendOutcome::Deduplicated(entry)) => Frame::wrap(
                 corr,
                 &AttemptAck {
+                    commit: None,
                     reconciliation,
                     attempt_id,
                     position: entry.position(),
