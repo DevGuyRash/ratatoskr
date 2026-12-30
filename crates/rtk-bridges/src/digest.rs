@@ -21,6 +21,8 @@ pub struct Activity {
 struct Pending {
     since: Option<Timestamp>,
     requests_since: Option<Timestamp>,
+    /// First attempt for this interval, even when a refusal retires the flight.
+    requests_started: Option<Timestamp>,
     items: Vec<Item>,
 }
 #[derive(Serialize, Deserialize)]
@@ -228,7 +230,10 @@ impl Registration {
             ids: items.into_iter().map(|a| a.activity.message).collect(),
         }))
     }
-    pub async fn acknowledge_digest(&self, batch: Batch, _now: Timestamp) -> Result<()> {
+    pub async fn acknowledge_digest(&self, batch: Batch, now: Timestamp) -> Result<()> {
+        if batch.open_requests {
+            return self.close_request_interval(now).await;
+        }
         let k = key("digest", &self.config.id)?;
         self.store
             .transaction(move |tx| {
@@ -243,30 +248,32 @@ impl Registration {
 impl Registration {
     /// Requests are a snapshot at each interval, independent of message arrivals.
     /// A nonempty interval advances atomically with the acknowledgement of its flight.
-    pub(crate) async fn requests_due(&self, now: Timestamp) -> Result<bool> {
+    pub(crate) async fn requests_due(&self, now: Timestamp) -> Result<Option<Timestamp>> {
         let Some(interval) = self.config.mode.summary_interval() else {
-            return Ok(false);
+            return Ok(None);
         };
         let k = key("digest", &self.config.id)?;
         self.store
             .transaction(move |tx| {
                 let mut pending: Pending = get(tx, &k)?.unwrap_or_default();
                 if let Some(since) = pending.requests_since {
-                    return Ok(now >= since.saturating_add(interval));
+                    return Ok((now >= since.saturating_add(interval))
+                        .then_some(pending.requests_started.unwrap_or(now)));
                 }
                 pending.requests_since = Some(now);
                 put(tx, &k, &pending)?;
-                Ok(false)
+                Ok(None)
             })
             .await
     }
 
-    pub(crate) async fn no_open_requests(&self, now: Timestamp) -> Result<()> {
+    pub(crate) async fn close_request_interval(&self, now: Timestamp) -> Result<()> {
         let k = key("digest", &self.config.id)?;
         self.store
             .transaction(move |tx| {
                 let mut pending: Pending = get(tx, &k)?.unwrap_or_default();
                 pending.requests_since = Some(now);
+                pending.requests_started = None;
                 put(tx, &k, &pending)
             })
             .await
@@ -308,6 +315,9 @@ impl Registration {
                     return Err(Outcome::CasConflict.into());
                 }
                 let mut pending: Pending = get(tx, &digest)?.unwrap_or_default();
+                if flight.open_requests {
+                    pending.requests_started.get_or_insert(flight.started);
+                }
                 for item in &mut pending.items {
                     if flight.ids.contains(&item.activity.message) {
                         item.started.get_or_insert(flight.started);
@@ -337,6 +347,7 @@ impl Registration {
                     let mut p: Pending = get(tx, &digest_key)?.unwrap_or_default();
                     if flight.open_requests {
                         p.requests_since = Some(now);
+                        p.requests_started = None;
                     } else {
                         p.items
                             .retain(|a| !flight.ids.contains(&a.activity.message));

@@ -947,6 +947,39 @@ async fn every_message_preserves_each_locator_when_several_messages_are_waiting(
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_open_request_summary_expires_without_recording_delivery() {
+    let _serial = SERIAL.lock().await;
+    let mut s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            choice: DigestChoice::Summary,
+            cadence: Cadence::Hourly,
+        },
+        false,
+    )
+    .await;
+    s.fake = HttpsFake::with(&s.transport_ca, Arc::new(|_, _| (403, Vec::new()))).await;
+    peer_request(&s).await;
+    let time = rtk_env::ManualClock::new(s.world.pki.now());
+    let sender = s.sender(Arc::new(time.clone()));
+    let pass = || sender.pass(&s.registration, &s.aliases);
+    assert!(!pass().await.unwrap().delivered);
+    time.advance(DurationMs::from_hours(1));
+    assert_eq!(
+        pass().await.unwrap().deferred,
+        Some(rtk_types::Outcome::Failed)
+    );
+    time.advance(DurationMs::from_hours(24));
+    assert_eq!(
+        pass().await.unwrap().deferred,
+        Some(rtk_types::Outcome::TimedOut)
+    );
+    assert!(!pass().await.unwrap().delivered);
+    assert_eq!(s.fake.count(), 1);
+    assert!(s.registration.delivered_notices().await.unwrap().is_empty());
+}
+
 async fn peer_request(s: &Scenario) -> rtk_types::RequestId {
     let peer = &s.alice.endpoint;
     let lifetime = DurationMs::from_hours(3);

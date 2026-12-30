@@ -421,9 +421,9 @@ impl<T: PlatformTransport> Sender<T> {
         aliases: &LocalAliases,
         now: Timestamp,
     ) -> Result<Option<Batch>> {
-        if !registration.requests_due(now).await? {
+        let Some(started) = registration.requests_due(now).await? else {
             return Ok(None);
-        }
+        };
         let config = registration.config();
         let Mode::Notify { opt_ins, .. } = config.mode else {
             return Err(Outcome::PolicyDenied.into());
@@ -434,7 +434,7 @@ impl<T: PlatformTransport> Sender<T> {
             .await
             .map_err(mapped)?;
         let Some(&source) = ids.last() else {
-            registration.no_open_requests(now).await?;
+            registration.close_request_interval(now).await?;
             return Ok(None);
         };
         let locator = self
@@ -455,7 +455,7 @@ impl<T: PlatformTransport> Sender<T> {
             notice,
             source,
             ids,
-            started: now,
+            started,
             open_requests: true,
         }))
     }
