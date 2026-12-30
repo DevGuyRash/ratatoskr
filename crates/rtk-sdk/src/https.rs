@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 use crate::{Endpoint, Result, SdkError, WssConnector, client::SessionBatch};
 
 struct Auth {
+    pool: Arc<rtk_crypto::ComputePool>,
     key: SigningKey,
     session: SessionId,
     issued_at: Timestamp,
@@ -35,7 +36,7 @@ struct Auth {
 }
 
 impl Auth {
-    fn request(
+    async fn request(
         &self,
         base: &str,
         method: Method,
@@ -44,16 +45,26 @@ impl Auth {
     ) -> Result<HttpRequest> {
         // The key and counter are fresh for each challenge, shared with cleanup across reconnects.
         let nonce = self.nonce.fetch_add(1, Ordering::Relaxed);
-        let proof = HttpRequestProof {
-            session: self.session,
-            method: method.to_string(),
-            path: path.into(),
-            body_hash: rtk_crypto::sha256(&body),
-            timestamp: self.clock.now(),
-            nonce: u128::from(nonce).to_be_bytes(),
-        };
-        let signed = Signed::sign(proof, &self.key)?;
-        let value = BASE64URL_NOPAD.encode(&rtk_codec::to_vec(&signed)?);
+        let key = self.key.clone();
+        let session = self.session;
+        let timestamp = self.clock.now();
+        let path_text = path.to_owned();
+        let method_text = method.to_string();
+        let (body, value) = self
+            .pool
+            .submit(move || -> Result<_> {
+                let proof = HttpRequestProof {
+                    session,
+                    method: method_text,
+                    path: path_text,
+                    body_hash: rtk_crypto::sha256(&body),
+                    timestamp,
+                    nonce: u128::from(nonce).to_be_bytes(),
+                };
+                let signed = Signed::sign(proof, &key)?;
+                Ok((body, BASE64URL_NOPAD.encode(&rtk_codec::to_vec(&signed)?)))
+            })?
+            .await??;
         let mut request = HttpRequest::new(
             method,
             Destination::parse(&format!("{base}{path}"))?,
@@ -84,6 +95,7 @@ pub(crate) async fn prove(
     frame: Frame,
 ) -> Result<(), TransportError> {
     let auth = Arc::new(Auth {
+        pool: endpoint.pool.clone(),
         key: key.clone(),
         session: challenge.session,
         issued_at: challenge.issued_at,
@@ -135,12 +147,14 @@ impl Previous {
             return Ok(());
         };
         let close = Frame::wrap(0, &SessionClose { reason: None })?;
-        let request = auth.request(
-            &self.base,
-            Method::POST,
-            "/v1/frames",
-            rtk_codec::to_vec(std::slice::from_ref(&close))?,
-        )?;
+        let request = auth
+            .request(
+                &self.base,
+                Method::POST,
+                "/v1/frames",
+                rtk_codec::to_vec(std::slice::from_ref(&close))?,
+            )
+            .await?;
         let response = network
             .send(request, limits, SendProgress::default())
             .await?;
@@ -245,21 +259,27 @@ impl Fallback {
             self.previous.auth()
         };
         let response = if SessionBatch::is(&frame) {
-            let signed = SessionBatch::open(&frame)?;
             let auth = auth.ok_or(TransportError::Closed)?;
             // A decorating transport may forward a batch, but cannot change it or
             // replay it under a new HTTP proof.
-            let batch = signed.verify(&auth.key.verifying_key())?;
-            if batch.session != auth.session || batch.batch <= self.last_batch {
-                return Err(TransportError::Closed.into());
-            }
-            self.last_batch = batch.batch;
-            let request = auth.request(
-                base,
-                Method::POST,
-                "/v1/frames?live=1",
-                rtk_codec::to_vec(&batch.frames)?,
-            )?;
+            let key = auth.key.verifying_key();
+            let session = auth.session;
+            let last = self.last_batch;
+            let (number, body) = auth
+                .pool
+                .submit(move || -> Result<_> {
+                    let signed = SessionBatch::open(&frame)?;
+                    let batch = signed.verify(&key)?;
+                    if batch.session != session || batch.batch <= last {
+                        return Err(TransportError::Closed.into());
+                    }
+                    Ok((batch.batch, rtk_codec::to_vec(&batch.frames)?))
+                })?
+                .await??;
+            self.last_batch = number;
+            let request = auth
+                .request(base, Method::POST, "/v1/frames?live=1", body)
+                .await?;
             let reply = self
                 .network
                 .send(request, self.limits, SendProgress::default())
@@ -341,7 +361,9 @@ impl Live {
             let wait = (limits.absolute.as_millis() / 2).max(1);
             let path = format!("/v1/poll?wait_ms={wait}");
             loop {
-                let request = auth.request(&previous.base, Method::GET, &path, vec![])?;
+                let request = auth
+                    .request(&previous.base, Method::GET, &path, vec![])
+                    .await?;
                 let response = match network.send(request, limits, SendProgress::default()).await {
                     Ok(response) if response.status == StatusCode::OK => response,
                     Ok(response)
@@ -362,7 +384,9 @@ impl Live {
                 }
             }
             // A proxy may refuse long polls while accepting streaming GETs.
-            let request = auth.request(&previous.base, Method::GET, "/v1/events", vec![])?;
+            let request = auth
+                .request(&previous.base, Method::GET, "/v1/events", vec![])
+                .await?;
             let limits = limits.event_stream();
             let connection = network
                 .connect_https(request.destination.clone(), limits, SendProgress::default())

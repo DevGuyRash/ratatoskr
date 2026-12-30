@@ -146,7 +146,11 @@ impl BrokerConfig {
                 "client certificates end at the reverse proxy: set proxy_ca or client_ca".into(),
             ));
         }
-        if let StoreConfig::Sqlite { path, spaces } = &self.store {
+        {
+            let (path, spaces) = match &self.store {
+                StoreConfig::Sqlite { path, spaces } => (Some(path), spaces),
+                StoreConfig::Postgres { spaces, .. } => (None, spaces),
+            };
             let mut seen = std::collections::BTreeSet::new();
             for entry in spaces {
                 if !seen.insert(entry.space) {
@@ -155,7 +159,10 @@ impl BrokerConfig {
                         entry.space
                     )));
                 }
-                if entry.database.as_ref() == Some(path) {
+                if path.is_none() && entry.database.is_some() {
+                    return Err(BrokerError::Config("database files require SQLite".into()));
+                }
+                if path.is_some() && entry.database.as_ref() == path {
                     return Err(BrokerError::Config(format!(
                         "{} already uses the shared database; name a database of its own",
                         entry.space
@@ -293,6 +300,9 @@ pub enum StoreConfig {
         conninfo: String,
         /// The CA certificate (PEM) the server's certificate must chain to.
         ca: PathBuf,
+        /// Relative shares of sequenced writer admission (§15.2).
+        #[serde(default)]
+        spaces: Vec<SpaceStore>,
     },
 }
 

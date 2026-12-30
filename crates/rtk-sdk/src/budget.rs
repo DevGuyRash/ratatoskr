@@ -128,7 +128,7 @@ pub(crate) fn spend(
     operation.space = Some(record.space);
     operation.thread = thread;
     operation.budget = Some(ledger.to_owned());
-    let decision = crate::authority::decide(
+    let decision = crate::authority::DecisionFacts::read(
         ctx,
         record,
         principal,
@@ -136,7 +136,8 @@ pub(crate) fn spend(
         rtk_policy::Boundary::BudgetReservation,
         device,
         lineage,
-    )?;
+    )?
+    .evaluate(&ctx.inner.registry, record, principal, &operation);
     if !decision.allowed {
         return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
     }

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod pooled;
+mod writers;
 
 use deadpool_postgres::Pool;
 use pooled::Pooled;
@@ -150,6 +151,7 @@ impl Topology {
 /// PostgreSQL primary backend. The pool also serves concurrent cursor readers.
 #[derive(Clone)]
 pub struct PostgresPrimaryStore {
+    writers: std::sync::Arc<writers::Writers>,
     pool: Pool,
     durability: Durability,
     cluster_id: String,
@@ -167,11 +169,20 @@ impl PostgresPrimaryStore {
     /// Uses a pool assembled with the deployment's TLS connector by rtk-broker/rtk-net.
     /// Startup observes server version, synchronous settings and cluster identity.
     pub async fn from_pool(pool: Pool) -> StoreResult<Self> {
+        Self::with_weights(pool, Default::default()).await
+    }
+
+    /// Weight each space's share of sequenced writes when the pool is busy (§15.2).
+    pub async fn with_weights(
+        pool: Pool,
+        weights: std::collections::BTreeMap<SpaceId, std::num::NonZeroU16>,
+    ) -> StoreResult<Self> {
         let client = checked_client(&pool).await?;
         topology(&client).await?; // Reject unsupported versions before migration.
         let cluster_id = cluster_id(&client).await?;
         let durability = Self::migrate(client).await?;
         Ok(Self {
+            writers: writers::Writers::new(pool.status().max_size, weights),
             pool,
             durability,
             cluster_id,
@@ -497,6 +508,7 @@ impl PrimaryStore for PostgresPrimaryStore {
     }
 
     async fn sequenced(&self, space: SpaceId, lease: SequencerLease) -> StoreResult<Self::Txn> {
+        let turn = self.writers.enter(space).await?;
         let client = TransactionClient::begin(self.client().await?).await?;
         let row = client.query_opt("SELECT generation, holder_id, next_seq FROM sequencer WHERE space_id=$1 FOR UPDATE", &[&space.as_bytes().as_slice()]).await.map_err(pg_error)?;
         let Some(row) = row else {
@@ -510,6 +522,7 @@ impl PrimaryStore for PostgresPrimaryStore {
         }
         check_restore(&client, false).await?;
         Ok(PgSequencedTxn {
+            _turn: turn,
             require_e1: false,
             client: Some(client),
             space,
@@ -526,6 +539,7 @@ pub struct PgSequencedTxn {
     space: SpaceId,
     lease: SequencerLease,
     items: Vec<SequencedItem>,
+    _turn: writers::Turn,
 }
 impl SequencedTxn for PgSequencedTxn {
     async fn journal_values(

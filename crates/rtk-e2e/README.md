@@ -121,6 +121,8 @@ Use `cargo test --locked --release -p rtk-e2e --test scenarios workloads::w5_lat
 
 The S3 fixture exercises the independent journal protocol on a loopback, memory-backed service. Its declarations describe the fixture. No measurements here establish the cost of a durable external quorum. The two local journal files or databases share the primary's failure domain. Neither configuration qualifies W5 for release.
 
+For separate W8 processing costs, run `cargo test --release -p rtk-custodian --features adapter-reference --lib w8_response_costs -- --nocapture`. Expect six JSON records covering contained body scrubbing and bound JSON decoding plus projection at 256, 4096 and 16384 bytes. Publish the p50 and p99 nanoseconds with the workload results. These isolated measurements exclude headers, transport, authorization and journaling. Debug runs take only three samples per case and are smoke tests.
+
 ### W4 and W6 coverage
 
 No W1–W8 result qualifies on the reference configuration. There are no measured W4 activation times, W6 acceptance percentiles or ping journal timings for these drivers. The local W5 samples below belong to the named older revision. The old in-memory W2 run and any timings from the former dispatcher fixture cannot establish durable capacity.

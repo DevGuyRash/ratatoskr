@@ -210,6 +210,7 @@ pub(crate) struct Restores {
     /// Only a user install accepts a restore through the operator’s ingest socket.
     replaceable: bool,
     restart: CancellationToken,
+    sessions: TaskTracker,
 }
 impl Restores {
     /// Hold `backup` for a restore, in place of any staged before.
@@ -290,8 +291,11 @@ impl Restores {
         }
         // The answer goes out before the custodian restarts and adopts the restored identity.
         let restart = self.restart.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        self.sessions.spawn(async move {
+            tokio::select! {
+                () = restart.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
             restart.cancel();
         });
         IngestAnswer::Restored {
@@ -1905,6 +1909,7 @@ async fn open_role(
         keys,
         replaceable,
         restart,
+        sessions: TaskTracker::new(),
     };
     Ok(Opened {
         info: describe(&custodian)?,
@@ -1944,24 +1949,29 @@ struct Calls {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     installed: Option<administration::Administered>,
     cancellation: CancellationToken,
-    sessions: TaskTracker,
-    failed: mpsc::UnboundedSender<Error>,
+    failed: Option<mpsc::Sender<Error>>,
 }
 impl Calls {
     /// Own a creator's or proxy's session until it ends, and report one that failed.
     fn session(&self, session: impl Future<Output = Result<()>> + Send + 'static) {
         let failed = self.failed.clone();
         let context = rtk_env::log::Context::current().sealed();
-        self.sessions.spawn(context.scope(async move {
+        self.restores.sessions.spawn(context.scope(async move {
             if let Err(error) = session.await {
-                let _ = failed.send(error);
+                if let Some(failed) = failed {
+                    // The personal role exits on the first failure. Never block its shutdown
+                    // waiting for a second receive once it has begun joining these sessions.
+                    let _ = failed.try_send(error);
+                } else {
+                    tracing::warn!(target: "rtk_service", %error, "a custodian session failed");
+                }
             }
         }));
     }
     async fn stop(&self) {
         self.cancellation.cancel();
-        self.sessions.close();
-        self.sessions.wait().await;
+        self.restores.sessions.close();
+        self.restores.sessions.wait().await;
     }
 
     fn info(&self) -> Arc<CustodianInfo> {
@@ -2230,7 +2240,7 @@ impl Calls {
         command: Result<Command>,
         seed: Zeroizing<[u8; 32]>,
     ) -> Result<Answer> {
-        let room = self.sessions.len() < MAX_CREATORS;
+        let room = self.restores.sessions.len() < MAX_CREATORS;
         Ok(match command {
             #[cfg(all(target_os = "linux", feature = "notify"))]
             Ok(Command::Veiled(call)) => {
@@ -2511,7 +2521,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
             .pin_feed(rtk_sdk::local_broker::key(&state.join("broker")).map_err(domain)?)
             .map_err(domain)?,
     }
-    let (failed, mut failures) = mpsc::unbounded_channel();
+    let (failed, mut failures) = mpsc::channel(1);
     let calls = Calls {
         custodian: custodian.clone(),
         info: std::sync::RwLock::new(Arc::new(info)),
@@ -2525,8 +2535,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         installed: None,
         cancellation: context.cancellation.clone(),
-        sessions: TaskTracker::new(),
-        failed,
+        failed: Some(failed),
     };
     context.ready_with(Some(custodian.clone()))?;
     let result = {

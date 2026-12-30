@@ -763,3 +763,36 @@ async fn a_quiet_subscriber_gets_the_durable_burn_notice_without_another_request
         broker.stop().await;
     }
 }
+
+/// §15.1. A slow audience calculation does not reserve a sequence or hold
+/// the space writer. Both authors still get the order committed to the log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recipient_preparation_leaves_the_same_space_writable() {
+    let _exclusive = ONE_AT_A_TIME.lock().await;
+    let env = Env::new(Backend::Sqlite).await.unwrap();
+    let broker = env.start(Start::default()).await;
+    let mut first = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let mut second = Client::connect(broker.addr, &env.ca, &env.org.identity()).await;
+    let (space, head) = space_with(&mut first, &mut [&mut second]).await;
+    let (entered, waiting) = tokio::sync::oneshot::channel();
+    let (resume, released) = tokio::sync::oneshot::channel();
+    failpoints::pause_once("broker.prepare_recipients", async move {
+        let _ = entered.send(());
+        let _ = released.await;
+    });
+    let slow = send_text(&mut first, space, 1, b"slow");
+    let fast = async {
+        waiting.await.unwrap();
+        let accepted = send_text(&mut second, space, 1, b"fast").await;
+        resume.send(()).unwrap();
+        accepted
+    };
+    let (later, earlier) = tokio::time::timeout(WAIT, async { tokio::join!(slow, fast) })
+        .await
+        .expect("another sender can commit during preparation");
+    assert_eq!(earlier.annotation.statement.seq.0, head + 1);
+    assert_eq!(later.annotation.statement.seq.0, head + 2);
+    first.close().await;
+    second.close().await;
+    broker.stop().await;
+}

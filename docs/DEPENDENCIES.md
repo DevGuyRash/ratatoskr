@@ -1025,3 +1025,7 @@ The C ABI reuses the workspace's `serde`/`serde_json` for a closed, size-bounded
 ### Linux remote custodian unlock (§7.11, §17.5)
 
 The optional PKCS#11 and Secret Service sources run the system OpenSC `/usr/bin/pkcs11-tool` and libsecret `/usr/bin/secret-tool` directly on the custodian's machine. Using the installed clients keeps native token modules and session-bus code outside the Rust process. Trust the installed tools, the operator-selected module and the custodian's account and session. Only startup uses these clients. Their replies are bounded and their diagnostics discarded. The PKCS#11 client reads the PIN on standard input, requires a terminal for the prompt (`nix` feature `term`) and writes the MAC into a private FIFO. SoftHSM and GNOME Keyring implement the two interfaces in the Linux guest tests.
+
+### CPU-bound compute pool (§22.6)
+
+The implementation uses a fixed set of dedicated standard-library threads and a bounded queue in `rtk_crypto::ComputePool`. This differs from the Rayon or Tokio blocking pool listed in §22.6. The SDK and broker can reject excess work before it competes with I/O. Run the broker `sessions` tests filtered to `verification_and_new_connections_make_progress_together` with `--nocapture` to see verified signed batches per second and the slowest group of four concurrent TLS handshakes under that load on each backend. The timeout checks progress on the test host. It does not establish a reference latency target.

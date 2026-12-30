@@ -137,8 +137,8 @@ pub(crate) enum Command {
         parent: Option<ParentAncestry>,
         bundled: bool,
         /// None checks the submission and returns only a prior receipt.
-        decision: Option<crate::metadata::Decision>,
-        reply: oneshot::Sender<BrokerResult<Option<SendAccepted>>>,
+        decision: Option<(crate::metadata::Decision, Box<Prepared>)>,
+        reply: oneshot::Sender<BrokerResult<SendReply>>,
     },
     /// What `caller`, or anyone, may read of a transparent space here.
     Reading {
@@ -299,9 +299,59 @@ fn declined() -> Accepted {
     }
 }
 
+pub(crate) enum SendReply {
+    Accepted(Box<SendAccepted>),
+    Preview,
+    Changed(Box<SendMessage>),
+}
+
+/// A proposal only. The actor checks snapshot identity after refreshing under the fence.
+pub(crate) struct Prepared {
+    roster: Arc<Roster>,
+    latest_join: Seq,
+    recipients: Vec<DeviceId>,
+    candidates: Vec<u8>,
+    audience: Vec<u8>,
+}
+
+impl Prepared {
+    pub(crate) fn new(
+        roster: Arc<Roster>,
+        sender: DeviceId,
+        targets: &Audience,
+    ) -> BrokerResult<Box<Self>> {
+        // An unknown device must not provoke work proportional to a private roster.
+        // The actor still owns the uniform membership refusal and cold-start retry.
+        let roster = if roster.members.contains_key(&sender) {
+            roster
+        } else {
+            Arc::default()
+        };
+        let mut latest_join = Seq(0);
+        let mut recipients = Vec::new();
+        let mut devices = Vec::with_capacity(roster.members.len());
+        for (&device, member) in &roster.members {
+            devices.push(device);
+            latest_join = latest_join.max(member.joined_at);
+            if device != sender && crate::wire::addressed(targets, member.principal) {
+                recipients.push(device);
+            }
+        }
+        let audience = crate::acknowledgment::principals(&roster, &recipients, sender);
+        Ok(Box::new(Self {
+            roster,
+            latest_join,
+            recipients,
+            candidates: encode(&devices)?,
+            audience: encode(&audience)?,
+        }))
+    }
+}
+
 /// A handle to a running space actor.
 #[derive(Clone)]
 pub(crate) struct SpaceHandle {
+    pub(crate) roster: tokio::sync::watch::Receiver<Arc<Roster>>,
     tx: mpsc::Sender<Command>,
     lease_lost: Arc<tokio::sync::Notify>,
     /// At most one evaluation through acceptance per covered space.
@@ -483,7 +533,9 @@ where
     }
     let (tx, rx) = mpsc::channel(shared.limits.space_mailbox);
     let lease_lost = Arc::new(tokio::sync::Notify::new());
+    let (publish, roster) = tokio::sync::watch::channel(Arc::default());
     let handle = SpaceHandle {
+        roster,
         tx,
         lease_lost: lease_lost.clone(),
         evaluation: Default::default(),
@@ -493,7 +545,7 @@ where
     shared.tracker.spawn(async move {
         let cancel = shared_task.cancel.clone();
         tokio::select! {
-            () = run(shared_task.clone(), space, rx, lease_lost) => {}
+            () = run(shared_task.clone(), space, rx, lease_lost, publish) => {}
             () = cancel.cancelled() => {}
         }
         let mut spaces = shared_task.spaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -515,11 +567,12 @@ async fn run<P, J>(
     space: SpaceId,
     mut rx: mpsc::Receiver<Command>,
     lease_lost: Arc<tokio::sync::Notify>,
+    publish: tokio::sync::watch::Sender<Arc<Roster>>,
 ) where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
-    let mut actor = match Actor::load(shared.clone(), space).await {
+    let mut actor = match Actor::load(shared.clone(), space, publish).await {
         Ok(actor) => actor,
         Err(error) => {
             // The space could not be loaded: answer what is queued, then stop.
@@ -1134,7 +1187,8 @@ struct Actor<P, J> {
     space: SpaceId,
     lease: Option<SpaceLease<P, J>>,
     state: SpaceState,
-    roster: Roster,
+    roster: Arc<Roster>,
+    snapshots: tokio::sync::watch::Sender<Arc<Roster>>,
     policy: SpacePolicy,
     floor: Option<rtk_delivery::FloorControl>,
     backlog: VecDeque<StoredAcceptance>,
@@ -1187,7 +1241,11 @@ where
 
     /// Load a space: its policy from the applied authority journal, its roster and state under
     /// its fence. A space without a policy does not exist; it may still be created.
-    async fn load(shared: Arc<Shared<P, J>>, space: SpaceId) -> BrokerResult<Self> {
+    async fn load(
+        shared: Arc<Shared<P, J>>,
+        space: SpaceId,
+        snapshots: tokio::sync::watch::Sender<Arc<Roster>>,
+    ) -> BrokerResult<Self> {
         let policy = shared
             .journals
             .authority_state(Scope::Space(space), policy_key())
@@ -1256,7 +1314,10 @@ where
         ));
         let (budgets, coalescer, cycles, wake_trace_started) =
             Self::restore_wakes(&shared, space, history);
+        let roster = Arc::new(roster);
+        snapshots.send_replace(roster.clone());
         let mut actor = Self {
+            snapshots,
             command_session: None,
             space,
             lease: None,
@@ -1400,7 +1461,7 @@ where
         if let Some(bytes) =
             rtk_store::ApplyTxn::get_sequenced(&mut tx, StateTable::Registers, roster_key()).await?
         {
-            self.roster = decode(&bytes)?;
+            self.install_roster(decode(&bytes)?);
         }
         drop(tx);
         self.list();
@@ -2308,10 +2369,11 @@ where
             self.cached_wake_seq = state.wake_seq;
         }
         if state.roster_version != self.state.roster_version {
-            self.roster = match txn.get(StateTable::Registers, roster_key()).await? {
+            let roster = match txn.get(StateTable::Registers, roster_key()).await? {
                 Some(bytes) => decode(&bytes)?,
                 None => Roster::default(),
             };
+            self.install_roster(roster);
         }
         if state.policy_generation != self.policy.generation
             && let Some(bytes) = self
@@ -2347,6 +2409,14 @@ where
         }
         self.state = state;
         Ok(state)
+    }
+
+    fn install_roster(&mut self, roster: Roster) {
+        if *self.roster == roster {
+            return;
+        }
+        self.roster = Arc::new(roster);
+        self.snapshots.send_replace(self.roster.clone());
     }
 
     fn drain(&mut self) {
@@ -2564,7 +2634,7 @@ where
         }
         txn.commit().await?;
         self.state = state;
-        self.roster = roster;
+        self.install_roster(roster);
         self.policy = policy;
         if self.policy.visibility == Discoverability::Listed {
             shared.directory.set(
@@ -2877,8 +2947,8 @@ where
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
         bundled: bool,
-        decision: Option<crate::metadata::Decision>,
-    ) -> BrokerResult<Option<SendAccepted>> {
+        decision: Option<(crate::metadata::Decision, Box<Prepared>)>,
+    ) -> BrokerResult<SendReply> {
         let context = rtk_env::log::Context::for_request(message.header.statement.request_id);
         context
             .scope(rtk_env::log::observe(
@@ -2895,8 +2965,8 @@ where
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
         bundled: bool,
-        decision: Option<crate::metadata::Decision>,
-    ) -> BrokerResult<Option<SendAccepted>> {
+        decision: Option<(crate::metadata::Decision, Box<Prepared>)>,
+    ) -> BrokerResult<SendReply> {
         self.member_write(&caller).await?;
         let lease = self.writable().await?;
         let shared = self.shared.clone();
@@ -2930,13 +3000,19 @@ where
             if prior.header_digest != digest {
                 return Err(BrokerError::refused(Outcome::HeaderMismatch));
             }
-            return self.accepted(prior.seq, true).await.map(Some);
+            return self
+                .accepted(prior.seq, true)
+                .await
+                .map(|accepted| SendReply::Accepted(Box::new(accepted)));
         }
-        let Some(policy_decision) = decision else {
+        let Some((policy_decision, prepared)) = decision else {
             // Release both the actor and its writer while the caller runs
             // the guest. The commit pass repeats all checks under the fence.
-            return Ok(None);
+            return Ok(SendReply::Preview);
         };
+        if !Arc::ptr_eq(&prepared.roster, &self.roster) || prepared.latest_join > state.next_seq {
+            return Ok(SendReply::Changed(Box::new(message)));
+        }
         tracing::trace!(name: "broker.send_admitted", space = %self.space);
         // All checks, leases, wake decisions and the signed annotation use this cut.
         let before_send = state;
@@ -3140,7 +3216,10 @@ where
             SequencerDecision::Accepted(acceptance) => acceptance,
             SequencerDecision::Deduplicated(prior) => {
                 drop(txn);
-                return self.accepted(prior.seq, true).await.map(Some);
+                return self
+                    .accepted(prior.seq, true)
+                    .await
+                    .map(|accepted| SendReply::Accepted(Box::new(accepted)));
             }
             SequencerDecision::Overloaded { retry_after, .. } => {
                 return Err(BrokerError::Overloaded { retry_after });
@@ -3270,8 +3349,28 @@ where
             .await?;
         }
         txn.put_dedup(dedup, encode(&acceptance)?).await?;
+        if header.kind == Kind::Control {
+            txn.put(
+                StateTable::Registers,
+                grant_head_key(),
+                encode(&acceptance.seq)?,
+            )
+            .await?;
+        }
+        txn.put(
+            StateTable::Registers,
+            crate::delivery_outcome::candidates_key(acceptance.seq),
+            prepared.candidates,
+        )
+        .await?;
+        txn.put(
+            StateTable::Registers,
+            crate::delivery_outcome::audience_key(acceptance.seq),
+            prepared.audience,
+        )
+        .await?;
         let recipients = self
-            .queue_pointers(&mut txn, &record, acceptance.seq, caller.device)
+            .queue_devices(&mut txn, acceptance.seq, prepared.recipients)
             .await?;
         machine.commit(request, &sequencer_decision)?;
         rtk_env::failpoint!("broker.before_send_commit")
@@ -3387,7 +3486,7 @@ where
             policy_decision.cursor_unwoken,
         )
         .await;
-        reply.map(Some)
+        reply.map(|accepted| SendReply::Accepted(Box::new(accepted)))
     }
 
     /// Read as much of a message's content as its form lets the broker read: the epoch it was
@@ -4539,45 +4638,28 @@ where
         seq: Seq,
         sender: DeviceId,
     ) -> BrokerResult<Vec<DeviceId>> {
-        // Sealed policy changes are controls. Membership commits and broker notices
-        // also fence grants. Ordinary posts cannot move the authority watermark.
-        if !matches!(record, LogRecord::Message(m) if m.header.statement.kind != Kind::Control) {
-            txn.put(StateTable::Registers, grant_head_key(), encode(&seq)?)
-                .await?;
-        }
-        if matches!(record, LogRecord::Message(_)) {
-            // A previous-version lease holder can still hand off this new
-            // message. A burn needs the roster to find those legacy receipts.
-            let devices: Vec<_> = self.roster.members.keys().copied().collect();
-            txn.put(
-                StateTable::Registers,
-                crate::delivery_outcome::candidates_key(seq),
-                encode(&devices)?,
-            )
+        // Membership commits and notices go to every current member, plus any
+        // new devices in the commit. Neither needs per-recipient view classification.
+        txn.put(StateTable::Registers, grant_head_key(), encode(&seq)?)
             .await?;
+        let mut recipients: Vec<_> = self
+            .roster
+            .members
+            .iter()
+            .filter_map(|(&id, member)| (id != sender && member.joined_at <= seq).then_some(id))
+            .collect();
+        if let LogRecord::Commit(commit) = record {
+            recipients.extend(commit.adds.iter().map(|cert| cert.statement.device));
         }
-        let members = roster_recipients(&self.roster, Some(sender));
-        let adds = match record {
-            LogRecord::Commit(commit) => commit.adds.as_slice(),
-            _ => &[],
-        };
-        let newcomers = adds.iter().map(|cert| Recipient {
-            device: cert.statement.device,
-            principal: cert.statement.principal,
-            joined_at: seq,
-            until: None,
-        });
-        let recipients = waiting(record, seq, members.chain(newcomers));
-        if matches!(record, LogRecord::Message(_)) {
-            // Capture principals before anyone can leave or switch devices (§8.3).
-            let audience = crate::acknowledgment::principals(&self.roster, &recipients, sender);
-            txn.put(
-                StateTable::Registers,
-                crate::delivery_outcome::audience_key(seq),
-                encode(&audience)?,
-            )
-            .await?;
-        }
+        self.queue_devices(txn, seq, recipients).await
+    }
+
+    async fn queue_devices(
+        &self,
+        txn: &mut P::Txn,
+        seq: Seq,
+        recipients: Vec<DeviceId>,
+    ) -> BrokerResult<Vec<DeviceId>> {
         if recipients.is_empty() {
             return Ok(recipients);
         }
@@ -4797,7 +4879,7 @@ where
             },
             self.shared.keys.signing(),
         )?;
-        let mut roster = self.roster.clone();
+        let mut roster = (*self.roster).clone();
         let entry = roster
             .members
             .get_mut(&caller.device)
@@ -4811,7 +4893,7 @@ where
         tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
             .await?;
         tx.commit().await?;
-        self.roster = roster;
+        self.install_roster(roster);
         self.state = state;
         Ok(crate::wire::IdentityMembershipAccepted { receipt })
     }
@@ -5147,7 +5229,7 @@ where
                 "store sequence diverged from the sequencer",
             ));
         }
-        let mut roster = self.roster.clone();
+        let mut roster = (*self.roster).clone();
         if let LogRecord::Commit(c) = &record {
             for device in &c.removes {
                 let before = match roster.departed.contains_key(device) {
@@ -5261,7 +5343,7 @@ where
             self.retention_next = Some(now);
         }
         self.state = next;
-        self.roster = roster;
+        self.install_roster(roster);
         self.backlog.push_back(StoredAcceptance {
             key,
             accepted: acceptance,

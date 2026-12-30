@@ -19,6 +19,7 @@ use rtk_types::{DurationMs, EffectClass, Generation, Outcome};
 use tokio::io::AsyncReadExt;
 
 on_both! {
+    verification_and_new_connections_make_progress_together => cross_load;
     credential_handles_require_the_root_pinned_namespace => credential_namespaces;
     unsigned_mis_signed_replayed_or_foreign_batches_end_the_session => batch_proofs;
     https_requests_need_a_fresh_proof_inside_the_replay_window => https_proofs;
@@ -36,6 +37,56 @@ on_both! {
     closing_a_session_cancels_commands_waiting_for_the_space_fence => waiting_session;
     a_revoked_device_loses_its_sessions_and_its_claims => revocation;
     there_is_no_password_login => no_password;
+}
+
+/// §15.1. Keep both loads running until *both* have made progress. The watchdog
+/// detects starvation. Report rates and handshake latency without treating a
+/// shared CI host as reference hardware.
+async fn cross_load(env: Env) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    use std::time::Instant;
+
+    let broker = env.start(Start::default()).await;
+    let mut clients = Vec::new();
+    for _ in 0..4 {
+        clients.push(Client::connect(broker.addr, &env.ca, &env.org.identity()).await);
+    }
+    let verified = AtomicU32::new(0);
+    let connected = AtomicU32::new(0);
+    let start = Instant::now();
+    let done = || verified.load(Relaxed) >= 64 && connected.load(Relaxed) >= 16;
+    let signatures = async {
+        while !done() {
+            futures::future::join_all(clients.iter_mut().map(|client| async move {
+                let reply = client.call(&SessionResume::default()).await;
+                open_or_refusal::<Accepted>(&reply).unwrap();
+            }))
+            .await;
+            verified.fetch_add(4, Relaxed);
+        }
+    };
+    let connections = async {
+        let mut worst = Duration::ZERO;
+        while !done() {
+            let began = Instant::now();
+            let streams =
+                futures::future::join_all((0..4).map(|_| tls_connect(broker.addr, &env.ca))).await;
+            worst = worst.max(began.elapsed());
+            connected.fetch_add(4, Relaxed);
+            drop(streams);
+        }
+        worst
+    };
+    let ((), worst) = tokio::time::timeout(WAIT, async { tokio::join!(signatures, connections) })
+        .await
+        .expect("both loads must progress concurrently");
+    eprintln!(
+        "{} TLS handshakes, slowest group of four {worst:?}, {:.1} verified batches/s",
+        connected.load(Relaxed),
+        f64::from(verified.load(Relaxed)) / start.elapsed().as_secs_f64()
+    );
+    drop(clients);
+    broker.stop().await;
 }
 
 async fn waiting_session(env: Env) {

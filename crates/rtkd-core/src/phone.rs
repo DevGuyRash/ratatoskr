@@ -125,6 +125,7 @@ struct Desk {
     events: mpsc::Sender<Event>,
     /// Events taken lately, by the provider's ID. It repeats what was not answered in time.
     seen: Mutex<VecDeque<String>>,
+    upgrades: tokio_util::task::TaskTracker,
     /// The one stream that is expected, and who takes it.
     expected: Mutex<Option<(String, mpsc::Sender<Socket>)>>,
 }
@@ -216,12 +217,30 @@ async fn stream(
     Path(token): Path<String>,
     mut request: Request,
 ) -> Response {
-    let headers = request.headers();
+    let judge = desk
+        .judge
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let Some(judge) = judge else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let now = rtk_env::Clock::now(&rtk_env::SystemClock);
     let url = format!("{}/{token}", desk.media);
-    if voice::authentic_stream(&desk.key, headers, &url, now).is_err() {
-        return StatusCode::UNAUTHORIZED.into_response();
+    let key = desk.key;
+    let signed_headers = request.headers().clone();
+    let Ok(check) = judge
+        .pool
+        .submit(move || voice::authentic_stream(&key, &signed_headers, &url, now))
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    match check.await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return StatusCode::UNAUTHORIZED.into_response(),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
+    let headers = request.headers();
     let taker = desk
         .expected
         .lock()
@@ -251,8 +270,12 @@ async fn stream(
     ) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    // Reserve the call's single waiting slot before starting the handshake.
+    let Ok(slot) = taker.try_reserve_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let upgrade = hyper::upgrade::on(&mut request);
-    tokio::spawn(async move {
+    desk.upgrades.spawn(async move {
         let Ok(Ok(upgraded)) = timeout(WRITE, upgrade).await else {
             return;
         };
@@ -266,7 +289,7 @@ async fn stream(
             Some(config),
         )
         .await;
-        let _ = taker.try_send(socket);
+        slot.send(socket);
     });
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
@@ -384,6 +407,8 @@ pub(crate) async fn run<G: Gate + 'static>(
     if let Some(listener) = listener {
         let _ = listener.task.await;
     }
+    desk.upgrades.close();
+    desk.upgrades.wait().await;
 }
 
 /// Take the bridge as it is now into `serving`, and end what an earlier call left behind.
@@ -462,6 +487,7 @@ fn desk(role: &Role, events: mpsc::Sender<Event>) -> Result<Desk> {
         media: format!("wss://{address}/media"),
         events,
         seen: Mutex::default(),
+        upgrades: tokio_util::task::TaskTracker::new(),
         expected: Mutex::default(),
     })
 }

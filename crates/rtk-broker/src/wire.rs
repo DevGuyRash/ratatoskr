@@ -2879,6 +2879,14 @@ pub(crate) struct Recipient {
     pub(crate) until: Option<Seq>,
 }
 
+/// Common audience check for prepared queue pointers and the eventual delivery view.
+pub(crate) fn addressed(audience: &Audience, principal: PrincipalId) -> bool {
+    match audience {
+        Audience::ThreadSubscribers => true,
+        Audience::Principals(set) => set.contains(&principal),
+    }
+}
+
 /// What `recipient` receives for item `seq`.
 pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> ViewClass {
     if seq < recipient.joined_at || recipient.until.is_some_and(|until| seq > until) {
@@ -2886,11 +2894,7 @@ pub(crate) fn classify(record: &LogRecord, seq: Seq, recipient: Recipient) -> Vi
     }
     match record {
         LogRecord::Message(m) => {
-            let addressed = match &m.header.statement.audience {
-                Audience::ThreadSubscribers => true,
-                Audience::Principals(set) => set.contains(&recipient.principal),
-            };
-            if !addressed {
+            if !addressed(&m.header.statement.audience, recipient.principal) {
                 return ViewClass::Header;
             }
             if m.joins.contains_key(&recipient.principal) {

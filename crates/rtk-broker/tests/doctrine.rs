@@ -7,11 +7,14 @@
 use std::path::{Path, PathBuf};
 
 /// Constructs the doctrine forbids in the broker's sources, with the reason.
-const FORBIDDEN: &[(&str, &str)] = &[
+const CHANNELS: &[(&str, &str)] = &[
     ("unbounded_channel", "an unbounded channel"),
     ("UnboundedSender", "an unbounded channel"),
     ("UnboundedReceiver", "an unbounded channel"),
     ("mpsc::unbounded", "an unbounded channel"),
+];
+
+const TASKS: &[(&str, &str)] = &[
     ("tokio::spawn(", "a task outside the broker's tracker"),
     ("tokio::task::spawn(", "a task outside the broker's tracker"),
     (
@@ -37,18 +40,23 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn every_channel_is_bounded_and_every_task_is_tracked() {
+    check("src", TASKS);
+    check("../rtkd-core/src", &[]);
+}
+
+fn check(directory: &str, tasks: &[(&str, &str)]) {
     let mut files = Vec::new();
     sources(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join(directory),
         &mut files,
     );
-    assert!(files.len() > 10, "the broker's sources were found");
+    assert!(files.len() > 10, "the service sources were found");
     let mut violations = Vec::new();
     for file in &files {
         let text = std::fs::read_to_string(file).unwrap();
         for (number, line) in text.lines().enumerate() {
             let code = line.split("//").next().unwrap_or("");
-            for (construct, reason) in FORBIDDEN {
+            for (construct, reason) in CHANNELS.iter().chain(tasks) {
                 if code.contains(construct) {
                     violations.push(format!(
                         "{}:{}: {reason} ({construct})",

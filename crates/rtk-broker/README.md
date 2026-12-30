@@ -74,6 +74,8 @@ The key transparency log is completed from the authority journal, to the same he
 
 While a journal request waits for storage, other spaces can still use the SQLite writer. Leave the empty `<database>.rtk-*` lock files beside each primary database in place while any process uses it. The operating system releases the locks when the process exits. No lock file carries recovery state. During catch-up, allow room beside the database for an anonymous temporary file up to the size of the missing journal suffix.
 
+On PostgreSQL use the same `[[store.spaces]]` and `weight` settings below, omitting `database`. Each broker admits one sequenced writer per space before checking out a primary connection. Other spaces can use the remaining connections. When all writer slots are busy, continuously queued spaces share admissions by weight (default 1). A weight of 4 buys four turns for each turn of an equally backlogged default space. The shares apply within this broker, across sequenced transactions, independently of the time a transaction takes.
+
 On SQLite, one database has one writer. `[[store.spaces]]` gives a space its own database, a larger share of its database's writer, or both (PRD §15.2):
 
 ```toml
@@ -114,3 +116,7 @@ Use the socket peer the broker actually sees. Never list a general reverse proxy
 The same table selects which OHTTP senders get 50 times the configured counts for envelopes (`rate.oblivious_requests`), directory searches (`rate.directory_searches`), link fetches (`rate.link_fetches`) and feeds (`rate.feeds`). The gateway currently rejects feed paths before they reach the feed limiter. An unlisted relay shares the ordinary limits for its source address across all its clients, including the envelope limit of 120 per minute by default. IPv4 and its IPv4-mapped IPv6 form count as one address. An exhausted envelope allowance returns HTTP 429 before the gateway opens the request.
 
 This repository supplies a ciphertext forwarder without an inbound relay server. Relay operators must count every incoming envelope by the connecting client's address before forwarding, including requests that will miss. Because the relay cannot inspect the request, apply this limit to all envelopes. Return an outer HTTP 429 when the client address limit is reached. Never forward client addresses, cookies or identifiers to the gateway.
+
+### Concurrent sends (§15.1)
+
+Connections prepare a message's recipient pointers, burn candidates and acknowledgment audience on the bounded compute pool. A slow preparation reserves no log position. The space writer checks the roster under the same fence that protects acceptance and queue limits. A membership change invalidates the proposal. After three attempts with a changing roster, the sender receives `overloaded` with a retry delay. Retry the same signed request and idempotency key.

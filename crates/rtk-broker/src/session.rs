@@ -409,7 +409,9 @@ impl Sessions {
             selection,
             issued_at: now,
         };
-        let challenge = Signed::sign(challenge, shared.keys.signing())?;
+        let key = shared.keys.signing().clone();
+        let challenge =
+            run_compute(shared, move || Ok(Signed::sign(challenge.clone(), &key)?)).await?;
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let timeout = shared.limits.handshake_timeout_ms;
         pending.retain(|_, p| now.saturating_since(p.at).as_millis() < timeout);
@@ -1576,27 +1578,31 @@ impl Session {
         method: &str,
         path: &str,
         body: &[u8],
-        now: Timestamp,
+        clock: &dyn rtk_env::Clock,
         limits: &crate::config::Limits,
     ) -> BrokerResult<()> {
         let window = DurationMs::from_millis(limits.replay_window_ms);
         let statement = proof
             .verify(&self.session_key)
             .map_err(|_| BrokerError::refused(Outcome::SignatureInvalid))?;
+        if statement.session != self.id
+            || statement.method != method
+            || statement.path != path
+            || statement.body_hash != rtk_crypto::sha256(body)
+        {
+            return Err(BrokerError::refused(Outcome::SignatureInvalid));
+        }
+        let mut nonces = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
+        // Check freshness in admission order, even if workers completed out of order.
+        let now = clock.now();
         let skew = if statement.timestamp > now {
             statement.timestamp.saturating_since(now)
         } else {
             now.saturating_since(statement.timestamp)
         };
-        if statement.session != self.id
-            || statement.method != method
-            || statement.path != path
-            || statement.body_hash != rtk_crypto::sha256(body)
-            || skew > window
-        {
+        if skew > window {
             return Err(BrokerError::refused(Outcome::SignatureInvalid));
         }
-        let mut nonces = self.nonces.lock().unwrap_or_else(|e| e.into_inner());
         let (by_expiry, seen) = &mut *nonces;
         while let Some(&(expiry, nonce)) = by_expiry.first() {
             if expiry >= now {
@@ -2859,6 +2865,7 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    use crate::space::{Prepared, SendReply};
     let retry = DurationMs::from_millis(shared.limits.retry_after_ms);
     let header = &message.header.statement;
     let space = handle(shared, header.space);
@@ -2877,24 +2884,40 @@ where
             reply,
         })
         .await?;
-        if let Some(accepted) = prior {
-            return Ok(accepted);
+        if let SendReply::Accepted(accepted) = prior {
+            return Ok(*accepted);
         }
         _evaluation = reservation.map_err(|_| BrokerError::Overloaded { retry_after: retry })?;
         policy.decide(header.clone()).await?
     } else {
         crate::metadata::Decision::default()
     };
-    sequence(session, retry, space.clone(), |reply| Command::Send {
-        caller,
-        message,
-        parent,
-        bundled,
-        decision: Some(decision),
-        reply,
-    })
-    .await?
-    .ok_or_else(unanswered)
+    let mut message = message;
+    for _ in 0..3 {
+        let roster = space.roster.borrow().clone();
+        let targets = message.header.statement.audience.clone();
+        let sender = caller.device;
+        rtk_env::failpoints::rendezvous("broker.prepare_recipients").await;
+        let prepared = run_compute(shared, move || {
+            Prepared::new(roster.clone(), sender, &targets)
+        })
+        .await?;
+        match sequence(session, retry, space.clone(), |reply| Command::Send {
+            caller: caller.clone(),
+            message,
+            parent,
+            bundled,
+            decision: Some((decision, prepared)),
+            reply,
+        })
+        .await?
+        {
+            SendReply::Accepted(accepted) => return Ok(*accepted),
+            SendReply::Changed(original) => message = *original,
+            SendReply::Preview => return Err(unanswered()),
+        }
+    }
+    Err(BrokerError::Overloaded { retry_after: retry })
 }
 
 /// The answer to a request that may have taken effect without anybody hearing of it (§10.1, §19). It is
@@ -3349,7 +3372,8 @@ where
         }
         (caps::SIGNATURE_BINDING, "retention.policy") => {
             let signed: Signed<crate::retention_policy::Change> = crate::wire::decode(&frame.body)?;
-            let change = signed.verify(&caller.key)?.clone();
+            let key = caller.key;
+            let change = run_compute(shared, move || Ok(signed.verify(&key)?.clone())).await?;
             let space = handle(shared, change.policy.space);
             let ack = ask_session(session, retry, space, |reply| Command::Policy {
                 caller,
@@ -3632,7 +3656,8 @@ where
             #[cfg(feature = "gateway-links")]
             let selected = if crate::links::is_redemption(&frame) {
                 let signed: Signed<rtk_links::tickets::TicketSubmission> = decode(&frame.body)?;
-                let target = signed.verify(&caller.key)?.partner;
+                let key = caller.key;
+                let target = run_compute(shared, move || Ok(signed.verify(&key)?.partner)).await?;
                 match (session.origin, target) {
                     (None, Some((org, peer))) if selected => {
                         let pinned = shared
@@ -4089,16 +4114,15 @@ where
                     break;
                 }
             }
-            let key = shared.keys.signing();
-            let end = Signed::sign(
-                rtk_proto::ProjectionEnd {
-                    selection,
-                    sequencer: key.verifying_key(),
-                    checked_at,
-                    burned,
-                },
-                key,
-            )?;
+            let key = shared.keys.signing().clone();
+            let statement = rtk_proto::ProjectionEnd {
+                selection,
+                sequencer: key.verifying_key(),
+                checked_at,
+                burned,
+            };
+            let end =
+                run_compute(shared, move || Ok(Signed::sign(statement.clone(), &key)?)).await?;
             Ok(vec![Frame::wrap(0, &wire::ProjectionStatus { end })?])
         }
         wire::ops::REMOVE_PROJECTION_FILES => {
@@ -4330,7 +4354,9 @@ where
                 .as_ref()
                 .map(|federation| federation.directory())
                 .unwrap_or_default();
-            let directory = Signed::sign(directory, shared.keys.signing())?;
+            let key = shared.keys.signing().clone();
+            let directory =
+                run_compute(shared, move || Ok(Signed::sign(directory.clone(), &key)?)).await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::PeerDirectoryResult { directory },
