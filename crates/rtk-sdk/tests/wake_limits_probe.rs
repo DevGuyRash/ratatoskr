@@ -1349,6 +1349,9 @@ async fn wake_last_direct_and_borrowed_charges_are_independent() {
     p.clock.advance(DurationMs::from_secs(3));
     p.check_wake(Normal, Normal, Normal).await;
     p.clock.advance(DurationMs::from_mins(1));
+    // Reopening leaves effect-starting operations held until the broker's
+    // feeds and execution evidence have been synchronized (§4.6).
+    p.b.refresh_authority().await.unwrap();
     p.lend_urgent(&p.world.alice).await;
     assert_eq!(p.align(&p.world.alice, &p.world.client).await, Ok(true));
     p.check_wake(Urgent, Urgent, Urgent).await;
