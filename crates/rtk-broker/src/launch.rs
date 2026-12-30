@@ -75,7 +75,11 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
         jurisdiction: config.jurisdiction.clone(),
         independence: config.independence.clone(),
         client_ip_retention: config.client_ip_retention.clone(),
-        session_log_retention: config.session_log_retention.clone(),
+        session_log_retention: format!(
+            "{}. {} (up to seven days)",
+            config.session_log_retention,
+            rtk_env::log::NOTICE
+        ),
         audit_log_retention: config.audit_log_retention.clone(),
         delivery_record_retention: config.delivery_record_retention.clone(),
         link_webhook_log_retention: config.link_webhook_log_retention.clone(),

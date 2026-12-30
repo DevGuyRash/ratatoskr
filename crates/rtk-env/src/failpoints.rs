@@ -381,6 +381,7 @@ pub fn eval(name: &str) -> Result<(), FailpointError> {
             Ok(())
         }
         Some(Entry::Crash) => {
+            crate::log::exit(false);
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "rtk failpoint {name}: crash");
             let _ = stderr.flush();

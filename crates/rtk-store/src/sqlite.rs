@@ -215,30 +215,37 @@ impl Database {
         isolated: bool,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
-        let (reply, mut response) = mpsc::channel(1);
-        let abort_reply = reply.clone();
-        self.submit(Work {
-            scope,
-            weight: 1,
-            isolated,
-            run: Box::new(move |db| {
-                let result = operation(db);
-                Completed {
-                    success: result.is_ok(),
-                    finish: Box::new(move |committed| {
-                        let _ = reply
-                            .try_send(result.and_then(|value| committed.result().map(|()| value)));
+        rtk_env::log::transaction(
+            async {
+                let (reply, mut response) = mpsc::channel(1);
+                let abort_reply = reply.clone();
+                let diagnostics = rtk_env::log::Context::current();
+                self.submit(Work {
+                    scope,
+                    weight: 1,
+                    isolated,
+                    run: Box::new(move |db| {
+                        let result = diagnostics.enter(|| operation(db));
+                        Completed {
+                            success: result.is_ok(),
+                            finish: Box::new(move |committed| {
+                                let _ = reply.try_send(
+                                    result.and_then(|value| committed.result().map(|()| value)),
+                                );
+                            }),
+                        }
                     }),
-                }
-            }),
-            abort: Box::new(move || {
-                let _ = abort_reply.try_send(Err(StoreError::Backend(
-                    "SQLite transaction rolled back before commit".into(),
-                )));
-            }),
-        })
-        .await?;
-        response.recv().await.ok_or(StoreError::CommitUnknown)?
+                    abort: Box::new(move || {
+                        let _ = abort_reply.try_send(Err(StoreError::Backend(
+                            "SQLite transaction rolled back before commit".into(),
+                        )));
+                    }),
+                })
+                .await?;
+                response.recv().await.ok_or(StoreError::CommitUnknown)?
+            }
+            .await,
+        )
     }
 
     pub async fn read<T: Send + 'static>(
@@ -380,36 +387,46 @@ impl Session {
         &mut self,
         operation: impl FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
-        // Move the channel into this future. Cancellation closes it and rolls the
-        // session back even if the caller retains the transaction object.
-        let sender = self
-            .sender
-            .take()
-            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?;
-        let (reply, response) = oneshot::channel();
-        sender
-            .send(Command::Call(Box::new(move |db| {
-                let result = operation(db);
-                let valid = result.is_ok();
-                reply.send(result).is_ok() && valid
-            })))
-            .await
-            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
-        let result = response.await.map_err(|_| {
-            StoreError::Backend("SQLite transaction response lost before commit".into())
-        })??;
-        self.sender = Some(sender);
-        Ok(result)
+        rtk_env::log::transaction(
+            async {
+                // Move the channel into this future. Cancellation closes it and rolls the
+                // session back even if the caller retains the transaction object.
+                let sender = self
+                    .sender
+                    .take()
+                    .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?;
+                let (reply, response) = oneshot::channel();
+                sender
+                    .send(Command::Call(Box::new(move |db| {
+                        let result = operation(db);
+                        let valid = result.is_ok();
+                        reply.send(result).is_ok() && valid
+                    })))
+                    .await
+                    .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
+                let result = response.await.map_err(|_| {
+                    StoreError::Backend("SQLite transaction response lost before commit".into())
+                })??;
+                self.sender = Some(sender);
+                Ok(result)
+            }
+            .await,
+        )
     }
     pub async fn commit(mut self) -> StoreResult<()> {
-        let (reply, response) = oneshot::channel();
-        self.sender
-            .take()
-            .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?
-            .send(Command::Commit(reply))
-            .await
-            .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
-        response.await.map_err(|_| StoreError::CommitUnknown)?
+        rtk_env::log::transaction(
+            async {
+                let (reply, response) = oneshot::channel();
+                self.sender
+                    .take()
+                    .ok_or(StoreError::Backend("SQLite writer unavailable".into()))?
+                    .send(Command::Commit(reply))
+                    .await
+                    .map_err(|_| StoreError::Backend("SQLite writer unavailable".into()))?;
+                response.await.map_err(|_| StoreError::CommitUnknown)?
+            }
+            .await,
+        )
     }
 }
 

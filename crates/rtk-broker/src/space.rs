@@ -2859,6 +2859,23 @@ where
     /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).
     async fn send(
         &mut self,
+        caller: Caller,
+        message: SendMessage,
+        proven_parent: Option<ParentAncestry>,
+        decision: Option<crate::metadata::Decision>,
+    ) -> BrokerResult<Option<SendAccepted>> {
+        let context = rtk_env::log::Context::for_request(message.header.statement.request_id);
+        context
+            .scope(rtk_env::log::observe(
+                rtk_env::log::Step::Message,
+                None,
+                self.send_inner(caller, message, proven_parent, decision),
+            ))
+            .await
+    }
+
+    async fn send_inner(
+        &mut self,
         mut caller: Caller,
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
@@ -2868,6 +2885,7 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let header = message.header.statement.clone();
+        rtk_env::log::link(Some(header.request_id), None, None);
         let digest = message.header.digest()?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
         let key = SendKey {

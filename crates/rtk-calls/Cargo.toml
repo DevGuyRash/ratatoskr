@@ -17,6 +17,7 @@ name = "rtk-forwarder"
 path = "src/bin/rtk-forwarder.rs"
 
 [features]
+dev-logs = ["rtk-env/dev-logs"]
 default = []
 # Enables transport/audio evidence only; never a production vetting record.
 test-support = []

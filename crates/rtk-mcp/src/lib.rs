@@ -263,7 +263,47 @@ impl McpServer {
         params: &Value,
         progress: Option<&mpsc::Sender<Value>>,
     ) -> Result<Value, (i64, String)> {
-        let (spec, bytes) = tool_arguments(params)?;
+        use rtk_env::log::{self, Context, Step};
+        let (spec, bytes) = tool_arguments(params).inspect_err(|_| {
+            log::note!(
+                Refused,
+                Step::Tool,
+                "tool arguments must match the operation schema",
+                outcome = Outcome::Malformed
+            )
+        })?;
+        rtk_api::operation_context(spec.id, Context::incoming(None))
+            .scope(async {
+                let span = log::Span::begin(Step::Tool, Some(Duration::from_secs(60)));
+                let result = self.run_tool(params, progress, spec, bytes).await;
+                let outcome = match &result {
+                    Err((-32003, _)) => Some(Outcome::PolicyDenied),
+                    Err(_) => Some(Outcome::Malformed),
+                    Ok(value) => value["structuredContent"]["reply"]["outcome"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok()),
+                };
+                if let Some(reason) = &outcome {
+                    log::note!(
+                        Refused,
+                        Step::Tool,
+                        "tool operation returned a refusal",
+                        outcome = reason
+                    );
+                }
+                span.finish(outcome.as_ref());
+                result
+            })
+            .await
+    }
+
+    async fn run_tool(
+        &self,
+        params: &Value,
+        progress: Option<&mpsc::Sender<Value>>,
+        spec: &'static rtk_api::OperationSpec,
+        bytes: Vec<u8>,
+    ) -> Result<Value, (i64, String)> {
         if let Some(scope) = &self.scope
             && !scope.tools.is_empty()
             && !scope.permits(&spec.mcp_name())

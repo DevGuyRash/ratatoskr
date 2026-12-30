@@ -225,7 +225,10 @@ pub(crate) fn queue(
 ) -> Result<OutboxId> {
     let space = declaration.space;
     let record = crate::space::load(ctx.tx, space)?;
-    let declaration = Signed::sign(declaration, ctx.inner.keys().signing())?;
+    let declaration = Signed::sign(
+        crate::egress::with_diagnostics(declaration)?,
+        ctx.inner.keys().signing(),
+    )?;
     crate::egress::check_publication(ctx, space, &declaration)?;
     let inventory = Signed::sign(
         GatewayInventory {

@@ -1954,7 +1954,28 @@ impl Calls {
     }
 
     async fn answer(&self, bytes: &[u8]) -> Result<Answer> {
-        Ok(match decode::<Command>(bytes) {
+        use rtk_env::log::{self, Context, Step};
+        let command = decode::<Command>(bytes);
+        if matches!(&command, Ok(Command::Gate(_))) {
+            return Context::current()
+                .sealed()
+                .scope(self.answer_inner(command, bytes))
+                .await;
+        }
+        let answer = log::observe(Step::Custodian, None, self.answer_inner(command, bytes)).await?;
+        if let Answer::Refused(outcome) = &answer {
+            log::note!(
+                Refused,
+                Step::Custodian,
+                "custodian rejected the command",
+                outcome
+            );
+        }
+        Ok(answer)
+    }
+
+    async fn answer_inner(&self, command: Result<Command>, bytes: &[u8]) -> Result<Answer> {
+        Ok(match command {
             Ok(Command::Describe) => Answer::Description(Box::new((*self.info()).clone())),
             Ok(Command::Provision {
                 principal,
@@ -2493,13 +2514,18 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                     let custodian = custodian.clone();
                     async move {
                         loop {
-                            let frame = stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await?;
+                            let (diagnostics, frame) = stream.recv_call().await?;
                             let request: GateCall = decode(&frame)?;
                             let answer = match request {
                                 GateCall::Use(call)
                                     if index < crate::supervisor::PLATFORM_LIMIT =>
                                 {
-                                    GateAnswer::Use(custodian.use_secret(*call).await)
+                                    GateAnswer::Use(
+                                        diagnostics
+                                            .sealed()
+                                            .scope(custodian.use_secret(*call))
+                                            .await,
+                                    )
                                 }
                                 end if index == crate::supervisor::PLATFORM_LIMIT
                                     && lifecycle_call(&end) =>
@@ -2519,9 +2545,10 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                 let bytes = tokio::select! {
                     _ = context.cancellation.cancelled() => break,
                     Some(error) = failures.recv() => return Err(error),
-                    bytes = context.channel.recv() => Zeroizing::new(bytes?),
+                    bytes = context.channel.recv_call() => bytes?,
                 };
-                let answer = calls.answer(&bytes).await?;
+                let (diagnostics, bytes) = bytes;
+                let answer = diagnostics.scope(calls.answer(&bytes)).await?;
                 context.channel.send(&encode(&answer)?).await?;
             }
             Ok::<_, Error>(())

@@ -60,6 +60,7 @@ mod hash;
 mod hpke;
 mod keyfile;
 mod keystore;
+pub mod log;
 #[cfg(feature = "opaque")]
 mod opaque;
 #[cfg(feature = "openpgp")]

@@ -238,7 +238,7 @@ async fn serve_call(
     installation: &Arc<Installation>,
     service: Service,
 ) -> Result<()> {
-    let bytes = tokio::time::timeout(CALL_WAIT, stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE))
+    let (diagnostics, bytes) = tokio::time::timeout(CALL_WAIT, stream.recv_call())
         .await
         .map_err(|_| Error::refused(Outcome::TimedOut, "custodian call"))??;
     let Some((published, command)) = bytes.split_first_chunk::<DIGEST>() else {
@@ -247,7 +247,9 @@ async fn serve_call(
     // Description is public evidence, not an instruction to change the class
     // of a use already in flight. The gateway verifies it before each request.
     if service == Service::Gateway && command == encode(&Command::Describe)?.as_slice() {
-        stream.send(&encode(&calls.answer(command).await?)?).await?;
+        stream
+            .send(&encode(&diagnostics.scope(calls.answer(command)).await?)?)
+            .await?;
         return Ok(());
     }
     // What is published of a key this custodian has rotated since earns nothing.
@@ -287,7 +289,7 @@ async fn serve_call(
             .await?;
         return Ok(());
     }
-    let answer = calls.answer(command).await?;
+    let answer = diagnostics.scope(calls.answer(command)).await?;
     stream.send(&encode(&answer)?).await?;
     Ok(())
 }
@@ -426,29 +428,32 @@ impl ServicePeer {
         command: &[u8],
         published: Option<[u8; 32]>,
     ) -> Result<Vec<u8>> {
-        let (mut stream, separation) = self.connect().await?;
-        let digest = match separation {
-            Ok(_) => published,
-            Err(_) => None,
-        };
-        let mut frame = Zeroizing::new(Vec::with_capacity(DIGEST + command.len()));
-        frame.extend_from_slice(&digest.unwrap_or_default());
-        frame.extend_from_slice(command);
-        if frame.len() > rtk_ipc::MAX_FRAME_SIZE {
-            return Err(Error::malformed("custodian call size"));
-        }
-        let exchange = async {
-            stream.send(&frame).await?;
-            stream.recv().await
-        };
-        match tokio::time::timeout(ANSWER_WAIT, exchange).await {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(_)) => Err(Error::refused(
-                Outcome::OutcomeUnknown { reason: None },
-                "the custodian's answer was lost",
-            )),
-            Err(_) => Err(Error::refused(Outcome::TimedOut, "custodian call deadline")),
-        }
+        rtk_env::log::observe(rtk_env::log::Step::Custodian, Some(ANSWER_WAIT), async {
+            let (mut stream, separation) = self.connect().await?;
+            let digest = match separation {
+                Ok(_) => published,
+                Err(_) => None,
+            };
+            let mut frame = Zeroizing::new(Vec::with_capacity(DIGEST + command.len()));
+            frame.extend_from_slice(&digest.unwrap_or_default());
+            frame.extend_from_slice(command);
+            if frame.len() > rtk_ipc::MAX_FRAME_SIZE {
+                return Err(Error::malformed("custodian call size"));
+            }
+            let exchange = async {
+                stream.send_call(&frame).await?;
+                stream.recv().await
+            };
+            match tokio::time::timeout(ANSWER_WAIT, exchange).await {
+                Ok(Ok(answer)) => Ok(answer),
+                Ok(Err(_)) => Err(Error::refused(
+                    Outcome::OutcomeUnknown { reason: None },
+                    "the custodian's answer was lost",
+                )),
+                Err(_) => Err(Error::refused(Outcome::TimedOut, "custodian call deadline")),
+            }
+        })
+        .await
     }
 
     /// The statement digest both verified and published, if they are one.

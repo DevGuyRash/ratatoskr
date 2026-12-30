@@ -20,6 +20,32 @@ mod sse;
 pub use client::{LocalClient, LocalStream};
 pub use sse::{SSE_END, SseDecoder, SseEvent, encode_sse_response};
 
+/// Bind diagnostic operation numbers to this build's closed registry.
+pub fn register_diagnostics() {
+    rtk_crypto::log::catalogue(|i| OperationId::ALL.get(i).map(|id| id.as_str()));
+}
+
+/// Private local HTTP only. This header never enters a broker or federation request.
+pub const LOCAL_STORY: &str = "x-rtk-local-story";
+pub fn local_header(headers: &mut http::HeaderMap) {
+    if let Some(id) = rtk_crypto::log::Context::current().local_story()
+        && let Ok(value) = id.wire().parse()
+    {
+        headers.insert(LOCAL_STORY, value);
+    }
+}
+pub fn operation_context(
+    id: OperationId,
+    context: rtk_crypto::log::Context,
+) -> rtk_crypto::log::Context {
+    let context = context.operation(id as usize);
+    if matches!(id, OperationId::SecretUse | OperationId::Run) {
+        context.sealed()
+    } else {
+        context
+    }
+}
+
 mod documents;
 pub mod dto;
 mod error;

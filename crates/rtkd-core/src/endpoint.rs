@@ -338,7 +338,8 @@ impl BrokerSession {
         // Sending session.close alone cannot tell us that the release finished.
         // Keep Drop's kill and reap for cancellation or a stuck child, within the
         // five seconds an owning CLI gives the whole daemon to stop.
-        let started = std::time::Instant::now();
+        let started =
+            rtk_env::log::Span::begin(rtk_env::log::Step::Broker, Some(Duration::from_secs(3)));
         let graceful = async {
             let _ = self.client.stop().await;
             drop(child.stdin.take());
@@ -351,9 +352,10 @@ impl BrokerSession {
             tokio::time::timeout(Duration::from_secs(3), graceful).await,
             Ok(Ok(()))
         ) {
-            tracing::warn!(target: "rtk_service", "forcing the embedded broker to stop");
+            started.finish(Some(&Outcome::Failed));
+        } else {
+            started.finish(None);
         }
-        tracing::debug!(target: "rtk_startup", elapsed = ?started.elapsed(), "embedded broker shutdown");
     }
 }
 
@@ -1605,12 +1607,10 @@ impl EndpointRuntime {
             .stdin(std::process::Stdio::piped());
         command
             .env_clear()
-            .envs(crate::process::child_environment());
+            .envs(crate::process::child_environment())
+            .envs(rtk_env::log::child_env());
         if rtk_env::JsonLinesSink::requested() {
             command.env(rtk_env::JsonLinesSink::DECISION_TRACE, "1");
-        }
-        if tracing::enabled!(target: "rtk_startup", tracing::Level::DEBUG) {
-            command.env("RUST_LOG", "rtk_startup=debug");
         }
         let child = command
             .arg("--config")

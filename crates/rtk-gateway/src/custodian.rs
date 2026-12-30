@@ -303,6 +303,7 @@ impl CustodianProcess {
         #[cfg(windows)]
         command.creation_flags(0x200); // CREATE_NEW_PROCESS_GROUP
         let mut child = command
+            .envs(rtk_sdk::services::env::log::child_env())
             .arg("custodian")
             .arg(state)
             .arg(principal.to_string())

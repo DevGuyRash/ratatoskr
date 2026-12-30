@@ -51,8 +51,27 @@ pub fn bin_path(package: &str, bin: &str) -> PathBuf {
 /// silently reuse a binary built for a different deployment. The saved executable is replaced
 /// atomically, so another test process may be running it while this one saves it again.
 pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> PathBuf {
+    build(package, bin, features, true)
+}
+
+/// For cases that specifically verify the ordinary executable.
+pub fn ordinary_bin(package: &str, bin: &str) -> PathBuf {
+    build(package, bin, &[], false)
+}
+
+fn build(package: &str, bin: &str, features: &[&str], development: bool) -> PathBuf {
     static BUILT: Mutex<BTreeMap<(String, String, String), PathBuf>> = Mutex::new(BTreeMap::new());
+    let root = test_root();
     let mut features = features.to_vec();
+    let defaults = features.is_empty();
+    let development = development
+        && matches!(
+            package,
+            "rtkd" | "rtk-cli" | "rtk-broker" | "rtk-mcp" | "rtk-gateway" | "rtk-calls"
+        );
+    if development {
+        features.push("dev-logs");
+    }
     features.sort_unstable();
     features.dedup();
     let features = features.join(",");
@@ -120,14 +139,14 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
         "cargo built {package}/{bin} but {} does not exist",
         built.display()
     );
-    let saved = if features.is_empty() {
-        let ordinary = layout.profile_dir.join(ORDINARY);
+    let saved = if defaults {
+        let ordinary = root.join(if development { ORDINARY } else { "plain" });
         std::fs::create_dir_all(&ordinary)
             .unwrap_or_else(|e| panic!("cannot create {}: {e}", ordinary.display()));
         ordinary.join(format!("{bin}{suffix}"))
     } else {
         let features = features.replace([',', '/'], "-");
-        layout.profile_dir.join(format!("{bin}-{features}{suffix}"))
+        root.join(format!("{bin}-{features}{suffix}"))
     };
     save_executable(&built, &saved);
     BUILT
@@ -135,6 +154,52 @@ pub fn bin_path_with_features(package: &str, bin: &str, features: &[&str]) -> Pa
         .unwrap_or_else(PoisonError::into_inner)
         .insert(key, saved.clone());
     saved
+}
+
+/// One private capture directory per harness process, outside disposable fixture state.
+/// A command that clears its environment still finds it beside its saved test binary.
+fn test_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = tempfile::Builder::new()
+            .prefix("rtk-test-run-")
+            .tempdir_in(Layout::of_current_exe().profile_dir)
+            .expect("test binary directory")
+            .keep();
+        let logs = root.join("diagnostics");
+        (rtk_crypto::log::PRIVATE.directory)(&logs).expect("private test diagnostics");
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            previous(info);
+            print_tails(&logs);
+        }));
+        root
+    })
+}
+
+pub fn test_logs() -> PathBuf {
+    test_root().join("diagnostics")
+}
+
+fn print_tails(logs: &Path) {
+    use std::io::Write;
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "Ratatoskr process logs: {}", logs.display());
+    let Ok(rows) = rtk_crypto::log::read(rtk_crypto::log::PRIVATE, logs, Default::default()) else {
+        return;
+    };
+    let mut by_process = BTreeMap::new();
+    for row in &rows {
+        by_process
+            .entry(row["pid"].as_u64())
+            .or_insert_with(Vec::new)
+            .push(row);
+    }
+    for rows in by_process.values() {
+        for row in &rows[rows.len().saturating_sub(5)..] {
+            let _ = writeln!(stderr, "{row}");
+        }
+    }
 }
 
 /// Publish `built` under the name `saved` without ever opening for writing a file that a process

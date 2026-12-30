@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+dev-logs = ["rtk-env/dev-logs"]
 default = ["openpgp", "smime"]
 calls = ["dep:rtk-calls"]
 # Hooks that let a test play a dishonest member (a committer that lies in the state it hands over).

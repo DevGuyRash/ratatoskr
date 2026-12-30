@@ -140,7 +140,12 @@ impl Program {
 /// Test fixtures in a resolved `cargo tree` (lines `name vX (…)|features`) of a shipped program.
 /// `rtk` alone carries the rehearsal harness and with it the reference adapter (§21.2).
 pub fn fixtures(program: &Program, tree: &str) -> Vec<String> {
-    const FEATURES: &[&str] = &["cell-test-backend", "adapter-reference", "test-support"];
+    const FEATURES: &[&str] = &[
+        "dev-logs",
+        "cell-test-backend",
+        "adapter-reference",
+        "test-support",
+    ];
     let mut found = Vec::new();
     for line in tree.lines() {
         let Some((package, features)) = line.split_once('|') else {
@@ -149,7 +154,7 @@ pub fn fixtures(program: &Program, tree: &str) -> Vec<String> {
         let name = package.split_whitespace().next().unwrap_or_default();
         let features = features.trim_end_matches("(*)").trim();
         for feature in features.split(',').filter(|f| FEATURES.contains(f)) {
-            if program.name != "rtk" || feature == "cell-test-backend" {
+            if program.name != "rtk" || matches!(feature, "cell-test-backend" | "dev-logs") {
                 found.push(format!("{}: {name} with {feature}", program.name));
             }
         }
@@ -337,6 +342,7 @@ fn stage(
         let program = program.file_name();
         let target = staging.join("usr/bin").join(&program);
         copy(&binaries.join(&program), &target)?;
+        crate::logging::release_binary(&std::fs::read(&target).map_err(|e| e.to_string())?)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
