@@ -130,7 +130,10 @@ where
             )
             .collect::<Vec<_>>()
     };
-    assert_eq!(recorded().await, [prepared.disclosure.intent.clone()]);
+    assert_eq!(
+        recorded().await.as_slice(),
+        std::slice::from_ref(&prepared.disclosure.intent)
+    );
     let key = [
         space.as_bytes().as_slice(),
         prepared.disclosure.intent.statement.ledger_id.as_bytes(),

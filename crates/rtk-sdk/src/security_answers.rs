@@ -140,11 +140,9 @@ impl Endpoint {
             }
             let human =
                 ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
-            if human {
-                if let Some(proposal) = membership.proposal {
-                    crate::ceremony::keep(ctx.tx, &proposal)?;
-                    answer.proposals.push(proposal.id);
-                }
+            if human && let Some(proposal) = membership.proposal {
+                crate::ceremony::keep(ctx.tx, &proposal)?;
+                answer.proposals.push(proposal.id);
             }
             answer.paused |= !crate::egress::posture_allows(ctx, &record, None)?;
             for growth in unseen_growth(ctx, space)? {
