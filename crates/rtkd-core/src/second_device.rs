@@ -1086,6 +1086,18 @@ pub(crate) async fn second_device(state: &Path) -> Result<EndpointRuntime> {
 /// signed statement goes to the daemon's `consent` or `controller` operation. One about the person's
 /// consent is signed sealed: what it says goes along beside it, and only to the person's own devices.
 pub async fn sign_statement(state: &Path) -> Result<()> {
+    sign_with(state, None, None).await
+}
+
+/// A controller agent can co-sign any supported statement. An attester signs only
+/// the opposite direction of a role binding, never as a controller.
+pub async fn sign_with(state: &Path, signer: Option<&Path>, attest: Option<&Path>) -> Result<()> {
+    let signer = signer
+        .map(crate::external_signing::Agent::read)
+        .transpose()?;
+    let attest = attest
+        .map(crate::external_signing::Agent::read)
+        .transpose()?;
     let runtime = second_device(state).await?;
     let mut input = DeviceInput::stdin();
     let line = input
@@ -1136,19 +1148,39 @@ pub async fn sign_statement(state: &Path) -> Result<()> {
     // A recovery window can end while the person is reading the statement.
     let set = endpoint.controller_set().await.map_err(domain)?;
     let keys = held_in(&runtime, &set)?;
-    if keys.is_empty() {
+    if keys.is_empty() && signer.is_none() {
         return Err(Error::refused(
             Outcome::SeparationRequired,
             "this device holds no current controller key for this principal. If you recovered this device, repeat `rtk enroll --admit-recovery` with the same handover and give the latest answer to `rtkd recovery finish` to see whether anyone objected and which keys count.",
         ));
     }
-    let signed =
+    let mut signed =
         SignedControllerStatement::sign_ed25519(statement, &keys.iter().collect::<Vec<_>>())
             .map_err(domain)?;
-    drop(keys);
-    print(&serde_json::json!({
-        "statement": rtk_api::dto::Rce::new(&signed).map_err(domain)?,
-    }))
+    if let Some(agent) = signer {
+        if !set.keys().contains(&agent.key) {
+            return Err(Error::denied("the selected signer is not a controller"));
+        }
+        let signature = agent.controller(&signed.statement).await?;
+        signed
+            .signatures
+            .push((agent.key.id().map_err(domain)?, signature));
+        rtk_env::log::note!(
+            Info,
+            rtk_env::log::Step::Admission,
+            "verified controller statement returned by the selected signing agent"
+        );
+    }
+    let mut reply =
+        serde_json::json!({"statement":rtk_api::dto::Rce::new(&signed).map_err(domain)?});
+    if let Some(agent) = attest {
+        let key = keys
+            .first()
+            .ok_or_else(|| Error::denied("the controller direction needs a local controller"))?;
+        let evidence = agent.evidence(&signed.statement, key).await?;
+        reply["evidence"] = serde_json::json!(rtk_api::dto::Rce::new(&evidence).map_err(domain)?);
+    }
+    print(&reply)
 }
 
 pub(crate) async fn read() -> Result<String> {

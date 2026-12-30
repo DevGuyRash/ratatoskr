@@ -42,6 +42,8 @@ mod error;
 #[cfg(any(unix, windows))]
 pub mod extension;
 #[cfg(any(unix, windows))]
+mod external_signing;
+#[cfg(any(unix, windows))]
 pub mod first_device;
 pub mod forms;
 #[cfg(any(unix, windows))]
