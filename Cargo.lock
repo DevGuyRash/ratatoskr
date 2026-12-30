@@ -793,6 +793,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "capsicum"
+version = "0.4.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbcb0b33b28417c9dc8af6170cf93184f18668e41008c0cf04196958fa866e82"
+dependencies = [
+ "ctor",
+ "libc",
+ "version_check",
+]
+
+[[package]]
 name = "cast5"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1500,6 +1511,16 @@ checksum = "7ed89bf5e2d6dfa1762dcd00e1ef68f1f6070a67e217ce280ab6b53971c3a60d"
 dependencies = [
  "digest 0.11.3",
  "subtle",
+]
+
+[[package]]
+name = "ctor"
+version = "0.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a2785755761f3ddc1492979ce1e48d2c00d09311c39e4466429188f3dd6501"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -6902,6 +6923,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
+ "capsicum",
  "data-encoding",
  "deadpool-postgres",
  "ed25519-dalek 2.2.0",
