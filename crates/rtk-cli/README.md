@@ -349,3 +349,5 @@ Check the rights, threads, expiry and secret handles in `rtk delegate list`. A D
 A remote GD relies on the gateway to enforce its scope. Anyone who steals a bearer credential can act as that delegate. A compromised gateway exposes everything it read for all delegates and every secret its custodian held for them.
 
 Use `rtk space inventory` to see each delegate's principal and class in the parent's declared destinations. Local delegates are announced before credential delivery. Withdrawal follows exit, expiry or revocation through the space sequence, so a disconnected parent can leave a stale entry. The parent's local list also retains recently ended delegates.
+
+At X1, `secret.use` refuses contained process input through an environment variable, a file or standard input. Each requires X2 confinement. The policy names the environment variable or file path. Standard input and the HTTP Basic authorization header have fixed positions and take no name. Every contained use requires a rate limit.

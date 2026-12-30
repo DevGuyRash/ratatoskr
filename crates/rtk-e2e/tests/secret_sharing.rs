@@ -1059,7 +1059,23 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
     );
     let canary = Canary::generate(&mut OsRng);
     let give_to = async |who| {
-        let plan = put(&person, credential(space, VALUE_LEN, &[(who, 5)], &[])).await;
+        let mut metadata = credential(space, VALUE_LEN, &[(who, 5)], &[]);
+        if who == b_is {
+            let forms = [
+                ContainedForm::Env {
+                    name: "CREDENTIAL".into(),
+                },
+                ContainedForm::File {
+                    path: "/run/credential".into(),
+                },
+                ContainedForm::Stdin {},
+            ];
+            metadata["policy"]["contained_uses"] = serde_json::json!(forms.map(|form| serde_json::json!({
+                "form":form, "destination":{"kind":"executable","digest":"12".repeat(32),"arguments":[]},
+                "rate":{"uses":10,"per":60000}
+            })));
+        }
+        let plan = put(&person, metadata).await;
         give(&person, &phone, plan.unwrap(), canary.value()).await
     };
     let (for_b, for_c) = (give_to(b_is).await, give_to(c_is).await);
@@ -1069,6 +1085,33 @@ async fn agents_that_share_a_custodian_each_get_the_same_value_for_themselves() 
     .await;
     assert_eq!(b.remaining(for_c).await, None);
     assert_eq!(c.remaining(for_b).await, None);
+
+    // §12.6. The mediated caller has a live grant and separate custody, but no X2 process.
+    let classes = b.daemon.context.current_classes().await;
+    assert_eq!(classes.enforcement, EnforcementClass::X1);
+    assert_eq!(classes.custodian, CustodianClass::Sc1);
+    for index in 0..3 {
+        let request = SecretUseRequest {
+            space,
+            handle: for_b,
+            request: rtk_types::RequestId::from_bytes([80 + index; 16]),
+            use_name: format!("contained-{index}"),
+            args: serde_json::json!({}),
+            deadline: b.endpoint().now().saturating_add(DurationMs::from_mins(1)),
+        };
+        let reply = b.daemon.call::<ops::SecretUse>(&request).await.reply;
+        assert!(
+            matches!(
+                reply,
+                Reply::Reported {
+                    outcome: Outcome::CapabilityAbsent,
+                    ..
+                }
+            ),
+            "{index}: {reply:?}"
+        );
+    }
+    assert_eq!(b.remaining(for_b).await, Some(5));
 
     let reply = revoke(&person, for_b).await;
     assert!(matches!(reply, Reply::Completed { .. }), "{reply:?}");
