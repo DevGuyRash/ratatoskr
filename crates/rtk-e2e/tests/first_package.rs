@@ -63,33 +63,7 @@ fn only_a_witnessed_package_under_the_reviewed_genesis_reaches_disk() {
         witnessed(&log, now.checked_sub(DurationMs::from_days(30)).unwrap()),
         witnessed(&log, now),
     ];
-    let mut trust = support::trust();
-    trust.log_key = TransparencySigningKey::from_seed(ORIGIN, NoteRole::Log, &[9; 32])
-        .unwrap()
-        .public_key();
-    trust.witnesses.witnesses.push(support::witness(4));
-    let mut list = WitnessList::new(0, 2, trust.witnesses.witnesses.clone(), None);
-    list.signatures = [7, 8]
-        .into_iter()
-        .map(|seed| sign_witness_list(&key(seed, KeyClass::ReleaseSigner), &list).unwrap())
-        .collect();
-    let members = list
-        .witnesses
-        .iter()
-        .cloned()
-        .map(|w| reviewed(w, &history))
-        .collect();
-    let config = ReleaseConfiguration {
-        trust,
-        genesis: Some(Genesis { list, members }),
-        installer_artifact: Some(ReleaseArtifact {
-            version: 2,
-            digest: [0; 32],
-        }),
-        endpoint: "https://release.example/package".into(),
-        ca: vec![],
-        addresses: vec![],
-    };
+    let config = reviewed_channel(&history);
     let package = support::package(&mut log, 3, b"public package", None);
     let mut record = ReleaseRecord {
         update: package.update,
@@ -148,41 +122,6 @@ fn only_a_witnessed_package_under_the_reviewed_genesis_reaches_disk() {
     );
     assert_eq!(std::fs::read(path("verified")).unwrap(), b"public package");
     assert!(!run(&config, &record, &package.artifact).status.success());
-
-    // The same signed pool is the deployment default of the packaged server.
-    let channels = path("share/ratatoskr/channels");
-    std::fs::create_dir_all(&channels).unwrap();
-    std::fs::create_dir(path("bin")).unwrap();
-    let program = path("bin").join(binary.file_name().unwrap());
-    std::fs::copy(&binary, &program).unwrap();
-    let channel = channels.join("rtkd.rce");
-    let server = path("server");
-    let init = || {
-        std::process::Command::new(&program)
-            .args(["server", "init", "--dir"])
-            .arg(&server)
-            .args(["--domain", "example.org", "--address", "127.0.0.1:443"])
-            .args(["--operator", "Example Org", "--jurisdiction", "NL"])
-            .args(["--infrastructure", "our own rack"])
-            .output()
-            .unwrap()
-    };
-    std::fs::write(&channel, rtk_codec::to_vec(&bad).unwrap()).unwrap();
-    assert!(!init().status.success());
-    assert!(!server.exists());
-    std::fs::write(&channel, rtk_codec::to_vec(&config).unwrap()).unwrap();
-    let initialized = init();
-    assert!(
-        initialized.status.success(),
-        "{}",
-        String::from_utf8_lossy(&initialized.stderr)
-    );
-    let layout = rtkd_core::server::Layout::new(&server).unwrap();
-    let selected = layout.read_connection().unwrap().kt.witnesses;
-    assert_eq!(selected.k, config.trust.witnesses.k);
-    assert_eq!(selected.witnesses, config.trust.witnesses.witnesses);
-    selected.validate_pins().unwrap();
-    pool_verifier(&program, &channel, config.clone());
 
     // A real list change, logged under the old quorum. The package that follows it
     // needs the newcomer to reach quorum. Only the signed review varies across attempts.
@@ -321,4 +260,98 @@ fn pool_verifier(
     );
     let result: Value = serde_json::from_slice(&installed.stdout).unwrap();
     assert_eq!(result["checked_pool_verifiers"], 1);
+}
+
+fn reviewed_channel(history: &[CheckpointNote; 2]) -> ReleaseConfiguration {
+    let mut trust = support::trust();
+    trust.log_key = TransparencySigningKey::from_seed(ORIGIN, NoteRole::Log, &[9; 32])
+        .unwrap()
+        .public_key();
+    trust.witnesses.witnesses.push(support::witness(4));
+    let mut list = WitnessList::new(0, 2, trust.witnesses.witnesses.clone(), None);
+    list.signatures = [7, 8]
+        .into_iter()
+        .map(|seed| sign_witness_list(&key(seed, KeyClass::ReleaseSigner), &list).unwrap())
+        .collect();
+    let members = list
+        .witnesses
+        .iter()
+        .cloned()
+        .map(|w| reviewed(w, history))
+        .collect();
+    ReleaseConfiguration {
+        trust,
+        genesis: Some(Genesis { list, members }),
+        installer_artifact: Some(ReleaseArtifact {
+            version: 2,
+            digest: [0; 32],
+        }),
+        endpoint: "https://release.example/package".into(),
+        ca: vec![],
+        addresses: vec![],
+    }
+}
+
+fn packaged(
+    dir: &std::path::Path,
+) -> (std::path::PathBuf, std::path::PathBuf, ReleaseConfiguration) {
+    let binary = rtk_testkit::bin_path("rtkd", "rtkd");
+    let path = |name: &str| dir.join(name);
+    let now = rtk_env::SystemClock.now();
+    let mut log = RecordLog::open(ORIGIN.into(), MemoryStore::new()).unwrap();
+    log.append(b"public release".to_vec()).unwrap();
+    let config = reviewed_channel(&[
+        witnessed(&log, now.checked_sub(DurationMs::from_days(30)).unwrap()),
+        witnessed(&log, now),
+    ]);
+    // The same signed pool is the deployment default of the packaged server.
+    let channels = path("share/ratatoskr/channels");
+    std::fs::create_dir_all(&channels).unwrap();
+    std::fs::create_dir(path("bin")).unwrap();
+    let program = path("bin").join(binary.file_name().unwrap());
+    std::fs::copy(&binary, &program).unwrap();
+    let channel = channels.join("rtkd.rce");
+    std::fs::write(&channel, rtk_codec::to_vec(&config).unwrap()).unwrap();
+    (program, channel, config)
+}
+
+#[test]
+fn a_packaged_server_selects_the_reviewed_pool() {
+    let directory = tempfile::tempdir().unwrap();
+    let (program, channel, config) = packaged(directory.path());
+    let mut bad = config.clone();
+    bad.genesis.as_mut().unwrap().list.signatures.pop();
+    let server = directory.path().join("server");
+    let init = || {
+        std::process::Command::new(&program)
+            .args(["server", "init", "--dir"])
+            .arg(&server)
+            .args(["--domain", "example.org", "--address", "127.0.0.1:443"])
+            .args(["--operator", "Example Org", "--jurisdiction", "NL"])
+            .args(["--infrastructure", "our own rack"])
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&channel, rtk_codec::to_vec(&bad).unwrap()).unwrap();
+    assert!(!init().status.success());
+    assert!(!server.exists());
+    std::fs::write(&channel, rtk_codec::to_vec(&config).unwrap()).unwrap();
+    let initialized = init();
+    assert!(
+        initialized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    let layout = rtkd_core::server::Layout::new(&server).unwrap();
+    let selected = layout.read_connection().unwrap().kt.witnesses;
+    assert_eq!(selected.k, config.trust.witnesses.k);
+    assert_eq!(selected.witnesses, config.trust.witnesses.witnesses);
+    selected.validate_pins().unwrap();
+}
+
+#[test]
+fn only_a_reviewed_key_can_be_a_pool_verifier() {
+    let directory = tempfile::tempdir().unwrap();
+    let (program, channel, config) = packaged(directory.path());
+    pool_verifier(&program, &channel, config);
 }
