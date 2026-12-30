@@ -27,6 +27,31 @@ const UNJOURNALED: &[u8] = b"credential-renewal-unjournaled";
 /// When this device last took on a renewal of its own credential.
 const RENEWED_AT: &[u8] = b"credential-renewed-at";
 
+/// Refresh the public role snapshot only from binding evidence this issuer verified.
+fn with_roles(
+    ctx: &Ctx<'_>,
+    held: &rtk_proto::PrincipalCredential,
+) -> Result<rtk_proto::PrincipalCredential> {
+    let mut next = held.clone();
+    next.external_roles.clear();
+    for binding in crate::identity_bindings::live(ctx, held.principal_id)? {
+        if binding.revoked_at().is_none()
+            && binding.validity_start() <= ctx.now
+            && ctx.now < binding.expiry()
+        {
+            next.external_roles.push(rtk_proto::CredentialRole {
+                key: binding.key().id()?,
+                role: binding.role(),
+                valid_from: binding.validity_start(),
+                expires: binding.expiry(),
+            });
+        }
+    }
+    next.external_roles
+        .sort_by_key(|r| (r.key.0, r.role.kt_name(), r.valid_from));
+    Ok(next)
+}
+
 /// Take on `renewal` where it renews the credential held for its principal; `false` where it
 /// changes nothing or does not check.
 fn adopt(ctx: &Ctx<'_>, renewal: &CredentialRenewal) -> Result<bool> {
@@ -202,7 +227,8 @@ impl Endpoint {
                 _ => certificate.clone(),
             };
             certificate.verify(&live, ctx.now)?;
-            let renewal = CredentialRenewal::sign(held, certificate, &authority, ctx.now)?;
+            let renewal =
+                CredentialRenewal::sign(&with_roles(ctx, held)?, certificate, &authority, ctx.now)?;
             if !adopt(ctx, &renewal)? {
                 return Err(Outcome::PolicyInputStale.into());
             }
@@ -283,7 +309,7 @@ impl Endpoint {
                 return Ok(None);
             }
             let certificate = ctx.identity()?.authority;
-            match CredentialRenewal::sign(held, certificate, &authority, ctx.now) {
+            match CredentialRenewal::sign(&with_roles(ctx,held)?, certificate, &authority, ctx.now) {
                 Ok(renewal) => Ok(Some(IdentityRecord::Renewal(renewal))),
                 Err(error) => {
                     tracing::warn!(target: "rtk_sdk", %principal, outcome = %error.outcome(), "a credential could not be renewed");

@@ -78,6 +78,7 @@ fn fixture() -> Fixture {
     let principal = Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                external_roles: Vec::new(),
                 enrollment_passkey: None,
                 reissued: false,
                 home_nonce: None,

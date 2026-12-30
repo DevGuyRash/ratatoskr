@@ -74,6 +74,7 @@ fn identity(seed: u8, domain: &str) -> (Principal, SigningKey, OrgRoot) {
     )
     .unwrap();
     let credential = PrincipalCredential {
+        external_roles: Vec::new(),
         enrollment_passkey: None,
         reissued: false,
         home_nonce: None,
