@@ -1054,7 +1054,9 @@ impl<T: PlatformTransport> Bridge<T> {
         if account.platform != config.platform || account.workspace != config.namespace {
             return Err(Outcome::PolicyDenied.into());
         }
-        let (link, offer, said) = self.start_plan(&account, keep_on_platform).await?;
+        let (link, offer, said) = self
+            .start_plan(&account, counterpart, keep_on_platform)
+            .await?;
         if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. }) && !keep_on_platform
         {
             return Ok(Started {
@@ -1297,6 +1299,7 @@ impl<T: PlatformTransport> Bridge<T> {
     pub(crate) async fn start_plan(
         &self,
         account: &Account,
+        counterpart: PrincipalId,
         keep_on_platform: bool,
     ) -> Result<(
         Option<crate::identity::LinkedAccount>,
@@ -1316,7 +1319,13 @@ impl<T: PlatformTransport> Bridge<T> {
         let said = if matches!(offer, crate::identity::StartOffer::NativeOrBridged { .. })
             && !keep_on_platform
         {
-            format!("{NATIVE_OFFER} {}", crate::identity::BRIDGED_OFFER)
+            // Only the authenticated principal ID and the closed platform vocabulary enter
+            // this command. The person chooses their own target and handle on their device.
+            format!(
+                "{NATIVE_OFFER} On your device run `rtk dm {counterpart} --notify {} TARGET HANDLE`. Replace TARGET with your own destination and HANDLE with your notification credential handle. If consent is pending, repeat once they join. {}",
+                account.platform.name(),
+                crate::identity::BRIDGED_OFFER
+            )
         } else {
             bridged_label(&account.user, self.principal().await?, account.platform)
         };

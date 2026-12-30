@@ -499,3 +499,71 @@ async fn minimal_build_reports_notify_capability_absent_through_the_daemon_api()
     drop(runtime);
     server.shutdown().await;
 }
+
+#[cfg(feature = "notify")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_notify_from_the_cli_is_visible_to_the_other_person() {
+    let f = governance::Fixture::with_humans(2, &[0, 1]).await;
+    let (owner, peer) = (&f.members[0], &f.members[1]);
+    let space = owner
+        .endpoint()
+        .create_space(
+            owner
+                .release_template(rtk_policy::SpaceTemplate::Direct)
+                .unwrap(),
+            rtk_sdk::SpaceKind::Direct {
+                peer: peer.principal(),
+            },
+        )
+        .await
+        .unwrap();
+    owner.publish_space(space).await.unwrap();
+    governance::admit(owner, peer, owner, space).await;
+    let api = Api::start(f.dirs[0].path(), owner.clone()).await;
+    let other = Api::start(f.dirs[1].path(), peer.clone()).await;
+    let credential = email_notice(space).credential.unwrap();
+    let token = api.context().tokens.mint(&mut rand_core::OsRng).unwrap();
+    let cli = tokio::task::spawn_blocking(|| rtk_testkit::bin_path("rtk-cli", "rtk"))
+        .await
+        .unwrap();
+    let output = tokio::process::Command::new(cli)
+        .current_dir(f.dirs[0].path())
+        .env("RTK_API_SOCKET", f.dirs[0].path().join("api.sock"))
+        .env("RTK_API_TOKEN", token.authorization_header().as_str())
+        .args([
+            "--json",
+            "dm",
+            &peer.principal().to_string(),
+            "--notify",
+            "email",
+            "owner@example.test",
+            &credential.to_string(),
+        ])
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    governance::until(async || {
+        let inventory = completed(
+            other
+                .call::<ops::SpaceInventory>(&SpaceRequest { space })
+                .await,
+        );
+        inventory.declared_destinations.contains("Email")
+            && inventory.declared_destinations.contains("notify")
+    })
+    .await;
+    assert_eq!(
+        peer.endpoint()
+            .space_info(space)
+            .await
+            .unwrap()
+            .members
+            .len(),
+        2
+    );
+    api.close().await;
+    other.close().await;
+    f.close().await;
+}

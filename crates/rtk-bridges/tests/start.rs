@@ -457,6 +457,10 @@ async fn a_user_with_an_enrolled_device_is_offered_a_direct_space_and_chooses_th
     let told = j.told("U-bob");
     assert_eq!(told.len(), said + 1);
     assert!(told[said].starts_with(NATIVE_OFFER), "{}", told[said]);
+    assert!(told[said].contains(&format!(
+        "rtk dm {} --notify slack TARGET HANDLE",
+        j.s.carol.principal
+    )));
     assert_eq!(j.counterpart(&j.s.carol).await, Default::default());
     // Keeping to the platform makes the pair that names the linked principal.
     j.talks("U-bob", &format!("{CAROL_HANDLE} here")).await;

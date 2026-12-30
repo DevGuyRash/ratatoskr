@@ -996,6 +996,7 @@ pub struct Invocation {
     pub(crate) passphrase: Option<rtk_crypto::Passphrase>,
     /// The terms of `rtk invite SPACE --link`, told again with the link's URL.
     pub(crate) invited: Option<invite_link::Told>,
+    pub(crate) direct_notify: Option<(rtk_api::dto::Platform, String, rtk_types::SecretHandleId)>,
     pub(crate) bundle_output: Option<PathBuf>,
     pub(crate) replace_backup: Option<PathBuf>,
     /// The program of a delegate this command stays with until it has ended.
@@ -1019,6 +1020,7 @@ impl Invocation {
             uploads: Vec::new(),
             passphrase: None,
             invited: None,
+            direct_notify: None,
             bundle_output: None,
             replace_backup: None,
             delegate_program: None,
