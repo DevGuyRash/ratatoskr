@@ -528,7 +528,7 @@ fn release_requires_the_provider_runs_even_with_no_claims() {
     let directory = tempfile::tempdir().unwrap();
     let logs = directory.path().join("programs");
     std::fs::create_dir(&logs).unwrap();
-    let check = || evidence::require_release_runs(directory.path()).unwrap_err();
+    let check = || evidence::require_release_runs(directory.path(), "linux").unwrap_err();
     assert!(check().contains("rtk-mls.test.lifecycle"));
     let log = logs.join("rtk-mls.test.lifecycle.log");
     let case = "test three_members_aad_removal_exporters_and_epoch_stale ... ";
@@ -536,4 +536,106 @@ fn release_requires_the_provider_runs_even_with_no_claims() {
     assert!(check().contains("missing passing release case"));
     std::fs::write(&log, format!("{case}ok\n")).unwrap();
     assert!(check().contains("rtk-store.test.apply_state"));
+}
+
+#[test]
+fn release_requires_applicable_cases_on_each_platform() {
+    use std::io::Write;
+    for os in ["linux", "macos", "windows"] {
+        let dir = tempfile::tempdir().unwrap();
+        let results = dir.path();
+        let logs = results.join("programs");
+        let records = results.join("capability-runs/fixture");
+        std::fs::create_dir(&logs).unwrap();
+        std::fs::create_dir_all(&records).unwrap();
+        let log = |program: &str, case: &str| {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(logs.join(format!("{program}.log")))
+                .unwrap();
+            writeln!(file, "test {case} ... ok").unwrap();
+        };
+        log(
+            "rtk-mls.test.lifecycle",
+            "three_members_aad_removal_exporters_and_epoch_stale",
+        );
+        log(
+            "rtk-store.test.apply_state",
+            "sqlite_domain_tables_and_burn_commit_with_journal_progress",
+        );
+        for case in [
+            "differential_numeric_results_and_traps",
+            "differential_structural_and_resource_corpus",
+        ] {
+            log("rtk-wasm.test.runtime.all-features", case);
+        }
+        let cases = [
+            (
+                "rtk-types.test.bounds",
+                "every_section_3_9_row_has_its_prd_default_and_bound",
+                "core.security-bounds",
+            ),
+            (
+                "rtk-types.test.bounds",
+                "stricter_values_pass_and_looser_values_fail_bound_violated",
+                "core.security-bounds",
+            ),
+            (
+                "rtk-types.test.bounds",
+                "a_value_of_the_wrong_unit_fails_closed",
+                "core.security-bounds",
+            ),
+            (
+                "rtk-sdk.test.label_contract",
+                "the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy",
+                "core.admission-validation",
+            ),
+            ("rtk-sdk.test.archives", "archives_on_sqlite", "NG-02"),
+            (
+                "rtk-sdk.test.links",
+                "shortener::a_cached_shortener_destination_cannot_serve_a_burned_snapshot",
+                "NG-06",
+            ),
+            (
+                "rtkd-core.test.ops_identity_controller",
+                "a_compromised_keys_loosening_is_reverted_and_explained",
+                "NG-18",
+            ),
+            (
+                "rtk-store-pg.test.topology",
+                "promotion_fences_predecessor_and_serializes_duplicate_evidence_writers",
+                "NG-19",
+            ),
+        ];
+        let base = context();
+        for (program, case, id) in cases {
+            let mut run = base.clone();
+            run.case = case.into();
+            run.configuration =
+                format!("default-features;postgres=18;test-executable;features=[];x86_64-{os}");
+            run.target = if id.starts_with("NG-") {
+                ResultTarget::Group(id.into())
+            } else {
+                ResultTarget::Capability(id.parse().unwrap())
+            };
+            if os == "windows" && id == "NG-18" {
+                run.outcome = RunOutcome::Skipped;
+            } else {
+                log(program, case);
+                run.outcome = RunOutcome::Passed;
+            }
+            let path = records.join(format!("{}.rce", case.replace(':', "_")));
+            if id == "NG-19" {
+                let check = || evidence::require_release_runs(results, os);
+                assert!(check().unwrap_err().contains("missing release evidence"));
+                run.outcome = RunOutcome::Skipped;
+                std::fs::write(&path, rtk_codec::to_vec(&run).unwrap()).unwrap();
+                assert!(check().unwrap_err().contains("did not pass"));
+                run.outcome = RunOutcome::Passed;
+            }
+            std::fs::write(path, rtk_codec::to_vec(&run).unwrap()).unwrap();
+        }
+        evidence::require_release_runs(results, os).unwrap();
+    }
 }

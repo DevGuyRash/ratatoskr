@@ -64,6 +64,7 @@ fn main() -> ExitCode {
             ("release", None, None) => run_ci().and_then(|()| {
                 evidence::require_release_runs(
                     &workspace::target_dir(&workspace::root()).join("xtask-results"),
+                    std::env::consts::OS,
                 )
             }),
             ("parts", None, None) => list_parts(),

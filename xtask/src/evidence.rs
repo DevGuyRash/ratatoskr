@@ -2,7 +2,9 @@
 //! pairs. Ordinary test success never grants runtime-fault, interoperability or review status.
 pub mod reach;
 use rtk_crypto::{KeyClass, SigningKey, StatementClass};
-use rtk_labels::evidence::{EvidenceKind, EvidenceManifest, ResultRecord, RunOutcome};
+use rtk_labels::evidence::{
+    EvidenceKind, EvidenceManifest, ResultRecord, ResultTarget, RunOutcome,
+};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -436,6 +438,17 @@ fn write_test_result(
     std::fs::write(scope.join(format!("{result_hash}.rce")), bytes).map_err(|e| e.to_string())
 }
 
+fn case_target(target: &str) -> Result<ResultTarget, String> {
+    if rtk_labels::evidence::NAMED_GROUPS.contains(&target) {
+        Ok(ResultTarget::Group(target.into()))
+    } else {
+        target
+            .parse()
+            .map(ResultTarget::Capability)
+            .map_err(|e: rtk_types::ParseError| e.to_string())
+    }
+}
+
 fn test_result(
     hash: [u8; 32],
     configuration: &str,
@@ -454,15 +467,7 @@ fn test_result(
         completed_at: rtk_types::Timestamp::from_millis(
             u64::try_from(completed_at).map_err(|e| e.to_string())?,
         ),
-        target: if rtk_labels::evidence::NAMED_GROUPS.contains(&target) {
-            rtk_labels::evidence::ResultTarget::Group(target.into())
-        } else {
-            rtk_labels::evidence::ResultTarget::Capability(
-                target
-                    .parse()
-                    .map_err(|e: rtk_types::ParseError| e.to_string())?,
-            )
-        },
+        target: case_target(target)?,
         kind: EvidenceKind::Implementation,
         outcome,
     };
@@ -472,7 +477,10 @@ fn test_result(
 /// §22.2. Require a fresh full run on *every* release, including replacements
 /// inside a provider that leave the package name and version unchanged. Called
 /// only after the complete CI verdict on the freshly emptied results directory.
-pub fn require_release_runs(results: &Path) -> Result<(), String> {
+pub fn require_release_runs(results: &Path, os: &str) -> Result<(), String> {
+    // The whole controller suite has cfg(unix). Its absence on Windows
+    // earns no group coverage and cannot satisfy a claim requiring NG-18.
+    let mut excluded = std::collections::BTreeSet::new();
     let gaps = crate::results::unproven(results)?;
     if !gaps.is_empty() {
         return Err(gaps.join("\n"));
@@ -508,28 +516,34 @@ pub fn require_release_runs(results: &Path) -> Result<(), String> {
     }
     let mut pending = std::collections::BTreeSet::new();
     for &(package, suite, case, target) in CASES {
+        let key = (case.to_owned(), case_target(target)?);
+        if suite == "ops_identity_controller" && os == "windows" {
+            excluded.insert(key);
+            continue;
+        }
         log_passed(&format!("{package}.test.{suite}"), case)?;
-        pending.insert((case.to_owned(), target.to_owned()));
+        pending.insert(key);
     }
     for entry in std::fs::read_dir(results.join("capability-runs")).map_err(|e| e.to_string())? {
         let path = entry.map_err(|e| e.to_string())?.path();
         for record in read_records(&path, false)? {
             let run = record.run();
-            if run.outcome != RunOutcome::Passed {
+            let key = (run.case.clone(), run.target.clone());
+            if run.outcome == RunOutcome::Failed
+                || (run.outcome == RunOutcome::Skipped && !excluded.contains(&key))
+            {
                 return Err(format!("release case {} did not pass", run.case));
             }
-            use rtk_labels::evidence::ResultTarget;
-            let target = match &run.target {
-                ResultTarget::Capability(id) => id.to_string(),
-                ResultTarget::Group(group) => group.clone(),
-                _ => continue,
-            };
-            if run.kind == EvidenceKind::Implementation
+            if run.outcome == RunOutcome::Passed
+                && run.kind == EvidenceKind::Implementation
+                && run.configuration.starts_with("default-features;")
                 && run
                     .configuration
-                    .starts_with("default-features;test-executable;")
+                    .split(';')
+                    .any(|part| part == "test-executable")
+                && run.configuration.ends_with(&format!("-{os}"))
             {
-                pending.remove(&(run.case.clone(), target));
+                pending.remove(&key);
             }
         }
     }
