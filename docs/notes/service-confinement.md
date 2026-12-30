@@ -19,4 +19,4 @@ App Sandbox isn't applied. It comes with entitlements in the signature of a prog
 
 ## FreeBSD
 
-Neither the separate service users, Capsicum nor the VNET jail is written. The class table reports `capability-absent`.
+A system install creates separate service accounts and rc.d scripts. The launcher confines agents in a jail with its own network stack. The platform table requires a completed launch for the X2 claim. A user install provides neither the jail nor separate custody. Capsicum confinement is absent from this build. The system installation and jail still need native validation.
