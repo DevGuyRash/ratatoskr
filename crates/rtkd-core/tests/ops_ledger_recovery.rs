@@ -92,9 +92,12 @@ async fn a_duplicate_ordinal_revokes_the_key_and_tells_the_creator_to_rotate() {
         .await
         .unwrap();
     client.wait_accepted(out, WAIT).await.unwrap();
+    let first = endpoint.now();
     for seq in 1..=2 {
         let signed = Signed::sign(
             UseLedgerEntry {
+                // Historical debits still count without a separate observation.
+                receipt: None,
                 seq,
                 handle,
                 event: LedgerEvent::Use,
@@ -113,7 +116,7 @@ async fn a_duplicate_ordinal_revokes_the_key_and_tells_the_creator_to_rotate() {
                     slice: policy.budget.slices[0].id,
                     ordinal: 1,
                 }),
-                at: endpoint.now(),
+                at: first.saturating_add(DurationMs::from_millis(seq)),
                 outcome: None,
                 reveal_equivalent: false,
                 echo_detected: false,

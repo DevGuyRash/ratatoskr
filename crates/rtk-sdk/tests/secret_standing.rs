@@ -795,8 +795,27 @@ async fn conflicting_uses(again: Again) {
                 .unwrap()
                 .stamp()
         };
-        Signed::sign(
+        let at = world
+            .pki
+            .now()
+            .saturating_add(rtk_types::DurationMs::from_millis(seq));
+        let signer = &signers[index];
+        let digest = rtk_crypto::sha256(&signer.verifying_key().to_bytes());
+        let device = rtk_types::DeviceId::from_bytes(digest[..16].try_into().unwrap());
+        let receipt = rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::SecretUsed,
+            rtk_proto::ReceiptSubject::SecretUse {
+                handle: gift.handle,
+                use_name: policy.uses[0].name.clone(),
+                destination: "bound".into(),
+            },
+            rtk_proto::Issuer::Device(device),
+            at,
+        )
+        .unwrap();
+        let signed = Signed::sign(
             UseLedgerEntry {
+                receipt: Some(Box::new(Signed::sign(receipt, signer).unwrap())),
                 readers: readers.clone(),
                 scope: Some(LedgerScope {
                     space,
@@ -812,19 +831,22 @@ async fn conflicting_uses(again: Again) {
                 use_name: policy.uses[0].name.clone(),
                 destination: "bound".into(),
                 stamp: Some(stamp),
-                at: world
-                    .pki
-                    .now()
-                    .saturating_add(rtk_types::DurationMs::from_millis(seq)),
+                at,
                 outcome: None,
                 reveal_equivalent: false,
                 echo_detected: false,
                 attempt: None,
                 on_behalf_of: None,
             },
-            &signers[index],
+            signer,
         )
-        .unwrap()
+        .unwrap();
+        assert!(
+            UseLedgerEntry::verify_receipt(&signed, &signer.verifying_key())
+                .unwrap()
+                .is_some()
+        );
+        signed
     };
     let thread = creator
         .endpoint
@@ -855,12 +877,16 @@ async fn conflicting_uses(again: Again) {
         let mut retry = left.statement.clone();
         retry.seq = seq;
         retry.stamp = None;
+        if outcome.is_some() {
+            retry.receipt = None;
+        }
         retry.outcome = outcome;
         publish(&first, &a, &Signed::sign(retry, &signers[0]).unwrap()).await;
     }
     // A custodian put back from a copy reports once more how a use ended that was open in it.
     let mut settled = left.statement.clone();
     settled.seq = 9;
+    settled.receipt = None;
     settled.outcome = Some(Outcome::OutcomeUnknown { reason: None });
     publish(&first, &a, &Signed::sign(settled, &signers[0]).unwrap()).await;
     if !partitioned {

@@ -119,6 +119,8 @@ struct Debit {
 fn same_use(first: &Debit, second: &Debit) -> bool {
     let plain = |debit: &Debit| UseLedgerEntry {
         seq: 0,
+        // Only a successful settlement has a receipt. It describes the outcome, not the debit.
+        receipt: None,
         outcome: None,
         echo_detected: false,
         ..debit.record.statement.clone()
