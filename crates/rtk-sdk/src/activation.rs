@@ -902,6 +902,7 @@ impl Endpoint {
                     || held.requester == me
                     || held.result.is_some()
                     || held.deadline <= ctx.now
+                    || crate::request_close::closed_at(ctx.tx, space, request)?.is_some()
                     || crate::safety::asked_before(ctx, held.message())?
                     || !crate::ops::addressed(ctx.tx, &record, &held.header.statement, me)?
                 {

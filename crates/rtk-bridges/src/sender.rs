@@ -248,7 +248,12 @@ impl<T: PlatformTransport> Sender<T> {
             let message = row.message;
             let candidate = if row.commit {
                 (grown && !announced).then_some((Event::NewMember, None, false))
-            } else if row.author == me {
+            } else if row.author == me
+                || (row.kind == Kind::Request
+                    && !row.view_limited
+                    && config.mode.summary_interval().is_some())
+            {
+                // Periodic summaries count open work at the interval boundary.
                 None
             } else if row.kind == Kind::Control {
                 self.asks_for_decision(space, message, me)
@@ -375,6 +380,66 @@ impl<T: PlatformTransport> Sender<T> {
         Locator::parse(text).ok()
     }
 
+    async fn request_summary(
+        &self,
+        registration: &Registration,
+        aliases: &LocalAliases,
+        now: Timestamp,
+    ) -> Result<Option<Batch>> {
+        if !registration.requests_due(now).await? {
+            return Ok(None);
+        }
+        let config = registration.config();
+        let Mode::Notify { opt_ins, .. } = config.mode else {
+            return Err(Outcome::PolicyDenied.into());
+        };
+        let mut ids = BTreeSet::new();
+        for request in self
+            .endpoint
+            .open_requests(usize::MAX)
+            .await
+            .map_err(mapped)?
+        {
+            if request.space != config.space || request.deadline <= now {
+                continue;
+            }
+            match self.endpoint.message_facts(request.message).await {
+                Ok(facts) if !facts.view_limited => {
+                    ids.insert(request.message);
+                }
+                Ok(_) => {}
+                Err(error) => match mapped(error) {
+                    Error(Outcome::NotVisible | Outcome::TargetBurned) => {}
+                    error => return Err(error),
+                },
+            }
+        }
+        let Some(&source) = ids.last() else {
+            registration.no_open_requests(now).await?;
+            return Ok(None);
+        };
+        let locator = self
+            .locator_for(registration, source, Event::Request)
+            .await
+            .ok_or(Error(Outcome::NotVisible))?;
+        let notice = crate::notice::Notice::build(
+            aliases,
+            config.space,
+            Event::Request,
+            ids.len() as u64,
+            locator,
+            None,
+            opt_ins,
+        )
+        .map_err(mapped)?;
+        Ok(Some(Batch {
+            notice,
+            source,
+            ids,
+            open_requests: true,
+        }))
+    }
+
     async fn flush(
         &self,
         registration: &Registration,
@@ -382,14 +447,20 @@ impl<T: PlatformTransport> Sender<T> {
         now: Timestamp,
         mut report: Pass,
     ) -> Result<Pass> {
-        let mut eligible = BTreeSet::new();
-        for message in registration.pending().await? {
-            if self.endpoint.message_facts(message).await.is_ok() {
-                eligible.insert(message);
+        let batch = if let Some(requests) = self.request_summary(registration, aliases, now).await?
+        {
+            requests
+        } else {
+            let mut eligible = BTreeSet::new();
+            for message in registration.pending().await? {
+                if self.endpoint.message_facts(message).await.is_ok() {
+                    eligible.insert(message);
+                }
             }
-        }
-        let Some(batch) = registration.digest(aliases, &eligible, now).await? else {
-            return Ok(report);
+            let Some(batch) = registration.digest(aliases, &eligible, now).await? else {
+                return Ok(report);
+            };
+            batch
         };
         let request = fresh_request();
         registration.begin_flight(&batch, request, now).await?;

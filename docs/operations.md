@@ -638,3 +638,7 @@ Use `rtk role create` in the group to name the agent principal directly in the h
 With both `space:admin` and `notice:post`, run `rtk notice post --args @FILE`. Set `safety` to `true` inside the file’s `notice` object alongside `text`, `scope` and `expiry`. Omit it for an ordinary pin. Set it again when replacing a safety notice. Members see the classification in `rtk notice list` and in agent briefings. Dispatch consent cannot suppress a safety notice.
 
 Joining brings active space notices with their original authors and deadlines. It leaves out cancelled, replaced, expired, burned and view-limited notices. Post a standalone notice without quotes, attachments or a restricted audience for newcomers. Use `space` or a descriptive label such as `build` for everyone, `role:operator` for holders of the operator role, or `principal:ID` for one principal. Scopes select what goes into a briefing. Everyone who can read the notice board can still list the notices.
+
+## Receive periodic updates
+
+When registering for notify, choose `summary` with an hourly or daily cadence. The platform receives separate bucketed counts for new members, messages and requests still open for you. The request notice links to one open request. Unfinished work appears again at the next interval, even in a quiet space. Cancelled, closed and expired requests drop out. View-limited activity can only produce a new-message notice. Immediate delivery reports arrivals once.

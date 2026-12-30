@@ -647,3 +647,86 @@ async fn delayed_notice(boundary: &'static str) {
     );
     assert_eq!(s.fake.count(), 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn periodic_summary_counts_only_work_still_open_and_repeats_it_until_closed() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(
+        Mode::Notify {
+            opt_ins: OptIns::default(),
+            cadence: Cadence::Hourly,
+            choice: DigestChoice::Summary,
+        },
+        false,
+    )
+    .await;
+    let poster = &s.alice.endpoint;
+    let thread = poster.space_info(s.space).await.unwrap().main_thread;
+    let ask = async || {
+        let lifetime = DurationMs::from_hours(3);
+        let capability = poster
+            .request_capability(s.space, "send".into(), lifetime)
+            .await
+            .unwrap();
+        let (id, request) = poster
+            .request(rtk_sdk::RequestSpec {
+                space: s.space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability,
+                deadline: poster.now().saturating_add(lifetime),
+                parent: None,
+                audience: rtk_proto::Audience::Principals([s.bob.principal].into()),
+                wake: rtk_types::WakeLevel::None,
+                wake_targets: Default::default(),
+            })
+            .await
+            .unwrap();
+        let seq = s.a.wait_accepted(id, sdk::WAIT).await.unwrap();
+        sdk::eventually(&s.bob.endpoint, || async {
+            s.bob.endpoint.space_info(s.space).await.unwrap().cursor >= seq
+        })
+        .await;
+        request
+    };
+    let cancel = async |request| {
+        let id = poster
+            .safety_control(
+                s.space,
+                rtk_delivery::SafetyCommand::Cancel {
+                    request,
+                    cleanup: Vec::new(),
+                    reason: "no longer needed".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let seq = s.a.wait_accepted(id, sdk::WAIT).await.unwrap();
+        sdk::eventually(&s.bob.endpoint, || async {
+            s.bob.endpoint.space_info(s.space).await.unwrap().cursor >= seq
+        })
+        .await;
+    };
+    let first = ask().await;
+    let second = ask().await;
+    let manual = rtk_env::ManualClock::new(s.world.pki.now());
+    let sender = s.sender(Arc::new(manual.clone()));
+    let pass = || sender.pass(&s.registration, &s.aliases);
+    assert!(!pass().await.unwrap().delivered);
+    cancel(first).await;
+    for n in 1..=2 {
+        manual.advance(DurationMs::from_hours(1));
+        let report = pass().await.unwrap();
+        assert!(report.delivered, "{report:?}");
+        let notices = s.notices();
+        assert_eq!(notices.len(), n);
+        assert_eq!(notices[n - 1]["event"], "request");
+        assert_eq!(notices[n - 1]["count"], "1");
+        assert!(!pass().await.unwrap().delivered);
+    }
+    cancel(second).await;
+    manual.advance(DurationMs::from_hours(1));
+    assert!(!pass().await.unwrap().delivered);
+    assert_eq!(s.fake.count(), 2);
+}
