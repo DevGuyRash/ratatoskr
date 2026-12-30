@@ -1063,13 +1063,21 @@ async fn holder_url(
                 .to_owned(),
         )
     };
-    let parsed = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
+    let mut parsed = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
+    if parsed.verify_final_origin().is_err() {
+        let network = endpoint
+            .link_network(parsed.destination().origin().as_str())
+            .await?;
+        rtk_links::client::resolve_box(&network, &mut parsed)
+            .await
+            .map_err(domain)?;
+    }
     let public =
         rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url()).map_err(domain)?;
     if public.id() != link {
         return Err(Error::refused(Outcome::TargetMismatch, "link URL"));
     }
-    Ok(url)
+    parsed.fragment.share(public.as_str()).map_err(domain)
 }
 
 async fn passphrase_of(

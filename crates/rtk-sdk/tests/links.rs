@@ -4781,6 +4781,13 @@ mod shortener {
         assert!(fragment.starts_with("v1."));
         // A holder opens the shortened URL natively: one GET to the shortener resolves it, the
         // fragment stays on the holder's device, and the broker serves the box.
+        let ports = [shop.world.port, common::port_of(&shop.fake.url())];
+        let network = loopback_network(&shop.world.ca, shop.world.pki.clock.clone(), &ports);
+        let opened = alice
+            .open_snapshot(&share, None, false, &network)
+            .await
+            .unwrap();
+        assert_eq!(opened.messages.len(), 1);
         let boxed = shop.open(&share).await.unwrap();
         assert!(boxed.starts_with(b"age-encryption.org"));
         // What the shortener holds is the long URL without a fragment, and the lifetime and

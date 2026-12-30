@@ -124,6 +124,9 @@ impl Endpoint {
         self.run(move |ctx| super::require_level(ctx.tx, level))
             .await?;
         let mut open = OpenUrl::parse(url).map_err(mapped)?;
+        rtk_links::client::resolve_box(network, &mut open)
+            .await
+            .map_err(mapped)?;
         let public = PublicLinkUrl::parse(open.destination().url()).map_err(mapped)?;
         let origin = public.origin().as_str().to_owned();
         let passphrase = passphrase

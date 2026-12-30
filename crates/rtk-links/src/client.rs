@@ -51,6 +51,22 @@ pub async fn fetch_box(
     .await
 }
 
+/// Resolve a short name before checking the requested identifier. A caller can then
+/// choose the final origin's network and reject a mismatch before a consuming POST.
+pub async fn resolve_box(network: &Network, url: &mut OpenUrl) -> Result<()> {
+    if url.verify_final_origin().is_err() {
+        let location =
+            shortener_location(network, url.destination().clone(), Limits::default()).await?;
+        url.redirect(&location)?;
+        rtk_env::log::note!(
+            Debug,
+            rtk_env::log::Step::Link,
+            "resolved short link to pinned origin"
+        );
+    }
+    url.verify_final_origin()
+}
+
 /// Native fetchers provide their accepted OHTTP route and disclosure callback (§5, A4).
 /// The existing URL, size, origin and box parser guards remain shared with direct opening.
 pub async fn fetch_box_with<F, Fut>(
@@ -67,11 +83,7 @@ where
         response_bytes: linkbox::MAX_BOX_BYTES,
         ..Limits::default()
     };
-    if url.verify_final_origin().is_err() {
-        let location = shortener_location(network, url.destination().clone(), limits).await?;
-        url.redirect(&location)?;
-    }
-    url.verify_final_origin()?;
+    resolve_box(network, url).await?;
     let method = if redeem {
         http::Method::POST
     } else {

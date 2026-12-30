@@ -3002,7 +3002,7 @@ async fn seal_deposit(
         .transpose()
         .map_err(|_| malformed("link passphrase"))?
         .map(rtk_crypto::Passphrase::new);
-    let opened = native_open(
+    let (opened, resolved) = native_open(
         NativeOpen {
             url: rtk_links::urls::OpenUrl::parse(&deposit.url)
                 .map_err(|error| (error.outcome(), "link URL".to_owned()))?,
@@ -3032,7 +3032,7 @@ async fn seal_deposit(
     let mut key = [0; 16];
     rand_core::OsRng.fill_bytes(&mut key);
     let request = LinkPostRequest {
-        credential_transfer: Some(stage(Zeroizing::new(deposit.url.as_bytes().to_vec()))),
+        credential_transfer: Some(stage(Zeroizing::new(resolved.as_bytes().to_vec()))),
         passphrase_transfer: deposit.passphrase.map(stage),
         link: descriptor.provenance.statement.link,
         ciphertext,
@@ -3432,7 +3432,7 @@ impl From<(Outcome, String)> for NativeRefusal {
 async fn native_open(
     native: NativeOpen,
     state_dir: Option<&Path>,
-) -> Result<rtk_links::linkbox::OpenedBox, NativeRefusal> {
+) -> Result<(rtk_links::linkbox::OpenedBox, Zeroizing<String>), NativeRefusal> {
     let state = state_dir
         .map(Path::to_owned)
         .unwrap_or_else(crate::default_state_dir);
@@ -3477,6 +3477,11 @@ async fn native_open(
     let link = rtk_links::urls::PublicLinkUrl::parse(url.destination().url())
         .map_err(|error| (error.outcome(), "link public URL".to_owned()))?
         .id();
+    // Pass on the already resolved target. A short alias may allow only one visit.
+    let resolved = url
+        .fragment
+        .share(url.destination().url())
+        .map_err(|error| (error.outcome(), "pinned link URL".to_owned()))?;
     let fragment = url.fragment;
     let origin = fragment.origin().clone();
     let compute =
@@ -3514,7 +3519,7 @@ async fn native_open(
         .await
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?
         .map_err(|error| (error.outcome(), "link provenance".to_owned()))?;
-    Ok(opened)
+    Ok((opened, resolved))
 }
 
 fn emit_native_open(
@@ -5461,7 +5466,7 @@ where
     }
     if let Some(native) = invocation.native_open.take() {
         return match native_open(native, trusting.as_deref()).await {
-            Ok(opened) => emit_native_open(operation, opened, cli.json),
+            Ok((opened, _)) => emit_native_open(operation, opened, cli.json),
             Err(refusal) => refusal.emit(operation, cli.json),
         };
     }
