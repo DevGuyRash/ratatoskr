@@ -6,7 +6,7 @@ use crate::{DelegateRegistration, DelegateService, Error, Gateway, Result, launc
 use rtk_sdk::services::{
     api::{OperationId, Request, dto},
     crypto::{self, rand_core::RngCore},
-    ipc, policy,
+    ipc, labels, policy,
     proto::DerivativeValue,
     types::{
         DelegateClass, HasOutcome, Outcome, PrincipalId, ProposalId, RequestId, SpaceId, Timestamp,
@@ -526,7 +526,7 @@ fn delegate_view(
         credential_proposal,
         credential_file: None,
         started: false,
-        isolation: rtk_labels::catalog::GATEWAY_ISOLATION.into(),
+        isolation: labels::catalog::GATEWAY_ISOLATION.into(),
         isolation_unavailable: None,
         exit: None,
         output: None,
