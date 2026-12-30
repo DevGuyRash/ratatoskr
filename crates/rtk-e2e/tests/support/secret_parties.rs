@@ -844,6 +844,7 @@ pub async fn destination(
     let provision = rtkd_core::custody::NetworkProvision {
         ca: ca.cert_der().to_vec(),
         postgres: None,
+        ports: Vec::new(),
         destinations: vec![rtkd_core::custody::PinnedDestination {
             origin,
             addresses: vec![addr.ip()],

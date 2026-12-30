@@ -10,6 +10,8 @@
 
 #[cfg(any(unix, windows))]
 pub mod agent;
+#[cfg(all(any(unix, windows), feature = "notify"))]
+pub mod agent_services;
 #[cfg(any(unix, windows))]
 pub mod api;
 #[cfg(any(unix, windows))]

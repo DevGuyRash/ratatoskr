@@ -1622,6 +1622,7 @@ async fn shared_shlink_pins_the_exact_server_in_the_activation_policy() {
             spki: [0xcd; 32],
         }],
         postgres: None,
+        ports: Vec::new(),
     };
     std::fs::write(
         state.path().join("custodian-network.rce"),
@@ -2602,6 +2603,43 @@ async fn a_mail_credential_names_its_smtp_and_imap_servers() {
             )
             .await
     };
+    // Only the operator opens a port beside 443 (PRD §17.3), and the refusal has the line to add.
+    let open = |ports: &[&str]| {
+        std::fs::write(
+            state.path().join("custodian-network.rce"),
+            rtk_codec::to_vec(&rtkd_core::custody::NetworkProvision {
+                ports: ports.iter().map(|port| (*port).to_owned()).collect(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    for (opened, line) in [
+        (&[][..], r#""ports": ["smtps:465", "imaps:993"]"#),
+        (&["smtps:465"], r#""ports": ["smtps:465", "imaps:993"]"#),
+        (
+            &["imaps:465", "smtps:993"],
+            r#""ports": ["imaps:465", "smtps:993", "smtps:465", "imaps:993"]"#,
+        ),
+    ] {
+        if !opened.is_empty() {
+            open(opened);
+        }
+        let Reply::Reported {
+            outcome: Outcome::PolicyDenied,
+            reason: Some(reason),
+            ..
+        } = put("smtps://mail.example.org", "imaps://mail.example.org")
+            .await
+            .unwrap()
+            .reply
+        else {
+            panic!("a closed port");
+        };
+        assert!(reason.contains(line), "{reason}");
+    }
+    open(&["smtps:465", "smtp:587", "imaps:993", "imap:143"]);
     for (send, receive) in [
         ("smtps://mail.example.org", "imaps://mail.example.org"),
         ("smtp://mail.example.org:587", "imap://mail.example.org"),

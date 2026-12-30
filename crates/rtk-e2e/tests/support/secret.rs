@@ -251,6 +251,7 @@ impl Fixture {
                     spki: api.spki(),
                 }],
                 postgres,
+                ports: Vec::new(),
             };
             std::fs::write(
                 state.path().join("custodian-network.rce"),

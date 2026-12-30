@@ -143,7 +143,7 @@ async fn scenario() {
         space,
         principal: bridge,
         platform: rtk_api::dto::Platform::Slack,
-        mode: BridgeMode::Mirror,
+        mode: Some(BridgeMode::Mirror),
         operator: OPERATOR.into(),
         infrastructure: "Acme Cloud".into(),
         stance: Platform::Slack.outbound_kind().default_stance(),
@@ -172,6 +172,11 @@ async fn scenario() {
     assert_eq!(registration.kind, Some(RegistrationKind::Bridge));
     assert_eq!(registration.readers, [bridge]);
     assert!(
+        registration.disclosure.contains("Slack, which keeps"),
+        "{}",
+        registration.disclosure
+    );
+    assert!(
         !registration
             .withheld_authors
             .contains(&base.alice.principal)
@@ -194,13 +199,38 @@ async fn scenario() {
         daemon
             .call::<ops::BridgeAttach>(&BridgeAttachRequest {
                 platform: rtk_api::dto::Platform::Email,
-                mode: BridgeMode::RelaySealed,
+                mode: Some(BridgeMode::RelaySealed),
                 stance: Platform::Email.outbound_kind().default_stance(),
                 ..attach.clone()
             })
             .await,
         Outcome::Malformed,
     );
+    // A request that names no mode is a mirror, and one for mail that gives a certificate is not.
+    for (platform, relay_certificate, mode) in [
+        (rtk_api::dto::Platform::Slack, None, BridgeMode::Mirror),
+        (
+            rtk_api::dto::Platform::Email,
+            Some("a certificate".to_owned()),
+            BridgeMode::RelaySealed,
+        ),
+    ] {
+        let foretold = completed(
+            daemon
+                .call::<ops::Preflight>(&PreflightRequest {
+                    action: PreflightAction::Bridge(BridgeAttachRequest {
+                        platform,
+                        mode: None,
+                        relay_certificate,
+                        ..attach.clone()
+                    }),
+                    cached_only: false,
+                })
+                .await,
+        );
+        let registration = foretold.registration.expect("a registration");
+        assert_eq!(registration.mode, Some(RegistrationMode::Bridge(mode)));
+    }
     // Attaching is a ceremony on an enrolled device. The approval names the platform and states
     // what it keeps (PRD §17.6).
     let first = ceremony_id(daemon.call::<ops::BridgeAttach>(&attach).await);
@@ -355,6 +385,13 @@ async fn scenario() {
     assert!(explained.mermaid.is_some());
     let detail = explained.detail.expect("detail").to_string();
     assert!(detail.contains(OPERATOR), "{detail}");
+    for told in [
+        "plaintext reaches the bridge operator and Slack",
+        "Confidentiality from the bridge operator: none",
+        "Deletion on a platform: advisory, no bound",
+    ] {
+        assert!(detail.contains(told), "{told:?} in {detail}");
+    }
     // The bridge adopts what was announced and nothing else.
     let adopted = sdk_until(&base, || async {
         let found = base.bridge.adopt().await.unwrap();
@@ -721,7 +758,7 @@ async fn start_talking() {
     .await;
     assert!(
         pair.label_text
-            .contains("The bridge operator and slack read everything here."),
+            .contains("The bridge operator and Slack read everything here."),
         "{}",
         pair.label_text
     );
@@ -734,7 +771,7 @@ fn attach_request(base: &Base) -> BridgeAttachRequest {
         space: base.space,
         principal: base.member.principal,
         platform: rtk_api::dto::Platform::Slack,
-        mode: BridgeMode::Mirror,
+        mode: Some(BridgeMode::Mirror),
         operator: OPERATOR.into(),
         infrastructure: "Acme Cloud".into(),
         stance: Platform::Slack.outbound_kind().default_stance(),

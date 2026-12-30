@@ -2721,8 +2721,9 @@ async fn run(
         // space (PRD §6.11, §17.6). Every other daemon delivers its own notify registrations and
         // runs the attaching principal's side of its bridges.
         #[cfg(feature = "notify")]
-        let (notify, bridges, webhooks, bridge_service) = match bridge {
+        let (notify, bridges, webhooks, for_agents, bridge_service) = match bridge {
             Some(role) => (
+                None,
                 None,
                 None,
                 None,
@@ -2741,6 +2742,10 @@ async fn run(
                     context.clone(),
                 )),
                 Some(rtkd_core::webhooks::WebhookWorker::start(
+                    context.clone(),
+                    custodian_peer.clone(),
+                )),
+                Some(rtkd_core::agent_services::AgentServices::start(
                     context.clone(),
                     custodian_peer,
                 )),
@@ -2980,6 +2985,9 @@ async fn run(
         }
         #[cfg(feature = "notify")]
         {
+            if let Some(for_agents) = for_agents {
+                for_agents.shutdown().await;
+            }
             if let Some(notify) = notify {
                 notify.shutdown().await;
             }

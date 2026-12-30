@@ -554,6 +554,28 @@ impl Egress {
     fn id(&self) -> RegistrationId {
         self.registration.config().id
     }
+    fn source(&self) -> String {
+        format!(
+            "ratatoskr:principal/{}",
+            self.registration.config().registrant
+        )
+    }
+    /// What a sink that is a Ratatoskr deployment itself registers this sender with (§25 E4), signed
+    /// by `signer`. Encrypted events have no signed time that such a sink could read, so there is no
+    /// profile of them.
+    pub(crate) fn sender_profile(
+        &self,
+        signer: &rtk_crypto::SigningKey,
+    ) -> Result<Option<rtk_webhooks::ingest::Published>> {
+        if self.age_recipient.is_some() {
+            return Ok(None);
+        }
+        let mode = self.registration.config().signing_mode;
+        rtk_webhooks::ingest::SenderProfile::ratatoskr(self.source(), mode)
+            .publish(signer)
+            .map(Some)
+            .map_err(domain)
+    }
     fn event_path(&self, state: &Path, event: &EventId) -> Result<PathBuf> {
         let name = data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(event.as_str().as_bytes()));
         Ok(directory(state)?.join(format!("{}-{name}.event", self.id().to_bare_string())))
@@ -585,11 +607,25 @@ impl WebhookWorker {
         context: Arc<DispatchContext>,
         gate: G,
     ) -> Self {
+        Self::serving(context, gate, true)
+    }
+    /// The same for a local agent of an installation, whose own worker has the listener for both.
+    pub(crate) fn start_for_agent<G: rtk_bridges::transport::Gate + 'static>(
+        context: Arc<DispatchContext>,
+        gate: G,
+    ) -> Self {
+        Self::serving(context, gate, false)
+    }
+    fn serving<G: rtk_bridges::transport::Gate + 'static>(
+        context: Arc<DispatchContext>,
+        gate: G,
+        listens: bool,
+    ) -> Self {
         let stop = CancellationToken::new();
         let stopping = stop.clone();
         let task = tokio::spawn(async move {
             tokio::select! {
-                () = run(context.clone(), Arc::new(gate), stopping.clone()) => {}
+                () = run(context.clone(), Arc::new(gate), listens, stopping.clone()) => {}
                 () = retire_pings(&context) => {}
             }
         });
@@ -636,6 +672,7 @@ async fn retire_pings(context: &DispatchContext) {
 async fn run<G: rtk_bridges::transport::Gate + 'static>(
     context: Arc<DispatchContext>,
     gate: Arc<G>,
+    listens: bool,
     stop: CancellationToken,
 ) {
     let workers = match Workers::new(WorkerLimits {
@@ -676,7 +713,9 @@ async fn run<G: rtk_bridges::transport::Gate + 'static>(
             () = stop.cancelled() => break,
             _ = ticker.tick() => {}
         }
-        listener.keep(&context, &gate, &custody).await;
+        if listens {
+            listener.keep(&context, &gate, &custody).await;
+        }
         if let Err(error) = custody.tell_rejections(false).await {
             tracing::debug!(outcome = %error.outcome(), "rejected signatures not yet on record");
         }
@@ -808,20 +847,22 @@ async fn round(
         if hook.registration.challenge_due(now)
             && hook.registration.pending_challenge(now).is_none()
         {
-            challenge(&runtime, &mut hook.registration, now)?;
+            challenge(&runtime, &mut hook, now)?;
             changed = true;
         }
-        let verified = hook.registration.pending_challenge(now).is_none();
+        // The sink serves a token that names the new key before the old one stops signing. A delivery
+        // whose outcome nobody knows may still be sent again.
+        let unproven = hook.registration.rotation_pending();
         let oldest = hook
             .jobs
             .iter()
-            .filter(|job| job.state == JobState::Waiting)
+            .filter(|job| matches!(job.state, JobState::Waiting | JobState::Unknown))
             .map(|job| job.queued)
             .min();
         let before = hook.keys.len();
         hook.keys.retain(|key| {
             key.retired.is_none_or(|retired| {
-                !verified
+                unproven
                     || now < retired.saturating_add(defaults::RETRY_HORIZON)
                     || oldest.is_some_and(|queued| queued < retired)
             })
@@ -945,12 +986,17 @@ pub(crate) async fn registration_status(
 /// Challenge the sink's origin (§17.3): the owner serves the token it is shown there.
 pub(crate) fn challenge(
     runtime: &EndpointRuntime,
-    registration: &mut Registration,
+    hook: &mut Egress,
     now: Timestamp,
 ) -> Result<()> {
-    registration
+    let key = hook.keys.first().and_then(|key| match key.material {
+        Material::Ed25519 { public, .. } => Some(public),
+        Material::Shared(_) => None,
+    });
+    hook.registration
         .challenge(
             runtime.bridge_signer()?.as_ref(),
+            key,
             &mut rtk_crypto::OsRng,
             now,
         )
@@ -1762,10 +1808,7 @@ impl Plan {
         FrozenEvent::egress(
             EgressEvent {
                 id: self.event.clone(),
-                source: &format!(
-                    "ratatoskr:principal/{}",
-                    hook.registration.config().registrant
-                ),
+                source: &hook.source(),
                 created: self.created,
                 message: self.message,
                 ledger,

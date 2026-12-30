@@ -239,7 +239,9 @@ impl ProviderFake {
         let signing = match provider {
             // Twilio signs with the account's own auth token.
             Provider::Twilio => credential.clone().into_bytes(),
-            Provider::Telnyx => rtk_crypto::sha256(random_hex().as_bytes()).to_vec(),
+            Provider::Telnyx | Provider::Discord => {
+                rtk_crypto::sha256(random_hex().as_bytes()).to_vec()
+            }
             _ => random_hex().into_bytes(),
         };
         let state = Arc::new(Mutex::new(Inner {
@@ -341,6 +343,10 @@ impl ProviderFake {
     pub fn public_key(&self) -> String {
         data_encoding::BASE64.encode(self.telnyx_key().verifying_key().as_bytes())
     }
+    /// The public key Discord's portal shows for an application.
+    pub fn application_key(&self) -> String {
+        data_encoding::HEXLOWER.encode(self.telnyx_key().verifying_key().as_bytes())
+    }
     fn telnyx_key(&self) -> ed25519_dalek::SigningKey {
         let seed: [u8; 32] = self.signing.as_slice().try_into().expect("a 32-byte seed");
         ed25519_dalek::SigningKey::from_bytes(&seed)
@@ -432,6 +438,47 @@ impl ProviderFake {
             "ping",
             json!({"zen": "Keep it logically awesome.", "hook_id": 1}),
         )
+    }
+    /// A request of Slack's HTTP mode, signed at `now`: an event is JSON, a command a form.
+    pub fn slack_request(&self, body: &str, now: i64) -> Callback {
+        let signed = format!("v0:{now}:{body}");
+        let tag = rtk_crypto::hmac_sha256(&self.signing, signed.as_bytes());
+        let form = !body.starts_with('{');
+        Callback {
+            headers: headers(&[
+                (
+                    "content-type",
+                    if form {
+                        "application/x-www-form-urlencoded"
+                    } else {
+                        "application/json"
+                    },
+                ),
+                ("x-slack-request-timestamp", &now.to_string()),
+                (
+                    "x-slack-signature",
+                    &format!("v0={}", data_encoding::HEXLOWER.encode(&tag)),
+                ),
+            ]),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+    /// An interaction as Discord sends it to an application that named an address for them.
+    pub fn discord_request(&self, body: &Value, now: i64) -> Callback {
+        use ed25519_dalek::Signer;
+        let body = body.to_string();
+        let tag = self.telnyx_key().sign(format!("{now}{body}").as_bytes());
+        Callback {
+            headers: headers(&[
+                ("content-type", "application/json"),
+                ("x-signature-timestamp", &now.to_string()),
+                (
+                    "x-signature-ed25519",
+                    &data_encoding::HEXLOWER.encode(&tag.to_bytes()),
+                ),
+            ]),
+            body: body.into_bytes(),
+        }
     }
     fn github(&self, event: &str, body: Value) -> Callback {
         let body = body.to_string().into_bytes();

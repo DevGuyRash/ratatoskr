@@ -353,10 +353,7 @@ async fn read(input: BackupReadRequest, context: &DispatchContext) -> Result<Bac
         next: more
             .then(|| messages.last().map(|message| message.message))
             .flatten(),
-        messages: messages
-            .into_iter()
-            .map(|held| sdk.archived_view(held.into()).map_err(domain))
-            .collect::<Result<_>>()?,
+        messages: super::message::archived(sdk, messages).await?,
     })
 }
 

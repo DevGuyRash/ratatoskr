@@ -402,16 +402,26 @@ async fn explain(
             let posts = mirror_history(endpoint, &view).await?;
             #[cfg(not(feature = "notify"))]
             let posts: Vec<(rtk_types::MessageRef, rtk_types::Timestamp, bool)> = Vec::new();
+            let assurance = super::bridge::assurance(
+                endpoint,
+                view.space,
+                view.mode,
+                view.platform,
+                &view.operator,
+                &view.infrastructure,
+            )
+            .await;
             result.detail = Some(serde_json::json!({
+                "assurance": assurance,
                 "posts": posts.iter().map(|(message, at, placeholder)| serde_json::json!({
                     "message": message, "reported_at": at, "placeholder": placeholder,
                 })).collect::<Vec<_>>(),
                 "bridge": view,
                 "plaintext_recipient": format!(
-                    "{} (operated by {}) and {} read what crosses; the platform keeps what it receives",
+                    "{} (operated by {}): {}",
                     view.principal,
                     if view.operator.is_empty() { "an undeclared operator, counted as host-operated" } else { view.operator.as_str() },
-                    format!("{:?}", view.platform).to_lowercase(),
+                    assurance.statement,
                 ),
                 "removed": revoked,
                 "opt_in": "attaching approves the bridge; each author opts in separately",
@@ -424,8 +434,8 @@ async fn explain(
                 kind: Some(rtk_api::dto::RegistrationKind::Bridge),
                 mode: Some(rtk_api::dto::RegistrationMode::Bridge(view.mode)),
                 declaration: format!(
-                    "the bridge member {} is a declared plaintext recipient; the {:?} platform keeps what it receives",
-                    view.principal, view.platform
+                    "the bridge member {} is a declared plaintext recipient; {}",
+                    view.principal, assurance.statement
                 ),
                 deliveries: posts.iter().map(|(_, at, _)| delivered(*at)).collect(),
                 notices: posts
@@ -2667,7 +2677,7 @@ async fn preflight_other(
         PreflightAction::Bridge(bridge) => {
             let preview = super::bridge::preflight(context, bridge).await?;
             let authorization = preview.authorization;
-            let relay_sealed = matches!(bridge.mode, rtk_proto::BridgeMode::RelaySealed);
+            let relay_sealed = preview.mode == rtk_proto::BridgeMode::RelaySealed;
             let projections = endpoint
                 .consent_projections(space, info.members.iter().copied().collect())
                 .await
@@ -2706,12 +2716,24 @@ async fn preflight_other(
                     .err()
                     .map(|outcome| format!("space approval: {outcome}"))
             };
+            let assurance = super::bridge::assurance(
+                endpoint,
+                space,
+                preview.mode,
+                bridge.platform,
+                &bridge.operator,
+                &bridge.infrastructure,
+            )
+            .await;
             registration = Some(RegistrationPrediction {
                 level: None,
                 kind: Some(RegistrationKind::Bridge),
-                mode: Some(RegistrationMode::Bridge(bridge.mode)),
+                mode: Some(RegistrationMode::Bridge(preview.mode)),
                 readers: vec![bridge.principal],
-                disclosure: "the bridge member and its platform read what an opted-in author's message carries; attaching opts no author in".into(),
+                disclosure: format!(
+                    "{}, of what an opted-in author's message carries; attaching opts no author in",
+                    assurance.statement
+                ),
                 withheld_authors,
                 forbidding_rule,
             });

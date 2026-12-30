@@ -525,6 +525,13 @@ impl AgentDirectory {
     pub(crate) async fn run(&self, token: TokenId) -> Option<RunBinding> {
         self.0.lock().await.runs.get(&token).cloned()
     }
+    /// Serve an endpoint that is open already as one of the local agents, without a credential.
+    #[doc(hidden)]
+    pub async fn adopt(&self, endpoint: Arc<crate::endpoint::EndpointRuntime>, state_dir: PathBuf) {
+        let mut state = self.0.lock().await;
+        let principal = endpoint.principal();
+        state.agents.insert(principal, (None, endpoint, state_dir));
+    }
     /// The endpoint and state directory of every local agent.
     pub(crate) async fn bindings(&self) -> Vec<(Arc<crate::endpoint::EndpointRuntime>, PathBuf)> {
         self.0

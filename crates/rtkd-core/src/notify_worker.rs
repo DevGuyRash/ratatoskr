@@ -140,14 +140,19 @@ async fn run<G: Gate + 'static>(
         }
         let scan = async {
             let runtime = context.endpoint()?;
+            let records = crate::ops::notify::enabled::records(&context.state_dir).await?;
+            // An agent that registered nothing needs no note-to-self for its notices.
+            if records.is_empty() {
+                return Ok(None);
+            }
             let client = runtime.sequencer().await?;
             let (carrier, _) = runtime.ensure_solo().await?;
-            let records = crate::ops::notify::enabled::records(&context.state_dir).await?;
-            Ok::<_, Error>((runtime, client, carrier, records))
+            Ok::<_, Error>(Some((runtime, client, carrier, records)))
         }
         .await;
         let (runtime, client, carrier, records) = match scan {
-            Ok(scan) => scan,
+            Ok(Some(scan)) => scan,
+            Ok(None) => continue,
             Err(error) => {
                 // No endpoint, broker or carrier yet is normal during startup.
                 tracing::debug!(outcome = %error.outcome(), "notify pass skipped");

@@ -1180,6 +1180,7 @@ impl World {
                     spki: api.spki(),
                 }],
                 postgres: None,
+                ports: Vec::new(),
             })
             .unwrap(),
         )

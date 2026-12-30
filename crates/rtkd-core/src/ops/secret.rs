@@ -1192,14 +1192,20 @@ async fn plan_record(
     }
     // Every agent of the installation uses its custodian, whose destinations the operator pinned
     // in the installation's own directory.
-    let installation = context.agents.installation_of(endpoint).await;
-    let provisioned = installation
-        .as_ref()
-        .map_or(context.state_dir.as_path(), |owner| owner.state_directory());
+    let provisioned = &network_directory(context, endpoint).await;
+    if *local
+        && !matches!(&context.custodian, Some(peer) if peer.names_own_network())
+        && let Some(closed) =
+            crate::custody::closed_ports(provisioned, policy.uses.iter().filter_map(sent_to))?
+    {
+        for (protocol, port) in &closed.missing {
+            rtk_custodian::note_closed_port(rtk_env::log::Step::Custodian, *protocol, *port);
+        }
+        return Err(closed.refusal());
+    }
     if let Some(provision) = crate::custody::network_provision(provisioned)? {
         for clause in &mut policy.uses {
-            // A verdict is given where the key is, and nothing is sent.
-            if clause.name == "bound:webhook-verify:verify" {
+            if sent_to(clause).is_none() {
                 continue;
             }
             if let Destination::Origin {
@@ -1225,7 +1231,7 @@ async fn plan_record(
                     None if *local => {
                         return Err(Error::refused(
                             Outcome::PolicyDenied,
-                            "secret destination is not operator-pinned",
+                            "the custodian's network file (`rtk operator show custodian-network`) names its destinations, and this secret's is not among them",
                         ));
                     }
                     None => {}
@@ -1773,6 +1779,27 @@ fn veiled_clause(index: usize, input: &rtk_api::dto::VeiledUseInput) -> Result<U
         rate: None,
         twin: None,
     })
+}
+
+/// Where the network file of the custodian that `endpoint` uses is: its installation's directory.
+pub(crate) async fn network_directory(
+    context: &DispatchContext,
+    endpoint: &crate::endpoint::EndpointRuntime,
+) -> std::path::PathBuf {
+    match context.agents.installation_of(endpoint).await {
+        Some(owner) => owner.state_directory().to_owned(),
+        None => context.state_dir.clone(),
+    }
+}
+
+/// The origin a use sends to. A webhook's verdict is given where the key is, and nothing is sent.
+pub(crate) fn sent_to(clause: &UseClause) -> Option<&str> {
+    match &clause.destination {
+        Destination::Origin { origin, .. } if clause.name != "bound:webhook-verify:verify" => {
+            Some(origin)
+        }
+        _ => None,
+    }
 }
 
 /// A bound use of an adapter built into this binary (§7.11 "Bound uses"): its operation, effect

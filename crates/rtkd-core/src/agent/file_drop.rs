@@ -179,6 +179,7 @@ async fn pass(
             shared: content.shared,
             origin: content.origin,
             host_readable: content.host_readable,
+            trust: Some(content.trust),
         };
         let (kept, wrote) = blocking(move || {
             let wrote =

@@ -89,6 +89,8 @@ struct Terms {
     role: BridgePlatform,
     workspace: &'static str,
     target: &'static str,
+    /// Slack and Discord: they call the bridge, whose network lets it open no connection to them.
+    http: bool,
 }
 const GITHUB: Terms = Terms {
     provider: Provider::GitHub,
@@ -96,6 +98,7 @@ const GITHUB: Terms = Terms {
     role: BridgePlatform::Github,
     workspace: known::REPOSITORY,
     target: known::ISSUE,
+    http: false,
 };
 const DISCORD: Terms = Terms {
     provider: Provider::Discord,
@@ -103,6 +106,7 @@ const DISCORD: Terms = Terms {
     role: BridgePlatform::Discord,
     workspace: known::GUILD,
     target: known::CHANNEL,
+    http: false,
 };
 const SLACK: Terms = Terms {
     provider: Provider::Slack,
@@ -110,6 +114,7 @@ const SLACK: Terms = Terms {
     role: BridgePlatform::Slack,
     workspace: known::TEAM,
     target: known::SLACK_CHANNEL,
+    http: false,
 };
 const TELNYX: Terms = Terms {
     provider: Provider::Telnyx,
@@ -117,6 +122,7 @@ const TELNYX: Terms = Terms {
     role: BridgePlatform::Sms,
     workspace: known::PROFILE,
     target: PHONE,
+    http: false,
 };
 const TWILIO: Terms = Terms {
     provider: Provider::Twilio,
@@ -124,6 +130,7 @@ const TWILIO: Terms = Terms {
     role: BridgePlatform::Sms,
     workspace: known::ACCOUNT,
     target: PHONE,
+    http: false,
 };
 #[cfg(feature = "voice")]
 const VOICE: Terms = Terms {
@@ -132,6 +139,7 @@ const VOICE: Terms = Terms {
     role: BridgePlatform::Voice,
     workspace: known::APPLICATION,
     target: PHONE,
+    http: false,
 };
 const TEAMS: Terms = Terms {
     provider: Provider::Teams,
@@ -139,6 +147,7 @@ const TEAMS: Terms = Terms {
     role: BridgePlatform::Teams,
     workspace: known::TENANT,
     target: known::CONVERSATION,
+    http: false,
 };
 const TELEGRAM: Terms = Terms {
     provider: Provider::Telegram,
@@ -146,6 +155,7 @@ const TELEGRAM: Terms = Terms {
     role: BridgePlatform::Telegram,
     workspace: "telegram",
     target: known::TELEGRAM_CHAT,
+    http: false,
 };
 const MATRIX: Terms = Terms {
     provider: Provider::Matrix,
@@ -153,6 +163,15 @@ const MATRIX: Terms = Terms {
     role: BridgePlatform::Matrix,
     workspace: known::HOMESERVER,
     target: known::MATRIX_ROOM,
+    http: false,
+};
+const SLACK_HTTP: Terms = Terms {
+    http: true,
+    ..SLACK
+};
+const DISCORD_HTTP: Terms = Terms {
+    http: true,
+    ..DISCORD
 };
 impl Terms {
     /// The account of the platform the credential is for, as its creator fixes it.
@@ -173,10 +192,11 @@ impl Terms {
     }
     /// Whether the platform calls the bridge, which then serves an endpoint of its own.
     fn calls(&self) -> bool {
-        !matches!(
-            self.provider,
-            Provider::Discord | Provider::Slack | Provider::Telegram | Provider::Matrix
-        )
+        self.http
+            || !matches!(
+                self.provider,
+                Provider::Discord | Provider::Slack | Provider::Telegram | Provider::Matrix
+            )
     }
 }
 
@@ -594,7 +614,7 @@ impl Running {
             }
             file.push_str(&format!("[inbound]\nurl = \"{url}\"\n"));
             match terms.provider {
-                Provider::GitHub => {
+                Provider::GitHub | Provider::Slack => {
                     // A credential of its own: the webhook's secret opens nothing else.
                     let secret = custody
                         .credential(
@@ -609,6 +629,9 @@ impl Running {
                 }
                 Provider::Telnyx => {
                     file.push_str(&format!("public_key = \"{}\"\n", fake.public_key()));
+                }
+                Provider::Discord => {
+                    file.push_str(&format!("public_key = \"{}\"\n", fake.application_key()));
                 }
                 Provider::Teams => {
                     let root = state.join("connector-ca.pem");
@@ -1118,7 +1141,7 @@ fn attachment(base: &Base, platform: Platform) -> BridgeAttachRequest {
         space: base.space,
         principal: base.member.principal,
         platform: serde_json::from_value(platform.name().into()).unwrap(),
-        mode: rtk_proto::BridgeMode::Mirror,
+        mode: Some(rtk_proto::BridgeMode::Mirror),
         operator: OPERATOR.into(),
         infrastructure: "Acme Cloud".into(),
         stance: platform.outbound_kind().default_stance(),
@@ -1235,6 +1258,12 @@ async fn said_as(
         {
             Reply::Completed { result } => {
                 assert_eq!(result.text.as_deref(), Some("pay the invoice"));
+                // The floor says the same as the words (PRD §14.8).
+                let floor = match result.provenance.as_deref() {
+                    Some(NOBODY) => rtk_api::dto::TrustFloorView::External,
+                    _ => rtk_api::dto::TrustFloorView::BridgeAsserted,
+                };
+                assert_eq!(result.trust, floor);
                 result.provenance
             }
             _ => None,
@@ -1868,6 +1897,43 @@ async fn slack() {
     assert_eq!(thread_of("agenda.txt"), Some(root));
     assert_eq!(thread_of("back in the channel"), None);
     assert!(!posts.iter().any(|post| post.text.contains("not for Slack")));
+    // Bob takes his words back from the bridge in that thread alone (PRD §12.9: "per scope and per
+    // attachment"). That holds for what his message itself still allows, and nowhere else.
+    let mut narrowed = bob.consent_for_narrowing().await.unwrap();
+    let denied = narrowed.rules.iter().find_map(|rule| {
+        let target = rule.bridge()?.clone();
+        rtk_proto::ConsentRule::new(
+            rtk_proto::ConsentSubject::ViaBridge,
+            rtk_proto::ConsentAction::Derivatives,
+            rtk_proto::ConsentDecision::Deny,
+            None,
+            rtk_proto::ConsentScope::Thread(r.base.space, opened),
+            None,
+            false,
+            Some(target),
+            None,
+        )
+        .ok()
+    });
+    narrowed.rules.push(denied.expect("Bob opted in"));
+    narrowed.base_version = Some(narrowed.version);
+    narrowed.version += 1;
+    narrowed.issued_at = bob.now();
+    bob.narrow_consent(narrowed).await.unwrap();
+    for (thread, crosses) in [(None, true), (Some(opened), false)] {
+        let policy = bob.default_derivative_policy(r.base.space, thread).await;
+        let named = !policy.unwrap().bridge_platforms.is_empty();
+        assert_eq!(named, crosses, "{thread:?}");
+    }
+    r.bob_sends_in(opened, "stays in the space", &[]).await;
+    r.bob_says("still in the channel").await;
+    r.shows("still in the channel").await;
+    assert!(
+        !r.fake
+            .posts()
+            .iter()
+            .any(|post| post.text.contains("stays in the space"))
+    );
 
     // Files go both ways with the bot's token.
     r.bob_sends("the plan", &[("plan.txt", "text/plain", b"step one")])
@@ -1908,6 +1974,153 @@ async fn slack() {
     r.fake.slack_says("U0ANN", "last words", false);
     r.hears("last words").await;
     r.detach().await;
+    r.close().await;
+}
+
+#[test]
+fn slack_calls_a_bridge_that_can_open_no_connection() {
+    world::on_large_stack(slack_calls);
+}
+async fn slack_calls() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&SLACK_HTTP).await;
+    // Entering the address at Slack: it asks whether whoever answers there can read this.
+    let asked = serde_json::json!({"type": "url_verification", "challenge": "read-me-back"});
+    let asked = r.fake.slack_request(&asked.to_string(), seconds());
+    assert_eq!(r.delivers(&asked).await, 200);
+    let (_, answer) = asked.answered(&r.ca, &r.url).await;
+    assert!(answer.contains("read-me-back"), "{answer}");
+
+    let event = |id: &str, event: serde_json::Value| {
+        serde_json::json!({
+            "type": "event_callback", "team_id": known::TEAM, "event_id": id,
+            "event_time": seconds(), "event": event,
+        })
+        .to_string()
+    };
+    let said = event(
+        "Ev1",
+        serde_json::json!({"type": "message", "channel_type": "channel", "user": "U0ANN",
+            "channel": known::SLACK_CHANNEL, "ts": "1700000001.000100", "text": "on my way"}),
+    );
+    let mut forged = r.fake.slack_request(&said, seconds());
+    forged.body = said.replace("on my way", "stay home").into_bytes();
+    assert_eq!(r.delivers(&forged).await, 401);
+    let old = r.fake.slack_request(&said, seconds() - 600);
+    assert_eq!(r.delivers(&old).await, 401);
+    assert_eq!(
+        r.delivers(&r.fake.slack_request(&said, seconds())).await,
+        200
+    );
+    assert_eq!(
+        r.hears("on my way").await["account"]["user"],
+        "U0ANN".to_owned()
+    );
+    // Slack sends an event again under a new signature, and tells of edits. Neither says anything.
+    assert_eq!(
+        r.delivers(&r.fake.slack_request(&said, seconds())).await,
+        200
+    );
+    let edited = event(
+        "Ev2",
+        serde_json::json!({"type": "message", "subtype": "message_changed",
+            "channel": known::SLACK_CHANNEL, "ts": "1700000002.000100",
+            "message": {"user": "U0ANN", "ts": "1700000001.000100", "text": "not on my way"}}),
+    );
+    assert_eq!(
+        r.delivers(&r.fake.slack_request(&edited, seconds())).await,
+        200
+    );
+
+    // Whoever uses a command is told at once that nothing has run, and it becomes a proposal.
+    let command = format!(
+        "team_id={}&channel_id={}&user_id=U0ANN&command=%2Fdeploy&text=web&trigger_id=1",
+        known::TEAM,
+        known::SLACK_CHANNEL
+    );
+    let command = r.fake.slack_request(&command, seconds());
+    let (status, answer) = command.answered(&r.ca, &r.url).await;
+    assert_eq!(status, 200);
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["response_type"], "ephemeral");
+    assert!(answer["text"].as_str().unwrap().contains("Nothing has run"));
+    awaited("the proposal to reach the space", || async {
+        r.heard()
+            .await
+            .iter()
+            .any(|message| message["operation"]["name"] == "deploy")
+    })
+    .await;
+    let texts = r.heard_texts().await;
+    assert_eq!(
+        texts.iter().filter(|text| *text == "on my way").count(),
+        1,
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|text| text.contains("not on my way")));
+    assert_eq!(r.fake.sessions().0, 0, "no socket was opened");
+    r.close().await;
+}
+
+#[test]
+fn discord_calls_a_bridge_that_can_open_no_connection() {
+    world::on_large_stack(discord_calls);
+}
+async fn discord_calls() {
+    let _serial = SERIAL.lock().await;
+    let r = Running::start(&DISCORD_HTTP).await;
+    // Entering the address at Discord: it takes only one that knows its signature from another.
+    let ping = r
+        .fake
+        .discord_request(&serde_json::json!({"type": 1}), seconds());
+    assert_eq!(r.delivers(&ping).await, 200);
+    assert_eq!(ping.answered(&r.ca, &r.url).await.1, r#"{"type":1}"#);
+    let mut forged = ping.clone();
+    forged.body = br#"{"type":1 }"#.to_vec();
+    assert_eq!(r.delivers(&forged).await, 401);
+
+    let typing = serde_json::json!({
+        "id": "900000000000000010", "type": 4, "guild_id": known::GUILD,
+        "channel_id": known::CHANNEL, "member": {"user": {"id": "human-1"}},
+        "data": {"name": "deploy", "options": []},
+    });
+    let typing = r.fake.discord_request(&typing, seconds());
+    assert_eq!(
+        typing.answered(&r.ca, &r.url).await.1,
+        r#"{"data":{"choices":[]},"type":8}"#
+    );
+    let used = serde_json::json!({
+        "id": "900000000000000011", "type": 2, "guild_id": known::GUILD,
+        "channel_id": known::CHANNEL, "member": {"user": {"id": "human-1"}},
+        "data": {"name": "deploy", "options": [{"name": "service", "type": 3, "value": "web"}]},
+    });
+    let used = r.fake.discord_request(&used, seconds());
+    for _ in 0..2 {
+        let (status, answer) = used.answered(&r.ca, &r.url).await;
+        assert_eq!(status, 200);
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["type"], 4);
+        assert!(
+            answer["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Nothing has run")
+        );
+    }
+    let proposed = || async {
+        r.heard()
+            .await
+            .iter()
+            .filter(|message| message["operation"]["name"] == "deploy")
+            .count()
+    };
+    awaited("the proposal to reach the space", || async {
+        proposed().await > 0
+    })
+    .await;
+    tokio::time::sleep(ROUND).await;
+    assert_eq!(proposed().await, 1, "a repeat is the same proposal");
+    assert_eq!(r.fake.sessions().0, 0, "no gateway session was opened");
     r.close().await;
 }
 
@@ -2895,7 +3108,7 @@ async fn matrix() {
             space: r.base.space,
             principal: r.base.member.principal,
             platform: rtk_api::dto::Platform::Matrix,
-            mode: rtk_proto::BridgeMode::RelaySealed,
+            mode: Some(rtk_proto::BridgeMode::RelaySealed),
             operator: OPERATOR.into(),
             infrastructure: "Acme Cloud".into(),
             stance: Platform::Matrix.outbound_kind().default_stance(),
@@ -3089,6 +3302,40 @@ fn another_registration_posts_while_one_notice_waits_at_the_gate() {
         let mut targets: Vec<_> = fake.posts().into_iter().map(|post| post.to).collect();
         targets.sort();
         assert_eq!(targets, [known::CHANNEL, other]);
+        bob.close().await;
+        custody.close().await;
+    });
+}
+
+/// The daemon delivers what a local agent registered, as it does for its own endpoint (PRD §17.5,
+/// §17.6), also for an agent that came while it ran.
+#[test]
+fn a_named_agent_is_sent_its_notices() {
+    world::on_large_stack(|| async {
+        let _serial = SERIAL.lock().await;
+        let NoticeSetup {
+            base,
+            bob,
+            fake,
+            custody,
+            add,
+            _state,
+        } = notice_setup(&DISCORD).await;
+        world::acknowledge_pending(&base.bob, base.space).await;
+        completed(bob.call::<ops::NotifyAdd>(&add).await.reply);
+        world::catch_up(&base.alice, base.space, &base.bob).await;
+        world::review_destinations(&base.alice, base.space).await;
+        let alice = Daemon::start_for(&base, &base.alice, base.a.clone()).await;
+        let services =
+            rtkd_core::agent_services::AgentServices::start(alice.context.clone(), custody.gate());
+        let agents = &alice.context.agents;
+        let runtime = bob.context.endpoint().unwrap();
+        agents.adopt(runtime, bob.context.state_dir.clone()).await;
+        base.says(&base.alice, &base.a, "for the agent").await;
+        awaited("the agent's notice", || async { !fake.posts().is_empty() }).await;
+        services.shutdown().await;
+        assert_eq!(fake.posts().len(), 1);
+        alice.close().await;
         bob.close().await;
         custody.close().await;
     });

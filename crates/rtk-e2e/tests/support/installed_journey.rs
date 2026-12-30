@@ -491,6 +491,7 @@ pub async fn journey(report: &mut Report, across: bool) {
             })
             .into(),
             postgres: None,
+            ports: Vec::new(),
         })
         .unwrap(),
     )

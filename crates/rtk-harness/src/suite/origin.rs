@@ -151,7 +151,10 @@ pub(super) async fn redirects(
     .await?;
     let inventory = Inventory::default();
     registration.publish(&inventory, now).await?;
-    let token = registration.challenge(signer, rng, now)?.token().to_owned();
+    let token = registration
+        .challenge(signer, None, rng, now)?
+        .token()
+        .to_owned();
     let workers = Workers::new(WorkerLimits {
         total: 2,
         per_sink: 1,

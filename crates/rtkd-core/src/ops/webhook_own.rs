@@ -10,8 +10,9 @@ use crate::webhooks::{
 };
 use rtk_api::dto::{
     ExternalEffectScope, IngestPlacement, PingField, WebhookChallenge, WebhookKind,
-    WebhookPublicKey, WebhookRegisterRequest, WebhookRotateRequest, WebhookSigning, WebhookStance,
-    WebhookState, WebhookUndelivered, WebhookUndeliveredState, WebhookView,
+    WebhookPublicKey, WebhookRegisterRequest, WebhookRotateRequest, WebhookSenderProfile,
+    WebhookSigning, WebhookStance, WebhookState, WebhookUndelivered, WebhookUndeliveredState,
+    WebhookView,
 };
 use rtk_broker::wire::{
     IngestHook, IngestHookAction, IngestHookStatus, PingHook, PingHookAction, PingHookStatus,
@@ -37,6 +38,13 @@ fn state(state: State) -> WebhookState {
         State::Verified => WebhookState::Verified,
         State::Lapsed => WebhookState::Lapsed,
         State::Removed => WebhookState::Removed,
+    }
+}
+fn published(sender: WebhookSenderProfile) -> rtk_webhooks::ingest::Published {
+    let WebhookPublicKey::Ed25519 { hex: signer } = sender.signer;
+    rtk_webhooks::ingest::Published {
+        signed: sender.signed,
+        signer,
     }
 }
 fn public(key: [u8; 32]) -> WebhookPublicKey {
@@ -69,6 +77,12 @@ pub(super) async fn fill(
                 .filter_map(Key::public)
                 .map(public)
                 .collect();
+            view.sender_profile =
+                hook.sender_profile(runtime.bridge_signer()?.as_ref())?
+                    .map(|published| WebhookSenderProfile {
+                        signed: published.signed,
+                        signer: public(published.signer),
+                    });
             view.undelivered = hook
                 .jobs
                 .iter()
@@ -428,7 +442,7 @@ async fn register_ping(
     };
     let declared = Declared {
         approval_text: format!(
-            "Tells its sink that something happened in this space, when, and a cursor{}{}; never what. Signing: {}. A sink's own retention cannot be controlled.",
+            "Tells its sink that something happened in this space, when, and a cursor{}{}; never what. Signing: {}. {} {}",
             if input.include.contains(&PingField::Kind) {
                 ", what kind of message it was"
             } else {
@@ -439,7 +453,9 @@ async fn register_ping(
             } else {
                 ""
             },
-            config.signing_mode.label()
+            config.signing_mode.label(),
+            rtk_webhooks::registration::PING_NOTICE,
+            rtk_webhooks::registration::RETENTION_NOTICE,
         ),
         registration: config,
         internal_exception: status.internal_exception,
@@ -697,7 +713,7 @@ async fn register_egress(
             .wait_accepted(destination, WAIT)
             .await
             .map_err(domain)?;
-        webhooks::challenge(runtime, &mut hook.registration, endpoint.now())?;
+        webhooks::challenge(runtime, &mut hook, endpoint.now())?;
         // Only what is said from here on was approved to leave.
         let mut cursor = hook.cursor;
         loop {
@@ -801,13 +817,14 @@ async fn register_ingest(
         ));
     }
     // The host could obtain a certificate for a name of its own (§17.3 I-1).
-    if broker.host() == origin.host() {
+    if broker.shares_domain(&origin) {
         return Err(Error::refused(
             Outcome::PolicyDenied,
-            "I-1 needs a name that is not the broker's",
+            "I-1 needs a name outside the broker's own domain",
         ));
     }
     let key = provider_key(context, provider, profile.key, profile.verification_handle).await?;
+    let sender = profile.sender.map(published);
     let now = endpoint.now();
     let id = fresh();
     let ingest = Ingest {
@@ -821,6 +838,7 @@ async fn register_ingest(
         origin: listener.origin,
         address: Some(secret_address()),
         keys: vec![ProviderKey { key, retired: None }],
+        sender,
         expires: expiry(&input, now)?,
         removed: false,
         declared: None,
@@ -877,6 +895,11 @@ async fn register_host_ingest(
             .map_or("", |(_, authority)| authority)
     );
     let key = profile.key.map(|WebhookPublicKey::Ed25519 { hex }| hex);
+    let sender = profile.sender.map(published);
+    // Refused here, before the space has a route for it.
+    provider
+        .declared(provider.source(id), sender.as_ref())
+        .map_err(domain)?;
     let expires = expiry(&input, now)?;
     let client = runtime.sequencer().await?;
     route_ingest(runtime, input.space, id, provider, true).await?;
@@ -889,6 +912,7 @@ async fn register_host_ingest(
             origin: origin.clone(),
             key,
             expires,
+            published: sender.clone(),
         },
     )
     .await?;
@@ -903,6 +927,7 @@ async fn register_host_ingest(
         origin,
         address: None,
         keys: host_keys(&status),
+        sender,
         expires,
         removed: false,
         declared: None,
@@ -1058,7 +1083,7 @@ pub(super) async fn verify(context: &DispatchContext, entry: Observed) -> Result
                     .await
                     .map_err(domain)?;
             } else if hook.registration.challenge_due(now) {
-                webhooks::challenge(&runtime, &mut hook.registration, now)?;
+                webhooks::challenge(&runtime, &mut hook, now)?;
             }
             webhooks::store(&context.state_dir, &hook)?;
         }
@@ -1138,7 +1163,7 @@ pub(super) async fn rotate(
             .await?;
             hook.keys.insert(0, key);
             hook.registration.signing_key_rotated();
-            webhooks::challenge(&runtime, &mut hook.registration, now)?;
+            webhooks::challenge(&runtime, &mut hook, now)?;
             webhooks::store(&context.state_dir, &hook)?;
         }
         Some(Hook::Ingest(_)) => {

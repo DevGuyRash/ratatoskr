@@ -1,5 +1,6 @@
 //! The endpoint a platform calls (PRD §17.3 I-1, §17.6, §25 E3): GitHub, an SMS provider and the
-//! Bot Framework offer no connection the bridge could open itself. TLS ends in the bridge process,
+//! Bot Framework offer no connection the bridge could open itself, and an operator whose network
+//! allows none to Slack or Discord has them call here too (§25 E4). TLS ends in the bridge process,
 //! on a name the operator controls, and each delivery is authenticated there before it is stored.
 use crate::{
     Error, Result,
@@ -17,20 +18,21 @@ use axum::{
 };
 use rtk_bridges::{
     Platform,
-    callback::{Answer, GithubSecret, Receiver},
+    callback::{Answer, Receiver, SignatureSecret},
     transport::{CustodianPlatform, Gate},
 };
+use rtk_custodian::adapter::platform::PROPOSED;
 use rtk_types::{HasOutcome, Outcome};
 use std::sync::{Arc, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) type Transport<G> = CustodianPlatform<Arc<SecretUse<G>>, Arc<G>>;
-/// GitHub's secret is judged by the custodian; the other schemes need no shared secret.
+/// GitHub's and Slack's secrets are judged by the custodian; the other schemes need none.
 pub(crate) type Taking<G> = Receiver<Arc<Transport<G>>, Arc<SecretUse<G>>, Arc<G>, Secrets<G>>;
 
 /// The signing secret this bridge's platform shares with it, where it shares one.
 pub(crate) enum Secrets<G> {
-    Github(GithubSecret<Arc<SecretUse<G>>, Arc<G>>),
+    Platform(SignatureSecret<Arc<SecretUse<G>>, Arc<G>>),
     /// A Standard Webhooks `v1` secret, judged by the `webhook-verify` adapter.
     Standard(Arc<SecretUse<G>>),
     None(rtk_webhooks::signing::NoMac),
@@ -54,7 +56,7 @@ impl<G: Gate> rtk_webhooks::signing::MacAdapter for Secrets<G> {
         tag: &[u8],
     ) -> rtk_webhooks::Result<bool> {
         match self {
-            Self::Github(secret) => secret.verify(handle, input, tag).await,
+            Self::Platform(secret) => secret.verify(handle, input, tag).await,
             Self::Standard(uses) => standard(uses.as_ref(), handle, input, tag).await,
             Self::None(none) => none.verify(handle, input, tag).await,
         }
@@ -282,10 +284,20 @@ async fn deliver<G: Gate + 'static>(
         .receive(&headers, zeroize::Zeroizing::new(body.to_vec()))
         .await;
     match &answer {
-        Answer::Accepted | Answer::Proposed => shared.callers.found(caller, true),
+        Answer::Accepted | Answer::Proposed | Answer::Reply(_) => {
+            shared.callers.found(caller, true)
+        }
         Answer::Refused(Outcome::SignatureInvalid) => shared.callers.found(caller, false),
         _ => {}
     }
+    let json = |value: serde_json::Value| {
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            value.to_string(),
+        )
+            .into_response()
+    };
     match answer {
         // Twilio reads the answer as instructions; an empty document gives none.
         Answer::Accepted if shared.platform == Platform::Sms => (
@@ -295,18 +307,20 @@ async fn deliver<G: Gate + 'static>(
         )
             .into_response(),
         Answer::Accepted => StatusCode::OK.into_response(),
+        Answer::Reply(words) => json(words),
+        // A message that only its sender sees.
+        Answer::Proposed if shared.platform == Platform::Slack => {
+            json(serde_json::json!({"response_type": "ephemeral", "text": PROPOSED}))
+        }
+        Answer::Proposed if shared.platform == Platform::Discord => {
+            json(serde_json::json!({"type": 4, "data": {"content": PROPOSED, "flags": 64}}))
+        }
         // The Bot Framework's answer to a card's button: a message its client shows the sender.
-        Answer::Proposed => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/json")],
-            serde_json::json!({
+        Answer::Proposed => json(serde_json::json!({
                 "statusCode": 200,
                 "type": "application/vnd.microsoft.activity.message",
                 "value": "This is now a proposal in the bridged space. Nothing has run. It runs only if someone confirms it on a device of their own: the member your account is linked to or, if it is linked to nobody, someone the space names to approve such requests. If nobody confirms it, it lapses.",
-            })
-            .to_string(),
-        )
-            .into_response(),
+        })),
         Answer::Refused(outcome) => {
             tracing::info!(%outcome, "platform delivery refused");
             match outcome {

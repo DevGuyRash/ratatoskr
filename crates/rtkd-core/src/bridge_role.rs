@@ -18,7 +18,7 @@ use crate::{
 };
 use rtk_bridges::{
     bridge::{Bridge, Provision},
-    callback::{Check, GithubSecret, Inbox},
+    callback::{Check, Inbox, SignatureSecret},
     ingest::Verifier,
     registration::Local,
     service::Service,
@@ -72,7 +72,8 @@ pub struct BridgeConfig {
     #[serde(default)]
     pub private_repository: bool,
     /// Where GitHub, an SMS provider or the Bot Framework calls this bridge. The other platforms
-    /// are read over a connection the bridge opens, and take no such section.
+    /// are read over a connection the bridge opens, and take no such section. Slack and Discord
+    /// take one where the network lets the bridge open none (PRD §25 E4).
     #[serde(default)]
     pub inbound: Option<InboundConfig>,
 }
@@ -85,11 +86,13 @@ pub struct InboundConfig {
     /// The exact URL configured at the platform, on a domain the operator controls and not one of
     /// the broker's host, reached through a tunnel that does not end TLS.
     pub url: String,
-    /// GitHub: the custodian handle of the webhook's secret, a credential of its own.
+    /// GitHub: the custodian handle of the webhook's secret, a credential of its own. Slack: that of
+    /// the app's signing secret.
     #[serde(default)]
     pub signing_secret: Option<SecretHandleId>,
     /// Telnyx: the account's public key, in base64 as its portal shows it. A Twilio account needs
-    /// none: its auth token, which is the bridge's credential, signs its requests.
+    /// none: its auth token, which is the bridge's credential, signs its requests. Discord: the
+    /// application's public key, in hex as its portal shows it.
     #[serde(default)]
     pub public_key: Option<String>,
     /// Teams: the bot's app ID, the audience of the Bot Framework's tokens.
@@ -195,6 +198,7 @@ impl Role {
             return Ok(Some(Missing::Platform));
         }
         if self.platform == BridgePlatform::Slack
+            && self.config.inbound.is_none()
             && Self::configured(context, SLACK_SOCKET)?.is_none()
         {
             return Ok(Some(Missing::Socket));
@@ -218,7 +222,13 @@ impl Role {
                     "this platform calls the bridge: its provisioning needs an [inbound] section",
                 ));
             }
-            Some(_) if !called => {
+            Some(_)
+                if !called
+                    && !matches!(
+                        platform,
+                        rtk_bridges::Platform::Slack | rtk_bridges::Platform::Discord
+                    ) =>
+            {
                 return Err(Error::malformed(
                     "this platform is read over a connection the bridge opens: no [inbound] section",
                 ));
@@ -227,9 +237,13 @@ impl Role {
             Some(inbound) => {
                 inbound.path()?;
                 let missing = match platform {
-                    rtk_bridges::Platform::Github => inbound.signing_secret.is_none(),
+                    rtk_bridges::Platform::Github | rtk_bridges::Platform::Slack => {
+                        inbound.signing_secret.is_none()
+                    }
                     rtk_bridges::Platform::Teams => inbound.app_id.is_none(),
-                    rtk_bridges::Platform::Voice => inbound.public_key.is_none(),
+                    rtk_bridges::Platform::Voice | rtk_bridges::Platform::Discord => {
+                        inbound.public_key.is_none()
+                    }
                     _ => false,
                 };
                 if missing {
@@ -298,6 +312,8 @@ enum Missing {
     Platform,
     Socket,
     Unusable(Outcome),
+    /// Ports of the platform that the custodian's operator has not opened.
+    Ports(Vec<(rtk_net::Protocol, u16)>),
 }
 
 #[derive(Default)]
@@ -324,6 +340,11 @@ impl Lack {
                 "the bridge posts but cannot receive because the credential it reads with cannot be used",
                 outcome
             ),
+            Some(Missing::Ports(ports)) => {
+                for (protocol, port) in ports {
+                    rtk_custodian::note_closed_port(Step::Bridge, *protocol, *port);
+                }
+            }
             None => note!(Info, Step::Bridge, "bridge credentials available again"),
         }
         self.0 = lack;
@@ -496,8 +517,10 @@ pub(crate) async fn outside_broker(
 ) -> Result<()> {
     let broker = runtime.broker_origin().await?;
     let host = inbound.destination()?;
-    if rtk_net::Destination::parse(&broker).is_ok_and(|broker| broker.host() == host.host()) {
-        return Err(Error::denied("a bridge callback on the broker's host"));
+    if rtk_net::Destination::parse(&broker).is_ok_and(|broker| broker.shares_domain(&host)) {
+        return Err(Error::denied(
+            "a bridge callback in the broker's own domain",
+        ));
     }
     Ok(())
 }
@@ -583,7 +606,7 @@ async fn receiver<G: Gate + 'static>(
             let secret = inbound
                 .signing_secret
                 .ok_or_else(|| Error::malformed("GitHub webhook secret handle"))?;
-            mac = Secrets::Github(GithubSecret(verifying(secret).await?));
+            mac = Secrets::Platform(SignatureSecret(verifying(secret).await?));
             Check::Signed(Verifier::Github {
                 registration: registration(
                     VerifiedProfile::github(source),
@@ -591,6 +614,31 @@ async fn receiver<G: Gate + 'static>(
                 )?,
             })
         }
+        rtk_bridges::Platform::Slack => {
+            // Both would bring every event, and HTTP is for whoever cannot use the other.
+            if Role::configured(context, SLACK_SOCKET)?.is_some() {
+                return Err(Error::denied(
+                    "Slack's HTTP mode beside its Socket Mode: remove [inbound] or `slack-socket`",
+                ));
+            }
+            let signing_secret = inbound
+                .signing_secret
+                .ok_or_else(|| Error::malformed("Slack signing secret handle"))?;
+            mac = Secrets::Platform(SignatureSecret(verifying(signing_secret).await?));
+            Check::Signed(Verifier::Slack { signing_secret })
+        }
+        rtk_bridges::Platform::Discord => Check::Signed(Verifier::Discord {
+            key: inbound
+                .public_key
+                .as_deref()
+                .and_then(|key| {
+                    data_encoding::HEXLOWER_PERMISSIVE
+                        .decode(key.as_bytes())
+                        .ok()
+                })
+                .and_then(|key| key.try_into().ok())
+                .ok_or_else(|| Error::malformed("Discord public key"))?,
+        }),
         rtk_bridges::Platform::Sms => match &inbound.public_key {
             Some(key) => Check::Signed(Verifier::Telnyx {
                 registration: registration(
@@ -820,6 +868,19 @@ async fn round<G: Gate + 'static>(
                 outcome = error.outcome()
             ),
         }
+    }
+    if !matches!(&context.custodian, Some(peer) if peer.names_own_network())
+        && let Some(closed) = crate::custody::closed_ports(
+            &context.state_dir,
+            crate::bound_use::usable(context, handle)
+                .await?
+                .policy
+                .uses
+                .iter()
+                .filter_map(crate::ops::secret::sent_to),
+        )?
+    {
+        lacks = Some(Missing::Ports(closed.missing));
     }
     let files = AuthenticatedFiles {
         transport: &transport,

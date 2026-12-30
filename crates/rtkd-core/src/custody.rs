@@ -548,11 +548,20 @@ mod restore_steps {
 
 /// Operator-selected destinations and private CA for a custodian deployment. Values and
 /// passwords are forbidden here. The endpoint may use these public pins when signing policy.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct NetworkProvision {
+    /// The CA of `destinations`, and empty without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ca: Vec<u8>,
+    /// The only servers the custodian reaches, where there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub destinations: Vec<PinnedDestination>,
     pub postgres: Option<String>,
+    /// What the operator opens beside HTTPS on 443 at public servers, each as `smtps:465` (PRD
+    /// §17.3). A port is open to the protocol it is named with only. Not beside `destinations`,
+    /// which open their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PinnedDestination {
@@ -562,28 +571,80 @@ pub struct PinnedDestination {
 }
 pub(crate) const NETWORK_FILE: &str = "custodian-network.rce";
 
-/// What a custodian without a [`NETWORK_FILE`] may reach: public addresses, on 443 for HTTPS and on
-/// the assigned port of each protocol that has no HTTPS form (PRD §17.3 lets the operator add ports,
-/// §17.6). A port is open to its own protocol only, and a use reaches one only where the secret's
-/// creator fixed that exact origin.
-fn protocol_ports() -> rtk_net::NetworkPolicy {
-    use rtk_net::Protocol;
-    let mut policy = rtk_net::NetworkPolicy::default();
-    policy.allowed_ports.extend([
-        (Protocol::Smtps, 465),
-        (Protocol::Smtp, 587),
-        (Protocol::Imaps, 993),
-        (Protocol::Imap, 143),
-        (Protocol::Ssh, 22),
-        (Protocol::Postgres, 5432),
-    ]);
-    policy
+/// The most destinations, and the most ports, a [`NETWORK_FILE`] names.
+const MAX_NETWORK: usize = 32;
+
+/// What the custodian whose [`NETWORK_FILE`] is in `state` cannot reach of `origins` until its
+/// operator opens the port (PRD §17.3).
+pub(crate) fn closed_ports<'a>(
+    state: &Path,
+    origins: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<ClosedPorts>> {
+    let provision = network_provision(state)?.unwrap_or_default();
+    if !provision.destinations.is_empty() {
+        return Ok(None);
+    }
+    let open = provision.open_ports()?.allowed_ports;
+    let mut missing = Vec::new();
+    for origin in origins {
+        let target = rtk_net::Destination::parse(origin).map_err(domain)?;
+        let port = (target.protocol(), target.port());
+        if !open.contains(&port) && !missing.contains(&port) {
+            missing.push(port);
+        }
+    }
+    let closed = !missing.is_empty();
+    Ok(closed.then_some(ClosedPorts {
+        ports: provision.ports,
+        missing,
+    }))
+}
+
+/// The ports a custodian's operator has not opened, and the ones they have.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ClosedPorts {
+    ports: Vec<String>,
+    pub(crate) missing: Vec<(rtk_net::Protocol, u16)>,
+}
+impl ClosedPorts {
+    /// The refusal, with the line the file needs.
+    pub(crate) fn refusal(&self) -> Error {
+        let named = |(protocol, port): &(rtk_net::Protocol, u16)| {
+            format!("\"{}:{port}\"", protocol.scheme())
+        };
+        let line: Vec<_> = self
+            .ports
+            .iter()
+            .map(|port| format!("\"{port}\""))
+            .chain(self.missing.iter().map(named))
+            .collect();
+        Error::Explained {
+            outcome: Outcome::PolicyDenied,
+            reason: format!(
+                "the custodian reaches port 443 alone until its operator opens others. Its network file ({NETWORK_FILE}, see `rtk operator show custodian-network`) needs the line \"ports\": [{}]; then restart the custodian",
+                line.join(", ")
+            ),
+        }
+    }
 }
 
 impl NetworkProvision {
     /// The destinations the custodian may reach and the only CA it trusts for them.
     fn policy(&self) -> Result<(rtk_net::NetworkPolicy, rtk_net::tls::TrustRoots)> {
-        if self.destinations.is_empty() || self.destinations.len() > 32 {
+        if self.destinations.is_empty() && !self.ports.is_empty() {
+            if !self.ca.is_empty() {
+                return Err(Error::malformed(
+                    "a custodian's own CA is for `destinations`, and its network file has none",
+                ));
+            }
+            return Ok((self.open_ports()?, rtk_net::tls::TrustRoots::Public));
+        }
+        if !self.ports.is_empty() {
+            return Err(Error::malformed(
+                "a custodian's network file has `destinations`, which open their own ports, or `ports`, not both",
+            ));
+        }
+        if self.destinations.is_empty() || self.destinations.len() > MAX_NETWORK {
             return Err(Error::malformed("custodian destination bounds"));
         }
         let mut policy = rtk_net::NetworkPolicy::default();
@@ -603,6 +664,25 @@ impl NetworkProvision {
         }
         let roots = rtk_net::tls::TrustRoots::Private(vec![self.ca.clone().into()]);
         Ok((policy, roots))
+    }
+
+    /// Public servers on 443, and on the ports the operator opened.
+    fn open_ports(&self) -> Result<rtk_net::NetworkPolicy> {
+        if self.ports.len() > MAX_NETWORK {
+            return Err(Error::malformed("custodian port bounds"));
+        }
+        let mut policy = rtk_net::NetworkPolicy::default();
+        for named in &self.ports {
+            let port = named.split_once(':').and_then(|(scheme, port)| {
+                let number: u16 = port.parse().ok().filter(|number| *number != 0)?;
+                (number.to_string() == port)
+                    .then_some((rtk_net::Protocol::from_scheme(scheme)?, number))
+            });
+            policy.allowed_ports.insert(port.ok_or_else(|| {
+                Error::malformed("a custodian's `ports` are named like `smtps:465`")
+            })?);
+        }
+        Ok(policy)
     }
 
     /// Its PostgreSQL store, when it names one.
@@ -891,6 +971,17 @@ impl CustodianPeer {
             ),
             (_, Outcome::CeremonyRequired) => no_grant(),
             (_, outcome) => Error::refused(outcome, "custodian refused the secret use"),
+        }
+    }
+    /// Whether this custodian has a network file of its own that this daemon cannot read. An
+    /// installed one takes the same copy as its daemon.
+    pub(crate) fn names_own_network(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Self::Service(_) => false,
+            #[cfg(feature = "remote-custodian")]
+            Self::Remote(_) => true,
         }
     }
     /// Whether this custodian stands apart from this daemon and so takes no key on its word
@@ -1878,7 +1969,10 @@ async fn open_role(
     let clock = Arc::new(SystemClock);
     let (network_policy, roots) = match &provision {
         Some(provision) => provision.policy()?,
-        None => (protocol_ports(), rtk_net::tls::TrustRoots::Public),
+        None => (
+            rtk_net::NetworkPolicy::default(),
+            rtk_net::tls::TrustRoots::Public,
+        ),
     };
     let store = provision
         .as_ref()

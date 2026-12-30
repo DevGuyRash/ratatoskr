@@ -137,7 +137,7 @@ pub(super) fn run(
                 label.is_some_and(|(label, text)| {
                     label == ConfidentialityLabel::Sealed
                         && text.contains("team/visitor")
-                        && text.contains("bridge operator and slack read everything here")
+                        && text.contains("bridge operator and Slack read everything here")
                         && !text.contains("direct")
                 }),
             ),
@@ -678,6 +678,7 @@ fn projections(
             value: DerivativeValue::Allow,
             bridge_attachments: BTreeSet::new(),
             published_at: now,
+            bridge_threads: Default::default(),
         };
         if n != 3 {
             projections.accept(projection.clone())?;
@@ -730,6 +731,7 @@ fn projections(
         value: DerivativeValue::Allow,
         bridge_attachments: [registration].into(),
         published_at: now,
+        bridge_threads: Default::default(),
     })?;
     let limit = freshness_limit(rtk_types::Param::ConsentFreshness)?;
     let beyond = limit.saturating_add(DurationMs::from_millis(1));

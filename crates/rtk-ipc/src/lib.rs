@@ -88,8 +88,9 @@ async fn accept_transport(listener: &Listener) -> Result<LocalStream, IpcError> 
     Ok(listener.accept().await?.0)
 }
 
-/// The maximum size of one IPC payload, in bytes.
-pub const MAX_FRAME_SIZE: usize = 1024 * 1024;
+/// The maximum size of one IPC payload, in bytes: a MiB of content, which a webhook event may have
+/// (PRD §25 C1), and the call around it.
+pub const MAX_FRAME_SIZE: usize = 1024 * 1024 + 64 * 1024;
 
 /// The number of random bytes in every client token.
 pub const CLIENT_TOKEN_BYTES: usize = 32;
