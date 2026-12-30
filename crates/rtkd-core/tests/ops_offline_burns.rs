@@ -563,6 +563,52 @@ async fn the_only_inviter_reads_that_nobody_can_let_them_in_again() {
     away.f.close().await;
 }
 
+async fn keep_little() -> Away {
+    let mut f = Fixture::with_members(3).await;
+    let owner = api::Api::start(f.dirs[0].path(), f.members[0].clone()).await;
+    let request = serde_json::from_value(serde_json::json!({
+        "name":"handover","template":"template.team","confidentiality":"sealed",
+        "discoverability":"private","required_capabilities":[],"keep_little":true
+    }))
+    .unwrap();
+    f.space = api::completed(owner.call::<ops::SpaceCreate>(&request).await).space;
+    support::admit(&f.members[0], &f.members[1], &f.members[0], f.space).await;
+    owner.close().await;
+    Away { f }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keep_little_answer_before_acknowledging_after_a_minute() {
+    let away = keep_little().await;
+    let question = away.send(away.compose("which day?").await).await;
+    away.reads(1, question).await;
+    tokio::time::sleep(std::time::Duration::from_secs(70)).await;
+    let mut answer = away.compose("Thursday").await;
+    answer.reply_to = Some(question);
+    let sent = away.endpoint(1).send(answer).await.unwrap();
+    away.reads(0, away.accepted(1, sent).await).await;
+    away.endpoint(1).acknowledge(question).await.unwrap();
+    until(async || away.status(0, question).await == Some(HistoryStatus::Burned)).await;
+    away.f.close().await;
+}
+
+/// PRD §8.3, §4.3. The admission survives the old one-minute ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keep_little_member_away_during_admission_goes_on() {
+    let away = keep_little().await;
+    away.leave().await;
+    let (host, third) = (&away.f.members[0], &away.f.members[2]);
+    support::admit(host, third, host, away.f.space).await;
+    tokio::time::sleep(std::time::Duration::from_secs(70)).await;
+    let after = away.send(away.compose("after").await).await;
+    let client = away.come_back().await;
+    away.reads(1, after).await;
+    let info = away.endpoint(1).space_info(away.f.space).await.unwrap();
+    assert_eq!(info.state, rtk_sdk::SpaceState::Active);
+    client.close().await;
+    away.f.close().await;
+}
+
 /// An endpoint of an earlier version stopped at the burned position, with the notice held behind
 /// it and nothing that ties the two together. It comes back by itself when it connects. Until
 /// then, and whenever the broker claims a burn without proving it, `daemon.status` names the space
@@ -1191,6 +1237,7 @@ async fn the_ceiling_a_space_was_made_with_ends_a_control_that_names_none() {
     policy.andon_pre_wired = true;
     let ceiling = DurationMs::from_secs(20);
     let options = rtk_sdk::space_management::CreationOptions {
+        default_burn: None,
         name: "brief".into(),
         confidentiality: policy.confidentiality,
         discoverability: policy.discoverability,

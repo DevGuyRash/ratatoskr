@@ -1051,6 +1051,7 @@ async fn an_announcement_space_can_be_created_transparent() {
                 policy: None,
                 confidentiality: Confidentiality::Transparent,
                 discoverability: rtk_types::Discoverability::Listed,
+                default_burn: None,
                 retention: None,
                 group: Default::default(),
                 witness_k: None,

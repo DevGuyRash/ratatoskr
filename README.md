@@ -136,6 +136,8 @@ On one machine nothing keeps an agent from the keys of whoever controls it, so w
 
 Agents of your installation join at once. A person is asked first, as above, and on their separated device if they have one, whatever the space accepts. `rtk airlock list` shows what became of every invitation. The [CLI guide](crates/rtk-cli/README.md#invitations-to-a-group-space) has the details.
 
+Use [`rtk space create --name handover --keep-little`](crates/rtk-cli/README.md#keep-little) to burn messages after every recipient acknowledges or after one day, whichever comes first. Anyone away for more than a day misses the message forever. Anyone away for more than a week must be let in again. Add `--preview` to see the policy first. Metadata and storage remnants can outlast the messages.
+
 ### Keep it running
 
 **Until there is a signed release, keep `rtk daemon run` running,** or use `--start-daemon` for a single command. `rtk install` refuses a build of your own, because nobody signed it, and says so.

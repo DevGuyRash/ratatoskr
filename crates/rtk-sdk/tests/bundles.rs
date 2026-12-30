@@ -451,6 +451,7 @@ async fn offline_with_ceiling(
                 policy: None,
                 confidentiality: rtk_types::Confidentiality::Sealed,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: rtk_types::RetentionClass::new(DurationMs::ZERO, Some(ceiling)),
                 group: Default::default(),
                 witness_k: None,

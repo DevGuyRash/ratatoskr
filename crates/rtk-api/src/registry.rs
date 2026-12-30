@@ -234,7 +234,9 @@ impl OperationSpec {
         use OperationId::*;
         match self.id {
             Join => result.push(F::TargetMismatch),
-            ThreadCreate => result.push(F::BurnConflictsRetentionFloor),
+            ThreadCreate | SpaceCreate | TemplateApply => {
+                result.push(F::BurnConflictsRetentionFloor)
+            }
             // It takes the checks of the action it previews, and refuses with that action's reason.
             Preflight => {
                 result.extend(Profile::Request.outcomes());
@@ -876,7 +878,7 @@ catalogue! {
     AdapterHooks: "adapter.hooks", 1, AdapterHooksRequest => AdapterHooksResult, Registration, false, "Install, inspect or remove Ratatoskr's lifecycle hooks in Claude Code's or Codex's own settings; runs where the settings are, in the rtk CLI.";
     DaemonStatus: "daemon.status", 8, Empty => crate::dto::DaemonStatus, Read, false, "Inspect roles, platform classes and delivery holds after restart. A controller should inspect reply_review and decide whether to direct an answer.";
     Run: "run", 5, RunRequest => RunResult, Secret, false, "Run a tool confined, with scoped per-process secret mounts; return its exit status and scrubbed output.";
-    SpaceCreate: "space.create", 9, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
+    SpaceCreate: "space.create", 11, SpaceCreateRequest => SpaceView, Identity, false, "Create a space from a template and explicit policy.";
     SpaceList: "space.list", 8, PageRequest => Page<SpaceView>, Read, false, "List spaces visible to the caller.";
     SpaceGet: "space.get", 8, SpaceRequest => SpaceView, Read, false, "Read space policy, label and member endpoint classes. Null declarations are unknown. For your effective rights use authority_get with space and your principal, then preflight the action.";
     SpaceUpdate: "space.update", 10, SpaceUpdateRequest => SpaceView, Identity, false, "Sequence a space policy change under its generation.";
@@ -885,7 +887,7 @@ catalogue! {
     SpaceInvite: "space.invite", 4, InviteRequest => SentIntroductionView, Identity, false, "Invite a principal to a group space by ID or handle; it joins once its own consent allows it, and airlock.list says what became of it.";
     SpaceInviteWithdraw: "space.invite-withdraw", 1, MemberRequest => Empty, Identity, false, "Withdraw an invitation that has admitted nobody yet: one this principal sent, or with space:admin anybody's.";
     SpaceRemove: "space.remove", 4, RemoveRequest => Removal, Identity, false, "Remove a principal under membership policy, or only the one device of it that `device` names. It ends the principal's invitations and approved requests; the secrets it shared there end for everybody; there is no ban, so a rule set with space.auto_admit that covers its org lets it in again, and the reply says so.";
-    SpaceFork: "space.fork", 10, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
+    SpaceFork: "space.fork", 12, ForkRequest => SpaceView, Send, false, "Create a derived space with re-encrypted, attributed history.";
     SpaceSearch: "space.search", 1, SpaceSearchRequest => Page<PostView>, Read, false, "Search a transparent space's posts at its broker, which reads the query; order them by time or by reactions.";
     ThreadCreate: "thread.create", 3, ThreadCreateRequest => ThreadView, Write, false, "Create a thread with a sealed title.";
     ThreadList: "thread.list", 2, PageRequest => Page<ThreadView>, Read, false, "List visible threads in a space.";
@@ -893,7 +895,7 @@ catalogue! {
     ThreadUnfollow: "thread.unfollow", 2, ThreadRequest => Empty, Write, false, "Stop following a thread.";
     TemplateList: "template.list", 2, PageRequest => Page<TemplateView>, Read, false, "List available space templates.";
     TemplateGet: "template.get", 2, TemplateRequest => TemplateView, Read, false, "Read a capability-identified template.";
-    TemplateApply: "template.apply", 9, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
+    TemplateApply: "template.apply", 11, TemplateApplyRequest => SpaceView, Identity, false, "Instantiate a space template after policy checks.";
     Dm: "dm", 10, DmRequest => SpaceView, Identity, false, "Open a direct space with contact consent using a target or a linked bridged pair; the invitation reaches the peer's airlock sealed to its devices.";
     AirlockList: "airlock.list", 4, Empty => AirlockView, Read, false, "List the invitations waiting for this principal's controller, whose names and notes are untrusted, and what became of those it sent.";
     AirlockDecline: "airlock.decline", 1, SpaceRequest => Empty, Write, false, "Burn every held invitation to a space; their senders learn nothing more.";
@@ -963,7 +965,7 @@ catalogue! {
     ProgressSend: "progress.send", 4, ProgressRequest => SendResult, Send, false, "Report sealed progress on a request.";
     Explain: "explain", 9, ExplainRequest => ExplainResult, Read, false, "Explain an authorized item and optionally render Mermaid locally.";
     SecurityAnswer: "security.answer", 4, SecurityQuestion => rtk_labels::SecurityAnswer, Read, false, "Answer one security question of PRD §20 from the endpoint's real state: a typed decision, its normative wording and whatever could not be established.";
-    Preflight: "preflight", 19, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
+    Preflight: "preflight", 20, PreflightRequest => PreflightResult, Read, false, "Evaluate a proposed action on a named snapshot without consuming state.";
     Rehearse: "rehearse", 5, RehearseRequest => RehearseResult, Read, false, "Run deterministic scenarios locally with rtk rehearse. The daemon returns target-unavailable.";
     RoleList: "role.list", 4, PageRequest => Page<RoleView>, Read, false, "List visible role documents.";
     RoleGet: "role.get", 4, RoleRequest => RoleView, Read, false, "Read a role, its version and holders.";

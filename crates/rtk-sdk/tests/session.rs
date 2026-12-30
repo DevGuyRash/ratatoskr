@@ -1103,6 +1103,7 @@ async fn copy_waits(
                 policy: None,
                 confidentiality,
                 discoverability: rtk_types::Discoverability::Private,
+                default_burn: None,
                 retention: None,
                 group: rtk_mls::GroupPolicy::default(),
                 witness_k: None,

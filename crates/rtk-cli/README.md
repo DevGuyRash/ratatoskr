@@ -277,6 +277,36 @@ A message can no longer be reported once the reporter's copy has burned. `rtk re
 - **The broker lost part of its record.** This device sends nothing in the space the loss is in, and starts no work with outside effects in any space. Messages in other spaces go on, unless the loss is in the broker's record of this device itself: then nothing is sent anywhere. That ends when the broker has its record again, or when a person confirms the step `acknowledge-regression`, for the space or, without `space`, for the broker's record of this device. The space the loss is in stays held even then, because the broker could reuse the missing positions. The device may have seen the signed length without receiving every message. See [the restore guide](../../docs/operations.md) if an earlier build already recorded a contradiction. Go on with its members in a new space.
 - **A request is `outcome-unknown: evidence-gap`.** It is never run again. `acknowledge-evidence-gap` records that a person knows, as `acknowledge-contradiction` does for a stopped space.
 
+## Keep little
+
+Use a private, sealed, invite-only team with no history or archive. Messages burn when all recipients acknowledge or after 24 hours, whichever comes first. Admission data and other space controls can stay for seven days. Anyone away for more than a day misses the message forever. Anyone away for more than a week must be let in again. Preview the full policy and expected label, then create the space.
+
+```sh
+rtk space create --name handover --keep-little --preview
+rtk space create --name handover --keep-little
+```
+
+The usual controller separation rules apply. On a single account, read [the separation warning](../../README.md#fill-a-team) before adding `--without-separation` to both commands. Choose a name that can stay in the space record.
+
+An agent can pass these arguments to `space.create` or preview them as the `arguments` of a `preflight` action with `operation` set to `space.create` and the request's `cached_only` set to true.
+
+```json
+{"name":"handover","template":"template.team","confidentiality":"sealed","discoverability":"private","required_capabilities":[],"keep_little":true}
+```
+
+Preflight shows the absence warning and expands the shortcut into an editable `space_creation`. Both `space.create` and `thread.create` accept `"default_burn":{"triggers":["after-ack",{"after-duration":{"after":86400000}}]}`. Times are in milliseconds. To change the limits, edit the duration and `retention.ceiling` in the expanded object and pass it to `space.create` or `rtk space create --args @FILE`. The duration must fit within the ceiling. With the shortcut still set, conflicting settings return `policy-denied`.
+
+**Answer first, then acknowledge.** Finish the request, including any outside work, within the 24 hours from server acceptance. Reading alone leaves the message available. Once the message burns, a reply fails with `target-burned` and pending work can fail with `burned-before-delivery`. Each recipient endpoint sends `ack` with the message reference and `acted_upon` false for a read alone. For the CLI, save that object as JSON and run `rtk ack --args @FILE`. The sending device puts the triggers in each message. The server enforces those triggers and the space ceiling. Check the policy again after changes or a legal hold.
+
+| Where | What can remain and for how long |
+|---|---|
+| Server | The live log loses the ciphertext and delivery stops on burn. Attachment deletion is queued separately and can wait for an authorized online device. A signed tombstone retains sequence, header (including device, thread, size bucket and hiding commitment), time and authorization for chain checks. Receipts, membership, policy journals and routing metadata have no seven-day purge. They can persist indefinitely. |
+| Member devices and agents | Compliant endpoints remove the body, local search entry, file key and cached file on burn. A thread title goes with its announcement. Offline devices can hold old state until they catch up. The space name, thread identifiers, policy, membership, receipts and verification records can remain indefinitely. Key erasure also depends on MLS epoch advancement and destruction of every relevant key copy. |
+| History and backups | History is `none`. New members receive no earlier messages. No archive custodians are configured. Messages with burn triggers are ineligible for archives and endpoint history backups even while readable. A thread can turn off the default with `"default_burn":{"triggers":[]}`. Its messages can then stay for up to seven days and endpoint backups may include them. Contact, consent and verification backups have their own lifetime. Server snapshots may retain ciphertext for the operator's declared period after deletion. Check the space label for that declaration or an unknown period. |
+| Storage and outside copies | SQLite databases and write-ahead logs can contain old pages until overwritten or removed, with no guaranteed deadline. Filesystem snapshots, exported bundles, downloads, webhooks, bridges, links and agent or model-provider copies can survive indefinitely. Provider retention depends on the member's agreement. A signed deletion receipt is a claim by its issuer. |
+
+The Linux `keep_little` process test checks the live server log, both devices and a downloaded attachment, then searches the three state directories, including logs, journals and database files, for the sample text, title, file and fragments of their actual ciphertext. It distinguishes live records from residual SQLite pages. This check cannot cover disk blocks outside files, differently encoded copies, other operators, external providers or hostile participants.
+
 ## Offline bundles
 
 Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write printable SVGs beside the numbered binary parts. Imported messages remain readable under the usual freshness and retention rules. They never wake an agent. The files contain ciphertext and visible transport metadata. Keep them private.

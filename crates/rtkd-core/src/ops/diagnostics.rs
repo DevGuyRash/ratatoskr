@@ -1904,6 +1904,7 @@ fn evaluated_preflight(
         ceremony_required: report.effect.ceremony_required,
         unavailable,
         andons: Vec::new(),
+        absence_warning: None,
         space_creation: None,
         template_policy: None,
     })
@@ -1936,6 +1937,11 @@ async fn preflight_other(
             .map_err(domain)?;
         let mut editable = create.clone();
         editable.policy = preview.policy;
+        editable.keep_little = false;
+        editable.default_burn = preview.default_burn.map(|burn| BurnChoice {
+            triggers: burn.triggers.triggers().to_vec(),
+            hide_until_floor: burn.hide_until_floor,
+        });
         editable.retention = preview.retention;
         editable.required_capabilities = preview.group.required.into_iter().collect();
         editable.kt_max_staleness = preview.kt_max_staleness;
@@ -1969,6 +1975,7 @@ async fn preflight_other(
             unavailable: vec![],
             andons: vec![],
             template_policy: editable.policy.clone(),
+            absence_warning: create.keep_little.then(|| KEEP_LITTLE_WARNING.to_owned()),
             space_creation: Some(editable),
         };
         return crate::api::completed(operation, result);

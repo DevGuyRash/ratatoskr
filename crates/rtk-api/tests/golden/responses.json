@@ -9163,7 +9163,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.preflight/19"
+    "schema": "cli.json.preflight/20"
   },
   "progress.send": {
     "operation": "progress.send",
@@ -10036,7 +10036,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.create/9"
+    "schema": "cli.json.space.create/11"
   },
   "space.fork": {
     "operation": "space.fork",
@@ -10075,7 +10075,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.fork/10"
+    "schema": "cli.json.space.fork/12"
   },
   "space.get": {
     "operation": "space.get",
@@ -10529,7 +10529,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.template.apply/9"
+    "schema": "cli.json.template.apply/11"
   },
   "template.get": {
     "operation": "template.get",

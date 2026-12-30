@@ -857,6 +857,7 @@ async fn a_message_with_counted_views_is_not_forked_by_its_reader() {
                     policy: None,
                     confidentiality: rtk_types::Confidentiality::Sealed,
                     discoverability: rtk_types::Discoverability::Private,
+                    default_burn: None,
                     retention: None,
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,

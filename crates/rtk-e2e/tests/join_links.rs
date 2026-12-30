@@ -77,6 +77,8 @@ async fn team(host: &Daemon) -> SpaceId {
             discoverability: Discoverability::Private,
             required_capabilities: vec![],
             required_proven: Vec::new(),
+            keep_little: false,
+            default_burn: None,
             retention: None,
             policy: None,
             profile: CryptoProfile::Standard,

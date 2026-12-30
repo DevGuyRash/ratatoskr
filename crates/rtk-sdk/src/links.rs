@@ -2557,6 +2557,7 @@ impl Endpoint {
                     policy: None,
                     confidentiality: Confidentiality::Sealed,
                     discoverability: Discoverability::Private,
+                    default_burn: None,
                     retention: Some(retention),
                     group: rtk_mls::GroupPolicy::default(),
                     witness_k: None,

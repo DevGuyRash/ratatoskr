@@ -67,6 +67,7 @@ async fn team_with(pki: Pki, seed: u64, unseparated: bool) -> Team {
         policy: Some(policy),
         confidentiality: rtk_types::Confidentiality::Sealed,
         discoverability: rtk_types::Discoverability::Private,
+        default_burn: None,
         retention: None,
         group: Default::default(),
         witness_k: None,

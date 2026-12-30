@@ -335,6 +335,8 @@ async fn canonical(backend: super::common::Backend) {
             discoverability: rtk_types::Discoverability::Private,
             required_capabilities: Vec::new(),
             required_proven: Vec::new(),
+            keep_little: false,
+            default_burn: None,
             retention: None,
             policy: None,
             profile: CryptoProfile::Standard,
