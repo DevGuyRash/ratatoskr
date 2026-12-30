@@ -236,13 +236,17 @@ impl Endpoint {
                 let mut operation = rtk_policy::OperationRequest::new(right, Vec::new());
                 operation.space = Some(space);
                 operation.thread = Some(thread);
-                let decision = crate::authority::decide(
+                let principal = ctx.principal()?;
+                let decision = crate::authority::DecisionFacts::read(
                     ctx,
                     &record,
-                    ctx.principal()?,
+                    principal,
                     &operation,
                     rtk_policy::Boundary::EgressDelivery,
-                )?;
+                    Some(ctx.inner.device),
+                    None,
+                )?
+                .evaluate(&ctx.inner.registry, &record, principal, &operation);
                 if !decision.allowed {
                     return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
                 }
