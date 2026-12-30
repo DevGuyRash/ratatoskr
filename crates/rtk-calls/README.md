@@ -73,7 +73,7 @@ Anybody with an address that the members reach can forward calls, such as the op
 rtk-forwarder init DIR --operator NAME --address IP --port PORT --media-ports FIRST-LAST
 rtk-forwarder grant DIR alice      # prints one line: Alice's access
 rtk-forwarder serve DIR            # forwards until it is stopped
-rtk-forwarder revoke DIR alice     # no new calls from Alice
+rtk-forwarder revoke DIR alice     # end Alice’s calls and withdraw her grant
 ```
 
 Open TCP port `PORT` and the UDP ports from `FIRST` to `LAST`; each call takes one of them. Behind a router that translates the address, name this machine's own with `--bind`. The line that `grant` prints is a secret, and it is shown once. Whoever gets it puts it into a file that only they can read and names it in `daemon.toml`:
@@ -91,7 +91,9 @@ Every call that Alice starts is then forwarded there. The other members change n
 
 **What they can do:** delay or drop what is said, refuse a device, or end the call. They cannot hear it, put a voice into it, play a frame again, admit a device, or send the members to another address: the starter's daemon refuses an address other than the one in the access, and every member's daemon checks each answer against the announced one.
 
-**What members are told:** `NAME` stands in the announcement in every member's inbox, with what its bearer sees, and as `forwarded_by` in `call.list`, `call.join` and `call.media_status`, so it can be read before joining. It is the operator's own word. [What is missing](../../docs/FOLLOWUPS.md#rtk-calls) lists the limits.
+**What members are told:** `NAME` stands in the announcement in every member's inbox, with what its bearer sees, and as `forwarded_by` in `call.list`, `call.join` and `call.media_status`, so it can be read before joining. The grant pins a signed statement covering the operator, address, certificate digest and whether the service keeps packet metadata. Members see the advisory promise as `forwarder_logging`. The service signs a no-retention statement at initialization. The signature does not independently establish the operator’s identity or conduct. Regenerate older grants with a newly initialized forwarder.
+
+The service allows 64 calls, four per grant, and 256 open connections, 16 per source IP including handshakes. Every active connection checks its own grant file every half second. Removing or replacing the grant ends those calls. Each space has its own daemon command queue so a distant service cannot stall another call.
 
 The daemon controls each call over one TLS 1.3 connection that trusts only the certificate in the access, with the commands it would send to its own child. The daemon and this forwarder can be of different versions, so a later change of `Control`, `RelayedCall` or `Response` has to keep understanding the older form.
 

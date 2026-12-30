@@ -1002,15 +1002,20 @@ async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
     let calls = completed(b.call::<api_ops::CallList>(&page).await);
     let operators: Vec<_> = calls.items.iter().map(|call| &call.forwarded_by).collect();
     assert_eq!(operators, [&Some(forwarder::OPERATOR.to_owned())]);
+    assert!(
+        calls.items[0]
+            .forwarder_logging
+            .as_ref()
+            .unwrap()
+            .contains("keeps no packet metadata")
+    );
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
     assert!(hears(&a, &b, &request, t.a.device).await);
     assert!(hears(&b, &a, &request, t.b.device).await);
 
-    // Revoking the access stops the next call, not this one.
+    // Revocation alone ends forwarding, even with the service still listening.
     service.command("revoke", "alice").unwrap();
-    assert!(hears(&a, &b, &request, t.a.device).await);
-    service.end();
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let ended = async |socket: &Socket| {
@@ -1025,6 +1030,7 @@ async fn a_call_runs_on_somebody_elses_forwarder_and_ends_with_it() {
     })
     .await
     .expect("the call ends for everybody when its forwarder is gone");
+    service.end();
     a.close().await;
     b.close().await;
     t.close().await;
@@ -1082,7 +1088,21 @@ async fn a_call_accepted_while_its_forwarder_is_slow_to_answer_goes_on() {
     })
     .await;
     let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
-    let request = call_of(&a, &t, true).await;
+    let (request, ()) = tokio::join!(call_of(&a, &t, true), async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let page = PageRequest {
+            space: Some(t.space),
+            ..Default::default()
+        };
+        completed(
+            tokio::time::timeout(
+                Duration::from_millis(750),
+                a.call::<api_ops::CallList>(&page),
+            )
+            .await
+            .expect("discovery is independent of the forwarder"),
+        );
+    });
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
     assert!(hears(&a, &b, &request, t.a.device).await);

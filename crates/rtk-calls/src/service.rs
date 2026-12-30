@@ -19,7 +19,10 @@ use crate::{
     link::{self, Link},
     process::{self, Role},
 };
-use rtk_crypto::{OsRng, private_fs, rand_core::RngCore, sha256};
+use rtk_crypto::{
+    KeyClass, OsRng, Signature, SigningKey, StatementClass, VerifyingKey, private_fs,
+    rand_core::RngCore, sha256,
+};
 use rtk_env::SystemClock;
 use rtk_types::OperatingParty;
 use serde::{Deserialize, Serialize};
@@ -28,7 +31,7 @@ use std::{
     io::{Read, Write},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio::{
@@ -50,6 +53,67 @@ const SECRET_BYTES: usize = 32;
 const MAX_FILE_BYTES: u64 = 16 * 1024;
 
 const MAX_CALLS: usize = 64;
+const STATEMENT: &str = "logging.rce";
+const DOMAIN: StatementClass = StatementClass::new("ratatoskr.forwarder-logging", KeyClass::Broker);
+
+/// Operator assertion for the outside service (§3.7, §6.14). Its key is pinned
+/// by the grant, independently of membership. No outside identity proof is implied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Logging {
+    operator: OperatingParty,
+    address: IpAddr,
+    certificate: [u8; 32],
+    keeps_packet_metadata: bool,
+    key: VerifyingKey,
+    signature: Signature,
+}
+impl Logging {
+    pub fn verify(&self, address: IpAddr) -> Result<(), Error> {
+        if address != self.address {
+            return Err(Error::PolicyDenied);
+        }
+        self.key
+            .verify(
+                DOMAIN,
+                &(
+                    &self.operator,
+                    self.address,
+                    self.certificate,
+                    self.keeps_packet_metadata,
+                ),
+                &self.signature,
+            )
+            .map_err(|_| Error::PolicyDenied)
+    }
+    pub fn operator(&self) -> &OperatingParty {
+        &self.operator
+    }
+    pub fn description(&self) -> &'static str {
+        if self.keeps_packet_metadata {
+            "signed operator statement (advisory): keeps packet metadata"
+        } else {
+            "signed operator statement (advisory): keeps no packet metadata"
+        }
+    }
+}
+
+struct Quotas<K: Ord>(Mutex<std::collections::BTreeMap<K, Weak<Semaphore>>>);
+impl<K: Ord> Quotas<K> {
+    fn new() -> Self {
+        Self(Mutex::new(Default::default()))
+    }
+    fn take(&self, key: K, limit: usize) -> Result<OwnedSemaphorePermit, Error> {
+        let mut counts = self.0.lock().map_err(|_| Error::Transport)?;
+        counts.retain(|_, slots| slots.strong_count() != 0);
+        let entry = counts.entry(key).or_default();
+        let slots = entry.upgrade().unwrap_or_else(|| {
+            let slots = Arc::new(Semaphore::new(limit));
+            *entry = Arc::downgrade(&slots);
+            slots
+        });
+        slots.try_acquire_owned().map_err(|_| Error::Full)
+    }
+}
 /// Calls, and connections that have not shown a grant yet.
 const MAX_CONNECTIONS: usize = 256;
 /// How long a new connection may take to show its grant.
@@ -145,6 +209,25 @@ pub fn init(directory: &Path, settings: &Settings) -> Result<(), Error> {
     create(&directory.join(KEY), &Zeroizing::new(key.serialize_der()))?;
     create(&directory.join(CERTIFICATE), certificate.der())?;
     rtk_ipc::ensure_secure_socket_dir(directory.join(GRANTS))?;
+    let signing = SigningKey::generate(&mut OsRng, KeyClass::Broker);
+    let digest = sha256(certificate.der());
+    let logging = Logging {
+        operator: settings.operator.clone(),
+        address: settings.address,
+        certificate: digest,
+        keeps_packet_metadata: false,
+        key: signing.verifying_key(),
+        signature: signing
+            .sign(
+                DOMAIN,
+                &(&settings.operator, settings.address, digest, false),
+            )
+            .map_err(|_| Error::Transport)?,
+    };
+    create(
+        &directory.join(STATEMENT),
+        &rtk_codec::to_vec(&logging).map_err(|_| Error::Malformed)?,
+    )?;
     let settings = rtk_codec::to_vec(settings).map_err(|_| Error::Malformed)?;
     create(&directory.join(SETTINGS), &settings)
 }
@@ -170,26 +253,27 @@ pub fn grant(directory: &Path, name: &str) -> Result<Zeroizing<String>, Error> {
         address: (settings.address, settings.port).into(),
         certificate: read(&directory.join(CERTIFICATE))?.to_vec(),
         secret,
-        operator: settings.operator,
+        logging: rtk_codec::from_slice(&read(&directory.join(STATEMENT))?)
+            .map_err(|_| Error::Malformed)?,
     };
     create(&grant_path(directory, name)?, &sha256(&*access.secret))?;
-    Ok(access.text())
+    access.text()
 }
 
-/// Accept no new call under the grant called `name`. A call that runs goes on until it ends.
+/// Withdraw a grant for new and running calls.
 pub fn revoke(directory: &Path, name: &str) -> Result<(), Error> {
     Ok(std::fs::remove_file(grant_path(directory, name)?)?)
 }
 
-fn granted(directory: &Path, secret: &[u8]) -> Result<bool, Error> {
-    let digest = sha256(secret);
+fn granted(directory: &Path, digest: [u8; 32]) -> Result<PathBuf, Error> {
     for entry in std::fs::read_dir(directory.join(GRANTS))? {
         // One that was revoked meanwhile is no longer there to read.
-        if read(&entry?.path()).is_ok_and(|kept| kept.as_slice() == digest) {
-            return Ok(true);
+        let path = entry?.path();
+        if read(&path).is_ok_and(|kept| kept.as_slice() == digest) {
+            return Ok(path);
         }
     }
-    Ok(false)
+    Err(Error::PolicyDenied)
 }
 
 /// What a grant lets a daemon do: control calls at one forwarder.
@@ -197,18 +281,18 @@ pub struct Access {
     address: SocketAddr,
     certificate: Vec<u8>,
     secret: Zeroizing<[u8; SECRET_BYTES]>,
-    operator: OperatingParty,
+    logging: Logging,
 }
 impl Access {
-    fn text(&self) -> Zeroizing<String> {
+    fn text(&self) -> Result<Zeroizing<String>, Error> {
         let encode = |bytes: &[u8]| Zeroizing::new(data_encoding::BASE64URL_NOPAD.encode(bytes));
-        Zeroizing::new(format!(
+        Ok(Zeroizing::new(format!(
             "{GRANT} {} {} {} {}",
             self.address,
             *encode(&self.certificate),
             *encode(&*self.secret),
-            *encode(self.operator.as_str().as_bytes())
-        ))
+            *encode(&rtk_codec::to_vec(&self.logging).map_err(|_| Error::Malformed)?)
+        )))
     }
     pub fn parse(text: &str) -> Result<Self, Error> {
         let mut words = text.split_whitespace();
@@ -222,13 +306,15 @@ impl Access {
         if next()? != GRANT {
             return Err(Error::Malformed);
         }
-        let address = next()?.parse().map_err(|_| Error::Malformed)?;
+        let address: SocketAddr = next()?.parse().map_err(|_| Error::Malformed)?;
         let certificate = decode(next()?)?.to_vec();
         let bytes = decode(next()?)?;
-        let operator = std::str::from_utf8(&decode(next()?)?)
-            .ok()
-            .and_then(|name| name.parse().ok())
-            .ok_or(Error::Malformed)?;
+        let logging: Logging =
+            rtk_codec::from_slice(&decode(next()?)?).map_err(|_| Error::Malformed)?;
+        logging.verify(address.ip())?;
+        if logging.certificate != sha256(&certificate) {
+            return Err(Error::PolicyDenied);
+        }
         if words.next().is_some() || bytes.len() != SECRET_BYTES {
             return Err(Error::Malformed);
         }
@@ -238,7 +324,7 @@ impl Access {
             address,
             certificate,
             secret,
-            operator,
+            logging,
         })
     }
     /// The one address at which this forwarder takes the media of its calls.
@@ -247,7 +333,10 @@ impl Access {
     }
     /// Who runs the forwarder, by their own word.
     pub fn operator(&self) -> &OperatingParty {
-        &self.operator
+        self.logging.operator()
+    }
+    pub fn logging(&self) -> &Logging {
+        &self.logging
     }
     /// Read a grant from the file its holder keeps it in, which nobody else may read.
     pub fn from_file(path: &Path) -> Result<Self, Error> {
@@ -300,6 +389,8 @@ pub async fn serve(directory: PathBuf, stop: impl Future<Output = ()>) -> Result
     let acceptor = TlsAcceptor::from(tls);
     let listener = TcpListener::bind((settings.bind, settings.port)).await?;
     let calls = Arc::new(Semaphore::new(MAX_CALLS));
+    let people = Arc::new(Quotas::new());
+    let peers = Quotas::new();
     let mut tasks = JoinSet::new();
     tokio::pin!(stop);
     loop {
@@ -315,17 +406,29 @@ pub async fn serve(directory: PathBuf, stop: impl Future<Output = ()>) -> Result
                     }
                     Err(error) => return Err(error.into()),
                 };
+                let Ok(peer) = stream.peer_addr() else { continue };
+                let Ok(connection) = peers.take(peer.ip(), 16) else {
+                    rtk_env::log::note!(Refused, rtk_env::log::Step::Media, "forwarder connection quota reached", limit = 16);
+                    continue;
+                };
+                let people = people.clone();
                 let (directory, settings) = (directory.clone(), settings.clone());
                 let (acceptor, calls) = (acceptor.clone(), calls.clone());
                 tasks.spawn(async move {
+                    let _connection = connection;
                     let admitted = tokio::time::timeout(
                         GREETING,
-                        admit(stream, acceptor, directory, calls),
+                        admit(stream, acceptor, directory, calls, people),
                     );
-                    if let Ok(Ok((stream, _call))) = admitted.await {
+                    if let Ok(Ok((stream, _call, _person, path, digest))) = admitted.await {
                         // Its end, for whatever reason, is the end of that one call.
                         let link = Link::Starter(Box::new(stream));
-                        let _ = process::run(Role::Forwarder, link, Some(&settings)).await;
+                        tokio::select! {
+                            _ = process::run(Role::Forwarder, link, Some(&settings)) => {}
+                            () = revoked(path, digest) => {
+                                rtk_env::log::note!(Refused, rtk_env::log::Step::Media, "forwarding ended because the grant is gone", revoked = true);
+                            }
+                        }
                     }
                 });
             }
@@ -335,29 +438,65 @@ pub async fn serve(directory: PathBuf, stop: impl Future<Output = ()>) -> Result
     Ok(())
 }
 
+async fn revoked(path: PathBuf, digest: [u8; 32]) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let file = path.clone();
+        if !matches!(
+            tokio::task::spawn_blocking(
+                move || read(&file).is_ok_and(|kept| kept.as_slice() == digest)
+            )
+            .await,
+            Ok(true)
+        ) {
+            return;
+        }
+    }
+}
+
 async fn admit(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     directory: PathBuf,
     calls: Arc<Semaphore>,
-) -> Result<(TlsStream<TcpStream>, OwnedSemaphorePermit), Error> {
+    people: Arc<Quotas<[u8; 32]>>,
+) -> Result<
+    (
+        TlsStream<TcpStream>,
+        OwnedSemaphorePermit,
+        OwnedSemaphorePermit,
+        PathBuf,
+        [u8; 32],
+    ),
+    Error,
+> {
     stream.set_nodelay(true)?;
     let mut stream = acceptor.accept(stream).await?;
     let secret = rtk_ipc::read_secret_frame(&mut stream, SECRET_BYTES).await?;
-    let granted = tokio::task::spawn_blocking(move || granted(&directory, &secret))
+    let digest = sha256(&secret);
+    let admitted = tokio::task::spawn_blocking(move || granted(&directory, digest))
         .await
-        .map_err(|_| Error::Transport)??;
-    let admitted = if granted {
-        calls.try_acquire_owned().map_err(|_| Error::Full)
-    } else {
-        Err(Error::PolicyDenied)
-    };
+        .map_err(|_| Error::Transport)?
+        .and_then(|path| {
+            let person = people.take(digest, 4)?;
+            let call = calls.try_acquire_owned().map_err(|_| Error::Full)?;
+            Ok((call, person, path))
+        });
     let response = match &admitted {
         Ok(_) => Response::Ack,
-        Err(error) => process::refused(error),
+        Err(error) => {
+            rtk_env::log::note!(
+                Refused,
+                rtk_env::log::Step::Media,
+                "forwarder grant or capacity refused",
+                outcome = rtk_types::HasOutcome::outcome(error)
+            );
+            process::refused(error)
+        }
     };
     link::write(&mut stream, &response.encode()?).await?;
-    Ok((stream, admitted?))
+    let (call, person, path) = admitted?;
+    Ok((stream, call, person, path, digest))
 }
 
 const HELP: &str = "\
@@ -373,7 +512,7 @@ Forwards the encrypted media of calls. It holds no key to them.
       Print the access of one more person. They put the line into a file that only they can read
       and name it in their daemon's configuration, as calls.forwarder_access.
   rtk-forwarder revoke DIR NAME
-      Accept no new calls from that person.
+      End calls under this grant and accept no new ones.
   rtk-forwarder serve DIR
       Forward calls until it is stopped.
 ";

@@ -464,11 +464,7 @@ What was only shown against stand-ins is in the [release notes](RELEASE-NOTES.md
 - **Hidden speaking on Windows still needs a quiet-machine measurement** (PRD §6.14, §25 B4). Run [the separate timing check](../crates/rtk-calls/README.md#speaking-and-listening-on-linux-and-windows) on an otherwise idle Windows host. A shared runner can check the regression but cannot rule out scheduling noise. The CLI and daemon exchange PCM on both Windows and Linux. Hearing real speech through a particular microphone and speaker also requires an audio client and a check with those devices.
 - **What a forwarder that somebody else runs does not do** (PRD §6.14; `rtk-calls/src/service.rs`; [how it works](../crates/rtk-calls/README.md#a-forwarder-that-somebody-else-runs)).
   - The starter records a possible metadata disclosure before connecting. The call nonce ties it to the announcement naming the operator. A failed connection still leaves an entry. There is no fixed expiry or final outcome for this entry.
-  - *The name is the operator's own word,* passed on by the starter. Nothing checks it.
-  - *The operator keeps no statement of what they log* (PRD §3.8 asks the broker's operator for one). The program itself logs nothing about calls.
-  - *Revoking an access stops new calls,* not one that runs. The operator can end that only by stopping the program, which ends all of them.
-  - *At most 64 calls at once,* with no limit for each person. Whoever opens 256 connections keeps others from starting calls while they hold them, ten seconds at a time.
-  - *A forwarder that answers slowly slows the starter's own call commands,* by up to three seconds for each command it is asked.
+  - The grant pins the operator's signed logging promise, which every participant checks. The operator's real identity and actual logging practices still require independent verification.
   - *The call ends when the starter's daemon loses the connection,* as it does when a forwarder of its own crashes.
 - **A starter behind a router that forwards no port** cannot serve members outside with a forwarder of its own. *By hand:* use one that somebody runs at a public address.
 

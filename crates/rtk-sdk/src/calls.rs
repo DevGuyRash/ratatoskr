@@ -53,7 +53,7 @@ pub enum CallCommand {
         id: CallId,
         forwarder: SocketAddr,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        forwarded_by: Option<OperatingParty>,
+        forwarded_by: Option<rtk_calls::service::Logging>,
         bandwidth: Bandwidth,
         mode: SpeakingMode,
     },
@@ -183,7 +183,7 @@ pub fn announcement(payload: &Payload) -> Option<Cow<'static, str>> {
             forwarded_by: Some(operator),
             ..
         } => format!(
-            "started a call that {operator} forwards: they see which devices join, their network addresses and when they send, and hear nothing"
+            "started a call that {} forwards: they see which devices join, their network addresses and when they send, and hear nothing. {}", operator.operator(), operator.description()
         )
         .into(),
         CallCommand::Start { .. } => "started a call".into(),
@@ -236,10 +236,10 @@ pub struct CallSession {
     pub announcement: MessageRef,
     pub call: Call,
     pub forwarder: SocketAddr,
-    /// Who runs the forwarder, by the starter's word, if the starter's own daemon does not. They
+    /// Who runs the forwarder, by its signed statement, if the starter's own daemon does not. They
     /// see who connects, from where and when packets flow (§3.7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forwarded_by: Option<OperatingParty>,
+    pub forwarded_by: Option<rtk_calls::service::Logging>,
     pub thread: ThreadId,
     pub offers: BTreeMap<DeviceId, Sdp>,
     pub answers: BTreeMap<DeviceId, Sdp>,
@@ -568,6 +568,9 @@ fn apply(
             bandwidth,
             mode,
         } => {
+            if let Some(logging) = &forwarded_by {
+                logging.verify(forwarder.ip()).map_err(error)?;
+            }
             if forwarder.port() == 0
                 || forwarder.ip().is_unspecified()
                 || forwarder.ip().is_multicast()
@@ -1270,6 +1273,7 @@ impl Endpoint {
                 ..
             } = &command
             {
+                let operator = operator.operator();
                 let prepared: Option<(CallId, OperatingParty)> =
                     ctx.tx.get(FORWARDING, space.as_bytes())?;
                 if prepared

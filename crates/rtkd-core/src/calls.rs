@@ -32,11 +32,9 @@ use rtk_sdk::{
     OutboxId, OutboxStatus,
     calls::{CallCommand, CallSession, CallStanding},
 };
-use rtk_types::{
-    DeviceId, DurationMs, HasOutcome, MessageRef, OperatingParty, Outcome, SpaceId, Timestamp,
-};
+use rtk_types::{DeviceId, DurationMs, HasOutcome, MessageRef, Outcome, SpaceId, Timestamp};
 use serde_json::Value;
-use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch},
     task::JoinSet,
@@ -120,7 +118,27 @@ enum Then {
     Recorded,
 }
 
+fn route(request: &Request) -> Option<SpaceId> {
+    Some(match request {
+        Request::CallStart(v) => v.space,
+        Request::CallSetSpeakingMode(v) => v.space,
+        Request::CallJoin(v) => v.announcement.space,
+        Request::CallLeave(v) => v.announcement.space,
+        Request::CallEnd(v) => v.announcement.space,
+        Request::CallMute(v) => v.announcement.space,
+        Request::CallRecord(v) => v.announcement.space,
+        Request::CallMediaStatus(v) => v.announcement.space,
+        Request::CallAudioWrite(v) => v.announcement.space,
+        Request::CallAudioRead(v) => v.announcement.space,
+        Request::CallVideoWrite(v) => v.announcement.space,
+        Request::CallVideoRead(v) => v.announcement.space,
+        Request::CallSpeechRead(v) => v.announcement.space,
+        _ => return None,
+    })
+}
+
 struct Envelope {
+    space: Option<SpaceId>,
     op: OperationId,
     act: Act,
     response: oneshot::Sender<Result<Turn>>,
@@ -145,39 +163,77 @@ impl CallDriver {
         let (sender, mut requests) = mpsc::channel::<Envelope>(16);
         let (stop, mut stopped) = watch::channel(false);
         let mut changes = runtime.endpoint().changes();
-        let mut worker = Worker {
-            recording_root: runtime.state_directory().join("call-recordings"),
-            runtime: runtime.clone(),
-            config,
-            directory,
-            starting: BTreeMap::new(),
-            calls: BTreeMap::new(),
+        let local = runtime.clone();
+        let make_worker = move |space| {
+            Arc::new(Mutex::new(Worker {
+                space,
+                recording_root: local.state_directory().join("call-recordings"),
+                runtime: local.clone(),
+                config: config.clone(),
+                directory: directory.clone(),
+                starting: BTreeMap::new(),
+                calls: BTreeMap::new(),
+            }))
         };
         let mut tasks = JoinSet::new();
+        let endpoint = runtime.clone();
         tasks.spawn(async move {
+            // Serialize commands and reconciliation within one space only. A distant
+            // forwarder must not hold up playback, mute or discovery in another call.
+            let mut workers = BTreeMap::new();
+            let mut jobs = JoinSet::new();
             // What the daemon left behind when it last went away is settled first.
             let mut watchdog = tokio::time::interval(WATCHDOG);
             watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     _ = stopped.changed() => break,
-                    request = requests.recv() => match request {
-                        Some(request) => {
-                            let turn = worker.turn(request.op, request.act).await;
-                            let _ = request.response.send(turn);
+                    Some(_) = jobs.join_next(), if !jobs.is_empty() => continue,
+                    request = requests.recv() => {
+                        let Some(request) = request else { break };
+                        let worker = workers.entry(request.space).or_insert_with(|| make_worker(request.space));
+                        if Arc::strong_count(worker) > 16 || jobs.len() >= 256 {
+                            let _ = request.response.send(Err(Error::refused(Outcome::Overloaded, "call queue")));
+                            continue;
                         }
-                        None => break,
-                    },
+                        let worker = worker.clone();
+                        jobs.spawn(async move {
+                            let turn = worker.lock().await.turn(request.op, request.act).await;
+                            let _ = request.response.send(turn);
+                        });
+                        continue;
+                    }
                     changed = changes.changed() => {
                         if changed.is_err() {
                             break;
                         }
-                        worker.sync().await;
                     }
-                    _ = watchdog.tick() => worker.sync().await,
+                    _ = watchdog.tick() => {}
+                }
+                workers.retain(|_, worker| Arc::strong_count(worker) > 1 ||
+                    worker.try_lock().map_or(true, |w| !w.starting.is_empty() || !w.calls.is_empty()));
+                if let Ok(sessions) = endpoint.endpoint().call_sessions().await {
+                    let own = endpoint.device();
+                    for (space, state) in sessions {
+                        if state.is_ok_and(|s| s.call.is_active() &&
+                            (s.call.owner() == own || s.call.participants().contains_key(&own))) {
+                            workers.entry(Some(space)).or_insert_with(|| make_worker(Some(space)));
+                        }
+                    }
+                }
+                for (space, worker) in &workers {
+                    if space.is_some() && let Ok(mut ready) = worker.clone().try_lock_owned() {
+                        jobs.spawn(async move { ready.sync().await; });
+                    }
                 }
             }
-            worker.farewell().await;
+            while jobs.join_next().await.is_some() {}
+            for (space, worker) in workers {
+                if space.is_some() {
+                    jobs.spawn(async move { worker.lock().await.farewell().await; });
+                }
+            }
+            while jobs.join_next().await.is_some() {}
         });
         Ok(Self {
             runtime,
@@ -187,11 +243,17 @@ impl CallDriver {
         })
     }
     pub async fn dispatch(&self, op: OperationId, request: Request) -> Result<Value> {
+        let space = route(&request);
         let mut act = Act::Begin(Box::new(request));
         loop {
             let (response, turn) = oneshot::channel();
             self.sender
-                .try_send(Envelope { op, act, response })
+                .try_send(Envelope {
+                    space,
+                    op,
+                    act,
+                    response,
+                })
                 .map_err(|_| Error::refused(Outcome::Overloaded, "call queue"))?;
             let turn = turn
                 .await
@@ -224,6 +286,7 @@ impl CallDriver {
         let (response, turn) = oneshot::channel();
         self.sender
             .send(Envelope {
+                space: Some(announcement.space),
                 op: OperationId::CallAudioRead,
                 act: Act::Voice(announcement, frames, told),
                 response,
@@ -390,6 +453,7 @@ struct Starting {
 }
 
 struct Worker {
+    space: Option<SpaceId>,
     runtime: EndpointRuntime,
     config: CallConfig,
     directory: PathBuf,
@@ -423,7 +487,7 @@ impl Worker {
         &self,
         space: SpaceId,
         id: CallId,
-    ) -> Result<(Component, IpAddr, Option<OperatingParty>)> {
+    ) -> Result<(Component, IpAddr, Option<rtk_calls::service::Logging>)> {
         let Some(path) = &self.config.forwarder_access else {
             let bind_ip = self.bind_ip()?;
             return Ok((self.component("rtk-forwarder").await?, bind_ip, None));
@@ -453,7 +517,7 @@ impl Worker {
             };
             Error::refused(error.outcome(), why)
         })?;
-        Ok((forwarder, access.address(), Some(access.operator().clone())))
+        Ok((forwarder, access.address(), Some(access.logging().clone())))
     }
     /// The operator-measured usable downlink: B4 sets the participant cap from a measurement,
     /// so there is no fabricated default.
@@ -1282,7 +1346,14 @@ impl Worker {
             announcement: state.announcement,
             thread: state.thread,
             starter: state.call.owner(),
-            forwarded_by: state.forwarded_by.as_ref().map(ToString::to_string),
+            forwarded_by: state
+                .forwarded_by
+                .as_ref()
+                .map(|log| log.operator().to_string()),
+            forwarder_logging: state
+                .forwarded_by
+                .as_ref()
+                .map(|log| log.description().to_owned()),
             participants: state.call.participants().keys().copied().collect(),
             muted: state.muted.iter().copied().collect(),
             recorders: state.recordings.keys().copied().collect(),
@@ -1412,6 +1483,9 @@ impl Worker {
 
     /// One reconcile pass over every call this device knows. A fault stays with its call.
     async fn sync(&mut self) {
+        if self.space.is_none() {
+            return;
+        }
         // What the sequencer has answered is read before the calls are, so that they show it.
         self.serve_started().await;
         for live in self.calls.values_mut() {
@@ -1434,6 +1508,9 @@ impl Worker {
         };
         let mut seen = Vec::new();
         for (space, state) in sessions {
+            if Some(space) != self.space {
+                continue;
+            }
             seen.push(space);
             let Ok(state) = state else {
                 if let Some(mut live) = self.calls.remove(&space) {
@@ -1826,7 +1903,10 @@ impl Worker {
         }
         let own = self.device();
         let mut told = Vec::new();
-        for (_, state) in self.endpoint().call_sessions().await.unwrap_or_default() {
+        for (space, state) in self.endpoint().call_sessions().await.unwrap_or_default() {
+            if Some(space) != self.space {
+                continue;
+            }
             let Ok(state) = state else { continue };
             if !state.call.is_active() {
                 continue;

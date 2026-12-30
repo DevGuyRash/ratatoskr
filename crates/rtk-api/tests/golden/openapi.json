@@ -3634,6 +3634,13 @@
               "null"
             ]
           },
+          "forwarder_logging": {
+            "description": "What the outside forwarder signs about packet metadata. Its promise is advisory.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "hidden_speaking": {
             "type": "boolean"
           },

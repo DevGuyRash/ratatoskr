@@ -1247,6 +1247,9 @@ pub struct CallView {
     /// Who runs the forwarder if the starter's daemon does not, by the starter's word. They see
     /// which devices join, their network addresses and when they send, and hear nothing.
     pub forwarded_by: Option<String>,
+    /// What the outside forwarder signs about packet metadata. Its promise is advisory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarder_logging: Option<String>,
     #[schemars(with = "Vec<Via<DeviceId>>")]
     pub participants: Vec<DeviceId>,
     /// Participants that muted themselves or were muted.
