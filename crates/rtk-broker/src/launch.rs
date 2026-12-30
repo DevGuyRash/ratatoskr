@@ -290,7 +290,7 @@ async fn launch_with(
         personal.remember(directory)?;
     }
     let statement = operator_statement(&config.operator);
-    if !statement.storage().qualified() {
+    if !config.state.embedded && !statement.storage().qualified() {
         tracing::warn!(target: "rtk_service", "§19 storage: unqualified. Declare volume or storage-layer encryption and a backup retention bound.");
     }
     let mut launched = launch_stores(
