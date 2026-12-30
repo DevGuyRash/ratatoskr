@@ -136,7 +136,15 @@ fn main() -> std::process::ExitCode {
 }
 
 fn serve() -> std::process::ExitCode {
-    let options = Options::parse();
+    let options = match Options::try_parse() {
+        Ok(options) => options,
+        Err(error) if error.kind() == clap::error::ErrorKind::DisplayVersion => {
+            let _ = error.print();
+            println!("{}", rtk_env::evidence_reference());
+            return std::process::ExitCode::SUCCESS;
+        }
+        Err(error) => error.exit(),
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(rtk_env::STACK)
         .enable_all()

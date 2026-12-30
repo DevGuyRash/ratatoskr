@@ -35,8 +35,7 @@ impl<C: Connector> Connector for Deployment<C> {
 }
 
 // Synthetic collector records for this in-memory broker only.
-fn evidence(pki: &common::Pki, id: &CapabilityId) -> VerifiedManifest {
-    let build = [9; 32];
+fn evidence(pki: &common::Pki, id: &CapabilityId, build: [u8; 32]) -> VerifiedManifest {
     let config = "fixture";
     let records = [
         EvidenceKind::Rehearsal,
@@ -86,10 +85,12 @@ async fn broker_proof_must_cover_the_selected_identifier() {
     let register = "register".parse().unwrap();
     // The broker offers locator and register but not the bridged pair.
     let pair: CapabilityId = "space.bridged-pair".parse().unwrap();
+    let build = rtk_crypto::sha256(&std::fs::read(std::env::current_exe().unwrap()).unwrap());
     for (required, manifest) in [
         (locator.clone(), None),
-        (locator.clone(), Some(evidence(&pki, &register))),
-        (pair.clone(), Some(evidence(&pki, &pair))),
+        (locator.clone(), Some(evidence(&pki, &locator, [9; 32]))),
+        (locator.clone(), Some(evidence(&pki, &register, build))),
+        (pair.clone(), Some(evidence(&pki, &pair, build))),
     ] {
         let client = BrokerClient::start(
             member.endpoint.clone(),
@@ -112,7 +113,7 @@ async fn broker_proof_must_cover_the_selected_identifier() {
             connector: broker.connector(),
             broker: pki.broker.verifying_key(),
             required: vec![locator.clone()],
-            evidence: Some(evidence(&pki, &locator)),
+            evidence: Some(evidence(&pki, &locator, build)),
         },
     );
     client.connected(WAIT).await.unwrap();

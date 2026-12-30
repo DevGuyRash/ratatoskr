@@ -9,6 +9,12 @@ async fn stdio_protocol_lists_catalogue_and_preserves_gated_outcomes() {
         .await
         .expect("initialize response");
     assert_eq!(initialize["result"]["serverInfo"]["name"], "rtk-mcp");
+    assert!(
+        initialize["result"]["serverInfo"]["evidence"]
+            .as_str()
+            .unwrap()
+            .contains("sha256:")
+    );
 
     let tools = server
         .handle(br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)

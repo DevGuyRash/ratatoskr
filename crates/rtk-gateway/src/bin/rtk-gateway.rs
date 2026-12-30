@@ -61,7 +61,11 @@ async fn dispatch(args: &[std::ffi::OsString]) -> Result<()> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
     match args.as_slice() {
         ["--help" | "help"] => println!("{HELP}"),
-        ["--version"] => println!("rtk-gateway {}", env!("CARGO_PKG_VERSION")),
+        ["--version"] => println!(
+            "rtk-gateway {}\n{}",
+            env!("CARGO_PKG_VERSION"),
+            rtk_sdk::services::env::evidence_reference()
+        ),
         ["managed", config] => launch::run_managed(Path::new(config)).await?,
         ["run", config] => launch::run(launch::load(Path::new(config))?).await?,
         ["declare", config, operator, infrastructure] => {
