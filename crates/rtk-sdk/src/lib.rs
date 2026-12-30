@@ -378,8 +378,8 @@ pub use local_delegate::{DelegateEnd, DelegateScope, LocalDelegate, delegate_pri
 pub use mention::{ALL_MEMBERS_ROLE, MentionPullAllowance, PULL_LIFETIME};
 pub use ops::{
     ApprovalRequest, LocatorResolution, MentionResult, NoticeView, ObservedError, Quoted,
-    RegisterValue, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, WATCH_OPERATION,
-    native_locator, parse_locator, web_locator,
+    RegisterValue, ReplyMeta, ReplyState, RequestSnapshot, RequestSpec, RequestTerms,
+    WATCH_OPERATION, native_locator, parse_locator, web_locator,
 };
 pub use outbound::OutboundEvent;
 pub use outbox::{Compose, OutboxId, OutboxStatus, RequestHeader};

@@ -11893,6 +11893,26 @@
           "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
           "type": "string"
         },
+        "RequestBudget": {
+          "additionalProperties": false,
+          "description": "A maximum to reserve on the space sequencer, in the ledger's integer units.",
+          "properties": {
+            "amount": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "ledger": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ledger",
+            "amount"
+          ],
+          "type": "object"
+        },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -11902,6 +11922,17 @@
           "description": "Submit a named domain operation; args are checked by the domain registry, including extension schemas.",
           "properties": {
             "args": true,
+            "budget_claim": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestBudget"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Required for work addressed to other members in a swarm."
+            },
             "capability_ref": {
               "anyOf": [
                 {
@@ -12028,6 +12059,17 @@
       "description": "Submit a named domain operation; args are checked by the domain registry, including extension schemas.",
       "properties": {
         "args": true,
+        "budget_claim": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestBudget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Required for work addressed to other members in a swarm."
+        },
         "capability_ref": {
           "anyOf": [
             {
@@ -16858,6 +16900,26 @@
             }
           ]
         },
+        "RequestBudget": {
+          "additionalProperties": false,
+          "description": "A maximum to reserve on the space sequencer, in the ledger's integer units.",
+          "properties": {
+            "amount": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "ledger": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ledger",
+            "amount"
+          ],
+          "type": "object"
+        },
         "RequestId": {
           "pattern": "^request:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -16867,6 +16929,17 @@
           "description": "Submit a named domain operation; args are checked by the domain registry, including extension schemas.",
           "properties": {
             "args": true,
+            "budget_claim": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RequestBudget"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Required for work addressed to other members in a swarm."
+            },
             "capability_ref": {
               "anyOf": [
                 {

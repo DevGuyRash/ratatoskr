@@ -138,6 +138,14 @@ pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Notice
     Ok(active)
 }
 
+/// Additional terms bound to an idempotent submission (§6.8, §8.4, §14.3).
+#[derive(Default)]
+pub struct RequestTerms {
+    pub role: Option<rtk_api::dto::RoleAddress>,
+    pub budget: Option<rtk_proto::BudgetClaim>,
+    pub independently_reproducible_evidence: bool,
+}
+
 /// A typed request to send (§6.4): `request{op, args, capability_ref, parent_request}`.
 #[derive(Clone, Debug)]
 pub struct RequestSpec {
@@ -2155,8 +2163,10 @@ impl Endpoint {
             requested_id,
             key,
             intent,
-            independently_reproducible_evidence,
-            None,
+            RequestTerms {
+                independently_reproducible_evidence,
+                ..Default::default()
+            },
         )
         .await
     }
@@ -2168,12 +2178,11 @@ impl Endpoint {
         requested_id: Option<RequestId>,
         key: RequestId,
         intent: [u8; 32],
-        independently_reproducible_evidence: bool,
-        role: Option<rtk_api::dto::RoleAddress>,
+        terms: RequestTerms,
     ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
-                if let Some(role) = role {
+                if let Some(role) = terms.role {
                     if !spec.wake_targets.is_empty() || spec.audience != Audience::ThreadSubscribers
                     {
                         return Err(Outcome::Malformed.into());
@@ -2186,9 +2195,9 @@ impl Endpoint {
                 queue_request(
                     ctx,
                     spec,
-                    None,
+                    terms.budget,
                     requested_id,
-                    independently_reproducible_evidence,
+                    terms.independently_reproducible_evidence,
                 )
                 .map(|(id, _)| id)
             })?;

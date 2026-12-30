@@ -4128,40 +4128,7 @@ async fn a_role_request_wakes_one_worker_and_the_other_can_take_over() {
     })
     .await;
     workers.reverse();
-    let capability = sender
-        .grant_capability(
-            space,
-            sender.device_key(),
-            [rtk_policy::Right::new("send").unwrap()].into(),
-            DurationMs::from_hours(2),
-        )
-        .await
-        .unwrap();
-    let (id, request) = sender
-        .request_addressed_idempotent(
-            RequestSpec {
-                space,
-                thread,
-                op: "send".into(),
-                args: Vec::new(),
-                capability,
-                deadline: team.pki.now().saturating_add(DurationMs::from_hours(2)),
-                parent: None,
-                audience: Audience::ThreadSubscribers,
-                wake: WakeLevel::Normal,
-                wake_targets: Default::default(),
-            },
-            None,
-            RequestId::from_bytes([57; 16]),
-            [58; 32],
-            false,
-            Some(rtk_api::dto::RoleAddress {
-                name: "owner".into(),
-                multicast: false,
-            }),
-        )
-        .await
-        .unwrap();
+    let (id, request) = submit_to_owners(&team, None).await;
     team.through(team.a.wait_accepted(id, WAIT).await.unwrap())
         .await;
     let message = sender.sent_ref(id).await.unwrap();
@@ -4201,6 +4168,83 @@ async fn a_role_request_wakes_one_worker_and_the_other_can_take_over() {
         .await
         .unwrap();
     team.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_request_carries_the_exact_budget_to_the_sequencer() {
+    let team = Team::new(8185).await;
+    owners_role(&team).await;
+    common::permit_spend(&team.alice, &team.a, team.space).await;
+    let claim = rtk_proto::BudgetClaim {
+        ledger: "tokens".into(),
+        amount: 17,
+    };
+    let (id, request) = submit_to_owners(&team, Some(claim.clone())).await;
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let sent = team
+        .broker
+        .log(team.space)
+        .await
+        .into_iter()
+        .find(|item| item.header.statement.request_id == request)
+        .unwrap();
+    let header = sent
+        .header
+        .verify(&team.alice.endpoint.device_key())
+        .unwrap();
+    assert_eq!(header.budget_claim, Some(claim));
+    assert_eq!(header.wake_targets.len(), 1);
+    assert_eq!(
+        header.audience,
+        Audience::Principals([team.bob.principal, team.carol.principal].into())
+    );
+    team.close().await;
+}
+
+async fn submit_to_owners(
+    team: &Team,
+    budget: Option<rtk_proto::BudgetClaim>,
+) -> (rtk_sdk::OutboxId, RequestId) {
+    let sender = &team.alice.endpoint;
+    let space = team.space;
+    let thread = sender.space_info(space).await.unwrap().main_thread;
+    let capability = sender
+        .grant_capability(
+            space,
+            sender.device_key(),
+            [rtk_policy::Right::new("send").unwrap()].into(),
+            DurationMs::from_hours(2),
+        )
+        .await
+        .unwrap();
+    sender
+        .request_addressed_idempotent(
+            RequestSpec {
+                space,
+                thread,
+                op: "send".into(),
+                args: Vec::new(),
+                capability,
+                deadline: team.pki.now().saturating_add(DurationMs::from_hours(2)),
+                parent: None,
+                audience: Audience::ThreadSubscribers,
+                wake: WakeLevel::Normal,
+                wake_targets: Default::default(),
+            },
+            None,
+            RequestId::from_bytes([57; 16]),
+            [58; 32],
+            rtk_sdk::RequestTerms {
+                budget,
+                role: Some(rtk_api::dto::RoleAddress {
+                    name: "owner".into(),
+                    multicast: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
 }
 
 async fn owners_role(team: &Team) {

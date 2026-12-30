@@ -74,7 +74,17 @@ pub(super) async fn dispatch(
             let intent = if let Some(role) = &input.role {
                 super::message::intent_digest(
                     operation,
-                    &(fields, role, input.independently_reproducible_evidence),
+                    &(
+                        fields,
+                        role,
+                        input.independently_reproducible_evidence,
+                        &input.budget_claim,
+                    ),
+                )?
+            } else if let Some(claim) = &input.budget_claim {
+                super::message::intent_digest(
+                    operation,
+                    &(fields, input.independently_reproducible_evidence, claim),
                 )?
             } else if input.independently_reproducible_evidence {
                 super::message::intent_digest(
@@ -149,8 +159,15 @@ pub(super) async fn dispatch(
                         Some(input.request),
                         input.idempotency_key,
                         intent,
-                        input.independently_reproducible_evidence,
-                        input.role,
+                        rtk_sdk::RequestTerms {
+                            independently_reproducible_evidence: input
+                                .independently_reproducible_evidence,
+                            role: input.role,
+                            budget: input.budget_claim.map(|claim| rtk_proto::BudgetClaim {
+                                ledger: claim.ledger,
+                                amount: claim.amount,
+                            }),
+                        },
                     )
                     .await
                     .map_err(domain)?
