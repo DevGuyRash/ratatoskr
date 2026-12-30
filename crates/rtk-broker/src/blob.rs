@@ -393,6 +393,9 @@ impl BlobStore {
                 .try_into()
                 .ok()
         }
+        // One damaged folder must not keep other expired files in the
+        // succession inventory. Report the failure after visiting the rest.
+        let mut result = Ok(());
         for dir in entries(&self.dir).await? {
             let Some(space) = name(&dir).map(SpaceId::from_bytes) else {
                 continue;
@@ -400,15 +403,27 @@ impl BlobStore {
             if appointed.is_some_and(|id| id != space) && archive != Some(space) {
                 continue;
             }
-            for path in entries(&dir).await? {
+            let paths = match entries(&dir).await {
+                Ok(paths) => paths,
+                Err(error) => {
+                    result = Err(error);
+                    continue;
+                }
+            };
+            for path in paths {
                 let Some(blob) = name(&path) else { continue };
                 let _guard = self.mutation(&blob).await;
-                if ended(&path, now).await? {
-                    self.delete(primary, space, &blob).await?;
+                let removal = match ended(&path, now).await {
+                    Ok(true) => self.delete(primary, space, &blob).await,
+                    Ok(false) => continue,
+                    Err(error) => Err(error),
+                };
+                if removal.is_err() {
+                    result = removal;
                 }
             }
         }
-        Ok(())
+        result
     }
 
     /// Only after owner/burn authorization or an elapsed expiry. First make
