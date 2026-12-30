@@ -44,6 +44,32 @@ fn load(tx: &Tx<'_>) -> Result<Option<Record>> {
     tx.get(kind::SINGLETON, KEY)
 }
 
+impl Endpoint {
+    /// Charge a content-free push before opening a connection on a sleeping device.
+    /// An already connected client uses [`BrokerClient::receive_push_ping`] instead.
+    pub async fn admit_push_ping(&self) -> Result<PingDecision> {
+        self.run(|ctx| {
+            const PINGS: &[u8] = b"push-ping-history";
+            let mut history = ctx
+                .tx
+                .get::<rtk_wake::PingHistory>(kind::SINGLETON, PINGS)?
+                .unwrap_or_default();
+            let decision = ctx
+                .inner
+                .wake
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pings
+                .admit_with_history(ctx.now, &mut history);
+            if decision == PingDecision::Fetch {
+                ctx.tx.put(kind::SINGLETON, PINGS, &history)?;
+            }
+            Ok(decision)
+        })
+        .await
+    }
+}
+
 impl BrokerClient {
     /// Receive a content-free ping for this broker (§11.4). Only an admitted
     /// ping reads the device's cursors. No ping can dispatch a message.
@@ -51,14 +77,7 @@ impl BrokerClient {
     /// failure at the end. Each read gets an equal share of the time left
     /// for the spaces still to visit. The timeout bounds the whole pass.
     pub async fn receive_push_ping(&self, timeout: std::time::Duration) -> Result<PingDecision> {
-        let decision = self
-            .endpoint
-            .inner
-            .wake
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pings
-            .admit(self.endpoint.now());
+        let decision = self.endpoint.admit_push_ping().await?;
         if decision == PingDecision::RateLimited {
             return Ok(decision);
         }

@@ -315,6 +315,14 @@ pub(crate) fn active_notices(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<Notice
     Ok(active)
 }
 
+/// Additional terms bound to an idempotent submission (§6.8, §8.4, §14.3).
+#[derive(Default)]
+pub struct RequestTerms {
+    pub role: Option<rtk_api::dto::RoleAddress>,
+    pub budget: Option<rtk_proto::BudgetClaim>,
+    pub independently_reproducible_evidence: bool,
+}
+
 /// A typed request to send (§6.4): `request{op, args, capability_ref, parent_request}`.
 #[derive(Clone, Debug)]
 pub struct RequestSpec {
@@ -2384,35 +2392,46 @@ impl Endpoint {
         intent: [u8; 32],
         independently_reproducible_evidence: bool,
     ) -> Result<(OutboxId, RequestId)> {
-        self.request_with_budget_idempotent(
+        self.request_addressed_idempotent(
             spec,
             requested_id,
             key,
             intent,
-            independently_reproducible_evidence,
-            None,
+            RequestTerms {
+                independently_reproducible_evidence,
+                ..Default::default()
+            },
         )
         .await
     }
 
-    /// The same idempotent submission with a sequencer debit bound into the signed header.
-    pub async fn request_with_budget_idempotent(
+    /// Resolve a role once, in the same transaction that binds the submission key.
+    pub async fn request_addressed_idempotent(
         &self,
-        spec: RequestSpec,
+        mut spec: RequestSpec,
         requested_id: Option<RequestId>,
         key: RequestId,
         intent: [u8; 32],
-        independently_reproducible_evidence: bool,
-        budget: Option<rtk_proto::BudgetClaim>,
+        terms: RequestTerms,
     ) -> Result<(OutboxId, RequestId)> {
         self.run_changed(move |ctx| {
             let id = outbox::submit_idempotent(ctx, spec.space, key, intent, |ctx| {
+                if let Some(role) = terms.role {
+                    if !spec.wake_targets.is_empty() || spec.audience != Audience::ThreadSubscribers
+                    {
+                        return Err(Outcome::Malformed.into());
+                    }
+                    let (audience, wake) =
+                        crate::mention::request_route(ctx, spec.space, &role, spec.wake)?;
+                    spec.audience = audience;
+                    spec.wake_targets = wake.wake_targets().clone();
+                }
                 queue_request(
                     ctx,
                     spec,
-                    budget,
+                    terms.budget,
                     requested_id,
-                    independently_reproducible_evidence,
+                    terms.independently_reproducible_evidence,
                 )
                 .map(|(id, _)| id)
             })?;

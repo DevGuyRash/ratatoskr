@@ -211,6 +211,21 @@ where
         vec![(bob.principal, MentionResult::Valid)],
         "a group mention reports on everybody but its sender"
     );
+    let mut group_wake = text(
+        space,
+        thread,
+        thread_text,
+        mention(rtk_sdk::ALL_MEMBERS_ROLE, 0),
+    );
+    group_wake.wake = rtk_types::WakeLevel::Normal;
+    group_wake.wake_targets.insert(bob.principal);
+    assert_eq!(
+        alice.endpoint.send(group_wake).await.unwrap_err().outcome(),
+        Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::NoRight)
+        },
+        "even a single group wake requires multicast permission"
+    );
     // Pull needs explicit target permission and still applies only to an expanded audience.
     let rtk_sdk::SdkError::CeremonyRequired(proposal) = bob
         .endpoint
@@ -341,7 +356,6 @@ where
     compose.audience = rtk_proto::Audience::Principals(BTreeSet::from([bob.principal]));
     compose.mentions.push(mention("reviewers", 0));
     compose.wake = rtk_types::WakeLevel::Normal;
-    compose.wake_targets.insert(bob.principal);
     let id = alice.endpoint.send(compose).await.unwrap();
     a.wait_accepted(id, WAIT).await.unwrap();
     let message = alice.endpoint.sent_ref(id).await.unwrap();
@@ -360,7 +374,7 @@ where
     assert_eq!(
         bob.endpoint.dispatch(message).await.unwrap().level,
         rtk_types::WakeLevel::Normal,
-        "a role mention does not take away the wake of the one member its sender names"
+        "the role routes one wake without requiring a principal ID"
     );
     let mut several = text(space, thread, thread_text, mention("reviewers", 0));
     several.wake = rtk_types::WakeLevel::Normal;

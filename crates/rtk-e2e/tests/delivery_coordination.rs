@@ -73,6 +73,7 @@ fn submission(
 ) -> RequestSubmitRequest {
     RequestSubmitRequest {
         budget_claim: None,
+        role: None,
         independently_reproducible_evidence: false,
         space,
         thread,
@@ -309,6 +310,7 @@ async fn commit_reveal_and_floor_use_durable_machine_state() {
     // A non-holder cannot send, even though its ordinary role still holds `send`.
     let mut input = RequestSubmitRequest {
         budget_claim: None,
+        role: None,
         independently_reproducible_evidence: false,
         space,
         thread,

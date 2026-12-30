@@ -823,6 +823,18 @@ Use `rtk request cancel` on the step to stop it, its child requests and steps th
 
 A cleanup deadline does not prove that a worker stopped. Inspect `overdue_cleanup` in `safety.get` for unfinished step IDs. After a force-close, `rtk explain request` includes the outstanding steps, late completions and unknown attempts under `force_close`. The daemon checks deadlines even if the worker never reports. A late completion removes the step from that list and retains the actual completion time.
 
+## Mention a role or group
+
+When reading a mention, check its state and the principal ID with its verified `org`. Typed text alone identifies nobody. Roles show their membership epoch. An unresolved mention carries no organization.
+
+Use `rtk send --space SPACE --text "please check @reviewers" --mention-role reviewers --wake normal` to ask for one wake. Without `--wake`, a mention only flags the message. A new message prefers holders outside their declared quiet hours and breaks ties by principal ID. The sender and anyone outside the audience are excluded. Selection grants no claim. Add `--multicast` to wake every eligible holder with `wake:multicast` permission. In JSON set `multicast` on the role mention and leave `wake_targets` empty. Only the wake targets are public to the broker. A recipient's mention settings can lower or suppress the wake. Blocked mentions and unknown principals both return `mention-unresolved` to the sender.
+
+Use `rtk send --mention-all` with the `mention:all` right to flag a message for the group. Asking for a wake on the same message also requires `wake:multicast`, even for one target. The ordinary wake rights and each recipient's limits still apply.
+
+For `rtk request submit --args`, set `"role":{"name":"reviewers"}`, `"targets":[]` and `"wake":"normal"` in the request. The role's workers receive the request. One wakes by default and another can claim after a decline. Set `"multicast":true` inside `role` for a permitted multicast. A role request can carry `budget_claim` with the ledger and integer amount. Retrying with the same key preserves the original audience. Changing the role, multicast choice, ledger or amount returns `cas-conflict`.
+
+A sender who sees `wake-denied: unreported` or `wake-downgraded: unreported` received a lower signed grant without a usable explanation from the broker. The message was accepted. Do not resend it to obtain a reason.
+
 ## Cancel a paid generation
 
 Cancel the request or its budget reservation. The endpoint blocks new dispatch and asks the custodian to close an active provider connection. The custodian keeps the attempt and use records. A disconnect cannot undo work the provider has accepted.

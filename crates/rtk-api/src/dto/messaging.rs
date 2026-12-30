@@ -506,6 +506,9 @@ pub struct MessageBurnChoice {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoleMention {
+    /// With a wake and no explicit targets, wake every eligible holder. Requires wake:multicast.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multicast: bool,
     pub role: String,
     /// First byte of the text it covers, and one past the last.
     pub start: u32,
@@ -831,6 +834,16 @@ pub struct InboxPage {
     pub next_cursor: Option<String>,
 }
 
+/// Address a request to the current holders of one space role.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RoleAddress {
+    pub name: String,
+    /// Wake all eligible holders. Requires wake:multicast.
+    #[serde(default)]
+    pub multicast: bool,
+}
+
 /// A maximum to reserve on the space sequencer, in the ledger's integer units.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -846,6 +859,9 @@ pub struct RequestSubmitRequest {
     /// Required for work addressed to other members in a swarm.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_claim: Option<RequestBudget>,
+    /// Instead of targets, address a role. A wake selects one worker by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RoleAddress>,
     /// Require evidence to remain independently reproducible through dispute closure (§8.4).
     #[serde(default)]
     pub independently_reproducible_evidence: bool,

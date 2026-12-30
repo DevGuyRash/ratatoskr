@@ -219,6 +219,24 @@ fn keep(ctx: &Ctx<'_>, space: SpaceId, signed: Signed<MemberAvailability>) -> Re
     ctx.tx.put(DECLARED, &key, &signed)
 }
 
+/// Coarse declared hours only. The broker and recipient still enforce their actual limits.
+pub(crate) fn quiet_now(ctx: &Ctx<'_>, space: SpaceId, principal: PrincipalId) -> Result<bool> {
+    let declared = ctx
+        .tx
+        .get::<Signed<MemberAvailability>>(DECLARED, &at(space, principal))?;
+    let Some(hours) = declared.and_then(|entry| entry.statement.declared.quiet_hours) else {
+        return Ok(false);
+    };
+    let shown = rtk_types::QuietHours {
+        from_minute: u16::from(hours.from) * 60,
+        until_minute: u16::from(hours.until) * 60,
+        utc_offset_minutes: 0,
+        ceiling: rtk_types::WakeLevel::None,
+    };
+    Ok(hours.from == hours.until
+        || rtk_wake::quiet_hours_ceiling(Some(&shown), ctx.now) == rtk_types::WakeLevel::None)
+}
+
 /// The quiet hours to show under `choice`, as they are set now.
 fn shown(ctx: &Ctx<'_>, choice: &Choice) -> Result<Option<QuietHoursShown>> {
     if !choice.show_quiet_hours {

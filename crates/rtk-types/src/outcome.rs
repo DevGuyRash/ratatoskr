@@ -61,6 +61,8 @@ string_enum! {
         RecipientPolicy => "recipient-policy",
         /// The target is no member of the space, or no longer.
         NotInSpace => "not-in-space",
+        /// The signed grant was lower but the broker supplied no usable explanation.
+        Unreported => "unreported",
     }
 }
 

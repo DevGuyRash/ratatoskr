@@ -545,6 +545,7 @@ async fn request_lifecycle(
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
                 budget_claim: None,
+                role: None,
                 independently_reproducible_evidence: false,
                 space,
                 thread,

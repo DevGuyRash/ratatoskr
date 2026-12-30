@@ -123,10 +123,7 @@ impl Endpoint {
                 Ok(view) => view,
                 Err(outcome) => return Ok(Err(outcome)),
             };
-            let mentions = mentions(&view, |target| {
-                crate::mention::held_result(ctx.tx, message, target)
-            })?;
-            held_view(ctx, &held, view, mentions).map(Ok)
+            held_view(ctx, &held, view).map(Ok)
         })
         .await?
         .map_err(SdkError::Outcome)
@@ -302,40 +299,44 @@ pub(crate) fn local_view(
         return withheld(ctx, &held, state, body.lineage.trust_floor.into()).map(Ok);
     }
     let view = sealed_view(ctx, message, &body)?;
-    let mentions = mentions(&view, |target| {
-        crate::mention::held_result(ctx.tx, message, target)
-    })?;
-    held_view(ctx, &held, view, mentions).map(Ok)
+    held_view(ctx, &held, view).map(Ok)
 }
 
-/// The mentions of a view, each with the result `resolve` gives its target.
-pub(crate) fn mentions(
-    view: &SealedBodyView,
-    mut resolve: impl FnMut(&rtk_proto::MentionTarget) -> Result<MentionResult>,
-) -> Result<Vec<MentionView>> {
-    view.mentions
-        .iter()
-        .map(|mention| {
-            Ok(MentionView {
-                target: mention.target.clone(),
-                start: mention.start,
-                end: mention.end,
-                state: match resolve(&mention.target)? {
-                    MentionResult::Valid => MentionStateView::Valid,
-                    MentionResult::ValidNotDelivered => MentionStateView::ValidNotDelivered,
-                    MentionResult::Unresolved => MentionStateView::MentionUnresolved,
-                },
-            })
-        })
-        .collect()
+/// Resolve only against the membership recorded on receipt (§6.8). Never
+/// attribute the organization of an otherwise known outsider.
+pub(crate) fn resolve_mentions(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    mentions: &mut [MentionView],
+) -> Result<()> {
+    for mention in mentions {
+        let result = crate::mention::held_result(ctx.tx, message, &mention.target)?;
+        if result == MentionResult::Unresolved {
+            continue;
+        }
+        if let rtk_proto::MentionTarget::Principal(principal) = mention.target {
+            mention.org = if principal == ctx.principal()? {
+                Some(ctx.identity()?.credential.statement.org)
+            } else {
+                crate::facts::load(ctx.tx, principal)?.map(|facts| facts.credential.statement.org)
+            };
+            if mention.org.is_none() {
+                continue;
+            }
+        }
+        mention.state = match result {
+            MentionResult::Valid => MentionStateView::Valid,
+            MentionResult::ValidNotDelivered => MentionStateView::ValidNotDelivered,
+            MentionResult::Unresolved => MentionStateView::MentionUnresolved,
+        };
+    }
+    Ok(())
 }
 
-/// The full view of a held message whose content the caller may show.
 pub(crate) fn held_view(
     ctx: &Ctx<'_>,
     held: &MessageRecord,
     view: SealedBodyView,
-    mentions: Vec<MentionView>,
 ) -> Result<MessageView> {
     let message = held.reference();
     let header = &held.header.statement;
@@ -401,8 +402,8 @@ pub(crate) fn held_view(
             .reply
             .zip(view.reply_meta)
             .map(|(state, meta)| reply(state, meta)),
-        mentions,
         links: view.refs.iter().map(crate::native_locator).collect(),
+        mentions: view.mentions,
         refs: view.refs.iter().map(artifact).collect::<Result<_>>()?,
         attachments: attachments(view.attachments),
         supersedes,
@@ -957,36 +958,20 @@ fn reported(ctx: &Ctx<'_>, packet: &crate::EncryptedReport) -> Result<ReportedMe
 pub(crate) fn scoped_mentions(
     ctx: &mut Ctx<'_>,
     held: &MessageRecord,
-    view: &SealedBodyView,
-) -> Result<Vec<MentionView>> {
-    let message = held.reference();
+    view: &mut SealedBodyView,
+) -> Result<()> {
     let threads = [held.header.statement.thread].into();
-    mentions(view, |target| match target {
-        rtk_proto::MentionTarget::Principal(principal) => {
-            scoped_mention(ctx, message, &threads, *principal)
+    for mention in &mut view.mentions {
+        if let rtk_proto::MentionTarget::Principal(principal) = mention.target
+            && mention.state != MentionStateView::MentionUnresolved
+            && crate::mention::scoped(ctx, held.reference().space, &threads, principal)?
+                == MentionResult::Unresolved
+        {
+            mention.org = None;
+            mention.state = MentionStateView::MentionUnresolved;
         }
-        rtk_proto::MentionTarget::Role { .. } => {
-            crate::mention::held_result(ctx.tx, message, target)
-        }
-    })
-}
-
-#[cfg(feature = "gateway")]
-fn scoped_mention(
-    ctx: &mut Ctx<'_>,
-    message: MessageRef,
-    threads: &std::collections::BTreeSet<rtk_types::ThreadId>,
-    principal: PrincipalId,
-) -> Result<MentionResult> {
-    let held = crate::mention::held_result(
-        ctx.tx,
-        message,
-        &rtk_proto::MentionTarget::Principal(principal),
-    )?;
-    if held == MentionResult::Unresolved {
-        return Ok(held);
     }
-    crate::mention::scoped(ctx, message.space, threads, principal)
+    Ok(())
 }
 
 /// The same audience calculation serves both preview and queueing (§6.9).

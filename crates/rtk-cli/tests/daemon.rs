@@ -169,6 +169,38 @@ async fn directory_search_validates_before_the_first_direct_fetch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cli_role_wake_requires_a_resolved_role_before_submission() {
+    let daemon = support::Daemon::start().await;
+    let space = daemon.up().await.solo.space;
+    for option in [None, Some("--multicast")] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_rtk"))
+            .env_clear()
+            .envs(rtkd_core::process::child_environment())
+            .env("RTK_API_TOKEN", daemon.authorization.as_str())
+            .args(["--json", "--state-dir"])
+            .arg(daemon.state.path())
+            .args([
+                "send",
+                "--space",
+                &space.to_string(),
+                "--text",
+                "ask @reviewers",
+                "--mention-role",
+                "reviewers",
+                "--wake",
+                "normal",
+            ])
+            .args(option)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["reply"]["outcome"], "mention-unresolved", "{value}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn binary_opens_a_members_locator_against_the_real_daemon() {
     use rtk_api::dto::*;
     use support::{Daemon, completed};
@@ -662,6 +694,7 @@ async fn ask_and_follow_a_held_request_through_the_cli() {
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
                 budget_claim: None,
+                role: None,
                 independently_reproducible_evidence: false,
                 space,
                 thread: threads.items[0].thread,

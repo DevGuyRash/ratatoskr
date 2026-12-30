@@ -846,6 +846,12 @@ pub struct SendArgs {
     /// Mention everybody in the space; the text has to say `@all`. Needs `mention:all`.
     #[arg(long)]
     pub mention_all: bool,
+    /// Ask to wake one eligible role member. Group wakes require multicast permission.
+    #[arg(long, value_parser = ["normal", "urgent"])]
+    pub wake: Option<String>,
+    /// Wake every eligible role member. Requires wake:multicast.
+    #[arg(long, requires = "wake")]
+    pub multicast: bool,
     #[arg(long = "ref")]
     pub refs: Vec<String>,
     #[arg(long = "args")]
@@ -2267,6 +2273,8 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
             || !args.mentions.is_empty()
             || !args.mention_roles.is_empty()
             || args.mention_all
+            || args.wake.is_some()
+            || args.multicast
             || !args.refs.is_empty()
         {
             return Err(SurfaceError::Malformed);
@@ -2298,6 +2306,15 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
     if args.mention_all {
         role_mentions.push(role_mention(&text, "@all", "@all")?);
     }
+    if args.wake.is_some() && role_mentions.len() != 1 {
+        return Err(SurfaceError::Malformed);
+    }
+    if args.multicast {
+        role_mentions
+            .first_mut()
+            .ok_or(SurfaceError::Malformed)?
+            .multicast = true;
+    }
     let refs = args
         .refs
         .iter()
@@ -2326,7 +2343,11 @@ fn send_invocation(args: &SendArgs) -> Result<Invocation, SurfaceError> {
         role_mentions,
         refs,
         attachments: Vec::new(),
-        wake: WakeLevel::default(),
+        wake: match args.wake.as_deref() {
+            Some("normal") => WakeLevel::Normal,
+            Some("urgent") => WakeLevel::Urgent,
+            _ => WakeLevel::None,
+        },
         wake_targets: Vec::new(),
         retention: None,
         burn: None,
@@ -2345,6 +2366,7 @@ fn role_mention(text: &str, role: &str, named: &str) -> Result<RoleMention, Surf
     let start = text.find(named).ok_or(SurfaceError::Malformed)?;
     let position = |at: usize| u32::try_from(at).map_err(|_| SurfaceError::Malformed);
     Ok(RoleMention {
+        multicast: false,
         role: role.to_owned(),
         start: position(start)?,
         end: position(start + named.len())?,
@@ -6449,6 +6471,8 @@ mod tests {
             mentions: Vec::new(),
             mention_roles: Vec::new(),
             mention_all: false,
+            wake: None,
+            multicast: false,
             refs: Vec::new(),
             args: None,
         })

@@ -12978,6 +12978,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "org": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OrgId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Verified home organization of a resolved principal."
+          },
           "start": {
             "format": "uint32",
             "maximum": 4294967295,
@@ -14572,11 +14583,13 @@
               "wake-denied: rate-limit",
               "wake-denied: recipient-policy",
               "wake-denied: not-in-space",
+              "wake-denied: unreported",
               "wake-downgraded",
               "wake-downgraded: no-right",
               "wake-downgraded: rate-limit",
               "wake-downgraded: recipient-policy",
               "wake-downgraded: not-in-space",
+              "wake-downgraded: unreported",
               "secret-use-denied",
               "secret-use-denied: outside adapter",
               "secret-use-denied: unlisted shlink version",
@@ -28565,6 +28578,26 @@
         ],
         "type": "object"
       },
+      "RequestBudget": {
+        "additionalProperties": false,
+        "description": "A maximum to reserve on the space sequencer, in the ledger's integer units.",
+        "properties": {
+          "amount": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ledger": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ledger",
+          "amount"
+        ],
+        "type": "object"
+      },
       "RequestDetail": {
         "description": "A request with what its messages carry, so that a claimant reads the work and the requester\nreads the answer (§6.5).",
         "properties": {
@@ -28645,6 +28678,17 @@
         "description": "Submit a named domain operation; args are checked by the domain registry, including extension schemas.",
         "properties": {
           "args": true,
+          "budget_claim": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RequestBudget"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Required for work addressed to other members in a swarm."
+          },
           "capability_ref": {
             "anyOf": [
               {
@@ -28682,6 +28726,17 @@
           },
           "request": {
             "$ref": "#/components/schemas/RequestId"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RoleAddress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Instead of targets, address a role. A wake selects one worker by default."
           },
           "space": {
             "$ref": "#/components/schemas/SpaceId"
@@ -32139,6 +32194,24 @@
         ],
         "type": "object"
       },
+      "RoleAddress": {
+        "additionalProperties": false,
+        "description": "Address a request to the current holders of one space role.",
+        "properties": {
+          "multicast": {
+            "default": false,
+            "description": "Wake all eligible holders. Requires wake:multicast.",
+            "type": "boolean"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "RoleMention": {
         "additionalProperties": false,
         "description": "A role mention before the endpoint resolves it.",
@@ -32148,6 +32221,10 @@
             "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
+          },
+          "multicast": {
+            "description": "With a wake and no explicit targets, wake every eligible holder. Requires wake:multicast.",
+            "type": "boolean"
           },
           "role": {
             "type": "string"
@@ -70720,7 +70797,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. A wake requires distinct named targets and asks to wake each. Empty targets with wake none selects thread subscribers. Follow with request_get.",
+        "summary": "Ask a member to perform a registered operation such as send with JSON args. Save a fresh request ID and idempotency_key before sending. Use an absolute Unix deadline in milliseconds. Use distinct targets to wake each, or a role and empty targets to wake one worker by default. Without a role or targets, wake none selects thread subscribers. Follow with request_get.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.request.submit/5",
         "x-rtk-outcome-families": [

@@ -1371,6 +1371,7 @@ async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
         for tag in [193 + 4 * number, 195 + 4 * number] {
             let input = RequestSubmitRequest {
                 budget_claim: None,
+                role: None,
                 independently_reproducible_evidence: false,
                 space: pair.space,
                 thread: threads.items[0].thread,
@@ -1871,6 +1872,7 @@ async fn a_budgeted_request_reaches_the_other_daemon_and_binds_the_retry_key() {
         .thread;
     let request = RequestId::from_bytes([81; 16]);
     let mut input = RequestSubmitRequest {
+        role: None,
         budget_claim: Some(RequestBudget { ledger, amount: 15 }),
         independently_reproducible_evidence: false,
         space,

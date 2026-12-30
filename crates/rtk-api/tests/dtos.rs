@@ -86,6 +86,7 @@ fn messaging_references_attachments_and_domain_requests_round_trip() {
             ledger: "42".repeat(16),
             amount: 15,
         }),
+        role: None,
         independently_reproducible_evidence: false,
         space: message.space,
         thread: ThreadId::from_bytes([3; 16]),

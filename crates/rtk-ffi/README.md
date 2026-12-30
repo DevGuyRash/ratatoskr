@@ -47,6 +47,7 @@ Handles are process-local `uint64_t` IDs, never raw addresses, never reused. The
 | `proposal` | `id` | SDK `proposal`, rendered `text`, `digest` |
 | `register-push` | `platform` (`apns` or `fcm`), `token` (the token the platform issued; hexadecimal for APNs) | `null`; stored and presented to the broker on every connection |
 | `withdraw-push` | none | `null`; the broker forgets the token at the current or next connection |
+| `receive-push-ping` | none | Call once per platform ping before connecting. On `state: connect`, call `rtk_client_connect` and let normal sync fetch the messages. On `fetched`, the connected client already refreshed its cursors. On `rate-limited`, return without connecting or fetching. The budget survives restart. No ping dispatches a message. |
 | `push-status` | none | `state`: `absent`, `pending`, `registered`, or `refused` with `outcome`; every state but `absent` names the `platform` |
 | `pair` | none | `capability-absent` (D1 review gate, delegated to SDK) |
 

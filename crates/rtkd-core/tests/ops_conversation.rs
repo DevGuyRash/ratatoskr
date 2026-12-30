@@ -207,6 +207,7 @@ fn mention(role: &str, text: &str) -> RoleMention {
     };
     let start = text.find(&name).unwrap();
     RoleMention {
+        multicast: false,
         role: role.into(),
         start: start as u32,
         end: (start + name.len()) as u32,
@@ -236,6 +237,59 @@ async fn a_send_does_not_wait_for_a_server_that_is_away() {
     assert!(begun.elapsed() < Duration::from_secs(2));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_role_request_keeps_its_receipt_after_membership_changes() {
+    let p = Pair::new().await;
+    p.role(0, "reviewers", &[], vec![p.principal(1)]).await;
+    let mut input = RequestSubmitRequest {
+        budget_claim: None,
+        role: Some(RoleAddress {
+            name: "reviewers".into(),
+            multicast: false,
+        }),
+        targets: vec![],
+        space: p.space,
+        thread: p.main,
+        independently_reproducible_evidence: false,
+        request: RequestId::from_bytes([71; 16]),
+        operation: "send".into(),
+        args: serde_json::json!({"text":"review"}),
+        capability_ref: None,
+        parent_request: None,
+        deadline: p.fixture.members[0]
+            .endpoint()
+            .now()
+            .saturating_add(DurationMs::from_mins(5)),
+        wake: WakeLevel::Normal,
+        idempotency_key: RequestId::from_bytes([72; 16]),
+    };
+    let sent = completed(p.alice.call::<ops::RequestSubmit>(&input).await);
+    assert_eq!(sent.wake.as_ref().unwrap().granted, WakeLevel::Normal);
+    p.role(1, "reviewers", &[], vec![p.principal(0)]).await;
+    let replay = completed(p.alice.call::<ops::RequestSubmit>(&input).await);
+    assert_eq!(replay.wake, sent.wake);
+    let mut changed = input.clone();
+    changed.role.as_mut().unwrap().name = "another-role".into();
+    assert_eq!(
+        outcome(p.alice.call::<ops::RequestSubmit>(&changed).await),
+        Outcome::CasConflict
+    );
+    changed = input.clone();
+    changed.budget_claim = Some(RequestBudget {
+        ledger: "tokens".into(),
+        amount: 2,
+    });
+    assert_eq!(
+        outcome(p.alice.call::<ops::RequestSubmit>(&changed).await),
+        Outcome::CasConflict
+    );
+    input.role.as_mut().unwrap().multicast = true;
+    assert_eq!(
+        outcome(p.alice.call::<ops::RequestSubmit>(&input).await),
+        Outcome::CasConflict
+    );
+}
+
 /// §6.8: a role mention addresses the holders of the role's current version; a holder that does
 /// not follow the thread is `valid, not delivered`, and the sender is handed the subscription to
 /// offer; the member sees the offer and settles it.
@@ -263,6 +317,7 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
 
     let mut first = p.message(p.main, "ask @reviewers about it");
     first.role_mentions = vec![mention("reviewers", &first.text)];
+    first.wake = WakeLevel::Normal;
     let preview = PreflightRequest {
         action: PreflightAction::Send(first.clone()),
         cached_only: true,
@@ -327,6 +382,24 @@ async fn a_role_mention_reports_an_unfollowed_thread_and_offers_it() {
     p.role(0, "announcer", &["mention:all"], vec![alice]).await;
     let group = p.send(&group).await;
     assert!(p.mentioned(group).await);
+    let mut all = p.message(p.main, "calling @reviewers");
+    all.role_mentions = vec![mention("reviewers", &all.text)];
+    all.role_mentions[0].multicast = true;
+    all.wake = WakeLevel::Normal;
+    assert_eq!(
+        outcome(p.alice.call::<ops::MessageSend>(&all).await),
+        Outcome::WakeDenied {
+            reason: Some(rtk_types::WakeReason::NoRight)
+        }
+    );
+    p.role(
+        1,
+        "announcer",
+        &["mention:all", "wake:multicast"],
+        vec![alice],
+    )
+    .await;
+    assert!(p.mentioned(p.send(&all).await).await);
 }
 
 /// §6.10, §14.7: a notice is cancelled by its author or by `space:admin`, and by nobody else.

@@ -333,6 +333,7 @@ async fn request_result_honors_the_supplied_fence_and_does_not_claim_acceptance(
         daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
                 budget_claim: None,
+                role: None,
                 independently_reproducible_evidence: false,
                 space,
                 thread,

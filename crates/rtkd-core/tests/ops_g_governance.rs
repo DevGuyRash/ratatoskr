@@ -2771,6 +2771,7 @@ async fn an_opted_in_consent_rule_is_enforced_at_the_broker_and_disclosed_to_hos
         .unwrap()
         .main_thread;
     let request = |key: u8| RequestSubmitRequest {
+        role: None,
         budget_claim: None,
         independently_reproducible_evidence: false,
         space: f.space,
@@ -2965,6 +2966,7 @@ async fn opting_in_one_rule_never_discloses_another_with_the_same_reference() {
     api::completed(
         b.call::<ops::RequestSubmit>(&RequestSubmitRequest {
             budget_claim: None,
+            role: None,
             independently_reproducible_evidence: false,
             space: f.space,
             thread,
@@ -3110,6 +3112,7 @@ async fn a_role_changes_the_wakes_the_sequencer_grants() {
 
     // Check acceptance and validation at the recipient, beyond the broker receipt.
     let request = RequestSubmitRequest {
+        role: None,
         budget_claim: None,
         independently_reproducible_evidence: false,
         space: f.space,

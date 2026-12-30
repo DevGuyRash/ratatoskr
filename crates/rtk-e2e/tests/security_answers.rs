@@ -464,6 +464,7 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
             .daemon
             .call::<ops::RequestSubmit>(&RequestSubmitRequest {
                 budget_claim: None,
+                role: None,
                 independently_reproducible_evidence: false,
                 space,
                 thread: completed(

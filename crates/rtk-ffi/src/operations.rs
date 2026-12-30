@@ -116,6 +116,7 @@ pub(crate) enum Request {
     },
     WithdrawPush {},
     PushStatus {},
+    ReceivePushPing {},
     Pair {},
 }
 
@@ -291,6 +292,22 @@ pub(crate) async fn execute(
         Request::WithdrawPush {} => {
             endpoint.withdraw_push().await?;
             Value::Null
+        }
+        Request::ReceivePushPing {} => {
+            let decision = match broker {
+                Some(client) => {
+                    client
+                        .receive_push_ping(std::time::Duration::from_secs(30))
+                        .await?
+                }
+                None => endpoint.admit_push_ping().await?,
+            };
+            let state = match decision {
+                rtk_sdk::PingDecision::RateLimited => "rate-limited",
+                rtk_sdk::PingDecision::Fetch if broker.is_some() => "fetched",
+                rtk_sdk::PingDecision::Fetch => "connect",
+            };
+            object! { "state" => state }
         }
         Request::PushStatus {} => match endpoint.push_status().await? {
             PushStatus::Absent => object! { "state" => "absent" },

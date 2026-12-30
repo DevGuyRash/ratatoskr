@@ -157,6 +157,8 @@ pub struct Compose {
     pub automatic: Option<bool>,
     /// Mentions with their text ranges.
     pub mentions: Vec<Mention>,
+    /// Expand an explicit wake to all eligible members of the mentioned role.
+    pub multicast: bool,
     /// Locators carried as references.
     pub refs: Vec<Locator>,
     /// The author's derivative restriction.
@@ -196,6 +198,7 @@ impl Compose {
             quote: None,
             automatic: None,
             mentions: Vec::new(),
+            multicast: false,
             refs: Vec::new(),
             derivative_policy: DerivativePolicy::default(),
             audience: Audience::ThreadSubscribers,
@@ -319,15 +322,35 @@ pub(crate) fn note_wake(tx: &Tx<'_>, id: OutboxId, outcome: Option<Outcome>) -> 
 
 /// Why the wake an accepted entry asked for was not granted as asked (§11.2), or `None`.
 pub(crate) fn wake_outcome(tx: &Tx<'_>, id: OutboxId) -> Result<Option<Outcome>> {
-    if let Some(entry) = load(tx, id)?
-        && let EntryState::Accepted { annotation, .. } = entry.state
-        && crate::activation::wake_summary(tx, annotation.statement.message_ref())?.1
-    {
+    // The explanation travels outside the signed annotation and can also be
+    // missing when acceptance was recovered from the feed.
+    let Some(entry) = load(tx, id)? else {
+        return Ok(None);
+    };
+    let EntryState::Accepted {
+        annotation, header, ..
+    } = entry.state
+    else {
+        return Ok(None);
+    };
+    if crate::activation::wake_summary(tx, annotation.statement.message_ref())?.1 {
         return Ok(Some(Outcome::WakeDowngraded {
             reason: Some(rtk_types::WakeReason::RecipientPolicy),
         }));
     }
-    tx.get(WAKE_OUTCOME, &id.0)
+    let granted = annotation.statement.wake_granted;
+    if granted >= header.statement.wake_requested {
+        return Ok(None);
+    }
+    let missing = Some(rtk_types::WakeReason::Unreported);
+    Ok(Some(match tx.get(WAKE_OUTCOME, &id.0)? {
+        Some(outcome @ Outcome::WakeDowngraded { reason: Some(_) }) => outcome,
+        Some(outcome @ Outcome::WakeDenied { reason: Some(_) }) if granted == WakeLevel::None => {
+            outcome
+        }
+        _ if granted == WakeLevel::None => Outcome::WakeDenied { reason: missing },
+        _ => Outcome::WakeDowngraded { reason: missing },
+    }))
 }
 
 pub(crate) fn effective_wake(

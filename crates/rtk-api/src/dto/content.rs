@@ -510,8 +510,12 @@ pub enum QuoteView {
 
 /// A mention with the bytes of the text it covers (§6.8). It says who was meant, not that they
 /// agree.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct MentionView {
+    /// Verified home organization of a resolved principal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<OrgId>>")]
+    pub org: Option<OrgId>,
     #[schemars(with = "Via<rtk_proto::MentionTarget>")]
     pub target: rtk_proto::MentionTarget,
     pub start: u32,

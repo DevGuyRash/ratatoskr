@@ -1279,7 +1279,25 @@ pub enum PingDecision {
     RateLimited,
 }
 
+/// Persist charges separately from the operator's current limit (§11.4).
+#[derive(Default, Serialize, Deserialize)]
+pub struct PingHistory {
+    started: Option<Timestamp>,
+    used: u32,
+}
+
 impl PingLimiter {
+    /// Apply this limiter's current policy to the device's durable charges.
+    pub fn admit_with_history(&self, now: Timestamp, history: &mut PingHistory) -> PingDecision {
+        let mut limiter = self.clone();
+        limiter.budget.window_started = history.started;
+        limiter.budget.used = history.used;
+        let decision = limiter.admit(now);
+        history.started = limiter.budget.window_started;
+        history.used = limiter.budget.used;
+        decision
+    }
+
     /// A limiter backed by `budget`.
     pub fn new(budget: WakeBudget) -> Self {
         Self { budget }

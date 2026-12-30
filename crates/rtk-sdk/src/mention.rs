@@ -133,12 +133,141 @@ fn roster(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<BTreeSet<PrincipalId>> {
         .collect())
 }
 
+pub(crate) fn has_group(mentions: &[Mention]) -> bool {
+    mentions
+        .iter()
+        .any(|m| matches!(&m.target, MentionTarget::Role { role, .. } if role == ALL_MEMBERS_ROLE))
+}
+
+/// A role routes only within the delivery audience. The sender is not its own worker.
+pub(crate) fn eligible(
+    ctx: &mut Ctx<'_>,
+    record: &SpaceRecord,
+    mentions: &[Mention],
+    audience: &Audience,
+    thread: ThreadId,
+    sender: PrincipalId,
+) -> Result<BTreeSet<PrincipalId>> {
+    let mut candidates = BTreeSet::new();
+    for mention in mentions {
+        if matches!(mention.target, MentionTarget::Role { .. }) {
+            for member in members(ctx, record, &mention.target)? {
+                if member != sender
+                    && match audience {
+                        Audience::Principals(set) => set.contains(&member),
+                        Audience::ThreadSubscribers => {
+                            subscribed(ctx.tx, record.space, thread, member)?
+                        }
+                    }
+                {
+                    candidates.insert(member);
+                }
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+/// A follow-up honors the active lease. For new work use the stable first eligible
+/// principal, like defect reports. Selecting a wake never creates a claim.
+pub(crate) fn claimant(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    candidates: &BTreeSet<PrincipalId>,
+    parent: Option<rtk_types::RequestId>,
+) -> Result<Option<PrincipalId>> {
+    if let Some(id) = parent
+        && let Some(request) = crate::request::load(ctx.tx, space, id)?
+    {
+        return Ok(request
+            .claim
+            .filter(|claim| claim.expires() > ctx.now)
+            .map(|claim| claim.principal));
+    }
+    for &candidate in candidates {
+        if !crate::availability::quiet_now(ctx, space, candidate)? {
+            return Ok(Some(candidate));
+        }
+    }
+    // Coarse hours are a preference, not a refusal. Only exact policy can deny the grant.
+    Ok(candidates.first().copied())
+}
+
+fn select(
+    ctx: &Ctx<'_>,
+    record: &SpaceRecord,
+    candidates: &BTreeSet<PrincipalId>,
+    parent: Option<rtk_types::RequestId>,
+    multicast: bool,
+) -> Result<BTreeSet<PrincipalId>> {
+    let rights = crate::dispatch::wake_rights(ctx, record, ctx.principal()?);
+    Ok(rtk_wake::resolve_role_wake(
+        &candidates.iter().copied().collect::<Vec<_>>(),
+        if multicast {
+            None
+        } else {
+            claimant(ctx, record.space, candidates, parent)?
+        },
+        multicast,
+        &rights,
+        rtk_wake::MAX_WAKE_TARGETS,
+    )?
+    .into_iter()
+    .collect())
+}
+
+pub(crate) fn request_route(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    role: &rtk_api::dto::RoleAddress,
+    level: rtk_types::WakeLevel,
+) -> Result<(Audience, rtk_wake::WakeRequest)> {
+    let record = space::load(ctx.tx, space)?;
+    if ctx.delegate.is_some() || role.name == ALL_MEMBERS_ROLE {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    let mut workers = roster(ctx, space)?;
+    let me = ctx.principal()?;
+    workers.retain(|worker| {
+        *worker != me
+            && record
+                .policy
+                .roles_of(*worker, Some(ctx.now))
+                .any(|held| held.role == role.name)
+    });
+    if workers.is_empty() {
+        return Err(rtk_wake::WakeError::NoWillingExecutor.into());
+    }
+    let wake = if level == rtk_types::WakeLevel::None {
+        if role.multicast {
+            return Err(Outcome::Malformed.into());
+        }
+        rtk_wake::WakeRequest::none()
+    } else {
+        rtk_wake::WakeRequest::new(level, select(ctx, &record, &workers, None, role.multicast)?)?
+    };
+    Ok((Audience::Principals(workers), wake))
+}
+
+impl Endpoint {
+    /// Preview the same role decision made atomically when queuing a request.
+    pub async fn preview_role_request(
+        &self,
+        space: SpaceId,
+        role: rtk_api::dto::RoleAddress,
+        level: rtk_types::WakeLevel,
+    ) -> Result<(Audience, rtk_wake::WakeRequest)> {
+        self.inspect(move |ctx| request_route(ctx, space, &role, level))
+            .await
+    }
+}
+
 /// Check the mentions of a message before it is queued: each covers a part of its text, a role
 /// is one the space has and is addressed at the version in force, and a group mention needs
 /// `mention:all`. The endpoint records the epoch; a caller that names one it read earlier is
 /// told when it is no longer in force. A principal outside the roster stays plain text.
 pub(crate) fn prepare(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
-    if compose.mentions.is_empty() {
+    if compose.mentions.is_empty() && !compose.multicast {
         return Ok(());
     }
     let record = space::load(ctx.tx, compose.space)?;
@@ -179,15 +308,40 @@ pub(crate) fn prepare(ctx: &mut Ctx<'_>, compose: &mut Compose) -> Result<()> {
         }
         *membership_epoch = current;
     }
-    // What every recipient would hold back is refused here, where the sender learns of it.
-    if compose.wake_targets.len() > 1
+    if compose.wake != rtk_types::WakeLevel::None
         && mentions
             .iter()
-            .any(|mention| matches!(mention.target, MentionTarget::Role { .. }))
-        && compose.request.is_none()
-        && !record.policy.holds_at(me, "wake:multicast", ctx.now)
+            .any(|m| matches!(m.target, MentionTarget::Role { .. }))
     {
-        return Err(rtk_wake::WakeError::MulticastRightRequired.into());
+        let group = has_group(&mentions);
+        let multicast = compose.multicast || compose.wake_targets.len() > 1 || group;
+        let rights = crate::dispatch::wake_rights(ctx, &record, me);
+        if multicast && !rights.multicast {
+            return Err(rtk_wake::WakeError::MulticastRightRequired.into());
+        }
+        let candidates = eligible(
+            ctx,
+            &record,
+            &mentions,
+            &compose.audience,
+            compose.thread,
+            me,
+        )?;
+        let parent = compose
+            .request
+            .as_ref()
+            .map(|r| r.parent.as_ref().map_or(r.request_id, |p| p.0));
+        if compose.wake_targets.is_empty() {
+            compose.wake_targets = select(ctx, &record, &candidates, parent, multicast)?;
+        } else if compose.multicast
+            || !compose.wake_targets.is_subset(&candidates)
+            || (!rights.multicast
+                && compose.wake_targets != select(ctx, &record, &candidates, parent, false)?)
+        {
+            return Err(rtk_wake::WakeError::NoWillingExecutor.into());
+        }
+    } else if compose.multicast {
+        return Err(Outcome::Malformed.into());
     }
     compose.mentions = mentions;
     Ok(())

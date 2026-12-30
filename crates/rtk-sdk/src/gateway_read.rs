@@ -468,8 +468,8 @@ fn view(
     {
         reply.hide_quote(outcome);
     }
-    let mentions = crate::surface::scoped_mentions(ctx, &held, &view)?;
-    crate::surface::held_view(ctx, &held, view, mentions)
+    crate::surface::scoped_mentions(ctx, &held, &mut view)?;
+    crate::surface::held_view(ctx, &held, view)
 }
 fn disclosure_key(space: SpaceId, id: LedgerId) -> Vec<u8> {
     [space.as_bytes().as_slice(), id.as_bytes()].concat()
