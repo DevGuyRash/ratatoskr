@@ -752,11 +752,13 @@ impl Ingest {
             };
             prepared.push(attachment);
         }
+        let thread = crate::threads::of(self.registration, &message)?;
         let (content, mentions) = message.encoded()?;
         let signed = Signed::sign(
             rtk_sdk::IngestAttachments {
                 mentions,
                 event: rtk_sdk::IngestEvent {
+                    thread,
                     registration: self.registration,
                     event_id: event.id,
                     received_at: at,
@@ -771,6 +773,14 @@ impl Ingest {
         )
         .map_err(mapped)?;
         let _handoff = registration.admit(now).await?;
+        crate::threads::open(
+            &self.store,
+            endpoint,
+            self.registration,
+            registration.config().space,
+            &message,
+        )
+        .await?;
         endpoint
             .ingest_attachments(signed, prepared)
             .await
@@ -822,12 +832,14 @@ impl Ingest {
         }
         // JSON is data inside the authenticated envelope. In particular commands cannot
         // become Payload::Request or gain wake authority through this handoff.
+        let thread = crate::threads::of(self.registration, &message)?;
         let (content, mentions) = message.encoded()?;
         let event = rtk_proto::Signed::sign(
             rtk_sdk::IngestAttachments {
                 attachments: vec![],
                 mentions,
                 event: rtk_sdk::IngestEvent {
+                    thread,
                     registration: self.registration,
                     event_id: event.id,
                     received_at: at,
@@ -838,6 +850,14 @@ impl Ingest {
         )
         .map_err(mapped)?;
         let _handoff = registration.admit(now).await?;
+        crate::threads::open(
+            &self.store,
+            endpoint,
+            self.registration,
+            registration.config().space,
+            &message,
+        )
+        .await?;
         endpoint
             .ingest_attachments(event, vec![])
             .await
@@ -1010,7 +1030,9 @@ fn parse_message(platform: Platform, json: &serde_json::Value) -> Result<Inbound
             id_at(json, "/team_id")?,
             id_at(json, "/event/user")?,
             id_at(json, "/event/channel")?,
+            // The first message of a thread carries its own time there and stands in the channel.
             json.pointer("/event/thread_ts")
+                .filter(|thread| Some(*thread) != json.pointer("/event/ts"))
                 .and_then(|v| v.as_str())
                 .map(str::to_owned)
                 .unwrap_or(id_at(json, "/event/channel")?),
@@ -1543,6 +1565,7 @@ impl Ingest {
             rtk_sdk::IngestAttachments {
                 mentions,
                 event: rtk_sdk::IngestEvent {
+                    thread: None,
                     registration: self.registration,
                     event_id: event_id.clone(),
                     received_at: at,

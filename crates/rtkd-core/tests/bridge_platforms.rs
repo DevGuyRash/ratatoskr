@@ -638,10 +638,20 @@ impl Running {
     }
     /// The same, with files: each a name, a media type and bytes.
     async fn bob_sends(&self, text: &str, files: &[(&str, &str, &[u8])]) -> MessageRef {
+        let info = self.base.bob.endpoint.space_info(self.base.space).await;
+        self.bob_sends_in(info.unwrap().main_thread, text, files)
+            .await
+    }
+    async fn bob_sends_in(
+        &self,
+        thread: rtk_types::ThreadId,
+        text: &str,
+        files: &[(&str, &str, &[u8])],
+    ) -> MessageRef {
         let bob = &self.base.bob.endpoint;
         let deadline = tokio::time::Instant::now() + PATIENCE;
         let sent = loop {
-            match bob.send(self.bob_composes(text, files).await).await {
+            match bob.send(self.bob_composes(thread, text, files).await).await {
                 Ok(sent) => break sent,
                 Err(rtk_sdk::SdkError::CeremonyRequired(growth)) => {
                     assert!(
@@ -671,11 +681,16 @@ impl Running {
         bob.sent_ref(sent).await.unwrap()
     }
 
-    async fn bob_composes(&self, text: &str, files: &[(&str, &str, &[u8])]) -> rtk_sdk::Compose {
+    async fn bob_composes(
+        &self,
+        thread: rtk_types::ThreadId,
+        text: &str,
+        files: &[(&str, &str, &[u8])],
+    ) -> rtk_sdk::Compose {
         let bob = &self.base.bob.endpoint;
         let mut compose = rtk_sdk::Compose::new(
             self.base.space,
-            bob.space_info(self.base.space).await.unwrap().main_thread,
+            thread,
             rtk_proto::Payload::Text(rtk_proto::TextPayload {
                 text: text.into(),
                 supersedes: None,
@@ -1798,6 +1813,61 @@ async fn slack() {
         r.heard_texts().await,
         ["on my way", "here now", "said while you were gone"]
     );
+
+    // A thread of the channel is a thread of the space, and its answers go back into it (PRD §17.6).
+    // One that a member opened here has no counterpart at Slack, and nothing of it goes there.
+    let root = r.fake.posts()[0].id.clone();
+    r.fake.slack_replies("U0ANN", "about the standup", &root);
+    r.hears("about the standup").await;
+    r.fake.slack_replies("U0BEN", "me too", &root);
+    r.hears("me too").await;
+    let bob = &r.base.bob.endpoint;
+    let mut opened = None;
+    awaited("Bob to know the thread", || async {
+        bob.threads(r.base.space)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, title)| title.starts_with("Slack thread"))
+    })
+    .await;
+    for (thread, title) in bob.threads(r.base.space).await.unwrap() {
+        if title.starts_with("Slack thread") {
+            assert!(opened.replace(thread).is_none(), "one thread for both");
+        }
+    }
+    let opened = opened.unwrap();
+    let answers = bob.history(r.base.space).await.unwrap();
+    assert_eq!(
+        answers
+            .iter()
+            .filter(|row| row.kind == rtk_types::Kind::External && row.thread == opened)
+            .count(),
+        2
+    );
+    let aside = bob
+        .create_thread(r.base.space, "members only".into())
+        .await
+        .unwrap();
+    r.bob_sends_in(aside, "not for Slack", &[]).await;
+    r.bob_sends_in(
+        opened,
+        "in ten minutes",
+        &[("agenda.txt", "text/plain", b"one")],
+    )
+    .await;
+    r.shows("in ten minutes").await;
+    r.bob_says("back in the channel").await;
+    r.shows("back in the channel").await;
+    let posts = r.fake.posts();
+    let thread_of = |text: &str| {
+        let post = posts.iter().find(|post| post.text.starts_with(text));
+        post.unwrap().thread.clone()
+    };
+    assert_eq!(thread_of("in ten minutes"), Some(root.clone()));
+    assert_eq!(thread_of("agenda.txt"), Some(root));
+    assert_eq!(thread_of("back in the channel"), None);
+    assert!(!posts.iter().any(|post| post.text.contains("not for Slack")));
 
     // Files go both ways with the bot's token.
     r.bob_sends("the plan", &[("plan.txt", "text/plain", b"step one")])
@@ -3804,8 +3874,11 @@ async fn timed_picture() {
     let r = Running::start_on(Arc::new(clock.clone()), &TWILIO, false).await;
     r.bob_says("ready").await;
     r.shows("ready").await;
+    let info = r.base.bob.endpoint.space_info(r.base.space).await.unwrap();
+    let main = info.main_thread;
     let mut compose = r
         .bob_composes(
+            main,
             "two pictures",
             &[
                 ("short.png", "image/png", b"temporary"),

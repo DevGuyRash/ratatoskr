@@ -311,6 +311,7 @@ impl Inner {
                     text: json["body"].as_str().unwrap_or("").into(),
                     files: usize::from(json["msgtype"] == "m.file"),
                     deleted: false,
+                    thread: None,
                 });
                 json_reply(200, json!({"event_id": event}))
             }

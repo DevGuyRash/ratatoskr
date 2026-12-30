@@ -766,7 +766,7 @@ impl Custodian {
             }
             Request::Upload { target, file } => {
                 let uploaded = self
-                    .upload_file(plan, dest, value, received, target, file)
+                    .upload_file(plan, dest, value, received, target, None, file)
                     .await?;
                 Ok((200, Zeroizing::new(json_bytes(&uploaded)?)))
             }
@@ -774,7 +774,12 @@ impl Custodian {
                 target,
                 text,
                 files,
+                thread,
             } => {
+                if thread.is_some() && plan.platform != "slack" {
+                    return Err(outside());
+                }
+                let thread = thread.as_deref();
                 if plan.platform == "matrix" {
                     return self
                         .matrix_post(plan, dest, value, received, target, text, files)
@@ -815,7 +820,7 @@ impl Custodian {
                     // Any failed later step follows a potentially visible upload. E3 owns the
                     // ambiguity; this adapter never retries a partial multi-call publication.
                     uploads.push(
-                        self.upload_file(plan, dest, value, received, target, file)
+                        self.upload_file(plan, dest, value, received, target, thread, file)
                             .await
                             .map_err(|_| Error::unknown("platform transfer incomplete"))?,
                     );
@@ -833,11 +838,13 @@ impl Custodian {
                                 text.push_str(&format!("\n{url}"));
                             }
                         }
+                        let mut post = json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false,"parse":"none","link_names":false,"mrkdwn":false});
+                        if let Some(thread) = thread {
+                            post["thread_ts"] = thread.into();
+                        }
                         (
                             "/api/chat.postMessage".into(),
-                            json_bytes(
-                                &json!({"channel":target,"text":text,"unfurl_links":false,"unfurl_media":false,"parse":"none","link_names":false,"mrkdwn":false}),
-                            )?,
+                            json_bytes(&post)?,
                             "application/json",
                         )
                     }
@@ -1079,6 +1086,7 @@ impl Custodian {
         }
         Ok((status, body))
     }
+    #[allow(clippy::too_many_arguments)]
     async fn upload_file(
         &self,
         plan: &PlatformPlan,
@@ -1086,6 +1094,7 @@ impl Custodian {
         value: &SecretValue,
         received: &crate::usepath::Received,
         target: &str,
+        thread: Option<&str>,
         file: &File,
     ) -> Result<Value> {
         match plan.platform.as_str() {
@@ -1163,9 +1172,11 @@ impl Custodian {
                     return Err(Error::unknown("file upload ambiguous"));
                 }
                 let id = field(&metadata, "/file_id")?;
-                let payload = json_bytes(
-                    &json!({"files":[{"id":id,"title":file.name}],"channel_id":target}),
-                )?;
+                let mut share = json!({"files":[{"id":id,"title":file.name}],"channel_id":target});
+                if let Some(thread) = thread {
+                    share["thread_ts"] = thread.into();
+                }
+                let payload = json_bytes(&share)?;
                 let (status, body) = self
                     .platform_http(
                         plan,

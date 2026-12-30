@@ -174,7 +174,7 @@ pub(crate) mod enabled {
         pub(crate) removed: bool,
         /// Not every space has it yet. Kept from before the first space is told, so that whatever an
         /// interruption leaves declared can still be listed and removed (PRD §17.6, §19).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub(crate) unfinished: bool,
         /// What each space is told, as long as `unfinished`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -722,5 +722,40 @@ pub(crate) mod enabled {
             }
         }
         crate::api::completed(operation, super::super::thread::page(items, &page)?)
+    }
+}
+
+#[cfg(all(test, feature = "notify"))]
+mod tests {
+    use super::enabled::Record;
+    use rtk_api::dto::{DigestCadence, NotifyView, Platform};
+    use rtk_types::{PrincipalId, RegistrationId};
+
+    /// The index of a build that kept a registration only once every space had it.
+    #[test]
+    fn a_registration_kept_by_an_earlier_build_is_read() {
+        #[derive(serde::Serialize)]
+        struct Earlier {
+            owner: PrincipalId,
+            view: NotifyView,
+            removed: bool,
+        }
+        let earlier = Earlier {
+            owner: PrincipalId::from_bytes([7; 16]),
+            view: NotifyView {
+                registration: RegistrationId::from_bytes([8; 16]),
+                platform: Platform::Email,
+                destinations: Vec::new(),
+                mentions: true,
+                replies: false,
+                sender_alias: false,
+                cadence: DigestCadence::Immediate,
+            },
+            removed: false,
+        };
+        let bytes = rtk_codec::to_vec(&[&earlier]).unwrap();
+        let read: Vec<Record> = rtk_codec::from_slice(&bytes).unwrap();
+        assert!(!read[0].unfinished && read[0].configs.is_empty());
+        assert_eq!(rtk_codec::to_vec(&read).unwrap(), bytes);
     }
 }

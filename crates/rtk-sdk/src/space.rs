@@ -2172,31 +2172,29 @@ impl Endpoint {
     /// the group (§6.1).
     pub async fn create_thread(&self, space: SpaceId, title: String) -> Result<ThreadId> {
         self.run_changed(move |ctx| {
-            let record = load(ctx.tx, space)?;
             let thread = ThreadId::from_bytes(ctx.random());
-            let announcement = ThreadAnnouncement {
-                default_burn: None,
-                thread,
-                title: title.clone(),
-            };
-            ctx.tx
-                .put(kind::THREAD, &thread_key(space, thread), &announcement)?;
-            outbox::queue(
-                ctx,
-                Compose::new(
-                    space,
-                    record.main_thread,
-                    Payload::Control(ControlPayload::Domain {
-                        name: THREAD_CONTROL.into(),
-                        body: rtk_codec::to_vec(&announcement)?,
-                    }),
-                ),
-            )?;
+            announce_thread(ctx, space, thread, title.clone())?;
             Ok(thread)
         })
         .await
     }
 
+    /// Open `thread`, whose ID the caller derived from what the thread stands for. However often it
+    /// is asked for, also after an interruption, the space is told of it once.
+    pub async fn ensure_thread(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        title: String,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            if ctx.tx.exists(kind::THREAD, &thread_key(space, thread))? {
+                return Ok(());
+            }
+            announce_thread(ctx, space, thread, title.clone())
+        })
+        .await
+    }
     /// The sealed title of a thread. It is empty where this member knows the thread only by its
     /// messages: a title announced before it joined is history (§7.3), and one may have burned.
     /// `None` for a thread it does not know.
@@ -2754,6 +2752,33 @@ pub(crate) fn acknowledge(ctx: &mut Ctx<'_>, record: &mut SpaceRecord) -> Result
     store(ctx.tx, record)
 }
 
+fn announce_thread(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    thread: ThreadId,
+    title: String,
+) -> Result<()> {
+    let record = load(ctx.tx, space)?;
+    let announcement = ThreadAnnouncement {
+        default_burn: None,
+        thread,
+        title,
+    };
+    ctx.tx
+        .put(kind::THREAD, &thread_key(space, thread), &announcement)?;
+    outbox::queue(
+        ctx,
+        Compose::new(
+            space,
+            record.main_thread,
+            Payload::Control(ControlPayload::Domain {
+                name: THREAD_CONTROL.into(),
+                body: rtk_codec::to_vec(&announcement)?,
+            }),
+        ),
+    )?;
+    Ok(())
+}
 pub(crate) fn thread_key(space: SpaceId, thread: ThreadId) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
     key.extend_from_slice(thread.as_bytes());

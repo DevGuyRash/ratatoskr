@@ -528,6 +528,8 @@ The space's list of recipients names the bridge's `workspace`. Add `workspace_na
 
 Email uses one credential with two bound uses of `bridge-platform`: `send` (and `notify`) to the submission server, as `smtps://mail.example.org` or `smtp://mail.example.org:587`, and `receive` from the mailbox, as `imaps://mail.example.org`. Both need TLS. The server must offer `AUTH PLAIN`. The bridge takes mail that arrived after its attachment was adopted.
 
+A thread of the Slack channel becomes a thread of the space, named by its time, and what members say there is posted back into it. A thread that a member opens in the space stays there.
+
 Slack takes two tokens and refuses each where the other belongs, so its bridge has two credentials. Name their handles under `[credentials]` with `rtk --service bridge-slack config set`:
 
 | Entry | Token | Rights at Slack | Uses in its policy | `gateway` |

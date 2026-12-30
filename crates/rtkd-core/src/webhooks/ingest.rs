@@ -566,6 +566,7 @@ async fn seal_event(
     let signer = runtime.bridge_signer().map_err(|error| error.outcome())?;
     let signed = rtk_proto::Signed::sign(
         rtk_sdk::IngestEvent {
+            thread: None,
             registration,
             event_id,
             received_at,

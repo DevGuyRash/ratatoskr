@@ -273,6 +273,7 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
             gateway_pin: fake.pin,
         };
         let request = Request::Post {
+            thread: None,
             target: "channel".into(),
             text: if platform == "slack" {
                 "<!channel> <!here> <@U123> & prose"
@@ -440,6 +441,7 @@ async fn slack_definitive_provider_rejections_are_refused() {
     ] {
         for request in [
             Request::Post {
+                thread: None,
                 target: "channel".into(),
                 text: "hello".into(),
                 files: vec![],
@@ -549,6 +551,7 @@ async fn a_tier_h_or_m_rejection_records_the_echo_it_discards() {
             gateway_pin: fake.pin,
         };
         let post = |text: &str| Request::Post {
+            thread: None,
             target: "C1".into(),
             text: text.into(),
             files: vec![],
@@ -1351,6 +1354,7 @@ async fn only_a_new_journaled_duplicate_tolerant_attempt_can_repeat_an_ambiguous
             gateway_pin: fake.pin,
         };
         let request = Request::Post {
+            thread: None,
             target: "recipient".into(),
             text: "hello".into(),
             files: vec![],
@@ -1468,6 +1472,7 @@ async fn twilio_mms_sends_hosted_media_urls_with_custodian_basic_auth() {
         .await;
     assert_eq!(output(&result, secret.as_bytes()).0, 201);
     let raw = Request::Post {
+        thread: None,
         target: "+15550000002".into(),
         text: "a file".into(),
         files: vec![File {
@@ -1607,6 +1612,7 @@ async fn downloads_are_file_reads_and_cannot_spend_receive_only_authority_on_pos
             );
         }
         let mutation = Request::Post {
+            thread: None,
             target: "channel".into(),
             text: "not authorized".into(),
             files: vec![],
@@ -2240,6 +2246,7 @@ async fn a_tier_l_failure_is_checked_with_the_reply_that_caused_it() {
         gateway_pin: fake.pin,
     };
     let post = |text: &str| Request::Post {
+        thread: None,
         target: "C1".into(),
         text: text.into(),
         files: vec![],
@@ -2935,6 +2942,7 @@ async fn a_github_rate_limit_is_not_a_refusal() {
             gateway_pin: fake.pin,
         };
         let request = Request::Post {
+            thread: None,
             target: "7".into(),
             text: "hello".into(),
             files: vec![],
@@ -3124,6 +3132,7 @@ async fn a_github_app_posts_with_minted_tokens_and_keeps_its_key_in_custody() {
         gateway_pin: files.pin,
     };
     let request = Request::Post {
+        thread: None,
         target: "7".into(),
         text: "hello".into(),
         files: vec![],
@@ -3247,6 +3256,7 @@ async fn a_github_app_that_github_does_not_accept_posts_nothing() {
         gateway_pin: api.pin,
     };
     let request = Request::Post {
+        thread: None,
         target: "7".into(),
         text: "hello".into(),
         files: vec![],
@@ -3315,6 +3325,7 @@ async fn a_github_app_that_can_make_lasting_authority_needs_a_custodian_elsewher
             gateway_pin: api.pin,
         };
         let request = Request::Post {
+            thread: None,
             target: "7".into(),
             text: "hello".into(),
             files: vec![],
@@ -3396,6 +3407,7 @@ async fn a_refused_teams_access_token_is_minted_again() {
         gateway_pin: fake.pin,
     };
     let request = Request::Post {
+        thread: None,
         target: "channel".into(),
         text: "hello".into(),
         files: vec![],
@@ -3609,6 +3621,7 @@ async fn a_telephone_call_streams_only_to_the_origin_the_creator_fixed() {
     for request in [
         dial("wss://elsewhere.example.test/voice/media/one"),
         Request::Post {
+            thread: None,
             target: "+15550000002".into(),
             text: "hello".into(),
             files: vec![],
@@ -3749,6 +3762,7 @@ async fn a_deletion_takes_back_the_files_of_a_post_or_is_unfinished() {
         };
         let value = data_encoding::HEXLOWER.encode(&random32());
         let post = Request::Post {
+            thread: None,
             target: "channel".into(),
             text: "look".into(),
             files: vec![File {

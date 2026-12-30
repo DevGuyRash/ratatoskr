@@ -156,6 +156,9 @@ pub enum Request {
         target: String,
         text: String,
         files: Vec<File>,
+        /// The thread of `target` it answers in, named by its first message. Slack alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
     },
     /// MMS APIs also accept URLs from an operator-declared media host. Uploading that
     /// plaintext is a separate journaled bound use; no token or file-serving key belongs here.
@@ -263,8 +266,12 @@ impl Request {
                 target,
                 text,
                 files,
+                thread,
             } => {
                 atom(target, 256)?;
+                if let Some(thread) = thread {
+                    atom(thread, 64)?;
+                }
                 if text.len() > 32768
                     || files.len() > 16
                     || files.iter().map(|f| f.bytes.len()).sum::<usize>() > MAX_FILE
@@ -660,6 +667,7 @@ impl Custodian {
                     target: target.clone(),
                     text: std::str::from_utf8(notice).map_err(|_| outside())?.into(),
                     files: vec![],
+                    thread: None,
                 };
                 self.platform_transfer(&post, destination, value, received)
                     .await?

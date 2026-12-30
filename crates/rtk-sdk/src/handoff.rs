@@ -28,6 +28,10 @@ pub struct IngestEvent {
     pub received_at: Timestamp,
     #[serde(with = "serde_bytes")]
     pub content: Vec<u8>,
+    /// A thread of the route's space other than the route's own. The verifier signs it with the
+    /// rest, and it exists already.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
 }
 impl Statement for IngestEvent {
     fn statement_class(&self) -> StatementClass {
@@ -243,6 +247,15 @@ fn queue_ingest(
             Err(Outcome::TargetMismatch.into())
         };
     }
+    let thread = value.thread.unwrap_or(route.thread);
+    if thread != route.thread
+        && !ctx.tx.exists(
+            crate::store::kind::THREAD,
+            &crate::space::thread_key(route.space, thread),
+        )?
+    {
+        return Err(Outcome::TargetUnavailable.into());
+    }
     if mentions.len() > 32 {
         return Err(Outcome::Overloaded.into());
     }
@@ -259,7 +272,7 @@ fn queue_ingest(
         {
             return Err(Outcome::Malformed.into());
         }
-        if crate::mention::scoped(ctx, route.space, &[route.thread].into(), principal)?
+        if crate::mention::scoped(ctx, route.space, &[route.thread, thread].into(), principal)?
             == crate::MentionResult::Valid
         {
             resolved.push(mention);
@@ -267,7 +280,7 @@ fn queue_ingest(
     }
     let mut compose = Compose::new(
         route.space,
-        route.thread,
+        thread,
         Payload::External(ExternalPayload {
             source: route.source,
             event_id: value.event_id.clone(),

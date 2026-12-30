@@ -172,9 +172,7 @@ enum Body {
     Post {
         text: String,
         files: Vec<File>,
-        /// What the text says when a file had to be left out after all. Always encoded: the sealed
-        /// plan is positional (RCE), so a skipped field cannot be decoded back when a delivery is
-        /// restored.
+        /// What the text says when a file had to be left out after all.
         file_fallback: Option<String>,
     },
     Delete {
@@ -268,8 +266,16 @@ pub struct Delivery {
     /// message's own. Never part of the sealed plan: the executor chooses where it records.
     #[serde(skip)]
     carrier: Option<SpaceId>,
+    /// The platform's own thread it is posted in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thread: Option<String>,
 }
 impl Delivery {
+    /// Post in this thread of the platform instead of straight into the conversation.
+    pub(crate) fn in_thread(mut self, thread: Option<String>) -> Self {
+        self.thread = thread;
+        self
+    }
     /// The files this delivery carries, already filtered by [`Self::mirror`].
     pub fn files(&self) -> &[File] {
         match &self.body {
@@ -368,6 +374,8 @@ impl Delivery {
             queued_at: Timestamp,
             content_allowed: bool,
             body: Body,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            thread: Option<String>,
         }
         let (event, payload) = rtk_sdk::OutboundEvent::decode_arguments(args).map_err(mapped)?;
         let stored: Stored = rtk_codec::from_slice(&payload).map_err(malformed)?;
@@ -380,6 +388,7 @@ impl Delivery {
             content_allowed: stored.content_allowed,
             body: stored.body,
             carrier: None,
+            thread: stored.thread,
         }
         .carried_in(carrier);
         if stored.registration != registration.config.id
@@ -580,6 +589,7 @@ impl Delivery {
                     target: user.clone(),
                     text: text.clone(),
                     files: Vec::new(),
+                    thread: None,
                 }
             }
             Body::Post {
@@ -613,6 +623,7 @@ impl Delivery {
                             bytes: f.bytes.clone(),
                         })
                         .collect(),
+                    thread: self.thread.clone(),
                 }
             }
         };
@@ -816,6 +827,7 @@ impl Delivery {
             content_allowed: false,
             body,
             carrier: None,
+            thread: None,
         }
     }
     /// A statement from the bridge to one platform account, about `about` in the registration's

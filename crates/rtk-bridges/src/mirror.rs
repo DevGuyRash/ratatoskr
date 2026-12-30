@@ -330,21 +330,24 @@ impl<T: PlatformTransport> Bridge<T> {
             .await
             .map_err(mapped)?;
         // What waits here is posted once the repository is private again.
-        if rows
-            .iter()
-            .any(|row| self.bridged(row, me, info.main_thread))
+        if rows.iter().any(|row| self.bridged(row, me))
             && let Err(error) = self.still_private(registration).await
         {
             report.deferred = Some(error.0);
             return Ok(report);
         }
         for row in rows {
-            if !self.bridged(&row, me, info.main_thread) {
+            let thread = if row.thread == info.main_thread {
+                None
+            } else {
+                crate::threads::native(&self.store, id, row.thread).await?
+            };
+            if !self.bridged(&row, me) || (row.thread != info.main_thread && thread.is_none()) {
                 self.set_cursor(id, row.message.seq).await?;
                 continue;
             }
             if let Err(error) = self
-                .deliver(registration, &row, relay.as_ref(), &mut report)
+                .deliver(registration, &row, thread, relay.as_ref(), &mut report)
                 .await
             {
                 // A transient fault, or an effect left unresolved, stops the pass here so
@@ -379,12 +382,12 @@ impl<T: PlatformTransport> Bridge<T> {
         Err(Outcome::PolicyDenied.into())
     }
 
-    /// Only the bridged thread's content from other members crosses: never what this bridge
+    /// Only content from other members crosses, and only from the space's main thread and those the
+    /// platform's own threads became ([`crate::threads`]): never what this bridge
     /// sealed itself (the loop guard on the space side, PRD §11.5), and never protocol rows.
-    fn bridged(&self, row: &MessageFacts, me: PrincipalId, main: rtk_types::ThreadId) -> bool {
+    fn bridged(&self, row: &MessageFacts, me: PrincipalId) -> bool {
         !row.commit
             && row.author != me
-            && row.thread == main
             && matches!(
                 row.kind,
                 Kind::Text | Kind::Secret | Kind::ApprovalRequest | Kind::Request | Kind::External
@@ -395,6 +398,7 @@ impl<T: PlatformTransport> Bridge<T> {
         &self,
         registration: &Registration,
         row: &MessageFacts,
+        thread: Option<String>,
         relay: Option<&RelayKey>,
         report: &mut MirrorReport,
     ) -> Result<()> {
@@ -402,6 +406,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let Some(delivery) = self.plan(registration, row).await? else {
             return self.set_cursor(config.id, row.message.seq).await;
         };
+        let delivery = delivery.in_thread(thread);
         let now = self.clock.now();
         let delivery = self.sealed(registration, delivery, relay, now)?;
         // One message of the approval's reach, however often this one is retried.

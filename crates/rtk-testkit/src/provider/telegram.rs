@@ -299,6 +299,7 @@ impl Inner {
             text,
             files,
             deleted: false,
+            thread: None,
         });
         done(json!({
             "message_id": number, "date": seconds(), "chat": {"id": chat},

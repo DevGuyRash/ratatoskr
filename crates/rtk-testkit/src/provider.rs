@@ -66,6 +66,8 @@ pub struct Posted {
     pub text: String,
     pub files: usize,
     pub deleted: bool,
+    /// The first message of the thread it was posted in. Slack alone.
+    pub thread: Option<String>,
 }
 
 /// One HTTP delivery to the bridge, signed by the provider.
@@ -1236,6 +1238,7 @@ impl Inner {
             text,
             files,
             deleted: false,
+            thread: None,
         });
         match self.provider {
             Provider::GitHub => json_reply(
