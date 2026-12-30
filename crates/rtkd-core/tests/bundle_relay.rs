@@ -649,3 +649,112 @@ async fn only_outbox_sends_in_a_published_page_are_beyond_recall() {
     api.close().await;
     fixture.close().await;
 }
+
+async fn reconnect(f: &governance::Fixture, index: usize) -> rtk_sdk::BrokerClient {
+    let connector = rtkd_core::endpoint::remote_connector(
+        &f.address,
+        std::fs::read(f.dirs[0].path().join("broker/tls.der")).unwrap(),
+        vec![std::net::Ipv4Addr::LOCALHOST.into()],
+    )
+    .unwrap();
+    let client =
+        rtk_sdk::BrokerClient::start_bootstrap(f.members[index].endpoint().clone(), connector);
+    client.connected(governance::WAIT).await.unwrap();
+    client
+}
+
+async fn queued_file(f: &governance::Fixture, index: usize) -> Vec<u8> {
+    let sender = f.members[index].endpoint();
+    let after = sender.space_info(f.space).await.unwrap().cursor;
+    let mut files = sender
+        .export_bundle(
+            f.space,
+            after,
+            rtk_proto::MAX_BUNDLE_LEN,
+            rtk_proto::MAX_BUNDLE_ITEMS,
+        )
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    files.remove(0)
+}
+
+/// §5.1 T-BUN-14 and §24 T31. The courier cannot reseal the text or repeat
+/// a losing admission. Only the original device can send the text again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_losing_offline_commit_is_refused_and_the_sender_reseals_the_message_once() {
+    let f = governance::Fixture::with_members(4).await;
+    let (owner, sender) = (&f.members[0], &f.members[1]);
+    let a = owner.sequencer().await.unwrap();
+    let rights = ["space:admin", "invite"].map(|name| rtk_policy::Right::new(name).unwrap());
+    let grant = owner
+        .endpoint()
+        .extend_authority(&a, f.space, sender.principal(), rights.into())
+        .await
+        .unwrap();
+    let base = a.wait_accepted(grant, governance::WAIT).await.unwrap();
+    governance::until(async || sender.endpoint().space_info(f.space).await.unwrap().cursor >= base)
+        .await;
+    let invitation = sender
+        .endpoint()
+        .invite(f.space, f.members[3].principal())
+        .await
+        .unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = f.members[3]
+        .endpoint()
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("the fixture allows the admission")
+    };
+    sender.sequencer().await.unwrap().stop().await.unwrap();
+    let before = sender.endpoint().space_info(f.space).await.unwrap();
+    let text = "from the losing epoch";
+    let id = sender
+        .endpoint()
+        .send_text(f.space, before.main_thread, text.into())
+        .await
+        .unwrap();
+    let pending = sender.endpoint().admit(*offer).await.unwrap();
+    let file = queued_file(&f, 1).await;
+    let sends = outbound(&file, &sender.endpoint().device_key());
+    let digest = sends[0].statement.header.digest().unwrap();
+
+    governance::admit(owner, &f.members[2], owner, f.space).await;
+    let courier = api::Api::start(f.dirs[0].path(), owner.clone()).await;
+    let report = import(&courier, 31, &file).await;
+    assert!(report.outcomes.contains(&Outcome::EpochStale), "{report:?}");
+    assert_eq!(report.accepted, 0);
+    let b = reconnect(&f, 1).await;
+    let seq = b.wait_accepted(id, governance::WAIT).await.unwrap();
+    let message = sender.endpoint().sent_ref(id).await.unwrap();
+    assert_eq!(message.header_digest, digest);
+    assert_eq!(
+        b.wait_accepted(pending.commit, governance::WAIT)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::EpochStale
+    );
+    governance::until(async || owner.endpoint().space_info(f.space).await.unwrap().cursor >= seq)
+        .await;
+    assert_eq!(
+        owner
+            .endpoint()
+            .search_after(f.space, text.into(), None, 10)
+            .await
+            .unwrap(),
+        vec![message]
+    );
+    for member in [owner, sender] {
+        let info = member.endpoint().space_info(f.space).await.unwrap();
+        assert_eq!(info.epoch, before.epoch + 1);
+        assert!(info.members.contains(&f.members[2].principal()));
+        assert!(!info.members.contains(&f.members[3].principal()));
+    }
+    b.close().await;
+    courier.close().await;
+    drop(a);
+    f.close().await;
+}
