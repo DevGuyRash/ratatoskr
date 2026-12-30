@@ -112,6 +112,11 @@ impl Org {
             nonce: 0,
         };
         org.write_configuration();
+        std::io::Write::write_all(
+            &mut rtk_crypto::private_fs::create(org.directory().join("approval-store")).unwrap(),
+            b"separate-service\n",
+        )
+        .unwrap();
         org
     }
     pub fn directory(&self) -> PathBuf {

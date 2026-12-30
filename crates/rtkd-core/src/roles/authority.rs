@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 pub mod bridge;
 pub(crate) mod enrollment;
+mod hsm;
 mod monitor;
 mod opaque;
 mod protocol;
@@ -323,6 +324,7 @@ pub async fn authority(context: RoleContext) -> Result<()> {
 
 /// The role's own secrets and operator network policy, read before any store exists.
 struct Provisioned {
+    separate_approval: bool,
     verifier: Option<Arc<FileKeyStore>>,
     keys: Arc<FileKeyStore>,
     seeds: Seeds,
@@ -352,7 +354,22 @@ async fn provisioned(
         } else {
             None
         };
+        let separate_approval = match rtk_crypto::private_fs::open(directory.join("approval-store"))
+        {
+            Ok(file) => {
+                use std::io::Read;
+                let mut setting = String::new();
+                file.take(32).read_to_string(&mut setting)?;
+                if setting != "separate-service\n" {
+                    return Err(Error::malformed("approval-store"));
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
         Ok(Provisioned {
+            separate_approval,
             verifier,
             keys,
             seeds,
@@ -373,6 +390,7 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     journal: Arc<J>,
     configuration: AuthorityRoleConfiguration,
     Provisioned {
+        separate_approval,
         verifier,
         keys,
         seeds,
@@ -402,6 +420,12 @@ async fn serve<P: JournalApplier + 'static, J: JournalStore + 'static>(
     )
     .await
     .map_err(domain)?;
+    let service = if separate_approval {
+        tracing::warn!("separate approval service uses software keys without HSM protection");
+        service.with_separate_approval_service()
+    } else {
+        service.with_approval_signer(hsm::Hsm(org))
+    };
     let service = Arc::new(service.with_verifier_store(verifier));
     // One authenticated supervisor account is one requester for rate limits: naming another
     // account or reconnecting cannot multiply the allowance.

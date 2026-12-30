@@ -554,6 +554,43 @@ async fn device_code_enrollment_needs_a_human_ceremony_on_a_separate_device() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unprovisioned_hsm_never_generates_an_approval_key_on_disk() {
+    let mut org = Org::new();
+    let setting = org.directory().join("approval-store");
+    if setting.exists() {
+        std::fs::remove_file(setting).unwrap();
+    }
+    let daemon = Daemon::start(org.state.path()).await;
+    let (operator, _) = org.enroll_human(&daemon, 2).await;
+    let agent = rtk_types::PrincipalId::from_bytes([7; 16]);
+    let provision = org.command(rtk_authority::ProvisionApprovalKey {
+        principal: agent,
+        accountable_operator: operator.principal,
+        operator_separation: rtk_types::ControllerSeparation::Cc1,
+        keys_on_agent_host: false,
+    });
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::ProvisionApprovalKey(provision))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::TargetUnavailable
+    );
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::OrgManagedControllers(agent))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn org_managed_enrollment_is_admitted_by_the_org_and_says_so() {
     use rtk_authority::ProvisionApprovalKey;
     let mut org = Org::new();

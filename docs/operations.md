@@ -22,6 +22,14 @@ Before the first start or enrollment, set `RTK_DEVICE_PASSPHRASE_FILE` to the ab
 
 Supply the same path setting whenever you open that device, including `rtkd run`, stopped-device commands and server restore. The setting applies to every endpoint the process opens, including its agents. Each encrypted file has its own Argon2id salt and recorded parameters. No endpoint machine key is written in this mode. A missing or incorrect passphrase stops startup. Changing the setting does not convert existing files. This protects endpoint keys only. Broker and custodian storage have separate protection.
 
+## Provision the approval service for an org-managed agent
+
+Run the authority separately from the agent. For the default controller set, configure the authority account’s `/usr/bin/openssl` (OpenSSL 3) with the `pkcs11` provider and the HSM vendor’s driver. Configure token login there using a protected PIN source. Keep the token and provider configuration out of the agent’s reach. The authority uses `/dev/stdin` for seekable input when signing.
+
+After allocating the agent principal and before requesting its approval key, generate a non-extractable Ed25519 signing key inside the HSM. Give its private object the unique label `rtk-ORG-PRINCIPAL`, replacing both identifiers with their bare base32 text (omit the type and colon). Make the public half available to the provider. Use a distinct key for each agent. The service checks the returned Ed25519 signature against the enrolled public key before journaling it. A missing provider or key returns `target-unavailable`. The operator must verify the token’s hardware origin and non-extractability.
+
+A separate service deployment without hardware can explicitly select software storage by writing the single line `separate-service` with a final newline to the owner-only file `authority/approval-store` before startup. This deployment relies on host separation for CC-1 and does not provide HSM custody. Neither mode automatically switches to the other or replaces an enrolled public key.
+
 ## Set up the server
 
 Give the server an account and a directory of its own. As an administrator on Linux, with `rtk` and `rtkd` built with `--release`:
