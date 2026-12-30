@@ -365,6 +365,13 @@ pub(crate) fn sequence_change(ctx: &mut Ctx<'_>) -> Result<()> {
         return Ok(());
     };
     let after = for_decision(ctx)?;
+    // Include replacements, resets, rollbacks and denials learned from another device.
+    // Only a new restriction is a publication. A release needs its own signature.
+    if let Some(manifest) = &after.manifest
+        && before.manifest.as_ref() != Some(manifest)
+    {
+        crate::governance::publish_narrowing(ctx, before.manifest.as_ref(), manifest)?;
+    }
     let relevant = |rules: &DecisionRules| {
         rules
             .manifest

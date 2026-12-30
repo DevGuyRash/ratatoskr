@@ -1023,6 +1023,37 @@ async fn controller_copy_restrictions_reach_current_and_future_spaces() {
         space
     };
     let first = create().await;
+    // A replacement, too, may add a private restriction. A peer must see it
+    // before the next narrowing and without seeing any contact rule.
+    broker.serve_journal_pages(common::broker::JournalPage::Kept);
+    let mut replacement = manifest(&author).await;
+    replacement.base_version = Some(replacement.version);
+    replacement.version += 1;
+    let first_thread = author.endpoint.space_info(first).await.unwrap().main_thread;
+    let private = rtk_proto::ConsentRule::new(
+        ConsentSubject::Anyone,
+        ConsentAction::Derivatives,
+        ConsentDecision::Deny,
+        None,
+        rtk_proto::ConsentScope::Thread(first, first_thread),
+        None,
+        false,
+        None,
+        None,
+    )
+    .unwrap();
+    replacement.rules.push(private.clone());
+    let replace = ControllerStatementBody::ConsentReplace(replacement);
+    common::consent::submits(&author, &b, common::consent::decided(&author, replace)).await;
+    eventually(&owner.endpoint, || async {
+        owner
+            .endpoint
+            .derivative_narrowing(first, author.principal)
+            .await
+            .unwrap()
+            .is_some_and(|p| p.statement.rules == [private.clone()])
+    })
+    .await;
     let mut next = manifest(&author).await;
     next.base_version = Some(next.version);
     next.version += 1;

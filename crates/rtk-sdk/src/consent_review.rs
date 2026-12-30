@@ -339,6 +339,7 @@ pub(crate) fn take_blocks(
     next.version = held.version.saturating_add(1);
     next.issued_at = ctx.now;
     crate::identity_bindings::retain_manifest(ctx, &held)?;
+    crate::consent::changing(ctx)?;
     keep_decision(ctx, manifest.as_ref(), &next)?;
     ctx.tx.put(kind::SINGLETON, b"consent-manifest", &next)
 }

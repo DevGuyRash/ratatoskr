@@ -2181,7 +2181,7 @@ fn signers(
 fn install_narrowing(ctx: &mut Ctx<'_>, manifest: &ConsentManifest) -> Result<()> {
     let old = in_force(ctx)?;
     rtk_policy::validate_narrowing(&old, manifest)?;
-    publish_narrowing(ctx, Some(&old), manifest)?;
+    crate::consent::changing(ctx)?;
     crate::consent_review::narrows(ctx, manifest)?;
     crate::identity_bindings::retain_manifest(ctx, &old)?;
     let denied = crate::consent_review::denied_here(ctx, Some(&old), manifest)?;
@@ -2426,6 +2426,7 @@ pub(crate) fn restore_refusals(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Resul
         }
     }
     if next.rules != held.rules {
+        crate::consent::changing(ctx)?;
         next.base_version = Some(held.version);
         next.version = held.version.saturating_add(1);
         next.issued_at = ctx.now;
@@ -2499,7 +2500,10 @@ pub(crate) fn publish_narrowing(
     for record in crate::space::all(ctx.tx)? {
         if record.is_operational() {
             let rules = derivative_rules(manifest, record.space);
-            if old.map_or_else(Vec::new, |old| derivative_rules(old, record.space)) != rules {
+            if rules
+                .iter()
+                .any(|rule| old.is_none_or(|held| !held.rules.contains(rule)))
+            {
                 publish_in(ctx, &record, manifest, rules)?;
             }
         }
@@ -2512,15 +2516,16 @@ pub(crate) fn share_restrictions(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()
     let held = in_force(ctx)?;
     let rules = derivative_rules(&held, space);
     let prefix = branch(space, held.principal, ctx.inner.device);
-    if !rules.is_empty()
-        && !narrowings(ctx.tx, space, &prefix)?.iter().any(|prior| {
-            rules
-                .iter()
-                .all(|r| prior.signed.statement.rules.contains(r))
-        })
-    {
-        publish_in(ctx, &space::load(ctx.tx, space)?, &held, rules)?;
+    if rules.is_empty() {
+        return Ok(());
     }
+    for prior in narrowings(ctx.tx, space, &prefix)? {
+        let effective = prior.remaining(ctx, space)?;
+        if rules.iter().all(|r| effective.rules.contains(r)) {
+            return Ok(());
+        }
+    }
+    publish_in(ctx, &space::load(ctx.tx, space)?, &held, rules)?;
     Ok(())
 }
 

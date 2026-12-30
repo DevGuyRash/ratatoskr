@@ -1694,9 +1694,7 @@ impl Endpoint {
         self.run_changed(move |ctx| {
             let principal = ctx.principal()?;
             let (old, _) = consent_config(ctx.tx)?;
-            if policy.is_some() || old.is_none() {
-                crate::consent::changing(ctx)?;
-            }
+            crate::consent::changing(ctx)?;
             if let Some(new) = &manifest {
                 if new.principal != principal {
                     return Err(SdkError::Outcome(Outcome::PolicyDenied));
@@ -1714,7 +1712,6 @@ impl Endpoint {
                     rtk_policy::validate_narrowing(old, new)?;
                     crate::identity_bindings::retain_manifest(ctx, old)?;
                 }
-                crate::governance::publish_narrowing(ctx, old.as_ref(), new)?;
                 ctx.tx.put(kind::SINGLETON, CONSENT, new)?;
             }
             if let Some(policy) = &policy {
