@@ -1,5 +1,6 @@
 //! PRD §17.5. Each part starts in its own guest from the installed base.
-const PARTS: [&str; 8] = [
+const PARTS: [&str; 9] = [
+    "storage",
     "custody",
     "veiled",
     "upgrades",

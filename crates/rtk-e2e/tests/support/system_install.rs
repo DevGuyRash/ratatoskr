@@ -8,6 +8,12 @@ mod authority;
 mod first_device;
 #[path = "install_parts.rs"]
 mod install_parts;
+#[path = "storage_faults.rs"]
+mod storage_faults;
+
+pub fn storage_child() {
+    large_runtime(Box::pin(storage_faults::exercise()));
+}
 pub use install_parts::select;
 #[path = "installed_journey.rs"]
 mod installed_journey;
@@ -648,6 +654,11 @@ pub fn guest() {
 }
 
 async fn part(name: &str, report: &mut Report) {
+    if name == "storage" {
+        storage_faults::launch();
+        report.step("SQLite and PostgreSQL lose acknowledged writes after volatile storage fails and refuse writes on a full volume");
+        return;
+    }
     // Everything in the journey is made by the people in it, from an empty machine on.
     if matches!(name, "journey" | "partner-bridge") {
         return Box::pin(installed_journey::journey(report, name == "partner-bridge")).await;
