@@ -492,68 +492,97 @@ pub(crate) fn grants_for(
     Ok(grants)
 }
 
-/// Effective authority (§12.1) for an action of `principal` in a space that no capability token
-/// carries: its rights now through member rights and held roles, the scoped grants that count,
-/// its sequenced restrictions with the andon state in force, its revocation, its current
-/// declaration and the space's minimum classes, at `boundary`, now.
-pub(crate) fn decide(
+/// Use the declaration of the actual device, respecting any class pinned by the space.
+pub(crate) fn device_member(
     ctx: &Ctx<'_>,
-    record: &SpaceRecord,
     principal: PrincipalId,
-    operation: &OperationRequest,
-    boundary: Boundary,
-) -> Result<rtk_policy::AuthorizationDecision> {
-    Ok(
-        DecisionFacts::read(ctx, record, principal, operation, boundary)?.evaluate(
-            &ctx.inner.registry,
-            record,
-            principal,
-            operation,
-        ),
-    )
+    device: DeviceId,
+    rules: &AuthorityRules,
+) -> Result<Option<MemberDeclaration>> {
+    let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, device, ctx.now)?
+        .filter(|p| p.principal == principal)
+        .map(|p| p.declaration);
+    if rules
+        .member
+        .as_ref()
+        .is_some_and(|expected| Some(expected) != declared.as_ref())
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
+    Ok(declared)
 }
 
-/// Facts outside the space record must come from the same transaction as the role table.
-struct DecisionFacts {
+/// Immutable inputs from the same transaction as the role table (§12.1, §22.8).
+pub(crate) struct DecisionFacts {
     grants: Vec<ScopedGrant>,
     restrictions: MandatoryRestrictions,
+    inherited: InheritedConstraints,
+    declared: Option<MemberDeclaration>,
+    minimums: Option<SpaceMinimums>,
+    revoked: bool,
     boundary: Boundary,
     now: Timestamp,
 }
 
 impl DecisionFacts {
-    fn read(
+    pub(crate) fn read(
         ctx: &Ctx<'_>,
         record: &SpaceRecord,
         principal: PrincipalId,
         operation: &OperationRequest,
         boundary: Boundary,
+        device: Option<DeviceId>,
+        lineage: Option<rtk_types::RequestId>,
     ) -> Result<Self> {
         let rules = rules_of(record, principal).unwrap_or_default();
+        let declared = if let Some(device) = device {
+            if record.policy.kind == crate::SpaceKind::Group {
+                crate::posture::floor(
+                    ctx.tx,
+                    ctx.now,
+                    &ctx.inner.trust,
+                    &record.policy.policy,
+                    principal,
+                    device,
+                    &ctx.inner.registry.resolve(&operation.op).required_rights,
+                )?;
+            }
+            device_member(ctx, principal, device, &rules)?
+        } else {
+            rules.member.clone()
+        };
+        let member = declared.as_ref();
+        let mut inherited = constraints_on(record, principal, ctx.now);
+        if let Some(request) = lineage {
+            inherited.extend(
+                crate::safety::constraints(ctx, record.space, request)?
+                    .as_set()
+                    .iter()
+                    .cloned(),
+            );
+        }
+
         Ok(Self {
-            grants: grants_for(
-                ctx,
-                record,
-                principal,
-                operation,
-                boundary,
-                rules.member.as_ref(),
-            )?,
+            grants: grants_for(ctx, record, principal, operation, boundary, member)?,
             restrictions: restrictions_on(ctx, record, principal, boundary)?,
+            inherited: InheritedConstraints::new(inherited),
+            declared,
+            // The broker projects a principal. Only the endpoint knows the spending device.
+            minimums: (device.is_some() || !matches!(boundary, Boundary::BudgetReservation))
+                .then(|| rules.minimums.clone()),
+            revoked: rules.revoked,
             boundary,
             now: ctx.now,
         })
     }
 
-    fn evaluate(
+    pub(crate) fn evaluate(
         &self,
         registry: &OperationRegistry,
         record: &SpaceRecord,
         principal: PrincipalId,
         operation: &OperationRequest,
     ) -> rtk_policy::AuthorizationDecision {
-        let rules = rules_of(record, principal).unwrap_or_default();
-        let member = rules.member.as_ref();
         let mut rights = record.policy.rights_at(principal, self.now);
         // A guest's `send` is in the threads its link names (§13.5).
         if operation.op == "send"
@@ -572,12 +601,12 @@ impl DecisionFacts {
             role_rights: &rights,
             grants: &self.grants,
             token: None,
-            inherited: &InheritedConstraints::new(constraints_on(record, principal, self.now)),
+            inherited: &self.inherited,
             restrictions: &self.restrictions,
-            member,
-            space_minimums: Some(&rules.minimums),
+            member: self.declared.as_ref(),
+            space_minimums: self.minimums.as_ref(),
             consent: None,
-            revoked: rules.revoked,
+            revoked: self.revoked,
             boundary: self.boundary,
             now: self.now,
         })
@@ -667,6 +696,8 @@ impl Endpoint {
                         principal,
                         &operation,
                         Boundary::Dispatch,
+                        None,
+                        None,
                     )?;
                     Some((action.operation, operation, facts))
                 } else {

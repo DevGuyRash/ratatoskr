@@ -953,16 +953,7 @@ pub(crate) fn operation_authority_constraints(
     crate::governance::require_generation(ctx, record, verification.authority_generation, request)?;
     let role_rights = record.policy.rights_at(sender.principal, ctx.now);
     let rules = record.policy.rules(sender.principal).unwrap_or_default();
-    let declared = crate::posture::current(ctx.tx, &ctx.inner.trust, sender.device, ctx.now)?
-        .filter(|p| p.principal == sender.principal)
-        .map(|p| p.declaration);
-    if rules
-        .member
-        .as_ref()
-        .is_some_and(|expected| Some(expected) != declared.as_ref())
-    {
-        return Err(Outcome::PolicyDenied.into());
-    }
+    let declared = crate::authority::device_member(ctx, sender.principal, sender.device, &rules)?;
     crate::capability::check_issuer(
         ctx,
         record,
