@@ -1339,6 +1339,12 @@ fn guarantee_evidence_uses_registered_capabilities() {
     )
     .unwrap();
     assert_eq!(view.assurance, Some(guarantees::AssuranceLevel::Enforced));
+    for id in ["burn-and-expiry", "burn-key-erasure"] {
+        let view =
+            guarantees::evaluate(id, &Bounds::ok(), &BTreeSet::new(), Some(&verified)).unwrap();
+        assert_eq!(view.assurance, None);
+        assert_eq!(view.evidence_label, "unproven in this build");
+    }
     let claim = verified.claim(&claim_capability, "enforced").unwrap();
     assert_eq!(claim.capability, claim_capability);
     assert!(

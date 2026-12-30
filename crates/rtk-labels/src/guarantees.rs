@@ -772,7 +772,8 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         detection_does_not_cover: "host-held copies and unsynced endpoints",
         maximum_overshoot: "no bound",
         bounds: &[Param::BurnSyncMaxStaleness],
-        capabilities: &["journal.authority.first", "core.signature-binding"],
+        // Journal order and signatures do not establish deletion.
+        capabilities: &[],
     },
     CatalogEntry {
         id: "burn-receipts",
@@ -806,7 +807,8 @@ pub const GUARANTEES: &[CatalogEntry] = &[
         detection_does_not_cover: "other devices and uncontrolled copies",
         maximum_overshoot: "no bound",
         bounds: &[],
-        capabilities: &["core.signature-binding", "core.admission-validation"],
+        // No registered capability attests destruction of all key copies.
+        capabilities: &[],
     },
     CatalogEntry {
         id: "exposure",
