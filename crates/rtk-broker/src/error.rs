@@ -12,6 +12,9 @@ pub enum BrokerError {
     /// An older primary cannot be served, even in read-only mode.
     #[error("{}", rtk_store::StoreError::IncompatiblePrimary)]
     IncompatiblePrimary,
+    /// Another startup changed the partner recovery during inspection.
+    #[error("fenced: another start began or finished this recovery. Start again")]
+    RecoveryFenced,
     /// A typed refusal from a decision (policy, wake, sequencing, journal, storage).
     #[error("{0}")]
     Refused(Outcome),
@@ -67,6 +70,7 @@ impl HasOutcome for BrokerError {
         match self {
             BrokerError::MirrorGap { .. } => Outcome::JournalUnavailable,
             BrokerError::IncompatiblePrimary => Outcome::CapabilityAbsent,
+            BrokerError::RecoveryFenced => Outcome::Fenced,
             BrokerError::Refused(outcome) => outcome.clone(),
             BrokerError::Overloaded { .. } => Outcome::Overloaded,
             BrokerError::Failed(_) | BrokerError::Config(_) => Outcome::Failed,

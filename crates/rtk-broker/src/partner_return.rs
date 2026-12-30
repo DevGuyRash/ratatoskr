@@ -5,7 +5,7 @@ use crate::{BrokerError, BrokerResult, WitnessedHeads};
 use rtk_proto::{DedupKey, JournalHead, Scope};
 use rtk_store::{
     ApplyTxn, JournalApplier, JournalKind, JournalStore, Recovery, RecoveryId, RecoveryTarget,
-    StoreError,
+    RestoreFailure, StoreError,
 };
 
 pub(crate) fn target(heads: &WitnessedHeads) -> BrokerResult<RecoveryTarget> {
@@ -29,7 +29,7 @@ fn completion() -> DedupKey {
 /// primary backup can have finished a different return, or none yet.
 pub(crate) struct Start {
     pub(crate) note: Option<WitnessedHeads>,
-    record: Option<Recovery>,
+    record: Result<Option<Recovery>, RestoreFailure>,
     completed: Option<RecoveryId>,
 }
 
@@ -38,19 +38,21 @@ impl Start {
         primary: &impl JournalApplier,
         evidence: &impl JournalStore,
     ) -> BrokerResult<Self> {
-        let record = evidence.recovery().await?;
-        if record.as_ref().is_some_and(|r| !r.whole) {
-            return Err(unfinished());
-        }
         let completed = primary
             .state(JournalKind::Evidence, Scope::Deployment, completion())
             .await?
             .as_deref()
             .map(decode)
             .transpose()?;
-        if record.is_none() && completed.is_some() {
-            return Err(BrokerError::Config("the primary records a recovery missing from the journals. Never use an older journal image with a newer database. After journal loss make a new verified copy into empty stores".into()));
-        }
+        let record = match evidence.recovery().await {
+            Ok(Some(record)) if !record.whole => return Err(unfinished()),
+            Ok(None) if completed.is_some() => Err(RestoreFailure::MissingRecovery(
+                "recovery/head: the primary records a recovery missing from the journals. Never use an older journal image with a newer database. After journal loss make a new verified copy into empty stores",
+            )),
+            Err(StoreError::Forged(object)) => Err(RestoreFailure::Forged(object)),
+            Err(_) => Err(RestoreFailure::UnavailableObject("recovery/head")),
+            Ok(record) => Ok(record),
+        };
         Ok(Self {
             note: None,
             record,
@@ -58,19 +60,33 @@ impl Start {
         })
     }
 
-    pub(crate) fn pending(&self) -> bool {
+    pub(crate) fn failure(&self) -> Option<&RestoreFailure> {
+        self.record.as_ref().err()
+    }
+
+    pub(crate) fn pending(&self) -> Option<&Recovery> {
         self.record
             .as_ref()
-            .is_some_and(|r| Some(r.id) != self.completed)
+            .ok()?
+            .as_ref()
+            .filter(|r| Some(r.id) != self.completed)
+    }
+
+    pub(crate) fn boundary(&self, step: &str) -> BrokerResult<()> {
+        if let Some(record) = self.pending() {
+            let id = data_encoding::HEXLOWER.encode(&record.id.0);
+            crate::mirror::boundary(&format!("{step}.{id}"))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn heads(&self, kind: JournalKind) -> &[JournalHead] {
-        match &self.record {
-            None => &[],
-            Some(r) => match kind {
-                JournalKind::Authority => &r.target.authority,
-                JournalKind::Evidence => &r.target.evidence,
-            },
+        let Some(record) = self.pending() else {
+            return &[];
+        };
+        match kind {
+            JournalKind::Authority => &record.target.authority,
+            JournalKind::Evidence => &record.target.evidence,
         }
     }
 
@@ -86,10 +102,12 @@ impl Start {
         evidence: &impl JournalStore,
         completed: Option<Vec<u8>>,
     ) -> BrokerResult<()> {
-        if evidence.recovery().await? != self.record
-            || completed.as_deref().map(decode::<RecoveryId>).transpose()? != self.completed
+        // Without a readable record we can only mark gaps and serve reads.
+        // Still exclude a competing completion under the primary lock.
+        if completed.as_deref().map(decode::<RecoveryId>).transpose()? != self.completed
+            || matches!(&self.record, Ok(record) if evidence.recovery().await? != *record)
         {
-            return Err(StoreError::Fenced.into());
+            return Err(BrokerError::RecoveryFenced);
         }
         Ok(())
     }
@@ -100,10 +118,10 @@ impl Start {
         evidence: &impl JournalStore,
         space: rtk_types::SpaceId,
         witness: Option<u64>,
-        frontier: Option<u64>,
     ) -> BrokerResult<()> {
         let (mut tx, completed) = primary.begin_gap_mark(space, completion()).await?;
         self.check(evidence, completed).await?;
+        let frontier = self.pending().map(|_| self.frontier(Scope::Space(space)));
         rtk_store::mark_locked_gaps(&mut tx, rtk_types::Timestamp::UNIX_EPOCH, witness, frontier)
             .await?;
         tx.commit().await?;
@@ -116,16 +134,13 @@ impl Start {
         &self,
         primary: &impl JournalApplier,
         evidence: &impl JournalStore,
-        serving: bool,
+        finish: bool,
     ) -> BrokerResult<()> {
         let mut tx = primary
             .begin_apply(JournalKind::Evidence, Scope::Deployment, None)
             .await?;
         self.check(evidence, tx.get(completion()).await?).await?;
-        if serving
-            && let Some(record) = &self.record
-            && self.pending()
-        {
+        if finish && let Some(record) = self.pending() {
             tx.put(completion(), encode(&record.id)?).await?;
             tx.commit().await?;
         }

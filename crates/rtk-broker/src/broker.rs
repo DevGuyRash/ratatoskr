@@ -417,7 +417,6 @@ where
                 self.restored,
                 self.embedded,
                 &recovery,
-                &self.state_dir,
                 self.witnessed.as_ref(),
                 self.clock.now(),
             )
@@ -644,6 +643,11 @@ where
         }
         let begin = async {
             let returned = pending_gaps.filter(|_| report.mode == ServingMode::Serving);
+            // A delayed starter should discover another member's completion
+            // before taking its generation. Check again after journaling marks.
+            recovery
+                .check_start(&shared.journals.primary, &shared.journals.evidence, false)
+                .await?;
             let begun = crate::tenure::begin(&shared, self.restored).await?;
             if let Some(pending_gaps) = returned {
                 if !begun && !pending_gaps.is_empty() {
@@ -671,7 +675,7 @@ where
                     report.mode == ServingMode::Serving,
                 )
                 .await?;
-            if recovery.pending() && report.mode == ServingMode::Serving {
+            if recovery.pending().is_some() && report.mode == ServingMode::Serving {
                 crate::mirror::boundary("completed")?;
             }
             if noted && report.mode == ServingMode::Serving {

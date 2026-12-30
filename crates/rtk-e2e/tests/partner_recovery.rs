@@ -184,6 +184,12 @@ struct Head {
     revision: u64,
 }
 
+fn recovery_record(store: &rtk_testkit::s3::FakeStore) -> rtk_store::Recovery {
+    let objects = store.objects.lock().unwrap();
+    let (body, _) = &objects["/bucket/journals/evidence/recovery/head"];
+    rtk_codec::from_slice(&body[32..]).unwrap()
+}
+
 fn object_head(
     store: &rtk_testkit::s3::FakeStore,
     journal: &str,
@@ -380,7 +386,8 @@ async fn serve_as_cluster(
             )
             .unwrap();
             config.journal.witnessed_heads = Some(pinned);
-            let name = format!("mirror.{step}.{}", config.state.dir.display());
+            let id = data_encoding::HEXLOWER.encode(&recovery_record(store).id.0);
+            let name = format!("mirror.{step}.{id}");
             let held = rtk_env::failpoints::set_sleep(&name, 180_000);
             let launch = tokio::task::spawn_blocking(move || {
                 tokio::runtime::Handle::current()
@@ -465,8 +472,9 @@ async fn serve_as_cluster(
                 match launch.await.unwrap() {
                     Ok(launched) => launched.shutdown().await,
                     Err(error) => assert!(
-                        error.to_string().contains("majority")
-                            || error.to_string().contains("fenced"),
+                        error
+                            .to_string()
+                            .contains("another start began or finished this recovery"),
                         "{error}"
                     ),
                 }
@@ -790,11 +798,7 @@ async fn journey(case: Return) {
         error.to_string().contains("ahead") && error.to_string().contains(&remote.name),
         "{error}"
     );
-    let recovery = || {
-        let objects = store.objects.lock().unwrap();
-        let (body, _) = &objects["/bucket/journals/evidence/recovery/head"];
-        rtk_codec::from_slice::<rtk_store::Recovery>(&body[32..]).unwrap()
-    };
+    let recovery = || recovery_record(&store);
     let pending = directory.join("partner-recovery.rce");
     if case == Return::Pinned {
         let binary =

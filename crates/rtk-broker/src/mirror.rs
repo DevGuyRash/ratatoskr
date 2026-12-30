@@ -1147,7 +1147,6 @@ async fn restore<J: rtk_store::JournalStore>(
     crate::witnessing::persist(note, &encode(heads)?)?;
     if !record.whole {
         boundary("fenced")?;
-        boundary("begun")?;
         // Copy evidence first. Even a genuine earlier note cannot release the
         // broker while an authority removal is still outstanding.
         for kind in [true, false] {

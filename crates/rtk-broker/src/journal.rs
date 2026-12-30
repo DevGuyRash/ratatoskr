@@ -1175,15 +1175,22 @@ where
         restored: bool,
         embedded: bool,
         recovery: &crate::partner_return::Start,
-        directory: &std::path::Path,
         witnessed: Option<&WitnessedHeads>,
         now: Timestamp,
     ) -> BrokerResult<(RestoreReport, Option<Unjournaled>)> {
-        let partner_return = recovery.pending();
+        let partner_return = recovery.pending().is_some();
         let restored = restored || partner_return;
         let registry = self.registry().await?;
-        let mut failures = Vec::new();
+        // Several checkpoints can expose the same fault in one scope.
+        let mut failures = BTreeSet::new();
         let mut healths = Vec::new();
+        if let Some(failure) = recovery.failure() {
+            failures.insert((JournalKind::Evidence, Scope::Deployment, failure.clone()));
+            healths.push((
+                JournalKind::Evidence,
+                JournalHealth::failed(failure.clone()),
+            ));
+        }
         let mut unwitnessed = Vec::new();
         // One verified head shows that the bundle is genuine. It was published as a whole, so
         // a scope it does not name did not exist then.
@@ -1224,7 +1231,7 @@ where
             let anchors_required = restored
                 && (witnessed.is_some() || journal.qualification() != Qualification::LocalOnly);
             if anchors_required && !anchored {
-                failures.push((kind, Scope::Deployment, RestoreFailure::BehindWitness));
+                failures.insert((kind, Scope::Deployment, RestoreFailure::BehindWitness));
                 healths.push((kind, JournalHealth::unavailable()));
             }
             // A scope with a witnessed head is inspected even when neither the journal nor
@@ -1241,7 +1248,7 @@ where
                 Err(error) => {
                     let health = JournalHealth::unreadable(&error);
                     for failure in health.failures() {
-                        failures.push((kind, Scope::Deployment, failure.clone()));
+                        failures.insert((kind, Scope::Deployment, failure.clone()));
                     }
                     healths.push((kind, health));
                     // Keep the registry and witnessed scopes for reporting even
@@ -1258,14 +1265,14 @@ where
                     let health = inspect_journal(journal, scope, 0, Some(anchor)).await;
                     anchors_ok &= health.complete();
                     for failure in health.failures() {
-                        failures.push((kind, scope, failure.clone()));
+                        failures.insert((kind, scope, failure.clone()));
                     }
                     healths.push((kind, health));
                 }
                 let health = match heads.get(&scope) {
                     // Witness evidence that does not verify cannot show completeness.
                     Some(None) => {
-                        failures.push((kind, scope, RestoreFailure::BehindWitness));
+                        failures.insert((kind, scope, RestoreFailure::BehindWitness));
                         healths.push((kind, JournalHealth::unavailable()));
                         if kind == JournalKind::Evidence {
                             evidence.insert(scope, false);
@@ -1281,7 +1288,7 @@ where
                     }
                 };
                 for failure in health.failures() {
-                    failures.push((kind, scope, failure.clone()));
+                    failures.insert((kind, scope, failure.clone()));
                 }
                 if kind == JournalKind::Evidence {
                     if anchors_ok {
@@ -1334,14 +1341,14 @@ where
         );
         if restored {
             if self.authority.qualification() == Qualification::LocalOnly {
-                failures.push((
+                failures.insert((
                     JournalKind::Authority,
                     Scope::Deployment,
                     RestoreFailure::LocalOnly,
                 ));
             }
             if self.evidence.qualification() == Qualification::LocalOnly {
-                failures.push((
+                failures.insert((
                     JournalKind::Evidence,
                     Scope::Deployment,
                     RestoreFailure::LocalOnly,
@@ -1374,9 +1381,7 @@ where
                 spaces.insert(*space);
             }
         }
-        if partner_return {
-            crate::mirror::boundary(&format!("scan.{}", directory.display()))?;
-        }
+        recovery.boundary("scan")?;
         if evidence_incomplete || partner_return {
             // A space keeps its requests only where an independent journal shows its evidence
             // whole, and nothing is wrong with the journal as such.
@@ -1386,13 +1391,8 @@ where
                 && found.all(|(_, scope, _)| *scope != Scope::Deployment)
                 && self.evidence.qualification() != Qualification::LocalOnly;
             spaces.extend(
-                self.mark_gaps(
-                    some_scopes_only.then_some(&evidence),
-                    &boundaries,
-                    recovery,
-                    directory,
-                )
-                .await?,
+                self.mark_gaps(some_scopes_only.then_some(&evidence), &boundaries, recovery)
+                    .await?,
             );
         }
         // Report the outstanding marks, including those replayed from another
@@ -1426,7 +1426,7 @@ where
         Ok((
             RestoreReport {
                 mode,
-                failures,
+                failures: failures.into_iter().collect(),
                 evidence_gaps,
                 unwitnessed,
                 // `crate::kt::recover` decides, once the journals are repaired.
@@ -1491,7 +1491,6 @@ where
         inspected: Option<&std::collections::BTreeMap<Scope, bool>>,
         boundaries: &std::collections::BTreeMap<Scope, u64>,
         recovery: &crate::partner_return::Start,
-        directory: &std::path::Path,
     ) -> BrokerResult<BTreeSet<SpaceId>> {
         let claims = self.primary.claims_since(Timestamp::UNIX_EPOCH).await?;
         let spaces: BTreeSet<_> = claims.into_iter().map(|(space, _)| space).collect();
@@ -1509,18 +1508,16 @@ where
             if complete {
                 continue;
             }
-            crate::mirror::boundary(&format!("enumerated.{}", directory.display()))?;
+            recovery.boundary("enumerated")?;
             // Register before even a primary-only mark, so an interrupted scan
             // can find it again without depending on the claim still existing.
             self.ensure_registered(JournalKind::Evidence, scope).await?;
-            let frontier = recovery.pending().then(|| recovery.frontier(scope));
             recovery
                 .mark(
                     &self.primary,
                     &self.evidence,
                     space,
                     boundaries.get(&scope).copied(),
-                    frontier,
                 )
                 .await?;
         }
