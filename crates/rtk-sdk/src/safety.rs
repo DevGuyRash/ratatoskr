@@ -518,6 +518,16 @@ pub(crate) fn asked_before(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
     }
     Ok(false)
 }
+/// Local initiation only. A missing withdrawal cannot invalidate another member's sequenced step.
+pub(crate) fn require_constraints(ctx: &Ctx<'_>, message: MessageRef) -> Result<()> {
+    if may_be_constrained(ctx, message)? {
+        use rtk_env::log::{Step, note};
+        note!(Refused, Step::Policy, "requester restrictions may be missing", message, outcome = Outcome::PolicyInputStale);
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(())
+}
+
 pub(crate) fn boundary(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<()> {
     if crate::request::load(ctx.tx, space, request)?.is_some()
         || ctx

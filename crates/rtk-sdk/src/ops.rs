@@ -4240,6 +4240,7 @@ pub(crate) fn parent_record(
     parent: RequestId,
 ) -> Result<crate::request::RequestRecord> {
     if let Some(record) = crate::request::load(ctx.tx, space, parent)? {
+        crate::safety::require_constraints(ctx, record.message())?;
         return Ok(record);
     }
     let mut found = None;
@@ -4264,9 +4265,7 @@ pub(crate) fn parent_record(
     let held = found.ok_or(Outcome::DependencyMissing)?;
     crate::sequencer::verify_item(ctx, &held.annotation)?;
     crate::safety::boundary(ctx, held.space, parent)?;
-    if crate::safety::may_be_constrained(ctx, held.message())? {
-        return Err(Outcome::PolicyInputStale.into());
-    }
+    crate::safety::require_constraints(ctx, held.message())?;
     Ok(held)
 }
 

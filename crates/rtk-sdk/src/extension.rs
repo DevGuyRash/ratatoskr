@@ -47,7 +47,11 @@ fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Verif
     if held.history_only || held.result.is_some() || ctx.now >= held.deadline {
         return Err(Outcome::PolicyDenied.into());
     }
-    crate::dispatch::require_asked_since(ctx, &held)?;
+    // An invocation and each separate grant authorize new work, even if another attempt is unsettled.
+    if crate::safety::asked_before(ctx, held.message())? {
+        return Err(Outcome::EpochStale.into());
+    }
+    crate::safety::require_constraints(ctx, held.message())?;
     let message = held.message();
     let record = crate::space::load(ctx.tx, space)?;
     if crate::dispatch::automation_paused(ctx, &record)?

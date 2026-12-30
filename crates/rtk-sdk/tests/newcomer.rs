@@ -5882,6 +5882,21 @@ async fn that_members_hold_one_state_does_not_show_what_one_took_back() {
     deliver_altered(t, agent, &[w.missing], withhold).await;
     assert_eq!(w.starts(w.forbidden).await, Err(Outcome::NotVisible));
 
+    let step = rtk_delivery::CoordinationCommand::BeginStep {
+        workflow: rtk_types::RequestId::from_bytes([66; 16]),
+        request: w.request,
+        generation: Generation(1),
+        resume: false,
+    };
+    let ep = &agent.endpoint;
+    for result in [
+        ep.begin_handling(t.space, w.request).await,
+        ep.coordinate(t.space, step).await.map(drop),
+        submits(t, agent, Some(w.request)).await.map(drop),
+        ep.verified_request(t.space, w.request).await.map(drop),
+    ] {
+        assert_eq!(result.unwrap_err().outcome(), Outcome::PolicyInputStale);
+    }
     let carol = w.members_agree(10_844).await;
     deliver_altered(t, agent, &[], withhold).await;
     common::confirm_growth(agent, t.space).await;

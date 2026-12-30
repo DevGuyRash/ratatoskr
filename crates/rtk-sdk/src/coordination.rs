@@ -464,6 +464,7 @@ impl Endpoint {
                 } else if !wait_gate(ctx, held.message())? {
                     Err(Outcome::DependencyMissing)
                 } else {
+                    crate::safety::require_constraints(ctx, held.message())?;
                     crate::dispatch::revalidated(ctx, &record, held.message())?
                 };
                 work.map_err(SdkError::Outcome)?;
