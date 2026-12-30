@@ -566,6 +566,25 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     std::fs::write(&invitation, server.invitation(&[])).unwrap();
     let with = format!("@{}", invitation.display());
     let carol = ada.done(&["--agent", "carol", "up", "--ticket", &with]);
+    let nested = ada.disk.path().join("work/carol/src");
+    std::fs::create_dir_all(&nested).unwrap();
+    let output = ada
+        .command(rtk())
+        .current_dir(nested)
+        .args(["--json", "--state-dir"])
+        .arg(&ada.state)
+        .arg("inbox")
+        .output()
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(refused["reply"]["outcome"], "policy-denied", "{refused}");
+    assert!(
+        refused["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("another agent"),
+        "{refused}"
+    );
     let carol = carol["principal"].as_str().unwrap();
     // The operator gives names in the organization's domain (§13.9). Bob starts a conversation with
     // one, and nobody finds a name that was never given or was given up.

@@ -132,8 +132,13 @@ impl User {
     }
     /// `rtk` with this user's state directory and no credential.
     fn rtk(&self, arguments: &[&str]) -> Value {
-        let output = self
-            .command(&self.rtk)
+        let mut command = self.command(&self.rtk);
+        if let ["--agent", name, ..] = arguments {
+            let workspace = self.home.path().join("work").join(name);
+            std::fs::create_dir_all(&workspace).unwrap();
+            command.current_dir(workspace);
+        }
+        let output = command
             .args(["--json", "--timeout-seconds", "60", "--state-dir"])
             .arg(self.state())
             .args(arguments)

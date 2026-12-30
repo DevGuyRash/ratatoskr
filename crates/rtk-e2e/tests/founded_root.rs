@@ -111,11 +111,13 @@ async fn attach_own(daemon: &Daemon) {
 /// The operator's own agent `name`, added where it is new, while no daemon runs in `state`: the
 /// command starts one for itself, so each call is another start of the daemon.
 fn agent(state: &str, name: &str) -> String {
+    let workspace = std::path::Path::new(state).join("work").join(name);
+    std::fs::create_dir_all(&workspace).unwrap();
     let output = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
         .env_clear()
         .envs(rtkd_core::process::child_environment())
         .env("RTKD_BIN", rtk_testkit::bin_path("rtkd", "rtkd"))
-        .current_dir(state)
+        .current_dir(workspace)
         .args(["--json", "--timeout-seconds", "300", "--state-dir", state])
         .args(["--agent", name, "up"])
         .output()
