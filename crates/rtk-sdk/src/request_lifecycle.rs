@@ -89,17 +89,7 @@ pub(crate) fn ensure(
     if let Some(lifecycle) = tx.get(LIFECYCLE, &key)? {
         return Ok(lifecycle);
     }
-    let at = held.annotation.statement.delivered_at;
-    let mut lifecycle = RequestLifecycle::submit(
-        held.request_id(),
-        Generation(1),
-        at,
-        held.deadline
-            .max(at.saturating_add(rtk_types::DurationMs::from_millis(1))),
-    )?;
-    if held.deadline <= at {
-        lifecycle.record_outcome(Outcome::TimedOut)?;
-    }
+    let mut lifecycle = submitted(held)?;
     if let Some((status, result)) = &held.result {
         let closed_at = crate::receive::message(tx, result.space, result.seq)?
             .filter(|message| message.reference() == *result)
@@ -131,18 +121,29 @@ pub(crate) fn store(ctx: &Ctx<'_>, space: SpaceId, lifecycle: &RequestLifecycle)
         lifecycle,
     )
 }
-pub(crate) fn submit(
-    tx: &crate::store::Tx<'_>,
-    held: &crate::request::RequestRecord,
-) -> Result<()> {
+// A request can first reach the sequencer after its deadline (§5.1).
+// The machine needs a positive interval, but the requester must see the
+// timeout immediately, even at the exact sequencing timestamp.
+fn submitted(held: &crate::request::RequestRecord) -> Result<RequestLifecycle> {
     let at = held.annotation.statement.delivered_at;
-    let lifecycle = RequestLifecycle::submit(
+    let mut lifecycle = RequestLifecycle::submit(
         held.request_id(),
         Generation(1),
         at,
         held.deadline
             .max(at.saturating_add(rtk_types::DurationMs::from_millis(1))),
     )?;
+    if held.deadline <= at {
+        lifecycle.record_outcome(Outcome::TimedOut)?;
+    }
+    Ok(lifecycle)
+}
+
+pub(crate) fn submit(
+    tx: &crate::store::Tx<'_>,
+    held: &crate::request::RequestRecord,
+) -> Result<()> {
+    let lifecycle = submitted(held)?;
     tx.put(
         LIFECYCLE,
         &crate::request::key(held.space, held.request_id()),

@@ -225,17 +225,12 @@ async fn a_bundle_older_than_the_importers_marks_is_stale_and_its_content_histor
     assert!(bob.endpoint.next_dispatch().await.unwrap().is_none());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable() {
-    let _serial = FAILPOINTS.lock().await;
-    let pki = common::system_pki();
-    let alice = Member::enroll(&pki, 75, PrincipalKind::Human).await;
-    let bob = Member::enroll(&pki, 76, PrincipalKind::Human).await;
-    let broker = pki.sqlite_broker();
-    let (space, _) = offline_history_at(&pki, &broker, &alice, &bob, 0).await;
-    // While Bob is offline Alice sends a typed E2 request; it reaches him only in a bundle.
-    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
-    a.connected(WAIT).await.unwrap();
+async fn charge(
+    alice: &Member,
+    bob: &Member,
+    space: SpaceId,
+    duration: DurationMs,
+) -> (rtk_sdk::OutboxId, rtk_types::RequestId) {
     let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
     let capability = alice
         .endpoint
@@ -247,7 +242,7 @@ async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable(
         )
         .await
         .unwrap();
-    let (sent, request) = alice
+    alice
         .endpoint
         .request(RequestSpec {
             space,
@@ -255,17 +250,105 @@ async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable(
             op: CHARGE_E2.into(),
             args: rtk_codec::to_vec(&3u32).unwrap(),
             capability,
-            deadline: alice
-                .endpoint
-                .now()
-                .saturating_add(DurationMs::from_hours(1)),
+            deadline: alice.endpoint.now().saturating_add(duration),
             parent: None,
             audience: Audience::ThreadSubscribers,
             wake: WakeLevel::Normal,
             wake_targets: BTreeSet::from([bob.principal]),
         })
         .await
+        .unwrap()
+}
+
+/// §5.1 T-BUN-13. Carry a queued request to the broker at its deadline,
+/// then carry the sequenced copy to the disconnected recipient.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_requester_sees_timeout_even_at_the_instant_an_overdue_file_is_sequenced() {
+    use rtk_env::{Clock, ManualClock, SystemClock};
+    let _serial = FAILPOINTS.lock().await;
+    let clock = ManualClock::new(SystemClock.now());
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 81, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 82, PrincipalKind::Human).await;
+    let (space, _) = offline_history_at(&pki, &broker, &alice, &bob, 0).await;
+    let before = alice.endpoint.space_info(space).await.unwrap().cursor;
+    let duration = DurationMs::from_mins(1);
+    let (id, request) = charge(&alice, &bob, space, duration).await;
+    let file = alice
+        .endpoint
+        .export_bundle(space, before, rtk_proto::MAX_BUNDLE_LEN, 100)
+        .await
+        .unwrap()
+        .remove(0);
+    let bundle = UnverifiedBundle::decode(&file)
+        .unwrap()
+        .verify(&alice.endpoint.device_key())
         .unwrap();
+    let send = bundle
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            BundleItem::SignedOutbound(send) => Some(send.statement.clone()),
+            _ => None,
+        })
+        .unwrap();
+    clock.advance(duration);
+    let accepted: rtk_proto::SendAccepted = broker
+        .sequence_raw(alice.device, send)
+        .await
+        .open()
+        .unwrap();
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    assert_eq!(
+        a.wait_accepted(id, WAIT).await.unwrap(),
+        accepted.annotation.statement.seq
+    );
+    let snapshot = alice
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.outcome, Some(Outcome::TimedOut));
+    assert!(!snapshot.accepted);
+    let file = alice
+        .endpoint
+        .export_bundle(space, before, rtk_proto::MAX_BUNDLE_LEN, 100)
+        .await
+        .unwrap()
+        .remove(0);
+    let report = bob.endpoint.import_bundle(file).await.unwrap();
+    assert!(
+        report
+            .items
+            .iter()
+            .any(|item| item.outcome == Some(Outcome::TimedOut)),
+        "{report:?}"
+    );
+    assert!(
+        bob.endpoint
+            .inbox_entry(snapshot.message)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 75, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 76, PrincipalKind::Human).await;
+    let broker = pki.sqlite_broker();
+    let (space, _) = offline_history_at(&pki, &broker, &alice, &bob, 0).await;
+    // While Bob is offline Alice sends a typed E2 request; it reaches him only in a bundle.
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let (sent, request) = charge(&alice, &bob, space, DurationMs::from_hours(1)).await;
     a.wait_accepted(sent, WAIT).await.unwrap();
     let message = alice.endpoint.sent_ref(sent).await.unwrap();
     a.close().await;

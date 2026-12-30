@@ -638,3 +638,5 @@ If the inbox or a message shows `offline-stale`, this device is missing authorit
 If import reports `epoch-stale`, reconnect the original sending device. Its outbox can encrypt the message again after learning the winning membership change. Carrying the old file again cannot update it. Check the membership before repeating a refused admission.
 
 For conditional register writes, the sequencer’s order decides which write wins. A courier can successfully deliver both files. On reconnect, the losing writer sees `cas-conflict` and should read the current value before deciding whether to write again.
+
+A file does not extend a request’s deadline. `timed-out (state unknown)` means the requester lacks a definite result. Check what happened before repeating work that could have an external effect.
