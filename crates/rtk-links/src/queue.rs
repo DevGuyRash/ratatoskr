@@ -622,7 +622,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
             }
             return Ok(DepositResult::Redeemed {
                 redemption: redeemed.redemption,
-                receipt: redeemed.receipt,
+                receipt: Box::new(redeemed.receipt),
             });
         }
         let now = self.clock.now();
@@ -683,7 +683,7 @@ impl<P: JournalApplier, J: JournalStore> LinkStore<'_, P, J> {
         tx.commit().await?;
         Ok(DepositResult::Redeemed {
             redemption,
-            receipt,
+            receipt: Box::new(receipt),
         })
     }
 

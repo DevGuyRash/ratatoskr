@@ -323,7 +323,7 @@ both_backends!(
             );
             let redeemed = |landed| Standing::Redeemed {
                 redemption: 1,
-                receipt: receipt.clone(),
+                receipt: (*receipt).clone(),
                 landed,
             };
             assert_eq!(

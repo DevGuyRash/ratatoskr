@@ -134,7 +134,7 @@ pub enum DepositResult {
     /// the message.
     Redeemed {
         redemption: u32,
-        receipt: SignedReceipt,
+        receipt: Box<SignedReceipt>,
     },
     /// Nothing was redeemed, and nothing will be: the link ended or is used up, or the deposit
     /// no longer waits.
