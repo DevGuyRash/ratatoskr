@@ -12,6 +12,7 @@ use crate::error::mapped;
 use crate::identity::TypedBy;
 use crate::ingest::{AttachmentSource, VerifiedEvent};
 use crate::registration::Registration;
+use crate::routing::{CHOOSE, Route};
 use crate::{Error, Result};
 use rtk_sdk::BlobTransport;
 use rtk_types::Outcome;
@@ -112,7 +113,10 @@ impl<T> Bridge<T> {
         inbound: Inbound,
         files: &F,
         blobs: &B,
-    ) -> Result<bool> {
+    ) -> Result<bool>
+    where
+        T: crate::outbound::PlatformTransport,
+    {
         self.sync(registration).await?;
         if !self.ready(registration.config().id).await? {
             return Err(Outcome::CapabilityAbsent.into());
@@ -124,30 +128,6 @@ impl<T> Bridge<T> {
                 .await;
         }
         self.ingest_ready(registration, inbound, files, blobs).await
-    }
-
-    /// The attachment an event belongs to. One connection carries everything said to the bridge's
-    /// account, so what a user says in private belongs to the pair the bridge keeps with that
-    /// user, and not to the attachment whose turn it is to read.
-    async fn addressee(
-        &self,
-        registration: &Registration,
-        event: &VerifiedEvent,
-    ) -> Result<Option<Registration>> {
-        let message = event.message()?;
-        if message.addressed_to(registration.config()) {
-            return Ok(None);
-        }
-        for id in self.attachments().await? {
-            let other = self.registration(id).await?;
-            if message.addressed_to(other.config())
-                && other.is_live(self.clock.now()).await
-                && self.ready(id).await?
-            {
-                return Ok(Some(other));
-            }
-        }
-        Ok(None)
     }
 
     /// What was said before `registration` was adopted was not said to the space it is for: the
@@ -176,7 +156,56 @@ impl<T> Bridge<T> {
         inbound: Inbound,
         files: &F,
         blobs: &B,
-    ) -> Result<bool> {
+    ) -> Result<bool>
+    where
+        T: crate::outbound::PlatformTransport,
+    {
+        let chosen;
+        let registration = match &inbound {
+            #[cfg(feature = "email")]
+            Inbound::Mail(_) => registration,
+            Inbound::Event(event) => {
+                let message = event.message()?;
+                if message
+                    .operation
+                    .as_ref()
+                    .is_some_and(|op| op.name == crate::start::START)
+                {
+                    self.since_adoption(registration, event).await?;
+                    return self.accept_start(registration, event, message).await;
+                }
+                let route = self.route(event, &message, None).await?;
+                let id = match route {
+                    Route::Deliver(id) | Route::Prompt(id) => id,
+                };
+                let destination = if id == registration.config().id {
+                    registration
+                } else {
+                    chosen = self.registration(id).await?;
+                    self.sync(&chosen).await?;
+                    if !self.ready(id).await? {
+                        return Err(Outcome::CapabilityAbsent.into());
+                    }
+                    &chosen
+                };
+                self.since_adoption(destination, event).await?;
+                if matches!(route, Route::Prompt(_)) {
+                    let about = crate::dialogue::statement_about(
+                        destination.config().space,
+                        &("choose", &message.account, event.event_id()),
+                    )?;
+                    self.deliver_direct(
+                        destination,
+                        about,
+                        &message.account.user,
+                        Some(CHOOSE.into()),
+                    )
+                    .await?;
+                    return Err(Outcome::TargetMismatch.into());
+                }
+                destination
+            }
+        };
         let config = registration.config();
         let now = self.clock.now();
         let ingest = self.ingest(config.id);
@@ -188,26 +217,6 @@ impl<T> Bridge<T> {
         };
         let (outbox, replay, typed) = match inbound {
             Inbound::Event(event) => {
-                // A request to start talking is addressed to the bridge itself. It enters no
-                // space as a message: the bridge answers it, and nothing a platform user typed
-                // is run as anyone's operation.
-                if let Ok(message) = event.message()
-                    && let Some(operation) = &message.operation
-                    && operation.name == crate::start::START
-                {
-                    self.since_adoption(registration, &event).await?;
-                    return self.accept_start(registration, &event, message).await;
-                }
-                if let Some(other) = self.addressee(registration, &event).await? {
-                    return Box::pin(self.ingest_event(
-                        &other,
-                        Inbound::Event(event),
-                        files,
-                        blobs,
-                    ))
-                    .await;
-                }
-                self.since_adoption(registration, &event).await?;
                 let id = event.event_id().to_owned();
                 let typed = event.message().ok().and_then(|message| {
                     Some((
@@ -217,6 +226,7 @@ impl<T> Bridge<T> {
                     ))
                 });
                 let replay = known(id).await?.is_some();
+                let post = event.post().to_owned();
                 let outbox = ingest
                     .accept_with_attachments(
                         &self.endpoint,
@@ -227,6 +237,9 @@ impl<T> Bridge<T> {
                         files,
                         blobs,
                     )
+                    .await?;
+                self.store
+                    .put(crate::routing::post_key(config.id, &post)?, true)
                     .await?;
                 (outbox, replay, typed)
             }
@@ -538,7 +551,10 @@ impl<T> Bridge<T> {
         source: &S,
         files: &F,
         blobs: &B,
-    ) -> Result<InboundReport> {
+    ) -> Result<InboundReport>
+    where
+        T: crate::outbound::PlatformTransport,
+    {
         let mut report = InboundReport::default();
         self.sync(registration).await?;
         drop(registration.admit_ingest(self.clock.now()).await?);

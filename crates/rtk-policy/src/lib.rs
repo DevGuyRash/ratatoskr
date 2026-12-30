@@ -45,9 +45,9 @@ pub use consent::{
     agent_opt_in_bounded, combine_executor_results, default_consent, evaluate_consent,
     evaluate_derivative_export, evaluate_derivative_export_kind, evaluate_private_consent,
     evaluate_published_consent, evaluate_within_space_derivative, loosenings, merge_narrowings,
-    org_role, reference_agent_manifest, renew_allow_rule, restrictions_of, revert_consent_to_floor,
-    rule_live as consent_rule_live, ruled_consent, validate_agent_bridge_opt_in,
-    validate_narrowing, withdraws,
+    org_reissue, org_role, reference_agent_manifest, renew_allow_rule, restrictions_of,
+    revert_consent_to_floor, rule_live as consent_rule_live, ruled_consent,
+    validate_agent_bridge_opt_in, validate_narrowing, withdraws,
 };
 pub use enforcement::{
     Assurance, EnforcementMapRow, EnforcementReport, EnforcementStatus, SENDER_PRIVACY_STATEMENT,

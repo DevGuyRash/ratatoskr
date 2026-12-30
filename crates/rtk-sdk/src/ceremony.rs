@@ -41,11 +41,7 @@ pub enum TypedDecision {
     /// CER-6b for newly declared plaintext recipients, bound to the sequenced change.
     EgressExpansion {
         space: SpaceId,
-        sequence: rtk_types::Seq,
-        destinations: std::collections::BTreeMap<
-            rtk_labels::inventory::DestinationId,
-            rtk_labels::inventory::Destination,
-        >,
+        changes: Vec<crate::EgressGrowth>,
     },
     /// An outgoing invitation is a proposal; it carries no Welcome or group key.
     OutgoingInvitation {
@@ -265,6 +261,9 @@ pub struct GrowthDecision {
 /// Joining a space whose invitation waits in the airlock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirlockDecision {
+    /// Archive mode bound to the signed invitation, distinct from member re-sharing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
     /// A partner is already present according to the signed invitation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_with_partner: bool,
@@ -430,18 +429,20 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         TypedDecision::CallRecording(value) => {
             text.push_str(&format!("Record the call announced at sequence {} in space {}. Recorder: {}. Plaintext destination: {} (this endpoint's disk). Every participant is notified before recording starts. Call media is unproven in this build.\n", value.announcement.seq.0, value.announcement.space, value.recorder, value.destination.name));
         }
-        TypedDecision::EgressExpansion {
-            space,
-            sequence,
-            destinations,
-        } => {
-            text.push_str(&format!("Resume sending to space {space} after its new destinations were declared at sequence {}:\n", sequence.0));
-            for destination in destinations.values() {
-                text.push_str(&format!(
-                    "+ {} ({:?})\n",
-                    destination.display_name(),
-                    destination.placement
-                ));
+        TypedDecision::EgressExpansion { space, changes } => {
+            text.push_str(&format!(
+                "Resume sending to space {space} after these changes:\n"
+            ));
+            for change in changes {
+                text.push_str(&change.describe());
+                if change.added.values().any(|d| {
+                    matches!(
+                        d.kind,
+                        rtk_labels::inventory::DestinationKind::Bridge { .. }
+                    )
+                }) {
+                    text.push_str("To opt in separately, use rtk consent bridge-opt-in. This confirmation does not opt you in.\n");
+                }
             }
             text.push_str("Declarations are statements by members, not verified facts.\n");
         }
@@ -449,6 +450,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
             let i = &invitation.statement;
             text.push_str(&format!("Principal {} proposes that principal {} join space {}. No Welcome or group key is created until the recipient's endpoint signs join consent. Policy generation: {}. Membership kind: {:?}.\n", i.inviter, i.invitee, i.space, i.policy.generation.0, i.policy.kind));
             text.push_str(&transparent_notice(&i.policy));
+            if let Some(warning) = crate::archive_warning(&i.group.history) {
+                text.push_str(warning);
+                text.push('\n');
+            }
         }
         TypedDecision::SpaceFork {
             sources,
@@ -458,6 +463,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
         } => {
             text.push_str("Create a separately keyed derived space from the following immutable sources. Scoped project and declassify authority, authors' derivative consent, and an approval of the complete destination and selection are required before any content is copied.\n");
             text.push_str(&render_sources(sources));
+            if let Some(warning) = crate::archive_warning(&group.history) {
+                text.push_str(warning);
+                text.push('\n');
+            }
             text.push_str(&format!("Destination space: {destination}; name: {}. Confidentiality: {:?}; discoverability: {:?}; cryptographic profile: {:?}; history: {:?}. Retention floor: {}; ceiling: {:?}. Execution authority is not migrated.\n", policy.name, policy.policy.confidentiality, policy.policy.discoverability, group.profile, group.history, policy.retention_floor.as_millis(), policy.retention_ceiling));
             text.push_str(&transparent_notice(policy));
         }
@@ -591,7 +600,12 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                 ));
             } else {
                 text.push_str(&format!("Who asks: {}.\n", airlock.inviter));
-                text.push_str(&if airlock.direct {
+                text.push_str(&if let crate::SpaceKind::Direct { peer } = &airlock.policy.kind
+                    && airlock.inviter.principal == proposal.principal
+                {
+                    let peer = if *peer == proposal.principal { airlock.policy.creator } else { *peer };
+                    format!("Another device of yours asks this device to join your direct space {} with {peer}.\n", airlock.space)
+                } else if airlock.direct {
                     format!(
                         "They ask to open a direct space {} with you, locked to you and them.\n",
                         airlock.space
@@ -609,6 +623,10 @@ fn render_decision(proposal: &Proposal, decision: &TypedDecision) -> Result<Stri
                     "Messages sent before you join may be shown to you, and later members may be shown yours."
                 }
             ));
+            if airlock.archived {
+                text.push_str(crate::space_archive::WARNING);
+                text.push('\n');
+            }
             if airlock.policy.kind == crate::SpaceKind::Group {
                 text.push_str(&crate::space::controller_label(&airlock.policy));
                 text.push('\n');

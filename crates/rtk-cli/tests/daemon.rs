@@ -37,6 +37,12 @@ async fn owned_daemon_lease_bootstraps_and_calls_up() {
         panic!("local up failed")
     };
     assert!(result.embedded_broker);
+    let classes = serde_json::to_value(&result.classes).unwrap();
+    assert!(
+        classes["x2_unavailable"]
+            .as_str()
+            .is_some_and(|reason| !reason.is_empty())
+    );
     #[cfg(windows)]
     {
         assert_eq!(result.classes.custodian, rtk_types::CustodianClass::Sc3);

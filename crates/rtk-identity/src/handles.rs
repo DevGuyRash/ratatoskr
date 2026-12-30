@@ -455,6 +455,14 @@ pub struct IdentityAttestation {
 }
 
 impl IdentityAttestation {
+    /// The external direction's signed WebAuthn flags, if this was a passkey.
+    pub fn passkey_kind(&self) -> Option<rtk_proto::PasskeyKind> {
+        let AttestationSignature::WebAuthn(assertion) = &self.external_signature else {
+            return None;
+        };
+        rtk_proto::PasskeyKind::from_assertion(assertion)
+    }
+
     /// The bound principal.
     pub fn principal(&self) -> PrincipalId {
         self.principal
@@ -652,7 +660,9 @@ fn verify_attestation_signature(
     match (signature, key) {
         (
             AttestationSignature::Ed25519(signature),
-            KeyMaterial::Ed25519(key) | KeyMaterial::ExternalEd25519(key),
+            KeyMaterial::Ed25519(key)
+            | KeyMaterial::ExternalEd25519(key)
+            | KeyMaterial::CloudKms { key, .. },
         ) => key
             .verify(IDENTITY_ATTESTATION, body, signature)
             .map_err(|_| IdentityError::SignatureInvalid),
@@ -789,6 +799,8 @@ fn validate_role_binding(
         return Err(IdentityError::PolicyDenied);
     };
     if matches!(binding.key, KeyMaterial::Ed25519(_))
+        || (binding.role == BindingRole::IdentityAttestation
+            && !matches!(binding.key, KeyMaterial::Ssh(_) | KeyMaterial::OpenPgp { .. }))
         // Mail is encrypted only to an OpenPGP key (§4.11, §17.6), and signed only by an
         // OpenPGP or S/MIME one, which signs nothing but mail.
         || (binding.role == BindingRole::MailEncryption
@@ -1312,7 +1324,8 @@ impl ExternalRoleBinding {
         external_key_expiry: Option<Timestamp>,
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<Self, IdentityError> {
-        if attestation.key != KeyMaterial::ExternalEd25519(*external_key) {
+        if !matches!(&attestation.key, KeyMaterial::ExternalEd25519(key) | KeyMaterial::CloudKms { key, .. } if key == external_key)
+        {
             return Err(IdentityError::PolicyDenied);
         }
         let at = authorized.unwrap_or(now.into());

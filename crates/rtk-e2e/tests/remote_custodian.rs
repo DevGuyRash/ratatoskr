@@ -58,7 +58,12 @@ fn documented_key() -> Value {
     serde_json::from_str(example).unwrap()
 }
 /// The laptop's own `rtk secret use` of the signing key `handle`.
-async fn signs(laptop: &Daemon, space: rtk_types::SpaceId, handle: SecretHandleId) -> Value {
+async fn signs(
+    laptop: &Daemon,
+    space: rtk_types::SpaceId,
+    handle: SecretHandleId,
+    via_api: bool,
+) -> Value {
     let mut request = [0; 16];
     rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request);
     let deadline = rtk_env::Clock::now(&rtk_env::SystemClock)
@@ -73,9 +78,15 @@ async fn signs(laptop: &Daemon, space: rtk_types::SpaceId, handle: SecretHandleI
             "scope": "read", "lifetime_s": 60,
         }},
         "deadline": deadline,
-    })
-    .to_string();
-    rtk(laptop, &["secret", "use", "--args", &ask]).await
+    });
+    if via_api {
+        let reply = laptop
+            .call::<ops::SecretUse>(&serde_json::from_value(ask).unwrap())
+            .await;
+        serde_json::to_value(reply.reply).unwrap()
+    } else {
+        rtk(laptop, &["secret", "use", "--args", &ask.to_string()]).await
+    }
 }
 
 /// A custodian the laptop's own machine runs works, and is no separation: SC-3, with the reason.
@@ -83,6 +94,23 @@ async fn signs(laptop: &Daemon, space: rtk_types::SpaceId, handle: SecretHandleI
 /// takes the key and signs. What the desk takes back ends there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_person_keeps_a_signing_key_on_another_machine() {
+    journey("machine").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_pkcs11() {
+    journey("pkcs11").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_secret_service() {
+    journey("secret-service").await;
+}
+
+async fn journey(driver: &str) {
+    // Each guest reserves 4 GiB. Keep only one alive at a time.
+    static GUEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guest = GUEST.lock().await;
     if let Some(reason) = guest::unavailable() {
         assert!(
             std::env::var_os("RTK_ALLOW_SKIP_GUEST").is_some_and(|value| value == "1"),
@@ -113,7 +141,9 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
     drop(serving);
 
     // ---- On another machine ----
-    let machine = tokio::task::block_in_place(|| remote::Machine::start(&rtkd, BEHIND));
+    let machine = tokio::task::block_in_place(|| remote::Machine::start(&rtkd, BEHIND, driver));
+    assert_eq!(machine.status["key_source"], driver);
+    assert_eq!(machine.status["basis"], "declared");
     assert_eq!(machine.status["states"], "SC-3", "{}", machine.status);
     let state = rtk_testkit::private_tempdir().unwrap();
     provision(&desk, state.path());
@@ -158,8 +188,8 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
     );
     let space = desk.up.solo.space;
     let verifying = key.verifying_key();
-    let signed = async || {
-        let used = signs(&laptop, space, handle).await;
+    let signed = async |via_api| {
+        let used = signs(&laptop, space, handle, via_api).await;
         assert_eq!(used["status"], "completed", "{used}");
         let token = used["result"]["output"]["token"].as_str().unwrap();
         let (signed, signature) = token.rsplit_once('.').unwrap();
@@ -173,19 +203,19 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
             )
             .expect("the key on the other machine signed it");
     };
-    signed().await;
+    signed(false).await;
 
     // ---- The clocks of two machines never agree, and only one far off stops a use ----
     let set_clock = |ahead| tokio::task::block_in_place(|| machine.set_clock(ahead));
     set_clock(400);
-    signed().await;
+    signed(true).await;
     set_clock(-120_000);
-    let refused = signs(&laptop, space, handle).await;
+    let refused = signs(&laptop, space, handle, false).await;
     assert_eq!(refused["outcome"], "policy-input-stale", "{refused}");
     let reason = refused["reason"].as_str().unwrap_or_default();
     assert!(reason.contains("clocks of this machine"), "{refused}");
     set_clock(400);
-    signed().await;
+    signed(true).await;
 
     // ---- Nothing the laptop keeps holds it ----
     let scanner = CanaryScanner::new([Canary::new(seed.to_vec()).unwrap()]).unwrap();
@@ -196,7 +226,7 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
     let revoked = rtk(&desk.daemon, &["secret", "revoke", "--args", &get]).await;
     assert_eq!(revoked["status"], "completed", "{revoked}");
     eventually("the end of the key on the laptop", async || {
-        let reply = signs(&laptop, space, handle).await;
+        let reply = signs(&laptop, space, handle, false).await;
         if reply["outcome"] == "secret-use-denied" {
             Ok(())
         } else {
@@ -204,13 +234,22 @@ async fn a_person_keeps_a_signing_key_on_another_machine() {
         }
     })
     .await;
+    if driver == "machine" {
+        let rotated = rtk(&laptop, &["custodian", "rotate"]).await;
+        assert_eq!(rotated["status"], "completed", "{rotated}");
+        let key = &rotated["result"]["key"];
+        assert_ne!(key, &machine.status["custodian_key"]);
+        tokio::task::block_in_place(|| machine.restart_after_rotation(key));
+    }
     drop(laptop.process.take());
     let found = scanner.scan_dir(laptop.state.path()).unwrap();
     assert!(found.is_empty(), "in the laptop's files: {found:?}");
     drop(laptop);
     desk.stop().await;
     tokio::task::block_in_place(|| machine.stop());
-    remote::write_proof(&rtkd);
+    if driver == "machine" {
+        remote::write_proof(&rtkd);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -330,6 +330,7 @@ async fn equal_platform_names_keep_their_organizations_at_confirmation() {
             .await
             .unwrap();
         let decision = rtk_sdk::TypedDecision::AirlockAsk(Box::new(rtk_sdk::AirlockDecision {
+            archived: invitation.statement.group.history.weaker_forward_secrecy(),
             space,
             // The rendering must also cover a foreign inviter at the
             // recipient's own sequencer (no foreign broker ID).

@@ -31,6 +31,8 @@ pub(super) async fn dispatch(
                             direct: item.direct,
                             name: item.name,
                             label: item.label,
+                            archive_warning: rtk_sdk::archive_warning(&item.history)
+                                .map(str::to_owned),
                             history: super::space::history_choice(&item.history),
                             without_separation: item.without_separation,
                             confidentiality: item.confidentiality,

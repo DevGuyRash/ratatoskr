@@ -1012,6 +1012,7 @@ fn keeper(executable: &Path) -> std::process::Command {
         .arg("agent-keeper")
         .env_clear()
         .envs(crate::process::child_environment())
+        .envs(rtk_env::log::child_env())
         .stderr(std::process::Stdio::inherit());
     keeper
 }

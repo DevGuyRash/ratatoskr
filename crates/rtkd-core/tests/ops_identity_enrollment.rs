@@ -44,6 +44,7 @@ macro_rules! on_daemon_stack {
 }
 
 on_daemon_stack! {
+    a_laptop_loses_its_admitting_computer_before_joining_notes
     order_review_adoption_after_a_code_change_and_a_recovery
     an_agent_enrolled_by_ticket_is_published_in_kt_and_its_ticket_redeems_once
     a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_code_once
@@ -464,7 +465,7 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
     );
     let confirmed = confirmation(&d, d_runtime.endpoint(), &d_key, ceremony).await;
     let passkey = Passkey::new();
-    let authentication = passkey.authenticate(&shown.proposal, ORIGIN, PRESENT | VERIFIED);
+    let authentication = passkey.authenticate(&shown.proposal, ORIGIN, PRESENT | VERIFIED | 0x18);
     let presentation = api::completed(
         d.call::<ops::Enroll>(&present(
             &grant.ticket,
@@ -566,6 +567,18 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
             .recovery_key,
         Some(recovery_key)
     );
+
+    let listing = d_runtime
+        .sequencer()
+        .await
+        .unwrap()
+        .list_principal(rtk_sdk::CardEdit {
+            name: Some("enrolled".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(listing.card.unwrap().description.contains("synced passkey"));
 
     // The enrollment's own confirmation releases the recovery code, once, to the client it
     // names. Nobody has declared yet that this device is apart from every agent, so the
@@ -1683,6 +1696,21 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
         .await,
         Outcome::DurablyQueued,
     );
+    // Do not hand over an approval that the broker would refuse. This daemon cannot sign
+    // its organization's log. Retry the same request, without another ceremony.
+    let waiting = d.call::<ops::Enroll>(&approve).await;
+    assert!(
+        matches!(
+            &waiting.reply,
+            Reply::Reported {
+                outcome: Outcome::VerificationStale,
+                ..
+            }
+        ),
+        "{waiting:?}"
+    );
+    assert!(refusal(waiting).contains("authority"));
+    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
     let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
         .approval
         .unwrap()
@@ -1690,11 +1718,23 @@ async fn a_device_holding_no_org_key_enrolls_and_its_changes_reach_kt_through_th
         .unwrap()
         .certificate
         .statement;
-    assert!(!kt_devices(&f, principal).await.contains(&linked));
-
-    // The org's identity authority reads the principal's journal and publishes the change.
-    rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
     assert!(kt_devices(&f, principal).await.contains(&linked));
+    // The approval was never carried over, and the person starts both commands again.
+    let invitation = api::completed(d.call::<ops::Enroll>(&enroll(EnrollLink::Invite)).await)
+        .invitation
+        .unwrap();
+    let offer = api::completed(
+        e.call::<ops::Enroll>(&enroll(EnrollLink::Offer {
+            invitation: invitation.clone(),
+        }))
+        .await,
+    )
+    .offer
+    .unwrap();
+    let again = d
+        .call::<ops::Enroll>(&enroll(EnrollLink::Approve { invitation, offer }))
+        .await;
+    assert!(api::completed(again).approval.is_some());
 
     // The principal binds an external key to the controller role, changes its controller set
     // with it, renews it and revokes it as compromised. Each reaches KT through the authority,
@@ -2498,12 +2538,12 @@ async fn an_organization_declares_a_member_whose_controllers_are_on_another_mach
     // before the daemon has said anything of itself: it states a machine of its own, which serves no
     // agent, and is declared CC-1 like every device whose controllers are elsewhere. It still
     // confirms nothing in the person's name.
-    let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
-        .approval
-        .unwrap();
     // The authority publishes the grown device set, so that the new device can attach.
     rtkd_core::identity::maintain(&runtime).await.unwrap();
     rtkd_core::identity::maintain(&f.members[0]).await.unwrap();
+    let linked = api::completed(d.call::<ops::Enroll>(&approve).await)
+        .approval
+        .unwrap();
     let (third, _e) = install(&f, &third_dir, e, third, linked).await;
     let lie = third
         .endpoint()
@@ -3166,4 +3206,61 @@ async fn order_review_adoption_after_a_code_change_and_a_recovery() {
     let result = api::completed(api.call::<ops::HandleIssue>(&request).await);
     assert_eq!(result.principal, principal);
     api.close().await;
+}
+
+/// §4.6. The first computer was lost before the laptop answered its invitation.
+async fn a_laptop_loses_its_admitting_computer_before_joining_notes() {
+    let f = Fixture::new().await;
+    let first = &f.members[0];
+    let original = first.ensure_solo().await.unwrap().0;
+    let a = api::Api::start(f.dirs[0].path(), first.clone()).await;
+    let (dir, runtime, key) = new_device_with_key(&f).await;
+    let d = api::Api::start(dir.path(), runtime.clone()).await;
+    let approval = approve_link(&f, &a, &d).await;
+    a.close().await;
+    let (runtime, d) = install(&f, &dir, d, runtime, approval).await;
+    assert!(runtime.ensure_solo().await.is_err());
+    let principal = runtime.principal();
+    let owner = runtime.endpoint();
+    let controllers = owner.controller_set().await.unwrap();
+    owner
+        .record_posture(posture(
+            &f,
+            principal,
+            runtime.device(),
+            &controllers,
+            owner.now(),
+        ))
+        .await
+        .unwrap();
+    let proposal = owner
+        .prepare_identity_decision(rtk_sdk::identity_ops::IdentityDecision::RemoveDevice {
+            device: first.device(),
+        })
+        .await
+        .unwrap();
+    let answer = confirmation(&d, owner, &key, proposal).await;
+    reported(
+        d.call::<ops::Confirm>(&ConfirmRequest {
+            secret_grants: vec![],
+            confirmation: Some(answer),
+            proposal,
+        })
+        .await,
+        Outcome::DurablyQueued,
+    );
+    assert!(
+        !owner
+            .identity_devices(principal)
+            .await
+            .unwrap()
+            .iter()
+            .any(|cert| cert.statement.device == first.device())
+    );
+    let replacement = runtime.ensure_solo().await.unwrap().0;
+    assert_ne!(replacement, original);
+    assert_eq!(runtime.ensure_solo().await.unwrap().0, replacement);
+    d.close().await;
+    drop(runtime);
+    f.close().await;
 }

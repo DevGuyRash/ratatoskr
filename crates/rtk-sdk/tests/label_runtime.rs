@@ -29,6 +29,14 @@ fn destination(name: &str) -> Destination {
     d.id = d.expected_id().unwrap();
     d
 }
+fn diagnostics() -> Destination {
+    let mut d = Destination {
+        kind: DestinationKind::Telemetry,
+        ..destination(rtk_env::log::NOTICE)
+    };
+    d.id = d.expected_id().unwrap();
+    d
+}
 async fn declaration(
     member: &Member,
     space: rtk_types::SpaceId,
@@ -91,7 +99,7 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
             Generation(1),
             rtk_sdk::space_management::PolicyChange {
                 labels: Some(SpaceLabelPolicy {
-                    approved_destinations: Some(BTreeSet::from([allowed.id])),
+                    approved_destinations: Some(BTreeSet::from([allowed.id, diagnostics().id])),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -104,7 +112,18 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
         .publish_egress_declaration(declaration(&alice, space, vec![denied]).await, None)
         .await
         .unwrap();
-    let managed = declaration(&alice, space, vec![allowed.clone()]).await;
+    let mut managed = declaration(&alice, space, vec![allowed.clone()]).await;
+    let incomplete = attest(&pki, &managed);
+    assert_eq!(
+        alice
+            .endpoint
+            .publish_egress_declaration(managed.clone(), Some(incomplete))
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    managed.destinations.push(diagnostics());
     let attestation = attest(&pki, &managed);
     let expired = alice
         .endpoint
@@ -137,8 +156,8 @@ async fn queued_declarations_follow_the_sequenced_policy_and_report_refusals() {
     assert_eq!(*published, seq);
     assert_eq!(signed.statement.policy_generation, Generation(2));
     assert_eq!(
-        signed.statement.destinations.as_slice(),
-        std::slice::from_ref(&allowed)
+        signed.statement.destinations,
+        [allowed.clone(), diagnostics()]
     );
     alice
         .endpoint
@@ -180,7 +199,7 @@ async fn queued_order(bundle: bool) {
         .unwrap();
     clock.advance(DurationMs::from_secs(1));
     let latest = destination("current provider");
-    let second = declaration(&alice, space, vec![latest.clone()]).await;
+    let second = declaration(&alice, space, vec![latest.clone(), diagnostics()]).await;
     let managed = bundle.then(|| (second.clone(), attest(&pki, &second)));
     let second = alice
         .endpoint
@@ -221,7 +240,7 @@ async fn queued_order(bundle: bool) {
     assert_eq!(inventory.declarations.len(), 1);
     let (published, signed) = &inventory.declarations[0];
     assert_eq!(*published, seq);
-    assert_eq!(signed.statement.destinations, vec![latest]);
+    assert_eq!(signed.statement.destinations, [latest, diagnostics()]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -314,12 +333,14 @@ async fn incremental_edits(export: bool) {
     }
     let class = rtk_types::DelegateClass::D2;
     let delegate = sdk
-        .publish_delegate_class(space, class)
+        .publish_delegate(space, rtk_types::PrincipalId::from_bytes([81; 16]), class)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        sdk.publish_delegate_class(space, class).await.unwrap(),
+        sdk.publish_delegate(space, rtk_types::PrincipalId::from_bytes([81; 16]), class)
+            .await
+            .unwrap(),
         Some(delegate)
     );
     edits.push(delegate);
@@ -370,8 +391,8 @@ async fn incremental_edits(export: bool) {
     assert_eq!(*at, seq);
     let d = &signed.statement;
     assert!(d.user_backup && d.backup_includes_custodian_keys);
-    assert_eq!(d.destinations.len(), 6);
-    for expected in [retained, first, second, bridge, extension] {
+    assert_eq!(d.destinations.len(), 7);
+    for expected in [retained, first, second, bridge, extension, diagnostics()] {
         assert!(d.destinations.contains(&expected));
     }
     assert!(
@@ -380,7 +401,9 @@ async fn incremental_edits(export: bool) {
             .any(|held| held.kind == DestinationKind::Delegate { class })
     );
     assert_eq!(
-        sdk.publish_delegate_class(space, class).await.unwrap(),
+        sdk.publish_delegate(space, rtk_types::PrincipalId::from_bytes([81; 16]), class)
+            .await
+            .unwrap(),
         None
     );
     a.close().await;
@@ -987,7 +1010,7 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
             Generation(1),
             rtk_sdk::space_management::PolicyChange {
                 labels: Some(SpaceLabelPolicy {
-                    approved_destinations: Some(BTreeSet::from([allowed.id])),
+                    approved_destinations: Some(BTreeSet::from([allowed.id, diagnostics().id])),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1062,6 +1085,50 @@ async fn approved_destinations_are_checked_before_add_and_forged_join_declaratio
     );
     let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
     b.connected(WAIT).await.unwrap();
+    let list = |generation, approved| {
+        Signed::sign(
+            rtk_sdk::OrgDestinations {
+                org: pki.org,
+                generation: Generation(generation),
+                approved,
+            },
+            &pki.root,
+        )
+        .unwrap()
+    };
+    let deny = list(1, BTreeSet::new());
+    alice
+        .endpoint
+        .install_org_destinations(deny.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .admit(offer.clone())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    assert_eq!(alice.endpoint.space_info(space).await.unwrap().epoch, 0);
+    alice
+        .endpoint
+        .install_org_destinations(list(
+            2,
+            BTreeSet::from([destination("approved local model").id, diagnostics().id]),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .endpoint
+            .install_org_destinations(deny)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyInputStale
+    );
     let pending = alice.endpoint.admit(offer).await.unwrap();
     a.wait_accepted(pending.commit, WAIT).await.unwrap();
     bob.endpoint
@@ -1720,4 +1787,136 @@ async fn enabling_burns_uses_the_configured_ceiling() {
         assert_eq!(policy.retention_ceiling, expected, "{trigger:?}");
     }
     a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn team_backup_growth_needs_a_new_confirmation_even_without_destination_ids() {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 10981, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, 10982, PrincipalKind::Human).await;
+    introduce(&owner, &peer).await;
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    common::join(&pki, &owner, &a, &peer, space).await;
+    let thread = peer.endpoint.space_info(space).await.unwrap().main_thread;
+    let mut first = None;
+    for keys in [false, true] {
+        let mut change = declaration(&owner, space, vec![]).await;
+        change.user_backup = true;
+        change.backup_includes_custodian_keys = keys;
+        let id = owner
+            .endpoint
+            .publish_egress_declaration(change, None)
+            .await
+            .unwrap();
+        let seq = a.wait_accepted(id, WAIT).await.unwrap();
+        eventually(&peer.endpoint, || async {
+            peer.endpoint
+                .space_inventories(space)
+                .await
+                .unwrap()
+                .declarations
+                .iter()
+                .any(|(at, _)| *at == seq)
+        })
+        .await;
+        let error = peer
+            .endpoint
+            .send_text(space, thread, "private".into())
+            .await
+            .unwrap_err();
+        let rtk_sdk::SdkError::CeremonyRequired(proposal) = error else {
+            panic!("expected a backup review, got {error}")
+        };
+        let shown = peer.endpoint.proposal(proposal).await.unwrap();
+        assert!(shown.text.contains(&owner.device.to_string()));
+        assert!(
+            shown
+                .text
+                .contains(if keys { "custodian" } else { "backup" })
+        );
+        assert_ne!(first.replace(proposal), Some(proposal));
+    }
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_checks_a_peer_destination_against_current_operator_policy() {
+    let _serial = SERIAL.lock().await;
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let owner = Member::enroll(&pki, 10983, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, 10984, PrincipalKind::Agent).await;
+    introduce(&owner, &peer).await;
+    let space = owner
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let a = BrokerClient::start(owner.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(peer.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    common::join(&pki, &owner, &a, &peer, space).await;
+    let thread = peer.endpoint.space_info(space).await.unwrap().main_thread;
+    let change = declaration(&owner, space, vec![destination("new provider")]).await;
+    let id = owner
+        .endpoint
+        .publish_egress_declaration(change, None)
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&peer.endpoint, || async {
+        !peer.endpoint.egress_growth(space).await.unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(
+        peer.endpoint
+            .send_text(space, thread, "private".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    let mut policy = peer
+        .endpoint
+        .agent_policy()
+        .await
+        .unwrap()
+        .unwrap_or_default();
+    policy
+        .approved_destinations
+        .insert(rtk_env::log::NOTICE.into());
+    peer.endpoint
+        .set_agent_policy(policy.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        peer.endpoint
+            .send_text(space, thread, "provider still unapproved".into())
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::PolicyDenied
+    );
+    policy.approved_destinations.insert("new provider".into());
+    peer.endpoint.set_agent_policy(policy).await.unwrap();
+    let id = peer
+        .endpoint
+        .send_text(space, thread, "approved".into())
+        .await
+        .unwrap();
+    b.wait_accepted(id, WAIT).await.unwrap();
+    a.close().await;
+    b.close().await;
 }

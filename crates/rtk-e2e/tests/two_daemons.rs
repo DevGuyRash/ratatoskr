@@ -16,7 +16,7 @@ mod support;
 
 use common::{Backend, Env};
 use rtk_api::{dto::*, ops};
-use rtk_types::{DeviceId, DurationMs, Outcome, PrincipalId, RequestId, SpaceId};
+use rtk_types::{Confidentiality, DeviceId, DurationMs, Outcome, PrincipalId, RequestId, SpaceId};
 use std::time::Duration;
 use support::{Daemon, Process, completed};
 
@@ -67,7 +67,7 @@ async fn pair_and(more: usize) -> (Pair, Vec<(Daemon, PrincipalId)>) {
 /// `introduced` they know each other by the broker's own log alone, which `rtk connect` gives a
 /// person as well and whoever posts into a link's box needs.
 async fn paired(calls: &str, more: usize, introduced: bool) -> (Pair, Vec<(Daemon, PrincipalId)>) {
-    transport_pair(calls, more, introduced, None).await
+    transport_pair(calls, more, introduced, None, Confidentiality::Sealed).await
 }
 
 async fn transport_pair(
@@ -75,6 +75,7 @@ async fn transport_pair(
     more: usize,
     introduced: bool,
     faults: Option<&str>,
+    confidentiality: Confidentiality,
 ) -> (Pair, Vec<(Daemon, PrincipalId)>) {
     let media = support::binary("rtk-calls", "rtk-calls-media").await;
     support::binary("rtk-calls", "rtk-forwarder").await;
@@ -86,6 +87,8 @@ async fn transport_pair(
     let configs = vec![config.as_str(); 2 + more];
     let (mut daemons, broker, remote) = if let Some(faults) = faults {
         provisioned::restricted_team(&env, &configs, faults).await
+    } else if confidentiality == Confidentiality::Transparent {
+        provisioned::moderated_team(&env, &configs, 0).await
     } else if introduced {
         provisioned::team(&env, &configs).await
     } else {
@@ -98,7 +101,12 @@ async fn transport_pair(
     }
     let (bob, alice) = (daemons.pop().unwrap(), daemons.pop().unwrap());
     let people = [up(&alice, &remote).await, up(&bob, &remote).await];
-    let space = join::space(&alice, vec!["call.sframe".parse().unwrap()]).await;
+    let space = join::space(
+        &alice,
+        confidentiality,
+        vec!["call.sframe".parse().unwrap()],
+    )
+    .await;
     let pair = Pair {
         _env: env,
         _broker: broker,
@@ -1047,7 +1055,7 @@ async fn daemons_deliver_over_wss_long_poll_and_events() {
         "broker.block_upgrade=error",
         "broker.block_upgrade=error,broker.block_poll=error",
     ] {
-        let (pair, _) = transport_pair("", 0, true, Some(faults)).await;
+        let (pair, _) = transport_pair("", 0, true, Some(faults), Confidentiality::Sealed).await;
         pair.bob_joins().await;
         assert_eq!(
             pair.alice_says("a question", 71).await,
@@ -1272,18 +1280,69 @@ enum Export {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
+    cli_bundle_round_trip(Confidentiality::Sealed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cli_bundle_transparent_files_and_scanned_codes_hide_request_arguments() {
+    cli_bundle_round_trip(Confidentiality::Transparent).await;
+}
+
+async fn cli_bundle_round_trip(confidentiality: Confidentiality) {
     use std::os::unix::fs::PermissionsExt;
     support::binary("rtk-cli", "rtk").await;
-    let (mut pair, _) = paired("\n[operational]\nbundle-max-items=1\n", 0, true).await;
+    let (mut pair, _) = transport_pair(
+        "\n[operational]\nbundle-max-items=1\n",
+        0,
+        true,
+        None,
+        confidentiality,
+    )
+    .await;
     let (road, near) = Road::to(&pair.remote).await;
     let provision = pair.bob.state.path().join("remote-broker.rce");
     let mut provision: rtkd_core::endpoint::RemoteBrokerProvision =
         rtk_codec::from_slice(&std::fs::read(provision).unwrap()).unwrap();
     provision.endpoint = near.clone();
     pair.bob.provision_remote(&provision);
-    pair.bob.restart().await;
-    up(&pair.bob, &near).await;
-    pair.bob_joins().await;
+    if confidentiality == Confidentiality::Transparent {
+        // F3 limits the agents' standing admission to sealed groups. A person
+        // reads the host disclosure and confirms the invitation (§6.2).
+        let key = provisioned::device_key(&mut pair.bob).await;
+        let device = up(&pair.bob, &near).await.device;
+        let accept = async {
+            let invitation = async || {
+                let view = completed(pair.bob.call::<ops::AirlockList>(&Empty {}).await);
+                view.held.into_iter().find(|item| item.space == pair.space)
+            };
+            until("the transparent invitation arrives", || async {
+                invitation().await.is_some()
+            })
+            .await;
+            let held = invitation().await.unwrap();
+            assert_eq!(held.confidentiality, Confidentiality::Transparent);
+            let (_, _, confirmation) =
+                provisioned::confirmed(&pair.bob, &key, device, held.proposal).await;
+            let request = ConfirmRequest {
+                proposal: held.proposal,
+                confirmation: Some(confirmation),
+                secret_grants: vec![],
+            };
+            let result = pair.bob.call::<ops::Confirm>(&request).await;
+            assert!(matches!(
+                result.reply,
+                Reply::Reported {
+                    outcome: Outcome::DurablyQueued,
+                    ..
+                }
+            ));
+        };
+        tokio::join!(pair.bob_joins(), accept);
+    } else {
+        pair.bob.restart().await;
+        up(&pair.bob, &near).await;
+        pair.bob_joins().await;
+    }
     pair.alice_says("before export", 190).await;
     pair.bob_reads("before export").await;
     let read = pair.message(&pair.bob, "before export").await.unwrap();
@@ -1387,6 +1446,21 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
             }
             (paths, sequences.len())
         };
+        let mut carried = Vec::new();
+        for path in &paths {
+            let bytes = std::fs::read(path).unwrap();
+            if form == Export::Files {
+                carried.extend(bytes);
+            } else {
+                let scan = bytes.trim_ascii_end().strip_prefix(b"RTK1:").unwrap();
+                let part = data_encoding::BASE64URL_NOPAD.decode(scan).unwrap();
+                carried.extend_from_slice(rtk_proto::QrPart::decode(&part).unwrap().data());
+            }
+        }
+        for input in &requests {
+            let words = input.args["text"].as_str().unwrap().as_bytes();
+            assert!(!carried.windows(words.len()).any(|window| window == words));
+        }
         receive_export(&pair.bob, &requests, &paths, sequences).await;
         let last = RequestRef {
             space: pair.space,
@@ -1397,6 +1471,48 @@ async fn cli_bundle_export_and_import_preserve_files_and_replay_progress() {
             panic!("missing request body")
         };
         after = message.message.seq.0.to_string();
+    }
+
+    // Bob is still disconnected. Only the connected importer can carry this
+    // send to the real sequencer, which verifies Bob's original signature.
+    if confidentiality == Confidentiality::Transparent {
+        let words = "outbound from the disconnected member";
+        assert_eq!(
+            pair.says(&pair.bob, words, 220).await,
+            Outcome::DurablyQueued
+        );
+        let dir = root.path().join("outbound");
+        let args = [
+            "bundle",
+            "export",
+            "--space",
+            &space,
+            "--after",
+            &after,
+            "--include-outbox",
+            "--output-dir",
+            dir.to_str().unwrap(),
+        ];
+        let (code, reply) = pair.bob.cli(&args, None).await;
+        assert!(code.success(), "{reply}");
+        let files: Page<CompletedTransfer> = completed(serde_json::from_value(reply).unwrap());
+        assert!(!files.items.is_empty());
+        assert!(!pair.has(daemon, words).await);
+        for index in 1..=files.items.len() {
+            let path = dir.join(format!("{index:06}.rtk"));
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(!bytes.windows(words.len()).any(|w| w == words.as_bytes()));
+            let (code, reply) = daemon
+                .cli(
+                    &["bundle", "import", "--file", path.to_str().unwrap()],
+                    None,
+                )
+                .await;
+            assert!(code.success(), "{reply}");
+            let imported: BundleResult = completed(serde_json::from_value(reply).unwrap());
+            assert_eq!(imported.rejected, 0, "{imported:?}");
+        }
+        pair.reads(daemon, words).await;
     }
 }
 

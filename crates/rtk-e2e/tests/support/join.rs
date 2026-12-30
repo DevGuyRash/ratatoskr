@@ -4,16 +4,20 @@ use crate::support::{Daemon, completed};
 use rtk_api::{dto::*, ops};
 use rtk_types::{CapabilityId, Confidentiality, Discoverability, Outcome, RequestId, SpaceId};
 
-pub async fn space(alice: &Daemon, required_capabilities: Vec<CapabilityId>) -> SpaceId {
+pub async fn space(
+    alice: &Daemon,
+    confidentiality: Confidentiality,
+    required_capabilities: Vec<CapabilityId>,
+) -> SpaceId {
     let mut policy = rtk_policy::TemplateDocument::builtin(rtk_policy::SpaceTemplate::Team).policy;
-    policy.discoverability = Discoverability::Unlisted;
     policy.join_mode = rtk_proto::JoinMode::RequestToJoin;
     // A host-confidential space takes a request only once both sides compared a code.
     policy.min_label = rtk_types::ConfidentialityLabel::Sealed;
+    policy.set_axes(confidentiality, Discoverability::Unlisted);
     let space = SpaceCreateRequest {
         name: "team".into(),
         template: "template.community".parse().unwrap(),
-        confidentiality: Confidentiality::Sealed,
+        confidentiality,
         discoverability: Discoverability::Unlisted,
         required_capabilities,
         required_proven: Vec::new(),

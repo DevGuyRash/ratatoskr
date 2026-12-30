@@ -125,6 +125,13 @@ pub(super) async fn dispatch(
                 .collect();
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
+        (OperationId::AddressedOnly, Request::AddressedOnly(input)) => {
+            endpoint
+                .respond_only_when_addressed(input.space, input.enabled)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, rtk_api::dto::Empty {})
+        }
         (OperationId::QuietHoursSet, Request::QuietHoursSet(input)) => {
             set_quiet_hours(operation, input, &runtime, &context).await
         }

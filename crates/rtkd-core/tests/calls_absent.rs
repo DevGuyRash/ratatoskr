@@ -37,6 +37,7 @@ async fn a_build_without_the_call_component_is_capability_absent() {
             basis: ClassBasis::Declared,
             unavailable: vec![],
             s2_guidance: None,
+            x2_unavailable: None,
         },
         running: vec![],
         peers: vec![],

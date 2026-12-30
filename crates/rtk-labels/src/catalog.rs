@@ -57,7 +57,7 @@ pub const ACTORS: &[ActorTrust] = &[
     ActorTrust {
         actor: "Gateway operator (§17.4)",
         trusted_for: "Isolating its delegates from each other and enforcing each delegate's scope.",
-        residual: "Sees every object it reads for its delegates and every secret value it uses for them. Independent of the host only if it declares an operator and infrastructure that the host does not operate (§3.4 path 4).",
+        residual: "Sees every object it reads for its delegates and every secret value its custodian holds for them. Independent of the host only if it declares an operator and infrastructure that the host does not operate (§3.4 path 4).",
     },
     ActorTrust {
         actor: "Release signers",
@@ -729,3 +729,6 @@ pub const SECRET_RESIDUALS: &[ResidualTrust] = &[
         narrowed_by: "—",
     },
 ];
+
+/// PRD §12.5, shown alongside the rights and handles of a gateway delegate.
+pub const GATEWAY_ISOLATION: &str = "The gateway enforces scope through process and network isolation. Gateway compromise exposes everything it read for every delegate and every secret its custodian held for them. Anyone with a bearer credential can act as that delegate.";

@@ -467,6 +467,14 @@ async fn journey(env: Env, race: bool) {
         "{shown}"
     );
     assert!(shown.contains("Appointed sequencer"), "{shown}");
+    assert!(shown.contains("is retired from this space"), "{shown}");
+    assert!(
+        !shown
+            .lines()
+            .any(|line| line.starts_with("Your home broker")
+                && line.contains("/v1/operator-statement")),
+        "{shown}"
+    );
     assert!(
         shown.contains(&format!("https://{address}/v1/operator-statement")),
         "{shown}"

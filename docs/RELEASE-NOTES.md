@@ -11,20 +11,22 @@ There is no signed release. The owner holds no release keys yet, so you [build i
 When moving from `pgp` 0.21 to 0.23.1, check these files.
 
 - Bindings with repeated key or signature expiration fields end at the earliest finite signed deadline. A zero cannot cancel another limit.
-- Certificates with a possible primary self-signature, binding or revocation below the ECDSA minimum are refused in full. The minimum is 256 digest bits for P-256, 384 for P-384 and 512 for P-521. An absent issuer counts as a possible match, an explicitly different issuer does not.
-- Standalone ECDSA revocations below that minimum receive the same explanation.
+- The minimum ECDSA digest size is 256 bits for P-256, secp256k1 and Brainpool P-256, 384 bits for P-384 and Brainpool P-384, and 512 bits for P-521. A shorter digest on a possible primary self-signature or revocation invalidates the certificate. For direct key and user certifications, a missing issuer counts as a possible match. For subkey bindings and subkey revocations, the minimum applies regardless of the issuer hint or declared signing algorithm.
+- The certificate reader and standalone revocation verifier report when the digest is too short for the primary curve. The authority can pass that explanation on for standalone revocations. Callers that return only a typed outcome omit the detail.
 - Detached ECDSA statements below that minimum fail verification.
 - Ed25519 signatures must pass strict verification.
 - ECDSA and ECDH keys must use uncompressed SEC1 points.
 - Version 4 certificates with a recognized subkey version other than 4 are refused.
 - Mail recipient certificates without a valid primary self-signature are refused. Version 6 requires a direct key signature.
 - Armor containing two certificates is refused even when the first certificate is valid.
-- Detached statements and standalone revocations containing multiple signatures are refused.
+- Detached statements, signed mail and standalone revocations containing multiple signatures in one signature block are refused.
 - Armored certificates, statements and revocations with extra non-whitespace data after the block are refused.
 - Armor headers must start on their own line. Headers and footers each have a 64 KiB limit.
 - Armored base64 data can now contain spaces and tabs.
 
-Marker packets and unknown non-critical packet types are ignored, as are unknown subkey versions in certificates. Revocations still apply. Unknown critical packet types and damaged known signatures or subkeys, including those with trailing bytes, invalidate the input. The signing and mail encryption algorithm lists are unchanged.
+The reader ignores markers, unknown non-critical packets and local trust packets in certificates. It skips unknown subkey versions together with their binding and revocation signatures. A verified primary revocation applies anywhere in the certificate, even after the last subkey. A primary revocation that cannot be verified against the owner invalidates the certificate. Unknown critical packet types and damaged known signatures or subkeys, including those with trailing bytes, also invalidate it.
+
+Mail recipients can carry other people's certifications alongside their own self-certifications. The signing and mail encryption algorithm lists are unchanged. The verifier can now authenticate bindings made by Brainpool P-256 and P-384 primaries, so an eligible Ed25519 subkey on such a certificate can sign.
 
 ### Should you use it?
 
@@ -57,8 +59,8 @@ Tests carry out each of these on Linux, most of them with the built programs. Th
 - **Changing your recovery code:** if somebody may have seen it, you replace it with the old code and a device of yours together. It takes effect at once.
 - **A backup that your recovery code opens.** It holds contacts, settings and, if you ask for them, messages. Keep the old code until you have made a backup with the new one.
 - **A second device of your own** that decides for you can be linked. You also decide on it what a bridge asks: whether it is attached, whose account somebody's is, and whether a command from outside is run.
-- **A second computer of your own** can be linked and let into your spaces, your own notes included, and it can use one of your secrets there. The steps are rough, and long texts have to be carried by hand ([how](operations.md#a-second-computer-for-the-same-person)).
-- **Secrets:** a program uses a token or key and your agent never sees it. Every agent of an installation has its own. You can hand one to a helper that your agent starts; the record then names the helper.
+- **A second computer of your own** can be linked and let into your spaces, your own notes included, and it can use one of your secrets there. Use `rtk computer add` and `rtk computer join` with your separate deciding device ([how](operations.md#a-second-computer-for-the-same-person)).
+- **Secrets.** The custodian can use a token or key on an agent’s behalf. Treat a pass-through grant as revealing the value to its recipient. Each agent has its own secrets. When you delegate a use to a helper that your agent starts, the record names the helper.
 - **A drop box for secrets:** somebody hands you a secret through a link. Your custodian holds it, and it can be used once you activate it.
 - **Giving a secret to somebody else,** where the recipient's secrets are kept apart from their agents, and taking it back. Most people cannot receive one yet ([what is missing](#what-is-missing)).
 - **A custodian on another machine,** which keeps secrets from your agents. A disposable virtual machine stood for the other machine. It makes a call with a secret itself and hands nothing out, so `rtk run` does not work with it ([its limits](../crates/rtkd-core/README.md#custodian-on-another-machine)).
@@ -137,7 +139,7 @@ Do not rely on these.
 - **A development version before this one wrote your consent rules readable into a journal on the server** when you lifted a block or loosened a rule. That is over, but what it wrote stays readable for everybody who shares a space with you, now or later.
 - **A withdrawn permission for a bridge can come back.** If you withdraw it on one device, another device of yours that still has it in its settings publishes it again. Withdraw it on every device.
 - **People you met before you had your first recovery code do not accept a device that you recover with it.** The code comes with your first complete `rtk up` or `rtk enroll --add-device`, so let that finish before you meet anybody. Whoever enrolled with a ticket has a code from the start.
-- **After you link a second computer,** its commands can answer `target-unavailable` for up to a minute. Wait and try again.
+- **Linking waits for publication.** Keep the identity authority online. The new computer waits for admission to your shared notes before `rtk up` returns that space.
 
 - **Faults that later readings found.** Models that read the server's core, second devices and secrets after this version was put together found about 45 more faults, some of them serious. Most repairs are written, and none of them is in this version. It is one more reason to use it for trials only.
 

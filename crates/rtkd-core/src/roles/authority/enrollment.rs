@@ -119,6 +119,7 @@ enum Step {
     /// The credential of a principal as it stands (§4.1). Anybody may ask, because a member whose
     /// credential lapsed has nothing left to prove itself with, and the answer says what KT says.
     Credential(PrincipalId),
+    RenewConsent(Box<Signed<rtk_proto::ConsentRenewal>>),
     /// A device redeems the org's ticket for an agent the org manages, and the org admits it by
     /// itself (§4.2). The bearer secret is the private part.
     Redeem(PrincipalId, Box<EnrollmentProof>),
@@ -159,6 +160,7 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
     let rests_on = match &step {
         Step::Recover(admission) => Some(admission.certificate.statement.principal),
         Step::Declare(standing, _) => Some(standing.statement.principal),
+        Step::RenewConsent(request) => Some(request.statement.principal),
         _ => None,
     };
     if let Some(principal) = rests_on
@@ -167,7 +169,6 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
     {
         return Ok((AuthorityResponse::Unread(principal), None));
     }
-    let mut redeemed = None;
     let request = match step {
         Step::Human(claim) => {
             if secret.is_some() {
@@ -179,15 +180,31 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             let result = service
                 .enroll_first_device(*claim, rendering, verifier()?)
                 .await?;
-            return admission(service, result).await;
+            return admission(service, result, None).await;
         }
         Step::Redeem(principal, proof) => {
-            redeemed = Some((principal, proof.device, proof.device_key));
-            AuthorityRequest::Enroll {
-                ticket: proof.ticket,
-                proof: *proof,
-                certificate: None,
-            }
+            let device = (proof.device, proof.device_key);
+            let token = super::bearer(secret)?.token()?;
+            let result = match service.enroll_by_link(token, *proof).await {
+                Ok(result) => result,
+                // A lost answer spends the ticket. Only replay the original admission and
+                // its signed status, never create probation from a caller's device claim.
+                Err(error) => {
+                    let Ok(record) = service.principal(principal).await else {
+                        return Err(error.into());
+                    };
+                    let certificate = &record.enrollment.certificate.statement;
+                    if (certificate.device, certificate.device_key) != device {
+                        return Err(error.into());
+                    }
+                    record.enrollment
+                }
+            };
+            let status = service
+                .link_status(result.credential.statement.principal_id)
+                .await?
+                .ok_or_else(|| AuthorityFailure::of(Outcome::NotAdmitted))?;
+            return admission(service, result, Some(status)).await;
         }
         Step::Declare(standing, custodian) => {
             return declare(
@@ -198,6 +215,21 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             )
             .await
             .map(|response| (response, None));
+        }
+        Step::RenewConsent(request) => {
+            let principal = request.statement.principal;
+            let denied = || AuthorityFailure::of(Outcome::NotAdmitted);
+            let entries = journals.read(principal).ok_or_else(denied)?;
+            if let Some(state) = journal::standing(service, principal, entries).await? {
+                let managed = service.org_managed_controllers(principal).await?;
+                if !state.active.contains(&request.statement.device)
+                    || state.controllers.is_some_and(|set| set != managed)
+                {
+                    return Err(denied());
+                }
+            }
+            let receipt = service.renew_consent(*request).await?;
+            return Ok((AuthorityResponse::Reissued(Box::new(receipt)), None));
         }
         Step::Credential(principal) => {
             return certified(service, principal)
@@ -245,41 +277,20 @@ pub(super) async fn answer<P: JournalApplier, J: JournalStore>(
             certificate: Some(*certificate),
         },
     };
-    let redeems = redeemed.is_some();
-    let answered = dispatch(
+    let (response, secret) = dispatch(
         service,
         sessions,
         RequesterKey::from_bytes(*peer),
         request,
         secret,
     )
-    .await;
-    let (response, secret) = match (answered, redeemed) {
-        (Ok(answer), _) => answer,
-        // A device that lost the answer asks again, and the ticket is used up. What it gets is
-        // what the log shows of it anyway.
-        (Err(error), Some((principal, device, key))) => {
-            let Ok(record) = service.principal(principal).await else {
-                return Err(error.into());
-            };
-            let certificate = &record.enrollment.certificate.statement;
-            if (certificate.device, certificate.device_key) != (device, key) {
-                return Err(error.into());
-            }
-            (
-                AuthorityResponse::Enrolled(Box::new(record.enrollment)),
-                None,
-            )
-        }
-        (Err(error), None) => return Err(error.into()),
-    };
+    .await?;
     let result = match response {
         AuthorityResponse::DeviceCodeResult(Some(result)) => result,
-        AuthorityResponse::Enrolled(result) if redeems => result,
         // Whoever approved a device code hears that it is done, and takes on no identity.
         response => return Ok((response, secret)),
     };
-    admission(service, *result).await
+    admission(service, *result, None).await
 }
 
 fn verifier() -> Result<crate::identity::PasskeyVerifier, AuthorityFailure> {
@@ -292,6 +303,7 @@ fn verifier() -> Result<crate::identity::PasskeyVerifier, AuthorityFailure> {
 async fn admission<P: JournalApplier, J: JournalStore>(
     service: &Authority<P, J, FileKeyStore>,
     result: rtk_authority::EnrollmentResult,
+    status: Option<Signed<rtk_identity::PrincipalStatus>>,
 ) -> Result<(AuthorityResponse, Option<Secret>), AuthorityFailure> {
     let result = Box::new(result);
     // The archived approval survives restarts and can outlive the device's membership.
@@ -325,6 +337,7 @@ async fn admission<P: JournalApplier, J: JournalStore>(
     Ok((
         AuthorityResponse::DeviceCodeAdmission {
             result,
+            status: status.map(Box::new),
             recoveries: announcements(&record),
             authority: Box::new(record.authority_certificate),
             proof: Box::new(rtk_sdk::KtProof {
@@ -1180,4 +1193,35 @@ pub(crate) fn reported(failure: AuthorityFailure) -> DaemonResult<serde_json::Va
 
 fn valid_code(code: &str) -> bool {
     code.len() == 10 && code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F'))
+}
+
+/// Only the authority and the device see the manifest. The relay carries a signed
+/// version request and signatures over the service's exact reviewed replacement (§25 F3).
+pub(crate) async fn renew_consent(runtime: &EndpointRuntime) -> DaemonResult<()> {
+    let endpoint = runtime.endpoint();
+    let Some(request) = endpoint.org_renewal_due().await.map_err(super::domain)? else {
+        return Ok(());
+    };
+    match Client::new(runtime.enrollment()?)?
+        .call(Step::RenewConsent(Box::new(request)), None)
+        .await
+    {
+        Ok((AuthorityResponse::Reissued(receipt), None)) => endpoint
+            .accept_org_reissue(*receipt)
+            .await
+            .map_err(super::domain),
+        Ok(_) => Err(Error::malformed("the organization's approval receipt")),
+        Err(failure)
+            if matches!(
+                failure.outcome,
+                Outcome::NotFound | Outcome::PolicyInputStale
+            ) =>
+        {
+            Ok(())
+        }
+        Err(failure) => Err(Error::refused(
+            failure.outcome,
+            "the organization's manifest review",
+        )),
+    }
 }

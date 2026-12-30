@@ -135,6 +135,13 @@ pub enum KeyMaterial {
     Ed25519(VerifyingKey),
     /// An external Ed25519 signer (for example an HSM), whose role requires a live KT binding.
     ExternalEd25519(VerifyingKey),
+    /// External Ed25519 signer whose signed declaration identifies its cloud operator.
+    CloudKms {
+        /// The public signing key.
+        key: VerifyingKey,
+        /// Operator name supplied by the principal, not hardware evidence.
+        operator: String,
+    },
     /// An SSH public key in OpenSSH format; signs with `sshsig`, namespace
     /// `ratatoskr-controller`.
     Ssh(String),
@@ -166,11 +173,28 @@ pub enum KeyMaterial {
 }
 
 impl KeyMaterial {
+    /// What a card can say about access to the key (§4.11).
+    pub fn signer_disclosure(&self, passkey: Option<PasskeyKind>) -> Option<String> {
+        match self {
+            Self::CloudKms {operator, ..} => Some(format!("Declared cloud KMS operator {operator}: the KMS operator can sign whenever its policy allows. Policy changes are invisible to Ratatoskr.")),
+            Self::ExternalEd25519(_) => Some("External signer custody is unspecified. If cloud-hosted, the KMS operator can sign whenever its policy allows.".into()),
+            Self::Passkey { .. } => Some(passkey.map_or("passkey (backup state unknown)", PasskeyKind::disclosure).into()),
+            _ => None,
+        }
+    }
+
     /// The key's identifier within a controller set.
     pub fn id(&self) -> Result<ControllerKeyId, ProtoError> {
         // The same physical key cannot count twice under different custody declarations.
+        if let Self::CloudKms { operator, .. } = self
+            && (operator.trim().is_empty()
+                || operator.len() > 128
+                || operator.chars().any(char::is_control))
+        {
+            return Err(ProtoError::Invalid("KMS operator"));
+        }
         let native;
-        let material = if let Self::ExternalEd25519(key) = self {
+        let material = if let Self::ExternalEd25519(key) | Self::CloudKms { key, .. } = self {
             native = Self::Ed25519(*key);
             &native
         } else {
@@ -261,6 +285,49 @@ impl TryFrom<RawControllerSet> for ControllerSet {
     }
 }
 
+/// Backup eligibility and state in signed authenticator data (WebAuthn §6.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PasskeyKind {
+    /// Single-device credential.
+    DeviceBound,
+    /// Multi-device credential with no backup reported yet.
+    BackupEligible,
+    /// Multi-device credential reporting a backup.
+    BackedUp,
+}
+
+impl PasskeyKind {
+    /// Read only after the assertion has been verified. Never infer hardware provenance.
+    pub fn from_assertion(assertion: &crate::ControllerSignature) -> Option<Self> {
+        let crate::ControllerSignature::WebAuthn {
+            authenticator_data, ..
+        } = assertion
+        else {
+            return None;
+        };
+        match authenticator_data.get(32)? & 0x18 {
+            0 => Some(Self::DeviceBound),
+            0x08 => Some(Self::BackupEligible),
+            0x18 => Some(Self::BackedUp),
+            _ => None,
+        }
+    }
+
+    /// What was known when the key signed.
+    pub fn disclosure(self) -> &'static str {
+        match self {
+            Self::DeviceBound => "device-bound passkey",
+            Self::BackupEligible => {
+                "sync-capable passkey (no backup reported). Sync provider account recovery can affect its security"
+            }
+            Self::BackedUp => {
+                "synced passkey (backup reported). Its security depends on the sync provider’s account recovery"
+            }
+        }
+    }
+}
+
 /// A principal credential (§4.1), issued by the identity authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalCredential {
@@ -268,6 +335,9 @@ pub struct PrincipalCredential {
     /// Older credentials without it can be used within their own org only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home_nonce: Option<[u8; 16]>,
+    /// Kind only, never the credential ID of the first-device authenticator (§4.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_passkey: Option<PasskeyKind>,
     /// The principal.
     pub principal_id: PrincipalId,
     /// Its kind.

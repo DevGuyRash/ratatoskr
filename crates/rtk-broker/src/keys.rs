@@ -53,6 +53,14 @@ impl BrokerKeys {
         Self::from_seed(&seed, log_name)
     }
 
+    /// Read an existing identity without initializing a missing one.
+    pub fn load(dir: &Path, log_name: &str) -> BrokerResult<Self> {
+        let path = dir.join(SEED_FILE);
+        let seed = read_seed(&path)
+            .map_err(|error| BrokerError::Config(format!("{}: {error}", path.display())))?;
+        Self::from_seed(&seed, log_name)
+    }
+
     /// Derive the keys from a seed (in-process brokers and tests).
     pub fn from_seed(seed: &[u8; 32], log_name: &str) -> BrokerResult<Self> {
         let signing_seed = derive(seed, b"signing")?;

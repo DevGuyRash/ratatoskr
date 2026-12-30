@@ -82,6 +82,13 @@ fn departed_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
 
+/// Never re-invite a removed device automatically.
+pub(crate) fn has_departed(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<bool> {
+    Ok(!tx
+        .scan_after::<Seq>(DEPARTED, &departed_key(space, device), None, 1)?
+        .is_empty())
+}
+
 /// A device already present at our admission can answer for messages sent since then.
 fn since(tx: &Tx<'_>, space: SpaceId, device: DeviceId) -> Result<Seq> {
     match crate::acknowledgment::member_since(tx, space, device)? {

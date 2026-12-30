@@ -5,6 +5,8 @@
 //! an included message and on the loss of the creator's authority.
 
 mod common;
+#[path = "common/sqlite_rows.rs"]
+mod sqlite_rows;
 #[path = "common/world.rs"]
 mod world;
 
@@ -446,6 +448,10 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
     let opened = linkbox::decrypt(&boxed, &OpenUrl::parse(&url).unwrap().fragment, None).unwrap();
     let certificate = endpoint.identity().await.unwrap().certificate.statement;
     let opened = opened.verify(&certificate, prepared.link).unwrap();
+    assert_eq!(
+        opened.provenance.statement.view_kind,
+        Some(linkbox::ViewKind::Snapshot)
+    );
     let snapshot = Snapshot::decode(&opened.content).unwrap();
     assert_eq!(snapshot.messages.len(), 1);
     assert!(
@@ -521,10 +527,37 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
     assert_eq!(world.state(&made).await, State::Live);
     let boxed = world.fetch(&made.url, true).await.unwrap();
     let content = world.open(&made, &boxed, None).await.unwrap();
-    assert!(Snapshot::is_snapshot(&content));
+    assert_eq!(Snapshot::decode(&content).unwrap().messages.len(), 1);
     assert_eq!(world.state(&made).await, State::Consumed);
     let second = world.fetch(&made.url, true).await.unwrap_err();
     assert_eq!(second.outcome(), Outcome::NotFound);
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_reader_can_open_a_snapshot_and_redeem_one_exactly_once() {
+    let world = world().await;
+    let endpoint = &world.alice.endpoint;
+    for mode in [
+        rtk_links::RetrievalMode::Repeatable,
+        rtk_links::RetrievalMode::Once,
+    ] {
+        let made = made(&world, LinkLevel::L1, mode, None).await;
+        let once = mode == rtk_links::RetrievalMode::Once;
+        let snapshot = endpoint
+            .open_snapshot(&made.url, None, once, &world.holder())
+            .await
+            .unwrap();
+        assert_eq!(snapshot.messages.len(), 1);
+        assert_eq!(snapshot.messages[0].message, made.message);
+        if once {
+            let error = endpoint
+                .open_snapshot(&made.url, None, true, &world.holder())
+                .await
+                .unwrap_err();
+            assert_eq!(error.outcome(), Outcome::NotFound);
+        }
+    }
     shutdown(world).await;
 }
 
@@ -590,7 +623,7 @@ async fn an_l2_link_opens_only_with_its_passphrase() {
         .open(&made, &boxed, Some("correct horse battery staple"))
         .await
         .unwrap();
-    assert!(Snapshot::is_snapshot(&content));
+    assert_eq!(Snapshot::decode(&content).unwrap().messages.len(), 1);
     // The passphrase is gone from the creator once the link is revoked.
     world
         .client
@@ -2985,7 +3018,12 @@ async fn strangers_complete_a_join_request() {
         .prepare_join_request_with_key(space, request, key, note.into())
         .await
         .unwrap();
-    carol.endpoint.queue_join_submission(sealed).await.unwrap();
+    let earliest = world.pki.now();
+    carol
+        .endpoint
+        .queue_join_submission(sealed.clone())
+        .await
+        .unwrap();
     let drive = async || {
         carol.endpoint.drive_pending_joins(&c).await.unwrap();
         alice.drive_pending_joins(&world.client).await.unwrap();
@@ -3003,6 +3041,59 @@ async fn strangers_complete_a_join_request() {
     assert_eq!(waiting[0].kind, PrincipalKind::Human);
     assert_eq!(waiting[0].key_custody, rtk_types::KeyCustody::PrincipalHeld);
     assert_eq!(waiting[0].note, note);
+    assert_eq!(waiting[0].space, space);
+    let latest = world.pki.now();
+    // The pending register contains this exact sealed submission and a 14-day deadline.
+    use rtk_types::{DeviceId, PrincipalId, Timestamp};
+    use std::collections::BTreeMap;
+    #[derive(serde::Serialize, serde::Deserialize)]
+    enum Phase {
+        AwaitApproval,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Pending {
+        requester: PrincipalId,
+        requester_device: Option<DeviceId>,
+        approver: Option<PrincipalId>,
+        approver_device: Option<DeviceId>,
+        expires: Timestamp,
+        phase: Phase,
+        responses: BTreeMap<DeviceId, Vec<u8>>,
+        handoffs: BTreeMap<DeviceId, (PrincipalId, Vec<u8>)>,
+        sealed: Vec<u8>,
+        readmission: bool,
+    }
+    use rtk_testkit::canary::{Canary, CanaryScanner};
+    let scanner = CanaryScanner::new([Canary::new(note).unwrap()]).unwrap();
+    let mut matched = false;
+    for store in ["primary.db", "authority.db", "evidence.db"] {
+        let mut rows = 0;
+        sqlite_rows::inspect(&world._dir.path().join(store), |table, row| {
+            rows += 1;
+            for value in &row {
+                assert!(scanner.scan(value).is_empty(), "note in {store}.{table}");
+            }
+            if table == "registers"
+                && row[0].as_slice() == space.as_bytes()
+                && let Ok(pending) = rtk_codec::from_slice::<Pending>(&row[2])
+                && pending.sealed == sealed
+            {
+                assert_eq!(pending.requester, carol.principal);
+                assert_eq!(pending.requester_device, Some(carol.device));
+                let ttl = DurationMs::from_days(14);
+                assert!(
+                    (earliest.saturating_add(ttl)..=latest.saturating_add(ttl))
+                        .contains(&pending.expires)
+                );
+                matched = true;
+            }
+        });
+        assert!(rows > 0, "no rows in {store}");
+    }
+    assert!(
+        matched,
+        "the pending request was stored in the listed space"
+    );
     assert_eq!(
         alice.space_info(space).await.unwrap().members,
         [world.alice.principal].into(),

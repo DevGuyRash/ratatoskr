@@ -74,6 +74,7 @@ pub(super) fn projections(
             shared: None,
             host_readable: false,
             wake: true,
+            context_only: false,
             flags: Default::default(),
             origin: None,
             body: Body::Text(format!("summary {text}").into()),

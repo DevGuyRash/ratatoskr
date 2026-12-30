@@ -635,11 +635,7 @@ pub async fn publish(
             },
             rotations: history.rotations,
             trust_changes: history.trust_changes,
-            consistency: heads
-                .iter()
-                .map(|head| Ok((head.size, log.consistency(head)?)))
-                .collect::<std::result::Result<_, rtk_kt::KtError>>()
-                .map_err(domain)?,
+            consistency: consistency_proofs(&log, &heads)?,
         };
         // Exactly the rule an installation applies, on what it will be given: a new one, and one
         // that has the trust this line began with.
@@ -712,6 +708,70 @@ fn in_force(first: &ReleaseSignerSet, rotations: &Rotations) -> Result<ReleaseSi
         signers = next.clone();
     }
     Ok(signers)
+}
+
+/// The broker operator gives only this public digest to the release desk (§3.8).
+pub fn operator_digest(config: &Path) -> Result<String> {
+    let config = rtk_broker::config::BrokerConfig::load(config).map_err(domain)?;
+    let digest = rtk_broker::operator_statement(&config.operator)
+        .digest()
+        .map_err(domain)?;
+    Ok(data_encoding::HEXLOWER.encode(&digest))
+}
+
+/// Append the statement alongside releases and obtain the same witness quorum (§3.8).
+pub async fn publish_operator(
+    state: &Path,
+    configuration: &Path,
+    network: WitnessNetwork,
+    digest: &str,
+    output: &Path,
+) -> Result<()> {
+    let digest: [u8; 32] = data_encoding::HEXLOWER
+        .decode(digest.as_bytes())
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| Error::malformed("operator digest"))?;
+    let configuration: ReleaseConfiguration = read(configuration)?;
+    let trust = configuration.trust;
+    check_trust(&trust)?;
+    let directory = line(state, &trust.origin)?;
+    let key = own_log_key(state, &trust)?;
+    let (mut log, heads, last) = replay(&directory, &trust.origin)?;
+    let log_index = if last.as_deref() == Some(digest.as_slice()) {
+        log.head().size - 1
+    } else {
+        log.append(digest.to_vec()).map_err(domain)?
+    };
+    let checkpoint = log.checkpoint(&key).map_err(domain)?;
+    let clock: Arc<dyn Clock> = Arc::new(rtk_env::SystemClock);
+    let (log, checkpoint) =
+        cosign(network, &trust, &trust.log_key, log, checkpoint, &clock).await?;
+    let log = log
+        .lock()
+        .map_err(|_| Error::refused(Outcome::Failed, "release log lock"))?;
+    let release = rtk_broker::OperatorRelease {
+        inclusion: rtk_broker::OperatorInclusion {
+            origin: trust.origin,
+            checkpoint,
+            log_index,
+            inclusion_proof: log.inclusion(log_index).map_err(domain)?,
+        },
+        consistency: consistency_proofs(&log, &heads)?,
+    };
+    std::fs::write(output, rtk_codec::to_vec(&release).map_err(domain)?)?;
+    Ok(())
+}
+
+fn consistency_proofs(
+    log: &RecordLog<SqliteStore>,
+    heads: &[LogHead],
+) -> Result<std::collections::BTreeMap<u64, Vec<u8>>> {
+    heads
+        .iter()
+        .map(|head| Ok((head.size, log.consistency(head)?)))
+        .collect::<std::result::Result<_, rtk_kt::KtError>>()
+        .map_err(domain)
 }
 
 /// This operator's key of the log that `trust` names.
@@ -1046,7 +1106,7 @@ fn append(
     (u64, rtk_types::Timestamp),
 )> {
     let (mut log, heads, last) = replay(directory, origin)?;
-    // An entry of another kind is a change of trust.
+    // An entry of another kind can be a trust change or operator statement.
     let last = last.and_then(|leaf| rtk_codec::from_slice::<ReleaseLogLeaf>(&leaf).ok());
     let entry = match last {
         Some(last) if last.artifact == current.artifact => (log.head().size - 1, last.logged_at),

@@ -954,31 +954,7 @@ pub enum RemovalGround {
     RecoveryCode,
 }
 
-/// Enrollment status certified by the principal's identity authority (§13.3, §13.5).
-/// An enrollment-link issuer records `probationary = true` before releasing the credential;
-/// only a later authority-signed version may end that probation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrincipalStatus {
-    /// The principal whose enrollment this describes.
-    pub principal: PrincipalId,
-    /// Its issuing org.
-    pub org: OrgId,
-    /// Monotonically increasing status version, starting at one.
-    pub version: u64,
-    /// Whether principal-level probation is in force.
-    pub probationary: bool,
-    /// Authority issuance time.
-    pub issued_at: Timestamp,
-}
-
-impl rtk_proto::Statement for PrincipalStatus {
-    fn statement_class(&self) -> rtk_crypto::StatementClass {
-        rtk_crypto::StatementClass::new(
-            "ratatoskr.broker.principal-status",
-            rtk_crypto::KeyClass::IdentityAuthority,
-        )
-    }
-}
+pub use rtk_identity::PrincipalStatus;
 
 /// Authority-signed enrollment status, transportable through any authenticated session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1260,6 +1236,12 @@ pub struct IntroductionCards {
 pub enum IntroductionStep {
     /// The sender's invitation.
     Introduce(serde_bytes::ByteBuf),
+    /// Retry with an existing shared roster the recipient's broker can check (§12.9).
+    /// The proposed space stays sealed.
+    FromMember {
+        shared_space: SpaceId,
+        sealed: serde_bytes::ByteBuf,
+    },
     /// The recipient's answer. A later answer replaces it until the sender admits one.
     Answer(serde_bytes::ByteBuf),
     /// The recipient's refusal of the Welcome it was sent: it takes no part in the join, and asks

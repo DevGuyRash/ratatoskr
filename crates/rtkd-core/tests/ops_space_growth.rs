@@ -119,3 +119,93 @@ async fn a_human_confirms_a_growth_somebody_else_made_and_sends_again() {
     b.close().await;
     f.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notify_reports_the_new_reader_and_backup_before_accepting_a_retry() {
+    let f = Fixture::with_humans(3, &[1]).await;
+    let (owner, writer, reader) = (&f.members[0], &f.members[1], &f.members[2]);
+    let api = api::Api::start(f.dirs[1].path(), writer.clone()).await;
+    let mut policy = owner.endpoint().managed_policy(f.space).await.unwrap();
+    policy.policy.expansion_hold = false;
+    policy.labels.egress_expansion = rtk_labels::inventory::ExpansionPolicy::Notify;
+    let (_, generation) = owner
+        .endpoint()
+        .change_space_policy(
+            f.space,
+            policy.generation,
+            rtk_sdk::space_management::PolicyChange {
+                labels: Some(policy.labels),
+                policy: Some(policy.policy),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    until(async || {
+        writer
+            .endpoint()
+            .managed_policy(f.space)
+            .await
+            .unwrap()
+            .generation
+            == generation
+    })
+    .await;
+    admit(owner, reader, writer, f.space).await;
+    owner
+        .endpoint()
+        .declare_backup(f.space, false)
+        .await
+        .unwrap();
+    until(async || {
+        !writer
+            .endpoint()
+            .egress_growth(f.space)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    let input = text(f.space, "after reading the warning", 45);
+    let reply = api.call::<ops::MessageSend>(&input).await.reply;
+    let Reply::Reported {
+        outcome: Outcome::PolicyDenied,
+        reason: Some(reason),
+        ..
+    } = reply
+    else {
+        panic!("expected an audience notification before delivery: {reply:?}")
+    };
+    assert!(reason.contains(&reader.device().to_string()), "{reason}");
+    assert!(
+        reason.contains(&owner.device().to_string()) && reason.contains("backup"),
+        "{reason}"
+    );
+    assert!(
+        reader
+            .endpoint()
+            .search(f.space, "after reading the warning".into(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        api.call::<ops::MessageSend>(&input).await.reply,
+        Reply::Completed { .. }
+            | Reply::Reported {
+                outcome: Outcome::DurablyQueued,
+                ..
+            }
+    ));
+    until(async || {
+        !reader
+            .endpoint()
+            .search(f.space, "after reading the warning".into(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    api.close().await;
+    f.close().await;
+}

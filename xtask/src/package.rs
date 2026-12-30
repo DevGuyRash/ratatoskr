@@ -145,6 +145,7 @@ pub fn fixtures(program: &Program, tree: &str) -> Vec<String> {
         "adapter-reference",
         "test-support",
         "test-clock",
+        "dev-logs",
     ];
     let mut found = Vec::new();
     for line in tree.lines() {
@@ -342,6 +343,7 @@ fn stage(
         let program = program.file_name();
         let target = staging.join("usr/bin").join(&program);
         copy(&binaries.join(&program), &target)?;
+        crate::logging::release_binary(&std::fs::read(&target).map_err(|e| e.to_string())?)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

@@ -75,7 +75,12 @@ impl EndpointRuntime {
         let (origin, network) = if let Some(space) = successor {
             self.successor_network(space).await?
         } else {
-            (self.broker_origin().await?, self.broker_network().await?)
+            let origin = self.broker_origin().await?;
+            self.endpoint()
+                .record_broker_origin(&origin)
+                .await
+                .map_err(domain)?;
+            (origin, self.broker_network().await?)
         };
         let mut url =
             url::Url::parse(&origin).map_err(|_| crate::Error::malformed("broker origin"))?;

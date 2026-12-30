@@ -1064,6 +1064,11 @@ where
             // A request marked by restore stays `outcome-unknown: evidence-gap` until a
             // reconciler resolves it; no executor re-executes it (§10.3).
             let request = attempt.record().statement.request_id;
+            rtk_env::log::link(
+                Some(request),
+                Some(attempt.record().statement.attempt_id),
+                None,
+            );
             if self
                 .primary
                 .state(

@@ -76,6 +76,9 @@ pub struct ClassReport {
     /// Platform guidance for a user installation that cannot provide S2 custody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s2_guidance: Option<String>,
+    /// Why X2 confinement is unavailable for this endpoint, even if a separate tool can run confined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x2_unavailable: Option<String>,
 }
 
 /// Install the signed distribution; system installation requires OS consent.
@@ -1207,6 +1210,9 @@ pub struct IdentityVetoRequest {
 /// Public key material and its declared roles, never private material.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct KeyView {
+    pub forge_advisories: Vec<String>,
+    pub signer_disclosure: Option<String>,
+    pub fingerprint: Option<String>,
     pub key: ControllerKeyId,
     #[schemars(
         description = "Canonical RCE artifact: KeyMaterial. Signatures and authority are verified by the executor."
@@ -1216,9 +1222,11 @@ pub struct KeyView {
         description = "Canonical RCE artifact: RoleBinding. Signatures and authority are verified by the executor."
     )]
     pub bindings: Vec<Rce<rtk_proto::RoleBinding>>,
+    pub attestations: Vec<rtk_labels::ux::KeyAttestation>,
     pub revoked: bool,
     #[schemars(with = "Option<Via<Timestamp>>")]
     pub external_status_checked_at: Option<Timestamp>,
+    pub external_status_warning: Option<String>,
 }
 
 /// Read or rotate this endpoint's custodian key.

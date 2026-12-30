@@ -173,10 +173,10 @@ pub use ceremony::{
 pub use clear::{ClearFrame, ClearMessage, travels_clear};
 pub use consent::{
     AskAnswer, BindingRole, BridgeTarget, BrokerConsentFilter, ConsentAction, ConsentDecision,
-    ConsentManifest, ConsentOpening, ConsentRule, ConsentScope, ConsentSubject,
-    ControllerSetChange, ControllerSignature, ControllerStatement, ControllerStatementBody,
-    DerivativePolicy, DerivativeValue, DeviceNarrowing, RoleBinding, SealedConsent,
-    SignedControllerStatement,
+    ConsentManifest, ConsentOpening, ConsentReissue, ConsentRenewal, ConsentRule, ConsentScope,
+    ConsentSubject, ControllerSetChange, ControllerSignature, ControllerStatement,
+    ControllerStatementBody, DerivativePolicy, DerivativeValue, DeviceNarrowing, RoleBinding,
+    SealedConsent, SignedControllerStatement,
 };
 pub use custodian::{
     CustodianRecipient, CustodyBackup, ExternalClass, IngestOrigin, IngestRequest, IngestResult,
@@ -204,7 +204,7 @@ pub use header::{
 };
 pub use identity::{
     Admitter, ControllerSet, CustodianKeyCertificate, DeviceCertificate, JoinConsent, KeyMaterial,
-    KeyPackageRef, PrincipalCredential, PrincipalKind, SponsoredAdmission,
+    KeyPackageRef, PasskeyKind, PrincipalCredential, PrincipalKind, SponsoredAdmission,
 };
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
 pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};

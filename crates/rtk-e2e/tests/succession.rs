@@ -374,6 +374,69 @@ fn intact_refusals_show_the_fresh_recovery_entry_point() {
 }
 
 #[test]
+fn a_transparent_group_protects_bundles_after_restart_without_its_home() {
+    run_journey(|| async {
+        let world = World::new().await;
+        let first = world.start(world.env.seed, None).await.unwrap();
+        let mut a = Seat::new(&world.env, &world.pki, &first, 9263).await;
+        let owner = &a.member.endpoint;
+        let space = owner
+            .create_space(
+                world.pki.template(rtk_policy::SpaceTemplate::Forum),
+                SpaceKind::Group,
+            )
+            .await
+            .unwrap();
+        owner.publish_space(&a.client, space).await.unwrap();
+        name_successor(&a, space).await;
+        let before = a.say(space, "original").await;
+        a.sees(space, before, &["original"]).await;
+        a.client.register_endpoint_state().await.unwrap();
+        a.client.stop().await.unwrap();
+        first.shutdown().await;
+        let proposal = world.propose(space, SECOND).await.unwrap();
+        let vote = a.vote(&proposal).await;
+        let decision = Appointment {
+            continuity: None,
+            statement: vote.statement.decision.clone(),
+            votes: vec![vote],
+        };
+        let second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+        owner
+            .adopt_succession(proposal, decision, second.installed(space).await.unwrap())
+            .await
+            .unwrap();
+        // Reopen without simulating a startup response from the lost home.
+        let db = rtk_store::EndpointStore::open(&a.member.db).unwrap();
+        let config = world.pki.config(a.member.keystore.clone(), 10263);
+        a.member.endpoint = rtk_sdk::Endpoint::open(db, config).await.unwrap();
+        a.connect(&world, space, second.local_addr()).await;
+        let text = "the replacement can read this but the courier cannot";
+        let after = a.say(space, text).await;
+        a.sees(space, after, &["original", text]).await;
+        let owner = &a.member.endpoint;
+        let files = owner
+            .export_bundle(space, before, rtk_proto::MAX_BUNDLE_LEN, 100)
+            .await
+            .unwrap();
+        let mut found = false;
+        for file in files {
+            assert!(!file.windows(text.len()).any(|w| w == text.as_bytes()));
+            let bundle = rtk_proto::UnverifiedBundle::decode(&file)
+                .unwrap()
+                .verify(&owner.device_key())
+                .unwrap();
+            found |= bundle.items().iter().any(|item| matches!(item,
+                rtk_proto::BundleItem::Sequenced(d) if d.annotation.statement.seq == after && !d.mls.is_empty()
+            ));
+        }
+        assert!(found, "the protected message must travel in the bundle");
+        a.client.stop().await.unwrap();
+        second.shutdown().await;
+    });
+}
+
+#[test]
 fn no_intact_offer_or_installation_after_a_restore_closed_the_space() {
     run_journey(|| async {
         let mut world = World::new().await;

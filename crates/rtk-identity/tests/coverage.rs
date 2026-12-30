@@ -26,6 +26,7 @@ fn credentials_require_a_pinned_root_valid_signature_and_current_interval() {
     .unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            enrollment_passkey: None,
             home_nonce: None,
             principal_id: PrincipalId::from_bytes([2; 16]),
             org,

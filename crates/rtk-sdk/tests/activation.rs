@@ -555,6 +555,10 @@ async fn a_view_once_wake_leaves_the_view_to_the_agent() {
     // It took the view and failed: nobody is shown the message again, and its sender is told.
     bob.finish_activation(run, failed).await.unwrap();
     assert_eq!(t.state(message).await, InboxState::ViewConsumedUnconfirmed);
+    assert_eq!(
+        bob.history_entry(message).await.unwrap().unwrap().status,
+        rtk_sdk::HistoryStatus::Burned
+    );
     t.clock.advance(DurationMs::from_mins(30));
     assert!(bob.prepare_activation(16).await.unwrap().is_none());
     assert!(bob.unread(16).await.unwrap().messages.is_empty());
@@ -575,6 +579,84 @@ async fn a_view_once_wake_leaves_the_view_to_the_agent() {
     assert!(t.told(named).await.is_empty(), "nothing was read yet");
     let view = bob.take_view(named).await.unwrap();
     assert_eq!(view.text.as_deref(), Some("again"));
+    t.close().await;
+}
+
+/// PRD §8.4–5: a lost attempt spends exactly one view. On the last one the
+/// sender still learns of the loss, but no opening remains for a new report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_erases_only_the_last_view_and_its_report_opening() {
+    let t = Pair::new(9144).await;
+    let alice = &t.alice.endpoint;
+    let recipient = alice
+        .accept_reports(
+            false,
+            DurationMs::from_mins(30),
+            t.pki.now().saturating_add(DurationMs::from_hours(1)),
+        )
+        .await
+        .unwrap();
+    let declaration = alice
+        .declare_reporting(rtk_sdk::ReportingPolicy {
+            space: t.space,
+            recipient: Some(recipient),
+        })
+        .await
+        .unwrap();
+    t.a.wait_accepted(declaration, WAIT).await.unwrap();
+    let mut compose = t.text("two attempts", WakeLevel::None);
+    compose.burn = Some(HeaderBurnClass {
+        triggers: BurnClass::new([BurnTrigger::AfterNReads { n: 2 }]),
+        hide_until_floor: false,
+    });
+    let message = t.sends(compose).await;
+    let has_opening = |member: &Member| -> bool {
+        let key = [
+            message.space.as_bytes().as_slice(),
+            &message.seq.0.to_be_bytes(),
+        ]
+        .concat();
+        rusqlite::Connection::open(&member.db)
+            .unwrap()
+            .query_row(
+                "SELECT secret IS NOT NULL FROM sdk_records WHERE kind='message' AND key=?1",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    t.bob.endpoint.take_view(message).await.unwrap();
+    let t = t.restart().await;
+    assert!(has_opening(&t.bob));
+    assert_eq!(
+        t.bob.endpoint.preservable(message).await.unwrap(),
+        Some(t.alice.principal)
+    );
+    t.b.flush();
+    eventually(&t.alice.endpoint, || async {
+        t.alice.endpoint.denial(message).await.unwrap() == Some(Outcome::ViewConsumedUnconfirmed)
+    })
+    .await;
+    // A second attempt must sign a distinct receipt, even on the manual clock.
+    t.clock.advance(DurationMs::from_secs(1));
+    let last = t.bob.endpoint.take_view(message).await.unwrap();
+    assert_eq!(last.text.as_deref(), Some("two attempts"));
+    let t = t.restart().await;
+    let bob = &t.bob.endpoint;
+    assert_eq!(t.state(message).await, InboxState::ViewConsumedUnconfirmed);
+    assert_eq!(
+        bob.dispatch(message).await.unwrap_err().outcome(),
+        Outcome::ViewConsumedUnconfirmed
+    );
+    assert_eq!(
+        (bob.preservable(message).await.unwrap(), has_opening(&t.bob)),
+        (None, false)
+    );
+    assert_eq!(
+        bob.history_entry(message).await.unwrap().unwrap().status,
+        rtk_sdk::HistoryStatus::Burned
+    );
+    assert!(has_opening(&t.alice));
     t.close().await;
 }
 
@@ -923,7 +1005,7 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     let key = key.unwrap().unwrap();
     let signed = |message| {
         let receipt = Receipt::new(
-            ReceiptKind::ActedUpon,
+            ReceiptKind::AcknowledgedByEndpoint,
             ReceiptSubject::Message(message),
             Issuer::Device(t.bob.device),
             t.clock.now(),
@@ -933,16 +1015,16 @@ async fn a_former_member_answers_only_for_what_was_sent_before_it_left() {
     // Send the valid one last so its arrival proves that both refusals were processed.
     let receipts = vec![signed(early), signed(after), signed(again), signed(before)];
     t.broker.hand_receipts(t.alice.device, receipts).await;
-    let acted = async |message| {
+    let acknowledged = async |message| {
         let receipts = alice.receipts(message).await.unwrap();
         receipts
             .iter()
-            .any(|receipt| receipt.kind() == ReceiptKind::ActedUpon)
+            .any(|receipt| receipt.kind() == ReceiptKind::AcknowledgedByEndpoint)
     };
-    eventually(alice, || async { acted(before).await }).await;
-    assert!(!acted(after).await);
-    assert!(!acted(early).await);
-    assert!(acted(again).await);
+    eventually(alice, || async { acknowledged(before).await }).await;
+    assert!(!acknowledged(after).await);
+    assert!(!acknowledged(early).await);
+    assert!(acknowledged(again).await);
     t.close().await;
 }
 
@@ -1125,12 +1207,17 @@ async fn a_late_receipt_does_not_replace_a_newer_attempt() {
     let dispatch = ReceiptKind::DispatchAttempted;
     let earlier = signed(dispatch, first, Some(WakeTier::B));
     let receipts = vec![
+        signed(ReceiptKind::BridgePosted, last, None),
+        signed(ReceiptKind::WrittenToPty, last, Some(WakeTier::C)),
+        signed(ReceiptKind::SecretUsed, last, None),
+        signed(ReceiptKind::AcknowledgedByAgent, last, None),
+        signed(ReceiptKind::ActedUpon, last, None),
         earlier.clone(),
         signed(dispatch, last, Some(WakeTier::D)),
         signed(dispatch, last, Some(WakeTier::B)),
         earlier,
         // A different kind at the end confirms the entire batch has been processed.
-        signed(ReceiptKind::ActedUpon, last, None),
+        signed(ReceiptKind::InjectedIntoContext, last, Some(WakeTier::A)),
     ];
     t.broker.hand_receipts(t.alice.device, receipts).await;
     eventually(alice, || async {
@@ -1139,9 +1226,19 @@ async fn a_late_receipt_does_not_replace_a_newer_attempt() {
             .await
             .unwrap()
             .iter()
-            .any(|r| r.kind() == ReceiptKind::ActedUpon)
+            .any(|r| r.kind() == ReceiptKind::InjectedIntoContext)
     })
     .await;
+    for receipt in alice.receipts(message).await.unwrap() {
+        assert!(!matches!(
+            receipt.kind(),
+            ReceiptKind::BridgePosted
+                | ReceiptKind::WrittenToPty
+                | ReceiptKind::SecretUsed
+                | ReceiptKind::AcknowledgedByAgent
+                | ReceiptKind::ActedUpon
+        ));
+    }
     let attempts: Vec<_> = alice
         .receipts(message)
         .await

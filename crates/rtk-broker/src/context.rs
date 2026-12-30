@@ -89,6 +89,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) retention_changed: tokio::sync::Notify,
     pub(crate) kt: Arc<crate::kt::KtLog>,
     pub(crate) publisher: Option<Arc<crate::witnessing::Publisher>>,
+    pub(crate) operator: crate::operator::Publication,
     pub(crate) state_directory: std::path::PathBuf,
     pub(crate) mirror_directory: std::path::PathBuf,
     pub(crate) audit: crate::audit::AuditStore,
@@ -488,9 +489,9 @@ where
                     {
                         crate::router::AuthorityChange::PrincipalStatus(record.status)
                     } else {
-                        crate::router::AuthorityChange::Core(
+                        crate::router::AuthorityChange::Core(Box::new(
                             crate::journal::authority_record(entry.body())?.0,
-                        )
+                        ))
                     };
                     Ok(crate::router::CommittedAuthority {
                         head: entry.head(),

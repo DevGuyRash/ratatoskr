@@ -77,7 +77,11 @@ pub fn operator_statement(config: &OperatorConfig) -> OperatorStatement {
         jurisdiction: config.jurisdiction.clone(),
         independence: config.independence.clone(),
         client_ip_retention: config.client_ip_retention.clone(),
-        session_log_retention: config.session_log_retention.clone(),
+        session_log_retention: format!(
+            "{}. {} (up to seven days)",
+            config.session_log_retention,
+            rtk_env::log::NOTICE
+        ),
         audit_log_retention: config.audit_log_retention.clone(),
         delivery_record_retention: config.delivery_record_retention.clone(),
         link_webhook_log_retention: config.link_webhook_log_retention.clone(),
@@ -1335,7 +1339,13 @@ where
         None => broker,
     };
     let broker = match &config.operator.inclusion {
-        Some(path) => broker.operator_inclusion(decode(&read(&config.state_path(path))?)?),
+        Some(path) => {
+            let bytes = read(&config.state_path(path))?;
+            match decode(&bytes) {
+                Ok(release) => broker.operator_release(release),
+                Err(_) => broker.operator_inclusion(decode(&bytes)?),
+            }
+        }
         None => broker,
     };
     let broker = match &config.journal.witnessed_heads {

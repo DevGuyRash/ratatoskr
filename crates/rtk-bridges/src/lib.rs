@@ -25,6 +25,7 @@ pub mod outbound;
 pub mod platform;
 pub mod principal;
 pub mod registration;
+mod routing;
 pub mod sender;
 pub mod service;
 pub mod start;

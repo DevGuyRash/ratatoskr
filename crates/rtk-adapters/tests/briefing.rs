@@ -24,6 +24,7 @@ fn message(seq: u64, wake: bool, body: Body) -> BriefingMessage {
         shared: None,
         host_readable: false,
         wake,
+        context_only: false,
         flags: NotificationFlags::default(),
         origin: None,
         body,

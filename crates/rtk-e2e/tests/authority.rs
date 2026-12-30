@@ -554,6 +554,43 @@ async fn device_code_enrollment_needs_a_human_ceremony_on_a_separate_device() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unprovisioned_hsm_never_generates_an_approval_key_on_disk() {
+    let mut org = Org::new();
+    let setting = org.directory().join("approval-store");
+    if setting.exists() {
+        std::fs::remove_file(setting).unwrap();
+    }
+    let daemon = Daemon::start(org.state.path()).await;
+    let (operator, _) = org.enroll_human(&daemon, 2).await;
+    let agent = rtk_types::PrincipalId::from_bytes([7; 16]);
+    let provision = org.command(rtk_authority::ProvisionApprovalKey {
+        principal: agent,
+        accountable_operator: operator.principal,
+        operator_separation: rtk_types::ControllerSeparation::Cc1,
+        keys_on_agent_host: false,
+    });
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::ProvisionApprovalKey(provision))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::TargetUnavailable
+    );
+    assert_eq!(
+        daemon
+            .call(AuthorityRequest::OrgManagedControllers(agent))
+            .await
+            .err()
+            .unwrap()
+            .outcome(),
+        Outcome::NotAdmitted
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn org_managed_enrollment_is_admitted_by_the_org_and_says_so() {
     use rtk_authority::ProvisionApprovalKey;
     let mut org = Org::new();
@@ -867,7 +904,7 @@ async fn the_status_monitor_polls_registered_bindings_and_one_failing_source_sta
         panic!("key bindings")
     };
     assert_eq!(bindings.len(), 2);
-    assert!(bindings.iter().all(|(_, revoked, _)| !revoked));
+    assert!(bindings.iter().all(|entry| !entry.revoked));
 
     let observed = |authority, key| AuthorityRequest::MonitoredKeys {
         authority: Box::new(authority),
@@ -3797,6 +3834,15 @@ async fn headless_cli_joins_the_provisioned_org_after_separate_approval() {
 
 /// `rtk --json …` against the running daemon `at`.
 fn ask(at: &Daemon, directory: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    ask_with(at, directory, args, std::process::Stdio::null())
+}
+
+fn ask_with(
+    at: &Daemon,
+    directory: &std::path::Path,
+    args: &[&str],
+    input: std::process::Stdio,
+) -> serde_json::Value {
     let output = std::process::Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
         .current_dir(directory)
         .env_clear()
@@ -3804,6 +3850,7 @@ fn ask(at: &Daemon, directory: &std::path::Path, args: &[&str]) -> serde_json::V
         .env("RTK_API_TOKEN", at.token.as_str())
         .arg("--json")
         .args(args)
+        .stdin(input)
         .output()
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).expect("CLI envelope");
@@ -3820,6 +3867,12 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     use serde_json::json;
     let mut org = Org::new();
     let (provision, kt) = org.enrollment_broker();
+    let config = org.directory().join("enrollment-broker.toml");
+    let mut settings = std::fs::read_to_string(&config).unwrap();
+    settings.push_str(
+        "\n[rate]\nprobationary_divisor = 4\nlink_creations = { count = 4, per_ms = 3600000 }\n",
+    );
+    std::fs::write(config, settings).unwrap();
     let service = start_enrollment_host(&org).await;
     // As the organization sets its machines up: they know its server and its log.
     let machine = || {
@@ -4032,6 +4085,19 @@ async fn an_enrollment_link_hands_an_orgs_ticket_to_the_machine_its_creator_comp
     let published = org.kt_devices(&service, agent).await;
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].admitted_by, Admitter::OrgEnrollment(org.org));
+    // The org admits this device itself. Its first paste uses its whole probationary share.
+    let file = agents.path().join("paste.txt");
+    std::fs::write(&file, "shared by link").unwrap();
+    let paste = || {
+        ask_with(
+            &new,
+            agents.path(),
+            &["paste"],
+            std::fs::File::open(&file).unwrap().into(),
+        )
+    };
+    assert!(paste()["result"]["share_url"].is_string());
+    assert_eq!(paste()["outcome"], "overloaded");
     for daemon in [new, host, service] {
         daemon.stop().await;
     }

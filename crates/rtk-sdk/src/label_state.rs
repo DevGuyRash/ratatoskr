@@ -102,8 +102,14 @@ fn cached_inputs(
         &generations,
         ctx.now,
     );
-    let facts =
-        crate::runtime_facts::facts(ctx, &declarations, &record.policy, &input, &inventory)?;
+    let facts = crate::runtime_facts::facts(
+        ctx,
+        &declarations,
+        &record.policy,
+        &record.group.history,
+        &input,
+        &inventory,
+    )?;
     #[cfg(feature = "calls")]
     let facts = crate::calls::label_facts(ctx, record.space, facts)?;
     let mut from = rtk_types::Timestamp::UNIX_EPOCH;
@@ -921,6 +927,11 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         .collect();
     let mut operator_statements = input.operator.statements.clone();
     operator_statements.extend(crate::operator_labels::storage_facts(ctx, space)?);
+    operator_statements.extend(crate::space_archive::notices(
+        &record.group.history,
+        input.roster.iter().map(|member| &member.certificate),
+    ));
+    operator_statements.extend(crate::transparency::operator_history(ctx)?);
     Ok(SpaceInventories {
         operator_statements,
         declarations: signed_declarations,

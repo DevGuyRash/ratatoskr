@@ -603,6 +603,8 @@ impl Tx<'_> {
                 | "label-member-host-parties"
                 | "label-current-devices"
                 | kind::PARTNER_ORG
+                | crate::operator_labels::HOME_ORIGIN
+                | crate::transparency::OPERATORS
                 | "label-operator-signer"
                 | "label-operator-effects"
                 | "label-operator-parties"

@@ -49,6 +49,7 @@ qrcodegen.workspace = true
 
 [features]
 test-clock = ["rtk-env/test-clock"]
+dev-logs = ["rtk-env/dev-logs"]
 default = ["rehearse", "ohttp"]
 ohttp = ["rtk-sdk/ohttp"]
 rehearse = ["dep:rtk-harness"]

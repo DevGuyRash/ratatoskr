@@ -232,7 +232,7 @@ fn verify(
         let rtk_proto::Issuer::Device(device) = statement.issuer() else {
             continue;
         };
-        if statement.kind() != rtk_proto::ReceiptKind::AcknowledgedByAgent
+        if !statement.kind().acknowledges()
             || statement.subject() != &rtk_proto::ReceiptSubject::Message(target)
             || issuers.iter().any(|(issuer, ..)| *issuer == device)
         {
@@ -242,6 +242,10 @@ fn verify(
             unknown = true;
             continue;
         };
+        if !crate::activation::authorized_report(ctx, principal, statement.kind())? {
+            unknown = true;
+            continue;
+        }
         let key = match known.get(&device) {
             Some(authority) if receipt.verify(&authority.key).is_ok() => Some(authority.key),
             _ => crate::facts::historical_key(ctx.tx, device, receipt)?,

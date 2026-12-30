@@ -146,6 +146,7 @@ pub async fn issue<P: PrimaryStore + JournalApplier, J: JournalStore>(
             created_at: NOW,
             source_label: ConfidentialityLabel::Sealed,
             level: LinkLevel::L1,
+            view_kind: None,
             content_digest: [0; 32],
         },
         b"",

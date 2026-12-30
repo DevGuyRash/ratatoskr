@@ -12,9 +12,11 @@ When `remote-broker.rce` is present, native box opening currently accepts only t
 
 `rtk open <locator>` accepts the SDK's native `ratatoskr:loc/…` and web `https://<home-broker>/r#…` forms and sends the opaque locator to the authenticated local daemon for resolution (PRD §6.12). The result of `locator.resolve` identifies its target with `kind`. A message opens at its latest visible version, with `edited` naming the original when superseded. A thread opens with its title and parent space, and a space opens with its current metadata. Unknown and invisible targets receive the same `not-visible` response. A local tombstone returns `target-burned`. Locators use local membership state and do not need a link-box KT trust file.
 
-After decryption exposes only creator/device hints, the opener posts canonical RCE `LookupIdentifier::Principal` to `/v1/kt/lookup` and reads the signed note at `/v1/kt/checkpoint` on the pinned origin. It evaluates actual witness cosignatures against the provisioned policy, then calls `UnverifiedBox::verify_online`. Missing trust inputs or a stale/non-quorate head fail closed with `policy-input-stale` (PRD §4.11); no plaintext is released before authenticated provenance. A valid signature binds the link ID, creator, device, time, source label, level and content digest.
+After decryption exposes only creator/device hints, the opener posts canonical RCE `LookupIdentifier::Principal` to `/v1/kt/lookup` and reads the signed note at `/v1/kt/checkpoint` on the pinned origin. It evaluates actual witness cosignatures against the provisioned policy, then calls `UnverifiedBox::verify_online`. Missing trust inputs or a stale/non-quorate head fail closed with `policy-input-stale` (PRD §4.11); no plaintext is released before authenticated provenance. A valid signature binds the link ID, creator, device, time, source label, level, view kind when present and content digest.
 
-Human output writes the verified content. Native JSON output identifies `cli.json.native-link-box/1` and the existing `link.l1` or `link.l2` capability. Its completed reply contains `content` as an array of byte values and `provenance` as the signed `rtk-links::linkbox::Provenance` record. This schema preserves opaque box content and its authenticated provenance. Typed refusals retain the catalogue operation's reported envelope and canonical exit code.
+Create a single-use paste with `rtk paste --once < file`. Give the recipient the complete URL, including its private fragment. To read it, use `rtk open --redeem "$URL"`. For a repeatable paste, omit `--redeem`. Use `rtk --json open --redeem "$URL"` for the original bytes in `reply.result.content`. The daemon operations `link.open` and `link.redeem` return messages. They refuse a paste with `target-mismatch` and leave the read available, even when the file contains a valid message snapshot.
+
+Human output renders messages only when the creator signed the view as a snapshot. It treats pastes and older boxes without a signed kind as opaque bytes. Native JSON output identifies `cli.json.native-link-box/1` and the existing `link.l1` or `link.l2` capability. Its completed reply contains `content` as an array of byte values and `provenance` as the signed `rtk-links::linkbox::Provenance` record. This schema preserves opaque box content and its authenticated provenance. Typed refusals retain the catalogue operation's reported envelope and canonical exit code.
 
 ## Enrolling a headless agent
 
@@ -149,13 +151,15 @@ Hooks and file drop work with both kinds of install.
 
 `rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop. Tier C is `capability-absent`: no harness configuration has a signed release record.
 
-To brief an agent you run interactively, install its lifecycle hooks (tier B) and start it with `RTK_AGENT=<name>`, or `RTK_API_TOKEN`, in its environment:
+To brief an agent you run interactively, install its lifecycle hooks (tier B).
 
 ```sh
 rtk adapter hooks install claude-code   # or codex; also: inspect, remove
 ```
 
-Every other session is left alone. Codex runs the hooks only after you review them with `/hooks`.
+Start the session with `RTK_AGENT=<name>` or the agent's `RTK_API_TOKEN`, or run it in a workspace already bound to that agent's device by `rtk enroll`. A name or token must agree with the workspace binding. With no agent selected, `rtk inbox hook` prints nothing and succeeds. Setting `RTK_STATE_DIR` only locates the installation. Ordinary commands still use its first principal by default.
+
+Codex runs the hooks only after you review them with `/hooks`.
 
 ## Finding a space or principal
 
@@ -181,6 +185,10 @@ Search shows the name, principal ID and three independent declarations. In this 
 `directory card` shows your listing policy and card even if the operator suppresses it. The three classes and introduction policy change at most once an hour. A refused change says how long to wait. The daemon's owner lists its agents by naming one in `principal`. An agent cannot list itself.
 
 Add `space` to list, edit or unlist a space instead. That takes the `list` right and nothing more. The space's name, label, history line and egress summary follow from the space, so only the other fields can be written. Listed by an administrator, a space that so far only took invitations takes join requests as well, unless its policy says otherwise; a holder of `list` alone leaves that as it is.
+
+A polling-only agent (tier E) needs to run `rtk inbox` to see messages. Even when the broker grants a wake, no command starts and no briefing reaches an idle agent. The sender can see validation without a dispatch or injection receipt.
+
+To keep a busy space as background until someone addresses this agent, run `rtk wake respond-only-when-addressed --args '{"space":"SPACE_ID","enabled":true}'` with the space ID. A direct audience, a wake target, a mention or a reply addresses you. Other messages remain in the inbox and appear as context in the next briefing. The choice stays on this device for this agent. Set `enabled` to `false` to go back to the space rule.
 
 Whether you can be started for a wake, and your quiet hours if you choose to show them, are for the members of spaces you share, never for the directory. `rtk wake set-quiet-hours` sets the hours; `show_quiet_hours` lets members see them as whole hours in UTC, and they follow a later change within about an hour.
 
@@ -313,6 +321,8 @@ The Linux `keep_little` process test checks the live server log, both devices an
 
 Use `rtk bundle export --space "$space" --output-dir trip` to write the signed bundle files in transport order. The directory must be new. The client creates it privately and writes numbered files beginning with `000001.rtk`. Use `--after N` to start after a sequence number, `--include-outbox` to include prepared offline sends, or `--qr` to write printable SVGs beside the numbered binary parts. Imported messages remain readable under the usual freshness and retention rules. They never wake an agent. The files contain ciphertext and visible transport metadata. Keep them private.
 
+Even in a transparent space, a courier can see headers but cannot read messages from the files or QR codes. The broker can still read them. For offline sends, give the export to a connected member who shares the sending device’s group epoch. Their import opens the transport encryption and forwards the original signed sends to the sequencer. Import history in order so the device applies membership changes before opening later messages.
+
 For a newcomer, export on the device that admitted them after they answered the invitation and the sequencer accepted the Add. Omit `--after` or choose a position before the Add. The export includes the outstanding encrypted Welcome before the messages that depend on it. No separate invitation file is needed.
 
 Run `rtk bundle export --space "$space" --qr` to print numbered codes directly in a wide Unicode terminal with ANSI colors. If lines wrap, reduce the font size or use `--output-dir trip` and print the SVGs with their white borders intact. Both forms work without extra software. The CLI releases each sequence before fetching the next. With `--json` and no output directory, the command returns staged transfers for one sequence. Read and remove the transfers in `items`. Use `--args` to pass each `next_cursor` as `cursor` with the same arguments until `next_cursor` is null. Messages added after the first page belong to a later export. On `bundle-stale`, discard the partial export and begin again.
@@ -352,6 +362,18 @@ A redeemer is shown a code and waits for you. `rtk link get LINK` shows who wait
 
 `rtk dm` to a principal you share no space with introduces you to it: it answers `ceremony-required`, and the daemon seals the invitation to the peer's devices. Add `--note` to say who you are. The peer sees it in `rtk airlock list` and accepts or declines it through `rtk confirm`, or drops it with `rtk airlock decline`. An unanswered introduction burns after 14 days. `rtk airlock list` also shows what became of the ones you sent.
 
+`rtk dm WHO` reopens the most recent direct space you both use. If both daemons ask at once, one proposal goes ahead and the other is withdrawn. You still decide whether to join. Use `rtk dm WHO --new` for a separate topic. If two spaces were already admitted, both remain usable. The first join of the other party dates each conversation, and the greater space ID wins a tie.
+
+When you link another computer, keep a computer already in the conversation online. Your daemon asks the new one to join each direct space. Its admission rules decide whether it joins automatically, asks you in `rtk airlock list`, or refuses. Check the other party and the space ID before confirming. The new computer sees messages from its admission onward. If you declined or let the question expire, use `rtk invite SPACE YOUR-PRINCIPAL` on the original machine to ask again. Groups still need an invitation.
+
+Closing introductions with `rtk consent broker-filter` keeps out strangers. A member of a space you share can still invite you into a group. After a refusal, their daemon names an existing shared space to the server that already holds its roster. The server checks both memberships. The proposed group stays sealed, and your own admission rules still apply. Without a verifiable shared roster the sender gets `declined-by-recipient-policy`.
+
+**An archive weakens forward secrecy.** Later members can read archived messages. Deleting a message key protects the past only when every recipient has deleted all copies. After a compromise, an update or removal protects future messages only once the attacker loses access to the device.
+
+If a declared custodian uses a device operated by an organization, the space label and `rtk archive read` name that organization. Principal-held keys do not give the principal’s home organization access.
+
+An archive starts with opt-in. Shortening its retention cannot admit messages that were ineligible when sent. A new default burn trigger applies to future messages. Lowering the ceiling below an archived message’s lifetime deletes its wrapped key on compliant devices, even if the restriction is later lifted.
+
 `rtk archive read` shows what a space's custodians archived, including messages sent before you joined or while a restored device was away. It says `complete` once every custodian that could have more has answered; until then `unanswered` names those still to answer, and `owed` counts the messages nobody has accounted for. `omitted` counts what the custodians say is not archived, such as controls and messages with a burn class. A custodian runs `rtk archive rotate` to destroy the key its burned entries were wrapped to.
 
 `rtk backup create --with-history --output-dir DIR` writes a backup that your recovery code opens. It holds contacts, verification state, the consent manifest and, with `--with-history`, the newest 1024 messages of every space you read in (`--space` for one), up to 16 MiB. Each such space shows that your device keeps a user backup. Before the file is written, and again on restore, the command lists by space how many messages it holds and why it holds no more. The answer says what opens the backup. With `--passphrase-file FILE` that passphrase opens it as well, or alone where this device knows no code of yours, as after a plain `rtk up`.
@@ -379,3 +401,25 @@ Use `rtk reminder set --args '{"at":1893456000000,"note":"check the handoff"}'` 
 State watches emit each validated SSE response immediately. `--timeout-seconds` bounds connection setup and idle reads; it does not bound the entire watch lifetime. The CLI emits any terminal transport error after the responses already received and retains the canonical exit code. MCP stdio streams send standard `notifications/progress` messages when the caller supplies `_meta.progressToken`, and return a bounded batch of observed responses plus the terminal typed outcome when their 60-second call budget expires.
 
 Secret values and stdin bearer lines are read through an owned file descriptor, using preallocated zeroizing storage. Values go directly to the trusted custodian socket, after both the plan-socket and peer-UID checks. A custodian refusal replaces the metadata-plan result with its exact outcome. Generated send idempotency keys are printed on stderr before the local exchange so an unknown outcome can be retried with the same key (PRD §4.10).
+
+## Before giving a delegate access
+
+Check the rights, threads, expiry and secret handles in `rtk delegate list`. A D1 delegate receives scoped plaintext. D2 can reach the parent's state. Signatures identify the delegate. A compromised parent exposes its own content and all scoped content of its D1 and D2 delegates, plus every secret value with SC-3. A handle lets the delegate ask the parent's gate and custodian for uses allowed by policy. If any use is contained, assume the delegate can extract the value.
+
+A remote GD relies on the gateway to enforce its scope. Anyone who steals a bearer credential can act as that delegate. A compromised gateway exposes everything it read for all delegates and every secret its custodian held for them.
+
+Use `rtk space inventory` to see each delegate's principal and class in the parent's declared destinations. Local delegates are announced before credential delivery. Withdrawal follows exit, expiry or revocation through the space sequence, so a disconnected parent can leave a stale entry. The parent's local list also retains recently ended delegates.
+
+At X1, `secret.use` refuses contained process input through an environment variable, a file or standard input. Each requires X2 confinement. The policy names the environment variable or file path. Standard input and the HTTP Basic authorization header have fixed positions and take no name. Every contained use requires a rate limit.
+
+## Checking enforcement
+
+Read `classes.enforcement` in `rtk --json up`. When X2 is unavailable for this endpoint, `classes.x2_unavailable` explains why. On Linux a separate tool launched under confinement can earn X2 for that run alone. A working custodian does not establish confinement.
+
+Use the device ID from `up` or the member list with `rtk explain --args '{"target":{"kind":"device","id":"DEVICE_ID"},"diagram":false}'`. Check `detail.device.declared.unmediated_paths`. X1 controls only the mediated paths and uses secrets only there. A hook can gate one tool while other tools still have direct access to the network, files, processes and credentials. A missing declaration means the class is unknown.
+
+## Who can see the sender
+
+Where sender privacy matters: a deployment that needs it runs Ratatoskr over an anonymity network and accepts that the broker still sees which authenticated device submitted each message.
+
+Check `detail.sender_privacy` in `rtk explain` for a message, wake, request or message locator. MLS encrypts sender data inside the message. The broker still authenticates submissions. Oblivious relays hide IP addresses only for unauthenticated reads. There is no sealed-sender mode.

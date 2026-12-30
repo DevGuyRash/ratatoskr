@@ -442,6 +442,38 @@ impl Running {
             .contains("via mirror bridge")
         })
         .await;
+        // Publishing a standing opt-in waits for the same audience review as a message.
+        for member in [&base.alice, &base.bob, &base.carol] {
+            world::catch_up(member, base.space, &base.alice).await;
+            #[cfg(target_os = "linux")]
+            if member.device == base.bob.device
+                && let Some(person) = &person
+            {
+                let thread = member
+                    .endpoint
+                    .space_info(base.space)
+                    .await
+                    .unwrap()
+                    .main_thread;
+                let error = member
+                    .endpoint
+                    .send_text(base.space, thread, "not sent before review".into())
+                    .await
+                    .unwrap_err();
+                let rtk_sdk::SdkError::CeremonyRequired(proposal) = error else {
+                    panic!("{error}")
+                };
+                let shown = member.endpoint.proposal(proposal).await.unwrap().text;
+                assert!(
+                    shown.contains("bridge-opt-in")
+                        && shown.contains(&view.registration.to_string()),
+                    "{shown}"
+                );
+                person.confirms(&bob, proposal).await;
+                continue;
+            }
+            world::review_destinations(member, base.space).await;
+        }
         awaited("Bob's opt-in at the bridge", || async {
             base.member
                 .endpoint
@@ -2136,6 +2168,33 @@ async fn writes(daemon: &Daemon, space: SpaceId, text: &str) {
     );
 }
 
+async fn bobs_pair(r: &Running) -> SpaceId {
+    world::until(&r.base.bob.endpoint, || async {
+        for space in r.base.bob.endpoint.spaces().await.ok()? {
+            let info = r.base.bob.endpoint.space_info(space).await.ok()?;
+            if matches!(info.kind, rtk_sdk::SpaceKind::BridgedPair { .. }) {
+                return Some(space);
+            }
+        }
+        None
+    })
+    .await
+}
+
+async fn pair_hears(endpoint: &rtk_sdk::Endpoint, space: SpaceId, text: &str) -> bool {
+    for row in endpoint.history(space).await.unwrap() {
+        if let Ok(view) = endpoint.visible_message(row.message).await
+            && let rtk_proto::Payload::External(data) = view.payload
+            && serde_json::from_slice::<serde_json::Value>(&data.content).unwrap()["text"] == text
+        {
+            return true;
+        }
+    }
+    false
+}
+
+const CHOOSE: &str = "Start your message with “to name@org” to choose a conversation.";
+
 /// A person texts the bridge's number to talk to Bob: a bridged pair opens, and what the two say
 /// goes only between them, while the bridge's other conversation goes on (PRD §17.6 "Start
 /// talking").
@@ -2183,30 +2242,13 @@ async fn start_talking() {
     })
     .await;
     // Bob's own consent answers through his daemon's worker, and he joins the pair.
-    let pair = world::until(&r.base.bob.endpoint, || async {
-        for space in r.base.bob.endpoint.spaces().await.ok()? {
-            let info = r.base.bob.endpoint.space_info(space).await.ok()?;
-            if matches!(info.kind, rtk_sdk::SpaceKind::BridgedPair { .. }) {
-                return Some(space);
-            }
-        }
-        None
-    })
-    .await;
+    let pair = bobs_pair(&r).await;
     let hello = r
         .fake
         .text_message(&r.url, "TALK2", caller, "is this Bob?", &[], seconds());
     assert_eq!(r.delivers(&hello).await, 200);
-    awaited("Bob to hear the caller in their own space", || async {
-        for row in r.base.bob.endpoint.history(pair).await.unwrap_or_default() {
-            if let Ok(view) = r.base.bob.endpoint.bridge_message(row.message).await
-                && let rtk_proto::Payload::External(external) = view.payload
-                && String::from_utf8_lossy(&external.content).contains("is this Bob?")
-            {
-                return true;
-            }
-        }
-        false
+    awaited("Bob to hear the caller in their own space", || {
+        pair_hears(&r.base.bob.endpoint, pair, "is this Bob?")
     })
     .await;
     // Bob opted in to every bridge of this operator there, so his plain answer reaches the caller.
@@ -2251,7 +2293,7 @@ async fn start_talking() {
     carol.narrow_consent(pki, vec![asks], &kept).await;
     let carols = Daemon::start_for(&r.base, carol, r.base.c.clone()).await;
     let carols_worker = BridgeWorker::start(carols.context.clone());
-    let other = "+15550100066";
+    let other = caller;
     let ask = format!("talk {}", world::CAROL_HANDLE);
     let ask = r
         .fake
@@ -2295,7 +2337,37 @@ async fn start_talking() {
     })
     .await;
     writes(&carols, theirs, "Carol here").await;
-    awaited("the other caller to read it", texted(other, "Carol here")).await;
+    awaited("the same caller to read it", texted(other, "Carol here")).await;
+    // Both pairs are open on this number. Refuse before queuing any text.
+    let ambiguous = r.fake.text_message(
+        &r.url,
+        "TALK4",
+        caller,
+        "which conversation?",
+        &[],
+        seconds(),
+    );
+    assert_eq!(r.delivers(&ambiguous).await, 200);
+    awaited("a private choice prompt", texted(caller, CHOOSE)).await;
+    assert!(
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.to == caller && post.text == CHOOSE)
+    );
+    let chosen = r.fake.text_message(
+        &r.url,
+        "TALK5",
+        caller,
+        &format!("to {robert} just for you"),
+        &[],
+        seconds(),
+    );
+    assert_eq!(r.delivers(&chosen).await, 200);
+    awaited("the named counterpart to hear the reply", || {
+        pair_hears(&r.base.bob.endpoint, pair, "just for you")
+    })
+    .await;
     // She takes it back, and what she writes afterwards does not reach the phone.
     let version = completed(
         carols
@@ -2348,6 +2420,10 @@ async fn start_talking() {
         .text_message(&r.url, "MSG1", PHONE, "still me", &[], seconds());
     assert_eq!(r.delivers(&there).await, 200);
     r.hears("still me").await;
+    for space in [pair, theirs] {
+        assert!(!pair_hears(&r.base.member.endpoint, space, "which conversation?").await);
+    }
+    assert!(!pair_hears(&r.base.member.endpoint, theirs, "just for you").await);
     r.close().await;
 }
 
@@ -2646,6 +2722,54 @@ async fn matrix() {
             .any(|post| post.to == asked && post.text.contains("Bridged conversation"))
     })
     .await;
+    let pair = bobs_pair(&r).await;
+    writes(&r.bob, pair, "a question for you").await;
+    awaited("Bob's question in the private room", || async {
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.to == asked && post.text == "a question for you")
+    })
+    .await;
+    let root = r
+        .fake
+        .posts()
+        .into_iter()
+        .find(|post| post.to == asked && post.text == "a question for you")
+        .unwrap();
+    r.fake
+        .matrix_says(&asked, dan, &format!("talk {}", world::CAROL_HANDLE));
+    awaited("a second conversation in the same room", || async {
+        r.fake
+            .posts()
+            .iter()
+            .filter(|post| post.to == asked && post.text.contains("Bridged conversation"))
+            .count()
+            == 2
+    })
+    .await;
+    r.fake.matrix_says(&asked, dan, "no recipient");
+    awaited("a choice before sending", || async {
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.to == asked && post.text == CHOOSE)
+    })
+    .await;
+    r.fake.matrix_event(
+        &asked,
+        dan,
+        "m.room.message",
+        serde_json::json!({
+            "msgtype": "m.text", "body": "my answer",
+            "m.relates_to": {"m.in_reply_to": {"event_id": root.id}}
+        }),
+    );
+    awaited("the reply to reach Bob", || {
+        pair_hears(&r.base.bob.endpoint, pair, "my answer")
+    })
+    .await;
+    assert!(!pair_hears(&r.base.bob.endpoint, pair, "no recipient").await);
     // The same words in the shared room are only words.
     r.fake
         .matrix_says(room, dan, &format!("talk {}", world::BOB_HANDLE));
@@ -2843,6 +2967,8 @@ fn another_registration_posts_while_one_notice_waits_at_the_gate() {
             add.target = target.into();
             completed(bob.call::<ops::NotifyAdd>(&add).await.reply);
         }
+        world::catch_up(&base.alice, base.space, &base.bob).await;
+        world::review_destinations(&base.alice, base.space).await;
         let message = base.says(&base.alice, &base.a, "both channels").await;
         sdk::eventually(&base.bob.endpoint, || async {
             base.bob.endpoint.message_facts(message).await.is_ok()
@@ -2957,6 +3083,8 @@ async fn notices(terms: &'static Terms) {
     world::acknowledge_pending(&base.bob, base.space).await;
     // Not opted in: a notice says that something happened, and not who did it.
     let plain = completed(bob.call::<ops::NotifyAdd>(&add(false)).await.reply);
+    world::catch_up(&base.alice, base.space, &base.bob).await;
+    world::review_destinations(&base.alice, base.space).await;
     tells(&base.alice, &base.a, "the words themselves").await;
     let notices = || -> Vec<serde_json::Value> {
         fake.posts()
@@ -2999,6 +3127,10 @@ async fn notices(terms: &'static Terms) {
     );
     // Opted in: Bob's own name for Alice, and none for Carol, whom he has not named.
     let _ = completed(bob.call::<ops::NotifyAdd>(&add(true)).await.reply);
+    for human in [&base.alice, &base.carol] {
+        world::catch_up(human, base.space, &base.bob).await;
+        world::review_destinations(human, base.space).await;
+    }
     let before = notices().len();
     // The provider limits the first try; the notice is sent later, once.
     fake.fail_next(Fault::RateLimited);
@@ -3066,6 +3198,8 @@ async fn notices(terms: &'static Terms) {
     .await;
     let before = pending();
     world::acknowledge_pending(&base.alice, base.space).await;
+    world::catch_up(&base.alice, base.space, &base.bob).await;
+    world::review_destinations(&base.alice, base.space).await;
     asks(&base.alice, &base.a).await;
     let seen = notices().len();
     tells(&base.alice, &base.a, "after the words of no bridge").await;

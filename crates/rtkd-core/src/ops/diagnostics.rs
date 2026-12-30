@@ -1112,6 +1112,9 @@ async fn explain_endpoint(
                 .find(|key| key.id().is_ok_and(|key| key == id.into()))
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "controller key"))?;
             result.key = Some(rtk_api::dto::KeyView {
+                forge_advisories: Vec::new(),
+                signer_disclosure: None,
+                fingerprint: None,
                 key: id,
                 material: rtk_api::dto::Rce::new(key)
                     .map_err(|_| Error::malformed("controller key"))?,
@@ -1126,6 +1129,8 @@ async fn explain_endpoint(
                     .collect::<Result<_>>()?,
                 revoked: false,
                 external_status_checked_at: None,
+                external_status_warning: None,
+                attestations: Vec::new(),
             });
         }
         let external_key = result.key.as_ref().is_some_and(|key| {
@@ -1298,7 +1303,10 @@ async fn explain_endpoint(
             rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
             rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
             rtk_proto::ReceiptKind::InjectedIntoContext => rtk_api::dto::TraceStage::Injected,
-            rtk_proto::ReceiptKind::AcknowledgedByAgent => rtk_api::dto::TraceStage::Acknowledged,
+            rtk_proto::ReceiptKind::AcknowledgedByAgent
+            | rtk_proto::ReceiptKind::AcknowledgedByEndpoint => {
+                rtk_api::dto::TraceStage::Acknowledged
+            }
             _ => continue,
         };
         lifecycle.push(rtk_api::dto::TraceStep {
@@ -1402,6 +1410,23 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                let queue_claims: Vec<_> = endpoint
+                    .signed_receipts(message)
+                    .await
+                    .map_err(domain)?
+                    .into_iter()
+                    .filter(|r| r.statement.queue_device().is_some())
+                    .collect();
+                if !queue_claims.is_empty() {
+                    detail["queue_deletions"] = serde_json::to_value(queue_claims)
+                        .map_err(|_| Error::malformed("queue deletions"))?;
+                }
+                if let Some(proof) = endpoint.view_tombstone(message).await.map_err(domain)? {
+                    detail["view_tombstone"] = serde_json::to_value(proof)
+                        .map_err(|_| Error::malformed("view tombstone"))?;
+                }
+                detail["sender_privacy"] =
+                    Value::String(rtk_policy::SENDER_PRIVACY_STATEMENT.into());
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
@@ -1562,7 +1587,7 @@ async fn external_key_metadata(
     }
     let mut result = metadata_result(rtk_api::dto::ExplainTarget::Key(id));
     result.detail = Some(
-        serde_json::json!({"properties":properties,"binding_acceptance_scope":"Signature, algorithm, OpenPGP and WebAuthn properties describe the verified binding accepted by the identity authority. Current role and revocation status are separate observations.","external_status_stale":status.as_ref().map(|s|s.stale)}),
+        serde_json::json!({"properties":properties,"role_binding_evidence":rtk_types::EvidenceStatus::Unreviewed,"binding_acceptance_scope":"Signature, algorithm, OpenPGP and WebAuthn properties describe the verified binding accepted by the identity authority. Current role and revocation status are separate observations.","external_status_stale":status.as_ref().map(|s|s.stale).or_else(||accepted.then_some(key.external_status_warning.is_some()))}),
     );
     if diagram {
         let roles = key
@@ -1580,9 +1605,14 @@ async fn external_key_metadata(
                 .map_err(domain)?,
         );
     }
+    let attestation_only = !key.attestations.is_empty()
+        && key
+            .attestations
+            .iter()
+            .all(|a| a.purpose == rtk_proto::BindingRole::IdentityAttestation.kt_name());
     let revoked = key.revoked;
     result.key = Some(key);
-    if !kt_live && !revoked {
+    if !kt_live && !revoked && !attestation_only {
         return serde_json::to_value(rtk_api::dto::Response{operation,schema:operation.spec().schema_id(),reply:rtk_api::dto::Reply::Reported{outcome:Outcome::PolicyInputStale,result:Some(result),proposal_id:None,retry_after:None,reason:Some("Fresh witnessed KT role evidence is unavailable; binding acceptance and monitor observations are shown separately (PRD §4.11).".into())}}).map(Some).map_err(|_|Error::malformed("key evidence response"));
     }
     crate::api::completed(operation, result).map(Some)
@@ -2012,7 +2042,10 @@ async fn preflight_other(
             cached_only: true,
             advisory: true,
             label,
-            open_paths: vec![],
+            open_paths: rtk_sdk::archive_warning(&preview.group.history)
+                .map(str::to_owned)
+                .into_iter()
+                .collect(),
             label_history: vec![],
             destinations: vec![],
             recipients: vec![],

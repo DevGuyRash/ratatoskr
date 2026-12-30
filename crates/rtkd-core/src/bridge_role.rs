@@ -26,6 +26,7 @@ use rtk_bridges::{
     transport::{AuthenticatedFiles, CustodianInbound, CustodianPlatform, Gate},
 };
 use rtk_env::Clock;
+use rtk_env::log::{Step, note};
 use rtk_types::{DurationMs, HasOutcome, Outcome, SecretHandleId, SpaceId};
 use rtk_webhooks::{
     ingest::{IngestConfig, IngestRegistration, Placement, VerifiedProfile},
@@ -178,19 +179,15 @@ impl Role {
         Ok(config.credentials().get(name).copied())
     }
     /// What the bridge cannot do because a credential was not configured, for its operator.
-    fn lacks(&self, context: &DispatchContext) -> Result<Option<String>> {
+    fn lacks(&self, context: &DispatchContext) -> Result<Option<Missing>> {
         let name = self.platform.as_str();
         if self.config.credential.is_none() && Self::configured(context, name)?.is_none() {
-            return Ok(Some(format!(
-                "nothing crosses in either direction: `[credentials]` has no `{name}`"
-            )));
+            return Ok(Some(Missing::Platform));
         }
         if self.platform == BridgePlatform::Slack
             && Self::configured(context, SLACK_SOCKET)?.is_none()
         {
-            return Ok(Some(format!(
-                "the bridge posts, but nothing said on Slack comes in: `[credentials]` has no `{SLACK_SOCKET}`, the app-level token"
-            )));
+            return Ok(Some(Missing::Socket));
         }
         Ok(None)
     }
@@ -286,16 +283,40 @@ impl BridgeServiceWorker {
 }
 
 /// What the operator has to put right, said when it changes and not in every round.
+#[derive(Clone, PartialEq)]
+enum Missing {
+    Platform,
+    Socket,
+    Unusable(Outcome),
+}
+
 #[derive(Default)]
-struct Lack(Option<String>);
+struct Lack(Option<Missing>);
 impl Lack {
-    fn is(&mut self, lack: Option<String>) {
-        if self.0 != lack {
-            if let Some(lack) = &lack {
-                tracing::warn!(target: "rtk_service", "{lack}");
-            }
-            self.0 = lack;
+    fn is(&mut self, lack: Option<Missing>) {
+        if self.0 == lack {
+            return;
         }
+        match &lack {
+            Some(Missing::Platform) => note!(
+                Warn,
+                Step::Bridge,
+                "the bridge cannot send or receive without its platform credential"
+            ),
+            Some(Missing::Socket) => note!(
+                Warn,
+                Step::Bridge,
+                "the bridge posts but cannot receive because `[credentials]` has no `slack-socket`"
+            ),
+            Some(Missing::Unusable(outcome)) => note!(
+                Warn,
+                Step::Bridge,
+                "the bridge posts but cannot receive because `slack-socket` cannot be used",
+                outcome
+            ),
+            None => note!(Info, Step::Bridge, "bridge credentials available again"),
+        }
+        self.0 = lack;
     }
 }
 
@@ -327,14 +348,24 @@ async fn run<G: Gate + 'static>(
     let platform = match role.platform() {
         Ok(platform) => platform,
         Err(error) => {
-            tracing::error!(%error, "bridge provisioning");
+            note!(
+                Error,
+                Step::Bridge,
+                "bridge provisioning",
+                outcome = error.outcome()
+            );
             return;
         }
     };
     let workers = match Workers::new(worker_limits(platform)) {
         Ok(workers) => workers,
         Err(error) => {
-            tracing::error!(outcome = %error.outcome(), "bridge worker limits");
+            note!(
+                Error,
+                Step::Bridge,
+                "bridge worker limits",
+                outcome = error.outcome()
+            );
             return;
         }
     };
@@ -361,11 +392,21 @@ async fn run<G: Gate + 'static>(
                 match Callback::start(inbound, platform).await {
                     Ok(listening) => callback = Some(listening),
                     Err(error) => {
-                        tracing::error!(%error, "bridge callback listener");
+                        note!(
+                            Error,
+                            Step::Bridge,
+                            "bridge callback listener",
+                            outcome = error.outcome()
+                        );
                     }
                 }
             } else if let Some(Err(error)) = callback.as_ref().map(Callback::renew) {
-                tracing::warn!(%error, "bridge callback certificate not reloaded");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "bridge callback certificate not reloaded",
+                    outcome = error.outcome()
+                );
             }
         }
         if let Err(error) = round(
@@ -379,17 +420,32 @@ async fn run<G: Gate + 'static>(
         .await
         {
             // No endpoint, broker or credential yet is the normal state of a starting bridge.
-            tracing::debug!(outcome = %error.outcome(), "bridge round skipped");
+            note!(
+                Debug,
+                Step::Bridge,
+                "bridge round skipped",
+                outcome = error.outcome()
+            );
         }
         if let Err(error) = uses.tell_rejections(false).await {
-            tracing::debug!(outcome = %error.outcome(), "rejected signatures not yet on record");
+            note!(
+                Debug,
+                Step::Bridge,
+                "rejected signatures not yet on record",
+                outcome = error.outcome()
+            );
         }
     }
     if let Some(callback) = callback {
         callback.shutdown().await;
     }
     if let Err(error) = uses.tell_rejections(true).await {
-        tracing::warn!(outcome = %error.outcome(), "rejected signatures stay on the custodian's record alone");
+        note!(
+            Warn,
+            Step::Bridge,
+            "rejected signatures stay on the custodian's record alone",
+            outcome = error.outcome()
+        );
     }
 }
 
@@ -408,7 +464,12 @@ async fn keep_lookups(context: Arc<DispatchContext>, spaces: Vec<rtk_types::Spac
             continue;
         };
         if let Err(error) = runtime.endpoint().keep_member_lookups(&kt, &spaces).await {
-            tracing::debug!(outcome = %error.outcome(), "members' names not read again");
+            note!(
+                Debug,
+                Step::Bridge,
+                "members' names not read again",
+                outcome = error.outcome()
+            );
         }
     }
 }
@@ -738,7 +799,12 @@ async fn round<G: Gate + 'static>(
         {
             Ok(receiver) => callback.take_with(receiver),
             // The platform is asked to send again meanwhile, and mirroring outbound goes on.
-            Err(error) => tracing::warn!(%error, "bridge callback cannot judge deliveries yet"),
+            Err(error) => note!(
+                Warn,
+                Step::Bridge,
+                "bridge callback cannot judge deliveries yet",
+                outcome = error.outcome()
+            ),
         }
     }
     let files = AuthenticatedFiles {
@@ -755,9 +821,7 @@ async fn round<G: Gate + 'static>(
             Some(socket) => match through(context, uses, socket, "receive").await {
                 Ok(reader) => Some((Arc::new(reader), socket)),
                 Err(error) => {
-                    lacks = Some(format!(
-                        "the bridge posts, but nothing said on Slack comes in: the credential `{SLACK_SOCKET}` cannot be used: {error}"
-                    ));
+                    lacks = Some(Missing::Unusable(error.outcome()));
                     None
                 }
             },
@@ -794,60 +858,138 @@ async fn round<G: Gate + 'static>(
     };
     for (space, handoff) in &report.handoffs {
         if let Err(error) = handoff {
-            tracing::warn!(%space, outcome = %error.0, "bridge handoff failed");
+            note!(
+                Warn,
+                Step::Bridge,
+                "bridge handoff failed",
+                space,
+                outcome = error.0
+            );
         }
     }
     match &report.adopted {
-        Err(error) => tracing::warn!(outcome = %error.0, "bridge adoption failed"),
+        Err(error) => note!(
+            Warn,
+            Step::Bridge,
+            "bridge adoption failed",
+            outcome = error.0
+        ),
         Ok(adoptions) => {
             for adoption in adoptions {
                 if let rtk_bridges::bridge::Adoption::Rejected(registration, outcome) = adoption {
-                    tracing::warn!(target: "rtk_service", %registration, %outcome, "bridge attachment rejected");
+                    note!(
+                        Refused,
+                        Step::Bridge,
+                        "bridge attachment rejected",
+                        registration,
+                        outcome
+                    );
                 }
             }
         }
     }
     if let Err(error) = &report.media {
-        tracing::warn!(outcome = %error.0, "files kept for the provider may have burned");
+        note!(
+            Warn,
+            Step::Bridge,
+            "files kept for the provider may have burned",
+            outcome = error.0
+        );
     }
     for attachment in &report.attachments {
+        let registration = attachment.registration;
         match &attachment.mirror {
             Err(error) => {
-                tracing::warn!(registration = %attachment.registration, outcome = %error.0, "mirror pass failed");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "mirror pass failed",
+                    registration,
+                    outcome = error.0
+                );
             }
-            Ok(mirror) if mirror.deferred.is_some() => {
-                tracing::info!(registration = %attachment.registration, outcome = ?mirror.deferred, "mirror pass deferred");
+            Ok(mirror) if let Some(outcome) = &mirror.deferred => {
+                note!(
+                    Info,
+                    Step::Bridge,
+                    "mirror pass deferred",
+                    registration,
+                    outcome
+                );
             }
             Ok(_) => {}
         }
-        if let Ok(inbound) = &attachment.inbound
-            && !inbound.dropped.is_empty()
-        {
-            tracing::debug!(registration = %attachment.registration, outcomes = ?inbound.dropped, "platform events left out");
+        if let Ok(inbound) = &attachment.inbound {
+            for outcome in &inbound.dropped {
+                note!(
+                    Debug,
+                    Step::Bridge,
+                    "platform event left out",
+                    registration,
+                    outcome
+                );
+            }
         }
         match &attachment.inbound {
             Err(error) => {
-                tracing::warn!(registration = %attachment.registration, outcome = %error.0, "inbound pass failed");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "inbound pass failed",
+                    registration,
+                    outcome = error.0
+                );
             }
-            Ok(inbound) if inbound.deferred.is_some() => {
-                tracing::info!(registration = %attachment.registration, outcome = ?inbound.deferred, "inbound pass deferred");
+            Ok(inbound) if let Some(outcome) = &inbound.deferred => {
+                note!(
+                    Info,
+                    Step::Bridge,
+                    "inbound pass deferred",
+                    registration,
+                    outcome
+                );
             }
             Ok(_) => {}
         }
         match &attachment.dialogue {
             Err(error) => {
-                tracing::warn!(registration = %attachment.registration, outcome = %error.0, "dialogue pass failed");
+                note!(
+                    Warn,
+                    Step::Bridge,
+                    "dialogue pass failed",
+                    registration,
+                    outcome = error.0
+                );
             }
-            Ok(dialogue) if dialogue.deferred.is_some() => {
-                tracing::info!(registration = %attachment.registration, outcome = ?dialogue.deferred, "dialogue pass deferred");
+            Ok(dialogue) if let Some(outcome) = &dialogue.deferred => {
+                note!(
+                    Info,
+                    Step::Bridge,
+                    "dialogue pass deferred",
+                    registration,
+                    outcome
+                );
             }
-            Ok(dialogue) if !dialogue.waiting.is_empty() => {
-                tracing::debug!(registration = %attachment.registration, outcomes = ?dialogue.waiting, "consents to bridged pairs wait");
+            Ok(dialogue) => {
+                for outcome in &dialogue.waiting {
+                    note!(
+                        Debug,
+                        Step::Bridge,
+                        "consent to a bridged pair waits",
+                        registration,
+                        outcome
+                    );
+                }
             }
-            Ok(_) => {}
         }
         if let Err(error) = &attachment.starts {
-            tracing::warn!(registration = %attachment.registration, outcome = %error.0, "start pass failed");
+            note!(
+                Warn,
+                Step::Bridge,
+                "start pass failed",
+                registration,
+                outcome = error.0
+            );
         }
     }
     Ok(())

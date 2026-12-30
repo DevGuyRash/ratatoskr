@@ -338,6 +338,7 @@ pub(super) async fn dispatch(
         (OperationId::Dm, Request::Dm(input)) => {
             use rtk_api::dto::DmRequest;
             let template = endpoint.release_template(SpaceTemplate::Direct)?;
+            let mut choosing = None;
             let direct = match input {
                 DmRequest::FromBridged { from_bridged } => {
                     endpoint
@@ -349,25 +350,21 @@ pub(super) async fn dispatch(
                     let peer = super::handle::target(&context, &endpoint, target).await?;
                     context.introducible(peer).await;
                     let sdk = endpoint.endpoint();
+                    if !new {
+                        choosing = Some(endpoint.direct_opens.lock().await);
+                    }
                     if !new && sdk.direct_space(peer).await.map_err(domain)?.is_none() {
-                        // They started it: this side joins theirs instead of opening another.
-                        match sdk.incoming_direct(peer).await.map_err(domain)? {
-                            Some(rtk_sdk::IncomingDirect::Held(proposal)) => {
-                                return crate::api::reported(
-                                    operation,
-                                    Outcome::CeremonyRequired,
-                                    Some(proposal),
-                                    Some("they already introduced themselves: read it with `rtk confirm PROPOSAL` and decide"),
-                                );
-                            }
-                            Some(rtk_sdk::IncomingDirect::Opening(_)) => {
-                                context.opened(&endpoint, peer).await?;
-                            }
-                            None => {}
+                        if let Some(incoming) = sdk.incoming_direct(peer).await.map_err(domain)? {
+                            drop(choosing);
+                            return incoming_conversation(
+                                operation, &context, &endpoint, peer, incoming,
+                            )
+                            .await;
                         }
                         // Asked again, the same introduction goes on waiting.
                         let waiting = sdk.waiting_introduction(peer).await.map_err(domain)?;
                         if let Some((space, proposal)) = waiting {
+                            drop(choosing);
                             return introduced(
                                 operation, &context, &endpoint, peer, space, proposal,
                             )
@@ -404,6 +401,7 @@ pub(super) async fn dispatch(
                         .prepare_outgoing_invitation(*invitation)
                         .await
                         .map_err(domain)?;
+                    drop(choosing);
                     introduced(operation, &context, &endpoint, peer, space, proposal.id).await
                 }
             }
@@ -655,6 +653,35 @@ async fn create(
     )
 }
 
+/// A crossing proposal can arrive before the command or while it waits.
+async fn incoming_conversation(
+    operation: OperationId,
+    context: &DispatchContext,
+    endpoint: &EndpointRuntime,
+    peer: rtk_types::PrincipalId,
+    incoming: rtk_sdk::IncomingDirect,
+) -> Result<Value> {
+    match incoming {
+        rtk_sdk::IncomingDirect::Held(proposal) => crate::api::reported(
+            operation,
+            Outcome::CeremonyRequired,
+            Some(proposal),
+            Some(
+                "they already introduced themselves: read it with `rtk confirm PROPOSAL` and decide",
+            ),
+        ),
+        rtk_sdk::IncomingDirect::Opening(space) => {
+            context.opened(endpoint, peer).await?;
+            let info = endpoint
+                .endpoint()
+                .space_info(space)
+                .await
+                .map_err(domain)?;
+            crate::api::completed(operation, space_view(&info))
+        }
+    }
+}
+
 /// What `dm` answers about an introduction on its way: the open space, or that it waits.
 async fn introduced(
     operation: OperationId,
@@ -669,6 +696,17 @@ async fn introduced(
     if sent.status == rtk_sdk::IntroductionStatus::Accepted {
         let info = endpoint.endpoint().space_info(space).await;
         return crate::api::completed(operation, space_view(&info.map_err(domain)?));
+    }
+    if sent.reuse_direct && sent.status == rtk_sdk::IntroductionStatus::Ended(Outcome::NotAdmitted)
+    {
+        let sdk = endpoint.endpoint();
+        if let Some(incoming) = sdk.incoming_direct(peer).await.map_err(domain)? {
+            return incoming_conversation(operation, context, endpoint, peer, incoming).await;
+        }
+        if let Some(open) = sdk.direct_space(peer).await.map_err(domain)? {
+            let info = sdk.space_info(open).await.map_err(domain)?;
+            return crate::api::completed(operation, space_view(&info));
+        }
     }
     // The broker knows nobody to hold it for, so it waits for no person (§12.9, §18.1).
     if sent.status == rtk_sdk::IntroductionStatus::Ended(Outcome::NotFound) {

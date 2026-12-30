@@ -1234,6 +1234,62 @@ fn separate_signers_a_log_and_running_witnesses_publish_what_an_installation_acc
             "{state}"
         );
     }
+    // A broker declaration follows the package in this same log, under the same witnesses.
+    let digest = rtk_crypto::sha256(b"operator declaration");
+    run(&[
+        "release",
+        "operator",
+        "--state-dir",
+        &path("log2"),
+        "--channel",
+        &path("third.rce"),
+        "--digest",
+        &data_encoding::HEXLOWER.encode(&digest),
+        "--witness-ca",
+        &path("ca.der"),
+        "--witness-address",
+        &addresses[0],
+        "--witness-address",
+        &addresses[1],
+        "--output",
+        &path("operator.rce"),
+    ])
+    .unwrap();
+    // Decode the handoff independently of the producing command.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Publication {
+        inclusion: rtk_broker::OperatorInclusion,
+        consistency: std::collections::BTreeMap<u64, Vec<u8>>,
+    }
+    let publication: Publication =
+        rtk_codec::from_slice(&std::fs::read(path("operator.rce")).unwrap()).unwrap();
+    let proof = publication.inclusion;
+    let channel: ReleaseConfiguration =
+        rtk_codec::from_slice(&std::fs::read(path("third.rce")).unwrap()).unwrap();
+    let trust = channel.trust;
+    let now = rtk_env::Clock::now(&rtk_env::SystemClock);
+    evaluate_freshness(
+        &proof.checkpoint,
+        None,
+        &[],
+        &trust.witnesses,
+        now,
+        trust.max_staleness,
+        &trust.origin,
+        &trust.log_key,
+    )
+    .unwrap()
+    .require_fresh(now)
+    .unwrap();
+    verify_inclusion(
+        proof.checkpoint.head(),
+        proof.log_index,
+        &digest,
+        &proof.inclusion_proof,
+    )
+    .unwrap();
+    assert!(proof.log_index > 0);
+    assert!(publication.consistency.contains_key(&proof.log_index));
 }
 
 /// A running `rtkd witness`, stopped when dropped.

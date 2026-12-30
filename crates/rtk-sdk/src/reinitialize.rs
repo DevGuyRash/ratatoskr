@@ -410,7 +410,7 @@ impl Endpoint {
                     *survivor,
                     RecoveryInvitation {
                         plan: plan.clone(),
-                        invitation: space::invite_planned(ctx, &planned, *survivor, None)?,
+                        invitation: space::invite_planned(ctx, &planned, *survivor, None, false)?,
                     },
                 ));
             }

@@ -938,7 +938,7 @@ pub async fn repin(place: Pinned<'_>, told: &str) -> Result<()> {
             }
             // The key store admits one process: a daemon that still runs here keeps this from
             // opening it.
-            let _stopped = key_store(&state.join("endpoint"))?;
+            let _stopped = crate::endpoint::open_keystore(state)?;
             // The credentials wait for the next start, which takes them on once the anchor is in
             // place.
             write(
@@ -958,4 +958,42 @@ pub async fn repin(place: Pinned<'_>, told: &str) -> Result<()> {
         "org": pin.anchor.org,
         "root": fingerprint(&pin.anchor.root),
     }))
+}
+
+/// Sign an org admission list offline (§7.5).
+pub async fn destinations(
+    directory: &Path,
+    generation: u64,
+    ids: &[String],
+    out: &Path,
+) -> Result<()> {
+    let (anchor, root) = present(&mut DeviceInput::stdin(), directory).await?;
+    sign_destinations(anchor.org, &root, generation, ids, out).await
+}
+
+pub(crate) async fn sign_destinations(
+    org: OrgId,
+    root: &SigningKey,
+    generation: u64,
+    ids: &[String],
+    out: &Path,
+) -> Result<()> {
+    if generation == 0 || ids.len() > 4096 {
+        return Err(Error::malformed("destination list generation or size"));
+    }
+    let mut list = rtk_sdk::OrgDestinations {
+        org,
+        generation: rtk_types::Generation(generation),
+        approved: Default::default(),
+    };
+    for id in ids {
+        let encoded: rtk_api::dto::Rce<rtk_labels::inventory::DestinationId> =
+            serde_json::from_value(serde_json::Value::String(id.clone()))
+                .map_err(|_| Error::malformed("destination ID"))?;
+        list.approved.insert(encoded.decode().map_err(domain)?);
+    }
+    confirmed(&mut DeviceInput::stdin(), format!("Organization {org}, generation {generation}. Require a declaration on admission and approve only these destination IDs: {ids:?}")).await?;
+    let signed = Signed::sign(list, root).map_err(domain)?;
+    write(out, &rtk_codec::to_vec(&signed).map_err(domain)?)?;
+    print(&serde_json::json!({"organization": org, "generation": generation, "list": out}))
 }

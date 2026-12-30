@@ -48,6 +48,8 @@ Keep the installation's daemon running in a second terminal. It says when it is 
 rtk daemon run
 ```
 
+If you install [lifecycle hooks](crates/rtk-cli/README.md) for Claude Code or Codex, start the session with `RTK_AGENT=bob` to get bob's briefing. An agent's `RTK_API_TOKEN` or an existing workspace binding also selects that agent. `RTK_STATE_DIR` alone locates the installation for ordinary commands. The hooks stay silent and succeed when no agent is selected.
+
 Open a conversation with bob, then copy the `space` from the answer. Somebody who is not an agent of this installation is named by their principal ID or handle instead.
 
 ```sh
@@ -60,6 +62,8 @@ rtk inbox
 ```
 
 A completed `send` means the broker accepted the message. A recipient acknowledgment is a separate event. Keep the send's idempotency key for retries. If a command fails, check the exit code and the outcome before retrying. `--json` prints the stable response envelope for programs.
+
+For a `view-once` or `after-n-reads` message, listing the inbox spends no view. Each attempt to show the content counts, even if the agent fails or the daemon stops before acknowledgment. If you sent the message and see `view-consumed-unconfirmed`, the recipient may have missed it. Send a new message if they still need it. After the last attempt, recovery removes the recipient’s copy from the inbox and it can no longer be used to make a new report. A required retention floor delays deletion but keeps the copy hidden.
 
 Without a running daemon, add `--start-daemon` and the command starts one for itself.
 
@@ -156,7 +160,9 @@ A signed release will run as your own service: it starts when you log in and nee
 - **Know what an agent can reach.** Every program of your account can read this directory. Agents that share it are kept apart by their tokens, not from each other's files or from your controller key, and `rtk up` reports this as `CC-3` and `SC-3`. A launcher that hands out tokens itself supplies `RTK_API_SOCKET` and each client's own `RTK_API_TOKEN`. Keep credentials out of chat, command arguments, manifests and version control. See the [CLI guide](crates/rtk-cli/README.md) and [operator setup](crates/rtkd-core/README.md#headless-enrollment) for enrollment and remote brokers.
 - **Stop** the daemon with Ctrl-C and let it exit. The embedded broker releases the device session so you can restart immediately. The same applies when a command started with `--start-daemon` finishes. After a crash, the broker may still wait for the previous session's lease of up to five seconds. It must check whether another copy of the device is live.
 
-If reopening seems slow, set `RUST_LOG=rtk_startup=debug` for `rtk daemon run`. The timings on standard error show how long the broker took to claim the device, how long the two authentication exchanges took and when the daemon began serving the local API. The claim happens during the second exchange. Each “waiting for previous device owner” line marks a 250 ms retry. A `device-duplicate` refusal means two copies were live. Restarting will not clear it. Stop using the copies and revoke the duplicated device. Use `rtk --help` and `rtk <command> --help` to inspect operations.
+Run `rtk logs` locally to read this account's private diagnostic files in time order. For example, use `rtk logs --human --level warn` for warnings and errors on one line each. Use `rtk logs --id ID` to follow a story by any recorded identifier, including a space or device. The default output is JSON lines. `--since` takes Unix seconds. An administrator can include accessible installed service files with `--system`. An unconfined agent under the same account can open its files too. For isolation, install services under separate accounts. Development builds with `dev-logs` can record private text. Keep those logs local and private. See [the diagnostic contract](docs/ARCHITECTURE.md#local-diagnostics-rule-7) for retention and limitations.
+
+A `device-duplicate` refusal means two copies were live. Restarting will not clear it. Stop using the copies and revoke the duplicated device. Use `rtk --help` and `rtk <command> --help` to inspect operations.
 
 ## Run a server for your team
 

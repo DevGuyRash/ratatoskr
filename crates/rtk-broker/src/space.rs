@@ -3007,6 +3007,23 @@ where
     /// Accept, deduplicate, schedule and fan out one application message (§10.1, §6.4).
     async fn send(
         &mut self,
+        caller: Caller,
+        message: SendMessage,
+        proven_parent: Option<ParentAncestry>,
+        decision: Option<crate::metadata::Decision>,
+    ) -> BrokerResult<Option<SendAccepted>> {
+        let context = rtk_env::log::Context::for_request(message.header.statement.request_id);
+        context
+            .scope(rtk_env::log::observe(
+                rtk_env::log::Step::Message,
+                None,
+                self.send_inner(caller, message, proven_parent, decision),
+            ))
+            .await
+    }
+
+    async fn send_inner(
+        &mut self,
         mut caller: Caller,
         message: SendMessage,
         proven_parent: Option<ParentAncestry>,
@@ -3016,6 +3033,7 @@ where
         let lease = self.writable().await?;
         let shared = self.shared.clone();
         let header = message.header.statement.clone();
+        rtk_env::log::link(Some(header.request_id), None, None);
         let digest = message.header.digest()?;
         let (epoch, body) = self.read_content(&caller, &message).await?;
         let key = SendKey {
@@ -5404,6 +5422,14 @@ where
         self.member(&caller)?;
         let now = self.now();
         let key = caller.key;
+        if receipts.iter().any(|signed| {
+            !rtk_retention::receipts::member_report(
+                signed.statement.kind(),
+                Some(caller.credential.statement.kind),
+            )
+        }) {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         let checked = receipts.clone();
         let space = self.space;
         let device = caller.device;
@@ -5414,7 +5440,6 @@ where
                 checked.iter().all(|signed| {
                     signed.verify(&key).is_ok()
                         && signed.statement.issuer() == Issuer::Device(device)
-                        && signed.statement.kind() != ReceiptKind::AcceptedByBroker
                         && matches!(signed.statement.subject(), ReceiptSubject::Message(r) if r.space == space)
                 })
             })?
@@ -5493,7 +5518,9 @@ where
             {
                 if matches!(
                     signed.statement.kind(),
-                    ReceiptKind::DeliveredToEndpoint | ReceiptKind::AcknowledgedByAgent
+                    ReceiptKind::DeliveredToEndpoint
+                        | ReceiptKind::AcknowledgedByAgent
+                        | ReceiptKind::AcknowledgedByEndpoint
                 ) {
                     crate::delivery_outcome::observe(
                         &mut txn,
@@ -5521,6 +5548,28 @@ where
                 }
                 let reports = reported.entry(sender).or_default();
                 reports.push(signed.clone().into());
+                // A delivery cursor may already have pruned this entry. Clear it
+                // idempotently, including when the burn overtakes delivery.
+                if signed.statement.kind() == ReceiptKind::Burned
+                    && let Some(bytes) = txn.ciphertext(reference.seq).await?
+                    && crate::acknowledgment::audience(
+                        &LogRecord::decode(&bytes)?,
+                        reference.seq,
+                        &self.roster,
+                    )
+                    .contains(&device)
+                {
+                    txn.clear_pointer(device, reference.seq).await?;
+                    let signing = self.shared.keys.signing();
+                    let claim = Receipt::new(
+                        ReceiptKind::Burned,
+                        ReceiptSubject::Message(*reference),
+                        Issuer::Broker(rtk_proto::BrokerId::from_key(&signing.verifying_key())),
+                        now,
+                    )?
+                    .for_queue(device)?;
+                    reports.push(Signed::sign(claim, signing)?.into());
+                }
             }
             let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", signed)?;
             txn.put(
@@ -5529,7 +5578,7 @@ where
                 encode(signed)?,
             )
             .await?;
-            if signed.statement.kind() == ReceiptKind::AcknowledgedByAgent
+            if signed.statement.kind().acknowledges()
                 && let ReceiptSubject::Message(reference) = signed.statement.subject()
                 && let Some(ciphertext) = txn.ciphertext(reference.seq).await?
             {

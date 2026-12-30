@@ -555,6 +555,12 @@ pub(crate) fn apply_sequenced(
     } else {
         crate::mention::record_unresolved(ctx, message, &body.mentions)?;
     }
+    if !history_only
+        && header.statement.wake_requested == rtk_types::WakeLevel::Interrupt
+        && let Err(error) = crate::safety::notify(ctx, message, sender, &body.payload)
+    {
+        return Ok(Some(void(error)?));
+    }
     match &body.payload {
         Payload::Introduction(bytes) if !own && !history_only => {
             crate::introduction::hold(ctx, record, message, sender, bytes)?;
@@ -643,8 +649,8 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
-            crate::missed::COPY_CONTROL if !own => {
-                if let Err(error) = crate::missed::given(ctx, record.space, bytes) {
+            crate::missed::COPY_CONTROL => {
+                if let Err(error) = crate::missed::given(ctx, message, bytes, own) {
                     return Ok(Some(void(error)?));
                 }
             }
@@ -1111,11 +1117,6 @@ pub(crate) fn apply_sequenced(
                 );
                 ctx.tx
                     .put(kind::MESSAGE, &seq_key(target.space, target.seq), &held)?;
-            }
-        }
-        Payload::Interrupt(payload) if !history_only => {
-            if let Err(error) = crate::safety::notify(ctx, message, sender, payload) {
-                return Ok(Some(void(error)?));
             }
         }
         Payload::Request(request) => {
@@ -2541,11 +2542,8 @@ impl Endpoint {
             {
                 return crate::calls::confirm_recording(ctx, pending, confirmation, decision);
             }
-            if let crate::TypedDecision::EgressExpansion {
-                space,
-                sequence,
-                destinations,
-            } = crate::ceremony::decision(&pending)?
+            if let crate::TypedDecision::EgressExpansion { space, changes } =
+                crate::ceremony::decision(&pending)?
             {
                 crate::ceremony::complete_own(
                     ctx,
@@ -2553,7 +2551,7 @@ impl Endpoint {
                     &confirmation,
                     crate::ceremony::Separation::Required,
                 )?;
-                crate::egress::acknowledge(ctx, space, sequence, &destinations)?;
+                crate::egress::acknowledge(ctx, space, &changes)?;
                 ctx.tx.delete(kind::PROPOSAL, proposal.as_bytes())?;
                 let record = space::load(ctx.tx, space)?;
                 return outbox::queue(

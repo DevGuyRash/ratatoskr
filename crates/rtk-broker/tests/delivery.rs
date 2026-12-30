@@ -2564,7 +2564,7 @@ async fn acknowledged_queues(env: Env) {
     let mut alice = Client::connect(broker.addr, &env.ca, &alice_id).await;
     let mut bob = Client::connect(broker.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
-    for _ in 0..12 {
+    for batch_index in 0..12 {
         let mut last = None;
         for _ in 0..8 {
             last = Some(send_text(&mut alice, space, 1, b"bounded queue").await);
@@ -2603,6 +2603,34 @@ async fn acknowledged_queues(env: Env) {
             now(),
         )
         .unwrap();
+        if batch_index == 0 {
+            use rtk_proto::ReceiptKind::*;
+            for kind in [
+                BridgePosted,
+                SecretUsed,
+                OutcomeUnknown,
+                WrittenToPty,
+                NoticeSent,
+                WebhookDelivered,
+            ] {
+                let claim = rtk_proto::Receipt::new(
+                    kind,
+                    receipt.subject().clone(),
+                    receipt.issuer(),
+                    now(),
+                )
+                .unwrap();
+                let claim = if kind == WrittenToPty {
+                    claim.delivered_by(rtk_types::WakeTier::C).unwrap()
+                } else {
+                    claim
+                };
+                let batch = rtk_proto::Receipts {
+                    receipts: vec![Signed::sign(claim, &bob_id.key).unwrap()],
+                };
+                assert_eq!(refused(&bob.call(&batch).await), Outcome::PolicyDenied);
+            }
+        }
         let invalid = rtk_proto::Receipts {
             receipts: vec![Signed::sign(future, &bob_id.key).unwrap()],
         };

@@ -1551,7 +1551,7 @@ where
 /// this broker's roster of the space holds them, with what admitted the principal's devices
 /// there (at most [`EVIDENCE`] of them); refused as not found otherwise, so a read learns
 /// nothing about a space or a principal the caller does not share.
-async fn co_member<P, J>(
+pub(crate) async fn co_member<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &Caller,
     space: rtk_types::SpaceId,
@@ -1667,6 +1667,7 @@ async fn from_home<P, J>(
     space: rtk_types::SpaceId,
     reader: rtk_types::PrincipalId,
     visibility: &crate::session::Visibility,
+    slots: &crate::lanes::PeerSlots,
     evidence: Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
 ) -> BrokerResult<IdentityLog>
 where
@@ -1716,12 +1717,21 @@ where
     if asked.is_empty() {
         return Err(unavailable());
     }
+    // One session place for the read. Each pending call also uses its actual
+    // partner's share, released on completion or when another answer wins.
+    let _place = slots.reserve(&shared.limits)?;
     // Only a proven admission gives the home the longer time to answer.
     visibility.established().await;
     let mut answers: futures::stream::FuturesUnordered<_> = asked
         .into_iter()
         .map(|(home, theirs)| {
-            federation.journal_read(home, principal, read.after, space, reader, theirs)
+            let federation = &federation;
+            async move {
+                let _partner = slots.partner(home, &shared.limits)?;
+                federation
+                    .journal_read(home, principal, read.after, space, reader, theirs)
+                    .await
+            }
         })
         .collect();
     let mut refusal = unavailable();
@@ -1772,6 +1782,34 @@ where
     Ok(Some(page(shared, principal, after).await?))
 }
 
+/// The local sequencer authenticates the creator at creation and signs a
+/// receipt for each later admission. A pending roster entry proves nothing.
+pub(crate) async fn verify_local_membership<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    principal: rtk_types::PrincipalId,
+    space: rtk_types::SpaceId,
+    evidence: Vec<Signed<crate::identity_admission::AdmissionReceipt>>,
+    proof_required: bool,
+) -> BrokerResult<()>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    if proof_required {
+        let key = shared.keys.verifying_key();
+        let valid = crate::space::run_compute(shared, move || {
+            Ok(evidence.iter().any(|receipt| {
+                crate::identity_admission::permits(receipt, &key, &key, principal, space).is_ok()
+            }))
+        })
+        .await?;
+        if !valid {
+            return Err(BrokerError::not_found());
+        }
+    }
+    Ok(())
+}
+
 /// Read a principal's identity journal, with a receipt for every identity event: the caller's
 /// own principal's, another principal's under its org identity authority's access, or that of
 /// a principal of a space the caller is a member of, through that space.
@@ -1780,6 +1818,7 @@ pub(crate) async fn log<P, J>(
     caller: &Caller,
     read: IdentityLogRead,
     visibility: &crate::session::Visibility,
+    slots: &crate::lanes::PeerSlots,
 ) -> BrokerResult<IdentityLog>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -1795,25 +1834,19 @@ where
                     if evidence.is_empty() {
                         return Err(BrokerError::not_found());
                     }
-                    return from_home(shared, &read, space, caller.principal, visibility, evidence)
-                        .await;
+                    return from_home(
+                        shared,
+                        &read,
+                        space,
+                        caller.principal,
+                        visibility,
+                        slots,
+                        evidence,
+                    )
+                    .await;
                 }
-                if proof_required {
-                    let key = shared.keys.verifying_key();
-                    let principal = read.principal;
-                    let valid = crate::space::run_compute(shared, move || {
-                        Ok(evidence.iter().any(|receipt| {
-                            crate::identity_admission::permits(
-                                receipt, &key, &key, principal, space,
-                            )
-                            .is_ok()
-                        }))
-                    })
+                verify_local_membership(shared, read.principal, space, evidence, proof_required)
                     .await?;
-                    if !valid {
-                        return Err(BrokerError::not_found());
-                    }
-                }
             }
             (None, None) => return Err(BrokerError::not_found()),
         }

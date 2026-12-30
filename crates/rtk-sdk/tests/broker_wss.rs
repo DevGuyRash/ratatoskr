@@ -249,6 +249,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         .unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            enrollment_passkey: None,
             home_nonce: None,
             principal_id: principal,
             kind: PrincipalKind::Agent,
@@ -649,6 +650,12 @@ async fn two_devices_take_one_view_through_the_real_broker() {
     assert_eq!(
         loser.body(message).await.unwrap_err().outcome(),
         Outcome::TargetBurned
+    );
+    let proof = loser.view_tombstone(message).await.unwrap().unwrap();
+    assert_eq!(proof.views.len(), 1);
+    assert_ne!(
+        proof.views[0].statement.issuer(),
+        proof.deletion.statement.issuer()
     );
     for client in shared.clients {
         client.close().await;

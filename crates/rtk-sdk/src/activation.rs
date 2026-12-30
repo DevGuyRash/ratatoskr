@@ -90,6 +90,8 @@ pub enum ActivationEnd {
 /// A received message this principal has not acknowledged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unread {
+    /// Include as background without prompting the agent (§6.8).
+    pub context_only: bool,
     /// The inbox entry, with its flags.
     pub entry: InboxEntry,
     /// When the broker delivered it.
@@ -293,12 +295,17 @@ fn reclaim(ctx: &Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
-fn unread_at(tx: &Tx<'_>, key: &[u8]) -> Result<Option<Unread>> {
+fn unread_at(
+    tx: &Tx<'_>,
+    key: &[u8],
+    addressed_only: impl FnOnce(SpaceId) -> bool,
+) -> Result<Option<Unread>> {
     let Some(entry) = tx.get::<InboxEntry>(kind::INBOX, key)? else {
         return Ok(None);
     };
     Ok(
         receive::message(tx, entry.message.space, entry.message.seq)?.map(|held| Unread {
+            context_only: entry.context_only(addressed_only(entry.message.space)),
             at: held.annotation.statement.delivered_at,
             limited_views: held.header.statement.burn_class.is_per_principal(),
             entry,
@@ -366,6 +373,9 @@ fn newer_receipt_key(
             .and_then(|index| u8::try_from(index).ok())
             .ok_or(SdkError::Outcome(Outcome::Malformed))?,
     );
+    if let Some(device) = receipt.queue_device() {
+        key.extend_from_slice(device.as_bytes());
+    }
     let held: Option<Signed<Receipt>> = tx.get(RECEIPT_SEEN, &key)?;
     Ok(held
         .is_none_or(|held| held.statement.observed_at() < receipt.observed_at())
@@ -449,6 +459,23 @@ pub(crate) fn receive_receipts(ctx: &mut Ctx<'_>, receipts: Vec<Signed<Receipt>>
     Ok(())
 }
 
+pub(crate) fn authorized_report(
+    ctx: &Ctx<'_>,
+    principal: rtk_types::PrincipalId,
+    kind: ReceiptKind,
+) -> Result<bool> {
+    let identity = if kind.acknowledges() || kind == ReceiptKind::ActedUpon {
+        if principal == ctx.principal()? {
+            Some(ctx.identity()?.credential.statement.kind)
+        } else {
+            crate::facts::load(ctx.tx, principal)?.map(|facts| facts.credential.statement.kind)
+        }
+    } else {
+        None
+    };
+    Ok(rtk_retention::receipts::member_report(kind, identity))
+}
+
 /// Whether `device` signed `receipt` as a member who could receive `message`; `member` is what the
 /// space has of it now. One that has left since still answers for what was sent before that, and
 /// one that changed its key since for what it signed with the earlier one.
@@ -463,13 +490,18 @@ fn issued_by_member(
         return Ok(false);
     }
     let principal = match member {
-        Some(member) if receipt.verify(&member.device_key).is_ok() => return Ok(true),
-        Some(member) => Some(member.principal),
-        None => crate::facts::principal_of(ctx.tx, device)?,
+        Some(member) => member.principal,
+        None => match crate::facts::principal_of(ctx.tx, device)? {
+            Some(principal) => principal,
+            None => return Ok(false),
+        },
     };
-    let Some(principal) = principal else {
+    if !authorized_report(ctx, principal, receipt.statement.kind())? {
         return Ok(false);
-    };
+    }
+    if member.is_some_and(|member| receipt.verify(&member.device_key).is_ok()) {
+        return Ok(true);
+    }
     let (at, trust) = (receipt.statement.observed_at(), &ctx.inner.trust);
     let keys = crate::facts::device_keys_at(ctx.tx, at, trust, principal, device);
     let signed = keys.and_then(|keys| crate::facts::verify_with_one(receipt, &keys));
@@ -518,7 +550,7 @@ fn fail(ctx: &mut Ctx<'_>, message: MessageRef, reason: Outcome) -> Result<()> {
     if !ctx.tx.exists(UNREAD, &key)? && !crate::handling::in_handling(ctx, message)? {
         return crate::handling::activation_settled(ctx.tx, message);
     }
-    if limited(ctx.tx, message)? && dispatch::view_unconfirmed(ctx.tx, message)? {
+    if limited(ctx.tx, message)? && dispatch::view_unconfirmed(ctx, message)? {
         return Ok(());
     }
     entry.state = crate::handling::activation_failed(ctx, message, reason)?;
@@ -812,10 +844,10 @@ impl Endpoint {
                     run.messages.contains(message) || run.shown.contains(message)
                 })
             };
-            let spaces: std::collections::BTreeSet<SpaceId> = briefed_spaces(ctx)?
-                .into_iter()
-                .map(|record| record.space)
-                .collect();
+            let mut spaces = BTreeMap::new();
+            for record in briefed_spaces(ctx)? {
+                spaces.insert(record.space, dispatch::addressed_only(ctx, &record)?);
+            }
             let mut after: Option<Vec<u8>> = None;
             loop {
                 let rows: Vec<(Vec<u8>, Option<WakeTier>)> =
@@ -829,15 +861,20 @@ impl Endpoint {
                         page.presented += 1;
                         continue;
                     }
-                    let Some(unread) = unread_at(ctx.tx, &key)? else {
+                    let Some(unread) = unread_at(ctx.tx, &key, |space| {
+                        spaces.get(&space).copied().unwrap_or(false)
+                    })?
+                    else {
                         continue;
                     };
                     let message = unread.entry.message;
                     if given(&message) {
                         continue;
                     }
-                    page.fresh |= !unread.limited_views && spaces.contains(&message.space);
-                    if page.messages.len() >= limit || !spaces.contains(&message.space) {
+                    page.fresh |= !unread.context_only
+                        && !unread.limited_views
+                        && spaces.contains_key(&message.space);
+                    if page.messages.len() >= limit || !spaces.contains_key(&message.space) {
                         page.more += 1;
                         continue;
                     }
@@ -854,6 +891,7 @@ impl Endpoint {
         self.run(move |ctx| {
             let mut unread = Vec::new();
             for record in briefed_spaces(ctx)? {
+                let only = dispatch::addressed_only(ctx, &record)?;
                 for (key, _) in ctx
                     .tx
                     .scan::<Option<WakeTier>>(UNREAD, record.space.as_bytes())?
@@ -861,7 +899,7 @@ impl Endpoint {
                     if unread.len() >= limit {
                         return Ok(unread);
                     }
-                    if let Some(message) = unread_at(ctx.tx, &key)? {
+                    if let Some(message) = unread_at(ctx.tx, &key, |_| only)? {
                         unread.push(message);
                     }
                 }
@@ -1036,6 +1074,18 @@ impl Endpoint {
                 .map(|(_, receipt)| receipt)
                 .filter(|receipt| *receipt.statement.subject() == ReceiptSubject::Message(message))
                 .collect();
+            if let Some(claims) = ctx.tx.get::<rtk_retention::copy::ReadClaims>(
+                crate::store::kind::CLAIM,
+                &seq_key(message.space, message.seq),
+            )? && claims.target() == message
+                && claims.consumed()
+            {
+                for view in claims.views() {
+                    if !receipts.contains(view) {
+                        receipts.push(view.clone());
+                    }
+                }
+            }
             receipts
                 .sort_by_key(|receipt| (receipt.statement.observed_at(), receipt.statement.kind()));
             Ok(receipts)

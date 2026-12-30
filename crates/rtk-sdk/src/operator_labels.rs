@@ -8,6 +8,8 @@ use rtk_labels::labels::OperatorStatementEffects;
 use rtk_proto::{BrokerId, DeviceCertificate};
 use rtk_types::{Outcome, SpaceId};
 use std::collections::BTreeSet;
+pub(crate) const HOME_ORIGIN: &str = "label-broker-origin";
+
 impl Endpoint {
     /// The service assembler records whether this endpoint's sequencer is its own broker
     /// process (PRD §3.5, §7.6). This deployment fact grants no witness independence.
@@ -15,6 +17,20 @@ impl Endpoint {
         self.run_changed(move |ctx| ctx.tx.put("label-member-embedded", b"current", &embedded))
             .await
     }
+    /// Remember the authenticated home route for space labels, even when the
+    /// statement itself is temporarily unavailable (§3.8).
+    pub async fn record_broker_origin(&self, origin: &str) -> Result<()> {
+        let origin = rtk_net::Origin::parse(origin)?.as_str().to_owned();
+        if !origin.starts_with("https://") {
+            return Err(Outcome::Malformed.into());
+        }
+        self.run_changed(move |ctx| {
+            ctx.tx
+                .put(HOME_ORIGIN, &ctx.inner.trust.broker.to_bytes(), &origin)
+        })
+        .await
+    }
+
     /// Was the most recently authenticated sequencer this member's own process (§17.5)?
     pub async fn member_embedded_sequencer(&self) -> Result<bool> {
         self.run(|ctx| embedded(ctx.tx)).await
@@ -80,6 +96,7 @@ impl Endpoint {
 /// sequences the space or has a member in the current MLS roster.
 pub(crate) struct Route {
     home: VerifyingKey,
+    home_reference: String,
     sequencer: VerifyingKey,
     others: Vec<(VerifyingKey, String)>,
     appointed: bool,
@@ -135,9 +152,11 @@ impl Route {
                 }
             }
         }
-        let dedicated = crate::pair_service::space(ctx.tx)? == Some(space);
-        let appointed =
-            sequencer != home && !dedicated && crate::succession::current(ctx.tx, space)?.is_some();
+        let pair = crate::pair_service::original(ctx.tx, space)?;
+        let dedicated = pair.is_some();
+        let appointed = sequencer != home
+            && pair != Some(sequencer)
+            && crate::succession::current(ctx.tx, space)? == Some(sequencer);
         let origin = if appointed || dedicated {
             ctx.tx
                 .get::<(VerifyingKey, String)>("label-successor-origin", space.as_bytes())?
@@ -146,8 +165,19 @@ impl Route {
         } else {
             None
         };
+        let home_reference = match ctx.tx.get::<String>(HOME_ORIGIN, &home.to_bytes())? {
+            Some(origin) => format!("{origin}/v1/operator-statement"),
+            None => ctx
+                .tx
+                .get::<crate::OperatorObservation>(
+                    crate::transparency::OPERATORS,
+                    &home.to_bytes(),
+                )?
+                .map_or_else(|| "/v1/operator-statement".to_owned(), |o| o.reference),
+        };
         Ok(Self {
             home,
+            home_reference,
             sequencer,
             others,
             appointed,
@@ -212,53 +242,48 @@ impl Route {
     }
 
     pub(crate) fn disclosure(&self) -> Vec<String> {
-        if self.home == self.sequencer && self.others.is_empty() {
-            return Vec::new();
-        }
-        let mut lines = if self.dedicated {
+        let mut lines = Vec::new();
+        let id = BrokerId::from_key(&self.sequencer);
+        let home = BrokerId::from_key(&self.home);
+        let origin = self.origin.as_deref().unwrap_or("");
+        if self.dedicated {
             let role = if self.appointed {
                 "Member-appointed replacement"
             } else {
                 "Dedicated pair server"
             };
-            let origin = self.origin.as_deref().unwrap_or("");
-            vec![
-                format!(
-                    "{role} {:?} sees membership, who writes and when, and sealed control headers. Operator statement {origin}/v1/operator-statement",
-                    BrokerId::from_key(&self.sequencer)
-                ),
-                format!(
-                    "Your home broker {:?} continues to serve other spaces.",
-                    BrokerId::from_key(&self.home)
-                ),
-            ]
+            lines.push(format!(
+                "{role} {id:?} sees membership, who writes and when, and sealed control headers. Operator statement {origin}/v1/operator-statement"
+            ));
+            lines.push(format!(
+                "Your home broker {home:?} continues to serve other spaces. Operator statement {}",
+                self.home_reference
+            ));
         } else if self.appointed {
-            let id = BrokerId::from_key(&self.sequencer);
-            let origin = self.origin.as_deref().unwrap_or("");
-            vec![
-                format!(
-                    "The members appointed a replacement in your organization. It runs this space as sequencer {id:?}. It sees membership, who writes and when, and sealed control headers."
-                ),
-                format!(
-                    "Appointed sequencer {id:?} — operator statement {origin}/v1/operator-statement"
-                ),
-                format!(
-                    "Your home broker {:?} is retired from this space.",
-                    BrokerId::from_key(&self.home)
-                ),
-            ]
+            // The provisioned address now serves the successor's statement.
+            lines.push(format!(
+                "The members appointed a replacement in your organization. It runs this space as sequencer {id:?}. It sees membership, who writes and when, and sealed control headers."
+            ));
+            lines.push(format!(
+                "Appointed sequencer {id:?} — operator statement {origin}/v1/operator-statement"
+            ));
+            lines.push(format!(
+                "Your home broker {home:?} is retired from this space."
+            ));
         } else {
-            vec![
-                exposure(
-                    self.home != self.sequencer,
-                    BrokerId::from_key(&self.sequencer),
-                ),
-                format!(
-                    "Your home broker {:?} — operator statement /v1/operator-statement",
-                    BrokerId::from_key(&self.home)
-                ),
-            ]
-        };
+            if self.home != self.sequencer || !self.others.is_empty() {
+                lines.push(exposure(self.home != self.sequencer, id));
+            }
+            let role = if self.home == self.sequencer {
+                "Your home broker and sequencer"
+            } else {
+                "Your home broker"
+            };
+            lines.push(format!(
+                "{role} {home:?} — operator statement {}",
+                self.home_reference
+            ));
+        }
         for (key, origin) in &self.others {
             let role = if *key == self.sequencer {
                 "Sequencer"
@@ -389,7 +414,12 @@ fn save(
             )?;
             true
         }
-        (None, _) => false,
+        // A later signature-only read cannot erase a monitor's proof of
+        // this exact declaration. Nor can a different declaration inherit it.
+        (None, _) => ctx
+            .tx
+            .get::<crate::OperatorObservation>(crate::transparency::OPERATORS, &signer.to_bytes())?
+            .is_some_and(|observed| observed.statement == signed),
         _ => return Err(Outcome::PolicyInputStale.into()),
     };
     let statement = &signed.statement;

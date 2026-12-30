@@ -671,7 +671,7 @@ impl<T: PlatformTransport> Bridge<T> {
         let Some(asked) = self.store.get::<String>(awaited).await? else {
             return Ok(());
         };
-        let about = statement_about(space, &("pair-joined", pair))?;
+        let about = joined_statement(space, pair)?;
         let words = crate::start::HAS_JOINED.replace("{handle}", &asked);
         self.deliver_direct(&held, about, &held.config().target, Some(words))
             .await
@@ -965,6 +965,11 @@ pub(crate) fn statement_about(
         seq: Seq(0),
         header_digest: rtk_types::HeaderDigest::from_bytes(digest),
     })
+}
+
+/// The one direct statement that names a particular open pair.
+pub(crate) fn joined_statement(space: SpaceId, pair: RegistrationId) -> Result<MessageRef> {
+    statement_about(space, &("pair-joined", pair))
 }
 
 /// What a bridge says about a conversation a platform user started, before and after it makes

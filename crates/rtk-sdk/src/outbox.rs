@@ -1122,7 +1122,6 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     let record = space::load(ctx.tx, compose.space)?;
     space::require_sendable(&record)?;
     check_mechanisms(ctx, &record, &compose.payload, &compose.refs)?;
-    crate::egress::check_send(ctx, compose.space, &compose.payload)?;
     // The space's policy decides who posts what (`announce`: publishers send, members react).
     if !record.policy.posts(
         ctx.principal()?,
@@ -1373,6 +1372,7 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         effect_class,
         capability_ref: delegated_capability.or(capability),
     };
+    rtk_env::log::link(Some(request_id), None, None);
     let entry = OutboxEntry {
         id,
         space: compose.space,
@@ -1399,6 +1399,8 @@ pub(crate) enum SendGate {
     Open,
     /// Paused under `expansion: hold` until a human confirms the growth in a ceremony.
     Paused(rtk_types::ProposalId),
+    /// A human has yet to see a notification or an agent awaits a policy change.
+    Waiting(Option<String>),
     /// The agent's policy refuses the growth: its sends are refused.
     Refused,
 }
@@ -1414,11 +1416,11 @@ pub(crate) enum SendGate {
 pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
     let mut record = space::load(ctx.tx, space)?;
     let grew = record.membership_generation > record.acknowledged_generation;
-    if !grew && !crate::transparent::went_public(ctx, space)? {
-        return Ok(SendGate::Open);
-    }
     let human = ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Human;
     if !human {
+        if !crate::egress::agent_allows(ctx, &record)? {
+            return Ok(SendGate::Waiting(None));
+        }
         // What an agent wrote before its space became public is refused by itself (`entry_gate`),
         // and it is told before it writes there again (`tell_agent`).
         if !grew {
@@ -1430,13 +1432,21 @@ pub(crate) fn send_gate(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SendGate> {
         space::acknowledge(ctx, &mut record)?;
         return Ok(SendGate::Open);
     }
-    let changes = space::changes(ctx, &record)?;
-    Ok(match changes.proposal {
-        Some(proposal) => {
+    if let Some(id) = crate::egress::hold(ctx, space)? {
+        return Ok(SendGate::Paused(id));
+    }
+    let membership = if grew || crate::transparent::went_public(ctx, space)? {
+        let changes = space::changes(ctx, &record)?;
+        if let Some(proposal) = changes.proposal {
             crate::ceremony::keep(ctx.tx, &proposal)?;
-            SendGate::Paused(proposal.id)
+            return Ok(SendGate::Paused(proposal.id));
         }
-        // Shown before the send (`membership_changes`); not held.
+        Some(changes.rendered)
+    } else {
+        None
+    };
+    Ok(match crate::egress::notice(ctx, &record, membership)? {
+        Some(text) => SendGate::Waiting(Some(text)),
         None => SendGate::Open,
     })
 }
@@ -1473,7 +1483,10 @@ fn pre_send(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     match send_gate(ctx, space)? {
         SendGate::Open => Ok(()),
         SendGate::Paused(proposal) => Err(SdkError::CeremonyRequired(proposal)),
-        SendGate::Refused => Err(SdkError::Outcome(Outcome::PolicyDenied)),
+        SendGate::Waiting(Some(text)) => Err(SdkError::AudienceChanged(space, text)),
+        SendGate::Waiting(None) | SendGate::Refused => {
+            Err(SdkError::Outcome(Outcome::PolicyDenied))
+        }
     }
 }
 
@@ -1579,11 +1592,6 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     }
     if let Some(bytes) = body(ctx.tx, entry)? {
         let body = crate::store::stored_body(&bytes)?;
-        match crate::egress::check_send(ctx, entry.space, &body.payload) {
-            Ok(()) => {}
-            Err(SdkError::CeremonyRequired(id)) => return Ok(SendGate::Paused(id)),
-            Err(error) => return Err(error),
-        }
         if verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err() {
             return Ok(SendGate::Refused);
         }
@@ -1840,7 +1848,12 @@ pub(crate) fn prepare_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
 /// Returns whether the queue changed, and with it the space's record.
 fn lift_urgent(ctx: &mut Ctx<'_>, first: &OutboxEntry) -> Result<bool> {
     let space = first.space;
-    if !held_by_pre_send(ctx, first)? || !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
+    if !held_by_pre_send(ctx, first)?
+        || !matches!(
+            send_gate(ctx, space)?,
+            SendGate::Paused(_) | SendGate::Waiting(_)
+        )
+    {
         return Ok(false);
     }
     let mut urgent = Vec::new();
@@ -1959,7 +1972,10 @@ pub(crate) fn prepare_membership(
 }
 
 fn defer_held_prepared(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
-    if !matches!(send_gate(ctx, space)?, SendGate::Paused(_)) {
+    if !matches!(
+        send_gate(ctx, space)?,
+        SendGate::Paused(_) | SendGate::Waiting(_)
+    ) {
         return Ok(());
     }
     if let Some(entry) = first_open(ctx, space)?
@@ -2057,7 +2073,7 @@ fn prepare_in_order(
         }
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
-            SendGate::Paused(_) => return Ok(false),
+            SendGate::Paused(_) | SendGate::Waiting(_) => return Ok(false),
             SendGate::Refused => {
                 entry.state = EntryState::Failed(Outcome::PolicyDenied);
                 store(ctx.tx, &entry)?;
@@ -2497,7 +2513,7 @@ pub(crate) fn for_release(
     if refusal.is_none() && held_by_pre_send(ctx, &entry)? {
         match entry_gate(ctx, &entry)? {
             SendGate::Open => {}
-            SendGate::Paused(_) => return Ok(None),
+            SendGate::Paused(_) | SendGate::Waiting(_) => return Ok(None),
             SendGate::Refused => refusal = Some(Outcome::PolicyDenied),
         }
     }
@@ -2591,7 +2607,10 @@ fn erase(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
     // preparation here would encrypt the whole offline backlog inside one send transaction.
     if let Some(entry) = first_open(ctx, space)?
         && (!matches!(entry.state, EntryState::Queued)
-            || !matches!(entry_gate(ctx, &entry)?, SendGate::Paused(_)))
+            || !matches!(
+                entry_gate(ctx, &entry)?,
+                SendGate::Paused(_) | SendGate::Waiting(_)
+            ))
     {
         return Ok(());
     }
@@ -3411,7 +3430,7 @@ fn redrive_entry(ctx: &mut Ctx<'_>, id: OutboxId) -> Result<()> {
     match entry_gate(ctx, &entry)? {
         SendGate::Open => {}
         SendGate::Paused(proposal) => return Err(SdkError::CeremonyRequired(proposal)),
-        SendGate::Refused => return Err(Outcome::PolicyDenied.into()),
+        SendGate::Waiting(_) | SendGate::Refused => return Err(Outcome::PolicyDenied.into()),
     }
     let record = space::load(ctx.tx, entry.space)?;
     let bytes = pending_body(ctx.tx, &entry)?;

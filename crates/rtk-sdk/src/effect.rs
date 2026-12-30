@@ -1314,7 +1314,7 @@ impl EffectRunner {
         // state off each caller's poll stack instead of requiring a larger runtime stack.
         // Retention has its own explicit/daemon owner. Cleanup failure after an acknowledged
         // external call must not replace that effect's durable outcome with an unrelated error.
-        Box::pin(self.execute(client, space, request, system, None)).await
+        self.execute(client, space, request, system, None).await
     }
 
     /// Continue only the question just looked up, never a later decision or
@@ -1325,10 +1325,29 @@ impl EffectRunner {
         asked: &EffectPermit,
         system: &S,
     ) -> Result<EffectOutcome> {
-        Box::pin(self.execute(client, asked.space, asked.request, system, Some(asked))).await
+        self.execute(client, asked.space, asked.request, system, Some(asked))
+            .await
     }
 
     async fn execute<S: ExternalSystem>(
+        &self,
+        client: &BrokerClient,
+        space: SpaceId,
+        request: RequestId,
+        system: &S,
+        resume: Option<&EffectPermit>,
+    ) -> Result<EffectOutcome> {
+        rtk_env::log::link(Some(request), None, None);
+        // Erase the adapter future here so the gateway's HTTP task need not recursively
+        // prove Send through both the server and outgoing client stacks.
+        let execution: futures::future::BoxFuture<'_, Result<EffectOutcome>> =
+            Box::pin(self.execute_inner(client, space, request, system, resume));
+        rtk_env::log::Context::for_request(request)
+            .scope(self.endpoint.native_call(execution))
+            .await?
+    }
+
+    async fn execute_inner<S: ExternalSystem>(
         &self,
         client: &BrokerClient,
         space: SpaceId,
@@ -2347,6 +2366,7 @@ impl EffectRunner {
         let replay = client.whole_evidence(space, request).await;
         let whole = replay.is_some();
         let attempt = self.latest_attempt(space, request).await?;
+        rtk_env::log::link(Some(request), None, None);
         self.endpoint
             .run_changed({
                 let note = note.clone();
@@ -3491,6 +3511,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         let now = self.endpoint().now();
         let attempt_id =
             AttemptId::from_bytes(self.endpoint().run(|ctx| Ok(ctx.random::<16>())).await?);
+        rtk_env::log::link(Some(request), Some(attempt_id), Some(message));
         let disclosure = self.system.disclosure().map(|disclosure| DisclosureIntent {
             ledger_id: LedgerId::from_bytes(
                 rtk_crypto::sha256(attempt_id.as_bytes())[..16]

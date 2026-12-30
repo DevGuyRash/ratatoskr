@@ -481,7 +481,8 @@ async fn enrolled(machine: &mut Daemon, at: &str) -> rtk_proto::PrincipalCredent
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
     let env = Env::new(Backend::Sqlite).await.unwrap();
-    let (mut daemons, _broker, remote) = strangers(&env, &[""]).await;
+    let rates = "[rate]\norg_multiplier = 1\nprobationary_divisor = 4\nlink_creations = { count = 4, per_ms = 3600000 }";
+    let (mut daemons, _broker, remote) = provisioned::strangers_with_rates(&env, rates).await;
     let mut host = daemons.remove(0);
     let key = device_key(&mut host).await;
     let up = UpRequest {
@@ -520,6 +521,26 @@ async fn an_enrollment_link_makes_a_new_machine_a_principal_of_the_org() {
         !members.contains(&credential.principal_id.to_string()),
         "{members}"
     );
+
+    // §13.3: the enrollment link spent one of four org slots. The new principal
+    // has one slot of its own. A refusal must leave the other two for the host.
+    for (who, text, allowed) in [
+        (&machine, "first paste", true),
+        (&machine, "above probation", false),
+        (&host, "third link", true),
+        (&host, "fourth link", true),
+        (&host, "above org limit", false),
+    ] {
+        let (status, reply) = who.cli(&["paste"], Some(text.as_bytes())).await;
+        let reply = &reply["reply"];
+        assert_eq!(status.success(), allowed, "{text}: {}", reply["outcome"]);
+        if allowed {
+            assert!(reply["result"]["share_url"].is_string());
+        } else {
+            assert_eq!(reply["outcome"], "overloaded", "{text}");
+            assert!(reply["result"]["share_url"].is_null());
+        }
+    }
 }
 
 /// A link for a person: their first device names its keys in a ceremony on the new machine, they

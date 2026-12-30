@@ -38,6 +38,7 @@ use rtk_bridges::{
     transport::Gate,
     voice::{self, Done, Event, Frame, Placed, audio},
 };
+use rtk_env::log::{Step, note};
 use rtk_sdk::calls::{CallCommand, CallSession, CallStanding};
 use rtk_types::{DeviceId, HasOutcome, MessageRef, Outcome};
 use rtk_webhooks::{
@@ -178,7 +179,12 @@ async fn report(
             if let Event::Answered { leg } = &event
                 && let Err(error) = voice::answered(&judge.store, leg).await
             {
-                tracing::warn!(outcome = %error.0, "an answered telephone is not on record");
+                note!(
+                    Warn,
+                    Step::Media,
+                    "an answered telephone is not on record",
+                    outcome = error.0
+                );
                 return StatusCode::SERVICE_UNAVAILABLE;
             }
             if desk.events.try_send(event).is_err() {
@@ -188,7 +194,12 @@ async fn report(
             StatusCode::OK
         }
         Err(error) => {
-            tracing::info!(outcome = %error.0, "telephone report refused");
+            note!(
+                Refused,
+                Step::Media,
+                "telephone report failed validation",
+                outcome = error.0
+            );
             match error.0 {
                 Outcome::Malformed => StatusCode::BAD_REQUEST,
                 Outcome::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
@@ -312,7 +323,12 @@ pub(crate) async fn run<G: Gate + 'static>(
     let desk = match desk(&role, events) {
         Ok(desk) => Arc::new(desk),
         Err(error) => {
-            tracing::error!(%error, "voice bridge provisioning");
+            note!(
+                Error,
+                Step::Media,
+                "voice bridge provisioning",
+                outcome = error.outcome()
+            );
             return;
         }
     };
@@ -329,7 +345,7 @@ pub(crate) async fn run<G: Gate + 'static>(
                     if listener.as_ref().is_none_or(|listener| listener.task.is_finished()) {
                         match Listener::start(inbound, desk.clone(), stop.child_token()).await {
                             Ok(started) => listener = Some(started),
-                            Err(error) => tracing::error!(%error, "voice bridge listener"),
+                            Err(error) => note!(Error, Step::Media, "voice bridge listener", outcome = error.outcome()),
                         }
                     } else if let (Some(listener), Ok(tls)) = (&listener, inbound.listener.tls()) {
                         // A renewed certificate; one that cannot be read leaves the last in place.
@@ -352,7 +368,18 @@ pub(crate) async fn run<G: Gate + 'static>(
     if let Some(call) = serving.and_then(|serving| serving.call) {
         call.stop.cancel();
         // What it could not finish is on record for the next start.
-        let _ = timeout(FAREWELL * 2, call.task).await;
+        let limit = FAREWELL * 2;
+        let started = Instant::now();
+        let result = timeout(limit, call.task).await;
+        note!(
+            Wait,
+            Step::Media,
+            "telephone task shutdown",
+            limit = limit,
+            elapsed = started.elapsed(),
+            timed_out = result.is_err(),
+            joined = matches!(result, Ok(Ok(_)))
+        );
     }
     if let Some(listener) = listener {
         let _ = listener.task.await;
@@ -372,14 +399,24 @@ async fn look<G: Gate + 'static>(
         Ok(attended) => attended,
         // No endpoint, broker or credential yet is the normal state of a starting bridge.
         Err(error) => {
-            tracing::debug!(%error, "voice bridge round skipped");
+            note!(
+                Debug,
+                Step::Media,
+                "voice bridge round skipped",
+                outcome = error.outcome()
+            );
             return;
         }
     };
     if !serving.as_ref().is_some_and(Serving::busy)
         && let Err(error) = settle(&assembled).await
     {
-        tracing::debug!(%error, "an earlier telephone call is still to be ended");
+        note!(
+            Debug,
+            Step::Media,
+            "an earlier telephone call is still to be ended",
+            outcome = error.outcome()
+        );
     }
     match serving {
         Some(serving) => {
@@ -442,11 +479,22 @@ async fn attend<G: Gate + 'static>(
     let bridge = &assembled.bridge;
     for space in &role.config.spaces {
         if let Err(error) = bridge.serve_handoffs(*space).await {
-            tracing::warn!(%space, outcome = %error.0, "bridge handoff failed");
+            note!(
+                Warn,
+                Step::Media,
+                "bridge handoff failed",
+                space,
+                outcome = error.0
+            );
         }
     }
     if let Err(error) = bridge.adopt().await {
-        tracing::warn!(outcome = %error.0, "bridge adoption failed");
+        note!(
+            Warn,
+            Step::Media,
+            "bridge adoption failed",
+            outcome = error.0
+        );
     }
     let mut live = None;
     for id in bridge.attachments().await.map_err(refused)? {
@@ -454,7 +502,12 @@ async fn attend<G: Gate + 'static>(
             continue;
         };
         if let Err(error) = bridge.sync(&registration).await {
-            tracing::debug!(outcome = %error.0, "attachment not checked");
+            note!(
+                Debug,
+                Step::Media,
+                "attachment not checked",
+                outcome = error.0
+            );
         }
         // One in a space the operator no longer names is not served, though it still stands.
         let named = role.config.spaces.contains(&registration.config().space);
@@ -559,16 +612,33 @@ impl<G: Gate + 'static> Serving<G> {
     /// Whether the telephone may ring now, by what came of the calls before.
     async fn rings(&mut self) -> bool {
         if let Some(over) = self.call.take_if(|call| call.task.is_finished()) {
+            let before = self.vain;
             match over.task.await {
                 Ok(Came::Joined) => self.vain = 0,
                 Ok(Came::InVain) => {
                     self.vain += 1;
                     if self.vain >= VAIN {
-                        tracing::warn!("the telephone rang in vain too often and is left alone");
+                        note!(
+                            Refused,
+                            Step::Media,
+                            "too many unanswered calls to ring again",
+                            attempts = self.vain,
+                            limit = VAIN,
+                            quiet = QUIET
+                        );
                         self.quiet = Some(Instant::now() + QUIET);
                     }
                 }
                 Ok(Came::Nothing) | Err(_) => {}
+            }
+            if before != self.vain {
+                note!(
+                    Change,
+                    Step::Media,
+                    "consecutive unanswered calls",
+                    from = before,
+                    to = self.vain
+                );
             }
         }
         self.quiet.is_none_or(|until| Instant::now() >= until)
@@ -601,7 +671,12 @@ impl<G: Gate + 'static> Serving<G> {
                             .phone(&registration, about, Phone::Reject { leg })
                             .await
                         {
-                            tracing::warn!(outcome = %error.0, "a caller was not turned away");
+                            note!(
+                                Warn,
+                                Step::Media,
+                                "a caller was not turned away",
+                                outcome = error.0
+                            );
                         }
                     });
                 }
@@ -739,16 +814,33 @@ impl<G: Gate + 'static> Telephone<G> {
         match rejected {
             Ok(Done::Taken { .. }) => {}
             Ok(done) => {
-                tracing::info!(?done, "a caller did not wait to be turned away");
+                note!(
+                    Info,
+                    Step::Media,
+                    "a caller did not wait to be turned away",
+                    space = self.space(),
+                    refused = matches!(done, Done::Refused),
+                    unknown = matches!(done, Done::Unknown)
+                );
                 return Came::Nothing;
             }
             Err(error) => {
-                tracing::warn!(outcome = %error.0, "a caller was not turned away");
+                note!(
+                    Warn,
+                    Step::Media,
+                    "a caller was not turned away",
+                    outcome = error.0
+                );
                 return Came::Nothing;
             }
         }
         let Some(call) = call else {
-            tracing::info!("a telephone called while its space had no call");
+            note!(
+                Info,
+                Step::Media,
+                "a telephone called while its space had no call",
+                space = self.space()
+            );
             return Came::Nothing;
         };
         // The space decides that this bridge may join its calls; a telephone does not ring for one
@@ -763,7 +855,13 @@ impl<G: Gate + 'static> Telephone<G> {
                 .iter()
                 .any(|right| right.as_str() == "call:join")
         }) {
-            tracing::warn!("this bridge does not hold call:join in its space");
+            note!(
+                Refused,
+                Step::Media,
+                "bridge needs call:join to ring the telephone",
+                space = self.space(),
+                device = self.runtime.device()
+            );
             return Came::Nothing;
         }
         // The last leg may still be up: its record is not given to another. One without a name rang
@@ -778,8 +876,19 @@ impl<G: Gate + 'static> Telephone<G> {
         }
         let ended = self.carry(call.announcement).await;
         match ended {
-            Ok(()) | Err(End::Gone) => tracing::info!("telephone call ended"),
-            Err(End::Over(outcome)) => tracing::info!(%outcome, "telephone call let go"),
+            Ok(()) | Err(End::Gone) => note!(
+                Info,
+                Step::Media,
+                "telephone call ended",
+                message = call.announcement
+            ),
+            Err(End::Over(outcome)) => note!(
+                Info,
+                Step::Media,
+                "telephone call let go",
+                message = call.announcement,
+                outcome
+            ),
         }
         self.desk.expect(None);
         self.came
@@ -1134,7 +1243,7 @@ impl<G: Gate + 'static> Telephone<G> {
                         }
                         // The media may be on its way back: a new epoch, or a new forwarder leg.
                         Err(error) if heard_at.elapsed() < UNHEARD => {
-                            tracing::debug!(outcome = %error.outcome(), "no call audio for the telephone");
+                            note!(Debug, Step::Media, "no call audio for the telephone", outcome = error.outcome());
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -1392,7 +1501,7 @@ impl Stream {
                             Ok(frame) => return Ok(frame),
                             Err(error) => {
                                 self.malformed += 1;
-                                tracing::debug!(outcome = %error.0, "unreadable stream frame");
+                                note!(Debug, Step::Media, "unreadable stream frame", outcome = error.0);
                                 if self.malformed > MALFORMED {
                                     return Err(End::Over(Outcome::Malformed));
                                 }

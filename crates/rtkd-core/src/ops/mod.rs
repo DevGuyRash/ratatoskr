@@ -738,7 +738,7 @@ async fn dispatch_scoped(
         }
         NoticePost | NoticeCancel | NoticeList | DefectReport | MentionResults | MentionPull
         | SubscriptionList | SubscriptionRequest | QuorumArrange | QuorumList | QuietHoursSet
-        | QuietHoursGet | ReputationInspect | ReputationRespond => {
+        | QuietHoursGet | AddressedOnly | ReputationInspect | ReputationRespond => {
             apart(move || notification::dispatch(operation, request, context))
         }
         BudgetApply

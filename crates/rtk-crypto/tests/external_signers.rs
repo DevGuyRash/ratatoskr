@@ -547,6 +547,67 @@ mod openpgp {
     }
 
     #[test]
+    fn primary_revocation_survives_every_packet_boundary_and_trust() {
+        use pgp::packet::PacketParser;
+        let full = historical("full");
+        let revocation = historical("revocation");
+        let trust = packet(12, &[0]);
+        let original = OpenPgpCert::from_binary(&full).unwrap();
+        let signer = &original.subkey_fingerprints()[0];
+        let statement_sig = armor("PGP SIGNATURE", &historical("subkey-sig"));
+        let mut tail = full.as_slice();
+        loop {
+            let prefix = &full[..full.len() - tail.len()];
+            for gap in [&[][..], trust.as_slice()] {
+                let bytes = [prefix, gap, &revocation, tail].concat();
+                let cert = OpenPgpCert::from_binary(&bytes).unwrap();
+                assert_eq!(cert.subkey_fingerprints(), original.subkey_fingerprints());
+                assert_eq!(
+                    cert.signing_key_expiry(&original.fingerprint()),
+                    Err(CryptoError::VerificationFailed)
+                );
+                assert_eq!(
+                    verify_openpgp_detached(
+                        &cert,
+                        signer,
+                        CONTROLLER_TEST,
+                        &statement(),
+                        &statement_sig
+                    ),
+                    Err(CryptoError::VerificationFailed)
+                );
+                assert_eq!(
+                    cert.encryption_subkey(UNIX_EPOCH),
+                    Err(CryptoError::VerificationFailed)
+                );
+                assert_eq!(
+                    cert.into_public_key().details.revocation_signatures.len(),
+                    1
+                );
+            }
+            if tail.is_empty() {
+                break;
+            }
+            tail = PacketParser::new(tail)
+                .next_owned()
+                .unwrap()
+                .unwrap()
+                .skip()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn unrelated_trailing_primary_revocation_is_refused() {
+        let mut bytes = dearmor(&fixture("openpgp-cert.asc"));
+        bytes.extend(historical("revocation"));
+        assert!(matches!(
+            OpenPgpCert::from_binary(&bytes),
+            Err(CryptoError::OpenPgpUnassignedRevocation)
+        ));
+    }
+
+    #[test]
     fn pgp_021_user_id_binds_signing_and_encryption_subkeys_until_revocation() {
         use pgp::types::KeyDetails;
         let bytes = historical("full");
@@ -635,6 +696,53 @@ mod openpgp {
                 .verify_revocation(&cert.fingerprint(), &doc)
                 .unwrap_err();
             assert_eq!(error.to_string(), SHORT_DIGEST, "{curve}");
+        }
+    }
+
+    #[test]
+    fn short_digest_issuer_rules_depend_on_signature_type() {
+        use pgp::types::Tag;
+        // As above, exercise policy before verification. Replace both v4
+        // subpacket areas with either no hints or a foreign issuer key ID.
+        for curve in ["p384", "p521"] {
+            let bytes = dearmor(&fixture(&format!("pgp-021/{curve}-cert.asc")));
+            let (primary, body, _) = split_packet(&bytes, Tag::Signature);
+            let end = |i: usize| i + 2 + usize::from(u16::from_be_bytes([body[i], body[i + 1]]));
+            let values = &body[end(end(4))..];
+            for foreign in [false, true] {
+                for (typ, algorithm) in [
+                    (0x18, 19),
+                    (0x28, 19),
+                    (0x18, 17),
+                    (0x28, 17),
+                    (0x1f, 19),
+                    (0x20, 19),
+                ] {
+                    let mut header = vec![4, typ, algorithm, 8, 0, 0];
+                    if foreign {
+                        header.extend([0, 10, 9, 16, 1, 2, 3, 4, 5, 6, 7, 8]);
+                    } else {
+                        header.extend([0, 0]);
+                    }
+                    header.extend_from_slice(values);
+                    let sig = packet(2, &header);
+                    let bytes = [primary, &sig, &bytes[primary.len()..]].concat();
+                    let result = OpenPgpCert::from_binary(&bytes);
+                    if foreign && typ == 0x1f {
+                        result.unwrap();
+                    } else if foreign && typ == 0x20 {
+                        assert!(matches!(
+                            result,
+                            Err(CryptoError::OpenPgpUnassignedRevocation)
+                        ));
+                    } else {
+                        assert!(
+                            matches!(result, Err(CryptoError::OpenPgpDigestTooShort)),
+                            "{curve} {typ} {algorithm} {foreign}"
+                        );
+                    }
+                }
+            }
         }
     }
 

@@ -338,7 +338,14 @@ async fn deployment(
     enrollment: &(EnrollAs, bool),
 ) -> (Vec<Daemon>, Process, String) {
     deployment_with_faults(
-        env, configs, introduced, moderator, enrollment, None, None, None,
+        env,
+        configs,
+        introduced,
+        moderator,
+        enrollment,
+        (None, ""),
+        None,
+        None,
     )
     .await
 }
@@ -354,7 +361,7 @@ pub async fn restricted_team(
         true,
         None,
         &(EnrollAs::Agent, true),
-        Some(faults),
+        (Some(faults), ""),
         None,
         None,
     )
@@ -381,7 +388,7 @@ pub async fn journal_team(
         !enroll_device,
         None,
         &(EnrollAs::Agent, !enroll_device),
-        None,
+        (None, ""),
         None,
         Some(configure),
     )
@@ -397,8 +404,22 @@ pub async fn recovery_team(env: &Env) -> (Vec<Daemon>, Process, String) {
         true,
         Some(0),
         &(EnrollAs::Person, true),
-        None,
+        (None, ""),
         Some(AgentDevice::Standalone(3)),
+        None,
+    )
+    .await
+}
+
+pub async fn strangers_with_rates(env: &Env, rates: &str) -> (Vec<Daemon>, Process, String) {
+    deployment_with_faults(
+        env,
+        &[""],
+        false,
+        None,
+        &(EnrollAs::Agent, true),
+        (None, rates),
+        None,
         None,
     )
     .await
@@ -413,7 +434,7 @@ pub async fn named_team(env: &Env) -> (Vec<Daemon>, Process, String) {
         true,
         Some(0),
         &(EnrollAs::Person, true),
-        None,
+        (None, ""),
         Some(AgentDevice::Named),
         None,
     )
@@ -433,7 +454,7 @@ async fn deployment_with_faults(
     introduced: bool,
     moderator: Option<usize>,
     (who, separated): &(EnrollAs, bool),
-    faults: Option<&str>,
+    (faults, broker_extra): (Option<&str>, &str),
     agent: Option<AgentDevice>,
     journal: Option<&(dyn Fn(&Path) + Sync)>,
 ) -> (Vec<Daemon>, Process, String) {
@@ -517,7 +538,13 @@ async fn deployment_with_faults(
     if journal.is_some() {
         anchors.push(&env.org.anchor);
     }
-    let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &anchors, "");
+    let broker_config = write_config_for(
+        env,
+        &broker_state,
+        &Stores::main(env),
+        &anchors,
+        broker_extra,
+    );
     if let Some(configure) = journal {
         configure(&broker_config);
     }

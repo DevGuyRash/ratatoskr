@@ -66,7 +66,7 @@ pub struct BrokerBuilder<P, J> {
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
     links: Option<Arc<dyn crate::router::LinkService>>,
     witnessed: Option<crate::journal::WitnessedHeads>,
-    inclusion: Option<OperatorInclusion>,
+    inclusion: Option<crate::OperatorRelease>,
     witnessing: Option<crate::witnessing::JournalWitnessing>,
     secret_revocations: Option<Arc<dyn crate::router::SecretRevocations>>,
     metadata: Option<Arc<dyn crate::metadata::MetadataExtension>>,
@@ -76,8 +76,8 @@ pub struct BrokerBuilder<P, J> {
 
 /// The operator statement's inclusion in the release transparency log (§3.8), as that log's
 /// operator returned it for this broker's statement: endpoints check it against a fresh,
-/// witnessed head of the log ([`rtk_kt::verify_operator_statement`]). A broker without one
-/// serves its statement unlogged, and endpoints flag it.
+/// witnessed head of the log ([`rtk_kt::verify_operator_statement`]). A private deployment
+/// without a supplied proof publishes through its own release log.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OperatorInclusion {
     /// The release log's origin.
@@ -202,7 +202,14 @@ where
     /// Serve the operator statement's inclusion in the release transparency log (§3.8). It must
     /// include this broker's statement, or the broker does not start.
     pub fn operator_inclusion(mut self, inclusion: OperatorInclusion) -> Self {
-        self.inclusion = Some(inclusion);
+        self.inclusion = Some(crate::OperatorRelease {
+            inclusion,
+            consistency: Default::default(),
+        });
+        self
+    }
+    pub(crate) fn operator_release(mut self, release: crate::OperatorRelease) -> Self {
+        self.inclusion = Some(release);
         self
     }
     pub fn journal_witnessing(
@@ -546,27 +553,14 @@ where
             .transpose()?;
         let statement: SignedOperatorStatement =
             rtk_kt::sign_operator_statement(self.operator, self.keys.signing())?;
-        let inclusion = match &self.inclusion {
-            Some(inclusion) => {
-                let head = inclusion.checkpoint.head();
-                if head.origin != inclusion.origin
-                    || rtk_kt::verify_inclusion(
-                        head,
-                        inclusion.log_index,
-                        &statement.statement.digest()?,
-                        &inclusion.inclusion_proof,
-                    )
-                    .is_err()
-                {
-                    return Err(BrokerError::Config(
-                        "the operator statement's log inclusion does not include this statement"
-                            .into(),
-                    ));
-                }
-                Some(Bytes::from(rtk_codec::to_vec(inclusion)?))
-            }
-            None => None,
-        };
+        let operator = crate::operator::Publication::open(
+            &self.state_dir,
+            &self.keys,
+            statement.statement.digest()?,
+            self.inclusion,
+            publisher.is_some(),
+            self.clock.now(),
+        )?;
         let statement = Bytes::from(rtk_codec::to_vec(&statement)?);
         let (push_queue, push_rx) = crate::push::PushQueue::new(PUSH_QUEUE);
         // Before any session can start its admission check, establish the
@@ -616,6 +610,7 @@ where
         let shared = Arc::new(Shared {
             appointed,
             archive,
+            operator,
             trace: Default::default(),
             enrollment: self.enrollment,
             enrollment_relay: Default::default(),
@@ -825,7 +820,6 @@ where
             #[cfg(not(feature = "gateway-links"))]
             links: self.links,
             statement,
-            inclusion,
         });
         for kind in [
             rtk_store::JournalKind::Authority,

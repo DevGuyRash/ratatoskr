@@ -316,24 +316,31 @@ fn open_admitted(name: &str) -> io::Result<Option<LocalStream>> {
 
 /// Open the transport only. Callers must check peer credentials before sending a token.
 pub async fn connect_stream(path: impl AsRef<Path>) -> Result<LocalStream, IpcError> {
-    let name = name(path.as_ref())?;
-    tokio::time::timeout(super::HANDSHAKE_TIMEOUT, async {
-        loop {
-            let opened = match open_admitted(&name) {
-                Ok(Some(stream)) => Ok(stream),
-                Ok(None) => open(&name, GENERIC_READ | GENERIC_WRITE),
-                Err(error) => Err(error),
-            };
-            match opened {
-                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+    rtk_crypto::log::observe(
+        rtk_crypto::log::Step::Ipc,
+        Some(super::HANDSHAKE_TIMEOUT),
+        async {
+            let name = name(path.as_ref())?;
+            tokio::time::timeout(super::HANDSHAKE_TIMEOUT, async {
+                loop {
+                    let opened = match open_admitted(&name) {
+                        Ok(Some(stream)) => Ok(stream),
+                        Ok(None) => open(&name, GENERIC_READ | GENERIC_WRITE),
+                        Err(error) => Err(error),
+                    };
+                    match opened {
+                        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        opened => return Ok(opened?),
+                    }
                 }
-                opened => return Ok(opened?),
-            }
-        }
-    })
+            })
+            .await
+            .map_err(|_| IpcError::HandshakeTimedOut)?
+        },
+    )
     .await
-    .map_err(|_| IpcError::HandshakeTimedOut)?
 }
 
 /// Check this instance, without a second name lookup. A pipe within one account has that account

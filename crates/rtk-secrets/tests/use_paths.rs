@@ -373,6 +373,30 @@ fn a_pass_through_grant_to_a_person_is_taken_and_reveals_to_no_agent() {
 }
 
 #[test]
+fn only_fixed_contained_inputs_need_no_position_name() {
+    let mut p = policy();
+    p.acknowledgments.reveal_equivalent = true;
+    p.uses[0].class = UseClass::Mediated(MraClass::Mra4);
+    p.uses[0].name = "contained".into();
+    for (form, fixed) in [
+        (ContainedForm::HttpBasic, true),
+        (ContainedForm::Stdin, true),
+        (ContainedForm::Env, false),
+        (ContainedForm::File, false),
+        (ContainedForm::FormFill, false),
+        (ContainedForm::HttpHeader, false),
+    ] {
+        p.uses[0].form = UseForm::Contained {
+            form,
+            position: String::new(),
+            method: None,
+            path_prefix: None,
+        };
+        assert_eq!(p.validate(now()).is_ok(), fixed, "{form:?}");
+    }
+}
+
+#[test]
 fn contained_constraints_require_the_actual_request_before_spend() {
     let mut p = policy();
     p.uses[0].name = "http-header".into();

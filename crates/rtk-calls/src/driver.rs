@@ -30,7 +30,7 @@ impl Component {
         let listener =
             IpcListener::bind(&path, PeerAuthorization::for_current_user(registry)).await?;
         let mut process = tokio::process::Command::new(binary);
-        process.env_clear();
+        process.env_clear().envs(rtk_env::log::child_env());
         if let Some(failpoints) = std::env::var_os("RTK_FAILPOINTS") {
             process.env("RTK_FAILPOINTS", failpoints);
         }
@@ -89,24 +89,31 @@ impl Component {
     }
 
     pub async fn request(&mut self, command: Command) -> Result<Response, Error> {
-        // Keys and audio never leave this host.
-        if self.process.is_none() && !matches!(command, Command::Control(_)) {
-            return Err(Error::PolicyDenied);
-        }
-        let mut link = self.link.take().ok_or(Error::Inactive)?;
-        // A cancelled or failed request never puts a partially read connection back.
-        let response = tokio::time::timeout(Duration::from_secs(3), async {
-            link.send(&command.encode()?).await?;
-            let bytes = Zeroizing::new(link.recv().await?);
-            Response::decode(&bytes)
-        })
+        rtk_env::log::observe(
+            rtk_env::log::Step::Media,
+            Some(Duration::from_secs(3)),
+            async {
+                // Keys and audio never leave this host.
+                if self.process.is_none() && !matches!(command, Command::Control(_)) {
+                    return Err(Error::PolicyDenied);
+                }
+                let mut link = self.link.take().ok_or(Error::Inactive)?;
+                // A cancelled or failed request never puts a partially read connection back.
+                let response = tokio::time::timeout(Duration::from_secs(3), async {
+                    link.send(&command.encode()?).await?;
+                    let bytes = Zeroizing::new(link.recv().await?);
+                    Response::decode(&bytes)
+                })
+                .await
+                .map_err(|_| Error::Transport)??;
+                self.link = Some(link);
+                match response {
+                    Response::Refused { outcome, .. } => Err(Error::Peer(outcome)),
+                    response => Ok(response),
+                }
+            },
+        )
         .await
-        .map_err(|_| Error::Transport)??;
-        self.link = Some(link);
-        match response {
-            Response::Refused { outcome, .. } => Err(Error::Peer(outcome)),
-            response => Ok(response),
-        }
     }
     pub async fn control(&mut self, control: Control) -> Result<Response, Error> {
         self.request(Command::Control(control)).await

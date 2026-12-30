@@ -613,6 +613,81 @@ impl Endpoint {
         .await
     }
 
+    /// Ask the org to reissue expiring allowances even when no controller lives here.
+    /// An unsigned reference can receive its first review this way (§25 F3).
+    pub async fn org_renewal_due(
+        &self,
+    ) -> Result<Option<rtk_proto::Signed<rtk_proto::ConsentRenewal>>> {
+        self.run(|ctx| {
+            if !is_agent(ctx)? || awaited(ctx)? {
+                return Ok(None);
+            }
+            let Some(held) = crate::ops::consent_config(ctx.tx)?.0 else {
+                return Ok(None);
+            };
+            let soon = ctx.now.saturating_add(RENEW_AHEAD);
+            if !held
+                .rules
+                .iter()
+                .any(|rule| renewable(rule) && rule.expiry().is_some_and(|at| at <= soon))
+            {
+                return Ok(None);
+            }
+            Ok(Some(rtk_proto::Signed::sign(
+                rtk_proto::ConsentRenewal {
+                    principal: ctx.principal()?,
+                    device: ctx.inner.device,
+                    base_version: held.version,
+                    at: ctx.now,
+                },
+                ctx.inner.keys().signing(),
+            )?))
+        })
+        .await
+    }
+
+    /// Validate the approval authority receipt and the current controllers' use threshold
+    /// against exactly what is still in force, including any intervening narrowing.
+    pub async fn accept_org_reissue(
+        &self,
+        receipt: rtk_proto::Signed<rtk_proto::ConsentReissue>,
+    ) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let identity = ctx.identity()?;
+            let issued = receipt.verify(&identity.authority.key)?;
+            let request = &issued.request;
+            if request.device != ctx.inner.device
+                || request.at > ctx.now
+                || ctx.now >= identity.authority.expiry
+                || ctx.now.saturating_since(issued.reviewed_at) > REVIEW_CURRENT
+                || awaited(ctx)?
+            {
+                return Err(Outcome::PolicyInputStale.into());
+            }
+            let held = crate::ops::consent_config(ctx.tx)?
+                .0
+                .ok_or(Outcome::PolicyDenied)?;
+            if held.version != request.base_version {
+                return Err(Outcome::CasConflict.into());
+            }
+            let statement = SignedControllerStatement {
+                statement: rtk_policy::org_reissue(
+                    &held,
+                    request.base_version,
+                    request.at,
+                    issued.reviewed_at,
+                )?,
+                signatures: issued.signatures.clone(),
+            };
+            let next = signed_version(ctx, &statement)?;
+            follows(&held, next)?;
+            crate::identity_bindings::retain_manifest(ctx, &held)?;
+            reviewed(ctx, next, issued.reviewed_at)?;
+            issue(ctx, Some(&held), next)
+        })
+        .await
+    }
+
     /// The manifest version a controller this installation holds should sign now: the reference
     /// manifest when none is in force, or the one in force with its reviewed allowances issued
     /// again. `None` when nothing is due.

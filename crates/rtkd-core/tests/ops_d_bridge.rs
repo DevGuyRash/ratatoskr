@@ -368,6 +368,14 @@ async fn scenario() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
     assert!(inventory.is_some(), "the inventory names the bridge");
+    for human in [&base.alice, &base.bob, &base.carol] {
+        world::catch_up(human, space, &base.member).await;
+        let shown = world::review_destinations(human, space).await;
+        assert!(
+            shown.contains("bridge-opt-in") && shown.contains(&id.to_string()),
+            "{shown}"
+        );
+    }
 
     // The author's own manifest opts in, and the daemon publishes it; a message is then posted
     // once, and an author who published nothing is only ever a placeholder (PRD §12.9).
@@ -1096,6 +1104,8 @@ async fn unnamed_operator() {
     })
     .await;
     assert_eq!(adopted, [Adoption::Adopted(view.registration)]);
+    world::catch_up(&dora, space, &base.member).await;
+    world::review_destinations(&dora, space).await;
     doras.worker_pass().await;
     sdk_until(&base, || async {
         let read = base

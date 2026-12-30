@@ -10,6 +10,7 @@ publish.workspace = true
 
 [features]
 test-clock = []
+dev-logs = []
 
 [dependencies]
 data-encoding.workspace = true

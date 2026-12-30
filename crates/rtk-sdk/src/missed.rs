@@ -37,8 +37,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use rtk_mls::Group;
 use rtk_proto::{Audience, ControlPayload, Payload, Signed, SignedHeader};
 use rtk_types::{
-    DeviceId, DurationMs, Kind, OpClass, Outcome, PrincipalId, RetentionClass, Seq, SpaceId,
-    Timestamp,
+    DeviceId, DurationMs, Kind, MessageRef, OpClass, Outcome, PrincipalId, RetentionClass, Seq,
+    SpaceId, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1021,21 +1021,32 @@ fn answers(
 
 /// A copy of a control this device went on without. It counts by itself: the header is the one the
 /// sequencer annotated at that position, its sender signed it, and the body is the one it commits to.
-pub(crate) fn given(ctx: &mut Ctx<'_>, space: SpaceId, bytes: &[u8]) -> Result<()> {
+pub(crate) fn given(ctx: &mut Ctx<'_>, carrier: MessageRef, bytes: &[u8], own: bool) -> Result<()> {
     let Repair { seq, body } = rtk_codec::from_slice(bytes)?;
-    let key = seq_key(space, seq);
+    let space = carrier.space;
+    if seq >= carrier.seq {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    // Track the carrier even on the sending device and on a device that
+    // already filled its gap. Without the original header it cannot be
+    // authenticated or tied to a future burn, so discard it as well.
+    let Some(held) = receive::message(ctx.tx, space, seq)? else {
+        return crate::derivation::late_copy(ctx, carrier);
+    };
+    crate::derivation::record_copy(ctx, held.reference(), carrier)?;
     let record = space::load(ctx.tx, space)?;
+    if lapsed(ctx, &record, &held)? {
+        return crate::derivation::late_copy(ctx, carrier);
+    }
+    if own {
+        return Ok(());
+    }
+    let key = seq_key(space, seq);
     let Some(mut gap) = ctx.tx.get::<Gap>(MISSED, &key)? else {
         return Ok(());
     };
     if gap.overtaken && (gap.hole || gap.differs) || !record.is_operational() {
         return Ok(());
-    }
-    let Some(held) = receive::message(ctx.tx, space, seq)? else {
-        return Ok(());
-    };
-    if lapsed(ctx, &record, &held)? {
-        return Err(Outcome::TargetBurned.into());
     }
     let copy = receive::open_copy(ctx, &held.annotation, &held.header, body)?;
     if !state_control::leaves_behind(copy.payload()) {

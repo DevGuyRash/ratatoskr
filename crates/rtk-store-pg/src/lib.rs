@@ -67,35 +67,40 @@ impl TransactionClient {
     }
 
     async fn commit_sequenced(mut self, require_e1: bool) -> StoreResult<()> {
-        if require_e1 {
-            self.check_e1().await?;
-        } else {
-            self.simple_query("SELECT 1").await.map_err(pg_error)?;
-        }
-        self.batch_execute("COMMIT").await.map_err(|error| {
-            // Constraint/serialization failures explicitly abort. A lost connection,
-            // server shutdown or canceled synchronous-commit wait cannot prove rollback.
-            if error.code().is_some_and(|code| {
-                code.code().starts_with("23")
+        rtk_env::log::transaction(
+            async {
+                if require_e1 {
+                    self.check_e1().await?;
+                } else {
+                    self.simple_query("SELECT 1").await.map_err(pg_error)?;
+                }
+                self.batch_execute("COMMIT").await.map_err(|error| {
+                    // Constraint/serialization failures explicitly abort. A lost connection,
+                    // server shutdown or canceled synchronous-commit wait cannot prove rollback.
+                    if error.code().is_some_and(|code| {
+                        code.code().starts_with("23")
                     || (code.code().starts_with("40")
                         && code
                             != &tokio_postgres::error::SqlState::T_R_STATEMENT_COMPLETION_UNKNOWN)
-            }) {
-                pg_error(error)
-            } else {
-                StoreError::CommitUnknown
+                    }) {
+                        pg_error(error)
+                    } else {
+                        StoreError::CommitUnknown
+                    }
+                })?;
+                // Removing the quorum can release a COMMIT already waiting on replication.
+                // Once sent, its local effects may exist even if we cannot acknowledge them.
+                if require_e1 {
+                    observe_primary(&self)
+                        .await
+                        .and_then(Durability::require_e1)
+                        .map_err(|_| StoreError::CommitUnknown)?;
+                }
+                self.0.take(); // Only a successfully committed session returns to the pool.
+                Ok(())
             }
-        })?;
-        // Removing the quorum can release a COMMIT already waiting on replication.
-        // Once sent, its local effects may exist even if we cannot acknowledge them.
-        if require_e1 {
-            observe_primary(&self)
-                .await
-                .and_then(Durability::require_e1)
-                .map_err(|_| StoreError::CommitUnknown)?;
-        }
-        self.0.take(); // Only a successfully committed session returns to the pool.
-        Ok(())
+            .await,
+        )
     }
 }
 
@@ -724,6 +729,24 @@ impl SequencedTxn for PgSequencedTxn {
         ))?;
         let result=async { client.query("SELECT seq FROM queue_pointers WHERE space_id=$1 AND recipient=$2 ORDER BY seq", &[&space_bytes(self.space),&recipient.as_bytes().as_slice()]).await.map_err(pg_error)?.into_iter().map(|r|i64_u64(r.get(0),"sequence").map(Seq)).collect() }.await;
         client.finish(&mut self.client, result)
+    }
+    async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
+        let seq = u64_i64(seq.0, "sequence")?;
+        let client = self.client.take().ok_or(StoreError::Backend(
+            "primary transaction unavailable".into(),
+        ))?;
+        let result = client
+            .execute(
+                "DELETE FROM queue_pointers WHERE space_id=$1 AND recipient=$2 AND seq=$3",
+                &[
+                    &space_bytes(self.space),
+                    &recipient.as_bytes().as_slice(),
+                    &seq,
+                ],
+            )
+            .await
+            .map_err(pg_error);
+        client.finish(&mut self.client, result).map(|_| ())
     }
     async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
         let client = self.client.take().ok_or(StoreError::Backend(
@@ -2007,7 +2030,12 @@ fn row_to_entry(scope: Scope, row: Row) -> StoreResult<JournalEntry> {
     })
 }
 fn pg_error(error: impl std::fmt::Debug) -> StoreError {
-    StoreError::Backend(format!("{error:?}"))
+    let failure = StoreError::Backend(format!("{error:?}"));
+    rtk_env::log::failure(
+        rtk_env::log::Step::Transaction,
+        &rtk_types::HasOutcome::outcome(&failure),
+    );
+    failure
 }
 
 fn i64_u64(value: i64, field: &'static str) -> StoreResult<u64> {

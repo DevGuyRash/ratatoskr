@@ -62,7 +62,7 @@ pub(crate) async fn assemble(
                 (known, Body::Unreadable)
             }
         };
-        messages.push(content.shown(&entry, true, body));
+        messages.push(content.shown(&entry, true, false, body));
     }
     let woken: BTreeSet<_> = wakes.iter().map(|wake| wake.message).collect();
     let unread = endpoint.unread(MAX_ITEMS).await.map_err(domain)?;
@@ -86,7 +86,7 @@ pub(crate) async fn assemble(
         } else {
             Body::Text(std::mem::take(&mut content.text).into())
         };
-        messages.push(content.shown(&unread.entry, false, body));
+        messages.push(content.shown(&unread.entry, false, unread.context_only, body));
     }
 
     let now = endpoint.now();
@@ -301,7 +301,13 @@ pub(super) struct Content {
 }
 
 impl Content {
-    fn shown(self, entry: &InboxEntry, wake: bool, body: Body) -> BriefingMessage {
+    fn shown(
+        self,
+        entry: &InboxEntry,
+        wake: bool,
+        context_only: bool,
+        body: Body,
+    ) -> BriefingMessage {
         BriefingMessage {
             message: entry.message,
             sender: entry.sender,
@@ -311,6 +317,7 @@ impl Content {
             shared: self.shared,
             host_readable: self.host_readable == Some(true),
             wake,
+            context_only,
             flags: NotificationFlags {
                 mentioned: entry.mentioned,
                 replied_to: entry.replied_to,
@@ -424,12 +431,11 @@ async fn secret_handles(
             .into_iter()
             .take(MAX_ITEMS)
             .map(|(handle, generation)| SecretHandleInfo {
-                uses: crate::secret_state::load(state_dir, handle.id())
+                uses: crate::secret_state::briefing_policy(state_dir, handle.id())
                     .ok()
-                    .filter(|record| record.policy.generation == generation)
-                    .map(|record| {
-                        record
-                            .policy
+                    .filter(|policy| policy.generation == generation)
+                    .map(|policy| {
+                        policy
                             .uses
                             .iter()
                             .map(|clause| (clause.name.clone(), clause.class))

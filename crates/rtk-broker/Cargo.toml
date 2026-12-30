@@ -16,6 +16,7 @@ test = false
 
 [features]
 test-clock = ["rtk-env/test-clock"]
+dev-logs = ["rtk-env/dev-logs"]
 default = ["postgres", "raft", "gateway-links", "acme", "ohttp"]
 acme = ["rtk-net/acme"]
 ohttp = ["rtk-net/ohttp"]

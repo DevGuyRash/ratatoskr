@@ -541,7 +541,7 @@ fn resolve_receipts(
             .ok_or(Error::Unverifiable("unknown receipt device"))?;
         let r = receipt.verify(&authority.key)?;
         require(
-            r.kind() == kind
+            (r.kind() == kind || (kind.acknowledges() && r.kind().acknowledges()))
                 && r.subject() == &ReceiptSubject::Message(target)
                 && window.contains(&r.observed_at()),
             "receipt binding",

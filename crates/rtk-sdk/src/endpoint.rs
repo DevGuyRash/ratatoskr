@@ -112,6 +112,7 @@ pub(crate) fn shared_lock<K: Ord>(locks: &SharedLocks<K>, key: K) -> Arc<tokio::
 }
 
 pub(crate) struct Inner {
+    pub native_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub consent_trace: std::sync::OnceLock<Arc<rtk_env::MemorySink>>,
     pub trace: std::sync::OnceLock<Arc<dyn rtk_env::TraceSink>>,
     pub db: Db,
@@ -542,7 +543,17 @@ impl Endpoint {
     /// handler died with it (§10.1).
     async fn recover(&self) -> Result<()> {
         self.recover_monetary_budgets().await?;
-        self.run_changed(crate::handling::recover).await
+        // Both open paths now have the device keys needed to retire a spent
+        // view. Restored snapshots already discarded uncertain views at rejoin.
+        let resume = self.startup_state() == StartupState::Synchronizing;
+        self.run_changed(move |ctx| {
+            crate::handling::recover(ctx)?;
+            if resume {
+                crate::dispatch::recover_claims(ctx)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn initialize(
@@ -737,6 +748,7 @@ impl Endpoint {
             delegate: None,
             v_quorum: None,
             inner: Arc::new(Inner {
+                native_calls: Default::default(),
                 consent_trace: Default::default(),
                 trace: Default::default(),
                 db,
@@ -836,6 +848,7 @@ impl Endpoint {
     {
         let inner = self.inner.clone();
         let delegate = self.delegate.clone();
+        let own = delegate.is_none();
         let v_quorum = self.v_quorum;
         let preview = PREVIEW.try_with(|head| *head).ok();
         self.pool
@@ -845,6 +858,12 @@ impl Endpoint {
                     ctx.v_quorum = v_quorum;
                     apply(ctx)
                 });
+                if preview.is_none()
+                    && own
+                    && let Err(crate::SdkError::AudienceChanged(space, text)) = &result
+                {
+                    inner.transaction(None, |ctx| crate::egress::reported(ctx, *space, text))?;
+                }
                 // Save only the question after the refused send has rolled back (§6.7).
                 if preview.is_none()
                     && let Err(crate::SdkError::ReplyStopped(target)) = &result
@@ -1291,6 +1310,7 @@ impl Inner {
             startup_change.set(ctx.startup_change.get());
             value
         });
+        let result = rtk_env::log::transaction(result);
         let committed = result.is_ok()
             || matches!(
                 &result,

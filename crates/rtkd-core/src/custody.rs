@@ -16,6 +16,8 @@ use rtk_ipc::{ClientToken, TokenRegistry};
 use rtk_secrets::custody::Conformance;
 use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
+#[cfg(all(target_os = "linux", any(feature = "notify", feature = "egress-proxy")))]
+pub(crate) mod control;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod service;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -676,6 +678,8 @@ enum Command {
     },
     #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
     Proxy(crate::secret_proxy::ProxyRequest),
+    #[cfg(all(target_os = "linux", feature = "notify"))]
+    Veiled(Box<rtk_custodian::protocol::UseCall>),
     /// Provisioning is separate from signing a rotation. An installed
     /// custodian requires independent evidence of the current certificate.
     Provision {
@@ -1129,28 +1133,43 @@ impl CustodianPeer {
         listener: std::net::TcpListener,
         output: std::os::unix::net::UnixStream,
     ) -> Result<crate::secret_proxy::ProxyConnection> {
+        let (socket, token) = self.control(Command::Proxy(request)).await?;
+        crate::secret_proxy::ProxyConnection::connect(&socket, self.uid(), token, listener, output)
+            .await
+    }
+
+    #[cfg(all(target_os = "linux", any(feature = "notify", feature = "egress-proxy")))]
+    async fn control(&self, command: Command) -> Result<(PathBuf, ClientToken)> {
         let mut seed = Zeroizing::new([0; 32]);
         rand_core::OsRng
             .try_fill_bytes(&mut *seed)
-            .map_err(|_| Error::refused(Outcome::Failed, "proxy entropy"))?;
+            .map_err(|_| Error::refused(Outcome::Failed, "session entropy"))?;
         let (_, token) = token_from_entropy(seed.clone())?;
         // The frame ends with the raw seed, so it is zeroized wherever it is dropped.
-        let mut bytes = Zeroizing::new(encode(&Command::Proxy(request))?);
+        let mut bytes = Zeroizing::new(encode(&command)?);
         bytes.extend_from_slice(&*seed);
         match decode(&self.command(std::mem::take(&mut *bytes)).await?)? {
-            Answer::Creator(socket) => {
-                crate::secret_proxy::ProxyConnection::connect(
-                    &socket,
-                    self.uid(),
-                    token,
-                    listener,
-                    output,
-                )
-                .await
-            }
-            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian proxy")),
-            _ => Err(Error::malformed("custodian proxy reply")),
+            Answer::Creator(socket) => Ok((socket, token)),
+            Answer::Refused(outcome) => Err(Error::refused(outcome, "custodian session")),
+            _ => Err(Error::malformed("custodian session reply")),
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "notify"))]
+    pub(crate) async fn veiled(
+        &self,
+        call: rtk_custodian::protocol::UseCall,
+        gate: control::Gate<'_>,
+    ) -> Result<GateAnswer> {
+        let (socket, token) = self.control(Command::Veiled(Box::new(call))).await?;
+        let mut stream = control::connect(&socket, self.uid(), token).await?;
+        control::receive(
+            &mut stream,
+            rtk_custodian::cells::VEILED_USE_WAIT,
+            Some(gate),
+        )
+        .await
+        .map(GateAnswer::Use)
     }
     /// Whether this custodian takes on the keys and secrets of a backup, for the caller of this
     /// daemon's API. An installed one does not: whoever asks may be an agent of the operator's
@@ -1712,34 +1731,43 @@ pub(crate) fn pool() -> Result<Arc<ComputePool>> {
     ))
 }
 pub(crate) fn key_store(path: &Path) -> Result<Arc<FileKeyStore>> {
-    key_store_under(path, MachineKey::load_or_create)
+    key_store_under(path, MachineKey::load_or_create, None)
 }
 fn key_store_under(
     path: &Path,
     machine_key: fn(&Path) -> std::result::Result<MachineKey, rtk_crypto::KeyStoreError>,
+    external: Option<rtk_crypto::Passphrase>,
 ) -> Result<Arc<FileKeyStore>> {
-    key_store_named(path, machine_key, "keys.rce")
+    key_store_named(path, machine_key, "keys.rce", external)
 }
 pub(crate) fn key_store_named(
     path: &Path,
     machine_key: fn(&Path) -> std::result::Result<MachineKey, rtk_crypto::KeyStoreError>,
     name: &str,
+    external: Option<rtk_crypto::Passphrase>,
 ) -> Result<Arc<FileKeyStore>> {
     rtk_ipc::ensure_secure_socket_dir(path)?;
     let machine = MachineId::detect().map_err(domain)?;
-    let key = machine_key(&path.join("machine.key")).map_err(domain)?;
-    let file = path.join(name);
-    let store = if file.exists() {
-        FileKeyStore::open(&file, Unlock::MachineKey(&key), &machine)
+    let key;
+    let unlock = if let Some(secret) = external.as_ref() {
+        Unlock::Passphrase(secret)
     } else {
-        FileKeyStore::create(
-            &file,
-            Unlock::MachineKey(&key),
-            Default::default(),
-            &machine,
-        )
+        key = machine_key(&path.join("machine.key")).map_err(domain)?;
+        Unlock::MachineKey(&key)
+    };
+    let file = path.join(name);
+    let store = if file.try_exists()? {
+        FileKeyStore::open(&file, unlock, &machine)
+    } else {
+        FileKeyStore::create(&file, unlock, Default::default(), &machine)
     }
-    .map_err(domain)?;
+    .map_err(|error| {
+        if external.is_some() && matches!(error, rtk_crypto::KeyStoreError::UnlockFailed) {
+            Error::refused(error.outcome(), "the external key could not unlock this custodian. Restore its original key and state")
+        } else {
+            domain(error)
+        }
+    })?;
     Ok(Arc::new(store))
 }
 
@@ -1781,6 +1809,7 @@ struct Opened {
 async fn open_role(
     state: &Path,
     installed: Option<CellBackend>,
+    external: Option<rtk_crypto::Passphrase>,
     conformance: impl FnOnce([u8; 32]) -> ConformanceInput,
     restart: CancellationToken,
 ) -> Result<Opened> {
@@ -1799,7 +1828,7 @@ async fn open_role(
     let machine_key = MachineKey::load_or_create;
     let (keys, build_digest) = compute
         .submit(move || {
-            let keys = key_store_under(&store_directory, machine_key)?;
+            let keys = key_store_under(&store_directory, machine_key, external)?;
             let digest =
                 crate::process::file_digest(std::fs::File::open(std::env::current_exe()?)?)?;
             Ok::<_, Error>((keys, digest))
@@ -1905,11 +1934,12 @@ impl Calls {
     /// Own a creator's or proxy's session until it ends, and report one that failed.
     fn session(&self, session: impl Future<Output = Result<()>> + Send + 'static) {
         let failed = self.failed.clone();
-        self.sessions.spawn(async move {
+        let context = rtk_env::log::Context::current().sealed();
+        self.sessions.spawn(context.scope(async move {
             if let Err(error) = session.await {
                 let _ = failed.send(error);
             }
-        });
+        }));
     }
     async fn stop(&self) {
         self.cancellation.cancel();
@@ -1925,7 +1955,28 @@ impl Calls {
     }
 
     async fn answer(&self, bytes: &[u8]) -> Result<Answer> {
-        Ok(match decode::<Command>(bytes) {
+        use rtk_env::log::{self, Context, Step};
+        let command = decode::<Command>(bytes);
+        if matches!(&command, Ok(Command::Gate(_))) {
+            return Context::current()
+                .sealed()
+                .scope(self.answer_inner(command, bytes))
+                .await;
+        }
+        let answer = log::observe(Step::Custodian, None, self.answer_inner(command, bytes)).await?;
+        if let Answer::Refused(outcome) = &answer {
+            log::note!(
+                Refused,
+                Step::Custodian,
+                "custodian rejected the command",
+                outcome
+            );
+        }
+        Ok(answer)
+    }
+
+    async fn answer_inner(&self, command: Result<Command>, bytes: &[u8]) -> Result<Answer> {
+        Ok(match command {
             Ok(Command::Describe) => Answer::Description(Box::new((*self.info()).clone())),
             Ok(Command::Provision {
                 principal,
@@ -2160,6 +2211,43 @@ impl Calls {
     ) -> Result<Answer> {
         let room = self.sessions.len() < MAX_CREATORS;
         Ok(match command {
+            #[cfg(all(target_os = "linux", feature = "notify"))]
+            Ok(Command::Veiled(call)) => {
+                if !room {
+                    return Ok(Answer::Refused(Outcome::Overloaded));
+                }
+                let (tokens, _) = token_from_entropy(seed)?;
+                let directory = tempfile::Builder::new()
+                    .prefix("cell-")
+                    .tempdir_in(&self.runtime_directory)?;
+                let socket = directory.path().join("control.sock");
+                let listener = rtk_ipc::UnixPeerListener::bind(&socket, self.gate_uid).await?;
+                let custodian = self.custodian.clone();
+                let cancel = self.cancellation.child_token();
+                self.session(async move {
+                    let work = async {
+                        let mut stream = control::accept(&listener, &tokens).await?;
+                        let (gate, ready) = oneshot::channel();
+                        control::complete(
+                            &mut stream,
+                            Some(ready),
+                            custodian.use_with_gate(*call, gate),
+                        )
+                        .await
+                    };
+                    // A disconnect ends only this session. The use task still
+                    // owns any admitted call until its scheduled release.
+                    tokio::select! {
+                        () = cancel.cancelled() => {},
+                        result = work => if let Err(error) = result {
+                            tracing::debug!(%error, "veiled session ended early");
+                        },
+                    }
+                    drop(directory);
+                    Ok(())
+                });
+                Answer::Creator(socket)
+            }
             #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
             Ok(Command::Proxy(request)) if room => {
                 let (tokens, _) = token_from_entropy(seed)?;
@@ -2380,6 +2468,7 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
     } = open_role(
         &state,
         None,
+        None,
         |build| user_install(stated_at(&state, build), build),
         context.cancellation.clone(),
     )
@@ -2426,13 +2515,18 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                     let custodian = custodian.clone();
                     async move {
                         loop {
-                            let frame = stream.recv_secret(rtk_ipc::MAX_FRAME_SIZE).await?;
+                            let (diagnostics, frame) = stream.recv_call().await?;
                             let request: GateCall = decode(&frame)?;
                             let answer = match request {
                                 GateCall::Use(call)
                                     if index < crate::supervisor::PLATFORM_LIMIT =>
                                 {
-                                    GateAnswer::Use(custodian.use_secret(*call).await)
+                                    GateAnswer::Use(
+                                        diagnostics
+                                            .sealed()
+                                            .scope(custodian.use_secret(*call))
+                                            .await,
+                                    )
                                 }
                                 end if index == crate::supervisor::PLATFORM_LIMIT
                                     && lifecycle_call(&end) =>
@@ -2452,9 +2546,10 @@ pub async fn run(mut context: RoleContext) -> Result<()> {
                 let bytes = tokio::select! {
                     _ = context.cancellation.cancelled() => break,
                     Some(error) = failures.recv() => return Err(error),
-                    bytes = context.channel.recv() => Zeroizing::new(bytes?),
+                    bytes = context.channel.recv_call() => bytes?,
                 };
-                let answer = calls.answer(&bytes).await?;
+                let (diagnostics, bytes) = bytes;
+                let answer = diagnostics.scope(calls.answer(&bytes)).await?;
                 context.channel.send(&encode(&answer)?).await?;
             }
             Ok::<_, Error>(())

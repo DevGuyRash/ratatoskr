@@ -343,14 +343,42 @@ impl AuditStore {
         if max > 256 {
             return Err(BrokerError::refused(rtk_types::Outcome::Malformed));
         }
-        Ok(self.db.with_txn(|tx| {
-            let mut query = tx.prepare("SELECT record FROM audit_records WHERE scope=?1 AND position>=?2 ORDER BY position LIMIT ?3").map_err(sql)?;
-            let mut rows = query.query(rusqlite::params![rtk_codec::to_vec(&scope).map_err(sql)?, i64::try_from(from).map_err(sql)?, i64::try_from(max).map_err(sql)?]).map_err(sql)?;
-            let mut records = Vec::new();
-            while let Some(row) = rows.next().map_err(sql)? { let bytes: Vec<u8> = row.get(0).map_err(sql)?; records.push(rtk_codec::from_slice(&bytes).map_err(sql)?); }
-            Ok(records)
-        })?)
+        Ok(self.db.with_txn(|tx| read_records(tx, scope, from, max))?)
     }
+}
+
+/// Inspect an existing audit file without initializing or upgrading its schema (§9.3).
+pub fn read_file(
+    path: &std::path::Path,
+    scope: Scope,
+    from: u64,
+) -> BrokerResult<Vec<Signed<AuditRecord>>> {
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sql)?;
+    Ok(read_records(&db, scope, from, 256)?)
+}
+
+fn read_records(
+    db: &rusqlite::Connection,
+    scope: Scope,
+    from: u64,
+    max: usize,
+) -> Result<Vec<Signed<AuditRecord>>, StoreError> {
+    let mut query = db.prepare("SELECT record FROM audit_records WHERE scope=?1 AND position>=?2 ORDER BY position LIMIT ?3").map_err(sql)?;
+    let mut rows = query
+        .query(rusqlite::params![
+            rtk_codec::to_vec(&scope).map_err(sql)?,
+            i64::try_from(from).map_err(sql)?,
+            i64::try_from(max).map_err(sql)?
+        ])
+        .map_err(sql)?;
+    let mut records = Vec::new();
+    while let Some(row) = rows.next().map_err(sql)? {
+        let bytes: Vec<u8> = row.get(0).map_err(sql)?;
+        records.push(rtk_codec::from_slice(&bytes).map_err(sql)?);
+    }
+    Ok(records)
 }
 
 pub(crate) fn delivery_source(

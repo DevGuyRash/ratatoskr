@@ -238,6 +238,8 @@ fn all_items() -> Vec<Item> {
         Item::Wake(WakeReport { message: message() }),
         Item::Revocation(revocation()),
         Item::Device(DeviceReport {
+            declared: None,
+            enforcement_scope: None,
             id: DeviceId::from_bytes([1; 16]),
             principal: principal(1),
             revoked_at: None,
@@ -697,6 +699,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
     let owner = rtk_identity::Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                enrollment_passkey: None,
                 home_nonce: None,
                 principal_id: principal(1),
                 org,

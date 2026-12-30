@@ -568,6 +568,12 @@ pub trait SequencedTxn: Sized + Send {
     ) -> impl Future<Output = StoreResult<Option<Seq>>> + Send;
     /// Reads the recipient's queued pointers under the lock.
     fn queue(&mut self, recipient: DeviceId) -> impl Future<Output = StoreResult<Vec<Seq>>> + Send;
+    /// Clear a single recipient-copy pointer under the space fence, without moving the cursor.
+    fn clear_pointer(
+        &mut self,
+        recipient: DeviceId,
+        seq: Seq,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
     /// Deletes this recipient's pointers at or below its stored acknowledgement cursor.
     /// Runs under the space fence; cursor advancement and pruning can commit atomically.
     /// Neither ciphertext nor another recipient's pointers are removed. A missing cursor

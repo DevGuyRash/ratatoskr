@@ -105,7 +105,25 @@ impl Endpoint {
                         .iter()
                         .find(|removal| removal.removal.statement.device == device)
                         .map(|removal| removal.removal.statement.removed_at);
+                    let declared = match crate::receive::verdict(crate::facts::device_key(
+                        ctx.tx,
+                        ctx.now,
+                        &ctx.inner.trust,
+                        principal,
+                        device,
+                    ))? {
+                        Ok(key) if revoked_at.is_none() => {
+                            crate::space::declared_classes(ctx, principal, device, &key)?
+                        }
+                        _ => None,
+                    };
+                    let enforcement_scope = declared
+                        .as_ref()
+                        .filter(|d| d.enforcement == rtk_types::EnforcementClass::X1)
+                        .map(|_| rtk_labels::platform::X1_SCOPE);
                     Item::Device(DeviceReport {
+                        declared,
+                        enforcement_scope,
                         id: device,
                         principal,
                         revoked_at,
@@ -536,7 +554,8 @@ impl Endpoint {
                     rtk_proto::ReceiptKind::InjectedIntoContext => {
                         rtk_explain::explain::Stage::Injected
                     }
-                    rtk_proto::ReceiptKind::AcknowledgedByAgent => {
+                    rtk_proto::ReceiptKind::AcknowledgedByAgent
+                    | rtk_proto::ReceiptKind::AcknowledgedByEndpoint => {
                         rtk_explain::explain::Stage::Acknowledged
                     }
                     _ => continue,
@@ -831,7 +850,8 @@ impl Endpoint {
             let Some(proof)=facts.kt.iter().filter(|p|p.lookup.entry.devices.contains(&certificate)).max_by_key(|p|p.lookup.head.size)else{return Ok(false);};
             Ok(proof.lookup.entry.attributes.iter().any(|attribute|matches!(attribute,
                 rtk_kt::KtAttribute::ExternalKeyRole(binding)
-                    if binding.key_fingerprint.as_slice()==key.as_bytes()
+                    if binding.role != rtk_proto::BindingRole::IdentityAttestation.kt_name()
+                        && binding.key_fingerprint.as_slice()==key.as_bytes()
                         && rtk_kt::verify_role_binding(binding,proof.lookup.head.size,ctx.now).is_ok())))
         }).await
     }

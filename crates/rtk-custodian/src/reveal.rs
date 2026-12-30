@@ -267,6 +267,7 @@ impl Custodian {
                 let signed = txn.record(
                     keys,
                     UseLedgerEntry {
+                        receipt: None,
                         readers: crate::state::ledger_readers(&policy),
                         scope: Some(scope),
                         seq: 0,

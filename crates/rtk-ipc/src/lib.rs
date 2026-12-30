@@ -77,7 +77,10 @@ pub fn current_user_id() -> u32 {
 
 #[cfg(unix)]
 pub async fn connect_stream(path: impl AsRef<Path>) -> Result<LocalStream, IpcError> {
-    Ok(LocalStream::connect(path).await?)
+    rtk_crypto::log::observe(rtk_crypto::log::Step::Ipc, None, async {
+        Ok(LocalStream::connect(path).await?)
+    })
+    .await
 }
 
 #[cfg(unix)]
@@ -270,6 +273,49 @@ where
     writer.write_all(&size.to_be_bytes()).await?;
     writer.write_all(payload).await?;
     Ok(())
+}
+
+/// A local request can carry one fixed diagnostic prefix before its ordinary frame.
+/// The escape length exceeds every valid frame size. Replies, raw streams, secret chunks
+/// and every remote transport keep their framing. Neither identity nor authority comes from it.
+pub async fn write_call<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    limit: usize,
+) -> Result<(), IpcError> {
+    if payload.len() <= limit.min(MAX_FRAME_SIZE)
+        && let Some(id) = rtk_crypto::log::Context::current().local_story()
+    {
+        writer.write_all(&u32::MAX.to_be_bytes()).await?;
+        writer.write_all(id.wire().as_bytes()).await?;
+    }
+    write_frame(writer, payload, limit).await
+}
+
+pub async fn read_call<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    limit: usize,
+) -> Result<(rtk_crypto::log::Context, Zeroizing<Vec<u8>>), IpcError> {
+    use rtk_crypto::log::{Context, Story};
+    let mut prefix = [0; 4];
+    reader
+        .read_exact(&mut prefix)
+        .await
+        .map_err(map_read_error)?;
+    if u32::from_be_bytes(prefix) != u32::MAX {
+        let frame = read_secret_frame(&mut prefix.as_slice().chain(reader), limit).await?;
+        return Ok((Context::current(), frame));
+    }
+    let mut id = [0; 32];
+    reader.read_exact(&mut id).await.map_err(map_read_error)?;
+    let story = std::str::from_utf8(&id)
+        .ok()
+        .and_then(Story::local)
+        .ok_or(IpcError::MalformedFrame)?;
+    Ok((
+        Context::incoming(Some(story)),
+        read_secret_frame(reader, limit).await?,
+    ))
 }
 
 fn map_read_error(error: std::io::Error) -> IpcError {
@@ -722,6 +768,23 @@ impl AuthenticatedStream {
         self.token_id
     }
 
+    pub async fn send_call(&mut self, payload: &[u8]) -> Result<(), IpcError> {
+        let result = write_call(&mut self.stream, payload, MAX_FRAME_SIZE).await;
+        if matches!(result, Err(IpcError::Io(_))) {
+            self.lease.take();
+        }
+        result
+    }
+    pub async fn recv_call(
+        &mut self,
+    ) -> Result<(rtk_crypto::log::Context, Zeroizing<Vec<u8>>), IpcError> {
+        let result = read_call(&mut self.stream, MAX_FRAME_SIZE).await;
+        if result.is_err() {
+            self.lease.take();
+        }
+        result
+    }
+
     /// Receives one post-authentication payload. Do not cancel this future after it starts
     /// reading a frame; cancellation in the middle consumes an unknown prefix of the stream.
     pub async fn recv(&mut self) -> Result<Vec<u8>, IpcError> {
@@ -925,33 +988,40 @@ pub async fn connect_with_server_uid(
     token: &ClientToken,
     expected_server_uid: u32,
 ) -> Result<AuthenticatedStream, IpcError> {
-    let stream = connect_stream(path).await?;
-    let peer = peer_credentials(&stream)?;
-    if peer.uid != expected_server_uid {
-        return Err(IpcError::PeerUidMismatch {
-            expected: expected_server_uid,
-            actual: peer.uid,
-        });
-    }
-    let token_id = token.id();
-    let mut stream = stream;
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        let frame = auth_frame(token);
-        write_frame(&mut stream, &frame, AUTH_FRAME_BYTES).await?;
-        let response = read_frame(&mut stream, AUTH_RESPONSE_MAX_BYTES).await?;
-        if response != AUTH_OK {
-            return Err(IpcError::TokenRejected);
-        }
-        Ok::<(), IpcError>(())
-    })
+    rtk_crypto::log::observe(
+        rtk_crypto::log::Step::Authentication,
+        Some(HANDSHAKE_TIMEOUT),
+        async {
+            let stream = connect_stream(path).await?;
+            let peer = peer_credentials(&stream)?;
+            if peer.uid != expected_server_uid {
+                return Err(IpcError::PeerUidMismatch {
+                    expected: expected_server_uid,
+                    actual: peer.uid,
+                });
+            }
+            let token_id = token.id();
+            let mut stream = stream;
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+                let frame = auth_frame(token);
+                write_frame(&mut stream, &frame, AUTH_FRAME_BYTES).await?;
+                let response = read_frame(&mut stream, AUTH_RESPONSE_MAX_BYTES).await?;
+                if response != AUTH_OK {
+                    return Err(IpcError::TokenRejected);
+                }
+                Ok::<(), IpcError>(())
+            })
+            .await
+            .map_err(|_| IpcError::HandshakeTimedOut)??;
+            Ok(AuthenticatedStream {
+                stream,
+                peer,
+                token_id,
+                lease: None,
+            })
+        },
+    )
     .await
-    .map_err(|_| IpcError::HandshakeTimedOut)??;
-    Ok(AuthenticatedStream {
-        stream,
-        peer,
-        token_id,
-        lease: None,
-    })
 }
 
 #[cfg(any(unix, windows))]

@@ -283,7 +283,7 @@ pub(crate) async fn invite(runtime: &EndpointRuntime) -> Result<String> {
         return Err(Error::Explained {
             outcome: Outcome::SeparationRequired,
             reason: format!(
-                "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; if it is lost, `rtk enroll --recover-device` and the recovery code put another in its place; a further device is linked with `rtk enroll --args` and confirmed there (PRD §20.1). If you never linked one, somebody else did, and it decides for this identity: `rtk device list` shows it while it is active, and `rtk daemon status` names it if it accepted a recovery code. {theirs}, and ask whoever runs your organization to issue this identity anew"
+                "this principal has its own device. If that one did not get the result of its admission, repeat the admission with the same answer and code; if it is lost, `rtk enroll --recover-device` and the recovery code put another in its place; a further computer is linked with `rtk computer add` and confirmed there (PRD §20.1). If you never linked one, somebody else did, and it decides for this identity: `rtk device list` shows it while it is active, and `rtk daemon status` names it if it accepted a recovery code. {theirs}, and ask whoever runs your organization to issue this identity anew"
             ),
         });
     }

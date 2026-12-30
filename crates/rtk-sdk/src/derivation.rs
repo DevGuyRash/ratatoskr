@@ -3113,6 +3113,12 @@ impl Endpoint {
     }
 }
 
+/// The source is already gone. Finish installing the carrier before applying its floor.
+pub(crate) fn late_copy(ctx: &Ctx<'_>, carrier: MessageRef) -> Result<()> {
+    ctx.tx
+        .put(LATE, &seq_key(carrier.space, carrier.seq), &carrier)
+}
+
 /// The text, search terms, inbox entry and any provenance note are now all installed.
 /// Erase them before the transaction makes any of them visible.
 pub(crate) fn finish_item(ctx: &Ctx<'_>, arrival: MessageRef) -> Result<()> {

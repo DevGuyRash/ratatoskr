@@ -2699,6 +2699,127 @@ async fn ones_own_invitation_waits_for_a_device_that_was_just_linked() {
     team.close().await;
 }
 
+/// A phone already has a card when the laptop links. Only the laptop should be asked,
+/// even across a restart while waiting for its card (§4.3, §6.11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_invites_only_the_new_computer_to_the_note_to_self() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7481, 1).await;
+    let phone = team.link(ALICE, 7482).await;
+    let laptop = team.link_unseen(ALICE, 7483).await;
+    team.consult_log().await;
+    let notes = team.note_to_self(ALICE).await;
+    for who in [phone, laptop] {
+        team.answer(who, ConsentAction::Admission, ConsentDecision::Ask)
+            .await;
+    }
+    team.members[ALICE]
+        .endpoint
+        .invite_linked_computer(notes, team.members[laptop].device)
+        .await
+        .unwrap();
+    team.pass(ALICE).await.unwrap();
+    team.pass(phone).await.unwrap();
+    team.restart(ALICE).await;
+    team.until("the laptop alone is asked", async || {
+        !team.members[laptop]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    assert!(
+        team.members[phone]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    sdk::accept_from_airlock(&team.members[laptop], notes).await;
+    assert_eq!(
+        team.settled(ALICE, ALICE).await,
+        IntroductionStatus::Accepted
+    );
+    assert!(team.is_in(laptop).await);
+    team.pass(phone).await.unwrap();
+    assert!(
+        team.members[phone]
+            .endpoint
+            .airlock()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    team.close().await;
+}
+
+/// A second link can finish while the first device is offline. The phone is not a target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_links_wait_for_their_own_computers() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7521, 1).await;
+    let phone = team.link(ALICE, 7522).await;
+    let first = team.link_unseen(ALICE, 7523).await;
+    team.consult_log().await;
+    let notes = team.note_to_self(ALICE).await;
+    let owner = team.members[ALICE].endpoint.clone();
+    owner
+        .invite_linked_computer(notes, team.members[first].device)
+        .await
+        .unwrap();
+    let second = team.link(ALICE, 7524).await;
+    team.consult_log().await;
+    owner
+        .invite_linked_computer(notes, team.members[second].device)
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        let _ = team.pass(ALICE).await;
+        let _ = team.pass(second).await;
+        let _ = team.pass(phone).await;
+        if team.is_in(second).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(team.is_in(second).await);
+    assert!(!team.is_in(phone).await && !team.is_asked(phone).await);
+    team.close().await;
+}
+
+/// The first computer waits for a link that was given up. An invitation by hand still has to
+/// reach the person's other computer (§4.3, §6.11).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_invitation_by_hand_reaches_another_computer_than_the_linked_one() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(7491, 1).await;
+    let given_up = team.link_unseen(ALICE, 7492).await;
+    team.consult_log().await;
+    let notes = team.note_to_self(ALICE).await;
+    team.members[ALICE]
+        .endpoint
+        .invite_linked_computer(notes, team.members[given_up].device)
+        .await
+        .unwrap();
+    team.pass(ALICE).await.unwrap();
+    let laptop = team.link(ALICE, 7493).await;
+    team.consult_log().await;
+    team.invite(ALICE, ALICE).await;
+    for _ in 0..60 {
+        let _ = team.pass(ALICE).await;
+        let _ = team.pass(laptop).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        team.is_in(laptop).await,
+        "the invitation by hand did nothing"
+    );
+    team.close().await;
+}
+
 /// A person's note-to-self is on every computer of theirs that they let into it (§6.11), also where
 /// that computer made one of its own before. The invitation counts as accepted once the computer is
 /// in, and as refused where it says no.
@@ -3314,5 +3435,173 @@ async fn another_administrator_publishes_between_the_writers_read_and_write() {
     );
     assert_eq!(after.policy.visibility, Unlisted);
     assert!(!alice.published_visibility_differs(space).await.unwrap());
+    team.close().await;
+}
+
+impl Team {
+    async fn propose(&self, by: usize, to: usize, new: bool) -> SpaceId {
+        let from = &self.members[by].endpoint;
+        let template = self.world.pki.template(SpaceTemplate::Direct);
+        let opened = from
+            .open_direct(template, self.members[to].principal, new, None)
+            .await
+            .unwrap();
+        let rtk_sdk::DirectSpace::Proposed { space, invitation } = opened else {
+            panic!("expected a proposal")
+        };
+        from.introduce(*invitation).await.unwrap();
+        space
+    }
+}
+
+/// Neither side knows of the other proposal when it asks. Only one controller
+/// should be asked, unless a second topic was explicitly requested.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_crossed_proposals_respect_new() {
+    let _serial = FAILPOINTS.lock().await;
+    for new in [false, true] {
+        let team = Team::new(18021, 2).await;
+        for who in [ALICE, BOB] {
+            team.answer(who, ConsentAction::Contact, ConsentDecision::Ask)
+                .await;
+        }
+        let first = team.propose(ALICE, BOB, false).await;
+        let second = team.propose(BOB, ALICE, new).await;
+        for who in [ALICE, BOB, ALICE, BOB] {
+            team.pass(who).await.unwrap();
+        }
+        let mut questions = Vec::new();
+        for (who, space) in [(ALICE, second), (BOB, first)] {
+            if team.is_asked(who).await {
+                questions.push((who, space));
+            }
+        }
+        assert_eq!(questions.len(), if new { 2 } else { 1 });
+        for &(who, space) in &questions {
+            sdk::accept_from_airlock(&team.members[who], space).await;
+        }
+        for (_, space) in questions {
+            team.until("both sides open the same conversation", async || {
+                team.members[ALICE].endpoint.space_info(space).await.is_ok()
+                    && team.members[BOB].endpoint.space_info(space).await.is_ok()
+            })
+            .await;
+            if !new {
+                for (who, peer) in [(ALICE, BOB), (BOB, ALICE)] {
+                    let endpoint = &team.members[who].endpoint;
+                    assert_eq!(
+                        endpoint
+                            .direct_space(team.members[peer].principal)
+                            .await
+                            .unwrap(),
+                        Some(space)
+                    );
+                    let other = if space == first { second } else { first };
+                    assert!(endpoint.space_info(other).await.is_err());
+                }
+            }
+        }
+        team.close().await;
+    }
+}
+
+/// The non-creator's new device needs its own consent. It gets the existing
+/// conversation and can write to both other devices without anyone inviting it by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_new_device_is_asked_once_and_joins_after_consent() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(18031, 2).await;
+    team.space = team.propose(ALICE, BOB, false).await;
+    team.pass(ALICE).await.unwrap();
+    team.pass(BOB).await.unwrap();
+    sdk::accept_from_airlock(&team.members[BOB], team.space).await;
+    team.until("first pair", async || team.is_in(BOB).await)
+        .await;
+    let laptop = team.link(BOB, 18033).await;
+    team.answer(laptop, ConsentAction::Admission, ConsentDecision::Ask)
+        .await;
+    team.consult_log().await;
+    team.until("the new device is asked", async || {
+        team.is_asked(laptop).await
+    })
+    .await;
+    let held = team.members[laptop].endpoint.airlock().await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].space, team.space);
+    assert_eq!(held[0].inviter, team.members[BOB].principal);
+    assert!(!held[0].introduction);
+    assert!(!team.is_in(laptop).await);
+    assert_eq!(team.size(BOB).await, 2);
+    sdk::accept_from_airlock(&team.members[laptop], team.space).await;
+    team.until("three devices in the pair", async || {
+        team.is_in(laptop).await && team.size(ALICE).await == 3 && team.size(BOB).await == 3
+    })
+    .await;
+    team.say(laptop, &[ALICE, BOB]).await;
+    team.close().await;
+}
+
+/// A disclosed global contact denial still excludes a stranger. A current
+/// co-member can ask about another group, subject to the admission rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn conversations_closed_to_introductions_still_takes_a_members_invitation() {
+    let _serial = FAILPOINTS.lock().await;
+    let mut team = Team::new(18041, 3).await;
+    team.invite(ALICE, BOB).await;
+    team.until("a shared space", async || team.is_in(BOB).await)
+        .await;
+    team.answer(BOB, ConsentAction::Contact, ConsentDecision::Deny)
+        .await;
+    let bob = &team.members[BOB];
+    let manifest = bob
+        .endpoint
+        .consent_manifest(bob.principal)
+        .await
+        .unwrap()
+        .unwrap();
+    let rule = manifest
+        .statement
+        .rules
+        .iter()
+        .position(|rule| rule.action() == ConsentAction::Contact)
+        .unwrap();
+    bob.endpoint
+        .publish_broker_consent(&team.clients[BOB], [rule].into(), None)
+        .await
+        .unwrap();
+    for by in [CAROL, ALICE] {
+        let owner = &team.members[by];
+        let template = team.world.pki.template(SpaceTemplate::Team);
+        team.space = owner
+            .endpoint
+            .create_space(template, SpaceKind::Group)
+            .await
+            .unwrap();
+        team.world
+            .publish(owner, &team.clients[by], team.space)
+            .await;
+        team.invite(by, BOB).await;
+        let sent = async || {
+            owner
+                .endpoint
+                .sent_introductions()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|item| item.space == team.space)
+                .unwrap()
+                .status
+        };
+        if by == CAROL {
+            let refusal = team.pass(by).await.unwrap_err();
+            assert_eq!(refusal.outcome(), Outcome::DeclinedByRecipientPolicy);
+            assert!(!team.is_in(BOB).await);
+        } else {
+            team.until("the member's invitation", async || team.is_in(BOB).await)
+                .await;
+            assert_eq!(sent().await, IntroductionStatus::Accepted);
+            team.say(BOB, &[ALICE]).await;
+        }
+    }
     team.close().await;
 }

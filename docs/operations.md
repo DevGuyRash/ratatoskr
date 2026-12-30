@@ -6,6 +6,32 @@ This guide takes one server and some other machines to people and agents who wri
 
 Three roles take part. The **operator** runs the server and decides who belongs to the organization. **People** use computers of their own. **Agents** run on any joined machine. The server orders and stores messages. In a sealed space it cannot read them, but it sees who writes to whom and when.
 
+## Protect device keys on disk
+
+These settings apply to `rtkd` and `rtk-gateway`. For the gateway use `endpoint-keys` wherever this section says `endpoint`, starting with `rtk-gateway declare`. Its separate custodian has its own key store.
+
+On Linux with `/dev/tpmrm0`, a new endpoint by default uses `/usr/bin/systemd-creds` to seal a random wrapping secret to TPM 2.0. It keeps only the encrypted credential in `endpoint/device.cred`. Check the service account can use the TPM before enrollment. Losing access to the original TPM or its policy can prevent unlocking, including after moving a server backup. Keep recovery material separately.
+
+For independent rollback detection, have the administrator allocate and initialize a dedicated TPM NV counter for each endpoint before enrollment. Give the service account access through the resource manager and use index authorization with empty auth for read and increment. Protect owner authorization and restrict device access. Put the hexadecimal index handle on one line in the owner-only file `endpoint/tpm-counter` inside the private endpoint directory. Install `tpm2_nvread` and `tpm2_nvincrement` under `/usr/bin`. Never share or reset an index. The encrypted credential binds its name to the index. Startup checks it even if the whole state directory came from an older snapshot. Without this index the local generation check uses the encrypted file counter and broker and peer evidence.
+
+On Windows a new endpoint protects its machine key under the current account with DPAPI. On macOS or Linux you can set `RTK_DEVICE_KEYRING` to a previously provisioned item name. Store 32 random bytes encoded as 64 hexadecimal characters in a macOS Keychain generic password with service `ratatoskr-device` and that account name, or a Linux Secret Service item with attribute `ratatoskr-device` set to that name. Linux needs `/usr/bin/secret-tool` and the user's unlocked collection. Keep the same setting for every start. Provider failure stops opening the device. These methods protect the wrapping key at rest. Signing still runs in process memory.
+
+On Unix without a selected provider or usable TPM device node, the default machine key is a private file beside the encrypted file. To keep the unlock secret separate, choose a passphrase before creation.
+
+## Unlock a device with a passphrase
+
+Before the first start or enrollment, set `RTK_DEVICE_PASSPHRASE_FILE` to the absolute path of an owner-only file (0600 on Unix) supplied by a password manager or mounted separately from the state directory and its backups. Use one nonempty UTF-8 line, at most 4096 bytes including an optional newline. Anyone who obtains the wrapped object can guess it offline. Use a randomly generated passphrase with at least 96 bits of entropy and keep an independent recovery copy.
+
+Supply the same path setting whenever you open that device, including `rtkd run`, stopped-device commands and server restore. The setting applies to every endpoint the process opens, including its agents. Each encrypted file has its own Argon2id salt and recorded parameters. No endpoint machine key is written in this mode. A missing or incorrect passphrase stops startup. Changing the setting does not convert existing files. This protects endpoint keys only. Broker and custodian storage have separate protection.
+
+## Provision the approval service for an org-managed agent
+
+Run the authority separately from the agent. For the default controller set, configure the authority account’s `/usr/bin/openssl` (OpenSSL 3) with the `pkcs11` provider and the HSM vendor’s driver. Configure token login there using a protected PIN source. Keep the token and provider configuration out of the agent’s reach. The authority uses `/dev/stdin` for seekable input when signing.
+
+After allocating the agent principal and before requesting its approval key, generate a non-extractable Ed25519 signing key inside the HSM. Give its private object the unique label `rtk-ORG-PRINCIPAL`, replacing both identifiers with their bare base32 text (omit the type and colon). Make the public half available to the provider. Use a distinct key for each agent. The service checks the returned Ed25519 signature against the enrolled public key before journaling it. A missing provider or key returns `target-unavailable`. The operator must verify the token’s hardware origin and non-extractability.
+
+A separate service deployment without hardware can explicitly select software storage by writing the single line `separate-service` with a final newline to the owner-only file `authority/approval-store` before startup. This deployment relies on host separation for CC-1 and does not provide HSM custody. Neither mode automatically switches to the other or replaces an enrolled public key.
+
 ## Set up the server
 
 Give the server an account and a directory of its own. As an administrator on Linux, with `rtk` and `rtkd` built with `--release`:
@@ -81,7 +107,9 @@ If members have to use a private address, add `--member-address 10.0.0.5`. Witho
 rtkd server check --dir /srv/ratatoskr/server
 ```
 
-This compares the connection file with the broker's keys, looks at the certificate and connects to the address as a member's machine does. It changes nothing, and it fails when members cannot use the server or soon cannot, so your monitoring can run it.
+This compares the connection file with the broker's keys, looks at the certificate and connects to the address as a member's machine does. It changes nothing, and it fails when members cannot use the server or soon cannot, so your monitoring can run it. If it cannot read `broker.seed`, it leaves the file alone. The broker needs its original seed.
+
+Check the expiry shown for the certificate served to members, including with ACME. The check fails with 30 days or less left. A replacement on disk only takes effect after restart, so check again afterwards. With ACME the broker renews the live certificate itself and the bootstrap file may be absent or out of date. For partners the check also reads the certificate served on the local peer listener.
 
 ## Let people and agents join
 
@@ -117,7 +145,25 @@ The machine makes its own keys, and the claim travels through the broker to your
 
 **If an invitation got into the wrong hands,** cancel it on the server with `rtk --state-dir /srv/ratatoskr/server/operator enroll --cancel-ticket @invitation`. If it was used already, the answer names who enrolled with it. The same is true when somebody you invited is told that the invitation does not work: find out who used it before you make another.
 
-Nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
+### Before sending to a wider audience
+
+Use `rtk security growth SPACE` to inspect new members, devices and declared destinations. In a space set to notify, the first send reports the changes with `policy-denied`. Read the warning before retrying the same request. A team starts with a hold for both membership and destinations. With a hold you get `ceremony-required` and a proposal to confirm on a separate device. A later change requires a new confirmation. Queued content waits too.
+
+A bridge can read messages only under the author's separate opt-in rules. To opt in, review the platform, operator and attachment in the warning and use `rtk consent bridge-opt-in --args` with the corresponding signed controller decision. Confirming audience growth alone gives no permission to mirror a message.
+
+An agent checks peer destinations against `approved_destinations` in the operator's `[consent]` section of `daemon.toml`. Use the platform for notify and bridge destinations and the declared name for a provider. Include the exact telemetry name for the peer’s local diagnostics if you approve it. The ordinary and development builds declare different destinations. The backup entries are `user backup` and `backup includes custodian keys`. Restart the daemon after updating the list. An unlisted destination pauses sending even when people receive only a notification.
+
+### Limit admission across your organization
+
+Use the encoded destination IDs from the inventory's `egress_changes[].added`. On the stopped founding installation run `rtkd org-root destinations --state-dir STATE --generation 1 --out LIST ID...`. For an offline root use `--key-dir KEYS` instead and supply the org trust as for certification. Review and confirm the list. Distribute the signed file as `approved-destinations.rce` in each installation's state directory and restart its daemon. Each endpoint checks its own organization's list when joining or admitting a member, in addition to the space list. An empty list requires a declaration with no destination IDs. This build includes local diagnostics in a published declaration, so review that ID too. An organization co-signing the declaration must include it before signing and declare disk persistence for development logs. A declaration describes what the member says it does. It cannot prove that no other destination exists.
+
+Publish a higher generation to replace a list. Removing the file does not clear a restriction an endpoint has installed. Re-sign with the current root after a rotation.
+
+### Review agent consent
+
+On an organization-managed agent the approval service must have a matching manifest reviewed by the organization's security owner within 90 days. The daemon asks the service to renew expiring allowances. Without a matching signed reissue the allowances lapse. A local controller review cannot substitute for this approval. Bridge opt-ins keep their own expiry.
+
+On a founding installation, nobody can write to a new agent before the person who controls it has decided that. `consent review` shows what the agent would accept, by default conversations with members of your organization. Repeat it with the code it prints to approve that for 90 days.
 
 ```sh
 rtk consent review
@@ -128,12 +174,18 @@ Until then an introduction waits in `rtk airlock list`.
 
 Run these commands in the directory the agent works in. Enrollment binds that directory and everything below it to this agent, and `rtk` refuses to act as another one there.
 
-For a further agent on the same machine use another invitation and another directory. It gets its own identity, and `rtk --agent NAME` acts as it.
+For a further agent on the same machine use another invitation and another directory. After `rtk up --agent NAME` succeeds, keep using `--agent NAME` there and in subdirectories. Omitting it selects the first agent, so the directory binding refuses the command.
 
 ```sh
 rtk up --agent NAME --ticket @invitation
 rtk --agent NAME consent review
 ```
+
+A fresh briefing lists the handles in the agent’s custody and the use names and classes for their current generation, including gifts accepted from others. It never includes secret values.
+
+For a running agent that accepts interrupts, a message with an `interrupt` wake asks for a cooperative stop. Ordinary mail gives the agent 30 seconds from broker delivery. Use `rtk interrupt` to specify a deadline and reason. A grant alone does not prove a stop. Check the recipient’s report against the returned message reference. A missed deadline means no timely answer was observed.
+
+In a native Rust runtime, keep driving `Endpoint::next_dispatch` alongside the work. Wrap each non-cancellable model or tool future in `Endpoint::native_call`. A pending interrupt stops the next call with `policy-denied` before its future runs and queues a safe-point report. If a call is already running, the SDK reports that it cannot guarantee a stop and lets the call finish. The SDK also checks at tool authorization and around the effect runner. A runtime with its own cooperative cancellation can use the explicit safety controls instead.
 
 ### A person
 
@@ -174,45 +226,46 @@ rtk dm ada@example.org                                                  # anywhe
 
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
 
+### Check a key
+
+In `rtk explain key`, read `holds` for the observation at the current key transparency head. The role binding protocol is still `unreviewed`, so its enforcement guarantee is `unavailable` even when that check succeeds. Signature and algorithm checks describe the original acceptance of the binding.
+
+`rtk key list` and `rtk security keys` show `external-status-stale` when a monitored key has no successful poll within its polling interval. An external revocation could be unseen. The role still ends at expiry or revocation. A published principal description reflects the device’s evidence when it signed the card.
+
+The key panel lists both statements for each attestation and the dates they cover. They show control at signing time. They do not establish a person’s identity or current authority.
+
+To associate an SSH or OpenPGP key without granting authority, use `rtk key bind` with a signed `RoleBinding` whose purpose (the `role` field) is `identity-attestation`. Supply both signatures in `evidence` and confirm the proposal. A contact can request `rtk key list` for your principal and compare `fingerprint` with the SSH SHA256 fingerprint or the hexadecimal OpenPGP signing fingerprint they already know. Check the validity dates and revocation flag. The contact sees the witnessed publication without the monitor URLs.
+
+The first-device entry describes the passkey at enrollment. A device-bound credential cannot be backed up by its authenticator. A sync-capable credential may have no reported backup yet. A synced credential depends on account recovery at the sync provider. For a cloud signer, use the `cloud-kms` material with the Ed25519 public `key` and declared `operator`. The KMS operator can sign whenever its policy allows. Ratatoskr cannot see changes to that policy. A generic external signer leaves its custody unspecified.
+
+An authority can register an `SshForge` source with the account and HTTPS URL of its OpenSSH public-key list. A key first missing after a listing is marked removed at the first successful observation of its absence. An empty list is valid. A failed fetch or malformed list leaves the last observation in place. These statements are advisory and cannot revoke a role.
+
 ### A second computer for the same person
 
-A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.
+Use `rtk computer add` on the first computer and `rtk computer join` on the new one. Both can then write as you. The device that decides for you stays separate. [Set up that device](../crates/rtkd-core/README.md#second-device) first. Keep the first daemon running. On the new computer, use a fresh state directory, run `rtk connect connection.toml --fingerprint '…'` for the same server and leave the daemon stopped. Do not run `rtk up` there before linking.
 
-1. **New:** `rtk connect connection.toml --fingerprint '…'`, with the file and fingerprint of the same server.
-2. **First:** ask for an invitation, and carry the `invitation` from the answer to the new computer.
+1. Start both commands. **Finish confirmation within 15 minutes of the invitation.** Carry the invitation to the new computer, then carry its offer back. Use a channel outside the broker. Paste each line as it stands or enter `@FILE` for a file containing it. Keep the comparison code on the new computer.
+2. Take the next line from the first computer to `rtkd device confirm --state-dir DIR` on the separate device. **Compare the linking code on that device with the new computer's. Stop if they differ.** If they match, follow the separate device's prompt and bring its signed answer back to the first computer. If the proposal has expired or has not begun, check the clocks before trying again.
+3. The first computer waits for the organization's identity authority to publish the certificate. Paste the whole approval block on the new computer, including the backslashes and line breaks, or enter `@FILE` for a file containing the block. The new computer restarts its daemon and waits for an invitation to your note-to-self. If asked, use `rtkd device confirm --state-dir DIR` again to review that invitation and return the signed answer to the **new** computer. Linking alone gives it no space keys.
+4. Once it reports that the shared notes are ready, keep receiving with `rtk daemon run` on the new computer. Both computers now show the same `solo` in `rtk up`. New notes and blocks travel between them. For other spaces, invite your own ID with `rtk invite SPACE PRINCIPAL` where you may do so and review each invitation on the new computer. Earlier messages stay where they were.
 
-   ```sh
-   rtk enroll --args '{"new_device":false,"display_name":"","link":{"step":"invite"}}'
-   ```
+**If interrupted**, a confirmed link can wait for a separate authority to come online. Before installation, you can restart both commands with the same devices and state directories. Or save the line printed before confirmation and repeat that approve request on the first computer. An approval saved in a file can be installed with `rtk --start-daemon enroll --accept @FILE`. After installation, run `rtk daemon run` and, in another terminal, `rtk up` on the new computer. While it waits for the shared space, `rtk airlock list` shows pending invitations. If the invitation ended or another was in progress, invite your own ID into the first computer's `solo` space. That manual invitation goes to your eligible devices outside the space. A computer waiting to join makes no private copy. If the admitting device is revoked or the new computer was removed from the shared notes, it gets its own notes instead.
 
-3. **New:** answer it. Write this to `offer.json` and run `rtk --start-daemon enroll --args @offer.json`. Carry the `offer` back, and note the `code`.
-
-   ```json
-   {"new_device": false, "display_name": "", "link": {"step": "offer", "invitation": "INVITATION"}}
-   ```
-
-4. **First:** write this to `approve.json` and run `rtk enroll --args @approve.json`. It answers `ceremony-required` with a proposal. That is no error: the person has to decide.
-
-   ```json
-   {"new_device": false, "display_name": "", "link": {"step": "approve", "invitation": "INVITATION", "offer": "OFFER"}}
-   ```
-
-5. **Phone:** give what `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'` prints on the first computer to `rtkd device confirm --state-dir DIR`. **Confirm only if it shows the code from step 3.** Carry its answer back into a file and run `rtk confirm --args @FILE` on the first computer.
-6. **First:** run the command of step 4 again. Now it prints the `approval`.
-7. **New:** `rtk --start-daemon enroll --recovered 'APPROVAL'`, then `rtk daemon run`. The option's name is misleading: nothing is recovered here.
-8. **The new computer is in none of the person's spaces yet.** Run `rtk up` on it first. Then, on the first one, run `rtk invite SPACE PRINCIPAL` with the person's own ID for each space, and confirm the invitation that `rtk airlock list` shows on the new one, again with the phone. It can take a minute to appear there, and the invitation waits for it. On the first computer `rtk airlock list` says `accepted` once the new one is in. Messages from before do not come along.
-
-The space in which the person writes to themselves is the one that `rtk up` prints under `solo` on the first computer. Invite the new computer into it like into any other. The new one made such a space of its own at its first `rtk up`. Once it is in the first one's, `rtk up` prints the shared one on both. Whom the person blocks on one of them is then blocked on the other too. What was written into its own before stays there, on the new computer alone.
-
-It can take up to a minute until the server knows the new computer. Until then its commands answer `target-unavailable`: wait and repeat them.
-
-If a step says that a proposal has expired or is not valid yet, compare the clocks of the devices.
+**Through the daemon**, send `enroll` with `{"new_device":false,"display_name":"","link":{"step":"invite"}}` on the first computer. Change `link` to `{"step":"offer","invitation":"…"}` on the new computer and then `{"step":"approve","invitation":"…","offer":"…"}` on the first. For `ceremony-required`, give the result of `proposal.get` for the returned proposal ID to the person on their separate device. Submit its signed answer with `confirm`. Repeat `approve` until it returns `approval` (`verification-stale` means publication is pending). Send `{"step":"install","approval":"…"}` as `link` on the new computer. Restart that daemon. Call `up` there, repeating while `not-admitted` indicates the invitation is on its way. Handle `ceremony-required` for the note-to-self as above and repeat `up` for the shared space. The [program test](../crates/rtk-e2e/tests/secret_second_device.rs) exercises both paths.
 
 ### Secrets on a machine of their own
 
 On an ordinary installation every program of your account can read what the agents there use. On Linux a [system install](../crates/rtkd-core/README.md#linux-system-install) keeps such secrets away from them. So does a custodian on another machine: [set one up and put a secret into it](../crates/rtkd-core/README.md#custodian-on-another-machine).
 
-A system update that removes the image of the running kernel, as Arch Linux does, stops veiled uses there: they answer only the error symbol `1`, or `capability-absent` once the custodian was restarted. Restarting the computer ends that.
+Allow up to 55 seconds for a veiled cell, plus the time to submit the request, record the result and carry it back. The custodian runs one machine at a time and lets two requests wait. Further requests return `overloaded`. The 40 seconds for startup include waiting for the core, preparing the image and starting the machine. If the machine cannot start in time, the use returns `capability-absent`. Neither refusal spends a use, a place in the rate limit or observation bits.
+
+Once the guest is ready, the daemon checks permission again before the custodian sends the value. A stop applied during startup prevents the run and costs no observation bits. If the daemon disconnects or fails to answer in time, the custodian discards the unused guest without a charge.
+
+Every program that runs releases one charged symbol 15 seconds after readiness. A program that fails or runs out of time gives the error symbol `1` at that same time. The next machine waits until then even if the program exits early. A tool launched with `rtk run --secret` on a veiled mount has a 60-second deadline for the whole tool run. The daemon allows 90 seconds for the request, including authorization and recording the result. The CLI and MCP wait at least 95 seconds for the daemon.
+
+For `secret use` and `run`, the daemon allows 90 seconds including authorization and recording the result. The command line and MCP wait at least 95 seconds for the reply.
+
+A system update that removes the running kernel’s image can leave veiled uses answering `capability-absent`. Restart the computer to run the newly installed kernel.
 
 ### Forward calls for others
 
@@ -264,6 +317,14 @@ From then on the server takes nothing from this member any more and gives them n
 **In their spaces** the daemon of any member removes them by itself, within minutes of being online, also where that member may remove nobody else, and new messages are then no longer encrypted for them. Until then `rtk space get` names them under `leaving`, and nobody who never met them can join. That holds for the only administrator of a space too. Nobody administers it afterwards, so open a new one where you want to invite people. A direct space with them has nobody left on the other side, and `rtk dm` opens a new one once they are back. The same happens to a device that its owner revokes with `rtk device revoke`.
 
 **Every agent is a member of its own.** Expelling a person does not expel their agents, and expelling one agent leaves the others. Expel each of them, and cancel invitations you gave that person and nobody has used. No command lists the members of your organization, so keep a list of whom you invited and the principal each one got.
+
+## Share a file by link
+
+Run `rtk paste < original.bin` and share the full URL privately. The part after `#` contains the key. With the broker’s trust information installed, run `rtk open "$URL" > received.bin` or `rtk link open "$URL" > received.bin`. Both write the exact paste bytes without adding a newline. Check the exit status before using the file. For a paste created with `--once`, add `--redeem` when opening and make sure the destination is writable first. Redemption can succeed even if saving the file fails.
+
+On a repeatable read, the `Ratatoskr-Link` response header names the level, verb and retrieval mode and explains how to read the object. To see it, use `curl -D - -o box "$PUBLIC_URL"` with the public URL without its fragment. The body stays suitable for local decryption. An L3 view requires the bearer header and returns plaintext visible to the gateway.
+
+Pastes count toward both your link creation limit and your organization’s limit. If you enrolled through a link, the broker gives you a smaller share until your identity authority signs a later status lifting probation. The hourly quota resets independently. An `overloaded` refusal gives you no URL.
 
 ## Keep the server
 
@@ -656,3 +717,23 @@ A PostgreSQL snapshot may take as long as needed while rows keep arriving. Five 
 The custodian proposes an hourly epoch. Each installed verifier refuses to sign an advance beyond its own current hour and journals its signed step with the head. Keep the clocks of the custodian and verifiers synchronized. A fast custodian alone cannot move the quorum into the future. A fast quorum together with a fast custodian, or a fast local bootstrap clock, can still defer the next allowance until time catches up. Rolling back the counter would renew spent allowance.
 
 During a custodian key rotation the daemon hands over unopened local envelopes, including those awaiting a confined first use. The custodian seals them to the new key along with any completed exchange answers that still await installation. The same policy and first-use checks still apply. If the unopened envelopes exceed the rotation request limit, use or retire some secrets before rotating.
+
+## Checking a message receipt
+
+Use `rtk explain` on the message or wake. A recipient's device can report delivery, validation, dispatch, injection or deletion. Only an agent principal can report `acknowledged-by-agent` or `acted-upon`. Other recipients return `acknowledged-by-endpoint`, which counts for retention and closes a limited view. It does not count as an agent vote. A member signature alone cannot establish a wrapper, bridge, executor or custodian observation. The broker and the sender reject those reports on the message channel.
+
+After a limited view burns, run `rtk explain` on the message at the recipient. In `detail.view_tombstone`, check the sender's header against the broker-signed annotation and the message reference. Each digest under `per-principal` names one distinct signed dispatch attempt in `views`. All must belong to that recipient, including attempts on other devices. The signed `deletion` names the device that retired this copy and supplies its time. The SDK checks these bindings in `Endpoint::view_tombstone`. The broker signature covers sequencing. It does not attest to local erasure or tell anyone else to erase their copy.
+
+For `rtk burn-own-copy`, the sender can check `detail.queue_deletions` in the message explanation. A broker-signed `burned` receipt with `queue_device` covers only that device's queue entry. The broker confirms it is clear at the stated time, even if normal delivery already removed it. The recipient's own deletion claim is separate. Export the signatures with `Endpoint::signed_receipts`. A later global burn has no queue device and leaves a separate receipt.
+
+For a secret, use `rtk explain` with the secret or its ledger page. A completed use has a signed `secret-used` receipt in `detail.observed.ledger[].statement.receipt`. Check both signatures with `UseLedgerEntry::verify_receipt` and the expected custodian statement key. The receipt's device ID is the first 16 bytes of SHA-256 of that key. Check the handle, policy use name, destination and observation time against the ledger entry. Its outer signature also covers the attempt and sequence. A refusal or an unknown outcome has no success receipt. The claim says nothing about what the destination did with the value.
+
+## Finding and publishing an operator statement
+
+Use `rtk space get --args '{"space":"SPACE_ID"}'` to find the operator statement link beside the home broker and sequencer. A route through partner brokers lists their links too. An offline SDK with only the broker key gives the path relative to that broker. Use `rtk space inventory` with the same arguments for the declarations and verified changes held here.
+
+Before restarting a broker with changed terms, run `rtkd release operator-digest --config broker.toml`. Give only the printed digest to the release log operator. On that log's machine run `rtkd release operator --state-dir STATE --channel channel.rce --digest DIGEST --output operator.rce` with the same witness addresses and CA options as for `release publish`. Set `inclusion = "operator.rce"` under `[operator]` and place the returned file in the broker state directory. Repeat to refresh the checkpoint before the monitor's freshness limit. Restart with the new file. Removing the proof after selecting an external release line stops startup.
+
+A private broker without an external line keeps its own release log in `operator-log.db`. Keep it with broker state. A change back to earlier terms is a new entry. With journal witnesses configured, the statement and proof return HTTP 503 until those witnesses co-sign. Members connecting with the independently witnessed connection file monitor this private line automatically unless they have an explicit monitoring configuration. Otherwise the host dates the checkpoint itself, which provides no independent assurance. Inspect the signed terms at `/v1/operator-statement` and the proof at `/v1/operator-statement/inclusion`. A release monitor can use the broker URL ending in `/v1/operator-statement` for consistency proofs. Pin the release log and witnesses independently. A host's claims about retention and its own behavior remain advisory.
+
+Run `rtkd transparency-status --state-dir STATE` on a monitoring device. Each entry in `operator_changes` gives the full declaration, digest, release log origin and zero-based index. Times are Unix milliseconds. The checkpoint shows the declaration was in the log by `witnessed_by`. The device first saw that transition at `observed_at`. The sequence includes the first verified statement and returns to previous terms. It covers observations by this device, so it can miss intermediate declarations while offline. The space inventory and the answer to “Who can see this message?” show the baseline and the fields that changed. A failed check leaves earlier observations intact.

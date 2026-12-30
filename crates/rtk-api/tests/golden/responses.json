@@ -7639,11 +7639,16 @@
         ],
         "generation": 5,
         "key": {
+          "attestations": [],
           "bindings": [],
           "external_status_checked_at": 1000,
+          "external_status_warning": null,
+          "fingerprint": null,
+          "forge_advisories": [],
           "key": "0101010101010101010101010101010101010101010101010101010101010101",
           "material": "B2VkMjU1MTkQoYYO4B+g2tF1Q7QfpW9OCYcIEAAZ9ffOwfxZsswP7A==",
-          "revoked": false
+          "revoked": false,
+          "signer_disclosure": null
         },
         "lifecycle": [
           {
@@ -8297,11 +8302,16 @@
       "result": {
         "items": [
           {
+            "attestations": [],
             "bindings": [],
             "external_status_checked_at": 1000,
+            "external_status_warning": null,
+            "fingerprint": null,
+            "forge_advisories": [],
             "key": "0101010101010101010101010101010101010101010101010101010101010101",
             "material": "B2VkMjU1MTkQoYYO4B+g2tF1Q7QfpW9OCYcIEAAZ9ffOwfxZsswP7A==",
-            "revoked": false
+            "revoked": false,
+            "signer_disclosure": null
           }
         ],
         "next_cursor": "page-2"
@@ -10697,6 +10707,14 @@
     },
     "schema": "cli.json.wake.quiet-hours/1"
   },
+  "wake.respond-only-when-addressed": {
+    "operation": "wake.respond-only-when-addressed",
+    "reply": {
+      "result": {},
+      "status": "completed"
+    },
+    "schema": "cli.json.wake.respond-only-when-addressed/1"
+  },
   "wake.set-quiet-hours": {
     "operation": "wake.set-quiet-hours",
     "reply": {
@@ -10916,6 +10934,9 @@
     "operation": "archive.read",
     "reply": {
       "result": {
+        "notices": [
+          "An archive weakens forward secrecy. Later members can read archived messages. Past messages stay protected only if every recipient deletes the keys. After a compromise, an update or removal protects future messages only once the attacker loses device access."
+        ],
         "custodians": [
           "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa"
         ],

@@ -299,6 +299,8 @@ impl OperationSpec {
                 F::NotVisible,
                 F::TargetMismatch,
             ]),
+            // A contact's keys come from a verified lookup in its organization's log.
+            KeyList => result.push(F::SignatureInvalid),
             // What the log or a card says about the name can fail its proof.
             HandleResolve => result.extend([F::HandleRetired, F::SignatureInvalid]),
             // The request to decide on is itself a message that can burn before it is read.
@@ -870,6 +872,7 @@ catalogue! {
     SubscriptionList: "subscription.list", 1, PageRequest => Page<SubscriptionOffer>, Read, false, "List the open offers to follow a thread; following or unfollowing it settles one.";
     QuorumArrange: "quorum.arrange", 4, QuorumArrangeRequest => QuorumView, Request, false, "Send a message that wakes its targets once k of n members have acknowledged a message or claimed a request; set private to evaluate on this endpoint alone. Otherwise the broker learns the condition.";
     QuorumList: "quorum.list", 3, PageRequest => Page<QuorumView>, Read, false, "List the quorum wakes arranged here with who has been counted and whether each fired or expired unmet.";
+    AddressedOnly: "wake.respond-only-when-addressed", 1, AddressedOnlyRequest => Empty, Identity, false, "Treat unaddressed messages as context for this agent on this device in one space. Disabling leaves the space policy in force.";
     QuietHoursSet: "wake.set-quiet-hours", 1, QuietHoursRequest => QuietHoursView, Identity, false, "Set the daily hours in which wakes are held back, or clear them; the broker applies them, so they are disclosed to host. An agent may lengthen its own; shortening or clearing them takes the owner of the installation.";
     QuietHoursGet: "wake.quiet-hours", 1, Empty => QuietHoursView, Read, false, "Read the quiet hours this device applies and the ones the broker applies, which any of the caller's devices may have chosen.";
     SubscriptionRequest: "subscription.request", 4, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";

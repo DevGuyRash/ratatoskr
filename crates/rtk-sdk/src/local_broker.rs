@@ -36,7 +36,16 @@ pub fn key(directory: &Path) -> Result<VerifyingKey> {
 /// The key transparency this broker hosts, for its own members to pin (§5.1, §7.6). Nobody else
 /// observes the log, so it counts no witness: spaces on it are at most `sealed`.
 pub fn kt_trust(directory: &Path) -> Result<crate::KtTrust> {
-    let keys = keys(directory)?;
+    trust_from_keys(&keys(directory)?)
+}
+
+/// Read the public identity of an existing installation without creating any files.
+pub fn existing_identity(directory: &Path) -> Result<(VerifyingKey, crate::KtTrust)> {
+    let keys = rtk_broker::BrokerKeys::load(directory, rtk_broker::KT_KEY_NAME).map_err(domain)?;
+    Ok((keys.verifying_key(), trust_from_keys(&keys)?))
+}
+
+fn trust_from_keys(keys: &rtk_broker::BrokerKeys) -> Result<crate::KtTrust> {
     Ok(crate::KtTrust {
         origin: rtk_broker::KT_ORIGIN.into(),
         log_key: keys.transparency_key(),

@@ -68,6 +68,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
                 | crate::read_claim::READ_CLAIM
+                | crate::read_claim::CLAIM_WITH_EVIDENCE
                 | crate::retention_policy::READ
                 | "retention.policy"
                 | "endpoint.evidence"
@@ -135,19 +136,21 @@ fn authority_diagnostics(entries: Vec<crate::CommittedAuthority>) -> wire::Autho
     let heads = entries.iter().map(|entry| entry.head).collect();
     let events = entries
         .into_iter()
-        .filter_map(|entry| match entry.change {
+        .filter_map(|entry| {
+            let crate::AuthorityChange::Core(event) = entry.change else {
+                return None;
+            };
             // These statements may carry private tokens or consent manifests. A head is enough
             // to expose their commit position without disclosing the statement body.
-            crate::AuthorityChange::Core(
+            match *event {
                 rtk_proto::AuthorityEvent::PolicyGeneration { .. }
                 | rtk_proto::AuthorityEvent::ConsentFilterChange { .. }
                 | rtk_proto::AuthorityEvent::QuietHoursChange { .. }
                 | rtk_proto::AuthorityEvent::ControllerSetChange(_)
                 | rtk_proto::AuthorityEvent::ControllerVeto(_)
-                | rtk_proto::AuthorityEvent::IdentityRecord { .. },
-            ) => None,
-            crate::AuthorityChange::Core(event) => Some((entry.head, event)),
-            _ => None,
+                | rtk_proto::AuthorityEvent::IdentityRecord { .. } => None,
+                event => Some((entry.head, event)),
+            }
         })
         .collect();
     wire::AuthorityHeads { heads, events }
@@ -580,7 +583,7 @@ impl Sessions {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
         live.insert(session.id, session.clone());
         self.registered(page, caller.principal);
-        tracing::info!(device = %caller.device, "session established");
+        rtk_env::log::ready(rtk_env::log::Step::Session);
         Ok(session)
     }
 
@@ -703,7 +706,7 @@ impl Sessions {
             .unwrap_or_else(|e| e.into_inner())
             .insert(session.id, session.clone());
         self.registered(page, caller.principal);
-        tracing::info!(device = %caller.device, ?origin, "server-side session established");
+        rtk_env::log::ready(rtk_env::log::Step::Session);
         Ok(session)
     }
 
@@ -739,23 +742,28 @@ impl Sessions {
             let device = session.caller.device;
             let principal = session.caller.principal;
             let id = session.id;
-            shared.tracker.spawn(async move {
-                // Shutdown joins cleanup rather than canceling it. A stalled primary still
-                // has a bounded deadline, after which the short ownership lease expires.
-                let deadline = std::time::Duration::from_millis(
-                    shared_task.limits.handshake_timeout_ms.min(5_000),
-                );
-                if !matches!(
-                    tokio::time::timeout(
-                        deadline,
-                        crate::device_sessions::release(&shared_task, principal, device, id)
-                    )
-                    .await,
-                    Ok(Ok(()))
-                ) {
-                    tracing::warn!("device ownership expires after unsuccessful release");
-                }
-            });
+            shared
+                .tracker
+                .spawn(rtk_env::log::task(rtk_env::log::Step::Worker, async move {
+                    // Shutdown joins cleanup rather than canceling it. A stalled primary still
+                    // has a bounded deadline, after which the short ownership lease expires.
+                    let deadline = std::time::Duration::from_millis(
+                        shared_task.limits.handshake_timeout_ms.min(5_000),
+                    );
+                    if !matches!(
+                        tokio::time::timeout(
+                            deadline,
+                            crate::device_sessions::release(&shared_task, principal, device, id)
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        rtk_env::log::failure(
+                            rtk_env::log::Step::Ownership,
+                            &Outcome::TargetUnavailable,
+                        );
+                    }
+                }));
         }
         shared.hub.unregister(session.caller.address(), session.id);
         if session.origin.is_none()
@@ -787,6 +795,7 @@ impl Sessions {
         J: JournalStore + Clone + 'static,
     {
         let follow = async {
+            let mut retries = 0u64;
             loop {
                 let page = shared
                     .journals
@@ -798,6 +807,7 @@ impl Sessions {
                 let mut caught_up = true;
                 match page {
                     Ok(rows) => {
+                        retries = 0;
                         caught_up = rows.len() < shared.limits.catch_up_page;
                         if let Some(last) = rows.last() {
                             cursor = last.0;
@@ -810,7 +820,14 @@ impl Sessions {
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "could not read applied revocations, retrying this page")
+                        rtk_env::log::retry(
+                            rtk_env::log::Step::Journal,
+                            {
+                                retries += 1;
+                                retries
+                            },
+                            &rtk_types::HasOutcome::outcome(&error),
+                        );
                     }
                 }
                 if !changed.is_empty() {
@@ -940,7 +957,7 @@ impl Sessions {
         let (next, principals) = match service.revoked(from).await {
             Ok(answer) => answer,
             Err(error) => {
-                tracing::debug!(outcome = %error.outcome(), "the organization's authority does not say now whom it revoked");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 (from, vec![])
             }
         };
@@ -958,7 +975,7 @@ impl Sessions {
             };
             // One that has to wait holds up nobody else.
             if let Err(error) = put_out.await {
-                tracing::warn!(%principal, outcome = %error.outcome(), "a member whom the organization's authority revoked is put out in a later round");
+                rtk_env::log::failure(rtk_env::log::Step::Session, &error.outcome());
                 retries.push_back(principal);
             }
         }
@@ -1910,16 +1927,18 @@ impl Outbox {
             });
             let owner = shared.clone();
             let notify = changed.clone();
-            shared.tracker.spawn(async move {
-                tokio::select! {
-                    () = tx.closed() => {}
-                    () = owner.cancel.cancelled() => {}
-                    result = Self::decide(&owner, space, seqs, recipient, &burns) => {
-                        let _ = tx.send(result);
-                        notify.send_replace(());
+            shared
+                .tracker
+                .spawn(rtk_env::log::task(rtk_env::log::Step::Worker, async move {
+                    tokio::select! {
+                        () = tx.closed() => {}
+                        () = owner.cancel.cancelled() => {}
+                        result = Self::decide(&owner, space, seqs, recipient, &burns) => {
+                            let _ = tx.send(result);
+                            notify.send_replace(());
+                        }
                     }
-                }
-            });
+                }));
         }
         Ok(Vec::new())
     }
@@ -2111,7 +2130,7 @@ impl Outbox {
             self.reading.push((space, rx));
             let owner = shared.clone();
             let notify = changed.clone();
-            shared.tracker.spawn(async move {
+            shared.tracker.spawn(rtk_env::log::task(rtk_env::log::Step::Worker,async move {
                 // The session owns the receiver. Drop the read on disconnect
                 // or broker shutdown, without retaining the session itself.
                 tokio::select! {
@@ -2122,7 +2141,7 @@ impl Outbox {
                         notify.send_replace(());
                     }
                 }
-            });
+            }));
         }
     }
 
@@ -2382,6 +2401,10 @@ where
     // Session validation is independent of the identifier.
     let query = only_asks(frame.cap.as_str(), &frame.op);
     let hard_limit = tokio::time::Instant::now() + crate::federation::ANSWER_WAIT + PEER_FLOOR;
+    let span = rtk_env::log::Span::begin(
+        rtk_env::log::Step::Broker,
+        query.then_some(crate::federation::ANSWER_WAIT + PEER_FLOOR),
+    );
     let current = session.current(shared, read);
     let current = if query {
         tokio::time::timeout_at(hard_limit, current)
@@ -2481,6 +2504,18 @@ where
             }
         }
     };
+    let outcome = result.as_ref().err().map(rtk_types::HasOutcome::outcome);
+    if let Some(outcome) = &outcome {
+        rtk_env::log::note!(
+            Refused,
+            rtk_env::log::Step::Broker,
+            "broker did not admit or complete the frame",
+            read,
+            sequenced,
+            outcome
+        );
+    }
+    span.finish(outcome.as_ref());
     if sequenced
         && let Err(BrokerError::Refused(outcome)) = &result
         && session.closer.reason().as_ref() == Some(outcome)
@@ -3035,7 +3070,10 @@ where
         (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame, held.visibility).await?,
         ]),
-        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => Ok(vec![
+        (
+            caps::SIGNATURE_BINDING,
+            crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
+        ) => Ok(vec![
             crate::read_claim::handle(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, crate::succession::fresh::SETTLE) => {
@@ -4332,14 +4370,8 @@ where
         }
         wire::ops::IDENTITY_LOG => {
             let read: wire::IdentityLogRead = frame.open()?;
-            // A journal can need a partner even when its authorizing space is local.
-            let _place = read
-                .org
-                .filter(|_| read.authority.is_none())
-                .and_then(|org| shared.federation.as_ref()?.home_of(org))
-                .map(|peer| session.peer_slots.take(peer, &shared.limits))
-                .transpose()?;
-            let log = crate::identity::log(shared, &caller, read, visibility).await?;
+            let log = crate::identity::log(shared, &caller, read, visibility, &session.peer_slots)
+                .await?;
             Ok(vec![Frame::wrap(0, &log)?])
         }
         wire::ops::PEER_DIRECTORY => {
@@ -4969,9 +5001,10 @@ pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         (caps::SIGNATURE_BINDING, "quorum.watch") => {
             frame.open::<crate::quorum::QuorumWatch>().ok()?.space
         }
-        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => {
-            crate::read_claim::target(frame)?.space
-        }
+        (
+            caps::SIGNATURE_BINDING,
+            crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
+        ) => crate::read_claim::target(frame)?.space,
         // What an endpoint asks about its spaces it asks each sequencer about its own (§18.1).
         (caps::SIGNATURE_BINDING, crate::endpoint_state::OBSERVE_SPACE) => {
             let state: Signed<crate::endpoint_state::DeviceState> =

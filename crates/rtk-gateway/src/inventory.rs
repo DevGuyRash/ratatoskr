@@ -60,6 +60,11 @@ fn destinations<'a>(
     let own = || declaration.placement();
     let mut values = vec![
         destination(
+            rtk_sdk::services::env::log::NOTICE.into(),
+            DestinationKind::Telemetry,
+            own(),
+        )?,
+        destination(
             format!("gateway {}", declaration.operator),
             DestinationKind::Gateway,
             own(),

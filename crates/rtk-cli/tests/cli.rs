@@ -211,6 +211,39 @@ fn inbox_and_watch_start_with_an_immediate_bounded_page() {
 }
 
 #[test]
+fn guided_link_needs_the_same_server_and_directs_automation_to_enroll() {
+    let binary = rtk_testkit::bin_path("rtk-cli", "rtk");
+    let empty = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(&binary)
+            .env_clear()
+            .arg("--state-dir")
+            .arg(empty.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let refused = run(&["computer", "join"]);
+    assert!(!refused.status.success());
+    let text = String::from_utf8(refused.stdout).unwrap();
+    assert!(
+        text.contains("not-admitted") && text.contains("rtk connect"),
+        "{text}"
+    );
+    let automated = run(&["--json", "computer", "add"]);
+    let response: serde_json::Value = serde_json::from_slice(&automated.stdout).unwrap();
+    assert_eq!(response["operation"], "enroll");
+    assert_eq!(response["reply"]["outcome"], "malformed");
+    assert!(
+        response["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("approve")
+    );
+    assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn open_guest_link_warns_about_the_redeemers_server() {
     let help = Command::new(rtk_testkit::bin_path("rtk-cli", "rtk"))
         .args(["invite", "--help"])

@@ -243,15 +243,16 @@ pub fn local_connection(state: &Path) -> Result<Connection> {
         .map_err(domain)?
         .server
         .listen;
+    let (key, kt) = rtk_sdk::local_broker::existing_identity(&broker).map_err(domain)?;
     let connection = Connection {
         broker: RemoteBrokerProvision {
             endpoint: format!("wss://{listen}/v1/ws"),
             ca: std::fs::read(broker.join("tls.der"))?,
-            broker: rtk_sdk::local_broker::key(&broker).map_err(domain)?,
+            broker: key,
             anchor: rtk_codec::from_slice(&std::fs::read(broker.join(TRUST))?).map_err(domain)?,
             addresses: vec![listen.ip()],
         },
-        kt: rtk_sdk::local_broker::kt_trust(&broker).map_err(domain)?,
+        kt,
         witness_routes: Default::default(),
     };
     connection.validate().map_err(domain)?;

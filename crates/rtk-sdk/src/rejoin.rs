@@ -250,7 +250,6 @@ pub(crate) fn startup(
     })?;
     match decision {
         SafeRejoinDecision::Normal | SafeRejoinDecision::BrokerRegressed => {
-            crate::dispatch::recover_claims(tx)?;
             facts::resume_burn_feeds(tx)?;
             crate::evidence::resume(tx)?;
             hold_partners(tx, false)?;

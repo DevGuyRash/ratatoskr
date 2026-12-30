@@ -99,7 +99,14 @@ impl Endpoint {
                 // An agent's own policy decides a growth; a refused one holds its sends.
                 answer.paused = !space::agent_policy_validates(ctx, &record)?;
             }
+            answer.paused |= !crate::egress::agent_allows(ctx, &record)?;
             for growth in unseen_growth(ctx, space)? {
+                for path in &growth.paths {
+                    answer.changes.push(format!(
+                        "Member {} on device {} added {path}.",
+                        growth.member, growth.device
+                    ));
+                }
                 for destination in growth.added.values() {
                     let name = destination.display_name();
                     answer.changes.push(format!(
