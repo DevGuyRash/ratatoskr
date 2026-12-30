@@ -4502,6 +4502,7 @@ async fn timed_blob_holds(env: Env) {
     let owner = env.org.identity();
     let other = env.org.identity();
     let mut retained = Vec::new();
+    let mut ended = Vec::new();
     for (offset, authorized, publish) in [
         (4999, true, false),
         (4999, true, true),
@@ -4582,6 +4583,7 @@ async fn timed_blob_holds(env: Env) {
         } else {
             assert_eq!(refused(&a.call(&read(uploads[1])).await), Outcome::NotFound);
             assert_eq!(refused(&a.call(&read(uploads[0])).await), Outcome::NotFound);
+            ended.extend(uploads.iter().map(|blob| read(*blob)));
         }
         a.close().await;
         b.close().await;
@@ -4589,17 +4591,20 @@ async fn timed_blob_holds(env: Env) {
     broker.stop().await;
     let broker = env.start(start()).await;
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let bytes = |read: &BlobGet| {
+        env.path("state")
+            .join("blobs")
+            .join(data_encoding::HEXLOWER.encode(read.space.as_bytes()))
+            .join(data_encoding::HEXLOWER.encode(&read.blob))
+    };
+    // T-BRN-16b. A hold does not reach back to a file that ended before it.
+    for read in &ended {
+        wait_for_sweep(&bytes(read)).await;
+    }
     for (read, end) in retained {
         clock.set(rtk_types::Timestamp::from_millis(end.as_millis() - 1));
         assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
-        assert!(
-            env.path("state")
-                .join("blobs")
-                .join(data_encoding::HEXLOWER.encode(read.space.as_bytes()))
-                .join(data_encoding::HEXLOWER.encode(&read.blob))
-                .join("0")
-                .exists()
-        );
+        assert!(bytes(&read).join("0").exists());
         clock.set(end);
         assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
     }
