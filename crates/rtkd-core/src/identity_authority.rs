@@ -43,6 +43,10 @@ pub(crate) async fn open(
     }
     *open = None;
     let opened = Arc::new(open_local(runtime, state_dir).await?);
+    // A space that is unable to send must never prevent revocation or recovery.
+    if let Err(error) = share_renames(runtime, &opened).await {
+        tracing::warn!(target: "rtk_service", %error, "local rename notices await publication");
+    }
     *open = Some(opened.clone());
     Ok(opened)
 }
@@ -394,6 +398,18 @@ async fn sign_handle(
     Ok((controller.verifying_key(), signature))
 }
 
+async fn share_renames(runtime: &EndpointRuntime, authority: &LocalAuthority) -> Result<()> {
+    let id = rtk_kt::LookupIdentifier::Principal(runtime.principal());
+    if let rtk_kt::LookupResult::Found(proof) = authority.kt_lookup(id).await.map_err(domain)? {
+        runtime
+            .endpoint()
+            .share_local_renames(proof.entry)
+            .await
+            .map_err(domain)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle(
     runtime: &EndpointRuntime,
     state_dir: &Path,
@@ -467,6 +483,9 @@ pub(crate) async fn handle(
             .publish_forward(forward, vec![signature])
             .await
             .map_err(domain)?;
+    }
+    if event.old.is_some() {
+        share_renames(runtime, &authority).await?;
     }
     event
         .new

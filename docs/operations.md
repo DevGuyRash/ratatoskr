@@ -174,7 +174,7 @@ On the server, run `rtk handle reserve --args '{"handle":"office@example.org"}'`
 
 To authorize a forward, the member runs `rtk handle approve --args '{"principal":"principal:…","from":"old@example.org","to":"new@example.org","forward_until":…}'` with an absolute Unix time in milliseconds up to 90 days ahead. Give the returned result privately to the operator as the arguments to `rtk handle rename`. Changing the names or deadline invalidates the signature. The operator can rename without approval by omitting the deadline. A retired name always reports `handle-retired`. While a forward is live the reason includes the principal ID, organization and deadline. Check the destination and address it explicitly.
 
-Read `handle_changes` in `rtk space get SPACE` or `rtk space list` for changes of a current member’s name since this device joined. Each event shows the principal, both full names, time and who initiated it. “Renamed by” names the organization. These events arrive when the endpoint learns the change from the witnessed home log. They require no list of shared spaces at the issuing server.
+Read `handle_changes` in `rtk space get SPACE` or `rtk space list` for changes of a current member’s name since this device joined. Each event shows the principal, both full names, time and who initiated it. “Renamed by” names the organization. These events arrive when the endpoint learns the change from the witnessed home log. They require no list of shared spaces at the issuing server. For an installation without a domain, members receive a sealed notice from the principal about its own `@local.invalid` name instead.
 
 ### Linking names across organizations
 

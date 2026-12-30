@@ -857,6 +857,13 @@ pub(crate) fn apply_sequenced(
                     return Ok(Some(void(error)?));
                 }
             }
+            crate::org_handles::LOCAL_RENAME_CONTROL => {
+                if let Err(error) =
+                    crate::org_handles::receive_local(ctx, record.space, sender, bytes)
+                {
+                    return Ok(Some(void(error)?));
+                }
+            }
             crate::availability::CONTROL => {
                 if let Err(error) = crate::availability::receive(ctx, record.space, bytes) {
                     return Ok(Some(void(error)?));

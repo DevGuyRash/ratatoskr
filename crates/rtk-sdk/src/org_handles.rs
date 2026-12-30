@@ -221,7 +221,12 @@ pub(crate) fn changes(
     record: &crate::space::SpaceRecord,
     roster: &[rtk_proto::DeviceCertificate],
 ) -> Result<Vec<HandleChange>> {
-    let mut events = Vec::new();
+    let mut events: Vec<_> = ctx
+        .tx
+        .scan::<HandleChange>(LOCAL_EVENTS, record.space.as_bytes())?
+        .into_iter()
+        .map(|(_, event)| event)
+        .collect();
     let members: std::collections::BTreeSet<_> = roster.iter().map(|m| m.principal).collect();
     for principal in members {
         for (_, change) in ctx.tx.scan::<HandleChange>(CHANGES, principal.as_bytes())? {
@@ -283,4 +288,92 @@ impl Endpoint {
             })
         }).await
     }
+}
+
+/// Names of installations without a domain have no public home log. A device
+/// reports only its own local name in a sealed space message (§25 F4).
+pub(crate) const LOCAL_RENAME_CONTROL: &str = "rtk-sdk.local-rename";
+const LOCAL_EVENTS: &str = "local-handle-events";
+
+impl Endpoint {
+    /// Queue local changes from the journaled issuer exactly once per space here.
+    pub async fn share_local_renames(&self, entry: rtk_kt::KtEntry) -> Result<()> {
+        self.run_changed(move |ctx| {
+            let me = ctx.principal()?;
+            if me != entry.principal {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            for attribute in &entry.attributes {
+                let rtk_kt::KtAttribute::HandleRename { from, to, at, .. } = attribute else {
+                    continue;
+                };
+                for record in crate::space::all(ctx.tx)? {
+                    if !record.is_operational() || record.opened_at > *at {
+                        continue;
+                    }
+                    let key = [
+                        record.space.as_bytes().as_slice(),
+                        me.as_bytes(),
+                        from.as_bytes(),
+                    ]
+                    .concat();
+                    if ctx.tx.exists(LOCAL_EVENTS, &key)? {
+                        continue;
+                    }
+                    let body = rtk_codec::to_vec(&(from, to, at))?;
+                    crate::outbox::queue(
+                        ctx,
+                        crate::Compose::new(
+                            record.space,
+                            record.main_thread,
+                            rtk_proto::Payload::Control(rtk_proto::ControlPayload::Domain {
+                                name: LOCAL_RENAME_CONTROL.into(),
+                                body: body.clone(),
+                            }),
+                        ),
+                    )?;
+                    receive_local(ctx, record.space, me, &body)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+}
+
+pub(crate) fn receive_local(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: rtk_types::SpaceId,
+    principal: PrincipalId,
+    body: &[u8],
+) -> Result<()> {
+    let (from, to, at): (String, String, rtk_types::Timestamp) = rtk_codec::from_slice(body)?;
+    if from == to
+        || ![&from, &to].into_iter().all(|raw| {
+            normalize_handle(raw)
+                .is_ok_and(|name| name.org == "local.invalid" && name.as_str() == *raw)
+        })
+    {
+        return Err(Outcome::Malformed.into());
+    }
+    let key = [
+        space.as_bytes().as_slice(),
+        principal.as_bytes(),
+        from.as_bytes(),
+    ]
+    .concat();
+    if ctx.tx.exists(LOCAL_EVENTS, &key)? {
+        return Ok(());
+    }
+    ctx.tx.put(
+        LOCAL_EVENTS,
+        &key,
+        &HandleChange {
+            principal,
+            from,
+            to,
+            at,
+            initiator: "reported by the principal’s local installation".into(),
+        },
+    )
 }

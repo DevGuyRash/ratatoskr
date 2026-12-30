@@ -127,6 +127,17 @@ async fn handle_requests_reach_the_journaled_authority_and_retirement_survives_r
         .principal,
         up.principal
     );
+    let view = completed(
+        daemon
+            .call::<ops::SpaceGet>(&SpaceRequest {
+                space: up.solo.space,
+            })
+            .await,
+    );
+    assert_eq!(view.handle_changes.len(), 1);
+    assert_eq!(view.handle_changes[0].principal, up.principal);
+    assert_eq!(view.handle_changes[0].from, issued.canonical_handle);
+    assert_eq!(view.handle_changes[0].to, renamed.canonical_handle);
     let retired = daemon
         .call::<ops::HandleResolve>(&HandleRequest {
             handle: "alice@local.invalid".into(),
