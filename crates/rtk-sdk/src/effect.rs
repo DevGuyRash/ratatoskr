@@ -4187,24 +4187,11 @@ pub(crate) fn disclosure_outcome(
     ctx: &Ctx<'_>,
     intent: &DisclosureIntent,
 ) -> Result<Option<Signed<OutcomeRecord>>> {
-    let key = crate::evidence::outcome_key(intent.space, intent.attempt_id);
-    let outcome: Option<Signed<OutcomeRecord>> = ctx.tx.get(crate::evidence::OUTCOME, &key)?;
-    if let Some(outcome) = &outcome {
-        if outcome.statement.attempt_id != intent.attempt_id
-            || outcome.statement.executor != intent.actor
-        {
-            return Err(crate::store::corrupt("disclosure outcome binding"));
-        }
-        outcome
-            .verify(
-                &crate::receive::verdict(crate::evidence::historical_signer(
-                    ctx,
-                    outcome.statement.executor,
-                    outcome,
-                ))?
-                .map_err(|_| crate::store::corrupt("disclosure outcome signer"))?,
-            )
-            .map_err(|_| crate::store::corrupt("disclosure outcome"))?;
+    let outcome = verified_outcome(ctx, intent.space, intent.attempt_id)?;
+    if outcome.as_ref().is_some_and(|o| {
+        o.statement.attempt_id != intent.attempt_id || o.statement.executor != intent.actor
+    }) {
+        return Err(crate::store::corrupt("disclosure outcome binding"));
     }
     Ok(outcome)
 }

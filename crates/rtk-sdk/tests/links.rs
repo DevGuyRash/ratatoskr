@@ -479,8 +479,11 @@ async fn a_snapshot_link_is_journaled_declared_served_opened_and_revoked() {
         panic!("expected a disclosure")
     };
     assert!(detail.revoked_at.is_some());
-    let read = serde_json::to_value(endpoint.message_view(message).await.unwrap()).unwrap();
-    assert!(read["disclosures"]["declared"][0]["revoked_at"].is_number());
+    #[cfg(feature = "surface")]
+    {
+        let read = serde_json::to_value(endpoint.message_view(message).await.unwrap()).unwrap();
+        assert!(read["disclosures"]["declared"][0]["revoked_at"].is_number());
+    }
     let info = world
         .client
         .link_get(space, prepared.link, world.origin())
@@ -532,21 +535,24 @@ async fn a_once_link_is_redeemed_by_exactly_one_post_and_never_by_a_get() {
     assert_eq!(answer.observed_by_broker.len(), 1);
     assert!(answer.summary().contains("broker saw a redemption request"));
     assert!(answer.summary().contains(&made.prepared.link.to_string()));
-    let read = serde_json::to_value(
-        world
-            .alice
-            .endpoint
-            .message_view(made.message)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(
-        read["disclosures"]["observed_by_broker"][0]
-            .as_str()
-            .unwrap()
-            .contains("redemption")
-    );
+    #[cfg(feature = "surface")]
+    {
+        let read = serde_json::to_value(
+            world
+                .alice
+                .endpoint
+                .message_view(made.message)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            read["disclosures"]["observed_by_broker"][0]
+                .as_str()
+                .unwrap()
+                .contains("redemption")
+        );
+    }
     let second = world.fetch(&made.url, true).await.unwrap_err();
     assert_eq!(second.outcome(), Outcome::NotFound);
     assert_eq!(world.state(&made).await, State::Consumed);

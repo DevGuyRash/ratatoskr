@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
 
 mod observations;
-pub(crate) use observations::observe;
+pub(crate) use observations::{observe, redemption_count};
 mod dropbox;
 mod open;
 mod shortener;
@@ -1193,6 +1193,12 @@ pub(crate) struct LedgerLinks {
 #[cfg(feature = "gateway")]
 pub(crate) fn bind_import(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
     remember_sources(tx, d)?;
+    bind_ledger(tx, d)
+}
+
+// A broker diagnostic can confirm the ledger binding. Only an authenticated
+// creator declaration supplies the message selection.
+fn bind_ledger(tx: &crate::store::Tx<'_>, d: &Declaration) -> Result<()> {
     if let Some(previous) = ledger_links(tx, d.space)?.bindings.get(&d.ledger) {
         return if *previous == d.link {
             Ok(())

@@ -545,7 +545,7 @@ pub(crate) fn disclosures(
         }
         match view.exported_object {
             Some(ExportedObjectId::Link(link)) => {
-                let count = ledger.broker_observations().filter(|observation| matches!(observation.statement.subject(), rtk_proto::ReceiptSubject::Link { link: id, .. } if *id == link)).count();
+                let count = crate::links::redemption_count(ctx, message.space, link)?;
                 line.recipient_class =
                     format!("holders of link {link} ({count} recorded redemption requests)");
             }

@@ -1,8 +1,8 @@
 //! §7.10, §9.2, §13.8. Keep the broker's signed observations apart from
 //! the creator's source selection. Never infer decryption from redemption.
 use super::{
-    BrokerClient, Ctx, DECLARED, Declaration, Declared, IMPORTED, LinkId, Outcome, Result,
-    SdkError, Signed, SpaceId, ledger_links, note_ended,
+    BrokerClient, Ctx, DECLARED, Declaration, Declared, LinkId, Outcome, Result, SdkError, Signed,
+    SpaceId, ledger_links, note_ended,
 };
 use rtk_broker::wire::{LinkDiagnostic, LinkDiagnosticRead};
 use rtk_proto::{Issuer, Receipt, ReceiptKind, ReceiptSubject};
@@ -15,11 +15,10 @@ const THROUGH: &str = "link-redemption-through";
 impl BrokerClient {
     /// Refresh signed receipt history and return the latest page with the broker's counts.
     pub async fn link_observations(&self, space: SpaceId, link: LinkId) -> Result<LinkDiagnostic> {
-        let key = [space.as_bytes().as_slice(), link.as_bytes()].concat();
         let mut after = self
             .endpoint
             .run(move |ctx| {
-                let through: u32 = ctx.tx.get(THROUGH, &key)?.unwrap_or_default();
+                let through = redemption_count(ctx, space, link)?;
                 // Include the latest receipt even on a repeated inspection.
                 Ok(through.saturating_sub(1))
             })
@@ -41,40 +40,13 @@ impl BrokerClient {
                 return Err(Outcome::Fenced.into());
             }
             let next = after + page.receipts.len() as u32;
-            let page = self.endpoint.run(move |ctx| {
-                let d: Declaration = rtk_codec::from_slice(&page.declaration)?;
-                if (d.space, d.link) != (space, link) { return Err(Outcome::TargetMismatch.into()); }
-                let sequencer = crate::sequencer::key(ctx, space)?;
-                let key = [space.as_bytes().as_slice(), link.as_bytes()].concat();
-                for (offset, signed) in page.receipts.iter().enumerate() {
-                    let receipt = signed.verify(&sequencer)?;
-                    if receipt.kind() != ReceiptKind::LinkRedeemed || receipt.issuer() != Issuer::Broker(rtk_proto::BrokerId::from_key(&sequencer))
-                        || !matches!(receipt.subject(), ReceiptSubject::Link {link: id, ..} if *id == link) {
-                        return Err(Outcome::SignatureInvalid.into());
-                    }
-                    let number = after + offset as u32 + 1;
-                    let index = [key.as_slice(), &number.to_be_bytes()].concat();
-                    if let Some(old) = ctx.tx.get::<Signed<Receipt>>(RECEIPTS, &index)? && old != *signed {
-                        return Err(Outcome::Fenced.into());
-                    }
-                    ctx.tx.put(RECEIPTS, &index, signed)?;
-                }
-                let through: u32 = ctx.tx.get(THROUGH, &key)?.unwrap_or_default();
-                if next < through {return Err(Outcome::Fenced.into());}
-                ctx.tx.put(THROUGH, &key, &next)?;
-                // The broker confirms the ledger binding only. Source membership
-                // still requires the authenticated sealed declaration.
-                if d.level != rtk_types::LinkLevel::L0 {
-                    let binding = [space.as_bytes().as_slice(), d.ledger.as_bytes()].concat();
-                    let value = (d.ledger, link);
-                    if let Some(old) = ctx.tx.get::<(rtk_proto::LedgerId, LinkId)>(IMPORTED, &binding)? && old != value {
-                        return Err(Outcome::Fenced.into());
-                    }
-                    ctx.tx.put(IMPORTED, &binding, &value)?;
-                }
-                if page.revoked { note_ended(ctx, space, link)?; }
-                Ok(page)
-            }).await?;
+            let page = self
+                .endpoint
+                .run(move |ctx| {
+                    save_page(ctx, space, link, after, &page)?;
+                    Ok(page)
+                })
+                .await?;
             if next >= target {
                 return Ok(page);
             }
@@ -110,6 +82,58 @@ impl BrokerClient {
         }
         missing.map_or(Ok(()), Err)
     }
+}
+
+// Two requests in the same clock tick from the same IP class can have
+// identical signed receipts. Count verified positions, not unique signatures.
+pub(crate) fn redemption_count(ctx: &Ctx<'_>, space: SpaceId, link: LinkId) -> Result<u32> {
+    let key = [space.as_bytes().as_slice(), link.as_bytes()].concat();
+    Ok(ctx.tx.get(THROUGH, &key)?.unwrap_or_default())
+}
+
+fn save_page(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    link: LinkId,
+    after: u32,
+    page: &LinkDiagnostic,
+) -> Result<()> {
+    let next = after + page.receipts.len() as u32;
+    let d: Declaration = rtk_codec::from_slice(&page.declaration)?;
+    if (d.space, d.link) != (space, link) {
+        return Err(Outcome::TargetMismatch.into());
+    }
+    let sequencer = crate::sequencer::key(ctx, space)?;
+    let key = [space.as_bytes().as_slice(), link.as_bytes()].concat();
+    for (offset, signed) in page.receipts.iter().enumerate() {
+        let receipt = signed.verify(&sequencer)?;
+        if receipt.kind() != ReceiptKind::LinkRedeemed
+            || receipt.issuer() != Issuer::Broker(rtk_proto::BrokerId::from_key(&sequencer))
+            || !matches!(receipt.subject(), ReceiptSubject::Link {link: id, ..} if *id == link)
+        {
+            return Err(Outcome::SignatureInvalid.into());
+        }
+        let number = after + offset as u32 + 1;
+        let index = [key.as_slice(), &number.to_be_bytes()].concat();
+        if let Some(old) = ctx.tx.get::<Signed<Receipt>>(RECEIPTS, &index)?
+            && old != *signed
+        {
+            return Err(Outcome::Fenced.into());
+        }
+        ctx.tx.put(RECEIPTS, &index, signed)?;
+    }
+    let through: u32 = ctx.tx.get(THROUGH, &key)?.unwrap_or_default();
+    if next < through {
+        return Err(Outcome::Fenced.into());
+    }
+    ctx.tx.put(THROUGH, &key, &next)?;
+    if d.level != rtk_types::LinkLevel::L0 {
+        super::bind_ledger(ctx.tx, &d)?;
+    }
+    if page.revoked {
+        note_ended(ctx, space, link)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn observe(
