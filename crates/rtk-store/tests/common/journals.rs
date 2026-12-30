@@ -519,7 +519,9 @@ pub async fn protocol<P: JournalApplier, J: JournalStore>(
     tx.commit().await.unwrap();
     // Neither a second inspection nor an interrupted settlement forgets
     // that this request is already recorded in the journal.
-    mark_witnessed_gaps(primary, space, None).await.unwrap();
+    mark_evidence_gaps(primary, space, Timestamp::UNIX_EPOCH)
+        .await
+        .unwrap();
     let mut tx = primary
         .begin_apply(JournalKind::Evidence, scope, None)
         .await

@@ -5,9 +5,13 @@ use rtk_proto::{JournalHead, Scope, verify_chain};
 use rtk_types::{EffectClass, RequestId, Timestamp, UnknownReason};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RestoreFailure {
     Unavailable,
+    /// An individual journal object could not be read.
+    UnavailableObject(&'static str),
+    /// The primary records a completed recovery absent from the evidence journal.
+    MissingRecovery(&'static str),
     HashChainGap,
     /// This object of the journal was not written by the broker, or not for its place.
     Forged(String),
@@ -23,23 +27,22 @@ pub struct JournalHealth {
     failures: Vec<RestoreFailure>,
 }
 impl JournalHealth {
-    pub fn unavailable() -> Self {
+    pub fn failed(failure: RestoreFailure) -> Self {
         Self {
             head: None,
             verified_witness: None,
-            failures: vec![RestoreFailure::Unavailable],
+            failures: vec![failure],
         }
+    }
+    pub fn unavailable() -> Self {
+        Self::failed(RestoreFailure::Unavailable)
     }
     /// The health of a journal whose read failed with `error`.
     pub fn unreadable(error: &crate::StoreError) -> Self {
-        Self {
-            head: None,
-            verified_witness: None,
-            failures: vec![match error {
-                crate::StoreError::Forged(object) => RestoreFailure::Forged(object.clone()),
-                _ => RestoreFailure::Unavailable,
-            }],
-        }
+        Self::failed(match error {
+            crate::StoreError::Forged(object) => RestoreFailure::Forged(object.clone()),
+            _ => RestoreFailure::Unavailable,
+        })
     }
     /// The verified prefix remains usable even when the suffix is broken.
     pub fn verified_witness(&self) -> Option<u64> {
@@ -104,10 +107,12 @@ impl RestoreDecision {
         match self {
             Self::Serve => None,
             Self::FailClosed { failures, .. } => Some(
-                if failures
-                    .iter()
-                    .any(|(_, f)| *f == RestoreFailure::Unavailable)
-                {
+                if failures.iter().any(|(_, f)| {
+                    matches!(
+                        f,
+                        RestoreFailure::Unavailable | RestoreFailure::UnavailableObject(_)
+                    )
+                }) {
                     rtk_types::Outcome::JournalUnavailable
                 } else {
                     rtk_types::Outcome::OutcomeUnknown {
@@ -291,7 +296,14 @@ pub async fn mark_evidence_gaps<P: crate::JournalApplier>(
     space: rtk_types::SpaceId,
     since: Timestamp,
 ) -> crate::StoreResult<Vec<EvidenceGap>> {
-    mark_since(primary, space, since, None).await
+    use crate::ApplyTxn;
+    let scope = Scope::Space(space);
+    let mut tx = primary
+        .begin_apply(JournalKind::Evidence, scope, None)
+        .await?;
+    let gaps = mark_locked_gaps(&mut tx, since, None, None).await?;
+    tx.commit().await?;
+    Ok(gaps)
 }
 
 /// Register written under the space fence when a request becomes terminal.
@@ -300,32 +312,6 @@ pub fn closed_after_id(request: RequestId) -> crate::DedupKey {
     let mut bytes = b"ratatoskr.store.closed-after".to_vec();
     bytes.extend_from_slice(request.as_bytes());
     crate::DedupKey(rtk_crypto::sha256(&bytes))
-}
-
-/// A late cosignature does not move a journal boundary. Only exclude a
-/// terminal request when closure is known to precede a verified entry.
-pub async fn mark_witnessed_gaps<P: crate::JournalApplier>(
-    primary: &P,
-    space: rtk_types::SpaceId,
-    witness: Option<u64>,
-) -> crate::StoreResult<Vec<EvidenceGap>> {
-    mark_since(primary, space, Timestamp::UNIX_EPOCH, witness).await
-}
-
-async fn mark_since<P: crate::JournalApplier>(
-    primary: &P,
-    space: rtk_types::SpaceId,
-    since: Timestamp,
-    witness: Option<u64>,
-) -> crate::StoreResult<Vec<EvidenceGap>> {
-    use crate::ApplyTxn;
-    let scope = Scope::Space(space);
-    let mut tx = primary
-        .begin_apply(JournalKind::Evidence, scope, None)
-        .await?;
-    let gaps = mark_locked_gaps(&mut tx, since, witness, None).await?;
-    tx.commit().await?;
-    Ok(gaps)
 }
 
 /// A later reconciliation settles this loss even on an older primary. A later
