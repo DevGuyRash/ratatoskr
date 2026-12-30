@@ -543,6 +543,24 @@ impl LineageRegistry {
         }
         Ok(r)
     }
+    /// Only a replaced lineage can be retired through the creator's replacement operation.
+    pub fn replaced(&self, version: VersionId, slot: SecretHandleId, creator: PrincipalId) -> bool {
+        self.versions.get(&version).is_some_and(|v| {
+            v.slot == slot
+                && v.principal == creator
+                && !v.active
+                && self
+                    .current
+                    .get(&slot)
+                    .and_then(|id| self.version(*id))
+                    .is_some_and(|current| current.lineage != v.lineage)
+                && self
+                    .ledgers
+                    .get(&v.lineage)
+                    .is_some_and(|l| l.status() == LedgerStatus::Frozen)
+        })
+    }
+
     /// Cleanup is never charged and is allowed when all leakage budgets are exhausted.
     pub fn record_death(
         &mut self,

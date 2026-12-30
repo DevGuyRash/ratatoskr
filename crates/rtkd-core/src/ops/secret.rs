@@ -100,6 +100,68 @@ pub(super) async fn dispatch(
         }
         Request::Run(input) => crate::secret_run::run(input, context, None).await,
         Request::SecretUse(input) => use_secret(input, context, None).await,
+        Request::SecretRetire(input) => {
+            use rtk_custodian::protocol::{GateAnswer, GateCall};
+            context.require_secret_owner().await?;
+            let creator = context.endpoint()?.principal();
+            let _write = crate::secret_state::lock(input.handle).await;
+            let record = crate::secret_state::load(&context.state_dir, input.handle)?;
+            if record.creator.principal != creator
+                || record.policy.creator != creator
+                || input.generation >= record.policy.generation
+            {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "only the creator can retire a replaced generation",
+                ));
+            }
+            let custodian = peer(&context)?;
+            let confirmed = input.client_id.is_some();
+            match custodian
+                .gate(GateCall::RetireReplaced {
+                    handle: input.handle,
+                    generation: input.generation,
+                    creator,
+                    client_id: input.client_id,
+                })
+                .await?
+            {
+                GateAnswer::Done => {}
+                GateAnswer::Refused(outcome) => {
+                    return crate::api::reported(
+                        operation,
+                        outcome,
+                        None,
+                        Some(
+                            "No new issuer confirmation. Check the generation and original exchange client ID.",
+                        ),
+                    );
+                }
+                _ => return Err(Error::malformed("replacement evidence")),
+            }
+            let GateAnswer::Recovery(summary, _) = custodian
+                .gate(GateCall::Recovery {
+                    handle: input.handle,
+                    generation: record.policy.generation,
+                    creator,
+                })
+                .await?
+            else {
+                return Err(Error::malformed("replacement summary"));
+            };
+            crate::api::completed(
+                operation,
+                rtk_api::dto::ReplacementResult {
+                    evidence: if confirmed {
+                        "issuer-confirmed revocation"
+                    } else {
+                        "claimed revoked; this report retires nothing"
+                    }
+                    .into(),
+                    live_values: summary.live,
+                },
+            )
+        }
         Request::SecretRevoke(input) => {
             context.require_secret_owner().await?;
             match revoke(input.handle, context).await {
@@ -1062,7 +1124,7 @@ async fn plan_record(
                 })
                 .await?
             {
-                GateAnswer::Recovery(disclosure) => disclosure,
+                GateAnswer::Recovery(disclosure, _) => disclosure,
                 GateAnswer::Refused(outcome) => {
                     return Err(Error::refused(outcome, "replacement recovery disclosure"));
                 }
@@ -1929,7 +1991,14 @@ async fn explain(
                 };
                 return crate::api::completed(
                     operation,
-                    noted_view(&context, &endpoint, &shown, record.public.as_deref()).await?,
+                    noted_view(
+                        &context,
+                        &endpoint,
+                        &shown,
+                        record.public.as_deref(),
+                        Some(record.gift()?),
+                    )
+                    .await?,
                 );
             }
             // One another device of this person's sent here waits for its first use the same way.
@@ -1943,6 +2012,7 @@ async fn explain(
                         &context,
                         &endpoint,
                         &payload.handle.clone().without_budget_evidence(),
+                        None,
                         None,
                     )
                     .await?,
@@ -2042,19 +2112,21 @@ async fn held_view(
     generation: Generation,
 ) -> Result<rtk_api::dto::SecretView> {
     let mut public = None;
+    let mut published = None;
     if let Ok(record) = crate::secret_state::load(&context.state_dir, handle.id())
         && record.creator.principal == endpoint.principal()
     {
         if record.policy.generation == generation {
             public = record.public;
         } else if record.policy.generation > generation
-            && let Some(payload) = record.payload
+            && let Some(payload) = &record.payload
         {
-            handle = payload.handle.without_budget_evidence();
+            published = Some(record.gift()?);
+            handle = payload.handle.clone().without_budget_evidence();
             public = record.public;
         }
     }
-    noted_view(context, endpoint, &handle, public.as_deref()).await
+    noted_view(context, endpoint, &handle, public.as_deref(), published).await
 }
 
 /// A handle as the API shows it: never a value, and for a generated key its public part.
@@ -2071,16 +2143,41 @@ fn view(
     })
 }
 
+pub(super) async fn recovery_labels(
+    context: &DispatchContext,
+    gift: rtk_sdk::SecretGift,
+) -> Result<Vec<String>> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
+    match peer(context)?
+        .gate(GateCall::Recovery {
+            handle: gift.handle,
+            generation: gift.generation,
+            creator: gift.creator,
+        })
+        .await?
+    {
+        GateAnswer::Recovery(_, labels) => Ok(labels),
+        GateAnswer::Refused(_) => Ok(vec![
+            "Recovery evidence unavailable at this custodian".into(),
+        ]),
+        _ => Err(Error::malformed("replacement summary")),
+    }
+}
+
 /// [`view`], with what is known here of its end among the handle's labels.
 async fn noted_view(
     context: &DispatchContext,
     endpoint: &crate::endpoint::EndpointRuntime,
     handle: &rtk_types::SecretHandle,
     public: Option<&[u8]>,
+    published: Option<rtk_sdk::SecretGift>,
 ) -> Result<rtk_api::dto::SecretView> {
     let mut labels = handle.labels().to_vec();
     if let Some(note) = crate::secret_ends::note(context, endpoint, handle.id()).await? {
         labels.insert(0, note.text);
+    }
+    if let Some(gift) = published.filter(|g| g.generation.0 > 1) {
+        labels.extend(recovery_labels(context, gift).await?);
     }
     // A published handle can precede its first delivery to a custodian.
     if !labels.iter().any(|l| l == rtk_types::SECRET_END_NOTICE) {

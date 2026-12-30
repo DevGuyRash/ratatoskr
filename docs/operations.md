@@ -593,6 +593,10 @@ Give `secret put` the same handle in `rotates`. Generating or exchanging a new i
 
 To keep the same partitioned limit across rotations, set `policy.budget` to `{"mode":"carry"}`. Keep the same recipients and custodian keys. Each custodian deducts prior uses and transfers from its original slice, including spending while approval was pending. An explicit new allocation starts fresh. Sequenced counts cannot carry across policy digests.
 
+### Revoking a replaced key
+
+On the creating device, run `rtk secret retire --args '{"handle":"HANDLE","generation":1}'` to record a report about a frozen generation. It stays in the sum as “claimed revoked”. For an exchange with a [settlement endpoint](#when-an-exchange-ends-without-an-answer), add `"client_id":"PUBLIC_CLIENT_ID"` to ask that issuer to revoke the old credential. This closes both keys of an exchanged pair. Only an authenticated answer for the original issuance or an enforced issuer expiry removes a term. A failed request can be retried. Check the count in the result and the remaining terms with `rtk explain secret HANDLE`. The new generation stays in use.
+
 ## Ending a shared credential
 
 Use `rtk explain secret HANDLE` to check what this device knows, even if you gave away every use. A missing ledger leaves other devices’ activity unknown. Neither `rtk secret revoke HANDLE` nor burning the message undoes disclosure. If an agent could use it in containment, a destination echoed it, scrubbing matched it, it was readable, or you are unsure, rotate the credential at its source.

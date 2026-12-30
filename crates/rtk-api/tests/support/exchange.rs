@@ -204,6 +204,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::SecretRestore(args) => unary::<ops::SecretRestore>(client, args),
         Request::SecretReserve(args) => unary::<ops::SecretReserve>(client, args),
         Request::SecretPolicy(args) => unary::<ops::SecretPolicy>(client, args),
+        Request::SecretRetire(args) => unary::<ops::SecretRetire>(client, args),
         Request::SecretRevoke(args) => unary::<ops::SecretRevoke>(client, args),
         Request::SecretReveal(args) => unary::<ops::SecretReveal>(client, args),
         Request::WebhookRegister(args) => unary::<ops::WebhookRegister>(client, args),

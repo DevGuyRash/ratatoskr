@@ -200,6 +200,9 @@ pub(crate) struct AttemptBinding {
     /// Where the issuer of an `exchange` closes this key ([`crate::settle`]), if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_url: Option<String>,
+    /// Only successfully sealed versions, in issuer request order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issued_versions: Vec<rtk_secrets::VersionId>,
     /// Bind closure to the original OAuth client without retaining the identifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settlement_client: Option<[u8; 32]>,

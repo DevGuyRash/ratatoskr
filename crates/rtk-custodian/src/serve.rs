@@ -416,6 +416,15 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
             .retire(handle, generation)
             .await
             .map_or_else(refused, |()| GateAnswer::Done),
+        GateCall::RetireReplaced {
+            handle,
+            generation,
+            creator,
+            client_id,
+        } => custodian
+            .retire_replaced(creator, handle, generation, client_id.as_deref())
+            .await
+            .map_or_else(refused, |()| GateAnswer::Done),
         GateCall::Recovery {
             handle,
             generation,
@@ -423,16 +432,26 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
         } => custodian
             .read(|state, _| {
                 let registry = &state.registry;
-                if !registry
+                let version = registry
                     .version(crate::ingest::version_id(handle, generation))
-                    .is_some_and(|v| v.slot == handle && v.principal == creator)
-                {
-                    return Err(rtk_types::Outcome::NotFound.into());
-                }
-                Ok(registry.recovery(handle, custodian.now()).disclosure())
+                    .filter(|v| v.slot == handle && v.principal == creator)
+                    .ok_or_else(|| Error::from(rtk_types::Outcome::NotFound))?;
+                let ledger = registry
+                    .ledgers()
+                    .get(&version.lineage)
+                    .ok_or_else(|| Error::failed("missing lineage"))?;
+                let recovery = registry.recovery(handle, custodian.now());
+                let labels = rtk_secrets::labels::recovery_labels(
+                    &handle.to_string(),
+                    generation.0,
+                    Some(version),
+                    ledger,
+                    &recovery,
+                );
+                Ok(GateAnswer::Recovery(recovery.disclosure(), labels))
             })
             .await
-            .map_or_else(refused, GateAnswer::Recovery),
+            .unwrap_or_else(refused),
         GateCall::Explain { handle } => custodian
             .explain_page(handle, None)
             .await

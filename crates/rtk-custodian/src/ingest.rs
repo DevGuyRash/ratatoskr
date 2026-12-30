@@ -391,6 +391,7 @@ impl Custodian {
                         stamp: rtk_secrets::budget::SpendStamp::Uncounted,
                         stage: crate::state::AttemptStage::Calling,
                         settlement_url: spec.settlement_url.clone(),
+                        issued_versions: Vec::new(),
                         settlement_client: spec
                             .settlement_url
                             .as_ref()
@@ -601,8 +602,16 @@ impl Custodian {
         // The answer holds envelopes and the handle, never the value: it is stored so a lost
         // answer can be returned again under the same key.
         let output = rtk_codec::to_vec(&answer)?;
+        let mut issued_versions = Vec::new();
+        if let IngestAnswer::Sealed { payload, twin, .. } = &answer {
+            for sealed in std::iter::once(payload).chain(twin.iter()) {
+                let p = PolicyBundle::decode(&sealed.policy)?.policy;
+                issued_versions.push(version_id(p.handle, p.generation));
+            }
+        }
         self.transact(|txn, _| {
             if let Some(b) = txn.attempt_mut(&spec.ext_key.0) {
+                b.issued_versions.clone_from(&issued_versions);
                 b.stage = crate::state::AttemptStage::Done {
                     output: output.clone(),
                     echo_detected: false,

@@ -493,6 +493,7 @@ async fn explain(
                 result.detail = Some(serde_json::json!({
                     "handle": id, "generation": gift.generation,
                     "expires": gift.expires,
+                    "recovery": super::secret::recovery_labels(context, gift).await?,
                     "end": crate::secret_ends::note(context, &runtime, *id).await?.map(|note| note.text),
                     "advice": super::secret::END_ADVICE
                 }));

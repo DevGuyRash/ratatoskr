@@ -1128,6 +1128,10 @@
       "uses": 0
     }
   },
+  "secret.retire": {
+    "generation": 1,
+    "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
   "secret.reveal": {
     "handle": "secret:aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "recipient": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
