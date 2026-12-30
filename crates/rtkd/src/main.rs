@@ -708,6 +708,7 @@ enum Command {
     },
     ExtHost,
     /// Compact burned headers after every current member has signed the same checkpoint.
+    /// The server and any journal partners retain deleted headers without message text.
     #[cfg(any(unix, windows))]
     CompactTombstones {
         #[arg(long)]
