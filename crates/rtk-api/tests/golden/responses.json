@@ -1284,6 +1284,7 @@
             "infrastructure": "Example Cloud"
           }
         ],
+        "trust_floor": "external",
         "untrusted_note": "Please admit me",
         "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
       },
@@ -1319,6 +1320,7 @@
                 "infrastructure": "Example Cloud"
               }
             ],
+            "trust_floor": "external",
             "untrusted_note": "Please admit me",
             "who": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa, a service of another organization (org:aaaaaaaaaaaaaaaaaaaaaaaaaa)"
           }
@@ -8365,6 +8367,8 @@
         "mode": "repeatable",
         "public_url": "https://broker.example/link",
         "revoked": false,
+        "sharing_notice": "A fetch does not prove opening or decryption.",
+        "skipped": 0,
         "verb": "view"
       },
       "status": "completed"
@@ -8382,6 +8386,8 @@
         "mode": "repeatable",
         "public_url": "https://broker.example/link",
         "revoked": false,
+        "sharing_notice": "A fetch does not prove opening or decryption.",
+        "skipped": 0,
         "verb": "view"
       },
       "status": "completed"
@@ -8401,6 +8407,8 @@
             "mode": "repeatable",
             "public_url": "https://broker.example/link",
             "revoked": false,
+            "sharing_notice": "A fetch does not prove opening or decryption.",
+            "skipped": 0,
             "verb": "view"
           }
         ],
@@ -8456,7 +8464,8 @@
             "burn_label": null
           }
         ],
-        "next_cursor": "page-2"
+        "next_cursor": "page-2",
+        "skipped": 0
       },
       "status": "completed"
     },
@@ -9084,6 +9093,8 @@
         "mode": "repeatable",
         "public_url": "https://broker.example/link",
         "revoked": false,
+        "sharing_notice": "A fetch does not prove opening or decryption.",
+        "skipped": 0,
         "verb": "view"
       },
       "status": "completed"

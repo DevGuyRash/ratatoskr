@@ -120,7 +120,7 @@ impl SigningKey {
     pub fn generate(rng: &mut dyn Rng, class: KeyClass) -> Self {
         let mut rng = rng;
         SigningKey {
-            inner: ed25519_dalek::SigningKey::generate(&mut rng),
+            inner: SigningMaterial::Local(ed25519_dalek::SigningKey::generate(&mut rng)),
             class,
         }
     }
