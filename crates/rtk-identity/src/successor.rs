@@ -90,24 +90,54 @@ impl SignedSuccessorAttestation {
         max_staleness: DurationMs,
         verifier: Option<&dyn crate::WebAuthnVerifier>,
     ) -> Result<VerifiedSuccessorAttestation, IdentityError> {
+        self.verify_credentials(
+            from.credential(),
+            to.credential(),
+            from_bindings,
+            to_bindings,
+            now,
+            head,
+            max_staleness,
+            verifier,
+        )?;
+        Ok(VerifiedSuccessorAttestation {
+            statement: self.statement.clone(),
+            verified_at: now,
+        })
+    }
+
+    /// Verify against the current credentials, handle attributes and controller sets
+    /// authenticated by the caller at both home logs (§13.9). No authority is returned.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_credentials(
+        &self,
+        from: &rtk_proto::PrincipalCredential,
+        to: &rtk_proto::PrincipalCredential,
+        from_bindings: &[ExternalRoleBinding],
+        to_bindings: &[ExternalRoleBinding],
+        now: Timestamp,
+        head: Timestamp,
+        max_staleness: DurationMs,
+        verifier: Option<&dyn crate::WebAuthnVerifier>,
+    ) -> Result<(), IdentityError> {
         let statement = &self.statement;
         let old = normalize_handle(&statement.from_handle)?;
         let new = normalize_handle(&statement.to_handle)?;
-        if statement.from_principal != from.id()
-            || statement.from_org != from.org()
-            || statement.to_principal != to.id()
-            || statement.to_org != to.org()
-            || from.id() == to.id()
-            || from.org() == to.org()
+        if statement.from_principal != from.principal_id
+            || statement.from_org != from.org
+            || statement.to_principal != to.principal_id
+            || statement.to_org != to.org
+            || from.principal_id == to.principal_id
+            || from.org == to.org
             || old.org == new.org
-            || from.credential().handle.as_deref() != Some(statement.from_handle.as_str())
-            || to.credential().handle.as_deref() != Some(statement.to_handle.as_str())
+            || from.handle.as_deref() != Some(statement.from_handle.as_str())
+            || to.handle.as_deref() != Some(statement.to_handle.as_str())
             || old.as_str() != statement.from_handle
             || new.as_str() != statement.to_handle
             || now < statement.issued_at
             || now >= statement.expiry
-            || now >= from.credential().expiry
-            || now >= to.credential().expiry
+            || now >= from.expiry
+            || now >= to.expiry
             || statement.forward_until.is_some_and(|until| {
                 until <= statement.issued_at
                     || until > statement.expiry
@@ -121,7 +151,6 @@ impl SignedSuccessorAttestation {
             (to, to_bindings, &self.to_signatures, SUCCESSOR_TO),
         ] {
             let set = principal
-                .credential()
                 .controller_set
                 .as_ref()
                 .ok_or(IdentityError::PolicyDenied)?;
@@ -129,7 +158,7 @@ impl SignedSuccessorAttestation {
             // either controller set, carry authority, or satisfy an admission policy.
             if crate::controller::count_controller_proof(
                 set,
-                principal.id(),
+                principal.principal_id,
                 class,
                 statement,
                 signatures,
@@ -144,9 +173,6 @@ impl SignedSuccessorAttestation {
                 return Err(IdentityError::PolicyDenied);
             }
         }
-        Ok(VerifiedSuccessorAttestation {
-            statement: statement.clone(),
-            verified_at: now,
-        })
+        Ok(())
     }
 }

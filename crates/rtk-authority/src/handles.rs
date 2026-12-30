@@ -408,7 +408,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             return Err(denied());
         }
         binding.forward_until = Some(request.target.until);
-        record.forward = Some(request.target);
+        record.forward = Some(request.target.clone());
         let principal: PrincipalRecord = self
             .db
             .read(key("principal", &request.principal)?)
@@ -422,6 +422,15 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                 b.forward_until = binding.forward_until;
             }
         }
+        entry.attributes.retain(|attribute| {
+            !matches!(attribute,
+            KtAttribute::HandleForward {from, ..} if from == &request.old_handle)
+        });
+        entry.attributes.push(KtAttribute::HandleForward {
+            from: request.old_handle.clone(),
+            principal: request.target.principal,
+            org: request.target.org,
+        });
         tx.changes.push(self.db.change(hk, &record).await?);
         self.stage_kt(
             &mut tx,

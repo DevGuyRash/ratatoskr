@@ -47,6 +47,9 @@ pub(super) async fn dispatch(
                 },
             )
         }
+        (OperationId::HandleSuccessor, Request::HandleSuccessor(input)) => {
+            successor(operation, &runtime, input).await
+        }
         (OperationId::HandleReserve, Request::HandleReserve(input)) => {
             crate::identity::org_authority(&runtime)
                 .await
@@ -236,4 +239,142 @@ pub(super) async fn resolve(
         }
         Err(error) => Err(domain(error)),
     }
+}
+
+/// Two separately addressed principals sign a portable statement (§25 F4).
+async fn successor(
+    operation: OperationId,
+    runtime: &EndpointRuntime,
+    mut input: rtk_api::dto::SuccessorRequest,
+) -> Result<Value> {
+    use rtk_api::dto::{Rce, SuccessorAction, SuccessorView};
+    use rtk_identity::{SignedSuccessorAttestation, SuccessorAttestation};
+    let endpoint = runtime.endpoint();
+    let now = endpoint.now();
+    input.from = rtk_identity::normalize_handle(&input.from)
+        .map_err(domain)?
+        .as_str();
+    input.to = rtk_identity::normalize_handle(&input.to)
+        .map_err(domain)?
+        .as_str();
+    let kt = runtime.kt_reader().await?;
+    let state = runtime.state_directory();
+    let from = endpoint
+        .successor_identity(
+            &kt,
+            state,
+            &input.from,
+            input.from_principal,
+            input.action == SuccessorAction::Verify,
+        )
+        .await
+        .map_err(domain)?;
+    let to = endpoint
+        .successor_identity(&kt, state, &input.to, input.to_principal, false)
+        .await
+        .map_err(domain)?;
+    let proof = input
+        .proof
+        .take()
+        .map(|proof| proof.decode())
+        .transpose()
+        .map_err(domain)?;
+    let statement = SuccessorAttestation {
+        from_principal: input.from_principal,
+        from_org: from.org,
+        from_handle: input.from.clone(),
+        to_principal: input.to_principal,
+        to_org: to.org,
+        to_handle: input.to.clone(),
+        issued_at: proof
+            .as_ref()
+            .map_or(now, |proof| proof.statement.issued_at),
+        expiry: input.expiry,
+        forward_until: input.forward_until,
+    };
+    if proof
+        .as_ref()
+        .is_some_and(|proof| proof.statement != statement)
+        || from.org == to.org
+        || input.from_principal == input.to_principal
+        || statement.issued_at > now
+        || input.expiry <= now
+        || input.forward_until.is_some_and(|until| {
+            (input.action != SuccessorAction::Verify && until <= now)
+                || until > input.expiry
+                || until
+                    > statement
+                        .issued_at
+                        .saturating_add(rtk_types::DurationMs::from_days(90))
+        })
+    {
+        return Err(Error::denied("successor statement or lifetime"));
+    }
+    let mut signed = proof.unwrap_or(SignedSuccessorAttestation {
+        statement,
+        from_signatures: Vec::new(),
+        to_signatures: Vec::new(),
+    });
+    if input.action == SuccessorAction::Sign {
+        let set = endpoint.controller_set().await.map_err(domain)?;
+        let key = runtime
+            .controller_for(&set)?
+            .ok_or_else(|| Error::denied("controller required"))?;
+        if runtime.principal() == input.from_principal && from.controller_set.as_ref() == Some(&set)
+        {
+            signed.from_signatures =
+                SignedSuccessorAttestation::sign_ed25519(signed.statement.clone(), &[&key], &[])
+                    .map_err(domain)?
+                    .from_signatures;
+        } else if runtime.principal() == input.to_principal
+            && to.controller_set.as_ref() == Some(&set)
+        {
+            signed.to_signatures =
+                SignedSuccessorAttestation::sign_ed25519(signed.statement.clone(), &[], &[&key])
+                    .map_err(domain)?
+                    .to_signatures;
+        } else {
+            return Err(Error::denied("only a named controller may sign"));
+        }
+    }
+    let verified = !signed.from_signatures.is_empty() && !signed.to_signatures.is_empty();
+    if verified || input.action != SuccessorAction::Sign {
+        signed
+            .verify_credentials(
+                &from,
+                &to,
+                &[],
+                &[],
+                now,
+                now,
+                rtk_types::defaults::KT_MAX_STALENESS,
+                None,
+            )
+            .map_err(domain)?;
+    }
+    if input.action == SuccessorAction::Publish {
+        let controllers = from
+            .controller_set
+            .as_ref()
+            .ok_or_else(|| Error::denied("controller required"))?;
+        crate::identity::publish_successor(runtime, &signed.statement, controllers).await?;
+    }
+    let status = if verified {
+        "Verified successor statement"
+    } else {
+        "Awaiting the other controller"
+    };
+    let statement = format!(
+        "{status}: {} ({}) to {} ({}). No authority or membership transfers.",
+        input.from, input.from_principal, input.to, input.to_principal
+    );
+    input.proof = Some(Rce::new(&signed).map_err(domain)?);
+    crate::api::completed(
+        operation,
+        SuccessorView {
+            request: input,
+            verified,
+            statement,
+        },
+    )
 }

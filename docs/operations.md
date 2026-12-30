@@ -176,6 +176,12 @@ To authorize a forward, the member runs `rtk handle approve --args '{"principal"
 
 Read `handle_changes` in `rtk space get SPACE` or `rtk space list` for changes of a current member’s name since this device joined. Each event shows the principal, both full names, time and who initiated it. “Renamed by” names the organization. These events arrive when the endpoint learns the change from the witnessed home log. They require no list of shared spaces at the issuing server.
 
+### Linking names across organizations
+
+Each organization issues its own principal and handle. On a member device that trusts both home logs, run `rtk handle successor --args @request.json`. Set `action` to `sign`, give the old and new names in `from` and `to`, their IDs in `from_principal` and `to_principal`, and an absolute `expiry` in Unix milliseconds. Omit `forward_until` to share only a statement. To allow a forward, set it to a time no later than expiry or 90 days from the first signature.
+
+Pass the returned `request` privately to the other controller. Check the two names, IDs and times before signing the same request on the other device. A reader can set `action` to `verify` on the returned request and check the statement with the same command. This grants no rights and transfers no memberships. To publish a live forward, the old domain operator sets `action` to `publish` on the two-signature request. This retires the old name permanently. Information published in log history can outlast the forwarding deadline.
+
 ### A second computer for the same person
 
 A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.

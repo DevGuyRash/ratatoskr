@@ -1342,6 +1342,7 @@ struct Named {
     principal: rtk_types::PrincipalId,
     handle: String,
     organization_initiated: bool,
+    successor: Option<(rtk_types::PrincipalId, String)>,
     at: rtk_types::Timestamp,
     /// The one it replaces, and until when that says where the principal went.
     instead_of: Option<(String, Option<rtk_types::Timestamp>)>,
@@ -1362,7 +1363,13 @@ impl Named {
                 binding.forward_until = *forward;
             }
         }
-        if !present {
+        if let Some((principal, org)) = &self.successor {
+            if present && !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::HandleForward {from, ..} if from == &self.handle)) {
+                entry.attributes.push(rtk_kt::KtAttribute::HandleForward {
+                    from: self.handle.clone(), principal: *principal, org: org.clone(),
+                });
+            }
+        } else if !present {
             if let Some((from, _)) = &self.instead_of {
                 entry.attributes.push(rtk_kt::KtAttribute::HandleRename {
                     from: from.clone(),
@@ -1464,11 +1471,73 @@ pub(crate) async fn give_handle(
         principal,
         at: endpoint.now(),
         organization_initiated,
+        successor: None,
         handle: handle.clone(),
         instead_of: from,
     };
     publish_principal(endpoint, &client, &authority, principal, Some(&named)).await?;
     Ok(handle)
+}
+
+/// Publish only the forward authorized by both controllers. No key, device or
+/// membership is copied from either principal.
+pub(crate) async fn publish_successor(
+    runtime: &EndpointRuntime,
+    statement: &rtk_identity::SuccessorAttestation,
+    controllers: &rtk_proto::ControllerSet,
+) -> Result<()> {
+    let endpoint = runtime.endpoint();
+    let authority = org_authority(runtime).await?;
+    let principal = statement.from_principal;
+    if endpoint
+        .identity()
+        .await
+        .map_err(domain)?
+        .credential
+        .statement
+        .org
+        != statement.from_org
+        || statement
+            .forward_until
+            .is_none_or(|until| until <= endpoint.now())
+    {
+        return Err(Error::denied(
+            "only the old issuer can publish a live forward",
+        ));
+    }
+    let client = runtime.sequencer().await?;
+    let access = authority_access(endpoint, &authority, principal).await?;
+    endpoint
+        .authority_sync(&client, access)
+        .await
+        .map_err(domain)?;
+    if endpoint
+        .handle_controllers(principal)
+        .await
+        .map_err(domain)?
+        != *controllers
+    {
+        return Err(Error::denied("controller set changed"));
+    }
+    endpoint
+        .retire_for_successor(statement)
+        .await
+        .map_err(domain)?;
+    let named = Named {
+        principal,
+        handle: statement.from_handle.clone(),
+        instead_of: Some((statement.from_handle.clone(), statement.forward_until)),
+        organization_initiated: false,
+        at: endpoint.now(),
+        successor: Some((
+            statement.to_principal,
+            rtk_identity::normalize_handle(&statement.to_handle)
+                .map_err(domain)?
+                .org,
+        )),
+    };
+    publish_principal(endpoint, &client, &authority, principal, Some(&named)).await?;
+    Ok(())
 }
 
 /// As the org identity authority of `principal`, another principal than this daemon's own,

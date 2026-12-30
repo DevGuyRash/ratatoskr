@@ -849,6 +849,7 @@ catalogue! {
     SubscriptionRequest: "subscription.request", 4, crate::dto::SubscriptionRequest => SendResult, Send, false, "Offer a thread subscription to a principal; expands delivery audience and grants no authority.";
     ReputationInspect: "reputation.inspect", 4, PageRequest => Page<ReputationInput>, Read, false, "Read the observations that reached this device. Each names the observer, evidence, age and whether the subject answered. Coverage depends on existing direct spaces.";
     ReputationRespond: "reputation.respond", 4, ReputationResponseRequest => SendResult, Send, false, "Attach the subject's response to a local reputation input; no global score exists.";
+    HandleSuccessor: "handle.successor", 1, SuccessorRequest => SuccessorView, Identity, false, "Sign or verify a cross-organization statement, or publish its authorized forward. No roles or memberships transfer.";
     HandleReserve: "handle.reserve", 1, HandleRequest => HandleRequest, Identity, false, "Reserve an unissued name and its confusable spellings in this organization without publishing it.";
     HandleIssue: "handle.issue", 3, HandleIssueRequest => HandleResult, Identity, false, "Ask the org authority to issue a handle under controller policy and non-reuse rules.";
     HandleApprove: "handle.approve", 1, HandleRenameRequest => HandleRenameRequest, Identity, false, "Sign an exact rename and optional forwarding deadline for the organization operator.";

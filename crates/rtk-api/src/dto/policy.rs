@@ -215,3 +215,36 @@ pub struct ExtensionRuntimeEvidence {
     pub runtime: String,
     pub evidence: String,
 }
+
+/// §25 F4. Sign at either endpoint, verify the two signatures, or publish at the old issuer.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SuccessorAction {
+    Sign,
+    Verify,
+    Publish,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SuccessorRequest {
+    pub action: SuccessorAction,
+    pub from: String,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub from_principal: PrincipalId,
+    pub to: String,
+    #[schemars(with = "Via<PrincipalId>")]
+    pub to_principal: PrincipalId,
+    #[schemars(with = "Via<Timestamp>")]
+    pub expiry: Timestamp,
+    #[schemars(with = "Option<Via<Timestamp>>")]
+    pub forward_until: Option<Timestamp>,
+    pub proof: Option<super::Rce<rtk_identity::SignedSuccessorAttestation>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SuccessorView {
+    pub request: SuccessorRequest,
+    pub verified: bool,
+    pub statement: String,
+}

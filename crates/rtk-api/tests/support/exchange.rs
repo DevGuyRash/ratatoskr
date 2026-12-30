@@ -78,6 +78,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::SubscriptionRequest(args) => unary::<ops::SubscriptionRequest>(client, args),
         Request::ReputationInspect(args) => unary::<ops::ReputationInspect>(client, args),
         Request::ReputationRespond(args) => unary::<ops::ReputationRespond>(client, args),
+        Request::HandleSuccessor(args) => unary::<ops::HandleSuccessor>(client, args),
         Request::HandleReserve(args) => unary::<ops::HandleReserve>(client, args),
         Request::HandleIssue(args) => unary::<ops::HandleIssue>(client, args),
         Request::HandleApprove(args) => unary::<ops::HandleApprove>(client, args),

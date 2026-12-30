@@ -22,6 +22,7 @@ struct Given {
     /// The principal's handle until then, which nobody gets again.
     instead_of: Option<String>,
     forward_until: Option<rtk_types::Timestamp>,
+    successor: Option<PrincipalId>,
 }
 
 impl Endpoint {
@@ -51,12 +52,27 @@ impl Endpoint {
         raw: String,
         from: Option<(String, Option<rtk_types::Timestamp>)>,
     ) -> Result<String> {
-        self.record_handle(Some(principal), raw, from).await
+        self.record_handle(Some(principal), raw, from, None).await
     }
 
     /// Keep an unused spelling and its skeleton out of circulation. No KT publication.
     pub async fn reserve_handle(&self, raw: String) -> Result<String> {
-        self.record_handle(None, raw, None).await
+        self.record_handle(None, raw, None, None).await
+    }
+
+    /// The old issuer permanently retires a name when publishing the authorized forward.
+    pub async fn retire_for_successor(
+        &self,
+        statement: &rtk_identity::SuccessorAttestation,
+    ) -> Result<()> {
+        self.record_handle(
+            Some(statement.from_principal),
+            statement.from_handle.clone(),
+            Some((statement.from_handle.clone(), statement.forward_until)),
+            Some(statement.to_principal),
+        )
+        .await
+        .map(drop)
     }
 
     async fn record_handle(
@@ -64,6 +80,7 @@ impl Endpoint {
         principal: Option<PrincipalId>,
         raw: String,
         from: Option<(String, Option<rtk_types::Timestamp>)>,
+        successor: Option<PrincipalId>,
     ) -> Result<String> {
         self.run(move |ctx| {
             let org = ctx.identity()?.credential.statement.org;
@@ -82,6 +99,7 @@ impl Endpoint {
                 principal,
                 handle: normalized(&raw)?,
                 instead_of: from.as_ref().map(|(old, _)| normalized(old)).transpose()?,
+                successor,
                 forward_until: from.and_then(|(_, until)| until),
             };
             if given.contains(&change) {
@@ -116,6 +134,14 @@ fn apply(namespace: &mut HandleNamespace<'_>, change: &Given) -> Result<()> {
     match &change.instead_of {
         None => {
             namespace.issue(&change.handle, principal)?;
+        }
+        Some(old) if change.successor.is_some() => {
+            if namespace.resolve(old, rtk_types::Timestamp::UNIX_EPOCH)
+                != rtk_identity::HandleResolution::Principal(principal)
+            {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            namespace.retire(old)?;
         }
         Some(old) => {
             namespace.rename(
@@ -206,4 +232,55 @@ pub(crate) fn changes(
     }
     events.sort_by_key(|change| change.at);
     Ok(events)
+}
+
+impl Endpoint {
+    /// The home log, selected by the normalized domain, must name both the
+    /// principal and its current controller set. Use the principal lookup since
+    /// a handle lookup may predate a controller rotation.
+    pub async fn successor_identity(
+        &self,
+        source: &crate::KtSource,
+        state: &std::path::Path,
+        name: &str,
+        principal: PrincipalId,
+        allow_retired: bool,
+    ) -> Result<rtk_proto::PrincipalCredential> {
+        let handle = normalize_handle(name)?;
+        let (org, source) = match self.partner_of_domain(handle.org.clone()).await? {
+            Some(pair) => pair,
+            None => (
+                self.identity().await?.credential.statement.org,
+                source.clone(),
+            ),
+        };
+        let root = self.org_root(org).await?;
+        if root.namespace() != Some(handle.org.as_str()) || root.is_compromised() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        let fetcher = crate::public_fetch::PublicFetcher::new(
+            source.network,
+            state.to_owned(),
+            self.inner.clock.clone(),
+        )?;
+        let request = crate::kt_lookup_request(principal)?;
+        let proof = crate::transparency::public_lookup(&fetcher, &source.broker, request)
+            .await?
+            .ok_or(SdkError::Outcome(Outcome::TargetUnavailable))?;
+        self.run(move |ctx| {
+            let log = crate::partner::log_of(ctx.tx, &ctx.inner.trust, org)?;
+            let entry = log.principal_entry(ctx, principal, &proof)?;
+            let [credential] = entry.credentials.as_slice() else { return Err(Outcome::PolicyDenied.into()) };
+            if credential.org != org || credential.expiry <= ctx.now || entry.devices.is_empty()
+                || !entry.attributes.iter().any(|a| matches!(a, rtk_kt::KtAttribute::Handle(b)
+                    if b.handle == handle.as_str() && b.principal == principal && (allow_retired || b.status == rtk_kt::HandleStatus::Active))) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            Ok(rtk_proto::PrincipalCredential {
+                handle: Some(handle.as_str()),
+                controller_set: entry.controller_set.clone(),
+                ..credential.clone()
+            })
+        }).await
+    }
 }

@@ -267,8 +267,23 @@ impl OrgLog {
                 && let Some(org) = crate::trust::root(ctx, credential.org)?.namespace()
                 && rtk_identity::normalize_handle(name)?.org == org
             {
+                let (principal, org) = entry
+                    .attributes
+                    .iter()
+                    .find_map(|attribute| match attribute {
+                        rtk_kt::KtAttribute::HandleForward {
+                            from,
+                            principal,
+                            org,
+                        } if from == name => Some((*principal, org.as_str())),
+                        _ => None,
+                    })
+                    .unwrap_or((entry.principal, org));
+                if rtk_identity::normalize_handle(&format!("target@{org}"))?.org != org {
+                    return Err(Outcome::SignatureInvalid.into());
+                }
                 return Err(crate::SdkError::HandleForward {
-                    principal: entry.principal,
+                    principal,
                     org: org.to_owned(),
                     until,
                 });
