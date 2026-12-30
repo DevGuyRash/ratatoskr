@@ -69,7 +69,7 @@ crates/rtk-sdk/src/departure.rs 3
 crates/rtk-sdk/src/derivation.rs 13
 crates/rtk-sdk/src/device_history.rs 5
 crates/rtk-sdk/src/device_rotation.rs 2
-crates/rtk-sdk/src/dispatch.rs 3
+crates/rtk-sdk/src/dispatch.rs 4
 crates/rtk-sdk/src/effect.rs 3
 crates/rtk-sdk/src/egress.rs 1
 crates/rtk-sdk/src/endpoint.rs 3
