@@ -1927,10 +1927,16 @@ async fn personal_posture_distinguishes_notify_permission_from_a_peer_registrati
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn personal_posture_rechecks_an_existing_peer_without_any_growth() {
     let _serial = SERIAL.lock().await;
+    for (seed, enforcement) in [(10988, false), (10990, true)] {
+        existing_peer(seed, enforcement).await;
+    }
+}
+
+async fn existing_peer(seed: u64, enforcement: bool) {
     let pki = common::system_pki();
     let broker = pki.sqlite_broker();
-    let owner = Member::enroll(&pki, 10988, PrincipalKind::Human).await;
-    let peer = Member::enroll(&pki, 10989, PrincipalKind::Human).await;
+    let owner = Member::enroll(&pki, seed, PrincipalKind::Human).await;
+    let peer = Member::enroll(&pki, seed + 1, PrincipalKind::Human).await;
     introduce(&owner, &peer).await;
     let space = owner
         .endpoint
@@ -1952,10 +1958,12 @@ async fn personal_posture_rechecks_an_existing_peer_without_any_growth() {
     let mut next = common::consent::manifest(&peer).await;
     next.base_version = Some(next.version);
     next.version += 1;
-    next.rules
-        .push(refuse_posture(rtk_proto::ConsentSubject::Principal(
-            owner.principal,
-        )));
+    let condition = if enforcement {
+        rtk_proto::ConsentSubject::PeerBelow(rtk_types::EnforcementClass::X1)
+    } else {
+        rtk_proto::ConsentSubject::Principal(owner.principal)
+    };
+    next.rules.push(refuse_posture(condition));
     peer.endpoint.narrow_consent(next).await.unwrap();
     assert_eq!(
         peer.endpoint

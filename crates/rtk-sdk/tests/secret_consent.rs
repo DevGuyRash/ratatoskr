@@ -652,7 +652,23 @@ async fn each_secret_use_and_the_operator_containment_list_must_allow_the_offer(
         rtk_proto::ConsentAction::Secrets,
         rtk_proto::ConsentDecision::Deny,
     ));
+    next.rules.push(common::consent::rule(
+        rtk_proto::ConsentSubject::Secret {
+            principal: Some(creator.principal),
+            sealed: Some(true),
+            relay: Some(true),
+            class: None,
+            name: Some("deploy".to_owned()),
+        },
+        rtk_proto::ConsentAction::Secrets,
+        rtk_proto::ConsentDecision::Deny,
+    ));
     agent.endpoint.narrow_consent(next).await.unwrap();
+    let mut relay = secret(&creator, 24, 1, MraClass::Mra1);
+    relay.transfer = Some(rtk_types::RequestId::from_bytes([24; 16]));
+    let refused = ask(&a, space, &agent, relay, WAIT).await.unwrap();
+    assert_eq!(refused.refusal, Some(Outcome::DeclinedByRecipientPolicy));
+    assert!(refused.acceptance.is_none());
     let bound = secret(&creator, 22, 1, MraClass::Mra1);
     assert!(
         ask(&a, space, &agent, bound, WAIT)
