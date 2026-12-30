@@ -374,9 +374,17 @@ pub fn postgres() -> Result<Option<PostgresEvidence>, String> {
         guard.data = None;
     }
     stopped?;
-    serde_json::from_slice(&output?.stdout)
-        .map(Some)
-        .map_err(|e| format!("PostgreSQL evidence: {e}"))
+    let observed: PostgresEvidence =
+        serde_json::from_slice(&output?.stdout).map_err(|e| format!("PostgreSQL evidence: {e}"))?;
+    if let Ok(expected) = std::env::var("RTK_EVIDENCE_PG_MAJOR")
+        && observed.version.split('.').next() != Some(expected.as_str())
+    {
+        return Err(format!(
+            "expected PostgreSQL {expected}, observed {}",
+            observed.version
+        ));
+    }
+    Ok(Some(observed))
 }
 
 struct PostgresGuard {

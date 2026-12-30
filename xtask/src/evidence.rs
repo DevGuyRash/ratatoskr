@@ -355,6 +355,10 @@ pub fn run_tests_observed(
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
+    let envelope = match std::env::var("RTK_EVIDENCE_PG_MAJOR") {
+        Ok(major) => format!("{envelope};postgres={major}"),
+        Err(_) => envelope.to_owned(),
+    };
     let mut command = crate::workspace::cargo();
     command
         .args(args)
