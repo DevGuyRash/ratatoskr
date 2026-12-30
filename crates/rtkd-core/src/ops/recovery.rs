@@ -1181,7 +1181,13 @@ async fn succession(
     let rule = policy
         .succession
         .as_ref()
-        .map(|p| p.rule())
+        .map(|p| {
+            format!(
+                "{} This build can transfer at most {} message and notice positions.",
+                p.rule(),
+                rtk_broker::succession::MAX_ITEMS
+            )
+        })
         .unwrap_or_default();
     let eligible = policy.succession.as_ref().is_some_and(|plan| {
         plan.group

@@ -31,6 +31,14 @@ fn refusal(error: BrokerError) -> Error {
             "The storage operator must restore the original signed audit.db with the complete audit history of this space."
         }
         _ => match error.outcome() {
+            Outcome::BrokerRecordRegressed => {
+                "The original server lost messages and closed this space. Restore the complete history before attempting an intact transfer."
+            }
+            Outcome::OutcomeUnknown {
+                reason: Some(rtk_types::UnknownReason::EvidenceGap),
+            } => {
+                "Resolve the outstanding evidence gaps on the original server before transferring this space. Do not repeat the outside actions."
+            }
             Outcome::CapabilityAbsent => {
                 "The operator must provide live E1 durability, one conversation or group plus any private notebooks, the original local or PostgreSQL journals, single coordination and at most 4096 positions. Remove bootstrap_kt for the new server. Object journals, federation, external witnesses and operator inclusion proofs cannot move with this command."
             }

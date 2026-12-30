@@ -923,7 +923,7 @@ where
         .map(|running| Opened::Service(Box::new(running)));
     }
     let recovery = crate::partner_return::Start::read(&primary, &evidence).await?;
-    recovery.require_finished(&config.state.dir)?;
+    recovery.require_finished(Some(&config.state.dir))?;
     let mut keys = BrokerKeys::load_or_create(&config.signing_directory(), KT_KEY_NAME)?;
     keys.recover_member_projection(&config.state.dir)?;
     let file = config.state.dir.join("audit.db");

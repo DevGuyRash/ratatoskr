@@ -742,6 +742,7 @@ async fn group_journey(env: Env) {
         plan["guidance"].as_str().unwrap().contains("2 of the 3"),
         "{plan}"
     );
+    assert!(plan["guidance"].as_str().unwrap().contains("4096"));
     // A departure after publication changes the MLS epoch, not the electorate.
     // Both voters must know the removal before they lose the old server.
     let still_inside = async |member: &Daemon| {
@@ -1363,6 +1364,35 @@ async fn a_saved_quorum_cannot_cut_off_later_work() {
     let ballot = approve(&a, &key, owner.device, space, file, &offer).await;
     let vote = env.path("earlier-vote.json");
     fs::write(&vote, serde_json::to_vec(&ballot).unwrap()).unwrap();
+
+    // Even a complete quorum and up-to-date journals do not retire the
+    // operator's local note of an unfinished return.
+    let pending = state.join("partner-recovery.rce");
+    fs::write(&pending, []).unwrap();
+    for args in [
+        inspect.as_slice(),
+        &[
+            "operator",
+            "succession",
+            "--config",
+            config,
+            "--vote",
+            vote.to_str().unwrap(),
+        ],
+    ] {
+        let (_, response) = a.cli(args, None).await;
+        assert_eq!(
+            response["reply"]["outcome"], "journal-unavailable",
+            "{response}"
+        );
+        assert!(
+            response["reply"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("finish the partner return")
+        );
+    }
+    fs::remove_file(pending).unwrap();
 
     let returning = state.join("returning.toml");
     fs::write(&returning, succession::returning_config(&state, address)).unwrap();

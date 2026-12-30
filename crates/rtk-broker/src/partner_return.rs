@@ -66,17 +66,18 @@ impl Start {
 
     /// Only ordinary startup can journal outstanding marks and retire the
     /// local recovery note. A successor must never sign the intermediate head.
-    pub(crate) fn require_finished(&self, directory: &std::path::Path) -> BrokerResult<()> {
+    pub(crate) fn require_finished(&self, directory: Option<&std::path::Path>) -> BrokerResult<()> {
         if self.pending().is_some()
-            || self.failure().is_some()
             || directory
-                .join(crate::mirror::PENDING)
-                .try_exists()
+                .map(|dir| dir.join(crate::mirror::PENDING).try_exists())
+                .transpose()
                 .map_err(|e| BrokerError::Config(e.to_string()))?
+                .unwrap_or(false)
         {
-            return Err(BrokerError::Config(
-                "Start the original server once to finish the partner return and record its evidence gaps. Stop it before attempting succession again.".into()
-            ));
+            return Err(crate::succession::HistoryGap::PartnerReturn.into());
+        }
+        if self.failure().is_some() {
+            return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
         }
         Ok(())
     }

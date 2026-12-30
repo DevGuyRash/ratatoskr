@@ -415,7 +415,7 @@ where
             if self.restored {
                 return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
             }
-            recovery.require_finished(self.storage.as_deref().unwrap_or(&self.state_dir))?;
+            recovery.require_finished(Some(self.storage.as_deref().unwrap_or(&self.state_dir)))?;
         }
         let pending = self.state_dir.join(crate::mirror::PENDING);
         let noted = pending

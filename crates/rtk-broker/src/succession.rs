@@ -43,6 +43,10 @@ fn fenced() -> BrokerError {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HistoryGap {
     #[error(
+        "Start the original server once to finish the partner return and record its evidence gaps. Stop it before attempting succession again."
+    )]
+    PartnerReturn,
+    #[error(
         "A fresh space cannot name another successor. This version cannot transfer its earlier archive and the active group together. Keep both stores and their journals."
     )]
     FreshSource,
@@ -107,6 +111,7 @@ pub enum HistoryGap {
 impl rtk_types::HasOutcome for HistoryGap {
     fn outcome(&self) -> Outcome {
         match self {
+            Self::PartnerReturn => Outcome::JournalUnavailable,
             Self::Guest | Self::RevokedMember | Self::Auditor | Self::FreshSource => {
                 Outcome::PolicyDenied
             }
@@ -341,7 +346,7 @@ impl Plan {
 
 /// Only metadata digests travel to voters. Every position must be
 /// accounted for, including messages erased under a verified burn.
-const MAX_ITEMS: usize = 4096;
+pub const MAX_ITEMS: usize = 4096;
 /// Keep the signed proof inside the bounded command and session frames.
 pub const MAX_VOTES: usize = 128;
 
@@ -734,10 +739,9 @@ pub async fn propose<P: JournalApplier, J: JournalStore>(
     space: SpaceId,
     successor: VerifyingKey,
 ) -> BrokerResult<Proposal> {
-    let recovery = crate::partner_return::Start::read(primary, evidence).await?;
-    if recovery.pending().is_some() || recovery.failure().is_some() {
-        return Err(BrokerError::refused(Outcome::JournalUnavailable));
-    }
+    crate::partner_return::Start::read(primary, evidence)
+        .await?
+        .require_finished(None)?;
     Ok(checkpoint(
         primary,
         authority,
