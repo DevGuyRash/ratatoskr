@@ -880,3 +880,53 @@ async fn reproducible_request_rejects_short_lived_attachment() {
         Outcome::BurnConflictsAcceptanceContract
     );
 }
+
+/// The sequencer, not the sender's next maintenance pass, ends the upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_message_ceiling_ends_a_blob_while_the_sender_is_offline() {
+    use rtk_sdk::BlobTransport;
+    use rtk_types::{HasOutcome, Outcome};
+
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob] = world.members(7421).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    alice
+        .endpoint
+        .acknowledge_membership(space, None)
+        .await
+        .unwrap();
+    let file = alice
+        .endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(vec![42]),
+            "sample".into(),
+            "text/plain".into(),
+            1,
+            a.as_ref(),
+        )
+        .await
+        .unwrap();
+    let hash = file.info().ciphertext_hash;
+    world.clock.advance(DurationMs::from_secs(2));
+    say((&alice, &a), space, "short-lived", |compose| {
+        compose.retention =
+            RetentionClass::new(DurationMs::from_millis(0), Some(DurationMs::from_secs(5)));
+        compose.attachments.push(file);
+    })
+    .await;
+    close_broker_client(a).await;
+    world.clock.advance(DurationMs::from_millis(4999));
+    b.get(space, hash, 0).await.unwrap();
+    world.clock.advance(DurationMs::from_millis(1));
+    eventually(&bob.endpoint, || async {
+        b.get(space, hash, 0)
+            .await
+            .is_err_and(|e| e.outcome() == Outcome::NotFound)
+    })
+    .await;
+    close_broker_client(b).await;
+}
