@@ -259,7 +259,7 @@ impl BoundUses {
         )
         .await
         {
-            #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+            #[cfg(any(feature = "notify", all(any(unix, windows), feature = "egress-proxy")))]
             if error.outcome() == Outcome::PolicyInputStale
                 && let Some(peer) = context.custodian.as_ref()
             {

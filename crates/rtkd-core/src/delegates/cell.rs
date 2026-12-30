@@ -4,30 +4,13 @@
 use super::*;
 use crate::{
     platform::{AgentPlacement, ClassContext, PlatformReport, classify, probe_host},
-    sandbox::{SandboxChild, SandboxLauncher, SandboxRequest, ToolBootstrap},
+    sandbox::{SandboxChild, SandboxLauncher, SandboxRequest},
 };
 use rtk_api::dto::DelegateProgram;
 use rtk_types::DelegateClass;
 use std::{os::unix::net::UnixStream, time::Duration};
-use tokio::io::AsyncReadExt;
 
-const CREDENTIAL_FILE: &str = "rtk-credential.json";
-/// How much of the end of a program's output is kept for the parent.
-const OUTPUT: usize = 64 * 1024;
 const SETUP: Duration = Duration::from_secs(10);
-
-/// Why a program was not confined.
-pub(super) enum Unavailable {
-    /// This machine cannot build the sandbox, so the delegate is D2.
-    Isolation(String),
-    /// The program or its workspace is no good in any class.
-    Refused(Error),
-}
-impl From<Error> for Unavailable {
-    fn from(error: Error) -> Self {
-        Self::Refused(error)
-    }
-}
 
 /// A program held back inside its finished sandbox until it is given its credential.
 pub(super) struct Cell {
@@ -119,13 +102,7 @@ fn sandbox_request(program: DelegateProgram, parent: &DispatchContext) -> Result
             return Err(Error::malformed("delegate workspace"));
         }
         let workspace = workspace.canonicalize()?;
-        // What the sandbox keeps away must not come back in through the workspace.
-        for kept in parent.delegates.private_directories() {
-            let kept = kept.canonicalize()?;
-            if kept.starts_with(&workspace) || workspace.starts_with(&kept) {
-                return Err(Error::denied("the workspace holds the daemon's own state"));
-            }
-        }
+        parent.delegates.check_workspace(&workspace)?;
         request.workspace = Some(workspace);
     }
     // The clients a delegate reaches the daemon with, where they are installed beside it.
@@ -137,6 +114,17 @@ fn sandbox_request(program: DelegateProgram, parent: &DispatchContext) -> Result
         }
     }
     Ok(request)
+}
+
+impl Running for SandboxChild {
+    fn ended(&mut self) -> Result<Option<Option<i32>>> {
+        Ok(self.try_wait()?.map(|status| status.code()))
+    }
+    async fn stop(mut self) -> Result<()> {
+        tokio::task::spawn_blocking(move || self.terminate())
+            .await
+            .map_err(|_| Error::refused(Outcome::Failed, "delegate stop task"))?
+    }
 }
 
 impl Delegates {
@@ -154,99 +142,26 @@ impl Delegates {
             listener,
             ..
         } = cell;
-        self.0
-            .doors
-            .try_send(Door {
-                live: live.clone(),
+        self.admit(
+            &live,
+            DoorConnections::Listener {
                 listener,
                 namespace_init: child.namespace_init(),
-            })
-            .map_err(|_| Error::refused(Outcome::TargetUnavailable, "local API"))?;
-        let bootstrap = ToolBootstrap {
-            environment: [
-                ("PATH".to_owned(), "/tools:/usr/bin:/bin".to_owned()),
-                ("LANG".to_owned(), "C.UTF-8".to_owned()),
-                ("HOME".to_owned(), "/tmp".to_owned()),
-                (CREDENTIAL_ENV.to_owned(), format!("/tmp/{CREDENTIAL_FILE}")),
-            ]
-            .into(),
-            files: [(CREDENTIAL_FILE.to_owned(), encode(&credential)?.to_string())].into(),
-        };
-        let (gate, mut child) = tokio::task::spawn_blocking(move || {
-            let sent = bootstrap
+            },
+        )?;
+        let bootstrap = bootstrap("/tools:/usr/bin:/bin", None, &credential)?;
+        let gate = tokio::task::spawn_blocking(move || {
+            bootstrap
                 .send(&mut gate)
                 // The program's input ends here. What it prints still comes back.
                 .and_then(|()| Ok(gate.shutdown(std::net::Shutdown::Write)?))
-                .and_then(|()| Ok(gate.set_nonblocking(true)?));
-            sent.map(|()| (gate, child))
+                .and_then(|()| Ok(gate.set_nonblocking(true)?))
+                .map(|()| gate)
         })
         .await
         .map_err(|_| Error::refused(Outcome::Failed, "delegate start task"))??;
-        let mut gate = tokio::net::UnixStream::from_std(gate)?;
-        let delegates = self.clone();
-        self.0.tasks.spawn(async move {
-            let mut output = Vec::new();
-            let mut buffer = vec![0; 8192];
-            let mut open = true;
-            let mut exit = None;
-            let mut tick = tokio::time::interval(Duration::from_millis(100));
-            let expiry = expiry(&live);
-            tokio::pin!(expiry);
-            let reason = loop {
-                tokio::select! {
-                    biased;
-                    () = live.ended.cancelled() => break None,
-                    () = &mut expiry => break Some(DelegateEnd::Expired),
-                    read = gate.read(&mut buffer), if open => match read {
-                        Ok(0) | Err(_) => open = false,
-                        Ok(length) => keep_end(&mut output, &buffer[..length]),
-                    },
-                    _ = tick.tick() => match child.try_wait() {
-                        Ok(None) => {}
-                        Ok(Some(status)) => {
-                            exit = status.code();
-                            break Some(DelegateEnd::Exited);
-                        }
-                        Err(_) => break Some(DelegateEnd::Exited),
-                    },
-                }
-            };
-            // The rest of what it printed is already here.
-            while let Ok(length) = gate.try_read(&mut buffer)
-                && length > 0
-            {
-                keep_end(&mut output, &buffer[..length]);
-            }
-            {
-                let mut finished = locked(&delegates.0.finished);
-                if finished.len() >= MAX_FINISHED {
-                    finished.remove(0);
-                }
-                finished.push((
-                    live.delegate.principal,
-                    Finished {
-                        exit,
-                        output: String::from_utf8_lossy(&output).into_owned(),
-                    },
-                ));
-            }
-            if let Some(reason) = reason {
-                delegates.record(&live, reason).await;
-            }
-            let stopped = tokio::task::spawn_blocking(move || child.terminate()).await;
-            if !matches!(stopped, Ok(Ok(()))) {
-                tracing::warn!(delegate = %live.delegate.principal, "delegate process did not stop cleanly");
-            }
-            live.gone.cancel();
-        });
+        self.attend(live, tokio::net::UnixStream::from_std(gate)?, child);
         Ok(())
-    }
-}
-
-fn keep_end(output: &mut Vec<u8>, more: &[u8]) {
-    output.extend_from_slice(more);
-    if output.len() > OUTPUT {
-        output.drain(..output.len() - OUTPUT);
     }
 }
 

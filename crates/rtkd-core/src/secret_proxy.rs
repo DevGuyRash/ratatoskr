@@ -10,14 +10,24 @@ use rtk_crypto::VerifyingKey;
 use rtk_custodian::{
     Custodian, UseLedgerEntry,
     protocol::{UseAnswer, UseCall},
-    sidecar::{EgressProxy, ProxyInfo, ProxyPermit, authorization_channel},
+    sidecar::{EgressProxy, ProxyInfo, ProxyPermit, ToolConnections, authorization_channel},
 };
-use rtk_ipc::{ClientToken, TokenRegistry, UnixPeerListener};
+use rtk_ipc::{ClientToken, LocalStream, PeerListener, TokenRegistry};
 use rtk_proto::Signed;
 use rtk_types::{Outcome, SecretHandleId, Timestamp};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, net::TcpListener, path::Path, sync::Arc};
-use tokio::{net::UnixStream, sync::Mutex};
+#[cfg(target_os = "linux")]
+use std::net::TcpListener;
+use std::{future::Future, path::Path, sync::Arc};
+use tokio::sync::Mutex;
+#[cfg(not(target_os = "linux"))]
+use {
+    crate::sandbox::{
+        SandboxRequest, ToolBootstrap,
+        machine::{Machine, Runtime},
+    },
+    std::net::SocketAddr,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ProxyRequest {
@@ -49,6 +59,9 @@ pub(crate) struct ScrubbedOutput {
     /// Why the session refused the tool's latest request before it became a `ProxyUse`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<Outcome>,
+    /// How the tool ended, where the custodian holds its machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i32>,
 }
 /// What the custodian's session tells the gate: a request needing its one decision, or, once
 /// the tool's output ended, that output scrubbed (or why it is withheld). The session then ends.
@@ -68,11 +81,17 @@ enum Decision {
 #[derive(Clone)]
 pub(crate) struct ProxyConnection {
     pub info: ProxyInfo,
-    stream: Arc<Mutex<UnixStream>>,
+    stream: Arc<Mutex<LocalStream>>,
 }
 impl ProxyConnection {
+    /// Let the tool in the custodian's machine start.
+    #[cfg(not(target_os = "linux"))]
+    pub async fn release(&self, bootstrap: &ToolBootstrap) -> Result<()> {
+        write(&mut *self.stream.lock().await, bootstrap).await
+    }
     /// Open the session with the confined tool's proxy listener and its output socket; the gate
     /// keeps neither, and reads the tool's output only from the session, scrubbed.
+    #[cfg(target_os = "linux")]
     pub async fn connect(
         socket: &Path,
         custodian_uid: u32,
@@ -93,7 +112,7 @@ impl ProxyConnection {
         })
         .await
         .map_err(|_| Error::refused(Outcome::Failed, "proxy descriptor task"))??;
-        let mut stream = UnixStream::from_std(std_stream)?;
+        let mut stream = LocalStream::from_std(std_stream)?;
         let answer: std::result::Result<ProxyInfo, Outcome> = read(&mut stream, WAIT).await?;
         let info = answer.map_err(|outcome| Error::refused(outcome, "proxy session"))?;
         Ok(Self {
@@ -149,11 +168,55 @@ impl ProxyConnection {
     }
 }
 
+/// A tool that waits in a machine the custodian started, before it has a session.
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct MachineSession {
+    stream: LocalStream,
+}
+#[cfg(not(target_os = "linux"))]
+impl MachineSession {
+    pub async fn connect(
+        socket: &Path,
+        custodian_uid: u32,
+        token: ClientToken,
+    ) -> Result<(Self, crate::sandbox::SandboxEvidence)> {
+        let mut stream = control::connect(socket, custodian_uid, token).await?;
+        let started: std::result::Result<SocketAddr, (Outcome, String)> =
+            read(&mut stream, MACHINE).await?;
+        started.map_err(|(outcome, reason)| Error::Explained { outcome, reason })?;
+        Ok((
+            Self { stream },
+            crate::sandbox::SandboxEvidence::seen_by_custodian(),
+        ))
+    }
+    /// Open the tool's session. The tool still waits, for [`ProxyConnection::release`].
+    pub async fn open(mut self, request: &ProxyRequest) -> Result<ProxyConnection> {
+        write(&mut self.stream, request).await?;
+        let answer: std::result::Result<ProxyInfo, Outcome> = read(&mut self.stream, WAIT).await?;
+        Ok(ProxyConnection {
+            info: answer.map_err(|outcome| Error::refused(outcome, "proxy session"))?,
+            stream: Arc::new(Mutex::new(self.stream)),
+        })
+    }
+}
+/// How long a machine may take to start, and its gate to prepare the session meanwhile.
+#[cfg(not(target_os = "linux"))]
+const MACHINE: std::time::Duration = std::time::Duration::from_secs(180);
+/// How long the word of a tool's end may take after its output ended.
+#[cfg(not(target_os = "linux"))]
+const END: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What a session is opened for: a tool whose descriptors the gate hands over, or one to start.
+#[cfg(target_os = "linux")]
+pub(crate) type Asked = ProxyRequest;
+#[cfg(not(target_os = "linux"))]
+pub(crate) type Asked = SandboxRequest;
+
 pub(crate) struct ProxyServer {
-    listener: UnixPeerListener,
+    listener: PeerListener,
     tokens: TokenRegistry,
     custodian: Custodian,
-    request: ProxyRequest,
+    request: Asked,
 }
 impl ProxyServer {
     pub async fn bind(
@@ -161,10 +224,10 @@ impl ProxyServer {
         uid: u32,
         tokens: TokenRegistry,
         custodian: Custodian,
-        request: ProxyRequest,
+        request: Asked,
     ) -> Result<Self> {
         Ok(Self {
-            listener: UnixPeerListener::bind(socket, uid).await?,
+            listener: PeerListener::bind(socket, uid).await?,
             tokens,
             custodian,
             request,
@@ -173,8 +236,15 @@ impl ProxyServer {
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<()> {
         tokio::pin!(shutdown);
         let work = async {
-            let stream = control::accept(&self.listener, &self.tokens).await?;
+            #[cfg_attr(target_os = "linux", expect(unused_mut))]
+            let mut stream = control::accept(&self.listener, &self.tokens).await?;
+            #[cfg(not(target_os = "linux"))]
+            let (mut machine, request, connections) = start(&mut stream, self.request).await?;
+            #[cfg(target_os = "linux")]
+            let request = self.request;
+            #[cfg(target_os = "linux")]
             let std_stream = stream.into_std()?;
+            #[cfg(target_os = "linux")]
             let (std_stream, listener, output) = tokio::task::spawn_blocking(move || {
                 std_stream.set_nonblocking(false)?;
                 std_stream.set_read_timeout(Some(WAIT))?;
@@ -185,16 +255,20 @@ impl ProxyServer {
             })
             .await
             .map_err(|_| Error::refused(Outcome::Failed, "proxy descriptor task"))??;
-            let mut stream = UnixStream::from_std(std_stream)?;
+            #[cfg(target_os = "linux")]
+            let connections =
+                ToolConnections::Listener(tokio::net::TcpListener::from_std(listener)?);
+            #[cfg(target_os = "linux")]
+            let mut stream = LocalStream::from_std(std_stream)?;
             let (send, mut requests) = authorization_channel();
             let custodian = self.custodian.clone();
             let proxy = EgressProxy::new(
                 self.custodian,
-                tokio::net::TcpListener::from_std(listener)?,
-                self.request.handle,
-                self.request.use_name,
-                self.request.cell_key,
-                self.request.expires,
+                connections,
+                request.handle,
+                request.use_name,
+                request.cell_key,
+                request.expires,
                 send,
             )
             .await;
@@ -217,7 +291,10 @@ impl ProxyServer {
             let completion_wait = proxy.info().request_deadline();
             // Only this session reads the tool's stdout and stderr; they leave it scrubbed.
             let collector = proxy.output_collector();
-            let output = UnixStream::from_std(output)?;
+            #[cfg(target_os = "linux")]
+            let output = tokio::net::UnixStream::from_std(output)?;
+            #[cfg(not(target_os = "linux"))]
+            let output = machine.release(&read(&mut stream, WAIT).await?).await?;
             let collecting = collector.collect(output);
             tokio::pin!(collecting);
             let serve = proxy.serve(std::future::pending());
@@ -226,12 +303,17 @@ impl ProxyServer {
                 let pending = tokio::select! {
                     result = &mut serve => { result.map_err(super::custody::domain)?; break; },
                     collected = &mut collecting => {
+                        #[cfg(target_os = "linux")]
+                        let exit = None;
+                        #[cfg(not(target_os = "linux"))]
+                        let exit = end(&mut machine).await;
                         let event = ProxyEvent::Output(Box::new(
                             collected
                                 .map(|collected| ScrubbedOutput {
                                     output: collected.output,
                                     echoes: collected.echoes,
                                     refused: collected.refused,
+                                    exit,
                                 })
                                 .map_err(|error| error.outcome),
                         ));
@@ -321,4 +403,58 @@ impl ProxyServer {
         }
         Ok(())
     }
+}
+
+/// Start the asked program in a machine and say so, then take the session the gate opens for it.
+#[cfg(not(target_os = "linux"))]
+async fn start(
+    stream: &mut LocalStream,
+    program: SandboxRequest,
+) -> Result<(Machine, ProxyRequest, ToolConnections)> {
+    use rtk_types::HasOutcome;
+    let started = match Runtime::of_daemon() {
+        Ok(runtime) => runtime.launch(program).await,
+        Err(error) => Err(error),
+    };
+    let mut machine = match started {
+        Ok(machine) => machine,
+        Err(error) => {
+            let reason = error.reason().unwrap_or("virtual machine").to_owned();
+            let refused = (error.outcome(), reason);
+            write(stream, &std::result::Result::<SocketAddr, _>::Err(refused)).await?;
+            return Err(error);
+        }
+    };
+    let address = machine.address();
+    write(
+        stream,
+        &std::result::Result::<_, (Outcome, String)>::Ok(address),
+    )
+    .await?;
+    let opened = machine
+        .connections()
+        .ok_or_else(|| Error::malformed("machine started twice"))?;
+    let request = read(stream, MACHINE).await?;
+    Ok((
+        machine,
+        request,
+        ToolConnections::Machine { address, opened },
+    ))
+}
+
+/// The exit code of the machine's program, whose output has ended.
+#[cfg(not(target_os = "linux"))]
+async fn end(machine: &mut Machine) -> Option<i32> {
+    let ended = async {
+        loop {
+            match machine.try_wait() {
+                Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                Ok(Some(ended)) => return ended.code,
+                Err(_) => return None,
+            }
+        }
+    };
+    let code = tokio::time::timeout(END, ended).await.ok().flatten();
+    machine.terminate().await;
+    code
 }

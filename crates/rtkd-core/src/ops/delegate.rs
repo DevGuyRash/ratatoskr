@@ -498,7 +498,7 @@ fn handed(live: &Live, secret: rtk_types::SecretHandleId) -> Result<()> {
 
 /// The parent's endpoint under a capability for this delegate's one use of `secret`, on current
 /// authority.
-#[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+#[cfg(any(feature = "notify", all(any(unix, windows), feature = "egress-proxy")))]
 pub(crate) async fn using(
     live: &Live,
     secret: rtk_types::SecretHandleId,

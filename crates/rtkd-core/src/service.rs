@@ -51,14 +51,14 @@ pub use systemd::notify_ready;
 #[cfg(windows)]
 use windows::configuration;
 #[cfg(windows)]
-pub(crate) use windows::credential_file;
-#[cfg(windows)]
 pub(crate) use windows::leave_token;
 #[cfg(windows)]
 pub use windows::{
-    Access, Installation, administered, adopt, credential, notify_ready, open_token, own_installer,
-    run_as_service, stop_requested,
+    Access, Installation, LAUNCHER, administered, adopt, credential, launcher_socket, notify_ready,
+    open_token, own_installer, run_as_service, stop_requested,
 };
+#[cfg(windows)]
+pub(crate) use windows::{agent_image, credential_file};
 #[cfg(windows)]
 pub use windows_install::{SystemInstaller, uninstall};
 
@@ -128,6 +128,22 @@ const RUNTIME: &str = if cfg!(target_os = "macos") {
 } else {
     "/run"
 };
+
+/// What an installation without a sandbox launcher answers whoever needs a machine.
+#[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+const NO_AGENT_IMAGE: &str = "this installation has no image to confine agents in: save one as the operator guide says, and run the installer again with --agent-image";
+/// Where the sandbox launcher takes orders ([`crate::sandbox::launcher`]).
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub fn launcher_socket() -> PathBuf {
+    Path::new(RUNTIME)
+        .join("rtk-launcher")
+        .join("launcher.sock")
+}
+/// The saved image of the machines it starts, with the agents' programs in it.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+pub(crate) fn agent_image() -> PathBuf {
+    Path::new(PREFIX).join("agent-image.tar")
+}
 
 /// A service that runs an endpoint, and so has a custodian of its own: the member's endpoint, or
 /// a bridge or gateway with its own principal (§17.6). Each custodian admits one of these users.
@@ -349,6 +365,8 @@ pub struct SystemInstallRequest {
     pub services: BTreeSet<Service>,
     /// Whether T-CELL's init is installed, whose machines the custodians then start (§7.11).
     pub cells: bool,
+    /// Whether a sandbox launcher is installed, which starts the machines agents are confined in.
+    pub launcher: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallFile {
@@ -460,7 +478,7 @@ impl SystemInstall {
             return Err(Error::absent("a veiled cell needs Linux"));
         }
         Ok(Self {
-            files: launchd::definitions(executable, &request.services),
+            files: launchd::definitions(executable, &request.services, request.launcher),
         })
     }
     pub fn systemd(request: &SystemInstallRequest) -> Result<Self> {

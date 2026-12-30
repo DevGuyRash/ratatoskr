@@ -88,6 +88,8 @@ pub struct SystemInstaller {
     pub conformance: Option<PathBuf>,
     /// The `rtk-cell-init` that record names, for veiled uses (§7.11 T-CELL).
     pub cell_init: Option<PathBuf>,
+    /// The saved image of the machines agents are confined in, where the system confines them so.
+    pub agent_image: Option<PathBuf>,
     /// The release trust (`ReleaseTrust`) to pin. Required first. Afterwards only the signers it
     /// names change it, by a rotation or a change of trust that a release record carries. One named
     /// then has to be what those changes lead to.
@@ -396,6 +398,17 @@ impl SystemInstaller {
                 "rtkd: no conformance record covers this build, so do not count the keys as separated from the operator's agents: its services report SC-3 and refuse S2 uses until one is installed with --conformance"
             ),
         }
+        let image = match &self.agent_image {
+            Some(_) if !cfg!(target_os = "macos") => {
+                return Err(Error::absent("agents need no image on this system"));
+            }
+            Some(path) => Some(source(path, MAX_EXECUTABLE)?),
+            None => held(&super::agent_image())?,
+        };
+        let launcher = image.is_some() || cfg!(target_os = "freebsd");
+        if let Some(bytes) = image {
+            put(super::agent_image(), bytes, 0o644);
+        }
         if services.contains(&Service::Gateway) {
             let program = super::gateway_program();
             let record = Service::Gateway.configured("release", "rce");
@@ -491,13 +504,12 @@ impl SystemInstaller {
             executable: executable(),
             services: services.clone(),
             cells,
+            launcher,
         })?;
         for file in generated.files {
-            put(
-                Path::new(manager::DEFINITIONS).join(file.relative_path),
-                file.text.into_bytes(),
-                0o644,
-            );
+            let path = Path::new(manager::DEFINITIONS).join(file.relative_path);
+            let mode = mode(&path);
+            put(path, file.text.into_bytes(), mode);
         }
         Ok(files)
     }
@@ -629,6 +641,10 @@ impl SystemInstaller {
                 point("install.complete")?;
                 if live {
                     manager::start(root, &services)?;
+                    // Only wakes wait for it, and its next login starts it too.
+                    if let Err(error) = manager::start_starter(operator_uid) {
+                        eprintln!("rtkd: the operator's agent starter does not run yet: {error}");
+                    }
                 }
                 point("install.started")
             });
@@ -1088,7 +1104,8 @@ fn save(root: &Path, old: &Receipt) -> Result<()> {
             rtk_crypto::private_fs::sync_directory(within(root, Path::new(PREFIX)))?;
             continue;
         }
-        let limit = if *path == cell_init() || *path == super::gateway_program() {
+        let limit = if [cell_init(), super::gateway_program(), super::agent_image()].contains(path)
+        {
             MAX_EXECUTABLE
         } else {
             MAX_FILE

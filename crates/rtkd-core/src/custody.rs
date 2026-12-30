@@ -18,7 +18,7 @@ use rtk_types::{CustodianClass, HasOutcome, Outcome, PrincipalId, SecretHandleId
 use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod administration;
-#[cfg(all(target_os = "linux", any(feature = "notify", feature = "egress-proxy")))]
+#[cfg(all(any(unix, windows), any(feature = "notify", feature = "egress-proxy")))]
 pub(crate) mod control;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod service;
@@ -161,7 +161,7 @@ impl StagedCodes {
 
 /// Refuse `operation` because a use lacks the creator's grant. `ceremony-required` names the
 /// `proposal` that somebody can confirm (§20.1); where none waits, the use is denied.
-#[cfg(any(test, all(target_os = "linux", feature = "egress-proxy")))]
+#[cfg(any(test, all(any(unix, windows), feature = "egress-proxy")))]
 pub(crate) fn ungranted(
     operation: rtk_api::OperationId,
     proposal: Option<rtk_types::ProposalId>,
@@ -172,7 +172,7 @@ pub(crate) fn ungranted(
 #[cfg(any(
     test,
     feature = "notify",
-    all(target_os = "linux", feature = "egress-proxy")
+    all(any(unix, windows), feature = "egress-proxy")
 ))]
 pub(crate) fn grant_confirmation(proposal: Option<rtk_types::ProposalId>) -> Result<&'static str> {
     proposal
@@ -182,7 +182,7 @@ pub(crate) fn grant_confirmation(proposal: Option<rtk_types::ProposalId>) -> Res
 #[cfg(any(
     test,
     feature = "notify",
-    all(target_os = "linux", feature = "egress-proxy")
+    all(any(unix, windows), feature = "egress-proxy")
 ))]
 fn no_grant() -> Error {
     Error::refused(
@@ -678,20 +678,18 @@ enum Command {
         settlement_url: String,
         client_id: String,
     },
-    #[cfg(target_os = "linux")]
     IsolatedCell {
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
     },
-    #[cfg(target_os = "linux")]
     AcceptInCell {
         payload: rtk_proto::SecretPayload,
         facts: rtk_custodian::protocol::AcceptFacts,
         cell: rtk_secrets::CellId,
     },
-    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
-    Proxy(crate::secret_proxy::ProxyRequest),
+    #[cfg(all(any(unix, windows), feature = "egress-proxy"))]
+    Proxy(crate::secret_proxy::Asked),
     #[cfg(all(target_os = "linux", feature = "notify"))]
     Veiled(Box<rtk_custodian::protocol::UseCall>),
     /// Provisioning is separate from signing a rotation. An installed
@@ -853,7 +851,7 @@ impl CustodianPeer {
         }
     }
     /// What the person is told when this custodian refused a use with `outcome`.
-    #[cfg(any(feature = "notify", all(target_os = "linux", feature = "egress-proxy")))]
+    #[cfg(any(feature = "notify", all(any(unix, windows), feature = "egress-proxy")))]
     pub(crate) fn refusal(&self, outcome: Outcome) -> Error {
         match (self, outcome) {
             #[cfg(feature = "remote-custodian")]
@@ -1087,15 +1085,13 @@ impl CustodianPeer {
             _ => Err(Error::malformed("custodian generation reply")),
         }
     }
-    #[cfg(target_os = "linux")]
     pub async fn isolated_cell(
         &self,
-        child: &mut crate::sandbox::SandboxChild,
+        _confined: &crate::sandbox::SandboxEvidence,
         principal: PrincipalId,
         key: rtk_crypto::VerifyingKey,
         valid_until: rtk_types::Timestamp,
     ) -> Result<(rtk_secrets::CellId, Vec<u8>)> {
-        child.evidence()?;
         match decode(
             &self
                 .command(encode(&Command::IsolatedCell {
@@ -1115,7 +1111,6 @@ impl CustodianPeer {
             _ => Err(Error::malformed("isolated cell reply")),
         }
     }
-    #[cfg(target_os = "linux")]
     pub async fn accept_in_cell(
         &self,
         payload: rtk_proto::SecretPayload,
@@ -1152,8 +1147,24 @@ impl CustodianPeer {
         crate::secret_proxy::ProxyConnection::connect(&socket, self.uid(), token, listener, output)
             .await
     }
+    /// Have the custodian start `request`'s program in a machine without a network. Its output goes
+    /// to the custodian alone, so this process never has it unscrubbed.
+    #[cfg(all(
+        any(target_os = "macos", target_os = "freebsd", windows),
+        feature = "egress-proxy"
+    ))]
+    pub(crate) async fn machine(
+        &self,
+        request: crate::sandbox::SandboxRequest,
+    ) -> Result<(
+        crate::secret_proxy::MachineSession,
+        crate::sandbox::SandboxEvidence,
+    )> {
+        let (socket, token) = self.control(Command::Proxy(request)).await?;
+        crate::secret_proxy::MachineSession::connect(&socket, self.uid(), token).await
+    }
 
-    #[cfg(all(target_os = "linux", any(feature = "notify", feature = "egress-proxy")))]
+    #[cfg(all(any(unix, windows), any(feature = "notify", feature = "egress-proxy")))]
     async fn control(&self, command: Command) -> Result<(PathBuf, ClientToken)> {
         let mut seed = Zeroizing::new([0; 32]);
         rand_core::OsRng
@@ -2186,7 +2197,6 @@ impl Calls {
                 Ok(backup) => Answer::Backup(Box::new(backup)),
                 Err(error) => Answer::Refused(error.outcome),
             },
-            #[cfg(target_os = "linux")]
             Ok(Command::IsolatedCell {
                 principal,
                 key,
@@ -2200,7 +2210,6 @@ impl Calls {
                         |(cell, attestation)| GateAnswer::Cell { cell, attestation },
                     ),
             )),
-            #[cfg(target_os = "linux")]
             Ok(Command::AcceptInCell {
                 payload,
                 facts,
@@ -2269,7 +2278,7 @@ impl Calls {
                 });
                 Answer::Creator(socket)
             }
-            #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+            #[cfg(all(any(unix, windows), feature = "egress-proxy"))]
             Ok(Command::Proxy(request)) if room => {
                 let (tokens, _) = token_from_entropy(seed)?;
                 let directory = tempfile::Builder::new()

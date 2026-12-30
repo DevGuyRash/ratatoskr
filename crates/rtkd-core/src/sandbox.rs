@@ -1,6 +1,8 @@
-//! X2 (§17.5). On macOS and Windows the program runs in a Linux virtual machine without a network:
-//! [`machine`] starts it and [`guest`] is its other end. The rest of this file is the Linux
-//! construction: fresh re-exec, user/mount/PID/network namespaces, private root, Landlock and seccomp.
+//! X2 (§17.5). On macOS and Windows the program runs in a Linux virtual machine without a network,
+//! and on FreeBSD in a jail with a network stack of its own: [`machine`] speaks to it and [`guest`]
+//! is its other end. An installed service has the [`launcher`] service start them.
+//!
+//! The rest of this file is the Linux construction: fresh re-exec, user/mount/PID/network namespaces, private root, Landlock and seccomp.
 //! `nix`, `landlock`, `seccompiler` and std's process API supply safe wrappers. PID namespace
 //! entry uses a second `Command` re-exec instead of a first-party unsafe fork/pre-exec hook.
 use crate::{Error, Result};
@@ -10,12 +12,18 @@ use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 mod guest;
+#[cfg(target_os = "freebsd")]
+mod jail;
+#[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+pub mod launcher;
 #[cfg(any(unix, windows))]
 mod link;
 #[cfg(any(unix, windows))]
 pub mod machine;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+mod program;
 
 const MAX_PLAN: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
@@ -54,7 +62,7 @@ impl SandboxRequest {
     }
     /// What holds for a program of any file system. One in a virtual machine is named as that
     /// machine's image has it.
-    fn validate_content(&self) -> Result<()> {
+    pub(crate) fn validate_content(&self) -> Result<()> {
         if self.args.len() > 256 || self.environment.len() > 128 {
             return Err(Error::malformed("sandbox command bounds"));
         }
@@ -110,6 +118,14 @@ pub struct SandboxSupport {
 #[derive(Debug)]
 pub struct SandboxEvidence {
     _private: (),
+}
+#[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+impl SandboxEvidence {
+    /// For a machine that the custodian, another process of this program, started and holds.
+    #[cfg(feature = "egress-proxy")]
+    pub(crate) fn seen_by_custodian() -> Self {
+        Self { _private: () }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -201,7 +217,7 @@ pub fn reexec_entry() -> Result<Option<i32>> {
     if args.first().is_none_or(|a| a != "sandbox") {
         return Ok(None);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     if let [_, stage] = args.as_slice() {
         if stage == "guest" {
             return guest::run().map(Some);
@@ -535,8 +551,6 @@ mod linux {
     use std::{
         ffi::OsString,
         fs,
-        io::Write,
-        os::unix::{fs::OpenOptionsExt, process::CommandExt},
         path::Path,
         process::{Command, Stdio},
     };
@@ -808,68 +822,15 @@ mod linux {
         if let Some(listener) = proxy_listener {
             crate::descriptor::send(std::io::stdin(), &listener)?;
             drop(listener);
-            environment = take_bootstrap(request)?;
+            environment = program::take_bootstrap(request)?;
         }
         let directory = if writable { "/workspace" } else { "/tmp" };
-        become_program(
+        program::become_program(
             Path::new("/program"),
             &request.args,
             &environment,
             directory,
         )
-    }
-    /// Wait for the bootstrap on the gate, put its files into /tmp and return the environment.
-    pub(super) fn take_bootstrap(request: &SandboxRequest) -> Result<BTreeMap<String, String>> {
-        // Read without a buffer: what follows the bootstrap is the program's own input, and
-        // whatever a buffer took of it would be lost to the program.
-        let mut input =
-            fs::File::from(std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?);
-        let mut prefix = [0; 4];
-        use std::io::Read;
-        input.read_exact(&mut prefix)?;
-        let length = u32::from_be_bytes(prefix) as usize;
-        if length > MAX_PLAN {
-            return Err(Error::malformed("tool bootstrap bounds"));
-        }
-        let mut bytes = vec![0; length];
-        input.read_exact(&mut bytes)?;
-        let bootstrap: ToolBootstrap =
-            serde_json::from_slice(&bytes).map_err(|_| Error::malformed("tool bootstrap"))?;
-        let mut validated = request.clone();
-        validated.environment = bootstrap.environment;
-        validated.validate()?;
-        for (name, content) in bootstrap.files {
-            if !valid_file_name(&name) {
-                return Err(Error::malformed("tool bootstrap file"));
-            }
-            // Only for the program itself: the file may hold its credential.
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true).mode(0o600);
-            options
-                .open(Path::new("/tmp").join(name))?
-                .write_all(content.as_bytes())?;
-        }
-        Ok(validated.environment)
-    }
-    /// Replace this process by the confined program. It returns only when that failed.
-    pub(super) fn become_program(
-        program: &Path,
-        args: &[String],
-        environment: &BTreeMap<String, String>,
-        directory: &str,
-    ) -> Result<i32> {
-        // stdout previously belonged only to the trusted setup channel. Untrusted code gets the
-        // gate instead; it cannot forge a setup reply or inherit the parent's reporting stream.
-        unistd::dup2_stdout(std::io::stdin()).map_err(|_| Error::absent("gate stdout"))?;
-        unistd::dup2_stderr(std::io::stdin()).map_err(|_| Error::absent("gate stderr"))?;
-        std::env::set_current_dir(directory)?;
-        let error = Command::new(program)
-            .args(args)
-            .env_clear()
-            .envs(environment)
-            .env("RTK_GATE_FD", "0")
-            .exec();
-        Err(Error::Io(error))
     }
     fn bind(source: &Path, target: &Path, readonly: bool) -> Result<()> {
         // In a less privileged namespace inherited submounts are locked to their

@@ -11,9 +11,9 @@
 //!   ([`hand_over`]).
 use super::{
     RUNTIME, Service,
-    install::{mkdir, remove, replace},
+    install::{mkdir, remove, remove_tree, replace},
     installation::{Stamp, check_path, credential_file, read_root_owned, stamp},
-    launchd::{HANDED, LOGS, handed, log},
+    launchd::{HANDED, LAUNCHER, LOGS, STARTER, handed, log},
 };
 use crate::{Error, Result};
 use nix::{
@@ -35,8 +35,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Where launchd reads the definitions of system services.
-pub(super) const DEFINITIONS: &str = "/Library/LaunchDaemons";
+/// Where launchd's definitions go: those of system services, and those for each person's session.
+pub(super) const DEFINITIONS: &str = "/Library";
+const DAEMONS: &str = "/Library/LaunchDaemons";
 
 /// How long a service may take until it serves, as under systemd.
 const START: Duration = Duration::from_secs(120);
@@ -226,7 +227,7 @@ pub(super) fn prepare_accounts(_root: &Path, services: &BTreeSet<Service>) -> Re
         services
             .iter()
             .flat_map(|service| [service.state(), service.custody_root()])
-            .chain([runtime.to_owned(), DEFINITIONS.into()]),
+            .chain([runtime.to_owned(), DAEMONS.into()]),
     )
 }
 
@@ -428,6 +429,8 @@ pub(super) fn take_back(_root: &Path, service: Service) -> Result<()> {
 }
 
 pub(super) fn clear(_root: &Path) -> Result<()> {
+    remove(&log(LAUNCHER))?;
+    remove_tree(&Path::new(RUNTIME).join("rtk-launcher"))?;
     for directory in [HANDED, RUNTIME, LOGS] {
         remove_if_empty(Path::new(directory))?;
     }
@@ -435,7 +438,7 @@ pub(super) fn clear(_root: &Path) -> Result<()> {
 }
 
 /// launchd reads a definition when a service is loaded, and at every start of the machine loads
-/// those in [`DEFINITIONS`]. So there is nothing to read again, and none to enable or disable.
+/// those in [`DAEMONS`]. So there is nothing to read again, and none to enable or disable.
 pub(super) fn reload(_root: &Path) -> Result<()> {
     Ok(())
 }
@@ -482,7 +485,8 @@ pub(super) fn stop(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
             services
                 .iter()
                 .map(|service| service.custodian_launchd_label()),
-        );
+        )
+        .chain([LAUNCHER.to_owned()]);
     let mut stopping = Vec::new();
     for label in labels {
         let Some(described) = loaded(&label)? else {
@@ -534,6 +538,24 @@ pub(super) fn start(_root: &Path, services: &BTreeSet<Service>) -> Result<()> {
         };
         begin(&service.launchd_label(), &ready)?;
     }
+    if Path::new(DAEMONS)
+        .join(format!("{LAUNCHER}.plist"))
+        .exists()
+    {
+        begin(LAUNCHER, &super::launcher_socket())?;
+    }
+    Ok(())
+}
+
+/// Start the operator's starter now if they are logged in. Otherwise their next login does.
+pub(super) fn start_starter(operator: u32) -> Result<()> {
+    let session = format!("gui/{operator}");
+    if printed(LAUNCHCTL, &["print", &session])?.is_some()
+        && printed(LAUNCHCTL, &["print", &format!("{session}/{STARTER}")])?.is_none()
+    {
+        let definition = format!("/Library/LaunchAgents/{STARTER}.plist");
+        tool(LAUNCHCTL, ["bootstrap", &session, &definition])?;
+    }
     Ok(())
 }
 
@@ -541,7 +563,7 @@ fn begin(label: &str, socket: &Path) -> Result<()> {
     if loaded(label)?.is_none() {
         // One that an administrator disabled could not be loaded.
         tool(LAUNCHCTL, ["enable", &format!("system/{label}")])?;
-        let definition = Path::new(DEFINITIONS).join(format!("{label}.plist"));
+        let definition = Path::new(DAEMONS).join(format!("{label}.plist"));
         tool(
             LAUNCHCTL,
             [

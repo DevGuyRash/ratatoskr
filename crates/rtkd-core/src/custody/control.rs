@@ -5,16 +5,16 @@ use rtk_custodian::{
     cells::GateReply,
     protocol::{GateFacts, UseAnswer},
 };
-use rtk_ipc::{ClientToken, TokenRegistry, UnixPeerListener};
+use rtk_ipc::{ClientToken, LocalStream, PeerListener, TokenRegistry};
 use rtk_types::{EnforcementClass, HasOutcome, Outcome};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, time::Duration};
-use tokio::{net::UnixStream, sync::oneshot};
+use tokio::sync::oneshot;
 
 pub(crate) const WAIT: Duration = Duration::from_secs(30);
 
-pub(crate) async fn connect(socket: &Path, uid: u32, token: ClientToken) -> Result<UnixStream> {
-    let mut stream = UnixStream::connect(socket).await?;
+pub(crate) async fn connect(socket: &Path, uid: u32, token: ClientToken) -> Result<LocalStream> {
+    let mut stream = rtk_ipc::connect_stream(socket).await?;
     if rtk_ipc::peer_credentials(&stream)?.uid != uid {
         return Err(Error::denied("custodian peer"));
     }
@@ -27,10 +27,7 @@ pub(crate) async fn connect(socket: &Path, uid: u32, token: ClientToken) -> Resu
     Ok(stream)
 }
 
-pub(crate) async fn accept(
-    listener: &UnixPeerListener,
-    tokens: &TokenRegistry,
-) -> Result<UnixStream> {
+pub(crate) async fn accept(listener: &PeerListener, tokens: &TokenRegistry) -> Result<LocalStream> {
     tokio::time::timeout(WAIT, async {
         let (mut stream, _) = listener.accept().await?;
         let token = rtk_ipc::read_secret_frame(&mut stream, 256).await?;
@@ -43,7 +40,7 @@ pub(crate) async fn accept(
     .map_err(|_| Error::refused(Outcome::TimedOut, "gate accept"))?
 }
 
-pub(crate) async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+pub(crate) async fn write<T: Serialize>(stream: &mut LocalStream, value: &T) -> Result<()> {
     let bytes = rtk_codec::to_vec(value).map_err(super::domain)?;
     tokio::time::timeout(
         WAIT,
@@ -54,7 +51,7 @@ pub(crate) async fn write<T: Serialize>(stream: &mut UnixStream, value: &T) -> R
     Ok(())
 }
 pub(crate) async fn read<T: for<'de> Deserialize<'de> + Serialize>(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     wait: Duration,
 ) -> Result<T> {
     let bytes = tokio::time::timeout(
@@ -149,7 +146,7 @@ type Decision = std::result::Result<GateFacts, Outcome>;
 /// The custodian side. A dropped connection drops the reply sender, so an
 /// unused guest cannot run even if its original admission succeeded.
 pub(crate) async fn complete(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     ready: Option<oneshot::Receiver<GateReply>>,
     answer: impl Future<Output = UseAnswer>,
 ) -> Result<()> {
@@ -173,7 +170,7 @@ pub(crate) async fn complete(
 /// The daemon side. Finish reading the signed refusal even when this gate
 /// denied the use, so it can be published like any other use ledger entry.
 pub(crate) async fn receive(
-    stream: &mut UnixStream,
+    stream: &mut LocalStream,
     wait: Duration,
     gate: Option<Gate<'_>>,
 ) -> Result<UseAnswer> {

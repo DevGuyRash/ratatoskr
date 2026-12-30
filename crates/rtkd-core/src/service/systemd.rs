@@ -152,6 +152,11 @@ pub(super) fn start(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     Ok(())
 }
 
+/// An account enables the starter in its own session ([`super::STARTER_UNIT`]).
+pub(super) fn start_starter(_operator: u32) -> Result<()> {
+    Ok(())
+}
+
 /// Stop and disable what is there of `services`, before it is removed.
 pub(super) fn retire(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     // Only units that were put in place can be stopped and disabled.

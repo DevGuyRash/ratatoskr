@@ -708,6 +708,11 @@ enum Command {
     /// it starts is in your own `agents.toml`: see the operator guide for its place.
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     AgentStarter,
+    /// Start the machines without a network that tools and agents are confined in, as the installed
+    /// service that does only this (§17.5).
+    #[cfg(any(target_os = "macos", windows))]
+    #[command(hide = true)]
+    SandboxLauncher,
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian {
         /// Run as the installed custodian of this service, under its own user (§17.5).
@@ -934,6 +939,10 @@ struct InstallArgs {
     /// The rtk-cell-init that record names, for veiled uses.
     #[arg(long)]
     cell_init: Option<PathBuf>,
+    /// On macOS and Windows: the saved image `localhost/ratatoskr-agent:latest`, in which tools that
+    /// use a secret and confined delegates run. Without it neither is confined there.
+    #[arg(long)]
+    agent_image: Option<PathBuf>,
     /// The release trust to pin: signers and threshold, log and witnesses. Required for a first
     /// installation. Afterwards only a release whose signers changed the trust brings another, and
     /// one named here has to be that.
@@ -989,26 +998,29 @@ fn main() {
     std::process::exit(code);
 }
 /// The Windows service that `command` is run as, and the installed service it is or whose
-/// custodian it is.
+/// custodian it is, if it is one of them.
 #[cfg(windows)]
-fn windows_service(command: &Command) -> Result<Option<(String, Service)>> {
+fn windows_service(command: &Command) -> Result<Option<(String, Option<Service>)>> {
     Ok(match command {
-        Command::GatewayService => Some((Service::Gateway.user(), Service::Gateway)),
-        Command::Run { service: true, .. } => Some((Service::Endpoint.user(), Service::Endpoint)),
+        Command::GatewayService => Some((Service::Gateway.user(), Some(Service::Gateway))),
+        Command::Run { service: true, .. } => {
+            Some((Service::Endpoint.user(), Some(Service::Endpoint)))
+        }
         Command::Bridge {
             service: true,
             platform,
             ..
         } => {
             let service = Service::parse(&format!("bridge-{platform}"))?;
-            Some((service.user(), service))
+            Some((service.user(), Some(service)))
         }
         Command::Custodian {
             service: Some(service),
         } => {
             let service = Service::parse(service)?;
-            Some((service.custodian_user(), service))
+            Some((service.custodian_user(), Some(service)))
         }
+        Command::SandboxLauncher => Some((rtkd_core::service::LAUNCHER.into(), None)),
         _ => None,
     })
 }
@@ -1136,6 +1148,8 @@ fn execute(cli: Cli) -> Result<()> {
         Command::AgentKeeper => (Program::Keeper, None),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::AgentStarter => (Program::Starter, None),
+        #[cfg(any(target_os = "macos", windows))]
+        Command::SandboxLauncher => (Program::Keeper, None),
         #[cfg(feature = "remote-custodian")]
         Command::RemoteCustodian { .. } => (Program::Custodian, None),
         _ => (Program::Daemon, None),
@@ -1148,6 +1162,8 @@ fn execute(cli: Cli) -> Result<()> {
         Command::AgentKeeper => rtkd_core::agent::keeper::run(),
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::AgentStarter => runtime()?.block_on(rtkd_core::agent::starter::run()),
+        #[cfg(any(target_os = "macos", windows))]
+        Command::SandboxLauncher => launcher(),
         #[cfg(any(unix, windows))]
         Command::Device { step } => runtime()?.block_on(async {
             use rtkd_core::second_device;
@@ -2097,6 +2113,7 @@ fn install(args: InstallArgs) -> Result<()> {
                     .unwrap_or_else(|| format!("{}/rtkd", rtkd_core::service::PREFIX).into()),
                 services: std::iter::once(Service::Endpoint).chain(bridges).collect(),
                 cells: false,
+                launcher: false,
             },
         )?
         .write(&stage)
@@ -2114,6 +2131,7 @@ fn install(args: InstallArgs) -> Result<()> {
             release: args.release,
             conformance: args.conformance,
             cell_init: args.cell_init,
+            agent_image: args.agent_image,
             release_trust: args.release_trust,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             gateway,
@@ -2229,6 +2247,16 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
         .map_err(Error::from)
+}
+/// The installed sandbox launcher, until its service manager stops it.
+#[cfg(any(target_os = "macos", windows))]
+fn launcher() -> Result<()> {
+    runtime()?.block_on(rtkd_core::sandbox::launcher::run(
+        async {
+            let _ = shutdown_signal().await;
+        },
+        rtkd_core::service::notify_ready,
+    ))
 }
 async fn shutdown_signal() -> std::io::Result<()> {
     #[cfg(unix)]

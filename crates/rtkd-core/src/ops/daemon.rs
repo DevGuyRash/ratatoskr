@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Shutdown of the endpoint supervisor is owned by `rtkd run`, never by a detached task.
 #[derive(Clone)]
 pub struct Lifecycle {
-    #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+    #[cfg(all(any(unix, windows), feature = "egress-proxy"))]
     pub(crate) approvals: crate::secret_run::implementation::PendingApprovals,
     endpoint_running: Arc<AtomicBool>,
     veiled_available: Arc<AtomicBool>,
@@ -19,7 +19,7 @@ pub struct Lifecycle {
 impl Default for Lifecycle {
     fn default() -> Self {
         Self {
-            #[cfg(all(target_os = "linux", feature = "egress-proxy"))]
+            #[cfg(all(any(unix, windows), feature = "egress-proxy"))]
             approvals: Default::default(),
             endpoint_running: Arc::new(AtomicBool::new(true)),
             veiled_available: Default::default(),

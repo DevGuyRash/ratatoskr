@@ -46,7 +46,7 @@ const MAX_CREDENTIAL: usize = 4096;
 pub(super) const ABSENT: &str = if cfg!(target_os = "linux") {
     "nothing starts it: run `systemctl --user enable --now rtkd-starter` as the account that operates this service"
 } else {
-    "nothing starts it: run `rtkd agent-starter` in the session of the account that operates this service"
+    "nothing starts it: it runs while the account that operates this service is logged in"
 };
 
 /// One run for the starter. It names the agent and no program.
@@ -495,6 +495,13 @@ pub async fn run() -> Result<()> {
         return Err(Error::denied(
             "agents are started by the account that operates the service, never by an administrator",
         ));
+    }
+    // launchd starts it for everybody who logs in.
+    #[cfg(target_os = "macos")]
+    if Installation::load()
+        .is_ok_and(|installation| installation.operator_uid() != rtk_ipc::current_user_id())
+    {
+        return Ok(());
     }
     let mut held = Held::default();
     let mut said = None;

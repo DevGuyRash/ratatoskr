@@ -24,10 +24,11 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWriteExt, DuplexStream},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream},
     process::{Child, Command},
     sync::{mpsc, watch},
 };
+use tokio_util::task::AbortOnDropHandle;
 
 /// The image the operator builds. No registry can serve a name of this machine, so a missing image
 /// is never replaced by somebody else's.
@@ -90,14 +91,111 @@ pub(crate) fn account_environment() -> impl Iterator<Item = (&'static str, std::
         .filter_map(|name| Some((*name, std::env::var_os(name)?)))
 }
 
-/// The program that runs the machines.
+/// Who starts the machines.
 #[derive(Clone, Debug)]
-pub struct Runtime {
-    program: PathBuf,
+pub struct Runtime(Source);
+#[derive(Clone, Debug)]
+enum Source {
+    /// A program of this account: `container`, `wslc`, or one that takes the same arguments.
+    Program(PathBuf),
+    /// The launcher service of a system install ([`super::launcher`]), and its account.
+    #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+    Service { socket: PathBuf, account: u32 },
+}
+
+/// A machine that was started: the stream to its guest, and what ends it.
+pub(super) struct Begun {
+    pub input: Box<dyn AsyncWrite + Send + Unpin>,
+    pub output: Box<dyn AsyncRead + Send + Unpin>,
+    pub held: Held,
+}
+/// What keeps a machine. Dropping it ends the machine too, only less promptly.
+pub(super) enum Held {
+    Command {
+        program: PathBuf,
+        name: String,
+        child: Box<Child>,
+    },
+    /// The launcher service ends the machine when its connection closes.
+    #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+    Service,
+    #[cfg(target_os = "freebsd")]
+    Jail(super::jail::Jail),
+}
+impl Held {
+    pub async fn end(&mut self) {
+        match self {
+            Self::Command {
+                program,
+                name,
+                child,
+            } => {
+                answers(program, &["rm", "--force", name]).await;
+                let _ = child.kill().await;
+            }
+            #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+            Self::Service => {}
+            #[cfg(target_os = "freebsd")]
+            Self::Jail(jail) => jail.end().await,
+        }
+    }
+}
+
+fn command(program: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    command
+}
+/// Whether an order to `program` succeeds.
+pub(super) async fn answers(program: &Path, args: &[&str]) -> bool {
+    answers_within(ANSWER, program, args).await
+}
+pub(super) async fn answers_within(limit: Duration, program: &Path, args: &[&str]) -> bool {
+    let answer = tokio::time::timeout(limit, command(program, args).status()).await;
+    matches!(answer, Ok(Ok(status)) if status.success())
 }
 
 impl Runtime {
-    /// The runtime of this system, or what to install.
+    /// What starts the machines this process of the daemon asks for: the launcher service for a
+    /// service of a system install, and otherwise the runtime of its own account.
+    #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+    pub fn of_daemon() -> Result<Self> {
+        match crate::service::Installation::for_service() {
+            Ok(installation) if installation.is_service(rtk_ipc::current_user_id()) => {
+                Self::service(&installation)
+            }
+            _ => Self::installed(),
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+    fn service(installation: &crate::service::Installation) -> Result<Self> {
+        Ok(Self(Source::Service {
+            socket: crate::service::launcher_socket(),
+            account: installation.launcher_uid()?,
+        }))
+    }
+    /// Whether the machines come from the launcher service of a system install.
+    #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+    pub fn is_service(&self) -> bool {
+        matches!(self.0, Source::Service { .. })
+    }
+    /// On FreeBSD only a service that root installed can make a jail, for whichever account.
+    #[cfg(target_os = "freebsd")]
+    pub fn installed() -> Result<Self> {
+        let installation = crate::service::Installation::for_service().map_err(|_| {
+            Error::absent(
+                "agent confinement needs a system install, whose launcher makes the jails: run `rtk install --system` as root",
+            )
+        })?;
+        Self::service(&installation)
+    }
+    /// The runtime of this account, or what to install.
+    #[cfg(not(target_os = "freebsd"))]
     pub fn installed() -> Result<Self> {
         let (places, absent): (&[&str], _) = if cfg!(target_os = "macos") {
             (
@@ -116,28 +214,20 @@ impl Runtime {
             .iter()
             .map(PathBuf::from)
             .find(|program| program.is_file())
-            .map(|program| Self { program })
+            .map(Self::at)
             .ok_or_else(|| Error::absent(absent))
     }
     /// A program that takes the same arguments.
     pub fn at(program: impl Into<PathBuf>) -> Self {
-        Self {
-            program: program.into(),
+        Self(Source::Program(program.into()))
+    }
+    /// The program itself, where this account runs one.
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn program(&self) -> Option<&Path> {
+        match &self.0 {
+            Source::Program(program) => Some(program),
+            Source::Service { .. } => None,
         }
-    }
-    fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(&self.program);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        command
-    }
-    async fn answers(&self, args: &[&str]) -> bool {
-        let answer = tokio::time::timeout(ANSWER, self.command(args).status()).await;
-        matches!(answer, Ok(Ok(status)) if status.success())
     }
 
     /// Start a machine that only observes itself, and say what it found.
@@ -147,11 +237,11 @@ impl Runtime {
                 machine.terminate().await;
                 None
             }
-            Err(error) => Some(error.context().unwrap_or("virtual machine").to_owned()),
+            Err(error) => Some(error.reason().unwrap_or("virtual machine").to_owned()),
         };
         SandboxSupport {
             // The system-call filter is part of the guest's construction.
-            seccomp: found.is_none(),
+            seccomp: found.is_none() && !cfg!(target_os = "freebsd"),
             complete_construction: found.is_none(),
             refusal: found.is_some().then_some(Outcome::CapabilityAbsent),
             failed_layer: found,
@@ -169,8 +259,29 @@ impl Runtime {
         self.start(Some(request)).await
     }
 
-    async fn start(&self, request: Option<SandboxRequest>) -> Result<Machine> {
-        if !self.answers(&["image", "inspect", IMAGE]).await {
+    /// Start a machine with `workspace` in it, and connect to its guest.
+    pub(super) async fn begin(&self, workspace: Option<&Path>) -> Result<Begun> {
+        #[cfg_attr(
+            target_os = "linux",
+            expect(
+                clippy::infallible_destructuring_match,
+                reason = "Linux has no launcher service"
+            )
+        )]
+        let program = match &self.0 {
+            Source::Program(program) => program,
+            #[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
+            Source::Service { socket, account } => {
+                let stream = super::launcher::order(socket, *account, workspace).await?;
+                let (output, input) = tokio::io::split(stream);
+                return Ok(Begun {
+                    input: Box::new(input),
+                    output: Box::new(output),
+                    held: Held::Service,
+                });
+            }
+        };
+        if !answers(program, &["image", "inspect", IMAGE]).await {
             return Err(Error::absent(
                 "there is no image `localhost/ratatoskr-agent` with the agents' programs: build one as the operator guide says",
             ));
@@ -178,10 +289,10 @@ impl Runtime {
         let mut unique = [0; 8];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut unique);
         let name = format!("rtk-agent-{:016x}", u64::from_be_bytes(unique));
-        let mut command = self.command(&["run", "--rm", "--interactive", "--name", &name]);
+        let mut command = command(program, &["run", "--rm", "--interactive", "--name", &name]);
         command.args(["--network", "none", "--cap-drop", "ALL", "--user", "0"]);
         command.args(["--tmpfs", "/tmp", "--entrypoint", GUEST]);
-        if let Some(workspace) = request.as_ref().and_then(|r| r.workspace.as_deref()) {
+        if let Some(workspace) = workspace {
             command.arg("--volume").arg(volume(workspace)?);
         }
         let mut child = command
@@ -190,10 +301,29 @@ impl Runtime {
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|_| Error::absent("the program that runs virtual machines"))?;
-        let (Some(input), Some(mut output)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(Error::absent("virtual machine connection"));
         };
-        let (link, _) = Link::new(input);
+        Ok(Begun {
+            input: Box::new(input),
+            output: Box::new(output),
+            held: Held::Command {
+                program: program.clone(),
+                name,
+                child: Box::new(child),
+            },
+        })
+    }
+
+    async fn start(&self, request: Option<SandboxRequest>) -> Result<Machine> {
+        let workspace = request.as_ref().and_then(|r| r.workspace.clone());
+        let Begun {
+            input,
+            mut output,
+            mut held,
+        } = self.begin(workspace.as_deref()).await?;
+        let (link, writer) = Link::new(input);
+        let writer = AbortOnDropHandle::new(writer);
         let greeting = async {
             link.send(Frame::setup(&Plan {
                 protocol: PROTOCOL,
@@ -205,14 +335,10 @@ impl Runtime {
         let report = match tokio::time::timeout(START, greeting).await {
             Ok(Ok(report)) => report,
             Ok(Err(_)) => {
-                return self
-                    .refuse(&name, "the virtual machine did not start")
-                    .await;
+                return refuse(&mut held, "the virtual machine did not start").await;
             }
             Err(_) => {
-                return self
-                    .refuse(&name, "the virtual machine did not answer in time")
-                    .await;
+                return refuse(&mut held, "the virtual machine did not answer in time").await;
             }
         };
         let address = match (report.protocol, report.refusal, report.address) {
@@ -224,16 +350,14 @@ impl Runtime {
                     .filter(|c| !c.is_control())
                     .take(200)
                     .collect();
-                self.remove(&name).await;
+                held.end().await;
                 return Err(Error::Explained {
                     outcome: Outcome::CapabilityAbsent,
                     reason,
                 });
             }
             _ => {
-                return self
-                    .refuse(&name, "the image holds another version of rtkd")
-                    .await;
+                return refuse(&mut held, "the image holds another version of rtkd").await;
             }
         };
         note!(
@@ -247,11 +371,10 @@ impl Runtime {
         tokio::spawn(async move { carrier.carry(attached, inside).await });
         let (opened, connections) = mpsc::channel(MAX_CONNECTIONS);
         let (ending, ended) = watch::channel(None);
-        tokio::spawn(receive(link, output, opened, ending));
+        let receiver = tokio::spawn(receive(link, output, opened, ending));
         Ok(Machine {
-            runtime: self.clone(),
-            name,
-            child,
+            held,
+            tasks: (writer, AbortOnDropHandle::new(receiver)),
             address,
             ended,
             gate: Some(gate),
@@ -259,18 +382,16 @@ impl Runtime {
             evidence: SandboxEvidence { _private: () },
         })
     }
-    async fn refuse<T>(&self, name: &str, reason: &'static str) -> Result<T> {
-        note!(
-            Warn,
-            Step::CellPrepare,
-            "an agent's virtual machine was refused"
-        );
-        self.remove(name).await;
-        Err(Error::absent(reason))
-    }
-    async fn remove(&self, name: &str) {
-        self.answers(&["rm", "--force", name]).await;
-    }
+}
+
+async fn refuse<T>(held: &mut Held, reason: &'static str) -> Result<T> {
+    note!(
+        Warn,
+        Step::CellPrepare,
+        "an agent's virtual machine was refused"
+    );
+    held.end().await;
+    Err(Error::absent(reason))
 }
 
 /// `host:guest`, which both runtimes read. A path that would say something else in it is refused.
@@ -331,12 +452,12 @@ async fn receive(
     }
 }
 
-/// A running machine. Dropping it ends the runtime's command, whose closed input ends the guest
-/// and with it the machine.
+/// A running machine. Dropping it closes the connection, which ends the guest and with it
+/// the machine.
 pub struct Machine {
-    runtime: Runtime,
-    name: String,
-    child: Child,
+    held: Held,
+    /// The two ends of the connection to the guest, which ends without them.
+    tasks: (AbortOnDropHandle<Result<()>>, AbortOnDropHandle<()>),
     address: SocketAddr,
     ended: watch::Receiver<Option<Ended>>,
     gate: Option<DuplexStream>,
@@ -381,8 +502,9 @@ impl Machine {
     }
     /// End the machine and everything in it.
     pub async fn terminate(&mut self) {
-        self.runtime.remove(&self.name).await;
-        let _ = self.child.kill().await;
+        self.held.end().await;
+        self.tasks.0.abort();
+        self.tasks.1.abort();
     }
 }
 

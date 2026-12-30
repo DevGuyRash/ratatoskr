@@ -419,19 +419,56 @@ fn placeholder(custodian: &Custodian) -> String {
     placeholder
 }
 
+/// Where the confined tool's connections come from.
+pub enum ToolConnections {
+    /// A loopback listener in the tool's own network.
+    Listener(tokio::net::TcpListener),
+    /// The streams of a machine without a network, and the address the tool knows them by.
+    Machine {
+        address: std::net::SocketAddr,
+        opened: mpsc::Receiver<tokio::io::DuplexStream>,
+    },
+}
+impl ToolConnections {
+    fn address(&self) -> Result<std::net::SocketAddr> {
+        match self {
+            Self::Listener(listener) => listener
+                .local_addr()
+                .map_err(|_| Error::failed("proxy listener")),
+            Self::Machine { address, .. } => Ok(*address),
+        }
+    }
+    /// Serve the next connection. A machine that ended makes none.
+    async fn next(
+        &mut self,
+        session: &Arc<Session>,
+    ) -> futures::future::BoxFuture<'static, Result<()>> {
+        match self {
+            Self::Listener(listener) => {
+                let (stream, _) = crate::serve::accept_tcp(listener).await;
+                Box::pin(connect(stream, session.clone()))
+            }
+            Self::Machine { opened, .. } => match opened.recv().await {
+                Some(stream) => Box::pin(connect(stream, session.clone())),
+                None => std::future::pending().await,
+            },
+        }
+    }
+}
+
 /// A custodian-owned proxy session. Dropping `serve` cancels its JoinSet and closes all client
 /// connections. The caller owns the task running `serve` and its shutdown future.
 pub struct EgressProxy {
-    listener: tokio::net::TcpListener,
+    tool: ToolConnections,
     session: Arc<Session>,
     info: ProxyInfo,
 }
 impl EgressProxy {
-    /// Bind to an already-created listener inside the confined tool's network path. The
+    /// Serve the connections of a tool that has no other network path. The
     /// supervisor supplies the gate channel; the only mutable authority is a per-request passport.
     pub async fn new(
         custodian: Custodian,
-        listener: tokio::net::TcpListener,
+        tool: ToolConnections,
         handle: SecretHandleId,
         use_name: String,
         cell_key: VerifyingKey,
@@ -622,14 +659,12 @@ impl EgressProxy {
         let placeholder_scrubber = crate::scrub::Scrubber::new(placeholder.as_bytes());
         let info = ProxyInfo {
             veiled,
-            address: listener
-                .local_addr()
-                .map_err(|_| Error::failed("proxy listener"))?,
+            address: tool.address()?,
             ca_der: issuer.der().to_vec(),
             placeholder: placeholder.clone(),
         };
         Ok(Self {
-            listener,
+            tool,
             session: Arc::new(Session {
                 custodian,
                 handle,
@@ -662,7 +697,7 @@ impl EgressProxy {
     pub fn output_collector(&self) -> OutputCollector {
         OutputCollector(self.session.clone())
     }
-    pub async fn serve(self, shutdown: impl Future<Output = ()>) -> Result<()> {
+    pub async fn serve(mut self, shutdown: impl Future<Output = ()>) -> Result<()> {
         let mut tasks = JoinSet::new();
         let lifetime = self
             .session
@@ -676,10 +711,8 @@ impl EgressProxy {
                 () = &mut shutdown => break,
                 () = &mut expiry => break,
                 Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-                accepted = crate::serve::accept_tcp(&self.listener), if tasks.len() < MAX_CONNECTIONS => {
-                    let (stream, _) = accepted;
-                    let session = self.session.clone();
-                    tasks.spawn(async move { let _ = connect(stream, session).await; });
+                connection = self.tool.next(&self.session), if tasks.len() < MAX_CONNECTIONS => {
+                    tasks.spawn(async move { let _ = connection.await; });
                 }
             }
         }
@@ -688,7 +721,10 @@ impl EgressProxy {
     }
 }
 
-async fn connect(stream: tokio::net::TcpStream, session: Arc<Session>) -> Result<()> {
+async fn connect(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    session: Arc<Session>,
+) -> Result<()> {
     let (upgrade_tx, upgrade_rx) = oneshot::channel();
     let upgrade_tx = Arc::new(Mutex::new(Some(upgrade_tx)));
     let deadline = request_deadline(session.veiled);

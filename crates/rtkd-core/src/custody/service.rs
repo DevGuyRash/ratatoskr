@@ -568,9 +568,9 @@ impl ServicePeer {
                 "SC-2 is not in force, so do not count your keys as separated from the agents of your account: {error}"
             ));
         }
-        #[cfg(any(target_os = "macos", windows))]
-        {
-            // `rtk run` confines no program on these systems.
+        #[cfg(not(target_os = "linux"))]
+        if crate::sandbox::machine::Runtime::of_daemon().is_err() {
+            // Nothing here starts the machine `rtk run` confines its program in.
             let contained = "secret.s2.contained"
                 .parse()
                 .map_err(|_| Error::malformed("unavailable capability"))?;
