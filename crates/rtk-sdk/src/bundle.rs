@@ -149,11 +149,7 @@ fn restricted(ctx: &Ctx<'_>, item: &BundleItem, freshness: Option<&Outcome>) -> 
             .is_some_and(|held| {
                 held.reference() == message && held.status == MessageStatus::HistoryOnly
             }),
-        Some(Outcome::OfflineStale) => {
-            dispatch::inbox_entry(ctx.tx, message)?.is_some_and(|entry| {
-                entry.message == message && entry.state == InboxState::Held(Outcome::OfflineStale)
-            })
-        }
+        Some(Outcome::OfflineStale) => offline_stale(ctx.tx, message)?,
         _ => false,
     })
 }
@@ -904,12 +900,7 @@ impl Endpoint {
     pub async fn release_offline_stale(&self) -> Result<usize> {
         self.run_changed(|ctx| {
             let released = release_synchronized(ctx)?;
-            if released == 0
-                && !ctx
-                    .tx
-                    .scan::<rtk_types::MessageRef>(OFFLINE, &[])?
-                    .is_empty()
-            {
+            if released == 0 && ctx.tx.any_with_prefix(OFFLINE, &[])? {
                 return Err(Outcome::OfflineStale.into());
             }
             Ok(released)
@@ -922,15 +913,26 @@ impl Endpoint {
 // and visit only these rows when the endpoint receives authoritative heads.
 pub(crate) const OFFLINE: &str = "offline-stale";
 
+pub(crate) fn offline_stale(
+    tx: &crate::store::Tx<'_>,
+    message: rtk_types::MessageRef,
+) -> Result<bool> {
+    Ok(tx.get::<rtk_types::MessageRef>(
+        OFFLINE,
+        &crate::store::seq_key(message.space, message.seq),
+    )? == Some(message))
+}
+
+pub(crate) fn synchronized(ctx: &Ctx<'_>, space: SpaceId) -> Result<bool> {
+    Ok(FreshnessStamp::missing(&high_water(ctx, space)?).is_empty())
+}
+
 pub(crate) fn release_synchronized(ctx: &Ctx<'_>) -> Result<usize> {
     let mut released = 0;
     let mut last = None;
     for (key, message) in ctx.tx.scan::<rtk_types::MessageRef>(OFFLINE, &[])? {
         if last.is_none_or(|(space, _)| space != message.space) {
-            last = Some((
-                message.space,
-                FreshnessStamp::missing(&high_water(ctx, message.space)?).is_empty(),
-            ));
+            last = Some((message.space, synchronized(ctx, message.space)?));
         }
         if !matches!(last, Some((_, true))) {
             continue;

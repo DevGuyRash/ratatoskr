@@ -1850,8 +1850,16 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
                 .flatten();
             // Keep the signed grant as evidence. It never schedules work from a file,
             // even when this delivery waited behind a gap across a restart (§5.1).
-            let bundle_state = crate::InboxState::bundle_hold(freshness.as_ref())
-                .or_else(|| bundled.then_some(crate::InboxState::InboxOnly));
+            // A gap can outlast the missing feeds. Check before this item
+            // advances the generation, and never promote history to live work.
+            let bundle_state = match crate::InboxState::bundle_hold(freshness.as_ref()) {
+                Some(crate::InboxState::Held(Outcome::OfflineStale))
+                    if crate::bundle::synchronized(ctx, statement.space)? =>
+                {
+                    Some(crate::InboxState::InboxOnly)
+                }
+                state => state.or_else(|| bundled.then_some(crate::InboxState::InboxOnly)),
+            };
             let live = bundle_state.is_none();
             ctx.tx.raw().execute_batch("SAVEPOINT rtk_item")?;
             ctx.unjudged.set(false);
@@ -3496,10 +3504,7 @@ impl HistoryEntry {
             host_readable,
             status: match record.status {
                 MessageStatus::Validated
-                    if tx.exists(
-                        crate::bundle::OFFLINE,
-                        &seq_key(record.reference().space, record.reference().seq),
-                    )? =>
+                    if crate::bundle::offline_stale(tx, record.reference())? =>
                 {
                     HistoryStatus::OfflineStale
                 }

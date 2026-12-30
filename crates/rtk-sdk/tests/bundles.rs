@@ -401,17 +401,56 @@ async fn a_request_imported_from_a_stale_bundle_is_history_and_never_executable(
     b.close().await;
 }
 
+async fn without_kt(pki: &Pki, seed: u64) -> Member {
+    let mut partial = pki.feeds(1);
+    partial.statement.kt_head = None;
+    partial.statement.kt_at = None;
+    partial = rtk_proto::Signed::sign(partial.statement, &pki.broker).unwrap();
+    Member::enroll_with_feeds(pki, seed, PrincipalKind::Human, partial).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_item_buffered_across_feed_sync_needs_no_second_sync() {
+    let _serial = FAILPOINTS.lock().await;
+    let pki = common::system_pki();
+    let alice = Member::enroll(&pki, 83, PrincipalKind::Human).await;
+    let bob = without_kt(&pki, 84).await;
+    let (space, sent) = offline_history(&pki, &alice, &bob, 2).await;
+    let files = alice
+        .endpoint
+        .export_bundle_with_options(
+            space,
+            Seq(sent[0].seq.0 - 1),
+            rtk_proto::MAX_BUNDLE_LEN,
+            1,
+            false,
+        )
+        .await
+        .unwrap();
+    let tail = bob.endpoint.import_bundle(files[1].clone()).await.unwrap();
+    assert_eq!(tail.freshness, Some(Outcome::OfflineStale));
+    assert_eq!(tail.items[0].waiting_for, Some((space, sent[0].seq)));
+    bob.endpoint.apply_feeds(pki.feeds(1)).await.unwrap();
+    bob.endpoint.import_bundle(files[0].clone()).await.unwrap();
+    assert_eq!(
+        bob.endpoint
+            .inbox_entry(sent[1])
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        InboxState::InboxOnly
+    );
+    assert_eq!(text_of(&bob, sent[1]).await, "offline 1");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_importer_missing_a_mark_holds_content_offline_stale_until_it_syncs() {
     let _serial = FAILPOINTS.lock().await;
     let pki = common::system_pki();
     let alice = Member::enroll(&pki, 67, PrincipalKind::Human).await;
     // Bob never obtained a KT head (T-BUN-3: an endpoint without marks).
-    let mut partial = pki.feeds(1);
-    partial.statement.kt_head = None;
-    partial.statement.kt_at = None;
-    partial = rtk_proto::Signed::sign(partial.statement, &pki.broker).unwrap();
-    let bob = Member::enroll_with_feeds(&pki, 68, PrincipalKind::Human, partial).await;
+    let bob = without_kt(&pki, 68).await;
     let broker = pki.sqlite_broker();
     let (space, mut sent) = offline_history_at(&pki, &broker, &alice, &bob, 1).await;
     let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());

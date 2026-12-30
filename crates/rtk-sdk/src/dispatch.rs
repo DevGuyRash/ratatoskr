@@ -2149,9 +2149,7 @@ pub(crate) fn sealed_view(
         }
         None => SealedBodyView::of(body, reply, reply_meta),
     };
-    view.offline_stale = ctx
-        .tx
-        .exists(crate::bundle::OFFLINE, &seq_key(message.space, message.seq))?;
+    view.offline_stale = crate::bundle::offline_stale(ctx.tx, message)?;
     if let Payload::Result(result) = &mut view.payload {
         result.status = crate::request::told(ctx, message.space, result)?;
     }
