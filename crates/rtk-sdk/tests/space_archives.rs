@@ -927,6 +927,7 @@ async fn postgres_world() -> Option<(
     let clock = Arc::new(ManualClock::new(Timestamp::from_millis(start)));
     let deployment = Deployment::with_stores(
         clock.clone(),
+        deployment::SEED,
         primary,
         authority,
         evidence,

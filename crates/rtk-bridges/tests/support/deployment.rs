@@ -138,7 +138,7 @@ fn broker_signer(seed: &[u8; 32]) -> SigningKey {
     .unwrap();
     SigningKey::generate(&mut SeededRng::from_seed(*signing_seed), KeyClass::Broker)
 }
-const SEED: [u8; 32] = [61; 32];
+pub const SEED: [u8; 32] = [61; 32];
 impl Deployment {
     pub async fn start() -> Self {
         Self::start_on(Arc::new(rtk_env::SystemClock)).await

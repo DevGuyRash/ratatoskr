@@ -241,6 +241,7 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
         appointment: Option<Appointment>,
     ) -> rtk_broker::BrokerResult<Broker<P, J>> {
         let keys = BrokerKeys::from_seed(&seed, "rtk.broker.kt")?;
+        self.leave_seed(&seed);
         let leases = Leases::single(keys.broker_id());
         let mut builder = BrokerBuilder::new(
             self.primary.clone(),
@@ -276,6 +277,26 @@ impl<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static> Wor
             builder = builder.succeed(decision);
         }
         builder.start().await
+    }
+
+    /// Every server leaves its seed with the surviving files, as the launcher does.
+    fn leave_seed(&self, seed: &[u8; 32]) {
+        use std::io::Write;
+        let first = self.env.path("first");
+        let dir = match *seed {
+            SECOND => first.join("sequencer-2"),
+            THIRD => first.join("sequencer-3"),
+            FOURTH => first.join("sequencer-4"),
+            _ => first,
+        };
+        let file = dir.join("broker.seed");
+        if !file.exists() {
+            std::fs::create_dir_all(&dir).unwrap();
+            rtk_crypto::private_fs::create(file)
+                .unwrap()
+                .write_all(seed)
+                .unwrap();
+        }
     }
 
     async fn propose(&self, space: SpaceId, seed: [u8; 32]) -> rtk_broker::BrokerResult<Proposal> {
@@ -434,6 +455,206 @@ fn a_transparent_group_protects_bundles_after_restart_without_its_home() {
         a.client.stop().await.unwrap();
         second.shutdown().await;
     });
+}
+
+#[test]
+fn one_missing_file_is_withheld_alone() {
+    run_journey(|| async { files_part_ways(World::new().await, true).await });
+}
+
+#[test]
+fn a_lost_server_key_withholds_every_file_and_no_message() {
+    run_journey(|| async { files_part_ways(World::new().await, false).await });
+}
+
+#[test]
+fn one_missing_file_is_withheld_alone_on_postgresql() {
+    run_journey(|| async {
+        if let Some(world) = postgres_world().await {
+            files_part_ways(world, true).await;
+        }
+    });
+}
+
+/// §18.4 AT-SUC-11. One file is missing. Another one had ended by its own time and was swept
+/// while its message lives. The last message was deleted with its file. The takeover goes on
+/// with the rest, wherever it is interrupted.
+async fn files_part_ways<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
+    world: World<P, J>,
+    predecessor: bool,
+) {
+    let env = &world.env;
+    let first = world.start(env.seed, None).await.unwrap();
+    let mut a = Seat::new(env, &world.pki, &first, 9264).await;
+    let space = a
+        .member
+        .endpoint
+        .create_space(
+            world.pki.template(rtk_policy::SpaceTemplate::Team),
+            SpaceKind::Group,
+        )
+        .await
+        .unwrap();
+    a.member
+        .endpoint
+        .publish_space(&a.client, space)
+        .await
+        .unwrap();
+    a.client.register_endpoint_state().await.unwrap();
+    name_successor(&a, space).await;
+    let hex = data_encoding::HEXLOWER;
+    let folders = env.path("first/blobs").join(hex.encode(space.as_bytes()));
+    let mut kept = Vec::new();
+    for files in [&["kept", "lost", "timed"][..], &["deleted"]] {
+        let owner = &a.member.endpoint;
+        let mut compose = rtk_sdk::Compose::new(
+            space,
+            owner.space_info(space).await.unwrap().main_thread,
+            rtk_proto::Payload::Text(rtk_proto::TextPayload {
+                text: files[0].into(),
+                supersedes: None,
+            }),
+        );
+        let mut paths = Vec::new();
+        for name in files {
+            let mut file = owner
+                .prepare_attachment(
+                    space,
+                    std::io::Cursor::new(name.as_bytes().to_vec()),
+                    format!("{name}.txt"),
+                    "text/plain".into(),
+                    4096,
+                    &a.client,
+                )
+                .await
+                .unwrap();
+            paths.push(folders.join(hex.encode(&file.info().ciphertext_hash)));
+            if *name == "timed" {
+                file = file
+                    .expire_after(rtk_types::DurationMs::from_mins(1))
+                    .unwrap();
+            }
+            compose.attachments.push(file);
+        }
+        let id = owner.send(compose).await.unwrap();
+        let seq = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
+        sdk::eventually(owner, || async {
+            owner.space_info(space).await.unwrap().cursor >= seq
+        })
+        .await;
+        kept.push((owner.sent_ref(id).await.unwrap(), paths));
+    }
+    let [(message, files), (last, deleted)] = <[_; 2]>::try_from(kept).unwrap();
+    let burn = a.member.endpoint.request_burn(last).await.unwrap();
+    a.client.burn(burn).await.unwrap();
+    a.client.synchronize_burns().await.unwrap();
+    a.client.stop().await.unwrap();
+    first.shutdown().await;
+    // The next start of the old server sweeps what has ended.
+    world.clock.set(120_000);
+    let swept = world.start(env.seed, None).await.unwrap();
+    tokio::time::timeout(sdk::WAIT, async {
+        while files[2].exists() || deleted[0].exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the old server removed the ended files");
+    swept.shutdown().await;
+    std::fs::remove_dir_all(&files[1]).unwrap();
+    assert!(files[0].exists());
+    if !predecessor {
+        std::fs::remove_file(env.path("first/broker.seed")).unwrap();
+    }
+
+    let proposal = world.propose(space, SECOND).await.unwrap();
+    let vote = a.vote(&proposal).await;
+    let decision = Appointment {
+        continuity: None,
+        statement: vote.statement.decision.clone(),
+        votes: vec![vote],
+    };
+    for point in [
+        "succession.after_primary",
+        "succession.after_authority_fence",
+        "succession.after_evidence_fence",
+        "journal.after_domain_write",
+        "succession.after_apply",
+        "succession.after_files",
+    ] {
+        failpoints::set(point, Action::Error);
+        let stopped = world.start(SECOND, Some(decision.clone())).await;
+        failpoints::remove(point);
+        assert!(stopped.is_err(), "{point}");
+        // Neither what travels nor what the new server keeps names a file.
+        for (table, column) in [("space_log", "ciphertext"), ("registers", "value")] {
+            let present = match env.backend {
+                Backend::Sqlite => format!("instr({column},$1)>0"),
+                Backend::Postgres => format!("position($1::bytea in {column})>0"),
+            };
+            let sql = format!("SELECT count(*) FROM {table} WHERE {present}");
+            let name = files[0].file_name().unwrap().to_str().unwrap();
+            let hash = hex.decode(name.as_bytes()).unwrap();
+            let found = env
+                .query_count_in(
+                    &Stores::main(env),
+                    common::Db::Primary,
+                    &sql,
+                    &[common::SqlParam::Bytes(hash)],
+                )
+                .await;
+            assert_eq!(found, 0, "{point} {table}");
+        }
+    }
+    let mut second = world.start(SECOND, Some(decision.clone())).await.unwrap();
+    a.member
+        .endpoint
+        .adopt_succession(proposal, decision, second.installed(space).await.unwrap())
+        .await
+        .unwrap();
+    // The first file stays while its folder does. Then it is reported as well, and still
+    // neither the server nor the messages are held up.
+    for (round, withheld, missing) in [(0, 1, 1), (1, 1, 1), (2, 2, 2)] {
+        let withheld = if predecessor { withheld } else { 2 };
+        let missing = if predecessor { missing } else { 1 };
+        if round > 0 {
+            a.client.stop().await.unwrap();
+            second.shutdown().await;
+            if round == 2 && predecessor {
+                std::fs::remove_dir_all(&files[0]).unwrap();
+            }
+            second = world.start(SECOND, None).await.unwrap();
+        }
+        a.connect(&world, space, second.local_addr()).await;
+        let owner = &a.member.endpoint;
+        let lost = owner.lost_files(space).await.unwrap().unwrap();
+        assert_eq!(
+            (lost.withheld, lost.missing),
+            (withheld, missing),
+            "{round}"
+        );
+        for (index, text) in [b"kept".as_slice(), b"lost", b"timed"].iter().enumerate() {
+            let read = owner.read_attachment(message, index, 4096, &a.client).await;
+            if index == 0 && predecessor && round < 2 {
+                assert_eq!(read.unwrap().as_slice(), *text);
+                continue;
+            }
+            let error = read.unwrap_err();
+            if index == 2 {
+                assert_eq!(error.outcome(), Outcome::TargetBurned);
+            } else {
+                assert_eq!(error.outcome(), Outcome::NotFound);
+                assert!(error.explanation().unwrap().contains("share it again"));
+            }
+        }
+        let rtk_proto::Payload::Text(text) = owner.body(message).await.unwrap().payload else {
+            panic!("the message itself moved")
+        };
+        assert_eq!(text.text, "kept");
+    }
+    a.say(space, "the conversation goes on").await;
+    a.client.stop().await.unwrap();
+    second.shutdown().await;
 }
 
 #[test]
@@ -1590,9 +1811,14 @@ async fn temporary_administrator(expire_before_transfer: bool) {
 }
 
 async fn postgres_journey(lose_quorum: bool) {
-    let Some(env) = Env::new(Backend::Postgres).await else {
-        return;
-    };
+    if let Some(world) = postgres_world().await {
+        journey(world, lose_quorum).await;
+    }
+}
+
+async fn postgres_world()
+-> Option<World<rtk_store_pg::PostgresPrimaryStore, rtk_store_pg::PostgresJournalStore>> {
+    let env = Env::new(Backend::Postgres).await?;
     let pg = env.pg.as_ref().unwrap();
     let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pg.pool(&pg.primary, 16))
         .await
@@ -1605,11 +1831,7 @@ async fn postgres_journey(lose_quorum: bool) {
         rtk_store_pg::PostgresJournalStore::from_pool(pg.pool(&pg.evidence, 8), &primary)
             .await
             .unwrap();
-    journey(
-        World::with_stores(primary, authority, evidence, env),
-        lose_quorum,
-    )
-    .await;
+    Some(World::with_stores(primary, authority, evidence, env))
 }
 
 // A genuine signature and a self-consistent chain are insufficient. A new
@@ -1667,6 +1889,21 @@ impl Drop for PendingUnlink {
     fn drop(&mut self) {
         failpoints::remove(Self::POINT);
     }
+}
+
+/// Both files of the first message still open, and nothing was reported lost.
+async fn files_stay(seat: &Seat, space: SpaceId, message: rtk_types::MessageRef) -> bool {
+    let endpoint = &seat.member.endpoint;
+    for (index, text) in [b"before the move".as_slice(), b"still here"]
+        .iter()
+        .enumerate()
+    {
+        let read = endpoint
+            .read_attachment(message, index, 4096, &seat.client)
+            .await;
+        assert_eq!(read.unwrap().as_slice(), *text);
+    }
+    endpoint.lost_files(space).await.unwrap().is_none()
 }
 
 async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 'static>(
@@ -1879,7 +2116,6 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         )
         .await
         .unwrap();
-    let hash = file.info().ciphertext_hash;
     let mut compose = rtk_sdk::Compose::new(
         space,
         owner.space_info(space).await.unwrap().main_thread,
@@ -1889,8 +2125,6 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         }),
     );
     compose.attachments.push(file);
-    // This file stays in place even when the other live file is withheld.
-    // Merely finding a populated directory cannot prove completeness.
     compose.attachments.push(
         owner
             .prepare_attachment(
@@ -1904,8 +2138,8 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             .await
             .unwrap(),
     );
-    // The original time is still in the future after the takeover.
-    // Explicit deletion must win while the folder survives a stop.
+    // The draft's own time is still in the future after the takeover.
+    // Its deletion must win while the folder survives a stop.
     let deadline = pki
         .now()
         .saturating_add(rtk_types::DurationMs::from_days(1));
@@ -1919,12 +2153,20 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             &a.client,
         )
         .await
-        .unwrap()
-        .expire_at(deadline, &a.client)
-        .await
         .unwrap();
     let retired = retiring.info().ciphertext_hash;
-    compose.attachments.push(retiring);
+    let _: rtk_broker::wire::Accepted = a
+        .client
+        .request(
+            &rtk_broker::blob::BlobExpire {
+                space,
+                blob: retired,
+                until: deadline,
+            },
+            sdk::WAIT,
+        )
+        .await
+        .unwrap();
     let id = owner.send(compose).await.unwrap();
     let one = a.client.wait_accepted(id, sdk::WAIT).await.unwrap();
     let attached = owner.sent_ref(id).await.unwrap();
@@ -1950,13 +2192,13 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
         .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
         .join(data_encoding::HEXLOWER.encode(&retired))
         .join("0");
-    let _: rtk_broker::blob::BlobChunk = b.client.request(&read, sdk::WAIT).await.unwrap();
+    let _: rtk_broker::blob::BlobChunk = a.client.request(&read, sdk::WAIT).await.unwrap();
     let interrupted = PendingUnlink::interrupt();
     let reply: rtk_sdk::Result<rtk_broker::wire::Accepted> =
         a.client.request(&deletion, sdk::WAIT).await;
     assert!(reply.is_err());
     let ended: rtk_sdk::Result<rtk_broker::blob::BlobChunk> =
-        b.client.request(&read, sdk::WAIT).await;
+        a.client.request(&read, sdk::WAIT).await;
     assert_eq!(ended.unwrap_err().outcome(), Outcome::NotFound);
     assert!(chunk.is_file());
     a.client.stop().await.unwrap();
@@ -2253,24 +2495,6 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     assert_eq!(authority.head(scope).await.unwrap(), proposal.authority);
     drop(primary.sequenced(space, old).await.unwrap());
 
-    // Withhold the entire directory. The primary has to remember that this
-    // ciphertext exists even when a listing would find nothing.
-    let hex = data_encoding::HEXLOWER;
-    let dir = env
-        .path("first/blobs")
-        .join(hex.encode(space.as_bytes()))
-        .join(hex.encode(&hash));
-    let away = dir.with_extension("away");
-    std::fs::rename(&dir, &away).unwrap();
-    let missing_file = world.start(SECOND, Some(appointment.clone())).await;
-    assert!(matches!(
-        missing_file,
-        Err(rtk_broker::BrokerError::Failed(
-            "missing or damaged sealed attachment"
-        ))
-    ));
-    std::fs::rename(&away, &dir).unwrap();
-    drop(primary.sequenced(space, old).await.unwrap());
     // Simulate an unreadable row in the surviving storage, then restore access.
     let missing = async |flag: bool| {
         if let Some(pg) = &env.pg {
@@ -2412,7 +2636,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     // Read over the replacement connection, not the recipient's cache.
     assert!(pki.now() < deadline);
     let ended: rtk_sdk::Result<rtk_broker::blob::BlobChunk> =
-        b.client.request(&read, sdk::WAIT).await;
+        a.client.request(&read, sdk::WAIT).await;
     assert_eq!(ended.unwrap_err().outcome(), Outcome::NotFound);
     assert!(chunk.is_file());
     drop(interrupted);
@@ -2682,6 +2906,7 @@ async fn journey<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
     );
     assert_eq!(second.installed(space).await.unwrap(), installed);
     a.connect(&world, space, second.local_addr()).await;
+    assert!(files_stay(&a, space, attached).await);
     let again = a.say(space, "five").await;
     assert_eq!(again, Seq(fourth.0 + 1));
     sdk::eventually(&a.member.endpoint, || async {

@@ -104,7 +104,14 @@ pub fn replacement_config<'a>(
         .unwrap();
     let text = returning_config(&state, address)
         .replace("Example Operator", "Replacement Operator")
-        .replace("[state]\n", "[state]\nsuccessor = 2\n");
+        .replace(
+            "[state]\n",
+            // The former key moves there with the home service, if a test keeps one.
+            &format!(
+                "[state]\nsuccessor = 2\nformer_seed = '{}'\n",
+                env.path("home").display()
+            ),
+        );
     fs::write(&replacement, text).unwrap();
     (state, replacement, address)
 }

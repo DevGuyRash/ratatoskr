@@ -10299,6 +10299,11 @@
             "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
           }
         ],
+        "lost_files": {
+          "guidance": "Where a file does not open, ask whoever shared it to share it again.",
+          "missing": 1,
+          "withheld": 2
+        },
         "recovered_from": {
           "agreed": 6,
           "carried": [

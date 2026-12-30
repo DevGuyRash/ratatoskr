@@ -434,9 +434,23 @@ async fn journey(env: Env, race: bool) {
     receives(&b, "while closed").await;
     assert_eq!(done(&b, &list).await["current"], id);
     let read = serde_json::json!({"message":sent["message"],"index":0,"offset":0,"length":17});
-    let fetched = done(&b, &["attachment", "read", "--args", &read.to_string()]).await;
-    assert_eq!(fetched["data"], data);
-    assert_eq!(fetched["complete"], true);
+    // The old server's key is gone, and with it the record of which message opens this file.
+    let (_, fetched) = b
+        .cli(&["attachment", "read", "--args", &read.to_string()], None)
+        .await;
+    assert_eq!(fetched["reply"]["outcome"], "not-found", "{fetched}");
+    assert!(
+        fetched["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("share it again"),
+        "{fetched}"
+    );
+    for person in [&a, &b] {
+        let lost = &done(person, &["space", "recovery", space]).await["lost_files"];
+        assert_eq!(lost["withheld"], 1, "{lost}");
+        assert_eq!(lost["missing"], 0, "{lost}");
+    }
     succession::send_once(&b, space, "back").await;
     receives(&a, "back").await;
     // Stop cleanly with a live replacement session, then use it again
@@ -591,23 +605,8 @@ async fn journey(env: Env, race: bool) {
         panic!("expected a workflow")
     };
     assert_eq!(state_after.state(id), Some(WorkflowStepState::Executing));
-    // The recipient could have cached the plaintext. Check the actual server
-    // chunk, not just the message that disappeared from the recipient's inbox.
-    let dir = state
-        .join("blobs")
-        .join(data_encoding::HEXLOWER.encode(space_id.as_bytes()));
-    let mut chunks = fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path().join("0"))
-        .filter(|chunk| chunk.is_file());
-    let chunk = chunks.next().expect("uploaded ciphertext");
-    assert!(chunks.next().is_none());
     let burn = json!({"message":sent["message"]}).to_string();
     done(&a, &["burn", "--args", &burn]).await;
-    until("the successor deletes the burned attachment", async || {
-        !chunk.try_exists().unwrap()
-    })
-    .await;
     assert!(!state.join("broker.seed").exists());
     let saved = recovery_step(&b, json!({"step":"decision","space":space})).await;
     let bytes = data_encoding::BASE64

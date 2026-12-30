@@ -395,7 +395,8 @@ impl OperationSpec {
             result.extend([F::DecryptFailed, F::EpochStale]);
         }
         if self.id == AttachmentRead {
-            result.push(F::HeaderMismatch);
+            // Its files stand still while a space goes to another server (§18.4).
+            result.extend([F::HeaderMismatch, F::Fenced]);
         }
         if matches!(
             self.id,

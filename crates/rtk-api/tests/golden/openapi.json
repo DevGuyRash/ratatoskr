@@ -40010,6 +40010,7 @@
           "capability-withdrawn",
           "decrypt-failed",
           "failed",
+          "fenced",
           "header-mismatch",
           "malformed",
           "not-admitted",
