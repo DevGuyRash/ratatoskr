@@ -8862,7 +8862,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.message.send/12"
+    "schema": "cli.json.message.send/13"
   },
   "notice.cancel": {
     "operation": "notice.cancel",
@@ -10323,7 +10323,7 @@
       },
       "status": "completed"
     },
-    "schema": "cli.json.space.recover/1"
+    "schema": "cli.json.space.recover/2"
   },
   "space.recovery": {
     "operation": "space.recovery",
@@ -10358,6 +10358,11 @@
             "request": "request:aaaaaaaaaaaaaaaaaaaaaaaaaa"
           }
         ],
+        "lost_files": {
+          "guidance": "Where a file does not open, ask whoever shared it to share it again.",
+          "missing": 1,
+          "withheld": 2
+        },
         "recovered_from": {
           "agreed": 6,
           "carried": [
@@ -10389,6 +10394,20 @@
       "status": "completed"
     },
     "schema": "cli.json.space.remove/4"
+  },
+  "space.succession": {
+    "operation": "space.succession",
+    "reply": {
+      "result": {
+        "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "current": "0000000000000000000000000000000000000000000000000000000000000000",
+        "successors": [],
+        "vote": null,
+        "guidance": "Ask the creator to name a replacement."
+      },
+      "status": "completed"
+    },
+    "schema": "cli.json.space.succession/1"
   },
   "space.update": {
     "operation": "space.update",

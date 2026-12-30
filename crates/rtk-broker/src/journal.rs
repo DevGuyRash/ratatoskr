@@ -50,6 +50,7 @@ use crate::wire::{decode, encode, state_key};
 /// need no supplement retain their original wire encoding; earlier entries remain readable.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AuthorityData {
+    pub(crate) appointment: Option<Box<crate::succession::Appointment>>,
     pub(crate) sequenced_at: Option<Timestamp>,
     /// The position and time of the notice of this decision in its space's log. Nothing but earlier
     /// notices is sequenced there in between, so a restore can issue the same notice again (§19).
@@ -87,6 +88,7 @@ impl Serialize for AuthorityData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let legacy = self.legacy_encoding
+            && self.appointment.is_none()
             && self.burn_proof.is_none()
             && self.retention.is_none()
             && self.acknowledgments.is_none()
@@ -99,7 +101,8 @@ impl Serialize for AuthorityData {
             )?,
             false => serializer.serialize_struct(
                 "AuthorityDataV2",
-                4 + usize::from(self.retention.is_some())
+                4 + usize::from(self.appointment.is_some())
+                    + usize::from(self.retention.is_some())
                     + usize::from(self.acknowledgments.is_some())
                     + usize::from(self.notice.is_some())
                     + usize::from(self.present.is_some())
@@ -108,6 +111,9 @@ impl Serialize for AuthorityData {
         };
         if self.acknowledgments.is_some() {
             fields.serialize_field("acknowledgments", &self.acknowledgments)?;
+        }
+        if let Some(appointment) = &self.appointment {
+            fields.serialize_field("appointment", appointment)?;
         }
         fields.serialize_field("card", &self.card)?;
         fields.serialize_field("credential", &self.credential)?;
@@ -145,6 +151,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                 self,
                 mut map: M,
             ) -> Result<Self::Value, M::Error> {
+                let mut appointment = None;
                 let mut card = None;
                 let mut credential = None;
                 let mut delivery = None;
@@ -181,6 +188,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             }
                             present = value;
                         }
+                        "appointment" => appointment = Some(map.next_value()?),
                         "card" => card = Some(map.next_value()?),
                         "credential" => credential = Some(map.next_value()?),
                         "delivery" => delivery = Some(map.next_value()?),
@@ -196,6 +204,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                             return Err(serde::de::Error::unknown_field(
                                 &key,
                                 &[
+                                    "appointment",
                                     "acknowledgments",
                                     "card",
                                     "credential",
@@ -211,6 +220,7 @@ impl<'de> Deserialize<'de> for AuthorityData {
                     }
                 }
                 Ok(AuthorityData {
+                    appointment,
                     sequenced_at,
                     notice,
                     acknowledgments,
@@ -418,6 +428,7 @@ pub const SPACE_CLOSED: &str = "the restored history of this space is incomplete
 pub struct RestoreReport {
     /// The mode the broker serves in.
     pub mode: ServingMode,
+    pub files: crate::blob::FileRecovery,
     /// Every journal problem found, by journal and scope.
     pub failures: Vec<(JournalKind, Scope, RestoreFailure)>,
     /// Every request marked `outcome-unknown: evidence-gap`, by space.
@@ -552,7 +563,7 @@ where
     }
 
     /// Refuse an authority event unless both journals are complete.
-    fn require_serving(&self) -> BrokerResult<()> {
+    pub(crate) fn require_serving(&self) -> BrokerResult<()> {
         if self.mode() != ServingMode::Serving {
             return Err(BrokerError::refused(self.restore_refusal()));
         }
@@ -599,7 +610,7 @@ where
         Ok(())
     }
 
-    async fn registry(&self) -> BrokerResult<BTreeSet<(u8, Scope)>> {
+    pub(crate) async fn registry(&self) -> BrokerResult<BTreeSet<(u8, Scope)>> {
         match self
             .primary
             .state(
@@ -1496,6 +1507,7 @@ where
         Ok((
             RestoreReport {
                 mode,
+                files: Default::default(),
                 closed_spaces,
                 failures: failures.into_iter().collect(),
                 evidence_gaps,
@@ -2558,10 +2570,76 @@ fn apply_with_slots<'a, T: ApplyTxn>(
             return tx.put(crate::kt::last_key(), store_encode(entry)?).await;
         }
         let (event, data) = authority_record(entry.body()).map_err(store_invalid)?;
+        if let Some(appointment) = &data.appointment {
+            // A journal suffix alone cannot install an appointment over a
+            // primary that lost the transfer or its agreed sequence history.
+            let expected = store_encode(appointment)?;
+            if appointment.event().map_err(store_invalid)? != event
+                || entry.scope() != event.scope()
+                || entry.generation() != appointment.statement.generation
+                || tx
+                    .get_sequenced(StateTable::Registers, rtk_store::pending_transfer())
+                    .await?
+                    .as_deref()
+                    != Some(expected.as_slice())
+                || tx
+                    .get_sequenced(StateTable::Registers, rtk_store::designated_broker())
+                    .await?
+                    .as_deref()
+                    != Some(appointment.statement.new_broker.as_bytes().as_slice())
+            {
+                return Err(StoreError::Fenced);
+            }
+            let prior = match tx.get(crate::succession::current_key()).await? {
+                Some(bytes) => {
+                    decode::<crate::succession::Appointment>(&bytes)
+                        .map_err(store_invalid)?
+                        .statement
+                        .new_broker
+                }
+                None => rtk_proto::BrokerId::from_key(
+                    &decode::<crate::SpacePolicy>(
+                        &tx.get(policy_key()).await?.ok_or(StoreError::Fenced)?,
+                    )
+                    .map_err(store_invalid)?
+                    .succession
+                    .ok_or(StoreError::Fenced)?
+                    .origin,
+                ),
+            };
+            let retired_key = crate::succession::retired_key();
+            let mut retired = tx
+                .get(retired_key)
+                .await?
+                .map(|bytes| decode::<BTreeSet<rtk_proto::BrokerId>>(&bytes).map_err(store_invalid))
+                .transpose()?
+                .unwrap_or_default();
+            if !retired.insert(prior) || retired.contains(&appointment.statement.new_broker) {
+                return Err(StoreError::Fenced);
+            }
+            tx.put(retired_key, store_encode(&retired)?).await?;
+            tx.put(crate::succession::current_key(), expected).await?;
+            tx.delete_sequenced(StateTable::Registers, rtk_store::pending_transfer())
+                .await?;
+        }
         if let Some(retention) = data.retention {
             let AuthorityEvent::PolicyGeneration { generation, .. } = &event else {
                 return Err(StoreError::Refused(Outcome::Malformed));
             };
+            if let Some(at) = data.sequenced_at {
+                let key = crate::blob::floors_key();
+                let mut changes: rtk_retention::policy::AttachmentFloors = tx
+                    .get_sequenced(StateTable::Registers, key)
+                    .await?
+                    .as_deref()
+                    .map(rtk_codec::from_slice)
+                    .transpose()
+                    .map_err(store_invalid)?
+                    .unwrap_or_default();
+                changes.publish(at, retention);
+                tx.put_sequenced(StateTable::Registers, key, store_encode(&changes)?)
+                    .await?;
+            }
             tx.put(
                 crate::retention_policy::key(),
                 store_encode(&(*generation, retention))?,
@@ -2737,6 +2815,18 @@ fn apply_with_slots<'a, T: ApplyTxn>(
                     StateTable::Registers,
                     space_state_key(),
                     store_encode(&state)?,
+                )
+                .await?;
+                let ended = data
+                    .burn_proof
+                    .as_ref()
+                    .map(|proof| proof.0.statement.time)
+                    .or(data.sequenced_at)
+                    .unwrap_or_default();
+                tx.put_sequenced(
+                    StateTable::Registers,
+                    crate::blob::burned_at(notice.seq),
+                    store_encode(&ended)?,
                 )
                 .await?;
                 tx.burn_ciphertext(notice.seq).await?;
@@ -3078,6 +3168,17 @@ fn evidence_with_slots<'a, T: ApplyTxn>(
             }
             EvidenceEvent::Reconciliation(resolution) => {
                 let record = &resolution.statement;
+                if record.resolution == rtk_proto::Resolution::ConfirmedDone
+                    && let Some(bytes) = tx
+                        .get_sequenced(
+                            rtk_store::StateTable::Registers,
+                            crate::succession::switch::cut_key(),
+                        )
+                        .await?
+                    && crate::succession::switch::is_settlement(&bytes, entry.generation())?
+                {
+                    crate::space::close_retired_claim(tx, record).await?;
+                }
                 if let Some(proof) = &record.ceremony {
                     tx.put(
                         state_key(

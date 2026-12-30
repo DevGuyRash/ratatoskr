@@ -525,7 +525,8 @@ enum ServiceBroker {
         _broker: common::SqliteBroker,
     },
     Native {
-        broker: rtk_broker::Broker<rtk_store::SqlitePrimaryStore, rtk_store::SqliteJournalStore>,
+        broker:
+            Box<rtk_broker::Broker<rtk_store::SqlitePrimaryStore, rtk_store::SqliteJournalStore>>,
         _directory: tempfile::TempDir,
     },
 }
@@ -704,7 +705,7 @@ impl Team {
         Self {
             pki,
             _broker: ServiceBroker::Native {
-                broker,
+                broker: Box::new(broker),
                 _directory: directory,
             },
             alice,
@@ -2002,7 +2003,6 @@ async fn a_destination_reader_can_finish_only_the_precommitted_source_burn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs fix/timed-attachments"]
 async fn a_held_projection_file_survives_an_owner_delete() {
     transparent_copy(true, true, true).await;
 }
@@ -2220,7 +2220,7 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
     let file = body.attachments.first().map(|a| a.ciphertext_hash);
     if reader {
         use rtk_sdk::BlobTransport;
-        assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+        assert!(team.b.get_for(copy, file.unwrap(), 0).await.is_ok());
     }
     let shown = rtk_codec::to_vec(public).unwrap();
     let names = |id: &str| shown.windows(id.len()).any(|part| part == id.as_bytes());
@@ -2345,13 +2345,19 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
             use rtk_sdk::BlobTransport;
             assert_eq!(
                 team.a
-                    .delete(forum, file.unwrap(), copy)
+                    .request::<_, rtk_broker::wire::Accepted>(
+                        &rtk_broker::blob::BlobDelete {
+                            space: forum,
+                            blob: file.unwrap(),
+                        },
+                        WAIT,
+                    )
                     .await
                     .unwrap_err()
                     .outcome(),
                 Outcome::BurnConflictsRetentionFloor
             );
-            assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+            assert!(team.b.get_for(copy, file.unwrap(), 0).await.is_ok());
         }
         // The destination reader has no subscription at the source when it burns.
         let owner = &team.alice.endpoint;
@@ -2455,7 +2461,7 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
             team.bob.endpoint.erasure(copy).await.unwrap(),
             rtk_sdk::Erasure::Held
         );
-        assert!(team.b.get(forum, file.unwrap(), 0).await.is_ok());
+        assert!(team.b.get_for(copy, file.unwrap(), 0).await.is_ok());
         clock.advance(DurationMs::from_secs(620));
         eventually(&team.bob.endpoint, || async {
             relay.burn_copies().await.unwrap() == 1
@@ -2529,10 +2535,10 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
     if reader {
         use rtk_sdk::BlobTransport;
         use rtk_types::HasOutcome;
-        team.b.burn_copies().await.unwrap();
+        // The burn itself ended the copy's use of its file. Nobody named the file to the server.
         assert_eq!(
             team.b
-                .get(forum, file.unwrap(), 0)
+                .get_for(copy, file.unwrap(), 0)
                 .await
                 .unwrap_err()
                 .outcome(),
@@ -2562,6 +2568,7 @@ async fn transparent_copy(moderator: bool, reader: bool, direct: bool) {
         let changed = rtk_proto::ProjectionProof {
             answer: changed,
             opening: end.opening,
+            handovers: Vec::new(),
         };
         assert!(changed.authorizes(&proof.signed_header).is_err());
         let mut other = proof.signed_header.clone();

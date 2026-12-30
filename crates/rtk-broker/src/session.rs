@@ -49,6 +49,7 @@ use crate::wire::{self, AUTHORITY_CAP, LogRecord, Recipient, ViewClass, classify
 /// Whether `(cap, op)` is one of the broker's own operations.
 pub(crate) fn is_core(cap: &str, op: &str) -> bool {
     match cap {
+        rtk_types::capabilities::FILE_USE => matches!(op, "sequencer.key" | "file.read"),
         caps::SIGNATURE_BINDING => matches!(
             op,
             core_ops::SESSION_HELLO
@@ -59,10 +60,15 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | core_ops::SESSION_CLOSE
                 | core_ops::SEND
                 | "endpoint.register"
+                | crate::endpoint_state::OBSERVE_SPACE
                 | "endpoint.startup"
+                | crate::succession::INSTALLED
+                | crate::succession::FILES
+                | crate::succession::fresh::SETTLE
                 | "endpoint.checkpoint"
                 | "endpoint.feeds"
                 | crate::report_tag::CHECK
+                | crate::endpoint_feeds::SPACE_FEEDS
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
                 | crate::read_claim::READ_CLAIM
@@ -171,6 +177,7 @@ pub(crate) fn is_read(cap: &str, op: &str) -> bool {
 /// again. [`is_read`] is about something else: what a fail-closed broker still answers.
 pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
     match cap {
+        rtk_types::capabilities::FILE_USE => matches!(op, "sequencer.key" | "file.read"),
         caps::SIGNATURE_BINDING => matches!(
             op,
             core_ops::CURSOR_READ
@@ -181,10 +188,12 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
                 | wire::ops::READMITTERS_READ
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | "endpoint.feeds"
+                | crate::endpoint_feeds::SPACE_FEEDS
                 | "endpoint.evidence"
                 | crate::report_tag::CHECK
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
+                | crate::succession::FILES
         ),
         caps::EVIDENCE_JOURNAL => op == wire::ops::APPROVAL_CONSUMPTION,
         AUTHORITY_CAP => matches!(
@@ -211,6 +220,9 @@ pub(crate) fn broker_offer(
         .map(|def| def.capability_id())
         .chain(services)
         .collect();
+    if let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::FILE_USE) {
+        ids.push(def.capability_id());
+    }
     if let Some(def) = rtk_types::capabilities::lookup(rtk_types::capabilities::WAKE_JOIN) {
         ids.push(def.capability_id());
     }
@@ -667,7 +679,13 @@ impl Sessions {
         };
         let selection = rtk_proto::negotiate(
             &shared.offer,
-            &CapabilityOffer::local(rtk_proto::mandatory().map(|def| def.capability_id()))?,
+            &CapabilityOffer::local(
+                rtk_proto::mandatory()
+                    .chain(rtk_types::capabilities::lookup(
+                        rtk_types::capabilities::FILE_USE,
+                    ))
+                    .map(|def| def.capability_id()),
+            )?,
         )?;
         let (tx, rx) = mpsc::channel(shared.limits.subscription_buffer);
         let closer = Arc::new(Closer::default());
@@ -1155,6 +1173,10 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    // A space appointment never authorizes enrollment into a new home log.
+    if shared.appointed.is_some() {
+        return Ok(());
+    }
     let Some(service) = &shared.enrollment else {
         return Ok(());
     };
@@ -1193,7 +1215,10 @@ where
 ///   state of which devices and keys exist (the identity authority publishes it, §7.6): the
 ///   certificate must be listed there exactly, whoever admitted it (the device itself, another
 ///   device, the recovery signer, or the org's enrollment service).
-/// - Without an entry, only a certificate the org's identity authority signed itself (org
+/// - An appointed sequencer additionally requires the installed binding and
+///   the live roster certificate for every device, including org enrollments.
+///   Together they attest to an existing admission even without a hosted entry.
+/// - Otherwise, without an entry, only a certificate the org's identity authority signed itself (org
 ///   enrollment of an agent or service, §4.2) authenticates the binding.
 /// - A proxied session's device (`vouched`) was authenticated by its home broker, a pinned peer
 ///   homing the device's org, against that org's KT, which this broker does not host (§18.1).
@@ -1213,6 +1238,10 @@ where
     J: JournalStore + Clone + 'static,
 {
     crate::kt::refresh(shared).await?;
+    if let Some(space) = shared.appointed {
+        crate::succession::check_member(shared, space, certificate, credential.org).await?;
+    }
+    let appointed = shared.appointed.is_some();
     let kt = shared.kt.clone();
     let trust = match crate::org_root::trust(shared, credential.org).await {
         Ok(trust) => Some(trust),
@@ -1246,7 +1275,7 @@ where
         {
             return Err(refused());
         }
-        let listed = entry.is_some() || vouched;
+        let listed = entry.is_some() || vouched || appointed;
         let trusted = || trust.as_ref().ok_or_else(refused)?.known(entry.is_some());
         match statement.admitted_by {
             rtk_proto::Admitter::OrgEnrollment(org) => {
@@ -1279,7 +1308,7 @@ where
                     entry.devices.iter().any(|listed| listed.device == admitter)
                 });
                 // The home broker looked at a proxied device in its own log.
-                if own || admitter_removed || vouched {
+                if own || admitter_removed || vouched || appointed {
                     return Ok(());
                 }
                 // A parent or separate human approved the agent. Its key is not a member of the new
@@ -1316,8 +1345,8 @@ where
 
 impl Session {
     /// Revalidate durable authority at the action boundary, even if a post-commit close was
-    /// interrupted. Raw recovery cursor reads may proceed while authority is unavailable,
-    /// but a known revocation always ends the session.
+    /// interrupted. Only a home broker may allow recovery cursor reads while
+    /// authority is unavailable. A known revocation always ends the session.
     pub(crate) async fn current<P, J>(
         &self,
         shared: &Shared<P, J>,
@@ -1333,6 +1362,19 @@ impl Session {
         rtk_env::failpoint!("broker.session_standing")
             .map_err(|_| BrokerError::refused(Outcome::JournalUnavailable))?;
         crate::device_sessions::check(shared, self).await?;
+        if shared.appointed.is_some() {
+            crate::succession::check_removal(
+                &shared.journals,
+                self.caller.principal,
+                self.caller.device,
+            )
+            .await
+            .inspect_err(|error| {
+                if error.outcome() == Outcome::NotAdmitted {
+                    self.closer.close(Outcome::NotAdmitted);
+                }
+            })?;
+        }
         if shared.keys.cluster {
             crate::kt::refresh(shared).await?;
             let size = shared.kt.head().size;
@@ -1358,7 +1400,7 @@ impl Session {
                 Err(BrokerError::refused(Outcome::PolicyDenied))
             }
             Ok(false) => Ok(()),
-            Err(_) if recovery_read && !shared.keys.cluster => Ok(()),
+            Err(_) if recovery_read && shared.appointed.is_none() && !shared.keys.cluster => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -2448,6 +2490,7 @@ where
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | wire::ops::BRIDGE_GET
                 | wire::ops::APPROVAL_CONSUMPTION
+                | "sequencer.key"
         ),
     };
     let mut held = Held {
@@ -2904,7 +2947,7 @@ where
         // recover an identical acceptance, but the preview never commits a send.
         return match sequence(session, retry, space, |reply| Command::Send {
             caller,
-            message,
+            message: Box::new(message),
             parent,
             bundled,
             decision: None,
@@ -2924,7 +2967,7 @@ where
         let reservation = space.evaluation.try_lock();
         let prior = sequence(session, retry, space.clone(), |reply| Command::Send {
             caller: caller.clone(),
-            message: message.clone(),
+            message: Box::new(message.clone()),
             parent,
             bundled,
             decision: None,
@@ -2951,7 +2994,7 @@ where
         .await?;
         match sequence(session, retry, space.clone(), |reply| Command::Send {
             caller: caller.clone(),
-            message,
+            message: Box::new(message),
             parent,
             bundled,
             decision: Some((decision, prepared)),
@@ -2995,6 +3038,42 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    if let Some(only) = shared.appointed {
+        // A replacement serves this conversation only, including the compound
+        // frames that the ordinary local/remote dispatcher splits by space.
+        let allowed = match (frame.cap.as_str(), frame.op.as_str()) {
+            (caps::SIGNATURE_BINDING, core_ops::SESSION_CLOSE | wire::ops::PUSH_REGISTER) => true,
+            (caps::SIGNATURE_BINDING, core_ops::SESSION_RESUME) => frame
+                .open::<SessionResume>()?
+                .cursors
+                .iter()
+                .all(|c| c.space == only),
+            (caps::SIGNATURE_BINDING, core_ops::RECEIPTS) => {
+                frame.open::<Receipts>()?.receipts.iter().all(|r| {
+                    matches!(
+                        r.statement.subject(),
+                        rtk_proto::ReceiptSubject::Message(m) if m.space == only
+                    )
+                })
+            }
+            // It answers for no other conversation itself, and asks for its readers.
+            (AUTHORITY_CAP, wire::ops::CHECK_PROJECTION) if !shared.sources.is_empty() => true,
+            _ => spaces_of(&frame)
+                .is_some_and(|ids| !ids.is_empty() && ids.iter().all(|s| *s == only)),
+        };
+        if !allowed {
+            let archive = shared
+                .archive
+                .ok_or_else(|| BrokerError::refused(Outcome::Fenced))?;
+            if !archive_request(&frame, archive.space) {
+                return Err(BrokerError::refused(Outcome::Fenced));
+            }
+            // The authenticated session already checked the appointed
+            // device. Require continuing membership as well as the source
+            // checks in the ordinary burn, view and blob handlers below.
+            member_of(shared, &session.caller, only).await?;
+        }
+    }
     let mut caller = session.caller.clone();
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
@@ -3007,6 +3086,43 @@ where
         }
         Err(_) if is_read(&cap, &op) => {} // Recovery cursor reads do not exercise these rights.
         Err(error) => return Err(error),
+    }
+    // Check here too, before forwarding to a proxy that did not see the
+    // initiating device's negotiation. Relays cannot upgrade a sender.
+    if cap == caps::SIGNATURE_BINDING
+        && !session
+            .selection
+            .ids
+            .iter()
+            .any(|id| id.as_str() == rtk_types::capabilities::FILE_USE)
+    {
+        let uses_files = match op.as_str() {
+            core_ops::SEND => frame
+                .open::<SendMessage>()?
+                .header
+                .statement
+                .file_commitment
+                .is_some(),
+            wire::ops::SEND_CHILD => frame
+                .open::<wire::ChildSend>()?
+                .message
+                .header
+                .statement
+                .file_commitment
+                .is_some(),
+            wire::ops::SEND_RELAYED => frame
+                .open::<wire::RelayedSend>()?
+                .message
+                .statement
+                .header
+                .statement
+                .file_commitment
+                .is_some(),
+            _ => false,
+        };
+        if uses_files {
+            return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+        }
     }
     // A request for a space a peer sequences goes toward that peer (§18.1, §18.7); a proxied
     // session's requests are never forwarded again (forwarding brokers relay below sessions).
@@ -3066,6 +3182,39 @@ where
     let cap = frame.cap.as_str().to_owned();
     let op = frame.op.clone();
     match (cap.as_str(), op.as_str()) {
+        (rtk_types::capabilities::FILE_USE, "file.read") => {
+            if !session.selection.contains(&frame.cap) {
+                return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+            }
+            let request: crate::sequencer_key::FileRead = frame.open()?;
+            let result = ask_session(session, retry, handle(shared, request.get.space), |reply| {
+                Command::FileRead {
+                    caller,
+                    request: Box::new(request),
+                    visibility: held.visibility.clone(),
+                    reply,
+                }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(0, &result)?])
+        }
+        (rtk_types::capabilities::FILE_USE, "sequencer.key") => {
+            if !session.selection.contains(&frame.cap) {
+                return Err(BrokerError::refused(Outcome::CapabilityAbsent));
+            }
+            let request: crate::sequencer_key::KeyRequest = frame.open()?;
+            let key = ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::FileKey { caller, reply }
+            })
+            .await?;
+            Ok(vec![Frame::wrap(
+                0,
+                &wire::Accepted {
+                    seq: None,
+                    data: Some(wire::encode(&key)?),
+                },
+            )?])
+        }
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             let change: crate::request_control::ForceClose = frame.open()?;
             let space = handle(shared, change.space);
@@ -3105,9 +3254,11 @@ where
         (caps::SIGNATURE_BINDING, crate::endpoint_evidence::EVIDENCE_GAP) => Ok(vec![
             crate::endpoint_evidence::gap(shared, &caller, &frame).await?,
         ]),
-        (caps::SIGNATURE_BINDING, "endpoint.feeds") => Ok(vec![
-            crate::endpoint_feeds::handle(shared, &caller, &frame, held.visibility).await?,
-        ]),
+        (caps::SIGNATURE_BINDING, "endpoint.feeds" | crate::endpoint_feeds::SPACE_FEEDS) => {
+            Ok(vec![
+                crate::endpoint_feeds::handle(shared, &caller, &frame, held.visibility).await?,
+            ])
+        }
         (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame, held.visibility).await?,
         ]),
@@ -3120,9 +3271,38 @@ where
         ) => Ok(vec![
             crate::read_claim::handle(shared, &caller, &frame).await?,
         ]),
+        (caps::SIGNATURE_BINDING, crate::succession::fresh::SETTLE) => {
+            let request = wire::decode(&frame.body)?;
+            let proof = crate::succession::switch::settle(shared, &caller, request).await?;
+            Ok(vec![Frame {
+                body: wire::encode(&proof)?,
+                ..frame
+            }])
+        }
+        (caps::SIGNATURE_BINDING, crate::succession::INSTALLED) => {
+            let space = wire::decode(&frame.body)?;
+            member_of(shared, &caller, space).await?;
+            let proof = crate::succession::proof(shared, space).await?;
+            Ok(vec![Frame {
+                body: wire::encode(&proof)?,
+                ..frame
+            }])
+        }
+        (caps::SIGNATURE_BINDING, crate::succession::FILES) => {
+            let space = wire::decode(&frame.body)?;
+            member_of(shared, &caller, space).await?;
+            let lost = crate::succession::lost_files(shared, space).await?;
+            Ok(vec![Frame {
+                body: wire::encode(&lost)?,
+                ..frame
+            }])
+        }
         (
             caps::SIGNATURE_BINDING,
-            "endpoint.register" | "endpoint.startup" | "endpoint.checkpoint",
+            "endpoint.register"
+            | "endpoint.startup"
+            | "endpoint.checkpoint"
+            | crate::endpoint_state::OBSERVE_SPACE,
         ) => Ok(vec![
             crate::endpoint_state::handle(shared, &caller, &frame).await?,
         ]),
@@ -3562,6 +3742,13 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::PUSH_REGISTER) => {
             let register: wire::PushRegister = frame.open()?;
+            // Withdrawal stays available after leaving. Only a current member
+            // can register on this single-space service.
+            if let Some(only) = shared.appointed
+                && !register.token.is_empty()
+            {
+                member_of(shared, &caller, only).await?;
+            }
             if register.token.len() > 4_096 {
                 return Err(BrokerError::refused(Outcome::Malformed));
             }
@@ -3590,7 +3777,13 @@ where
             member_of(shared, &caller, put.space).await?;
             shared
                 .blobs
-                .put(caller.device, &put, shared.limits.max_blob_chunks)
+                .put(
+                    &shared.journals,
+                    caller.device,
+                    &put,
+                    shared.now(),
+                    shared.limits.max_blob_chunks,
+                )
                 .await?;
             Ok(vec![Frame::wrap(
                 0,
@@ -3605,7 +3798,13 @@ where
             member_of(shared, &caller, seal.space).await?;
             shared
                 .blobs
-                .seal(caller.device, &seal, shared.limits.max_blob_chunks)
+                .seal(
+                    &shared.journals,
+                    shared.now(),
+                    caller.device,
+                    &seal,
+                    shared.limits.max_blob_chunks,
+                )
                 .await?;
             Ok(vec![Frame::wrap(
                 0,
@@ -3617,17 +3816,24 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_GET) => {
             let get: crate::blob::BlobGet = frame.open()?;
-            member_of(shared, &caller, get.space).await?;
+            let (_guard, _) = file_access(shared, &caller, get.space).await?;
+            let mut tx =
+                crate::blob::file_tx(&shared.journals, shared.broker_id(), get.space).await?;
             let chunk = shared
                 .blobs
-                .get(&get, shared.now(), held.visibility)
+                .get(&mut tx, &get, caller.device, shared.now(), held.visibility)
                 .await?;
             Ok(vec![Frame::wrap(0, &chunk)?])
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_EXPIRE) => {
             let expire: crate::blob::BlobExpire = frame.open()?;
-            member_of(shared, &caller, expire.space).await?;
-            shared.blobs.expire(caller.device, &expire).await?;
+            let (_guard, _) = file_access(shared, &caller, expire.space).await?;
+            let mut tx =
+                crate::blob::file_tx(&shared.journals, shared.broker_id(), expire.space).await?;
+            shared
+                .blobs
+                .expire(&mut tx, caller.device, &expire, shared.now())
+                .await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -3638,17 +3844,21 @@ where
         }
         (caps::SIGNATURE_BINDING, wire::ops::BLOB_DELETE) => {
             let delete: crate::blob::BlobDelete = frame.open()?;
-            let rights = member_of(shared, &caller, delete.space).await?;
-            let owner = shared.blobs.owner_of(delete.space, &delete.blob).await?;
-            if owner.is_none() {
-                return Err(BrokerError::not_found());
-            }
-            if owner != Some(caller.device)
-                && !crate::policy::holds(&rights, crate::policy::rights::BURN)
-            {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            }
-            shared.blobs.delete(delete.space, &delete.blob).await?;
+            let upload = shared.blobs.upload(delete.space, &delete.blob).await?;
+            let (_guard, rights) = file_access(shared, &caller, delete.space).await?;
+            shared
+                .blobs
+                .remove(
+                    &shared.journals,
+                    &delete,
+                    upload,
+                    Some((
+                        caller.device,
+                        crate::policy::holds(&rights, crate::policy::rights::BURN),
+                    )),
+                    shared.now(),
+                )
+                .await?;
             Ok(vec![Frame::wrap(
                 0,
                 &wire::Accepted {
@@ -4142,85 +4352,14 @@ where
         }
         wire::ops::CHECK_PROJECTION => {
             let query: wire::CheckProjection = frame.open()?;
-            let selection = rtk_proto::ProjectionEnd::selection(query.salt, &query.sources)?;
-            let checked_at = shared.now();
-            let mut burned = false;
-            for source in query.sources {
-                let Some(bytes) = shared
-                    .journals
-                    .authority_state(
-                        rtk_proto::Scope::Space(source.space),
-                        crate::journal::burn_key(source.seq),
-                    )
-                    .await?
-                else {
-                    continue;
-                };
-                let notice: rtk_proto::BurnNotice = decode(&bytes)?;
-                if notice.space == source.space
-                    && notice.seq == source.seq
-                    && notice.header_digest == source.header_digest
-                    && notice.trigger_class != rtk_proto::BurnTriggerClass::PerPrincipal
-                {
-                    burned = true;
-                    break;
-                }
-            }
-            let key = shared.keys.signing().clone();
-            let statement = rtk_proto::ProjectionEnd {
-                selection,
-                sequencer: key.verifying_key(),
-                checked_at,
-                burned,
-            };
-            let end =
-                run_compute(shared, move || Ok(Signed::sign(statement.clone(), &key)?)).await?;
-            Ok(vec![Frame::wrap(0, &wire::ProjectionStatus { end })?])
-        }
-        wire::ops::REMOVE_PROJECTION_FILES => {
-            let files: wire::RemoveProjectionFiles = frame.open()?;
-            let header = &files.header.statement;
-            let space = header.space;
-            member_of(shared, &caller, space).await?;
-            let Some(rtk_proto::StateChange::FollowBurn {
-                files: commitment, ..
-            }) = header.claimed_state_change
-            else {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            };
-            let bytes = shared
-                .journals
-                .authority_state(
-                    rtk_proto::Scope::Space(space),
-                    crate::journal::burn_key(files.seq),
-                )
-                .await?
-                .ok_or_else(BrokerError::not_found)?;
-            let notice: rtk_proto::BurnNotice = decode(&bytes)?;
-            if header.kind != rtk_types::Kind::External
-                || notice.space != space
-                || notice.seq != files.seq
-                || notice.header_digest != files.header.digest()?
-                || notice.trigger_class == rtk_proto::BurnTriggerClass::PerPrincipal
-                || rtk_proto::ProjectionEnd::files(files.opening, &files.hashes)? != commitment
-            {
-                return Err(BrokerError::refused(Outcome::PolicyDenied));
-            }
-            for hash in files.hashes {
-                if shared.blobs.owner_of(space, &hash).await? == Some(header.sender_device)
-                    && let Err(error) = shared.blobs.delete(space, &hash).await
-                    && error.outcome() != Outcome::NotFound
-                {
-                    return Err(error);
-                }
-            }
-            Ok(vec![Frame::wrap(
-                0,
-                &wire::Accepted {
-                    seq: None,
-                    data: None,
+            let status = match crate::projection::answer(shared, &query).await? {
+                Some(status) => status,
+                None => match crate::projection::relay(shared, &caller, &query).await? {
+                    Some(status) => status,
+                    None => crate::projection::unknown(shared, &query)?,
                 },
-            )?])
+            };
+            Ok(vec![Frame::wrap(0, &status)?])
         }
         wire::ops::PROJECTION_BURN => {
             let burn: wire::ProjectionBurn = frame.open()?;
@@ -4945,9 +5084,118 @@ where
     }
 }
 
+/// The only source operations carried by a fresh destination session.
+pub fn archive_request(frame: &Frame, source: SpaceId) -> bool {
+    matches!(
+        (frame.cap.as_str(), frame.op.as_str()),
+        (
+            caps::SIGNATURE_BINDING,
+            "burn.sync" | crate::read_claim::READ_CLAIM
+        ) | (AUTHORITY_CAP, wire::ops::BURN)
+            | (
+                rtk_types::capabilities::FILE_USE,
+                "sequencer.key" | "file.read"
+            )
+    ) && spaces_of(frame).is_some_and(|ids| ids == [source])
+}
+
 /// The spaces a request is about.
-pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
+pub fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
     let space = match (frame.cap.as_str(), frame.op.as_str()) {
+        (rtk_types::capabilities::FILE_USE, "file.read") => {
+            frame
+                .open::<crate::sequencer_key::FileRead>()
+                .ok()?
+                .get
+                .space
+        }
+        (rtk_types::capabilities::FILE_USE, "sequencer.key") => {
+            frame.open::<crate::sequencer_key::KeyRequest>().ok()?.space
+        }
+        (caps::SIGNATURE_BINDING, crate::succession::fresh::SETTLE) => {
+            wire::decode::<Signed<crate::succession::fresh::Settlement>>(&frame.body)
+                .ok()?
+                .statement
+                .destination
+        }
+        (caps::SIGNATURE_BINDING, crate::succession::INSTALLED | crate::succession::FILES) => {
+            wire::decode::<SpaceId>(&frame.body).ok()?
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::CREATE) => {
+            wire::decode::<Signed<rtk_links::wire::CreateRequest>>(&frame.body)
+                .ok()?
+                .statement
+                .record
+                .declaration()
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::POLL) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositPoll>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::FETCH) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositFetch>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::ACCEPT) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositAccept>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::REJECT) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositReject>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::deposits::LANDED) => {
+            wire::decode::<Signed<rtk_links::deposits::DepositLanded>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::INVALIDATE) => {
+            wire::decode::<Signed<rtk_links::wire::InvalidateLink>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::INVENTORY) => {
+            wire::decode::<Signed<rtk_links::endpoint::InventoryQuery>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        ("link.l0" | "link.l1" | "link.l2" | "link.l3", rtk_links::endpoint::LIST) => {
+            wire::decode::<Signed<rtk_links::endpoint::LinkListQuery>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
+        #[cfg(feature = "gateway-links")]
+        (
+            "link.l0" | "link.l1" | "link.l2" | "link.l3",
+            rtk_links::endpoint::GET | rtk_links::endpoint::REVOKE,
+        ) => {
+            wire::decode::<Signed<rtk_links::endpoint::LinkQuery>>(&frame.body)
+                .ok()?
+                .statement
+                .space
+        }
         (caps::SIGNATURE_BINDING, "request.force-close") => {
             frame
                 .open::<crate::request_control::ForceClose>()
@@ -4965,6 +5213,14 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
         ) => crate::read_claim::target(frame)?.space,
         // What an endpoint asks about its spaces it asks each sequencer about its own (§18.1).
+        (caps::SIGNATURE_BINDING, crate::endpoint_state::OBSERVE_SPACE) => {
+            let state: Signed<crate::endpoint_state::DeviceState> =
+                wire::decode(&frame.body).ok()?;
+            let [(space, _)] = state.statement.epochs.as_slice() else {
+                return None;
+            };
+            *space
+        }
         (caps::SIGNATURE_BINDING, "endpoint.checkpoint") => {
             let query: Signed<rtk_proto::GenerationExchange> = wire::decode(&frame.body).ok()?;
             query.statement.current.statement.space
@@ -4976,7 +5232,7 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             let spaces: Vec<_> = epochs.iter().map(|(space, _)| *space).collect();
             return Some(spaces);
         }
-        (caps::SIGNATURE_BINDING, "endpoint.feeds") => {
+        (caps::SIGNATURE_BINDING, "endpoint.feeds" | crate::endpoint_feeds::SPACE_FEEDS) => {
             let query: Signed<crate::endpoint_feeds::FeedQuery> = wire::decode(&frame.body).ok()?;
             return Some(query.statement.spaces);
         }
@@ -5151,14 +5407,6 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
                 .first()?
                 .space
         }
-        (AUTHORITY_CAP, wire::ops::REMOVE_PROJECTION_FILES) => {
-            frame
-                .open::<wire::RemoveProjectionFiles>()
-                .ok()?
-                .header
-                .statement
-                .space
-        }
         (AUTHORITY_CAP, wire::ops::PROJECTION_BURN) => {
             frame.open::<wire::ProjectionBurn>().ok()?.target.space
         }
@@ -5199,6 +5447,30 @@ where
         reply,
     })
     .await
+}
+
+/// Rights repairs journal gaps through the actor. If a hold began
+/// between that check and the lock, let the actor refresh again.
+async fn file_access<P, J>(
+    shared: &Arc<Shared<P, J>>,
+    caller: &Caller,
+    space: SpaceId,
+) -> BrokerResult<(
+    tokio::sync::OwnedMutexGuard<()>,
+    BTreeSet<rtk_policy::Right>,
+)>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    shared.journals.require_serving()?;
+    loop {
+        let rights = member_of(shared, caller, space).await?;
+        let guard = shared.blobs.deadlines(space).lock_owned().await;
+        if !shared.journals.needs_repair(rtk_proto::Scope::Space(space)) {
+            return Ok((guard, rights));
+        }
+    }
 }
 
 /// Check a child request's proof of its parent sequenced by another broker (§6.4: across

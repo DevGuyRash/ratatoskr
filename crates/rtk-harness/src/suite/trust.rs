@@ -26,6 +26,7 @@ pub(super) fn run(
         hash: [8; 32],
     };
     let statement = rtk_delivery::SuccessionStatement {
+        selection: None,
         space: space(),
         new_broker: BrokerId([9; 32]),
         generation: Generation(2),
@@ -58,10 +59,14 @@ pub(super) fn run(
         .iter()
         .enumerate()
         .map(|(n, k)| {
-            Ok(rtk_delivery::SuccessionVote {
-                device: d(n as u8),
-                statement: Signed::sign(statement.clone(), k)?,
-            })
+            Ok(rtk_proto::Signed::sign(
+                rtk_delivery::BindingVote {
+                    retirement: None,
+                    device: d(n as u8),
+                    decision: statement.clone(),
+                },
+                k,
+            )?)
         })
         .collect::<Result<Vec<_>, Error>>()?;
     let pairs = recovered_pair_quorums(rng, now, &keys[0], &statement, &votes, &policy)?;
@@ -604,7 +609,7 @@ fn recovered_pair_quorums(
     votes: &[rtk_delivery::SuccessionVote],
     original: &rtk_delivery::SuccessionPolicy,
 ) -> Result<bool, Error> {
-    use rtk_delivery::{SequencerView, SuccessionQuorum, SuccessionSigner, SuccessionVote};
+    use rtk_delivery::{SequencerView, SuccessionQuorum, SuccessionSigner};
     use rtk_identity::{
         DeviceSet, MembershipLock, RecoveryCode, RecoveryDecision, RecoveryEventKind,
         evaluate_recovery, recovery_event,
@@ -678,14 +683,22 @@ fn recovered_pair_quorums(
             verified_anchor: statement.anchor,
         },
     );
-    let recovered_vote = SuccessionVote {
-        device: d(3),
-        statement: Signed::sign(statement.clone(), &replacement)?,
-    };
-    let reissued_vote = SuccessionVote {
-        device: d(4),
-        statement: Signed::sign(statement.clone(), &new_key)?,
-    };
+    let recovered_vote = rtk_proto::Signed::sign(
+        rtk_delivery::BindingVote {
+            retirement: None,
+            device: d(3),
+            decision: statement.clone(),
+        },
+        &replacement,
+    )?;
+    let reissued_vote = rtk_proto::Signed::sign(
+        rtk_delivery::BindingVote {
+            retirement: None,
+            device: d(4),
+            decision: statement.clone(),
+        },
+        &new_key,
+    )?;
     for (lock, quorum) in [
         (
             MembershipLock::Pair {
@@ -709,10 +722,8 @@ fn recovered_pair_quorums(
         ),
     ] {
         let mut policy = policy.clone();
-        let impersonation = SuccessionVote {
-            device: d(0),
-            statement: reissued_vote.statement.clone(),
-        };
+        let mut impersonation = reissued_vote.clone();
+        impersonation.statement.device = d(0);
         policy.quorum = quorum;
         let mut view = SequencerView::new(space(), Generation(1), BrokerId([1; 32]));
         if !refused(

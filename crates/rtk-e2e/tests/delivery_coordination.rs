@@ -1372,6 +1372,7 @@ async fn dispute_resolution_burns_the_cancelled_request() {
     completed(
         daemon
             .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                existing_messages: None,
                 space,
                 if_generation: solo.policy_generation,
                 retention: rtk_types::RetentionClass::new(

@@ -976,6 +976,7 @@ impl Endpoint {
                     .run(move |ctx| crate::link_refusal::often(ctx, request))
                     .await?;
             let waiting = match &result {
+                Err(error @ crate::SdkError::CardsPending) => Some(error.to_string()),
                 Err(crate::SdkError::Link(error)) if error.reason == INVITE_WITHHELD => {
                     Some(INVITE_WITHHELD.to_owned())
                 }

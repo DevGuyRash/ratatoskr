@@ -1454,9 +1454,7 @@ async fn an_interrupted_post_never_carries_a_timed_file() {
         .await
         .unwrap();
     let until = bob.now().saturating_add(DurationMs::from_mins(2));
-    compose
-        .attachments
-        .push(file.expire_at(until, &s.b).await.unwrap());
+    compose.attachments.push(file.expire_at(until).unwrap());
     let sent = bob.send(compose).await.unwrap();
     s.b.wait_accepted(sent, sdk::WAIT).await.unwrap();
     let message = bob.sent_ref(sent).await.unwrap();

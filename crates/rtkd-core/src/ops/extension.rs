@@ -64,7 +64,12 @@ async fn run(
     // Stopping one's own extension waits for nobody.
     if let Request::ExtRemove(input) = &request {
         let (instance, open_effects) = extensions
-            .remove(endpoint, runtime.sequencer(), input.space, &input.namespace)
+            .remove(
+                endpoint,
+                runtime.sequencer_for(input.space),
+                input.space,
+                &input.namespace,
+            )
             .await?;
         let warning = (!open_effects.is_empty()).then(|| {
             "Calls of this extension are still open: nobody knows whether they took effect. This device sends nothing more for them. Another device that has the extension installed is not told of the removal and may still finish them. To prevent that, remove it there too.".to_owned()
@@ -78,9 +83,9 @@ async fn run(
             },
         );
     }
-    let client = runtime.sequencer().await?;
     match request {
         Request::ExtAuthorize(input) => {
+            let client = runtime.sequencer_for(input.space).await?;
             let allowed = extensions.conferrable_rights();
             if input.rights.is_empty()
                 || input.rights.len() > 64
@@ -112,6 +117,7 @@ async fn run(
             )
         }
         Request::ExtInstall(input) => {
+            let client = runtime.sequencer_for(input.space).await?;
             let installed = extensions
                 .install(
                     endpoint,
@@ -124,6 +130,7 @@ async fn run(
             crate::api::completed(operation, installation(installed))
         }
         Request::ExtGrant(input) => {
+            let client = runtime.sequencer_for(input.space).await?;
             let name = crate::extension::grant_name(&capability(&input.capability))
                 .ok_or_else(|| Error::absent("extension capability"))?;
             let op = format!("ext:grant:{name}");
@@ -215,6 +222,7 @@ async fn run(
             )
         }
         Request::ExtInvoke(input) => {
+            let client = runtime.sequencer_for(input.space).await?;
             let invoked = extensions
                 .invoke(endpoint, &client, input.space, input.request, input.grants)
                 .await?;
@@ -246,6 +254,7 @@ async fn run(
             )
         }
         Request::ExtSwap(input) => {
+            let client = runtime.sequencer_for(input.space).await?;
             let hash: [u8; 32] = input
                 .module_hash
                 .as_slice()

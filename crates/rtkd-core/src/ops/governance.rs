@@ -162,7 +162,7 @@ pub(super) async fn dispatch(
             compose.wake = rtk_types::WakeLevel::Interrupt;
             compose.audience = rtk_proto::Audience::Principals([input.target].into());
             compose.wake_targets.insert(input.target);
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             let sdk = endpoint.endpoint();
             let id = sdk.send(compose).await.map_err(domain)?;
             client
@@ -237,8 +237,8 @@ pub(super) async fn dispatch(
                 return answer;
             }
             // What becomes of a request without evidence is recorded only as a person decided it.
-            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(_) = decision {
-                let client = endpoint.sequencer().await?;
+            if let rtk_sdk::TypedDecision::ReconcileEvidenceGap(gap) = &decision {
+                let client = endpoint.sequencer_for(gap.space).await?;
                 let settled = rtk_sdk::EffectRunner::new(endpoint.endpoint().clone())
                     .reconcile_evidence_gap(&client, input.proposal, confirmation)
                     .await;
@@ -287,7 +287,7 @@ pub(super) async fn dispatch(
                     .acknowledge_membership(growth.space, Some(confirmation))
                     .await
                     .map_err(domain)?;
-                if let Ok(client) = endpoint.sequencer().await {
+                if let Ok(client) = endpoint.sequencer_for(growth.space).await {
                     client.flush();
                 }
                 context
@@ -351,7 +351,7 @@ pub(super) async fn dispatch(
             // The decision is durable in the outbox; the answer is where the space stands once
             // the broker has sequenced it.
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(space)
                 .await?
                 .wait_accepted(queued, std::time::Duration::from_secs(30))
                 .await
@@ -371,7 +371,14 @@ pub(super) async fn dispatch(
         }
         (OperationId::RoleList, Request::RoleList(input)) => {
             let spaces = match input.space {
-                Some(space) => vec![space],
+                Some(space) => vec![
+                    endpoint
+                        .endpoint()
+                        .recovery_prefix(space)
+                        .await
+                        .map_err(domain)?
+                        .0,
+                ],
                 None => endpoint.endpoint().spaces().await.map_err(domain)?,
             };
             let mut roles = Vec::new();
@@ -388,9 +395,14 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(roles, &input)?)
         }
         (OperationId::RoleGet, Request::RoleGet(input)) => {
+            let (source, _) = endpoint
+                .endpoint()
+                .recovery_prefix(input.space)
+                .await
+                .map_err(domain)?;
             let role = endpoint
                 .endpoint()
-                .role_record(input.space, input.role)
+                .role_record(source, input.role)
                 .await
                 .map_err(domain)?;
             crate::api::completed(operation, role_view(role)?)
@@ -464,7 +476,7 @@ pub(super) async fn dispatch(
                     .map_err(domain)?
             };
             let (capability, pending) = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .issue_grant_with_publication(
                     input.space,
@@ -958,7 +970,7 @@ pub(super) async fn change_answer(
     // that queues publication, even when the broker never accepts it.
     let revoked = operation == OperationId::GrantRevoke;
     const LOCAL: &str = "Revoked on this device. Publication to the space is unconfirmed.";
-    let Ok(client) = endpoint.sequencer().await else {
+    let Ok(client) = endpoint.sequencer_for(space).await else {
         if revoked {
             return waiting(operation, LOCAL);
         }

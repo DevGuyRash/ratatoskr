@@ -5492,6 +5492,7 @@ async fn an_invalid_commit_behind_an_unreadable_control_leads_nobody_away() {
             retention_class: Default::default(),
             effect_class: None,
             idempotency_key: rtk_proto::IdempotencyKey([n; 16]),
+            file_commitment: None,
             content_commitment: rtk_crypto::ContentCommitment([0; 32]),
             policy_generation: info.policy_generation,
             capability_ref: None,

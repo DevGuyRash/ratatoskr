@@ -123,6 +123,7 @@ pub fn header(kind: Kind, op_class: OpClass) -> PublicHeader {
         retention_class: RetentionClass::default(),
         effect_class,
         idempotency_key: IdempotencyKey([13; 16]),
+        file_commitment: None,
         content_commitment: ContentCommitment([0; 32]),
         policy_generation: Generation(3),
         capability_ref: Some(CapabilityRef(vec![0xca, 0xfe])),
@@ -220,6 +221,7 @@ pub fn full_body() -> SealedBody {
         sealed: vec![21; 40],
     }];
     body.attachments = vec![Attachment {
+        expires_after: None,
         expires_at: None,
         sealed: SealedAttachment {
             key: AttachmentKey::from_bytes([22; 32]),
@@ -408,6 +410,9 @@ pub struct Sent {
 pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &[u32]) -> Sent {
     let (bucket, plaintext) = body.to_plaintext(buckets).unwrap();
     header.size_bucket = bucket;
+    if body.file_opening.is_some() {
+        header.file_commitment = body.file_commitment().unwrap();
+    }
     let commitment = commit(
         &body.franking_key,
         &header.commitment_input().unwrap(),
@@ -1137,6 +1142,7 @@ pub fn bundle_items(keys: &Keys) -> Vec<BundleItem> {
         },
         BundleItem::Secret(secret_payload()),
         BundleItem::Outbound(SendMessage {
+            file_instruction: None,
             audit: None,
             parent_proof: None,
             header: sent.deliver.header,

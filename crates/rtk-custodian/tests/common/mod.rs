@@ -1152,6 +1152,7 @@ pub fn reserve_message(
         retention_class: rtk_types::RetentionClass::default(),
         effect_class: None,
         idempotency_key: rtk_proto::IdempotencyKey(random16()),
+        file_commitment: None,
         content_commitment: rtk_crypto::ContentCommitment([0; 32]),
         policy_generation: Generation(1),
         capability_ref: None,
@@ -1256,6 +1257,7 @@ pub fn fixture_snapshot(
     let space = q.spaces[0];
     let snapshot = FeedSnapshot {
         custody: None,
+        home: None,
         nonce: q.nonce,
         device: q.device,
         spaces: q.spaces,

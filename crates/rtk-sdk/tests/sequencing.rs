@@ -299,20 +299,25 @@ async fn two_items_held_ahead_for_one_position_are_kept_as_equivocation_case<P, 
             if broker == pki.broker.verifying_key()
                 && checkpoint == rtk_types::Seq(sent[2].seq.0 - 1)
     ));
-    assert_eq!(
-        rtk_types::HasOutcome::outcome(
-            &bob.endpoint
-                .propose_reinitialization(
-                    space,
-                    None,
-                    vec![],
-                    pki.template(rtk_policy::SpaceTemplate::Solo)
-                )
-                .await
-                .unwrap_err()
-        ),
-        Outcome::Fenced
+    let error = bob
+        .endpoint
+        .propose_reinitialization(
+            space,
+            None,
+            vec![],
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rtk_types::HasOutcome::outcome(&error), Outcome::Fenced);
+    let reason = rtk_types::HasOutcome::explanation(&error).unwrap();
+    assert!(
+        reason.contains(&format!("no later than position {}", sent[1].seq.0)),
+        "{reason}"
     );
+    assert!(reason.contains("does not prove agreement"), "{reason}");
+    // Even the position immediately before the conflict is still missing here.
+    assert!(bob.endpoint.space_info(space).await.unwrap().cursor < sent[1].seq);
     a.close().await;
 }
 

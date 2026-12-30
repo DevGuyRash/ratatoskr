@@ -643,9 +643,16 @@ impl Endpoint {
 
     /// Only this space's pending commit excludes its next departure. Recheck
     /// rights, roster, evidence and turn in the same transaction as queueing.
-    async fn queue_departure(&self, space: SpaceId) -> Result<Option<OutboxId>> {
+    async fn queue_departure(
+        &self,
+        space: SpaceId,
+        only: Option<SpaceId>,
+    ) -> Result<Option<OutboxId>> {
         let queued = self
             .run(move |ctx| {
+                if !crate::succession::maintains(ctx.tx, only, space)? {
+                    return Ok(None);
+                }
                 let (Some(departure), _) = turns(ctx, space)? else {
                     return Ok(None);
                 };
@@ -681,7 +688,7 @@ impl Endpoint {
                 if active.contains_key(&space) {
                     continue;
                 }
-                match self.queue_departure(space).await {
+                match self.queue_departure(space, client.successor_space).await {
                     Ok(Some(id)) => {
                         active.insert(space, id);
                         client.flush();

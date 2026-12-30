@@ -141,10 +141,11 @@ impl Program {
 /// `rtk` alone carries the rehearsal harness and with it the reference adapter (§21.2).
 pub fn fixtures(program: &Program, tree: &str) -> Vec<String> {
     const FEATURES: &[&str] = &[
-        "dev-logs",
         "cell-test-backend",
         "adapter-reference",
         "test-support",
+        "test-clock",
+        "dev-logs",
     ];
     let mut found = Vec::new();
     for line in tree.lines() {
@@ -154,7 +155,7 @@ pub fn fixtures(program: &Program, tree: &str) -> Vec<String> {
         let name = package.split_whitespace().next().unwrap_or_default();
         let features = features.trim_end_matches("(*)").trim();
         for feature in features.split(',').filter(|f| FEATURES.contains(f)) {
-            if program.name != "rtk" || matches!(feature, "cell-test-backend" | "dev-logs") {
+            if program.name != "rtk" || !matches!(feature, "adapter-reference" | "test-support") {
                 found.push(format!("{}: {name} with {feature}", program.name));
             }
         }

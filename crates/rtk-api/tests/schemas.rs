@@ -498,6 +498,13 @@ fn compact_per_operation_schema_digests() {
     let rows: std::collections::BTreeMap<_, _> = operations().iter().map(|spec| {
         (spec.id.as_str(), json!({"schema":spec.schema_id(),"request":digest(&spec.request_schema()),"response":digest(&spec.response_schema()),"outcomes":digest(&json!(spec.outcomes().iter().map(rtk_api::outcomes::family).collect::<Vec<_>>()))}))
     }).collect();
+    let expected: Value =
+        serde_json::from_str(include_str!("golden/operation-digests.json")).unwrap();
+    for (id, actual) in &rows {
+        if expected[*id] != *actual {
+            eprintln!("digest {id} {actual}");
+        }
+    }
     golden("operation-digests.json", &rows);
 }
 

@@ -49,6 +49,10 @@ pub struct BrokerConfig {
     pub push: PushConfig,
     /// Peering with other brokers (§18), when this broker federates.
     pub federation: Option<FederationConfig>,
+    /// Servers that took single conversations over (§18.4). Readers of a copy ask them through
+    /// this server whether the original was deleted (§8.8).
+    #[serde(default)]
+    pub replacements: Vec<Replacement>,
     /// Automatic HTTP-01 certificate renewal (§4.9, §5); paths resolve under state.dir.
     #[cfg(feature = "acme")]
     pub acme: Option<rtk_net::renewal::AcmeConfig>,
@@ -180,6 +184,12 @@ impl BrokerConfig {
     }
 
     /// Resolve a path from the configuration against the state directory.
+    pub fn signing_directory(&self) -> PathBuf {
+        self.state.successor.map_or_else(
+            || self.state.dir.clone(),
+            |n| self.state.dir.join(format!("sequencer-{n}")),
+        )
+    }
     pub fn state_path(&self, path: &Path) -> PathBuf {
         if path.is_absolute() {
             path.to_owned()
@@ -258,6 +268,14 @@ pub struct ServerConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StateConfig {
+    /// A fresh signing-key directory below the same surviving server state.
+    /// The original server omits this. Each replacement takes a new number.
+    pub successor: Option<std::num::NonZeroU32>,
+    /// The directory holding the former server's `broker.seed` if that no longer lies in `dir`.
+    /// A replacement needs it once, while it is installed, to take over the attachments of
+    /// earlier messages (§18.4). Without it they are withheld and the rest goes on.
+    #[serde(default)]
+    pub former_seed: Option<PathBuf>,
     /// The directory holding `broker.seed` and relative database paths.
     pub dir: PathBuf,
     /// RCE-encoded principal KT entries installed by an operator before first service use.
@@ -804,6 +822,19 @@ pub struct PeerConfig {
     /// RCE map of org IDs to independently pinned [`crate::PeerKt`] evidence. Required for
     /// peering across orgs; cluster-only peers with no homed orgs need no such map.
     pub kt: Option<PathBuf>,
+}
+
+/// A server that took over a conversation, as this one reaches it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replacement {
+    /// `https://host:port`, without a trailing slash.
+    pub origin: String,
+    /// The CA certificate (PEM) of its listener. Without one: the public web roots.
+    pub ca: Option<PathBuf>,
+    /// The addresses of the host. Empty: the public ones its name resolves to.
+    #[serde(default)]
+    pub addresses: Vec<std::net::IpAddr>,
 }
 
 /// Push provider credentials. Without them, push registration answers `capability-absent`.

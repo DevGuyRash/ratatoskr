@@ -132,6 +132,8 @@ pub(crate) struct Inner {
     pub registry: OperationRegistry,
     pub trust: TrustAnchors,
     pub changes: watch::Sender<u64>,
+    pub route_change: watch::Sender<()>,
+    pub successors_compared: Mutex<BTreeMap<SpaceId, VerifyingKey>>,
     pub startup: Mutex<StartupState>,
     /// Set when a broker's record was found behind this endpoint's state.
     pub regressed: std::sync::atomic::AtomicBool,
@@ -271,6 +273,9 @@ pub(crate) struct Ctx<'a> {
     pub waiting: std::cell::Cell<crate::receive::Waiting>,
     pub opening: Option<crate::opening::Opening>,
     pub disclosures: crate::derivation::Disclosures,
+    /// Transaction-local permission to start an agreed group or drain
+    /// its exact signed prefix after a live startup comparison (§18.4).
+    pub recovery_start: Option<SpaceId>,
 }
 
 impl Ctx<'_> {
@@ -375,6 +380,16 @@ pub(crate) fn with_mls<T>(
     with_mls_read(ctx, apply)
 }
 
+/// The same MLS transaction gate for an operation confined to this one group.
+pub(crate) fn with_space_mls<T>(
+    ctx: &mut Ctx<'_>,
+    space: SpaceId,
+    apply: impl FnOnce(&Provider<'_, &Tx<'_>>, &rtk_mls::Validation<'_>) -> Result<T>,
+) -> Result<T> {
+    crate::succession::require_ready(ctx, space)?;
+    with_mls_read(ctx, apply)
+}
+
 /// Inspect public group state while startup comparison is pending. Callers must not encrypt,
 /// decrypt, or merge through this path.
 pub(crate) fn with_mls_read<T>(
@@ -405,6 +420,7 @@ pub(crate) fn supported() -> BTreeSet<CapabilityId> {
         rtk_types::capabilities::SPACE_CONTROLS,
         "space.direct",
         rtk_types::capabilities::SPACE_BRIDGED_PAIR,
+        rtk_types::capabilities::FILE_USE,
         rtk_types::capabilities::WAKE_JOIN,
         rtk_types::capabilities::SPACE_TRANSPARENT,
         "locator",
@@ -801,6 +817,8 @@ impl Endpoint {
                 registry: config.operations,
                 trust: config.trust,
                 changes,
+                route_change: watch::channel(()).0,
+                successors_compared: Default::default(),
                 startup: Mutex::new(startup),
                 retirement_overdue: std::sync::atomic::AtomicBool::new(false),
                 verified_egress: Mutex::new(BTreeMap::new()),
@@ -1333,6 +1351,7 @@ impl Inner {
                 waiting: std::cell::Cell::default(),
                 opening: None,
                 disclosures: Default::default(),
+                recovery_start: None,
             };
             if ctx.preview.is_some() {
                 return apply(&mut ctx);

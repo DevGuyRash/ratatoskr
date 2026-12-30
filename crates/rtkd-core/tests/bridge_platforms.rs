@@ -1444,7 +1444,7 @@ async fn github() {
         r.fake.posts()[0].deleted
     })
     .await;
-    r.bob_says("still here").await;
+    let remaining = r.bob_says("still here").await;
     r.shows("still here").await;
     vouched(&r).await;
     // Someone who joins now never saw the attachment announced, and is handed it with the space.
@@ -1455,6 +1455,16 @@ async fn github() {
     checked_as(&late, &late_client, r.base.space, "pay the invoice", &told).await;
     r.detach().await;
     r.bridge_is_out().await;
+    let ended = r.copy_of(remaining).await;
+    assert_eq!(ended.state, BurnCopyState::Unknown);
+    assert!(ended.statement.contains("GitHub") && ended.statement.contains("ended"));
+    awaited("withdraw the comment after leaving", || async {
+        r.fake
+            .posts()
+            .iter()
+            .any(|post| post.text.contains("still here") && post.deleted)
+    })
+    .await;
     // Nothing is taken in either: there is nowhere for it to go.
     let late = r.fake.comment("created", known::ISSUE, 505, 42, "too late");
     assert_eq!(late.deliver(&r.ca, &r.url).await, 503);
@@ -3800,12 +3810,7 @@ async fn timed_picture() {
     let until = bob
         .now()
         .saturating_add(rtk_types::DurationMs::from_mins(2));
-    let file = compose
-        .attachments
-        .remove(0)
-        .expire_at(until, &r.base.b)
-        .await
-        .unwrap();
+    let file = compose.attachments.remove(0).expire_at(until).unwrap();
     compose.attachments.insert(0, file);
     let sent = bob.send(compose).await.unwrap();
     r.base.b.wait_accepted(sent, sdk::WAIT).await.unwrap();

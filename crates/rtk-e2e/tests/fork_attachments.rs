@@ -105,6 +105,7 @@ async fn refused_configurations(
                 force_mls_update: false,
                 reporting: true,
                 auditor: None,
+                existing_messages: None,
             })
             .await
             .reply;

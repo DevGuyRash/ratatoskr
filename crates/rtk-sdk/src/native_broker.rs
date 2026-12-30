@@ -7,6 +7,7 @@ use rtk_broker::wire::MembershipCommit;
 use rtk_proto::{Frame, SendMessage};
 use rtk_types::{HasOutcome, Outcome, SpaceId};
 
+pub(crate) const NOTICE: &str = "native-broker-notice";
 pub(crate) const PUBLISHED_SPACE: &str = "native-space-published";
 /// A space made here that its broker does not know, because publishing it failed, and why the last
 /// try did. Nothing about it is asked of the broker until a later try succeeds.
@@ -182,9 +183,10 @@ pub(crate) async fn outbox_frame(
         .await
 }
 
-pub(crate) fn apply_notice(
-    ctx: &mut crate::endpoint::Ctx<'_>,
-    notice: rtk_broker::wire::NoticeDeliver,
+/// Bind the payload before a courier can put anything in the gap buffer.
+pub(crate) fn verify_notice(
+    ctx: &crate::endpoint::Ctx<'_>,
+    notice: &rtk_broker::wire::NoticeDeliver,
 ) -> Result<()> {
     let annotation = crate::sequencer::verify_item(ctx, &notice.annotation)?;
     if notice
@@ -195,13 +197,26 @@ pub(crate) fn apply_notice(
     {
         return Err(Outcome::SignatureInvalid.into());
     }
+    Ok(())
+}
+
+pub(crate) fn apply_notice(
+    ctx: &mut crate::endpoint::Ctx<'_>,
+    notice: rtk_broker::wire::NoticeDeliver,
+) -> Result<()> {
+    verify_notice(ctx, &notice)?;
+    let annotation = &notice.annotation.statement;
     let key = crate::store::seq_key(annotation.space, annotation.seq);
     if let Some(old) = ctx
         .tx
-        .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
+        .get::<rtk_broker::wire::NoticeDeliver>(NOTICE, &key)?
     {
         old.annotation
-            .verify(&crate::sequencer::key(ctx, annotation.space)?)
+            .verify(&crate::sequencer::key_at(
+                ctx,
+                annotation.space,
+                annotation.seq,
+            )?)
             .map_err(|_| crate::store::corrupt("broker notice"))?;
         if old
             .notice
@@ -221,10 +236,25 @@ pub(crate) fn apply_notice(
         && annotation.seq == rtk_types::Seq(1)
     {
         let record = crate::space::load(ctx.tx, annotation.space)?;
-        if record.cursor != rtk_types::Seq(0)
-            || record.policy.generation != rtk_types::Generation(1)
-            || **policy != crate::local_broker::initial_policy(ctx, &record)?
+        // For a fresh group the signed receipt installed the projection
+        // of the old header. A new creator template could grant more.
+        let expected = if ctx
+            .tx
+            .exists(crate::succession::ARCHIVE, annotation.space.as_bytes())?
         {
+            ctx.tx
+                .get::<rtk_broker::SpacePolicy>(
+                    crate::join::BROKER_POLICY,
+                    annotation.space.as_bytes(),
+                )?
+                .ok_or(Outcome::PolicyInputStale)?
+        } else {
+            if record.policy.generation != rtk_types::Generation(1) {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::local_broker::initial_policy(ctx, &record)?
+        };
+        if record.cursor != rtk_types::Seq(0) || **policy != expected {
             return Err(Outcome::PolicyDenied.into());
         }
         if annotation.epoch != crate::space::info(ctx, annotation.space)?.epoch {
@@ -265,15 +295,16 @@ pub(crate) fn apply_notice(
                 let pending = ctx.tx.scan::<u8>(NOTICE_RETRY, &[])?;
                 let mut same_kind = 0;
                 for (pending_key, _) in &pending {
-                    if let Some(parked) = ctx.tx.get::<rtk_broker::wire::NoticeDeliver>(
-                        "native-broker-notice",
-                        pending_key,
-                    )? {
+                    if let Some(parked) = ctx
+                        .tx
+                        .get::<rtk_broker::wire::NoticeDeliver>(NOTICE, pending_key)?
+                    {
                         parked
                             .annotation
-                            .verify(&crate::sequencer::key(
+                            .verify(&crate::sequencer::key_at(
                                 ctx,
                                 parked.annotation.statement.space,
+                                parked.annotation.statement.seq,
                             )?)
                             .map_err(|_| crate::store::corrupt("pending broker notice"))?;
                         if parked
@@ -299,7 +330,7 @@ pub(crate) fn apply_notice(
             }
         }
     }
-    ctx.tx.put("native-broker-notice", &key, &notice)
+    ctx.tx.put(NOTICE, &key, &notice)
 }
 
 /// Retry transient admission and burn failures when feeds or identity facts change
@@ -310,7 +341,7 @@ pub(crate) fn retry_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
     for (key, attempts) in ctx.tx.scan::<u8>(NOTICE_RETRY, &[])? {
         let Some(notice) = ctx
             .tx
-            .get::<rtk_broker::wire::NoticeDeliver>("native-broker-notice", &key)?
+            .get::<rtk_broker::wire::NoticeDeliver>(NOTICE, &key)?
         else {
             ctx.tx.delete(NOTICE_RETRY, &key)?;
             continue;
@@ -343,15 +374,34 @@ pub(crate) fn retry_notices(ctx: &mut crate::endpoint::Ctx<'_>) -> Result<()> {
     Ok(())
 }
 
+/// A generation authenticates at most one policy (§7.7, §12.2). Use
+/// the same check when comparing a carried tail without applying it.
+pub(crate) fn check_policy_notice(
+    space: rtk_types::SpaceId,
+    old: Option<&rtk_broker::SpacePolicy>,
+    policy: &rtk_broker::SpacePolicy,
+) -> Result<()> {
+    policy
+        .validate(space)
+        .map_err(|_| SdkError::from(Outcome::Malformed))?;
+    if old.is_some_and(|old| {
+        policy.generation < old.generation || (policy.generation == old.generation && policy != old)
+    }) {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(())
+}
+
 fn apply_notice_payload(
     ctx: &mut crate::endpoint::Ctx<'_>,
     notice: &rtk_broker::wire::NoticeDeliver,
 ) -> Result<()> {
     notice
         .annotation
-        .verify(&crate::sequencer::key(
+        .verify(&crate::sequencer::key_at(
             ctx,
             notice.annotation.statement.space,
+            notice.annotation.statement.seq,
         )?)
         .map_err(|_| crate::store::corrupt("broker notice payload"))?;
     if notice
@@ -379,19 +429,11 @@ fn apply_notice_payload(
         }
         rtk_broker::wire::Notice::Policy(policy)
         | rtk_broker::wire::Notice::Floor { policy, .. } => {
-            policy
-                .validate(annotation.space)
-                .map_err(|_| SdkError::from(Outcome::Malformed))?;
-            // Policy changes require a new generation (§12.2); one generation cannot
-            // authenticate two different policies (§7.7).
-            if let Some(old) = ctx.tx.get::<rtk_broker::SpacePolicy>(
+            let old = ctx.tx.get::<rtk_broker::SpacePolicy>(
                 "native-broker-policy",
                 annotation.space.as_bytes(),
-            )? && (policy.generation < old.generation
-                || (policy.generation == old.generation && **policy != old))
-            {
-                return Err(Outcome::PolicyInputStale.into());
-            }
+            )?;
+            check_policy_notice(annotation.space, old.as_ref(), policy)?;
             ctx.tx
                 .put("native-broker-policy", annotation.space.as_bytes(), policy)?;
             let sealed = crate::space::load(ctx.tx, annotation.space)?

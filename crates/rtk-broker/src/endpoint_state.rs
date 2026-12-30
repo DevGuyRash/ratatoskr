@@ -4,9 +4,13 @@ use crate::{BrokerError, BrokerResult, context::Shared};
 use rtk_crypto::{KeyClass, StatementClass};
 use rtk_proto::{Frame, Scope, Signed, Statement};
 use rtk_store::{ApplyTxn, JournalApplier, JournalKind, JournalStore, PrimaryStore};
-use rtk_types::{Outcome, Seq, SpaceId};
+use rtk_types::{DeviceId, Outcome, Seq, SpaceId};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// Record a rollback floor with the sequencer of just one space (§4.6, §18.4).
+/// This does not replace the signed device registration held at home.
+pub const OBSERVE_SPACE: &str = "endpoint.space-generation";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceState {
@@ -49,6 +53,30 @@ impl Statement for StartupEvidence {
     }
 }
 
+/// The same two durable observations for startup and a disconnected ballot.
+pub(crate) async fn observed_generation<T: ApplyTxn>(
+    tx: &mut T,
+    device: DeviceId,
+) -> BrokerResult<(Option<u64>, Option<u64>)> {
+    let registered = tx
+        .get(crate::wire::state_key(
+            "sdk-device-state",
+            device.as_bytes(),
+        ))
+        .await?
+        .map(|bytes| crate::wire::decode::<Signed<DeviceState>>(&bytes))
+        .transpose()?;
+    let sent: Option<u64> = tx
+        .get(crate::wire::state_key(
+            "sdk-device-generation",
+            device.as_bytes(),
+        ))
+        .await?
+        .map(|bytes| crate::wire::decode(&bytes))
+        .transpose()?;
+    Ok((registered.map(|state| state.statement.generation), sent))
+}
+
 pub(crate) async fn handle<P, J>(
     shared: &Arc<Shared<P, J>>,
     caller: &crate::Caller,
@@ -61,6 +89,22 @@ where
     shared.journals.require_not_fail_closed()?;
     if shared.caller_revoked(caller).await? {
         return Err(BrokerError::refused(Outcome::NotAdmitted));
+    }
+    if frame.op == OBSERVE_SPACE {
+        let signed: Signed<DeviceState> = crate::wire::decode(&frame.body)?;
+        let state = signed.verify(&caller.key)?;
+        let [(space, _)] = state.epochs.as_slice() else {
+            return Err(BrokerError::refused(Outcome::Fenced));
+        };
+        if state.device != caller.device {
+            return Err(BrokerError::refused(Outcome::NotAdmitted));
+        }
+        crate::session::member_of(shared, caller, *space).await?;
+        observe(shared, caller, state.generation).await?;
+        return Ok(Frame {
+            body: rtk_codec::to_vec(&())?,
+            ..frame.clone()
+        });
     }
     if frame.op == "endpoint.checkpoint" {
         return exchange(shared, caller, frame).await;
@@ -111,21 +155,9 @@ where
             .primary
             .begin_apply(JournalKind::Authority, scope, None)
             .await?;
-        let registered = tx
-            .get(state_key)
-            .await?
-            .map(|bytes| crate::wire::decode::<Signed<DeviceState>>(&bytes))
-            .transpose()?;
-        let sent: Option<u64> = tx
-            .get(crate::wire::state_key(
-                "sdk-device-generation",
-                caller.device.as_bytes(),
-            ))
-            .await?
-            .map(|bytes| crate::wire::decode(&bytes))
-            .transpose()?;
+        let (registered, sent) = observed_generation(&mut tx, caller.device).await?;
         let generation = match registered {
-            Some(prior) => prior.statement.generation.max(sent.unwrap_or(0)),
+            Some(prior) => prior.max(sent.unwrap_or(0)),
             None if local.epochs.is_empty() && local.generation == 0 => sent.unwrap_or(0),
             // A device registers with its home broker alone. A peer's device is told what it sent
             // here, which is all this broker knows of it (§18.1).

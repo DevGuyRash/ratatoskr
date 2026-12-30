@@ -100,7 +100,21 @@ fn a_shipped_program_never_contains_a_test_fixture() {
             "rtkd: rtk-mls with test-support"
         ]
     );
-    // `rtk rehearse` needs the harness; nothing needs the cell that is not a cell.
+    for program in [
+        &daemon,
+        &program("rtk", "rtk-cli"),
+        &program("rtk-broker", "rtk-broker"),
+    ] {
+        let found = package::fixtures(
+            program,
+            "rtk-env v0.1.0 (/x)|test-clock (*)\nrtk-env v0.1.0 (/x)|test-clock\n",
+        );
+        assert_eq!(
+            found,
+            [format!("{}: rtk-env with test-clock", program.name)]
+        );
+    }
+    // The CLI's rehearsal exception covers only the rehearsal features.
     let found = package::fixtures(
         &program("rtk", "rtk-cli"),
         "rtk-harness v0.1.0 (/x)|\nrtk-custodian v0.1.0 (/x)|adapter-reference,cell-test-backend\n",

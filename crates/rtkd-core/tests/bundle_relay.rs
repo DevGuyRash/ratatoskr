@@ -255,6 +255,7 @@ async fn a_courier_can_change_nothing_in_a_relayed_send() {
     // ciphertext is another message's (the MLS framing's AAD is not this header) is refused.
     let spliced = Signed::sign(
         SendMessage {
+            file_instruction: None,
             audit: None,
             parent_proof: None,
             header: first.statement.header.clone(),

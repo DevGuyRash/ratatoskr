@@ -6,8 +6,8 @@ crates/rtk-bridges/src/principal.rs 1
 crates/rtk-bridges/src/start.rs 1
 crates/rtk-bridges/src/transport/poll.rs 2
 crates/rtk-broker/src/authority.rs 5
-crates/rtk-broker/src/blob.rs 1
-crates/rtk-broker/src/broker.rs 12
+crates/rtk-broker/src/blob.rs 5
+crates/rtk-broker/src/broker.rs 13
 crates/rtk-broker/src/context.rs 1
 crates/rtk-broker/src/error.rs 1
 crates/rtk-broker/src/federation.rs 22
@@ -29,6 +29,7 @@ crates/rtk-broker/src/raft.rs 1
 crates/rtk-broker/src/retention.rs 4
 crates/rtk-broker/src/server.rs 4
 crates/rtk-broker/src/space.rs 11
+crates/rtk-broker/src/succession.rs 3
 crates/rtk-broker/src/tenure.rs 2
 crates/rtk-broker/src/unproven.rs 6
 crates/rtk-broker/src/witnessing.rs 4
@@ -68,7 +69,7 @@ crates/rtk-sdk/src/credential_renewal.rs 3
 crates/rtk-sdk/src/declaration.rs 1
 crates/rtk-sdk/src/delegate.rs 1
 crates/rtk-sdk/src/departure.rs 3
-crates/rtk-sdk/src/derivation.rs 13
+crates/rtk-sdk/src/derivation.rs 10
 crates/rtk-sdk/src/device_history.rs 5
 crates/rtk-sdk/src/device_rotation.rs 2
 crates/rtk-sdk/src/dispatch.rs 4
@@ -80,7 +81,7 @@ crates/rtk-sdk/src/facts.rs 3
 crates/rtk-sdk/src/first_code.rs 2
 crates/rtk-sdk/src/handling.rs 1
 crates/rtk-sdk/src/identity_bindings.rs 6
-crates/rtk-sdk/src/identity_card.rs 7
+crates/rtk-sdk/src/identity_card.rs 6
 crates/rtk-sdk/src/identity_confirm.rs 1
 crates/rtk-sdk/src/identity_journal.rs 7
 crates/rtk-sdk/src/identity_link.rs 1
@@ -139,11 +140,12 @@ crates/rtkd-core/src/custody/service.rs 4
 crates/rtkd-core/src/custody/service/gateway.rs 1
 crates/rtkd-core/src/delegates.rs 2
 crates/rtkd-core/src/delegates/cell.rs 1
-crates/rtkd-core/src/endpoint.rs 30
+crates/rtkd-core/src/endpoint.rs 28
 crates/rtkd-core/src/extension/broker.rs 2
 crates/rtkd-core/src/extension/effect.rs 1
 crates/rtkd-core/src/identity.rs 28
 crates/rtkd-core/src/identity_authority.rs 4
+crates/rtkd-core/src/label_runtime.rs 1
 crates/rtkd-core/src/link_duties.rs 6
 crates/rtkd-core/src/monitoring.rs 1
 crates/rtkd-core/src/notify_worker.rs 6
@@ -165,7 +167,7 @@ crates/rtkd-core/src/ops/space.rs 3
 crates/rtkd-core/src/ops/up.rs 1
 crates/rtkd-core/src/partners.rs 5
 crates/rtkd-core/src/provider_budget.rs 3
-crates/rtkd-core/src/reconciler.rs 4
+crates/rtkd-core/src/reconciler.rs 5
 crates/rtkd-core/src/roles/authority.rs 2
 crates/rtkd-core/src/roles/authority/bridge.rs 1
 crates/rtkd-core/src/roles/authority/monitor.rs 3

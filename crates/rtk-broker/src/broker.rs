@@ -10,7 +10,7 @@ use rtk_crypto::{ComputePool, VerifyingKey};
 use rtk_env::Clock;
 use rtk_kt::{LogAppend, LookupIdentifier, OperatorStatement, SignedOperatorStatement};
 use rtk_proto::{BrokerId, Scope};
-use rtk_store::{JournalApplier, JournalStore, PrimaryStore};
+use rtk_store::{ApplyTxn, JournalApplier, JournalStore, PrimaryStore};
 use rtk_types::{CapabilityId, DurationMs, Timestamp};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +32,10 @@ use crate::wire::{TrustAnchor, decode};
 
 /// Everything a broker is built from.
 pub struct BrokerBuilder<P, J> {
+    appointment: Option<crate::succession::Appointment>,
+    storage: Option<PathBuf>,
+    former_seed: Option<PathBuf>,
+    replacements: Vec<crate::LogSource>,
     primary: P,
     authority: J,
     evidence: J,
@@ -56,6 +60,7 @@ pub struct BrokerBuilder<P, J> {
     state_dir: PathBuf,
     kt_origin: String,
     restored: bool,
+    file_fence: Option<rtk_types::Timestamp>,
     embedded: bool,
     postgres: bool,
     behind_proxy: bool,
@@ -111,6 +116,10 @@ where
         state_dir: PathBuf,
     ) -> Self {
         Self {
+            appointment: None,
+            storage: None,
+            former_seed: None,
+            replacements: Vec::new(),
             primary,
             authority,
             evidence,
@@ -139,6 +148,7 @@ where
             state_dir,
             kt_origin: "rtk.broker/kt".to_owned(),
             restored: false,
+            file_fence: None,
             embedded: false,
             postgres: false,
             behind_proxy: false,
@@ -316,6 +326,14 @@ where
         self
     }
 
+    /// When the former writer was fenced (§19). Without evidence of that
+    /// cut, preservation starts at the beginning of this restore.
+    pub fn restored_after_fencing(mut self, at: rtk_types::Timestamp) -> Self {
+        self.restored = true;
+        self.file_fence = Some(at);
+        self
+    }
+
     /// Run inside a member's own daemon (§5.1): restored over journals without an independent store,
     /// it keeps messages flowing for its owner and refuses effects and authority changes.
     pub fn embedded(mut self, embedded: bool) -> Self {
@@ -349,8 +367,40 @@ where
         Ok(self)
     }
 
+    /// Start on the surviving stores of a space after the former server
+    /// was lost (§18.4). This requires exclusive operation of the deployment.
+    pub fn succeed(mut self, appointment: crate::succession::Appointment) -> Self {
+        self.appointment = Some(appointment);
+        self
+    }
+
+    /// A replacement uses its own keys and the surviving audit and blob files.
+    pub fn surviving_files(mut self, root: PathBuf) -> Self {
+        self.storage = Some(root);
+        self
+    }
+
+    /// Where the former server's `broker.seed` is, if not with its other files.
+    pub fn former_seed(mut self, directory: Option<PathBuf>) -> Self {
+        self.former_seed = directory;
+        self
+    }
+
+    /// Servers that took single conversations over and admit only their members (§18.4). This one
+    /// asks them on behalf of a reader who has a copy whether its original was deleted (§8.8).
+    pub fn replacements(mut self, servers: Vec<crate::LogSource>) -> Self {
+        self.replacements = servers;
+        self
+    }
+
     /// Repair and check the journals, then serve.
-    pub async fn start(mut self) -> BrokerResult<Broker<P, J>> {
+    pub fn start(self) -> futures::future::BoxFuture<'static, BrokerResult<Broker<P, J>>> {
+        // Keep the layout of journal repair and succession out of every
+        // caller that embeds a broker, including the daemon's startup task.
+        Box::pin(self.start_inner())
+    }
+
+    async fn start_inner(mut self) -> BrokerResult<Broker<P, J>> {
         if self.leases.renew_interval().is_some() && !self.keys.cluster {
             return Err(BrokerError::Config(
                 "a cluster needs the same private 32-byte cluster.seed in each state directory"
@@ -402,6 +452,12 @@ where
         );
         let mut recovery =
             crate::partner_return::Start::read(&journals.primary, &journals.evidence).await?;
+        if self.appointment.is_some() || self.storage.is_some() {
+            if self.restored {
+                return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+            }
+            recovery.require_finished(Some(self.storage.as_deref().unwrap_or(&self.state_dir)))?;
+        }
         let pending = self.state_dir.join(crate::mirror::PENDING);
         let noted = pending
             .try_exists()
@@ -424,6 +480,57 @@ where
             }
             recovered.check_extension(None, self.clock.now())?;
             recovery.note = Some(recovered);
+        }
+        let start = self.clock.now();
+        // A replay can commit both sides of a raised then lowered floor.
+        // Keep the original cut through interrupted replay and retries.
+        let cut = crate::wire::state_key("file-restore-cut", b"");
+        // Journals returned from a partner are ahead of this primary, as after a restore.
+        let files_restored = self.restored || recovery.pending().is_some();
+        let authority = rtk_store::JournalKind::Authority;
+        let mut backups = std::collections::BTreeMap::new();
+        let mut file_start = self.file_fence.unwrap_or(start);
+        if files_restored {
+            for (_, scope) in journals.registry().await? {
+                if let rtk_proto::Scope::Space(space) = scope {
+                    let changes: rtk_retention::policy::AttachmentFloors = journals
+                        .primary
+                        .read_register(space, crate::blob::floors_key())
+                        .await?
+                        .as_deref()
+                        .map(decode)
+                        .transpose()?
+                        .unwrap_or_default();
+                    backups.insert(space, changes.checkpoint());
+                }
+            }
+            let mut tx = journals
+                .primary
+                .begin_apply(authority, Scope::Deployment, None)
+                .await?;
+            if let Some(bytes) = tx.get(cut).await? {
+                (file_start, backups) = decode(&bytes)?;
+            } else {
+                tx.put(cut, crate::wire::encode(&(file_start, &backups))?)
+                    .await?;
+            }
+            tx.commit().await?;
+        } else if !self.postgres
+            && journals
+                .primary
+                .state(authority, Scope::Deployment, cut)
+                .await?
+                .is_some()
+        {
+            // The disk was run elsewhere as a copy and is back in its place
+            // (`crate::place`). A later restore takes its own cut. In a shared
+            // primary the cut may belong to another server's restore.
+            let mut tx = journals
+                .primary
+                .begin_apply(authority, Scope::Deployment, None)
+                .await?;
+            tx.delete(cut).await?;
+            tx.commit().await?;
         }
         let (mut report, pending_gaps) = journals
             .restore(
@@ -478,11 +585,43 @@ where
             self.keys.kt_vrf(),
             self.restored,
         )?;
-        let blobs = crate::blob::BlobStore::new(self.state_dir.join("blobs"));
-        let audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
+        let storage = self.storage.as_ref().unwrap_or(&self.state_dir);
+        if self.storage.is_some() {
+            self.keys.recover_member_projection(storage)?;
+        }
+        let files =
+            crate::blob::succession::Files::new(storage, self.former_seed.as_deref(), &self.keys)?;
+        if files_restored && report.mode == ServingMode::Serving {
+            report.files = files
+                .store
+                .reconcile(&journals.primary, backups, file_start, self.clock.now())
+                .await?;
+            let mut tx = journals
+                .primary
+                .begin_apply(authority, Scope::Deployment, None)
+                .await?;
+            tx.delete(cut).await?;
+            tx.commit().await?;
+            tracing::warn!(withheld=report.files.withheld, missing=report.files.missing, deferred_until=?report.files.deferred_until,"restore gap in file uses");
+        }
+        let mut audit = crate::audit::AuditStore::open(crate::witnessing::audit_database(
             self.witnessing.as_ref(),
-            &self.state_dir,
+            storage,
         )?)?;
+        let (appointed, archive) = crate::succession::start(
+            &journals,
+            &self.leases,
+            &self.keys,
+            self.appointment,
+            self.clock.as_ref(),
+            &mut audit,
+            &files,
+        )
+        .await?;
+        let blobs = files.store;
+        if self.storage.is_some() && appointed.is_none() {
+            return Err(BrokerError::refused(rtk_types::Outcome::Fenced));
+        }
         let audit_check = audit.clone();
         let audit_configuration = self.witnessing.clone();
         let audit_key = self.keys.verifying_key();
@@ -579,7 +718,11 @@ where
             Some(federation) => Some(crate::federation::bind(federation).await?),
             None => None,
         };
+        let sources = crate::projection::Sources::new(self.replacements, &self.clock)?;
         let shared = Arc::new(Shared {
+            sources,
+            appointed,
+            archive,
             operator,
             trace: Default::default(),
             enrollment: self.enrollment,
@@ -1094,6 +1237,14 @@ where
         consistency: Vec<u8>,
     ) -> BrokerResult<()> {
         crate::peer_trust::take(&self.shared, peer, org, checkpoint, consistency).await
+    }
+
+    /// Proof for the members that this broker committed their appointment (§18.4).
+    pub async fn installed(
+        &self,
+        space: rtk_types::SpaceId,
+    ) -> BrokerResult<rtk_proto::Signed<crate::succession::Installed>> {
+        Ok(crate::succession::proof(&self.shared, space).await?.1)
     }
 
     /// Its broker ID.

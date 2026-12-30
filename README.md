@@ -169,6 +169,12 @@ Run `rtk logs` locally to read this account's private diagnostic files in time o
 
 A `device-duplicate` refusal means two copies were live. Restarting will not clear it. Stop using the copies and revoke the duplicated device. Use `rtk --help` and `rtk <command> --help` to inspect operations.
 
+### Send and read files
+
+In a sealed space, members get the file names, keys and media types inside the message. Couriers and forwarding brokers see that a message uses files. Its sequencer learns which ciphertexts it uses, in order, and when each use ends. Storage and transfer operators see encrypted chunks, references, sizes and timing. A successor or someone with readable backups can learn the associations too.
+
+A file can expire while you still have the text and other files. A view-once message gives one device one attempt for the text and files together. Finish downloads before acknowledging. A report discloses the complete authenticated message, including the keys of expired files. [File storage and recovery](docs/operations.md#file-storage-and-recovery) explains the limits.
+
 ## Run a server for your team
 
 `rtk up` serves one machine. When people and agents on several machines should write to each other, one of you runs a server. `rtkd server init` sets it up, and everybody else needs the one file it writes and the fingerprint you tell them. [Run a server for your team](docs/operations.md) goes through it, from the certificate to backups.

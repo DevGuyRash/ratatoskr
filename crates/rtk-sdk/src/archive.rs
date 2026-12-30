@@ -193,11 +193,19 @@ fn source_bytes(
     // The source is this endpoint's own record of a message it validated: its body is read, and
     // opened against the commitment it was validated under, as the storage returns it.
     let (bytes, body) = crate::receive::held_opened(ctx.tx, &held)?;
-    if !crate::space_archive::permitted(
-        &crate::space_archive::periods(ctx.tx, reference.space)?,
-        reference.seq,
-        plan.retention,
-    ) || !eligible(&held.header.statement, &body, plan.retention)
+    let record = crate::space::load(ctx.tx, reference.space)?;
+    if crate::space_archive::tightened(&record, reference.seq, &held.header.statement)
+        || !crate::space_archive::permitted(
+            &crate::space_archive::periods(ctx.tx, reference.space)?,
+            reference.seq,
+            plan.retention,
+        )
+        || !eligible(
+            &held.header.statement,
+            &body,
+            plan.retention,
+            held.annotation.statement.delivered_at,
+        )
     {
         return Err(Outcome::PolicyDenied.into());
     }
@@ -212,12 +220,15 @@ pub(crate) fn eligible(
     header: &rtk_proto::PublicHeader,
     body: &rtk_proto::SealedBody,
     retention: DurationMs,
+    accepted: rtk_types::Timestamp,
 ) -> bool {
     let history = rtk_mls::HistoryPolicy::Archive {
         custodians: Default::default(),
         retention,
     };
-    !body.has_timed_attachments()
+    body.first_file_end(accepted)
+        .is_none_or(|end| end >= accepted.saturating_add(retention))
+        && body.file_commitment().ok() == Some(header.file_commitment)
         && history.archive_allowed(header)
         && body.derivative_policy.snapshot != rtk_proto::DerivativeValue::Deny
 }
@@ -235,7 +246,7 @@ pub(crate) fn verify_copy(
     let signer = crate::evidence::historical_signer(ctx, device, header)?;
     rtk_proto::UnvalidatedMessage::new(annotation.clone(), header.clone(), Vec::new())
         .open(
-            &crate::sequencer::key(ctx, header.statement.space)?,
+            &crate::sequencer::key_at(ctx, header.statement.space, annotation.statement.seq)?,
             &signer,
             &header.aad()?,
             body,
@@ -324,10 +335,8 @@ impl Endpoint {
             }
             let issuer = crate::facts::principal_of(ctx.tx, package.issuer)?
                 .ok_or(SdkError::Outcome(Outcome::NotAdmitted))?;
-            if !crate::space::load(ctx.tx, package.plan.space)?
-                .policy
-                .holds_at(issuer, "declassify", ctx.now)
-            {
+            let record = crate::space::load(ctx.tx, package.plan.space)?;
+            if !record.policy.holds_at(issuer, "declassify", ctx.now) {
                 return Err(Outcome::PolicyDenied.into());
             }
             signed.verify(&crate::facts::device_key(
@@ -410,6 +419,7 @@ impl Endpoint {
                         source.seq,
                         package.plan.retention,
                     )
+                    || crate::space_archive::tightened(&record, source.seq, &entry.header.statement)
                     || ctx.tx.exists(ERASED, &at)?
                     || crate::facts::withdrawn(ctx, source.space, source.seq)?
                 {
@@ -433,7 +443,12 @@ impl Endpoint {
                 )?;
                 verify_copy(ctx, &entry.header, &entry.annotation, &bytes)?;
                 let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
-                if !eligible(&entry.header.statement, &body, package.plan.retention) {
+                if !eligible(
+                    &entry.header.statement,
+                    &body,
+                    package.plan.retention,
+                    entry.annotation.statement.delivered_at,
+                ) {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 ctx.tx.put(ENTRY, &at, entry)?;
@@ -779,6 +794,23 @@ pub(crate) fn restrict(
     space: SpaceId,
     periods: &crate::space_archive::Periods,
 ) -> Result<()> {
+    retain(tx, space, |source, entry| {
+        crate::space_archive::permitted(
+            periods,
+            source.seq,
+            entry
+                .expires
+                .saturating_since(entry.annotation.statement.delivered_at),
+        )
+    })
+}
+
+/// Go through every archived copy of a space's messages and erase what may not stay.
+fn retain(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    stays: impl Fn(MessageRef, &ArchivedCiphertext) -> bool,
+) -> Result<()> {
     let mut after = None;
     loop {
         let page = tx.scan_after::<(ArchiveId, MessageRef)>(
@@ -793,13 +825,7 @@ pub(crate) fn restrict(
         for (key, (archive, source)) in page {
             let at = entry_key(archive, source);
             if let Some(entry) = tx.get::<ArchivedCiphertext>(ENTRY, &at)?
-                && !crate::space_archive::permitted(
-                    periods,
-                    source.seq,
-                    entry
-                        .expires
-                        .saturating_since(entry.annotation.statement.delivered_at),
-                )
+                && !stays(source, &entry)
             {
                 tx.delete(ENTRY, &at)?;
                 erase_mark(tx, archive, &at)?;
@@ -807,6 +833,20 @@ pub(crate) fn restrict(
             after = Some(key);
         }
     }
+}
+
+/// Erase what a confirmed retrospective time limit covers, in the transaction that applies the
+/// change (§8.3). The entry's own signed header decides, so it reaches a manually approved copy
+/// and an imported one whose chat message this custodian never held.
+pub(crate) fn tighten(
+    tx: &Tx<'_>,
+    space: SpaceId,
+    rules: &[rtk_retention::policy::Tightening],
+) -> Result<()> {
+    retain(tx, space, |source, entry| {
+        rtk_retention::policy::timed_class(rules, source.seq, &entry.header.statement)
+            == entry.header.statement.burn_class
+    })
 }
 
 pub(crate) fn burn(tx: &Tx<'_>, source: MessageRef) -> Result<()> {

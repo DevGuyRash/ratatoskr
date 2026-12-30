@@ -70,6 +70,7 @@ async fn named_spaces_threads_policy_envelopes_and_holds_cross_the_shipped_api()
         Outcome::NotFound,
     );
     let envelope = EnvelopeRequest {
+        existing_messages: None,
         space: space.space,
         if_generation: Generation(1),
         retention: RetentionClass::new(DurationMs::ZERO, Some(DurationMs::from_days(7))).unwrap(),

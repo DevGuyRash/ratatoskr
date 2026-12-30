@@ -411,6 +411,7 @@ async fn an_unsolicited_share_is_a_peer_verdict_but_a_lost_published_receiver_is
             retention_class: Default::default(),
             effect_class: None,
             idempotency_key: rtk_proto::IdempotencyKey([generation as u8; 16]),
+            file_commitment: None,
             content_commitment: rtk_crypto::ContentCommitment([0; 32]),
             policy_generation: info.policy_generation,
             capability_ref: None,

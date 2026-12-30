@@ -275,7 +275,7 @@ pub(crate) async fn execute(
             }
             Some(MessageStateView::OfflineStale) => return Err(Outcome::OfflineStale.into()),
             Some(_) => {
-                // Another device of this person holds it too: the broker counts for all of them.
+                // Another device of this person holds it too, or it has files: the broker counts.
                 if endpoint.view_shared(message).await? {
                     broker
                         .ok_or(Outcome::TargetUnavailable)?

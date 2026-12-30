@@ -64,6 +64,24 @@ impl Start {
         self.record.as_ref().err()
     }
 
+    /// Only ordinary startup can journal outstanding marks and retire the
+    /// local recovery note. A successor must never sign the intermediate head.
+    pub(crate) fn require_finished(&self, directory: Option<&std::path::Path>) -> BrokerResult<()> {
+        if self.pending().is_some()
+            || directory
+                .map(|dir| dir.join(crate::mirror::PENDING).try_exists())
+                .transpose()
+                .map_err(|e| BrokerError::Config(e.to_string()))?
+                .unwrap_or(false)
+        {
+            return Err(crate::succession::HistoryGap::PartnerReturn.into());
+        }
+        if self.failure().is_some() {
+            return Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable));
+        }
+        Ok(())
+    }
+
     pub(crate) fn pending(&self) -> Option<&Recovery> {
         self.record
             .as_ref()

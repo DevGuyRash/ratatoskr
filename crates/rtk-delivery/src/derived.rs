@@ -47,7 +47,7 @@ impl AttachmentInfo {
     pub fn of(value: &Attachment) -> Self {
         Self {
             expires_at: value.expires_at,
-            erased: value.erased(),
+            erased: false,
             name: value.name.clone(),
             media_type: value.media_type.clone(),
             size: value.size,

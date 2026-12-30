@@ -1,0 +1,129 @@
+//! Proof of erased positions across appointments (PRD §§8.5–8.6, 18.4, 19).
+//! A burn commits in the authority journal. Its ordered notice can lag
+//! behind even a change of server. Never derive the signer from that notice.
+use super::*;
+use crate::audit::Tenure;
+use rtk_proto::{BurnNotice, SignedAnnotation, Tombstone};
+
+fn prior(past: &[Tenure], entry: JournalHead) -> Option<VerifyingKey> {
+    past.iter().find_map(|term| {
+        let head = term.authority?;
+        (entry.scope == head.scope && entry.position <= head.position).then_some(term.key)
+    })
+}
+
+fn checked(
+    signer: &VerifyingKey,
+    entry: JournalHead,
+    notice: &BurnNotice,
+    proof: &(Signed<Tombstone>, SignedAnnotation),
+) -> BrokerResult<[u8; 32]> {
+    let burn = proof.0.verify(signer)?;
+    let original = proof.1.verify(signer)?;
+    if Scope::Space(notice.space) != entry.scope
+        || notice.seq.0 == 0
+        || burn.notice()? != *notice
+        || original.message_ref() != burn.message_ref()?
+        || original.generation > entry.generation
+        || burn.signed_header.statement.op_class == rtk_types::OpClass::Membership
+    {
+        return Err(fenced());
+    }
+    item(
+        notice.space,
+        original.seq,
+        original.generation,
+        original.header_digest,
+        original.delivered_at,
+        original.epoch,
+    )
+}
+
+/// Inspect only on encountering a gap. Recover no message, just its
+/// original commitment, from the exact applied journal prefix.
+pub(super) async fn load(
+    primary: &impl JournalApplier,
+    authority: &impl JournalStore,
+    compute: &ComputePool,
+    head: JournalHead,
+    source: &Source,
+) -> BrokerResult<BTreeMap<Seq, [u8; 32]>> {
+    let Scope::Space(space) = head.scope else {
+        return Err(fenced());
+    };
+    let keys: History = primary
+        .read_register(space, history_key())
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    let current = keys
+        .current
+        .unwrap_or(source.policy.succession.as_ref().ok_or_else(denied)?.origin);
+    let mut erased = BTreeMap::new();
+    let mut at = JournalHead::genesis(head.scope);
+    while at.position < head.position {
+        let count = (head.position - at.position).min(128);
+        let entries = authority
+            .read_from(head.scope, at.position + 1, count as _)
+            .await?;
+        if entries.is_empty() {
+            return Err(fenced());
+        }
+        at = rtk_proto::verify_chain(&at, &entries)?;
+        for entry in entries {
+            let (AuthorityEvent::Burn(notice), data) =
+                crate::journal::authority_record(entry.body())?
+            else {
+                continue;
+            };
+            let seq = notice.seq;
+            if seq >= source.state.next_seq
+                || primary
+                    .state(
+                        JournalKind::Authority,
+                        head.scope,
+                        crate::journal::burn_key(seq),
+                    )
+                    .await?
+                    != Some(encode(&notice)?)
+            {
+                return Err(fenced());
+            }
+            let proof = data
+                .burn_proof
+                .ok_or(HistoryGap::Unverified { position: seq.0 })?;
+            let event = entry.head();
+            let signer = prior(&keys.past, event).unwrap_or(current);
+            let digest = compute
+                .submit(move || checked(&signer, event, &notice, &proof))?
+                .await??;
+            if erased.insert(seq, digest).is_some() {
+                return Err(fenced());
+            }
+        }
+    }
+    if !agrees(at, head) {
+        return Err(fenced());
+    }
+    Ok(erased)
+}
+
+/// The current server attests the same deletion in its member feed and
+/// pending notice. Keep the original journal and delivery signature intact.
+/// Recipients still check the authority to burn against their own records.
+pub(crate) fn project(
+    past: &[Tenure],
+    keys: &crate::BrokerKeys,
+    entry: JournalHead,
+    notice: &BurnNotice,
+    data: &mut AuthorityData,
+) -> BrokerResult<()> {
+    if let Some(signer) = prior(past, entry)
+        && let Some(proof) = &mut data.burn_proof
+    {
+        checked(&signer, entry, notice, proof)?;
+        proof.0 = Signed::sign(proof.0.statement.clone(), keys.signing())?;
+    }
+    Ok(())
+}

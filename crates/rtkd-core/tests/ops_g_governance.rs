@@ -2236,6 +2236,7 @@ async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
     });
     source.derivative_policy = Some(Default::default());
     source.attachments.push(AttachmentInput {
+        expires_after: None,
         name: "one.txt".into(),
         media_type: "text/plain".into(),
         expires_at: None,
@@ -2263,6 +2264,7 @@ async fn changed_retry_leaves_a_stored_attachment_view_for_its_recipient() {
     let mut retry = proposed_send(f.space, None);
     let first = api::completed(b.call::<ops::MessageSend>(&retry).await);
     retry.attachments.push(AttachmentInput {
+        expires_after: None,
         name: "copy.txt".into(),
         media_type: "text/plain".into(),
         expires_at: None,

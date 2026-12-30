@@ -168,6 +168,15 @@ async fn specialized_templates<C: Connector>(pki: &Pki, connect: impl Fn() -> C)
             Outcome::SeparationRequired
         );
     }
+    assert_eq!(
+        alice
+            .endpoint
+            .create_audited_space(pki.template(SpaceTemplate::Team), bob.principal)
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::Malformed
+    );
     let incident = alice
         .endpoint
         .create_audited_space(pki.template(SpaceTemplate::Incident), bob.principal)

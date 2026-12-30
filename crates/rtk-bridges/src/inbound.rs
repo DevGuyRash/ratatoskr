@@ -121,6 +121,12 @@ impl<T> Bridge<T> {
         if !self.ready(registration.config().id).await? {
             return Err(Outcome::CapabilityAbsent.into());
         }
+        let client = self.client_for(registration.config().space).await?;
+        if !std::sync::Arc::ptr_eq(&client, &self.client) {
+            return self
+                .ingest_ready(registration, inbound, files, client.as_ref())
+                .await;
+        }
         self.ingest_ready(registration, inbound, files, blobs).await
     }
 
@@ -575,7 +581,7 @@ impl<T> Bridge<T> {
                 match inbound {
                     Err(Error(outcome)) => report.dropped.push(outcome),
                     Ok(inbound) => {
-                        match self.ingest_ready(registration, inbound, files, blobs).await {
+                        match self.ingest_event(registration, inbound, files, blobs).await {
                             Ok(_) => report.accepted += 1,
                             Err(error) if transient(&error.0) => {
                                 report.deferred = Some(error.0);

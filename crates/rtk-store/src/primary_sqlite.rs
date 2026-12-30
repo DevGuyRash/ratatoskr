@@ -201,6 +201,12 @@ impl PrimaryStore for SqlitePrimaryStore {
                     [space.as_bytes()],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 ).optional().map_err(sqlite_error)?;
+            let blocked: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM registers WHERE space_id=?1 AND (key=?2 OR (key=?3 AND value<>?4)))",
+                params![space.as_bytes(), crate::pending_transfer().0, crate::designated_broker().0, holder.as_bytes()],
+                |row| row.get(0),
+            ).map_err(sqlite_error)?;
+            if blocked { return Err(StoreError::Fenced); }
                 if let Some((old, owner)) = current {
                     let old = Generation(i64_u64(old, "generation")?);
                     if generation < old || (generation == old && owner != holder.as_bytes()) {
@@ -263,6 +269,16 @@ impl PrimaryStore for SqlitePrimaryStore {
                 .session(Scope::Space(space), weight, move |db| {
                     reservations.check(Scope::Space(space))?;
                     check_fence(db, space, lease)?;
+                    let pending: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM registers WHERE space_id=?1 AND key=?2)",
+                            params![space.as_bytes(), crate::pending_transfer().0],
+                            |row| row.get(0),
+                        )
+                        .map_err(sqlite_error)?;
+                    if pending {
+                        return Err(StoreError::Fenced);
+                    }
                     check_restore(db, false)
                 })
         })
@@ -286,6 +302,42 @@ pub struct SqliteSequencedTxn {
     items: Vec<SequencedItem>,
 }
 impl SequencedTxn for SqliteSequencedTxn {
+    async fn transfer_space(
+        mut self,
+        holder: BrokerId,
+        next: Seq,
+        appointment: Vec<u8>,
+    ) -> StoreResult<()> {
+        let generation = self.lease.generation.next().ok_or(StoreError::Fenced)?;
+        if !self.items.is_empty() || self.lease.holder == holder {
+            return Err(StoreError::Fenced);
+        }
+        self.put(
+            StateTable::Registers,
+            crate::pending_transfer(),
+            appointment,
+        )
+        .await?;
+        self.put(
+            StateTable::Registers,
+            crate::designated_broker(),
+            holder.as_bytes().to_vec(),
+        )
+        .await?;
+        let space = self.space;
+        self.session.call(move |db| {
+            check_restore(db, true)?;
+            let changed = db.execute(
+                "UPDATE sequencer SET generation=?2, holder_id=?3 WHERE space_id=?1 AND next_seq=?4",
+                params![space.as_bytes(), u64_i64(generation.0, "generation")?, holder.as_bytes(), u64_i64(next.0, "sequence")?],
+            ).map_err(sqlite_error)?;
+            if changed != 1 { return Err(StoreError::Fenced); }
+            Ok(())
+        }).await?;
+        self.lease = SequencerLease::new(generation, holder);
+        self.commit().await.map(|_| ())
+    }
+
     async fn journal_values(
         &mut self,
         kind: JournalKind,

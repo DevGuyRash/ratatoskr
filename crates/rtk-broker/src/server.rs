@@ -1162,6 +1162,7 @@ where
         }
         (Method::GET, "/v1/directory") => directory(server, request, ip, relayed).await,
         (Method::POST, "/v1/kt/lookup") => kt_lookup(server, request).await,
+        (Method::POST, crate::projection::PATH) => projection(server, request, ip).await,
         (Method::GET, "/v1/kt/checkpoint") => kt_checkpoint(server).await,
         (Method::GET, "/v1/kt/consistency") => kt_consistency(server, request).await,
         (Method::GET, path) if path.starts_with("/v1/feeds/") => {
@@ -1654,6 +1655,18 @@ where
     let Ok(identifier) = decode_body::<LookupIdentifier>(&body) else {
         return not_found();
     };
+    // Process tests can withhold one public lookup without taking down
+    // the home service or changing its directory (§§4.3, 15.4).
+    #[cfg(feature = "test-clock")]
+    if let LookupIdentifier::Principal(id) = &identifier
+        && rtk_env::failpoint!(&format!(
+            "kt.unavailable.{}",
+            data_encoding::HEXLOWER.encode(id.as_bytes())
+        ))
+        .is_err()
+    {
+        return not_found();
+    }
     // A prefix or malformed handle isn't an exact lookup. Only a failure
     // to answer a valid query should report an unavailable log.
     if identifier.alpha().is_err() {
@@ -1699,6 +1712,58 @@ where
         }
     })
     .await
+}
+
+/// Whether an original was deleted, for a server that asks on behalf of its readers (§8.8).
+async fn projection<P, J>(
+    server: Arc<Server<P, J>>,
+    request: Request<Incoming>,
+    ip: IpAddr,
+) -> Response<Body>
+where
+    P: PrimaryStore + JournalApplier + Clone + 'static,
+    J: JournalStore + Clone + 'static,
+{
+    let shared = server.shared.clone();
+    // One address asks for a whole organization.
+    let mut rate = shared.rates.lookups;
+    rate.count = rate.count.saturating_mul(shared.rates.org_multiplier);
+    let checks = [(Subject::Address(ip), rate)];
+    if !shared.limiter.allow("projection", &checks, shared.now()) {
+        return closing(respond(
+            StatusCode::TOO_MANY_REQUESTS,
+            "text/plain",
+            Bytes::from_static(b"overloaded"),
+        ));
+    }
+    let limit = crate::projection::MAX_QUESTION;
+    let body = match read_body(&shared, request.into_body(), limit).await {
+        Ok(body) => body,
+        Err(refused) => return refused.response(),
+    };
+    let Ok(query) = decode_body::<crate::wire::CheckProjection>(&body) else {
+        return not_found();
+    };
+    let answer = crate::projection::public(&shared, &query)
+        .await
+        .and_then(|status| {
+            status
+                .map(|status| crate::wire::encode(&status))
+                .transpose()
+        });
+    match answer {
+        Ok(Some(bytes)) => respond(
+            StatusCode::OK,
+            "application/vnd.ratatoskr.projection",
+            bytes.into(),
+        ),
+        Ok(None) => not_found(),
+        Err(_) => respond(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            Bytes::from_static(b"target-unavailable"),
+        ),
+    }
 }
 
 fn kt_answer(

@@ -544,8 +544,30 @@ async fn every_security_question_has_a_typed_answer_from_the_cli_and_the_local_a
         .await;
     assert!(matches!(
         guarantee.answer(),
-        TypedAnswer::Guarantee(answer) if answer.guarantees.len() == 1
+        TypedAnswer::Guarantee(answer) if answer.guarantees.len() == 3
     ));
+    for phrase in [
+        "enforced within compliant software",
+        "advisory",
+        "enforced-conditional",
+    ] {
+        assert!(guarantee.text().contains(phrase), "{}", guarantee.text());
+    }
+    let trace = completed(
+        asked
+            .daemon
+            .call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Message(shared),
+                diagram: false,
+            })
+            .await,
+    );
+    let detail = trace.detail.unwrap().to_string();
+    assert!(
+        detail.contains("indistinguishable from ordinary delay"),
+        "{detail}"
+    );
+    assert!(detail.contains("does not show deletion"), "{detail}");
 
     // The custodian answers for a secret and the authority journal for a revocation: a handle
     // or an ID that names neither is an error, not an empty answer.

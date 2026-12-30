@@ -71,7 +71,6 @@ enum Poll {
     Removed,
     RemovedWithDamagedTime,
     RemovedWithProof,
-    RemovedWithFiles,
 }
 
 async fn derivatives<P, J>(
@@ -499,6 +498,7 @@ async fn derivatives<P, J>(
                 &pki.broker,
             )
             .unwrap(),
+            handovers: Vec::new(),
         };
         let count = queries.clone();
         broker.answer(
@@ -553,35 +553,7 @@ async fn derivatives<P, J>(
             .await;
         }
         clock.advance(DurationMs::from_secs(65));
-        if matches!(case, Poll::RemovedWithFiles) {
-            let feed = pki.global_burn(broker, &alice, copy, 2).await;
-            carol.endpoint.apply_feeds(feed).await.unwrap();
-            assert!(
-                !carol
-                    .endpoint
-                    .message_tombstones(copy)
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-            let count = attempts.clone();
-            broker.answer(
-                ops::REMOVE_PROJECTION_FILES,
-                Box::new(move |_, _, frame| {
-                    let files = frame
-                        .open::<rtk_broker::wire::RemoveProjectionFiles>()
-                        .unwrap();
-                    assert_eq!(files.seq, copy.seq);
-                    assert!(!files.hashes.is_empty());
-                    count.fetch_add(1, SeqCst);
-                    Ok(rtk_codec::to_vec(&rtk_broker::wire::Accepted {
-                        seq: None,
-                        data: None,
-                    })
-                    .unwrap())
-                }),
-            );
-        } else if !matches!(case, Poll::Removed | Poll::RemovedWithDamagedTime) {
+        if !matches!(case, Poll::Removed | Poll::RemovedWithDamagedTime) {
             c.burn_copies().await.unwrap();
             assert_eq!(queries.load(SeqCst), 1);
         }
@@ -594,10 +566,7 @@ async fn derivatives<P, J>(
         }
         if matches!(
             case,
-            Poll::Removed
-                | Poll::RemovedWithDamagedTime
-                | Poll::RemovedWithProof
-                | Poll::RemovedWithFiles
+            Poll::Removed | Poll::RemovedWithDamagedTime | Poll::RemovedWithProof
         ) {
             let removal = alice
                 .endpoint
@@ -617,7 +586,7 @@ async fn derivatives<P, J>(
                 c.burn_copies().await.unwrap();
                 assert_eq!(
                     queries.load(SeqCst) + attempts.load(SeqCst),
-                    if matches!(case, Poll::Removed | Poll::RemovedWithFiles) {
+                    if matches!(case, Poll::Removed) {
                         0
                     } else {
                         1 + before
@@ -728,7 +697,7 @@ async fn derivatives<P, J>(
                 .any(|s| s.contains("Projection deletion is pending")),
             limits.iter().any(|s| s.contains("could not be checked"))
         ),
-        (2, 2, false, true),
+        (2, 1, false, true),
         "question, public grant, deletion pending, failed check"
     );
     assert!(query.get("salt").is_some() && query.get("sources").is_some());
@@ -737,7 +706,10 @@ async fn derivatives<P, J>(
             .windows(32)
             .any(|w| w == copy.header_digest.as_bytes())
     );
-    assert!(fields.contains_key("grant") && fields.contains_key("files"));
+    assert!(
+        fields.contains_key("grant"),
+        "the grant says nothing about files"
+    );
     let shown = content.manifest.statement.without_source();
     assert!(
         serde_json::to_value(shown)
@@ -768,6 +740,7 @@ async fn derivatives<P, J>(
     let mut proof = rtk_proto::ProjectionProof {
         answer: status,
         opening: question.salt,
+        handovers: Vec::new(),
     };
     assert!(proof.check_binding(&public).is_err());
     proof.opening = binding.opening;
@@ -995,9 +968,4 @@ async fn a_damaged_projection_check_time_does_not_block_readmission() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn projection_stops_burns_after_removal() {
     poll(Poll::RemovedWithProof).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn projection_resumes_file_cleanup_after_readmission() {
-    poll(Poll::RemovedWithFiles).await;
 }

@@ -1136,7 +1136,18 @@ pub(crate) mod enabled {
                 Vec::new()
             });
         let mut copies = Vec::new();
-        for view in views {
+        let history = runtime
+            .endpoint()
+            .bridges_at_send(message)
+            .await
+            .unwrap_or_default();
+        for attachment in history {
+            let live = views
+                .iter()
+                .any(|v| v.registration == attachment.registration);
+            let Ok(view) = view(message.space, attachment, BridgeState::Ended) else {
+                continue;
+            };
             let platform = super::super::notify::enabled::platform(view.platform);
             let said = principal::burned_copy(
                 runtime.endpoint(),
@@ -1156,6 +1167,13 @@ pub(crate) mod enabled {
                         CopyState::Kept => BurnCopyState::Kept,
                     },
                     Delivery::deletion_notice(platform, at, state, files),
+                ),
+                None if !live => (
+                    BurnCopyState::Unknown,
+                    format!(
+                        "The bridge to {} has ended or is unavailable. If it copied this message, it still requests deletion when it learns of the burn. The result is unknown.",
+                        platform.display_name()
+                    ),
                 ),
                 None => {
                     let mut statement = format!(

@@ -149,7 +149,16 @@ where
     let mut receipts = 0;
     let mut entries = Vec::new();
     for entry in journal_entries {
-        let (event, data) = crate::journal::authority_record(entry.body())?;
+        let (event, mut data) = crate::journal::authority_record(entry.body())?;
+        if let rtk_proto::AuthorityEvent::Burn(notice) = &event {
+            crate::succession::burns::project(
+                &shared.audit.past,
+                &shared.keys,
+                entry.head(),
+                notice,
+                &mut data,
+            )?;
+        }
         if closed {
             let held = data.acknowledgments.as_ref().map_or(0, Vec::len);
             if receipts != 0 && receipts + held > RECEIPTS_PER_PAGE {

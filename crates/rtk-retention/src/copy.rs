@@ -360,6 +360,11 @@ impl ReadClaims {
             ..Default::default()
         }
     }
+    /// The device that may fetch another component within this attempt.
+    pub fn open_for(&self, device: DeviceId) -> bool {
+        self.recorded && self.owner == Some(device)
+    }
+
     /// The signed attempts in counter order, including views on sibling devices (§8.6).
     pub fn views(&self) -> &[rtk_proto::Signed<rtk_proto::Receipt>] {
         &self.receipts
@@ -458,7 +463,7 @@ impl ReadClaims {
         {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
-        if self.owner != Some(device) || !self.recorded {
+        if !self.open_for(device) || receipt.statement.view().is_some_and(|n| n != self.attempts) {
             return Err(Error::Refused(Outcome::PolicyDenied));
         }
         self.owner = None;

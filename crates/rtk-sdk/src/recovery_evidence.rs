@@ -88,6 +88,19 @@ pub(crate) fn require_ready(ctx: &Ctx<'_>) -> Result<()> {
 
 /// The highest state generation of this device the broker has confirmed.
 const CONFIRMED: &[u8] = b"broker-confirmed-generation";
+pub(crate) fn confirmed_generation(tx: &crate::store::Tx<'_>) -> Result<Option<u64>> {
+    tx.get(kind::SINGLETON, CONFIRMED)
+}
+
+pub(crate) fn one_space(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<DeviceState> {
+    let epoch = with_mls_read(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+    Ok(DeviceState {
+        device: ctx.inner.device,
+        generation: ctx.local()?.generation,
+        epochs: vec![(space, epoch)],
+    })
+}
+
 /// The broker has this device's state `generation` on record.
 pub(crate) fn confirmed(tx: &crate::store::Tx<'_>, generation: u64) -> Result<()> {
     let known: Option<u64> = tx.get(kind::SINGLETON, CONFIRMED)?;
@@ -116,6 +129,7 @@ fn local_state(ctx: &mut Ctx<'_>, at: Option<&Partner>) -> Result<DeviceState> {
     let mut epochs = Vec::new();
     for space in crate::space::all(ctx.tx)? {
         if space.state == crate::SpaceState::Active
+            && crate::pair_service::space(ctx.tx)? != Some(space.space)
             && crate::sequencer::partner(ctx.tx, space.space)?.as_ref() == at
             && !crate::native_broker::is_unpublished(ctx.tx, space.space)?
         {
@@ -249,7 +263,7 @@ impl Endpoint {
             // The device's own counter also runs ahead of the broker's record by what it did since
             // the broker last heard of it: a commit made offline, a backup. That is no loss of the
             // broker's while it still has all it confirmed and all that others saw.
-            let confirmed_before: Option<u64> = ctx.tx.get(kind::SINGLETON, CONFIRMED)?;
+            let confirmed_before = confirmed_generation(ctx.tx)?;
             if decision == rtk_identity::SafeRejoinDecision::BrokerRegressed
                 && confirmed_before.is_some_and(|known| known <= value.generation)
                 && peer_generation.is_none_or(|seen| seen <= value.generation)
@@ -514,13 +528,22 @@ impl crate::BrokerClient {
         Ok(())
     }
 
+    /// Only for the spaces whose server this connection reaches.
     pub(crate) async fn exchange_counts(&self) -> Result<()> {
+        let only = self.successor_space;
         let pairs = self
             .endpoint
-            .run(|ctx| {
+            .run(move |ctx| {
                 let mut pairs = Vec::new();
                 for space in crate::space::all(ctx.tx)? {
-                    if space.state == crate::SpaceState::Active {
+                    let here = match only {
+                        Some(only) => space.space == only,
+                        None => {
+                            !crate::succession::retired(ctx.tx, space.space)?
+                                && crate::succession::current(ctx.tx, space.space)?.is_none()
+                        }
+                    };
+                    if here && space.state == crate::SpaceState::Active {
                         for member in crate::space::shown_roster(ctx, space.space)? {
                             if member.device != ctx.inner.device {
                                 pairs.push((space.space, member.device));
@@ -539,9 +562,13 @@ impl crate::BrokerClient {
     }
 
     /// Return durable observations even after the server lost its cache. A higher count
-    /// arriving after startup triggers a fresh nonce-bound comparison before acting.
+    /// arriving after startup triggers a fresh nonce-bound comparison before acting. The home
+    /// server makes that comparison. What another server returned is judged in its next round.
     pub async fn refresh_device_checkpoints(&self) -> Result<()> {
         self.exchange_counts().await?;
+        if self.successor_space.is_some() {
+            return Ok(());
+        }
         let ahead = self
             .endpoint
             .run(|ctx| {

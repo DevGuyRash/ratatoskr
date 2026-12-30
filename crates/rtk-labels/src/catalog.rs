@@ -109,6 +109,8 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
     "The sending principal and device (every submission is authenticated; no sender privacy from the host, §12.8).",
     "Recipients and timestamps, the thread ID, each message's audience and wake targets. Audience expansions and subscription changes are visible as such.",
     "Sizes, padded to the space's size buckets.",
+    "Brokers and couriers see file presence. The designated sequencer sees the ordered references, reuse and each deadline, even on submissions it opens and refuses. A successor and anyone with readable backups can learn the associations.",
+    "Storage and transfer operators see ciphertext references, sizes, chunk counts, timing and any space, device, card purpose or deadline on their path. Timing and size can suggest associations. A download does not establish a read.",
     "The message kind and operation class, including that a message carries a sealed secret (kind: secret) or a register write (kind: state), including the reservation writes of a sequenced secret budget (§7.11).",
     "Request IDs and their ancestry, claimed state transitions and their generations, and hop counts.",
     "The requested wake level and the level the broker granted.",
@@ -127,10 +129,10 @@ pub const HOST_VISIBLE_METADATA: &[&str] = &[
 ];
 
 pub const HOST_INVISIBLE: &[&str] = &[
-    "Message bodies, operation arguments, attachments, thread titles, reply references, and mentions.",
+    "Message bodies, operation arguments, attachment contents and filenames, thread titles, reply references, and mentions.",
     "Sealed locator targets, register names and values, secret values, secret use policies and secret use budgets.",
     "Call media, consent manifests except for the broker-enforced subset, and member egress declarations.",
-    "Egress webhook and notify payloads, sealed outcome details, and every field inside an encrypted envelope.",
+    "Egress webhook and notify payloads, sealed outcome details, and the private fields inside encrypted envelopes.",
 ];
 
 pub const HOST_CAPABILITIES: &[&str] = &[

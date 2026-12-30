@@ -1324,7 +1324,9 @@ impl SecurityAnswer {
                         line.assurance.as_deref().unwrap_or("not established")
                     ),
                 };
-                if line.id == "effects" {
+                if line.id == "effects"
+                    || crate::guarantees::BURN_GUARANTEES.contains(&line.id.as_str())
+                {
                     text.push_str(". ");
                     text.push_str(&line.statement);
                 }

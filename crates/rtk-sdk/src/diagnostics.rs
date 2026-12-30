@@ -311,6 +311,11 @@ impl Endpoint {
                             &[],
                         )?
                     {
+                        if intent.statement.ledger_id != id
+                            || !crate::ledger_retention::access(ctx, &intent.statement)?.permits()
+                        {
+                            continue;
+                        }
                         intent
                             .verify(
                                 &crate::receive::verdict(crate::evidence::historical_signer(
@@ -321,12 +326,6 @@ impl Endpoint {
                                 .map_err(|_| crate::store::corrupt("disclosure signer"))?,
                             )
                             .map_err(|_| crate::store::corrupt("disclosure intent"))?;
-                        if intent.statement.ledger_id != id {
-                            continue;
-                        }
-                        if !crate::ledger_retention::access(ctx, &intent.statement)?.permits() {
-                            continue;
-                        }
                         let outcome = crate::effect::disclosure_outcome(ctx, &intent.statement)?;
                         let (ledger, _) =
                             crate::label_state::ledger(ctx.tx, intent.statement.space)?;
@@ -510,6 +509,7 @@ impl Endpoint {
                         .collect::<Result<Vec<_>>>()
                 })
                 .transpose()?;
+            let record = crate::space::load(ctx.tx, reference.space)?;
             let trace = MessageTrace {
                 reports_missing_through: if own {
                     ctx.tx
@@ -544,18 +544,18 @@ impl Endpoint {
                 } else {
                     None
                 },
-                burn: held.header.statement.burn_class.clone(),
+                burn: rtk_retention::policy::timed_class(
+                    &record.policy.tightenings,
+                    reference.seq,
+                    &held.header.statement,
+                ),
                 received_at: held.received_at,
                 sequencer_generation: held.annotation.statement.generation,
                 generation: held.authority_generation.unwrap_or(Generation(0)),
                 policy_generation: held.header.statement.policy_generation,
                 requested: held.header.statement.wake_requested,
                 granted: crate::outbox::effective_wake(ctx.tx, &held.annotation.statement)?,
-                entry: crate::receive::HistoryEntry::of(
-                    ctx.tx,
-                    held,
-                    crate::space::find(ctx.tx, reference.space)?.as_ref(),
-                )?,
+                entry: crate::receive::HistoryEntry::of(ctx.tx, held, Some(&record))?,
             };
             Ok(trace)
         })
@@ -849,7 +849,11 @@ impl Endpoint {
             let damaged = || crate::store::corrupt("budget settlement notice");
             let annotation = notice
                 .annotation
-                .verify(&crate::sequencer::key(ctx, space)?)
+                .verify(&crate::sequencer::key_at(
+                    ctx,
+                    space,
+                    notice.annotation.statement.seq,
+                )?)
                 .map_err(|_| damaged())?;
             if annotation.space != space
                 || annotation.header_digest != notice.notice.digest().map_err(|_| damaged())?

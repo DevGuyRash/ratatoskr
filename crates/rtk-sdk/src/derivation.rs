@@ -45,9 +45,6 @@ const SOURCE: &str = "derived-source";
 /// The waiting texts that were made of a message, by that message.
 const TEXT_SOURCE: &str = "waiting-text-source";
 const COPIES: &str = "derived-copies";
-/// Ciphertext references awaiting a global burn and their removal requests afterwards.
-const FILES: &str = "projection-files";
-const REMOVE: &str = "projection-files-remove";
 const UNCONFIRMED: &str = "projection-end-unconfirmed";
 const VERIFIED: &str = "projection-burn-proof";
 const ORDER: &str = "projection-check-order";
@@ -1842,6 +1839,7 @@ pub(crate) fn requires_declassification(
         let body = crate::receive::held_body(ctx.tx, &held)?;
         let record = crate::space::load(ctx.tx, source.space)?;
         let info = crate::space::info(ctx, source.space)?;
+        let class = crate::space_management::source_class(ctx.tx, &record, &held)?;
         let plan = rtk_delivery::cross_post_decision(&rtk_delivery::DerivationInput {
             source_space: source.space,
             target_space: destination_space,
@@ -1863,8 +1861,8 @@ pub(crate) fn requires_declassification(
                 rtk_delivery::TaintLineage {
                     derived_from: body.lineage.derived_from,
                     trust_floor: body.lineage.trust_floor,
-                    retention: held.header.statement.retention_class,
-                    burn: held.header.statement.burn_class.triggers,
+                    retention: class.retention,
+                    burn: class.burn.triggers,
                 },
             )],
             // The caller checks authorization, consent and burn before releasing a copy;
@@ -2187,14 +2185,8 @@ fn bind_burn(
     sources: &[MessageRef],
 ) -> Result<()> {
     let grant = binding.grant(sources)?;
-    let hashes: Vec<_> = compose
-        .attachments
-        .iter()
-        .map(|a| a.attachment.sealed.ciphertext_hash)
-        .collect();
-    let files = rtk_proto::ProjectionEnd::files(binding.opening, &hashes)?;
     compose.state_change = Some((
-        rtk_proto::StateChange::FollowBurn { grant, files },
+        rtk_proto::StateChange::FollowBurn { grant },
         rtk_types::Generation(0),
     ));
     compose.derived_from.extend(sources.iter().copied());
@@ -2364,26 +2356,17 @@ fn attribute(
     let sources = &manifest.statement.selection.sources;
     let key = seq_key(reference.space, reference.seq);
     let header = crate::receive::held(ctx.tx, reference)?.header.statement;
-    let Some(rtk_proto::StateChange::FollowBurn { files, .. }) = header.claimed_state_change else {
+    if !matches!(
+        header.claimed_state_change,
+        Some(rtk_proto::StateChange::FollowBurn { .. })
+    ) {
         return Err(Outcome::Malformed.into());
-    };
+    }
     if !sources.is_empty() {
         let binding = manifest.statement.binding.ok_or(Outcome::Malformed)?;
         let condition = binding.grant(sources).map_err(|_| Outcome::Malformed)?;
         rtk_proto::ProjectionEnd::check_grant(&header, condition)
             .map_err(|_| Outcome::Malformed)?;
-        let hashes: Vec<_> = manifest
-            .statement
-            .attachments
-            .iter()
-            .map(|a| a.ciphertext_hash)
-            .collect();
-        if rtk_proto::ProjectionEnd::files(binding.opening, &hashes)? != files {
-            return Err(Outcome::Malformed.into());
-        }
-        if !hashes.is_empty() {
-            ctx.tx.put(FILES, &key, &(binding.opening, hashes))?;
-        }
     } else if manifest.statement.binding.is_some() {
         return Err(Outcome::Malformed.into());
     } else {
@@ -2623,14 +2606,27 @@ fn prepare(
             return Err(Outcome::PolicyDenied.into());
         }
         // Blob adapters re-key attachments before composition; never copy their space keys.
-        if body.has_timed_attachments() || (!with_attachments && !body.attachments.is_empty()) {
+        if body
+            .first_file_end(held.annotation.statement.delivered_at)
+            .is_some_and(|end| end <= ctx.clock)
+        {
+            return Err(Outcome::TargetBurned.into());
+        }
+        if !body.attachments.is_empty() && held.header.statement.burn_class.is_per_principal() {
+            return Err(Outcome::PolicyDenied.into());
+        }
+        if !with_attachments && !body.attachments.is_empty() {
             return Err(Outcome::CapabilityAbsent.into());
         }
         attachment_count += body.attachments.len();
         if attachment_count > 64 {
             return Err(Outcome::Malformed.into());
         }
-        attachments.extend(body.attachments.iter().map(crate::AttachmentInfo::of));
+        attachments.extend(body.attachments.iter().map(|a| {
+            let mut info = crate::AttachmentInfo::of(a);
+            info.expires_at = a.deadline(held.annotation.statement.delivered_at);
+            info
+        }));
         author_consent(
             ctx,
             *reference,
@@ -3171,7 +3167,7 @@ impl Endpoint {
             if !ctx.tx.exists(FORK_ATTACHMENTS, &key)? {
                 return Ok(());
             }
-            let mut entry =
+            let entry =
                 crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if let crate::outbox::EntryState::Failed(outcome) = &entry.state {
                 return Err(outcome.clone().into());
@@ -3193,7 +3189,6 @@ impl Endpoint {
             manifest.attachments = attachments.iter().map(|a| a.info()).collect();
             let source = plan.sources.first().ok_or(Outcome::Malformed)?.space;
             let event = value.event_id.clone();
-            let opening = manifest.binding.ok_or(Outcome::Malformed)?.opening;
             if content.manifest.statement.is_without_source() {
                 ctx.tx.delete(
                     PROVENANCE,
@@ -3202,17 +3197,8 @@ impl Endpoint {
             }
             *value = carry(ctx, manifest, content.payloads, source, event)?;
             body.attachments = attachments.into_iter().map(|a| a.attachment).collect();
-            let Some(rtk_proto::StateChange::FollowBurn { files, .. }) =
-                &mut entry.meta.claimed_state_change
-            else {
-                return Err(Outcome::HeaderMismatch.into());
-            };
-            let hashes: Vec<_> = body
-                .attachments
-                .iter()
-                .map(|a| a.sealed.ciphertext_hash)
-                .collect();
-            *files = rtk_proto::ProjectionEnd::files(opening, &hashes)?;
+            body.file_opening = (!body.attachments.is_empty())
+                .then(|| rtk_crypto::FileOpening::generate(&mut *ctx.rng));
             let (_, bytes) = body.to_plaintext(&[])?;
             crate::outbox::replace_queued_body(ctx.tx, &entry, &bytes)?;
             ctx.tx.delete("fork-copy-retry", &id.0)?;
@@ -3234,8 +3220,8 @@ impl Endpoint {
                 let bytes = self
                     .read_attachment(*source, index, max_attachment_bytes, blobs)
                     .await?;
-                attachments.push(
-                    self.prepare_attachment(
+                let mut fresh = self
+                    .prepare_attachment(
                         selection.destination,
                         std::io::Cursor::new(bytes),
                         info.name,
@@ -3243,8 +3229,9 @@ impl Endpoint {
                         max_attachment_bytes,
                         blobs,
                     )
-                    .await?,
-                );
+                    .await?;
+                fresh.attachment.expires_at = info.expires_at;
+                attachments.push(fresh);
             }
         }
         Ok(attachments)
@@ -3479,7 +3466,10 @@ fn copy_state(ctx: &Ctx<'_>, key: &[u8]) -> Result<CopyState> {
 
 // Reserve the retry before I/O so a timeout, restart or overlapping pass
 // cannot bypass backoff. A successful submission retires both rows.
-fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
+fn ready_burns(
+    ctx: &mut Ctx<'_>,
+    route: &crate::succession::Route,
+) -> Result<Vec<(Vec<u8>, MessageRef)>> {
     let mut ready = Vec::new();
     // Index outstanding rows from before the due-time queue once.
     if !ctx.tx.exists(POLL, BURN_ORDER.as_bytes())? {
@@ -3489,16 +3479,18 @@ fn ready_burns(ctx: &mut Ctx<'_>) -> Result<Vec<(Vec<u8>, MessageRef)>> {
         }
         ctx.tx.put(POLL, BURN_ORDER.as_bytes(), &())?;
     }
-    while ready.len() < 8 {
-        let Some(ordered) = ctx.tx.keys_after(BURN_ORDER, &[], &[], 1)?.pop() else {
-            break;
-        };
+    for ordered in page_keys(ctx.tx, BURN_ORDER, route, 8, ctx.now)? {
         let Some((stamp, key)) = ordered.split_first_chunk::<8>() else {
             ctx.tx.delete(BURN_ORDER, &ordered)?;
             continue;
         };
         if u64::from_be_bytes(*stamp) > ctx.now.as_millis() {
             break;
+        }
+        if let Some((space, _)) = key.split_first_chunk()
+            && !route.serves(SpaceId::from_bytes(*space))
+        {
+            continue;
         }
         ctx.tx.delete(BURN_ORDER, &ordered)?;
         let (due, attempts, waiting_for) = retry_for(ctx.tx, key);
@@ -3544,27 +3536,6 @@ pub(crate) fn burn_elsewhere(ctx: &Ctx<'_>, source: MessageRef) -> Result<()> {
     ctx.tx.delete(VERIFIED, &prefix)?;
     retire_burn(ctx, &prefix)?;
     unwatch(ctx.tx, &prefix)?;
-    if let Some((opening, hashes)) = ctx.tx.get::<([u8; 16], Vec<[u8; 32]>)>(FILES, &prefix)? {
-        let held = crate::receive::held(ctx.tx, source)?;
-        if held.reference() == source
-            && matches!(
-                held.header.statement.claimed_state_change,
-                Some(rtk_proto::StateChange::FollowBurn { .. })
-            )
-        {
-            ctx.tx.put(
-                REMOVE,
-                &prefix,
-                &rtk_broker::wire::RemoveProjectionFiles {
-                    opening,
-                    seq: source.seq,
-                    header: held.header,
-                    hashes,
-                },
-            )?;
-        }
-        ctx.tx.delete(FILES, &prefix)?;
-    }
     let mut after = None;
     loop {
         let rows =
@@ -3631,9 +3602,10 @@ fn check_at(tx: &crate::store::Tx<'_>, key: &[u8], due: Timestamp) -> Result<()>
 fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
     tx: &crate::store::Tx<'_>,
     now: Timestamp,
+    route: &crate::succession::Route,
 ) -> Result<Vec<T>> {
     let mut copies = Vec::new();
-    for ordered in tx.keys_after(ORDER, &[], &[], 32)? {
+    for ordered in page_keys(tx, ORDER, route, 32, now)? {
         let Some((stamp, key)) = ordered.split_first_chunk::<8>() else {
             tx.delete(ORDER, &ordered)?;
             continue;
@@ -3652,30 +3624,36 @@ fn due_copies<T: Serialize + serde::de::DeserializeOwned>(
     Ok(copies)
 }
 
-/// Advance the cursor before network I/O. An interrupted pass leaves its
-/// requests intact and sees them again after wrapping.
-fn next_page<T: Serialize + serde::de::DeserializeOwned>(
+// A disconnected route can leave a full page due. Each connection walks
+// past those rows without claiming or rescheduling another route's work.
+fn page_keys(
     tx: &crate::store::Tx<'_>,
     queue: &str,
-) -> Result<Vec<(Vec<u8>, T)>> {
-    let after = tx.get::<Vec<u8>>(POLL, queue.as_bytes())?;
-    let mut keys = tx.keys_after(queue, &[], after.as_deref().unwrap_or_default(), 8)?;
+    route: &crate::succession::Route,
+    limit: usize,
+    now: Timestamp,
+) -> Result<Vec<Vec<u8>>> {
+    if !route.scoped() {
+        return tx.keys_after(queue, &[], &[], limit);
+    }
+    let mut cursor = queue.as_bytes().to_vec();
+    cursor.push(0);
+    if let Some(space) = route.space {
+        cursor.extend_from_slice(space.as_bytes());
+    }
+    let after = tx.get::<Vec<u8>>(POLL, &cursor)?;
+    let mut keys = tx.keys_after(queue, &[], after.as_deref().unwrap_or_default(), limit)?;
+    keys.retain(|key| {
+        key.first_chunk::<8>()
+            .is_none_or(|stamp| u64::from_be_bytes(*stamp) <= now.as_millis())
+    });
     if keys.is_empty() && after.is_some() {
-        keys = tx.keys_after(queue, &[], &[], 8)?;
+        keys = tx.keys_after(queue, &[], &[], limit)?;
     }
     if let Some(key) = keys.last() {
-        tx.put(POLL, queue.as_bytes(), key)?;
+        tx.put(POLL, &cursor, key)?;
     }
-    let mut page = Vec::new();
-    for key in keys {
-        match tx.require(queue, &key, "projection file cleanup") {
-            Ok(files) => page.push((key, files)),
-            Err(error) => {
-                tracing::warn!(outcome=%error.outcome(),"projection file cleanup deferred")
-            }
-        }
-    }
-    Ok(page)
+    Ok(keys)
 }
 
 const ROUND: std::time::Duration = std::time::Duration::from_secs(1);
@@ -3693,6 +3671,7 @@ impl BrokerClient {
             return Ok(());
         }
         let target = copy.message;
+        let source = copy.sources.first().ok_or(Outcome::Malformed)?.space;
         let Some(header) = self
             .endpoint
             .run(move |ctx| {
@@ -3728,10 +3707,13 @@ impl BrokerClient {
                 .await
                 .unwrap_or_else(|_| Err(Outcome::TimedOut.into()));
         let answer = answer.and_then(|reply| {
-            let proof = rtk_proto::ProjectionProof {
-                answer: reply.end,
-                opening: binding.opening,
-            };
+            let proof = rtk_proto::ProjectionProof::following(
+                reply.end,
+                reply.handovers,
+                binding.opening,
+                &binding.sequencer,
+                source,
+            )?;
             proof.check_binding(&header)?;
             Ok(proof)
         });
@@ -3781,20 +3763,38 @@ impl BrokerClient {
 
     async fn poll_copies(&self) -> Result<()> {
         use futures::StreamExt;
+        let scope = self.successor_space;
         let copies = self
             .endpoint
-            .run(|ctx| {
-                if let Some(at) = ctx.tx.get::<Timestamp>(POLL, &[])?
+            .run(move |ctx| {
+                let poll = scope
+                    .as_ref()
+                    .map_or(&[][..], |space| space.as_bytes().as_slice());
+                if let Some(at) = ctx.tx.get::<Timestamp>(POLL, poll)?
                     && at <= ctx.now
                     && at.saturating_add(DurationMs::from_secs(2)) > ctx.now
                 {
                     return Ok(Vec::new());
                 }
-                let batch = due_copies::<Watch>(ctx.tx, ctx.now)?;
+                let route = crate::succession::Route::load(ctx, scope)?.0;
+                let mut batch = due_copies::<Watch>(ctx.tx, ctx.now, &route)?;
                 if !batch.is_empty() {
-                    ctx.tx.put(POLL, &[], &ctx.now)?;
+                    ctx.tx.put(POLL, poll, &ctx.now)?;
                 }
-                Ok(batch)
+                let mut asked = Vec::with_capacity(batch.len());
+                for (copy, binding) in batch.drain(..) {
+                    // Whoever holds only the copy has no route to the original's server. The one
+                    // that serves the copy asks for them.
+                    let here = copy.sources.iter().all(|source| route.serves(source.space))
+                        || (route.serves(copy.message.space)
+                            && copy.sources.first().map_or(Ok(false), |source| {
+                                crate::space::find(ctx.tx, source.space).map(|held| held.is_none())
+                            })?);
+                    if here {
+                        asked.push((copy, binding));
+                    }
+                }
+                Ok(asked)
             })
             .await?;
         let deadline = tokio::time::Instant::now() + ROUND;
@@ -3838,12 +3838,20 @@ impl BrokerClient {
         Ok(true)
     }
 
-    /// Bound source checks, retries and file removals independently (§8.5, §8.8).
+    /// Bound source checks and retries independently (§8.5, §8.8). The burn of a copy ends its
+    /// own uses of its files at the destination, so no request names them.
     /// A timeout may lose an acknowledgment. The durable target remains for
     /// the next pass and a confirmed burn removes it in the feed transaction.
     pub async fn burn_copies(&self) -> Result<usize> {
         self.poll_copies().await?;
-        let waiting = self.endpoint.run(ready_burns).await?;
+        let scope = self.successor_space;
+        let waiting = self
+            .endpoint
+            .run(move |ctx| {
+                let route = crate::succession::Route::load(ctx, scope)?.0;
+                ready_burns(ctx, &route)
+            })
+            .await?;
         let mut burned = 0;
         let deadline = tokio::time::Instant::now() + ROUND;
         let attempts = waiting.into_iter().map(|(key, copy)| async move {
@@ -3861,46 +3869,6 @@ impl BrokerClient {
                 }
                 Ok(Err(error)) => {
                     tracing::debug!(outcome=%error.outcome(),"projection deletion deferred");
-                }
-            }
-        }
-        let deadline = tokio::time::Instant::now() + ROUND;
-        let files = self
-            .endpoint
-            .run(|ctx| {
-                let mut active = Vec::new();
-                for (key, files) in
-                    next_page::<rtk_broker::wire::RemoveProjectionFiles>(ctx.tx, REMOVE)?
-                {
-                    match participating(ctx.tx, files.header.statement.space) {
-                        Ok(true) => active.push((key, files)),
-                        Ok(false) => continue,
-                        Err(error) => tracing::warn!(outcome=%error.outcome(),"projection file cleanup deferred"),
-                    }
-                }
-                Ok(active)
-            })
-            .await?;
-        let removals = files.into_iter().map(|(key, request)| async move {
-            let answer = tokio::time::timeout_at(
-                deadline,
-                self.request::<_, rtk_broker::wire::Accepted>(&request, ROUND),
-            )
-            .await;
-            (key, answer)
-        });
-        for (key, answer) in futures::future::join_all(removals).await {
-            let Ok(answer) = answer else {
-                continue;
-            };
-            match answer {
-                Ok(_) => {
-                    self.endpoint
-                        .run(move |ctx| ctx.tx.delete(REMOVE, &key))
-                        .await?
-                }
-                Err(error) => {
-                    tracing::debug!(outcome=%error.outcome(),"projection file cleanup deferred");
                 }
             }
         }
@@ -4218,6 +4186,30 @@ pub(crate) fn quote_consent(
 }
 
 #[test]
+fn a_stopped_route_cannot_hold_the_next_page_of_burns() {
+    let db =
+        crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [28; 32]).unwrap();
+    db.txn(|tx| {
+        let now = Timestamp::from_millis(1_000);
+        for position in 1_u64..=9 {
+            tx.put(BURN_ORDER, &order_key(&position.to_be_bytes(), 0), &0_u64)?;
+        }
+        let mut route = crate::succession::Route::default();
+        route.space = Some(SpaceId::from_bytes([1; 16]));
+        assert_eq!(page_keys(tx, BURN_ORDER, &route, 8, now)?.len(), 8);
+        let first = route.clone();
+        route.space = Some(SpaceId::from_bytes([2; 16]));
+        assert_eq!(page_keys(tx, BURN_ORDER, &route, 8, now)?.len(), 8);
+        assert_eq!(
+            page_keys(tx, BURN_ORDER, &first, 8, now)?,
+            [order_key(&9_u64.to_be_bytes(), 0)]
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn a_backlog_cannot_extend_a_source_check() {
     let db =
         crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [29; 32]).unwrap();
@@ -4231,44 +4223,24 @@ fn a_backlog_cannot_extend_a_source_check() {
         tx.put(CHECKED, &last, &Timestamp::from_millis(99_999))?;
         assert!(!fresh_check(tx, &last, now)?);
         for _ in 0..112 {
-            let batch = due_copies::<u64>(tx, now)?;
+            let batch = due_copies::<u64>(tx, now, &Default::default())?;
             assert_eq!(batch.len(), 32);
             for id in batch {
                 check_at(tx, &id.to_be_bytes(), next_check(now))?;
             }
         }
         assert!(!fresh_check(tx, &last, now)?);
-        assert_eq!(*due_copies::<u64>(tx, now)?.last().unwrap(), 3608);
+        assert_eq!(
+            *due_copies::<u64>(tx, now, &Default::default())?
+                .last()
+                .unwrap(),
+            3608
+        );
         tx.put(CHECKED, &last, &now)?;
         assert!(fresh_check(tx, &last, now)?);
         Ok(())
     })
     .unwrap();
-}
-
-/// Eight persistent refusals cannot monopolize later passes. Leave the first
-/// page intact across the transaction boundary as the worker does on refusal.
-#[test]
-fn eight_deferred_projection_deletions_do_not_starve_the_ninth() {
-    let db =
-        crate::store::Db::new(rtk_store::EndpointStore::in_memory().unwrap(), [28; 32]).unwrap();
-    db.txn(|tx| {
-        for position in 1_u64..=9 {
-            tx.put(REMOVE, &position.to_be_bytes(), &position)?;
-        }
-        Ok(())
-    })
-    .unwrap();
-    let next = || {
-        db.txn(|tx| next_page::<u64>(tx, REMOVE))
-            .unwrap()
-            .into_iter()
-            .map(|(_, v)| v)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(next(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    assert_eq!(next(), vec![9]);
-    assert_eq!(next(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
 }
 
 #[test]
@@ -4284,7 +4256,7 @@ fn only_overdue_copies_are_polled_oldest_first() {
             tx.put(CHECKED, &key, &checked)?;
             check_at(tx, &key, next_check(checked))?;
         }
-        assert_eq!(due_copies::<u64>(tx, now)?, [3, 2]);
+        assert_eq!(due_copies::<u64>(tx, now, &Default::default())?, [3, 2]);
         Ok(())
     })
     .unwrap();

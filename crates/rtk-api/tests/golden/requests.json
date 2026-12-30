@@ -1286,6 +1286,15 @@
     "limit": 1,
     "cursor": null
   },
+  "space.succession": {
+    "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "name": null,
+    "quorum": null,
+    "follow": false,
+    "offers": [],
+    "votes": [],
+    "approve": false
+  },
   "space.update": {
     "archive_custodians": null,
     "confidentiality": null,

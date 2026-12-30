@@ -62,7 +62,7 @@ pub(super) async fn draft(
     compose.automatic = automatic;
     compose.quote = excerpt.map(quote).transpose()?;
     compose.retention = retention;
-    if attachments.len() > MAX_ATTACHMENTS {
+    if attachments.len() > rtk_proto::MAX_ATTACHMENTS {
         return Err(Error::malformed("attachments"));
     }
     compose.multicast = role_mentions.iter().any(|m| m.multicast);
@@ -118,7 +118,7 @@ pub(super) async fn draft(
 
     let has_attachments = !attachments.is_empty();
     let blobs = if !preview && has_attachments {
-        Some(runtime.sequencer().await?)
+        Some(runtime.sequencer_for(input.space).await?)
     } else {
         None
     };
@@ -127,7 +127,15 @@ pub(super) async fn draft(
     for attachment in attachments {
         rtk_sdk::validate_attachment_metadata(&attachment.name, &attachment.media_type)
             .map_err(domain)?;
+        if attachment.expires_at.is_some() && attachment.expires_after.is_some() {
+            return Err(Error::malformed("attachments"));
+        }
         deadlines.extend(attachment.expires_at);
+        deadlines.extend(
+            attachment
+                .expires_after
+                .map(|life| endpoint.now().saturating_add(life)),
+        );
         let prepared = match attachment.source {
             source @ (rtk_api::dto::AttachmentSource::Inline { .. }
             | rtk_api::dto::AttachmentSource::Staged { .. }) => {
@@ -167,9 +175,10 @@ pub(super) async fn draft(
         let prepared = prepared.map_err(domain)?;
         compose
             .attachments
-            .push(match (attachment.expires_at, blobs.as_deref()) {
-                (Some(at), Some(blobs)) => prepared.expire_at(at, blobs).await.map_err(domain)?,
-                _ => prepared,
+            .push(match (attachment.expires_at, attachment.expires_after) {
+                (Some(at), _) => prepared.expire_at(at).map_err(domain)?,
+                (None, Some(life)) => prepared.expire_after(life).map_err(domain)?,
+                (None, None) => prepared,
             });
     }
     Ok(Submission::New(Box::new(Draft {
@@ -275,11 +284,13 @@ pub(super) async fn dispatch(
                 true => std::time::Duration::from_secs(10),
                 false => std::time::Duration::from_secs(2),
             };
-            let status = endpoint.broker_status().await;
-            let reached = status.is_some_and(|status| status.in_session());
+            let route = endpoint.sequencer_for(space).await;
+            let reached = route
+                .as_ref()
+                .is_ok_and(|client| client.status().borrow().in_session());
             if let Ok(id) = &queued_send
                 && (must_hear || reached)
-                && let Ok(client) = endpoint.sequencer().await
+                && let Ok(client) = route
             {
                 match client.wait_accepted(*id, patience).await {
                     Ok(_) => {
@@ -326,7 +337,7 @@ pub(super) async fn dispatch(
                         .map_err(domain)?
                     {
                         endpoint
-                            .sequencer()
+                            .retention_client(input.message.space)
                             .await?
                             .claim_view(input.message)
                             .await
@@ -406,7 +417,7 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::AttachmentRead, Request::AttachmentRead(input)) => {
-            let blobs = endpoint.sequencer().await?;
+            let blobs = endpoint.retention_client(input.message.space).await?;
             attachment_read(input, endpoint.endpoint(), blobs.as_ref()).await
         }
         (OperationId::MessageSearch, Request::MessageSearch(input)) => {
@@ -414,7 +425,7 @@ pub(super) async fn dispatch(
         }
         (OperationId::MessageModerate, Request::MessageModerate(input)) => {
             endpoint
-                .sequencer()
+                .sequencer_for(input.message.space)
                 .await?
                 .moderate_post(input.message, input.hidden)
                 .await
@@ -642,7 +653,7 @@ pub(super) async fn dispatch(
             }
         }
         (OperationId::ApprovalRevoke, Request::ApprovalRevoke(input)) => {
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.message.space).await?;
             let stopped = endpoint
                 .endpoint()
                 .revoke_approval(input.message, &client)
@@ -696,7 +707,7 @@ pub(super) async fn dispatch(
                 .request_burn(input.message)
                 .await
                 .map_err(domain)?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.retention_client(input.message.space).await?;
             let accepted = client.burn(signed).await.map_err(domain)?;
             // Only a verified burn ends a gift. If the answer is lost, the same
             // journal notice drives secret_ends::settle_created on replay.
@@ -765,8 +776,6 @@ pub(super) async fn dispatch(
     }
 }
 
-/// The most attachments one message carries.
-const MAX_ATTACHMENTS: usize = 64;
 /// The largest attachment a local API send encrypts.
 pub(super) const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -841,6 +850,10 @@ async fn reshare(
             .map_err(domain)?;
         messages.push(announcement);
     }
+    let space = messages
+        .first()
+        .ok_or_else(|| Error::malformed("reshare messages"))?
+        .space;
     let queued = endpoint
         .endpoint()
         .reshare(
@@ -862,7 +875,7 @@ async fn reshare(
             Some("the copies are queued; they are sent when the broker is reachable"),
         )
     };
-    let Ok(client) = endpoint.sequencer().await else {
+    let Ok(client) = endpoint.sequencer_for(space).await else {
         return pending();
     };
     client.flush();
@@ -893,11 +906,17 @@ async fn cross_post(
     runtime: &EndpointRuntime,
     context: &DispatchContext,
 ) -> Result<Value> {
+    let source = input
+        .sources
+        .first()
+        .ok_or_else(|| Error::malformed("cross-post sources"))?
+        .space;
+    let client = runtime.sequencer_for(source).await?;
     cross_post_endpoint(
         operation,
         input,
         runtime.endpoint(),
-        runtime.sequencer().await?,
+        client,
         &context.changes,
     )
     .await
@@ -1134,9 +1153,14 @@ pub(super) async fn queued_changes(
     match result {
         Ok(id) => {
             changes.send_modify(|value| *value = value.wrapping_add(1));
-            if let rtk_sdk::OutboxStatus::Held(outcome) =
-                endpoint.outbox_status(id).await.map_err(domain)?
-            {
+            let status = endpoint.outbox_status(id).await.map_err(domain)?;
+            if let rtk_sdk::OutboxStatus::Failed(outcome) = &status {
+                let refusal = endpoint.send_refusal(id, outcome.clone()).await;
+                if refusal.explanation().is_some() {
+                    return Err(domain(refusal));
+                }
+            }
+            if let rtk_sdk::OutboxStatus::Held(outcome) = status {
                 return crate::api::reported(
                     operation,
                     outcome,
@@ -1324,7 +1348,19 @@ async fn search(
         .as_deref()
         .map(|cursor| serde_json::from_str(cursor).map_err(|_| Error::malformed("search cursor")))
         .transpose()?;
-    let selected = input.space.or(input.page.space);
+    // Resolve an explicitly selected archive only. Search cursors and
+    // results continue to name the source and retain its view accounting.
+    let (selected, through) = match input.space.or(input.page.space) {
+        Some(id) => {
+            let (source, through) = endpoint
+                .endpoint()
+                .recovery_prefix(id)
+                .await
+                .map_err(domain)?;
+            (Some(source), through)
+        }
+        None => (None, None),
+    };
     if selected
         .zip(cursor)
         .is_some_and(|(space, cursor)| space != cursor.space)
@@ -1344,7 +1380,7 @@ async fn search(
         let mut after = cursor
             .filter(|cursor| cursor.space == space)
             .map(|cursor| cursor.seq);
-        loop {
+        'pages: loop {
             let found = endpoint
                 .endpoint()
                 .search_after(space, input.query.clone(), after, 256)
@@ -1354,6 +1390,9 @@ async fn search(
                 break;
             }
             for reference in found {
+                if through.is_some_and(|end| reference.seq > end) {
+                    break 'pages;
+                }
                 after = Some(reference.seq);
                 let message = match read(endpoint, reference).await {
                     Ok(message) => message,

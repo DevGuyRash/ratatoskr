@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::andon::{Andon, AndonScope};
-use crate::endpoint::{Ctx, with_mls, with_mls_read};
+use crate::endpoint::{Ctx, with_mls_read, with_space_mls};
 use crate::missed;
 use crate::outbox::{self, EntryState};
 use crate::space::{self, PolicyStatement, SpacePolicy, SpaceRecord, SpaceState};
@@ -500,7 +500,9 @@ pub(crate) fn epoch_started(
     if !adds.is_empty() && own.is_none() {
         missed::Page::snapshot(ctx.tx, space)?.reference(ctx.tx, space)?;
     }
-    let group = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?))?;
+    let group = crate::endpoint::with_space_mls(ctx, space, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?)
+    })?;
     crate::let_in::members_changed(
         ctx.tx,
         space,
@@ -508,6 +510,11 @@ pub(crate) fn epoch_started(
         adds,
         removes,
         &group.members,
+    )?;
+    crate::succession::consume(
+        ctx.tx,
+        space,
+        adds.iter().copied().chain(removes.iter().map(|r| r.device)),
     )?;
     let mut open = admissions(ctx.tx, space)?;
     open.retain(|device, _| !removes.iter().any(|removed| removed.device == *device));
@@ -573,7 +580,7 @@ fn handoff_key(
 ) -> Result<(AeadKey, Vec<u8>)> {
     let context = rtk_codec::to_vec(&(commit, newcomer))?;
     let secret =
-        with_mls(ctx, |p, v| {
+        with_space_mls(ctx, space, |p, v| {
             Ok(Group::from_space(space).export_secret(
                 p,
                 ExporterPurpose::StateHandoff,
@@ -997,7 +1004,9 @@ fn judge_anchor(
     bytes: &[u8],
 ) -> Result<()> {
     let anchor: Anchor = rtk_codec::from_slice_with_limits(bytes, LIMITS)?;
-    let current = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+    let current = with_space_mls(ctx, space, |p, v| {
+        Ok(Group::from_space(space).info(p, v)?.epoch)
+    })?;
     if anchor.epoch > current || anchor.epoch.saturating_add(EPOCHS) <= current {
         return Err(Outcome::EpochStale.into());
     }
@@ -1402,7 +1411,9 @@ impl Endpoint {
     /// that keeps to its story.
     pub async fn false_anchor(&self, space: SpaceId) -> Result<Vec<u8>> {
         self.run(move |ctx| {
-            let epoch = with_mls(ctx, |p, v| Ok(Group::from_space(space).info(p, v)?.epoch))?;
+            let epoch = with_space_mls(ctx, space, |p, v| {
+                Ok(Group::from_space(space).info(p, v)?.epoch)
+            })?;
             let state = capture(ctx, space)?;
             let digest = falsified(ctx, space, state)?.digest()?;
             Ok(rtk_codec::to_vec(&Anchor {

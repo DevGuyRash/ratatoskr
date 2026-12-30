@@ -92,6 +92,7 @@ pub struct Counting<S> {
     apply_calls: Arc<Mutex<std::collections::BTreeMap<Scope, usize>>>,
     fail_after_fence: Arc<Mutex<Option<(Scope, bool)>>>,
     heads: Arc<Mutex<Vec<Scope>>>,
+    interrupt_append: Arc<Mutex<Option<(Scope, bool)>>>,
     scopes_before_failure: Arc<Mutex<Option<usize>>>,
     unavailable: Arc<Mutex<Option<Scope>>>,
     index_reads: Arc<Mutex<usize>>,
@@ -128,6 +129,7 @@ impl<S> Counting<S> {
             apply_calls: Arc::default(),
             fail_after_fence: Arc::default(),
             heads: Arc::default(),
+            interrupt_append: Arc::default(),
             scopes_before_failure: Arc::default(),
             unavailable: Arc::default(),
             index_reads: Arc::default(),
@@ -278,6 +280,10 @@ impl<S> Counting<S> {
 
     pub fn take_heads(&self) -> Vec<Scope> {
         std::mem::take(&mut *self.heads.lock().unwrap())
+    }
+
+    pub fn interrupt_after_append(&self, scope: Scope) {
+        *self.interrupt_append.lock().unwrap() = Some((scope, false));
     }
 
     pub fn fail_scopes_after(&self, successes: usize) {
@@ -930,6 +936,15 @@ impl<S: JournalStore> JournalStore for Counting<S> {
             let _ = stall.observed.send(());
             let _ = stall.released.await;
         }
+        if self
+            .interrupt_append
+            .lock()
+            .unwrap()
+            .take_if(|v| *v == (scope, true))
+            .is_some()
+        {
+            return Err(StoreError::Unavailable);
+        }
         self.inner.head(scope).await
     }
 
@@ -1001,6 +1016,13 @@ impl<S: JournalStore> JournalStore for Counting<S> {
             .inner
             .append_cas(scope, position, lease, prev_hash, dedup_key, body)
             .await?;
+        {
+            let mut interrupt = self.interrupt_append.lock().unwrap();
+            if *interrupt == Some((scope, false)) {
+                *interrupt = Some((scope, true));
+                return Err(StoreError::CommitUnknown);
+            }
+        }
         let stall = self
             .appended_stall
             .lock()
@@ -1024,5 +1046,59 @@ impl<S: JournalStore> JournalStore for Counting<S> {
         } else {
             self.inner.qualification()
         }
+    }
+}
+
+/// Simulate independent journal custody for a restore drill. Only the
+/// primary is rolled back. Both journal implementations, the signed
+/// witness proof, replay and all reads and writes are real.
+pub async fn restore_files(
+    env: &Env,
+    stores: &super::Stores,
+    space: SpaceId,
+    mut options: Start,
+) -> rtk_broker::BrokerResult<TestBroker> {
+    options.restored = true;
+    let head = env
+        .journal_head(super::Db::Authority, Scope::Space(space))
+        .await;
+    options.witnessed = Some(super::witnessed(&[head], &super::log_key(7)));
+    if let Some(pg) = &env.pg {
+        use rtk_store_pg::{PostgresJournalStore, PostgresPrimaryStore};
+        let primary = PostgresPrimaryStore::from_pool(pg.pool(&stores.primary, 16))
+            .await
+            .unwrap();
+        let authority = PostgresJournalStore::from_pool(pg.pool(&stores.authority, 8), &primary)
+            .await
+            .unwrap();
+        let evidence = PostgresJournalStore::from_pool(pg.pool(&stores.evidence, 8), &primary)
+            .await
+            .unwrap();
+        env.run(
+            Counting::new(primary),
+            Counting::independent(authority),
+            Counting::independent(evidence),
+            options,
+            true,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
+    } else {
+        let primary = SqlitePrimaryStore::open(env.path(&stores.primary)).unwrap();
+        let authority = SqliteJournalStore::open(env.path(&stores.authority)).unwrap();
+        let evidence = SqliteJournalStore::open(env.path(&stores.evidence)).unwrap();
+        env.run(
+            Counting::new(primary),
+            Counting::independent(authority),
+            Counting::independent(evidence),
+            options,
+            false,
+            env.seed,
+            &stores.state,
+            None,
+        )
+        .await
     }
 }

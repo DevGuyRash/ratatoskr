@@ -106,7 +106,7 @@ pub(super) async fn dispatch(
             let record = if input.private {
                 endpoint.arrange_private_quorum(spec).await
             } else {
-                let client = runtime.sequencer().await?;
+                let client = runtime.sequencer_for(input.space).await?;
                 endpoint.arrange_quorum(&client, spec).await
             }
             .map_err(domain)?;

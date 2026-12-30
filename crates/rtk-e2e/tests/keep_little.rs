@@ -375,6 +375,7 @@ async fn after_ack_then_expiry_and_disk_inventory() {
         name: "note.txt".into(),
         media_type: "text/plain".into(),
         expires_at: None,
+        expires_after: None,
         source: AttachmentSource::Inline {
             data: FILE.to_vec(),
         },

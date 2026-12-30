@@ -172,7 +172,7 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(domain)?
             };
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             let remaining = input.deadline.saturating_since(endpoint.endpoint().now());
             let wait = if previous.is_some() {
                 BROKER_WAIT
@@ -269,7 +269,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
@@ -300,7 +300,7 @@ pub(super) async fn dispatch(
                     }
                 })
                 .ok_or_else(|| Error::refused(Outcome::Fenced, FENCED))?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             if operation == OperationId::Claim {
                 EffectRunner::new(endpoint.endpoint().clone())
                     .claim_for(&client, input.space, input.request, generation, input.lease)
@@ -363,7 +363,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -411,7 +411,7 @@ pub(super) async fn dispatch(
                 }
                 result => result.map_err(domain)?,
             };
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             client
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
@@ -534,7 +534,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -570,7 +570,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -604,7 +604,7 @@ pub(super) async fn dispatch(
             )
         }
         (OperationId::RequestForceClose, Request::RequestForceClose(input)) => {
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             let report = endpoint
                 .endpoint()
                 .force_close_request(&client, input.space, input.request)
@@ -639,7 +639,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -684,7 +684,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -704,7 +704,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -738,7 +738,7 @@ pub(super) async fn dispatch(
                 Err(error) => return Err(domain(error)),
             };
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -770,7 +770,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(id, BROKER_WAIT)
                 .await
@@ -788,7 +788,7 @@ pub(super) async fn dispatch(
                 .action
                 .decode()
                 .map_err(|_| Error::malformed("floor action"))?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             let result = endpoint
                 .endpoint()
                 .floor(&client, input.space, action)
@@ -804,7 +804,7 @@ pub(super) async fn dispatch(
                 .command
                 .decode()
                 .map_err(|_| Error::malformed("coordination command"))?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(input.space).await?;
             if matches!(
                 &command,
                 rtk_delivery::CoordinationCommand::BeginStep { .. }
@@ -906,7 +906,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
@@ -955,7 +955,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             endpoint
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, BROKER_WAIT)
                 .await
@@ -986,7 +986,7 @@ pub(super) async fn dispatch(
                 }
             }
             let space = found.ok_or_else(|| Error::refused(Outcome::NotFound, "request"))?;
-            let client = endpoint.sequencer().await?;
+            let client = endpoint.sequencer_for(space).await?;
             let runner = EffectRunner::new(endpoint.endpoint().clone());
             if input.attempt.is_some() {
                 // The attempt named may be known from the journal alone. One that cannot be read

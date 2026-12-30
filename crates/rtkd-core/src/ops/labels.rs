@@ -8,7 +8,7 @@ pub(super) async fn room_links(
     exported: &mut rtk_labels::ledger::ExportedObjects,
 ) -> Result<std::collections::BTreeMap<rtk_types::LinkId, rtk_links::endpoint::LiveLink>> {
     let live = runtime
-        .sequencer()
+        .sequencer_for(space)
         .await?
         .link_inventory(space)
         .await
@@ -210,7 +210,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = runtime
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, std::time::Duration::from_secs(30))
                 .await
@@ -223,7 +223,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = runtime
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, std::time::Duration::from_secs(30))
                 .await
@@ -255,7 +255,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(domain)?;
             let seq = runtime
-                .sequencer()
+                .sequencer_for(input.space)
                 .await?
                 .wait_accepted(outbox, std::time::Duration::from_secs(30))
                 .await

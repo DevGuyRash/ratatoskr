@@ -9,6 +9,9 @@ use rtk_types::{DurationMs, HasOutcome, Outcome};
 /// bytes, keys or sealed content.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BrokerError {
+    /// The appointment would omit positions or require records this server lacks.
+    #[error(transparent)]
+    SuccessionHistory(#[from] crate::succession::HistoryGap),
     /// An older primary cannot be served, even in read-only mode.
     #[error("{}", rtk_store::StoreError::IncompatiblePrimary)]
     IncompatiblePrimary,
@@ -73,6 +76,7 @@ impl BrokerError {
 impl HasOutcome for BrokerError {
     fn outcome(&self) -> Outcome {
         match self {
+            BrokerError::SuccessionHistory(gap) => gap.outcome(),
             BrokerError::MirrorGap { .. } => Outcome::JournalUnavailable,
             BrokerError::IncompatiblePrimary => Outcome::CapabilityAbsent,
             BrokerError::OtherMachine => Outcome::PolicyDenied,
@@ -84,7 +88,11 @@ impl HasOutcome for BrokerError {
     }
 
     fn explanation(&self) -> Option<String> {
-        matches!(self, Self::IncompatiblePrimary).then(|| self.to_string())
+        match self {
+            Self::SuccessionHistory(gap) => gap.explanation(),
+            Self::IncompatiblePrimary => Some(self.to_string()),
+            _ => None,
+        }
     }
 }
 

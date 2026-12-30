@@ -218,6 +218,109 @@ async fn withdrawal_during_staging_invalidates_the_whole_handoff() {
     assert!(endpoint.withdraw_text(first).await.unwrap());
 }
 
+/// The sealed uses of a file are made afresh on every release (§7.9). The export compares a staged
+/// send with a new release of it, and a QR continuation recognizes the sends of the next page. Both
+/// have to work for a message with a file, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_sends_with_files_travel_in_bundles_and_qr_pages() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let member = Member::enroll(&pki, 6620, PrincipalKind::Human).await;
+    let endpoint = &member.endpoint;
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    client.connected(WAIT).await.unwrap();
+    let space = endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let info = endpoint.space_info(space).await.unwrap();
+    let mut files = Vec::new();
+    for bytes in [b"map".as_slice(), b"timetable"] {
+        let file = endpoint.prepare_attachment(
+            space,
+            std::io::Cursor::new(bytes.to_vec()),
+            "note.txt".into(),
+            "text/plain".into(),
+            1024,
+            &client,
+        );
+        files.push(file.await.unwrap());
+    }
+    client.close().await;
+    let mut expected = Vec::new();
+    for file in files {
+        let text = rtk_proto::TextPayload {
+            text: "written on the road".into(),
+            supersedes: None,
+        };
+        let mut compose = Compose::new(space, info.main_thread, Payload::Text(text));
+        compose.attachments.push(file);
+        expected.push(endpoint.send(compose).await.unwrap());
+    }
+    let carried = |file: &[u8]| {
+        let bundle = UnverifiedBundle::decode(file)
+            .unwrap()
+            .verify(&endpoint.device_key())
+            .unwrap();
+        let mut sends = Vec::new();
+        for item in bundle.items() {
+            if let BundleItem::SignedOutbound(send) = item {
+                sends.push(send.clone());
+            }
+        }
+        sends
+    };
+    let mut envelopes = Vec::new();
+    for _ in 0..2 {
+        let after = rtk_types::Seq(u64::MAX);
+        let files = endpoint
+            .export_bundle(space, after, rtk_proto::MAX_BUNDLE_LEN, 128)
+            .await
+            .unwrap();
+        let sends = carried(&files[0]);
+        assert_eq!(sends.len(), 2);
+        for send in sends {
+            send.verify(&endpoint.device_key()).unwrap();
+            envelopes.push(send.statement.file_instruction.unwrap());
+        }
+    }
+    assert_ne!(envelopes[0], envelopes[2], "every release seals afresh");
+    endpoint
+        .configure_operational_defaults(rtk_types::OperationalDefaults {
+            bundle_max_items: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut cursor = None;
+    let mut scanned = Vec::new();
+    loop {
+        let after = rtk_types::Seq(u64::MAX);
+        let page = endpoint.export_qr_page(vec![space], after, true, cursor);
+        let (parts, next) = page.await.unwrap();
+        let mut file = Vec::new();
+        for part in parts {
+            file.extend_from_slice(rtk_proto::QrPart::decode(&part).unwrap().data());
+        }
+        for send in carried(&file) {
+            scanned.push(rtk_sdk::OutboxId(
+                send.statement.header.statement.idempotency_key.0,
+            ));
+        }
+        assert!(scanned.len() <= expected.len());
+        cursor = next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(scanned, expected);
+    let client = BrokerClient::start(endpoint.clone(), broker.connector());
+    for id in expected {
+        client.wait_accepted(id, WAIT).await.unwrap();
+    }
+    client.close().await;
+}
+
 use common as sdk;
 #[path = "common/large_cards.rs"]
 mod large_cards;

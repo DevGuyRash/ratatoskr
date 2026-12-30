@@ -224,10 +224,11 @@ impl RawDevice {
         let (bucket, padded) = body.to_plaintext(&[]).unwrap();
         header.size_bucket = bucket;
         header.prev_link = self.chain_link;
+        let opening = body.encode().unwrap();
         header.content_commitment = rtk_crypto::commit(
             &body.franking_key,
             &header.commitment_input().unwrap(),
-            &body.encode().unwrap(),
+            &opening,
         );
         let signed: SignedHeader = self.signer.sign_statement(header).unwrap();
         self.chain_position += 1;
@@ -239,6 +240,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            file_instruction: None,
             audit: None,
             parent_proof: None,
             header: signed,
@@ -287,6 +289,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            file_instruction: None,
             audit: None,
             parent_proof: None,
             header: signed,
@@ -310,6 +313,7 @@ impl RawDevice {
                 .unwrap()
         });
         SendMessage {
+            file_instruction: None,
             audit: None,
             parent_proof: None,
             header: signed,

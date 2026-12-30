@@ -220,6 +220,7 @@ impl Life {
         completed(
             self.api[0]
                 .call::<ops::SpacePolicySetEnvelope>(&EnvelopeRequest {
+                    existing_messages: None,
                     space: self.space(),
                     if_generation: current,
                     retention: RetentionClass::new(floor, Some(DurationMs::from_days(30))).unwrap(),

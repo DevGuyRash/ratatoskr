@@ -12,6 +12,7 @@ publish.workspace = true
 default = []
 # What only a test may assume of its fixtures; no program is built with it.
 test-support = []
+test-clock = ["rtk-sdk/test-clock"]
 calls = ["dep:rtk-calls", "rtk-sdk/calls"]
 # Telephones in calls: the voice bridge, which needs both a bridge and call media (§6.14, §17.6).
 voice = ["notify", "calls", "rtk-bridges/voice", "dep:tokio-tungstenite"]

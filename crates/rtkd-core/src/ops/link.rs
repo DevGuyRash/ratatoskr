@@ -15,7 +15,7 @@ pub(super) async fn dispatch(
                 .map_err(domain)?;
             let url = if input.web {
                 let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-                let origin = match endpoint.remote_broker(&config)? {
+                let origin = match endpoint.installed_remote(&config).await? {
                     Some(origin) => Some(origin),
                     None => endpoint.embedded_broker_origin().await?,
                 };
@@ -125,8 +125,8 @@ pub(super) async fn dispatch(
                 .map_err(|error| creation_error(operation, error))
         }
         (OperationId::LinkGet, Request::LinkGet(input)) => {
-            let client = endpoint.sequencer().await?;
             let space = link_scope(&endpoint, &context, input.link).await?;
+            let client = endpoint.sequencer_for(space).await?;
             let summary = client
                 .link_get(space, input.link, broker_origin(&endpoint, &context).await?)
                 .await
@@ -157,7 +157,6 @@ pub(super) async fn dispatch(
             if cursor.is_some_and(|(space, _)| !spaces.contains(&space)) {
                 return Err(Error::malformed("link cursor scope"));
             }
-            let client = endpoint.sequencer().await?;
             let origin = broker_origin(&endpoint, &context).await?;
             let mut items = Vec::new();
             let mut next_cursor = None;
@@ -174,6 +173,7 @@ pub(super) async fn dispatch(
                 }
                 let limit = u16::try_from(remaining.min(256))
                     .map_err(|_| Error::malformed("link limit"))?;
+                let client = endpoint.sequencer_for(space).await?;
                 let rows = match client.link_list(space, after, limit, origin.clone()).await {
                     Ok(rows) => rows,
                     // A space the broker does not know (a local-only one) has no links.
@@ -196,8 +196,8 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, rtk_api::dto::Page { items, next_cursor })
         }
         (OperationId::LinkRevoke, Request::LinkRevoke(input)) => {
-            let client = endpoint.sequencer().await?;
             let space = link_scope(&endpoint, &context, input.link).await?;
+            let client = endpoint.sequencer_for(space).await?;
             // Whom to remove is settled first, so that nobody who may not remove them ends the
             // link believing that its guests go too.
             if input.remove_guests {
@@ -257,7 +257,7 @@ fn creation_error(operation: OperationId, error: Error) -> Error {
 /// The HTTPS origin of the attached sequencer, which serves the link pages.
 async fn broker_origin(endpoint: &EndpointRuntime, context: &DispatchContext) -> Result<String> {
     let config = crate::config::DaemonConfig::from_toml(&context.config.get()?.toml)?;
-    let origin = match endpoint.remote_broker(&config)? {
+    let origin = match endpoint.installed_remote(&config).await? {
         Some(origin) => origin,
         None => endpoint
             .embedded_broker_origin()
@@ -798,7 +798,7 @@ async fn create_native(
         .map_err(domain)?;
     frontend(context, info.label)?;
     let origin = broker_origin(endpoint, context).await?;
-    let client = endpoint.sequencer().await?;
+    let client = endpoint.sequencer_for(native.space).await?;
     if native.level == rtk_types::LinkLevel::L0 {
         client
             .ensure_admission_key(native.space)
@@ -927,7 +927,7 @@ async fn paste(
             "a passphrase proposal is not a decryption factor; use the private passphrase handoff",
         ));
     }
-    if input.content.expires_at.is_some() {
+    if input.content.expires_at.is_some() || input.content.expires_after.is_some() {
         return Err(Error::refused(
             Outcome::PolicyDenied,
             "use the paste expiry",

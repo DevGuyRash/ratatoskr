@@ -1484,6 +1484,15 @@ async fn operator_statement(env: Env) {
     let expected = operator();
     assert_eq!(statement.at_rest_encryption, expected.at_rest_encryption);
     assert_eq!(statement.backup_retention_ms, Some(30 * 86_400_000));
+    for fact in [
+        "14 days",
+        "28 days",
+        "7 days",
+        "24 hours",
+        "file associations for up to 30 days after removal",
+    ] {
+        assert!(statement.delivery_record_retention.contains(fact));
+    }
     assert_eq!(statement.client_ip_retention, expected.client_ip_retention);
     assert_eq!(
         statement.join_request_retention,

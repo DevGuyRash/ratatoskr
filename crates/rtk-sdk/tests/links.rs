@@ -879,6 +879,45 @@ async fn a_link_cannot_grant_a_ceiling_right_and_cannot_outlive_its_level() {
     shutdown(world).await;
 }
 
+/// A snapshot is not served past the end of a file one of its messages carries (§13.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_ends_with_the_first_file_it_names() {
+    let world = world().await;
+    let (space, _) = space_with_message(&world, "without a file").await;
+    let endpoint = &world.alice.endpoint;
+    let info = endpoint.space_info(space).await.unwrap();
+    let mut compose = rtk_sdk::Compose::new(
+        space,
+        info.main_thread,
+        rtk_proto::Payload::Text(rtk_proto::TextPayload {
+            text: "with a file for an hour".into(),
+            supersedes: None,
+        }),
+    );
+    compose.derivative_policy.snapshot = rtk_proto::DerivativeValue::Allow;
+    let end = world.pki.now().saturating_add(DurationMs::from_hours(1));
+    let file = endpoint
+        .prepare_attachment(
+            space,
+            std::io::Cursor::new(b"numbers".to_vec()),
+            "numbers.txt".into(),
+            "text/plain".into(),
+            7,
+            &world.client,
+        )
+        .await
+        .unwrap();
+    compose.attachments.push(file.expire_at(end).unwrap());
+    let sent = endpoint.send(compose).await.unwrap();
+    world.client.wait_accepted(sent, WAIT).await.unwrap();
+    let message = endpoint.sent_ref(sent).await.unwrap();
+    let input = view(space, vec![message], LinkLevel::L1, &world);
+    assert!(input.expiry > end);
+    let prepared = endpoint.prepare_link(input, world.origin(), None).await;
+    assert_eq!(prepared.unwrap().declaration.expiry, end);
+    shutdown(world).await;
+}
+
 /// The creator's endpoint ends serving (§13.8) when an included author tightens consent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tightening_by_an_included_author_ends_serving() {
@@ -5139,5 +5178,73 @@ async fn a_reissued_principal_waits_even_under_an_open_admission_rule() {
     );
     alice.invite(space, member.principal).await.unwrap();
     client.close().await;
+    shutdown(world).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_snapshot_ends_at_the_confirmed_limit_on_its_old_source() {
+    let world = world().await;
+    let (space, message) = space_with_message(&world, "earlier").await;
+    let endpoint = &world.alice.endpoint;
+    let sent = endpoint.message_facts(message).await.unwrap().at;
+    let before = endpoint.space_info(space).await.unwrap().policy_generation;
+    let after = DurationMs::from_hours(1);
+    let trigger = rtk_types::BurnTrigger::AfterDuration { after };
+    let (id, generation) = endpoint
+        .change_space_policy(
+            space,
+            before,
+            rtk_sdk::space_management::PolicyChange {
+                tighten_existing: true,
+                default_burn: Some(rtk_proto::HeaderBurnClass {
+                    triggers: rtk_types::BurnClass::new([trigger]),
+                    hide_until_floor: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.client.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(endpoint, || async {
+        endpoint.space_info(space).await.unwrap().policy_generation == generation
+    })
+    .await;
+    assert_eq!(
+        endpoint
+            .message_facts(message)
+            .await
+            .unwrap()
+            .burn
+            .triggers(),
+        &[trigger]
+    );
+    assert_eq!(
+        endpoint
+            .message_trace(message)
+            .await
+            .unwrap()
+            .burn
+            .triggers
+            .triggers(),
+        &[trigger]
+    );
+    assert!(
+        !endpoint
+            .backup_history(Some(space))
+            .await
+            .unwrap()
+            .contains(&message)
+    );
+    let made = made_over(
+        &world,
+        space,
+        message,
+        LinkLevel::L1,
+        rtk_links::RetrievalMode::Repeatable,
+        None,
+    )
+    .await;
+    assert_eq!(made.prepared.declaration.expiry, sent.saturating_add(after));
     shutdown(world).await;
 }

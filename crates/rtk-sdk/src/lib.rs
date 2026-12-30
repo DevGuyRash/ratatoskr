@@ -222,11 +222,14 @@ mod missed;
 mod monetary;
 mod native_broker;
 mod newcomer;
+pub mod pair_service;
 mod partner;
 pub mod provision;
 mod sequencer;
+mod succession;
 pub use native_broker::UnpublishedSpace;
 pub use partner::{MAX_PARTNERS, PartnerList, PartnerOrg};
+pub use succession::{FreshArchive, FreshDraft, files_ahead};
 mod state_control;
 #[cfg(feature = "test-support")]
 pub use newcomer::FalseState;

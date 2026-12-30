@@ -130,13 +130,11 @@ pub(crate) enum Looked {
     Unanswered,
 }
 
-/// A final negative fences late sends. An ordinary miss allows continuation.
+/// Read only. A retired request cannot resume, even on an ordinary miss.
 pub(crate) async fn looked_up(
     service: &super::service::Extensions,
     operation: &OperationDescriptor,
     permit: &EffectPermit,
-    endpoint: &Endpoint,
-    client: &BrokerClient,
 ) -> Looked {
     let Some(prefix) = operation.outcome_lookup.as_deref() else {
         return Looked::Unanswered;
@@ -148,12 +146,7 @@ pub(crate) async fn looked_up(
             response: Some(response),
             note: "the system the extension called shows that it acted on this call's key".into(),
         }),
-        Answer::Missing => {
-            if let Err(outcome) = resume(endpoint, client, service, operation, permit).await {
-                tracing::debug!(%outcome, "extension continuation deferred");
-            }
-            Looked::Missing
-        }
+        Answer::Missing => Looked::Missing,
         Answer::Absent => Looked::Shown(Shown {
             resolution: Resolution::ConfirmedNotDone,
             response: None,
@@ -165,7 +158,7 @@ pub(crate) async fn looked_up(
 
 // No guest runs here. Revalidate the original signed network grant and
 // request, then let the runner verify the exact input against the attempt.
-async fn resume(
+pub(super) async fn resume(
     endpoint: &Endpoint,
     client: &BrokerClient,
     service: &super::service::Extensions,

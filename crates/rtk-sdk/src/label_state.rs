@@ -546,6 +546,7 @@ pub(crate) fn inputs(
         kt: space_kt(ctx, policy, group, &marks)?,
         release_trust_independent: crate::conformance::release_verified(ctx.tx)?,
         member_embedded_sequencer: crate::sequencer::partner(ctx.tx, space)?.is_none()
+            && crate::succession::current(ctx.tx, space)?.is_none()
             && crate::operator_labels::embedded(ctx.tx)?,
         operator,
         violated_bounds: BTreeSet::new(),

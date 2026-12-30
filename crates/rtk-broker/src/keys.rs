@@ -36,6 +36,7 @@ pub struct BrokerKeys {
     pub(crate) cluster: bool,
     signing: Arc<SigningKey>,
     franking: BrokerFrankingKey,
+    pub(crate) file_state: Arc<rtk_crypto::AeadKey>,
     member_journal: Zeroizing<[u8; 32]>,
     kt_vrf: Zeroizing<[u8; 32]>,
     kt_journal: Zeroizing<[u8; 32]>,
@@ -107,6 +108,10 @@ impl BrokerKeys {
             cluster: cluster.is_some(),
             signing: Arc::new(signing),
             franking,
+            file_state: Arc::new(rtk_crypto::AeadKey::from_bytes(derive(
+                seed,
+                b"file-state/1",
+            )?)),
             member_journal: derive(server, b"member-journal-anchor")?,
             kt_vrf,
             kt_journal: derive(server, b"kt-journal")?,
@@ -184,6 +189,52 @@ impl BrokerKeys {
 
     pub(crate) fn franking(&self) -> &BrokerFrankingKey {
         &self.franking
+    }
+
+    /// The member-feed projection must survive a change of signer (§8.5,
+    /// §18.4). Keep just this derived key with the original private state.
+    /// It cannot issue broker statements. Never regenerate it on takeover.
+    pub(crate) fn retain_member_projection(&self, directory: &Path) -> BrokerResult<()> {
+        let path = directory.join("member-feed.key");
+        let failed = |_| BrokerError::Failed("missing or changed member feed projection");
+        if !path.try_exists().map_err(failed)? {
+            let mut file = tempfile::Builder::new()
+                .make_in(directory, |path| rtk_crypto::private_fs::create(path))
+                .map_err(failed)?;
+            rtk_env::failpoint!("succession.before_feed_write")
+                .map_err(|_| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+            file.write_all(self.member_journal.as_slice())
+                .and_then(|()| file.as_file().sync_all())
+                .map_err(failed)?;
+            // Another space may publish the same key concurrently. Never
+            // overwrite a different one. Check the winner below in either case.
+            if let Err(error) = file.persist_noclobber(&path)
+                && error.error.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(failed(error.error));
+            }
+            rtk_env::failpoint!("succession.after_feed_publish")
+                .map_err(|_| BrokerError::refused(rtk_types::Outcome::JournalUnavailable))?;
+        }
+        if read_seed(&path).map_err(failed)? != self.member_journal {
+            return Err(BrokerError::Failed(
+                "missing or changed member feed projection",
+            ));
+        }
+        rtk_crypto::private_fs::sync_directory(directory).map_err(failed)
+    }
+
+    pub(crate) fn recover_member_projection(&mut self, directory: &Path) -> BrokerResult<()> {
+        self.member_journal = read_seed(&directory.join("member-feed.key"))
+            .map_err(|_| BrokerError::Failed("missing or changed member feed projection"))?;
+        Ok(())
+    }
+
+    pub(crate) fn projection_id(&self, space: rtk_types::SpaceId) -> BrokerResult<EntryHash> {
+        Ok(EntryHash(hmac_sha256(
+            self.member_journal.as_slice(),
+            &rtk_codec::to_vec(&("ratatoskr.member.projection", space))?,
+        )))
     }
 
     /// Hide guesses about private journal bodies from members (PRD §8.5). The real journal
@@ -400,7 +451,7 @@ pub(crate) fn has_seed(state: &Path) -> bool {
     state.join(SEED_FILE).exists()
 }
 
-fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
+pub(crate) fn load_or_create_seed(path: &Path) -> BrokerResult<Zeroizing<[u8; 32]>> {
     let config = |what: &str| BrokerError::Config(format!("{what}: {}", path.display()));
     match read_seed(path) {
         Ok(seed) => Ok(seed),

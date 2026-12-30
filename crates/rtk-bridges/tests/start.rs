@@ -12,6 +12,8 @@ mod enrollment;
 mod platform;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+#[path = "support/shown.rs"]
+mod shown;
 #[path = "support/world.rs"]
 mod world;
 use rtk_bridges::{
@@ -684,7 +686,7 @@ async fn whose_name_world() {
     pki.kt_named(carol, BOB_HANDLE, Active);
     later().await;
     {
-        let shown = world::Shown::default();
+        let shown = shown::Shown::default();
         let _guard = tracing::subscriber::set_default(shown.clone());
         assert_eq!(told(BOB_HANDLE).await, UNREACHABLE);
         assert_eq!(shown.0.load(std::sync::atomic::Ordering::SeqCst), 1);

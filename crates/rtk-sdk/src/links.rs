@@ -876,6 +876,7 @@ pub(crate) fn resolve_sources(
     let mut withheld = BTreeSet::new();
     let mut sources = Vec::new();
     let mut messages = Vec::new();
+    let record = crate::space::load(ctx.tx, space)?;
     for reference in references {
         if reference.space != space {
             return Err(Outcome::TargetMismatch.into());
@@ -892,8 +893,9 @@ pub(crate) fn resolve_sources(
         let bytes = crate::receive::message_body(ctx.tx, space, reference.seq)?
             .ok_or(Outcome::TargetBurned)?;
         let body = rtk_proto::SealedBody::from_plaintext(&bytes)?;
-        if body.has_timed_attachments() {
-            return Err(Outcome::PolicyDenied.into());
+        let file_end = body.first_file_end(held.annotation.statement.delivered_at);
+        if file_end.is_some_and(|end| end <= ctx.clock) {
+            return Err(Outcome::TargetBurned.into());
         }
         let allowed = match source_consent(ctx, *reference, held.sender, &body) {
             Ok(()) => true,
@@ -910,8 +912,9 @@ pub(crate) fn resolve_sources(
             }
             Err(error) => return Err(error),
         };
-        let mut burn_at = None;
-        for trigger in held.header.statement.burn_class.triggers.triggers() {
+        let mut burn_at = file_end;
+        let class = crate::space_management::source_class(ctx.tx, &record, &held)?;
+        for trigger in class.burn.triggers.triggers() {
             let at = match trigger {
                 BurnTrigger::AtTime { at } => Some(*at),
                 BurnTrigger::AfterDuration { after } => Some(
@@ -932,17 +935,12 @@ pub(crate) fn resolve_sources(
             derivative_allowed: allowed,
             per_principal_burn: per_principal,
             burn_at,
-            ceiling_at: held
-                .header
-                .statement
-                .retention_class
-                .ceiling()
-                .map(|duration| {
-                    held.annotation
-                        .statement
-                        .delivered_at
-                        .saturating_add(duration)
-                }),
+            ceiling_at: class.retention.ceiling().map(|duration| {
+                held.annotation
+                    .statement
+                    .delivered_at
+                    .saturating_add(duration)
+            }),
         });
         if allowed {
             messages.push((
@@ -1126,8 +1124,20 @@ enum Cause {
 }
 
 fn serving_cause(ctx: &Ctx<'_>, d: &Declaration) -> Result<Option<Cause>> {
-    crate::facts::require_fresh_in(ctx, d.space)?;
-    crate::recovery_evidence::require_ready(ctx)?;
+    crate::succession::require_ready(ctx, d.space)?;
+    // A post to an existing private box only queues an incoming message
+    // (§5.1, §13.8). It exports no content. Its appointed journal checks
+    // the link and its creator again at redemption. New links, disclosures
+    // and secret intake still require current home authority.
+    if d.verb == LinkVerb::Post
+        && d.level == LinkLevel::L1
+        && d.receiver.as_ref().is_some_and(|r| !r.secret)
+        && !crate::succession::moves(ctx.tx, d.space)?.is_empty()
+    {
+        crate::facts::require_appointed_feeds(ctx, d.space)?;
+    } else {
+        crate::facts::require_fresh_in(ctx, d.space)?;
+    }
     if let rtk_proto::ApprovalScope::Resolved(sources) = &d.scope {
         for (seq, digest) in sources {
             let Some(held) = crate::receive::message(ctx.tx, d.space, *seq)?
@@ -2480,9 +2490,17 @@ impl BrokerClient {
     /// message, a tightening by an included author, or the loss of the creator's own
     /// authority. A gap in what this endpoint knows ends nothing. Returns the links ended.
     pub async fn enforce_links(&self) -> Result<Vec<LinkId>> {
+        let scope = self.successor_space;
+        let route = self
+            .endpoint
+            .run(move |ctx| Ok(crate::succession::Route::load(ctx, scope)?.0))
+            .await?;
         let candidates = self.live_links().await?;
         let mut ended = Vec::new();
         for d in candidates {
+            if !route.serves(d.space) {
+                continue;
+            }
             let checked = {
                 let d = d.clone();
                 self.endpoint

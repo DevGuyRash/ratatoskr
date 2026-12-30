@@ -770,6 +770,7 @@ enum Command {
     },
     ExtHost,
     /// Compact burned headers after every current member has signed the same checkpoint.
+    /// The server and any journal partners retain deleted headers without message text.
     #[cfg(any(unix, windows))]
     CompactTombstones {
         #[arg(long)]
@@ -2722,7 +2723,7 @@ async fn run(
             lifecycle,
         });
         context.agents.attach().await;
-        context.resume_joins().await;
+        context.resume_endpoints().await;
         context.resume_calls().await;
         // A bridge process serves its platform's attachments through its custodian, and nothing
         // else: a bridge is no recipient of notices, attaches no bridges and has no note-to-self

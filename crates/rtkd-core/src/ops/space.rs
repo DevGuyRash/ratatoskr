@@ -20,8 +20,23 @@ pub(super) async fn dispatch(
             crate::api::completed(operation, super::thread::page(items, &input)?)
         }
         (OperationId::SpaceGet, Request::SpaceGet(input)) => {
-            let mut view = held(&endpoint, input.space).await?;
             let sdk = endpoint.endpoint();
+            let (source, through) = sdk.recovery_prefix(input.space).await.map_err(domain)?;
+            let mut view = held(&endpoint, source).await?;
+            if let Some(through) = through {
+                view.agents_held = Some(if source == input.space {
+                    format!(
+                        "This space is closed. Its agreed history ends at position {}. Use the new group for messages.",
+                        through.0
+                    )
+                } else {
+                    format!(
+                        "This read-only archive shows the original policy through position {}. The new group is not serving.",
+                        through.0
+                    )
+                });
+                return crate::api::completed(operation, view);
+            }
             let holds = sdk.introduction_holds(input.space).await.map_err(domain)?;
             view.introductions_held = holds.into_iter().map(introduction_hold).collect();
             crate::api::completed(operation, view)
@@ -138,6 +153,13 @@ pub(super) async fn dispatch(
                 .check_space_administration(input.space)
                 .await
                 .map_err(domain)?;
+            use rtk_api::dto::ExistingMessages;
+            if input.existing_messages == Some(ExistingMessages::Preview) {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "This time limit affects existing chat messages through the current position. It can shorten their lifetime and cannot be undone. To proceed set existing_messages to confirm-irreversible.",
+                ));
+            }
             // Complete envelope edits include trigger/auditor options and therefore use the
             // SDK's freshness gate. The dedicated protective legal-hold path remains usable
             // before feeds are available (PRD §8.3).
@@ -169,6 +191,8 @@ pub(super) async fn dispatch(
                 hide_until_floor: false,
             };
             let change = rtk_sdk::space_management::PolicyChange {
+                tighten_existing: input.existing_messages
+                    == Some(ExistingMessages::ConfirmIrreversible),
                 retention: Some(input.retention),
                 retention_options: Some(RetentionOptions {
                     allowed_triggers,
@@ -546,7 +570,7 @@ async fn search(
         .transpose()
         .map_err(|_| Error::malformed("search cursor"))?;
     let found = endpoint
-        .sequencer()
+        .sequencer_for(input.space)
         .await?
         .search_posts(
             input.space,
@@ -869,14 +893,18 @@ pub(super) async fn apply_policy(
     }
     // `list` alone may change whether a space is listed, and its card (§13.9), which the SDK
     // decides. Whoever may not make another change is told so, whether or not a broker answers.
-    if change.policy.is_none() && change.discoverability.is_none() && change.card.is_none() {
+    if change.successors.is_none()
+        && change.policy.is_none()
+        && change.discoverability.is_none()
+        && change.card.is_none()
+    {
         endpoint
             .endpoint()
             .check_space_administration(space)
             .await
             .map_err(domain)?;
     }
-    let client = endpoint.sequencer().await?;
+    let client = endpoint.sequencer_for(space).await?;
     let (outbox, generation) = endpoint
         .endpoint()
         .change_space_policy(space, base, change)
@@ -1021,7 +1049,7 @@ async fn ask_to_leave(endpoint: &EndpointRuntime, space: rtk_types::SpaceId) -> 
         .request_space_leave(space)
         .await
         .map_err(domain)?;
-    let Ok(client) = endpoint.sequencer().await else {
+    let Ok(client) = endpoint.sequencer_for(space).await else {
         return Ok(());
     };
     client.flush();
@@ -1193,7 +1221,7 @@ async fn remove(
         Err(error) if error.outcome() != Outcome::NotFound => return Err(domain(error)),
         _ => {}
     }
-    let client = endpoint.sequencer().await?;
+    let client = endpoint.sequencer_for(space).await?;
     let members = sdk
         .order_removal(space, principal, device)
         .await
@@ -1224,6 +1252,7 @@ async fn remove(
         .await
         .map_err(domain)?
         .policy_generation;
+    rtk_env::failpoint!("space.removal.ordered").map_err(domain)?;
     // Only one commit can be outstanding. The other admissions are durable already.
     let mut refused = None;
     for (device, since) in &members {
@@ -1345,7 +1374,7 @@ async fn close(
         .is_none()
     {
         let outbox = sdk.close_space(space).await.map_err(domain)?;
-        if let Ok(client) = endpoint.sequencer().await {
+        if let Ok(client) = endpoint.sequencer_for(space).await {
             client.flush();
             match client
                 .wait_accepted(outbox, std::time::Duration::from_secs(20))

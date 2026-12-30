@@ -130,6 +130,16 @@ pub(crate) fn resync_held(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
     Ok(rejoin_state(tx)?.resync_pending || tx.exists(PARTNER_HELD, space.as_bytes())?)
 }
 
+/// A normal restart also marks device-wide work pending. Distinguish
+/// actual lost state for scoped recovery that starts no E2/E3 action.
+pub(crate) fn restore_unresolved(tx: &Tx<'_>, space: SpaceId) -> Result<bool> {
+    let state = rejoin_state(tx)?;
+    Ok(tx.exists(PARTNER_HELD, space.as_bytes())?
+        || (state.resync_pending
+            && state.detected_at.is_some()
+            && !tx.exists(kind::SINGLETON, LOGS_RESTORED)?))
+}
+
 /// The spaces that `partner` sequences which are held, or to which this device has to be admitted
 /// again.
 pub(crate) fn held_with(ctx: &crate::endpoint::Ctx<'_>, partner: &Partner) -> Result<Vec<SpaceId>> {
@@ -182,6 +192,7 @@ pub(crate) fn resynced(tx: &Tx<'_>) -> Result<Vec<SpaceId>> {
     let mut spaces = Vec::new();
     for record in space::all(tx)? {
         if record.state != SpaceState::Removed
+            && crate::succession::current(tx, record.space)?.is_none()
             && crate::sequencer::partner(tx, record.space)?.is_none()
             && !crate::native_broker::is_unpublished(tx, record.space)?
         {

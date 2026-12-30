@@ -7,6 +7,24 @@ use rtk_types::{HasOutcome, Outcome, Timestamp};
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SdkError {
+    /// A large Welcome needs a confirmed file lifetime before admission.
+    #[error(
+        "Waiting for the server to confirm how long it will keep the members’ cards. They do not fit in the Welcome. Admission will be tried again."
+    )]
+    CardsPending,
+    /// A positive receipt cannot be established for the original action (§18.4).
+    #[error("{0} Keep the original record. Do not repeat the action.")]
+    OriginalUnknown(&'static str),
+    /// One step of recovery cannot go on. Keep the original outcome
+    /// while saying who can supply the missing input.
+    #[error("{reason}")]
+    RecoveryStep {
+        outcome: Outcome,
+        reason: &'static str,
+    },
+    /// A ballot or installation would omit or skip positions (§18.4).
+    #[error(transparent)]
+    SuccessionHistory(#[from] rtk_broker::succession::HistoryGap),
     /// An identity history reached a lifetime limit.
     #[error("identity history full ({0})")]
     HistoryFull(#[from] rtk_identity::history::HistoryLimit),
@@ -289,6 +307,10 @@ impl HasOutcome for SdkError {
     /// nothing after it ran.
     fn outcome(&self) -> Outcome {
         match self {
+            SdkError::CardsPending => Outcome::TargetUnavailable,
+            SdkError::RecoveryStep { outcome, .. } => outcome.clone(),
+            SdkError::OriginalUnknown(_) => Outcome::OutcomeUnknown { reason: None },
+            SdkError::SuccessionHistory(gap) => gap.outcome(),
             Self::HistoryFull(_) => Outcome::NotAdmitted,
             Self::HandleForward { .. } => Outcome::HandleRetired,
             SdkError::Kt(error) => error.outcome(),
@@ -342,9 +364,12 @@ impl HasOutcome for SdkError {
                 Some("This space excludes devices running code served by the host. Join from a native client.".into()),
             Self::Kt(rtk_kt::KtError::NoQuorum | rtk_kt::KtError::Stale) =>
                 Some("Check the configured independent witnesses and refresh the key log. Retry with a fresh checkpoint signed by the required witnesses.".into()),
-            SdkError::AudienceChanged(..) | SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
+            SdkError::OriginalUnknown(_) | SdkError::RecoveryStep { .. } | SdkError::AudienceChanged(..) | SdkError::CardsPending => Some(self.to_string()),
+            SdkError::SuccessionHistory(gap) => gap.explanation(),
+            SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),
+            Self::Retention(rtk_retention::Error::DefaultCeilingBelowFloor) => Some(self.to_string()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),
             SdkError::Consent(why) => Some(why.to_string()),

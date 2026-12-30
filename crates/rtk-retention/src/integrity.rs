@@ -61,7 +61,10 @@ pub struct SequencedHeader<'a> {
 /// The driver resolves historical policy, rights and lifecycle before constructing this
 /// context. Never populate it from the tombstone's own claims. No tier-1 domain is called here.
 pub struct BurnVerification<'a> {
+    /// The sequencer signing the burn now.
     pub broker_key: &'a VerifyingKey,
+    /// Ordered inclusive signing intervals pinned by verified appointments (§18.4).
+    pub prior_sequencers: &'a [(Seq, VerifyingKey)],
     pub devices: &'a DeviceRoster,
     pub annotation: &'a SignedAnnotation,
     pub envelope: &'a Envelope,
@@ -78,6 +81,25 @@ pub struct BurnVerification<'a> {
     pub state_messages: &'a [SequencedHeader<'a>],
     /// Digest of the space-close message authorized by the space-policy driver.
     pub authorized_space_close: Option<HeaderDigest>,
+}
+
+/// The outgoing sequencer owns its inclusive checkpoint. This same lookup
+/// authenticates ordinary deliveries and retained burn evidence (§18.4).
+pub fn annotation_key(
+    seq: Seq,
+    current: VerifyingKey,
+    prior: impl IntoIterator<Item = (Seq, VerifyingKey)>,
+) -> VerifyingKey {
+    prior
+        .into_iter()
+        .find_map(|(end, key)| (seq <= end).then_some(key))
+        .unwrap_or(current)
+}
+
+impl BurnVerification<'_> {
+    fn signer_at(&self, seq: Seq) -> VerifyingKey {
+        annotation_key(seq, *self.broker_key, self.prior_sequencers.iter().copied())
+    }
 }
 
 /// Only successful verification constructs this token. Feed and quote APIs accept it rather
@@ -142,7 +164,9 @@ fn verify(
     // A forged outer signature cannot implicate the broker. Missing historical inputs
     // require synchronization, not the stop-sending response for authenticated suppression.
     tombstone.verify(context.broker_key)?;
-    context.annotation.verify(context.broker_key)?;
+    context
+        .annotation
+        .verify(&context.signer_at(context.annotation.statement.seq))?;
     verify_tombstone_inner(tombstone, context, header_authenticated).map_err(|error| match error {
         Error::Unverifiable(_) => error,
         _ => Error::Contradicted("invalid tombstone authorization"),
@@ -222,7 +246,7 @@ fn verify_authorization(
         t.signed_header.verify(&sender.key)?;
     }
     h.validate()?;
-    let a = c.annotation.verify(c.broker_key)?;
+    let a = c.annotation.verify(&c.signer_at(t.seq))?;
     require(
         a.seq == t.seq
             && a.space == h.space
@@ -541,7 +565,9 @@ fn verify_state_message<'a>(
         .get(&m.header.statement.sender_device)
         .ok_or(Error::Unverifiable("state signer unknown"))?;
     m.header.verify(&d.key)?;
-    let a = m.annotation.verify(c.broker_key)?;
+    let a = m
+        .annotation
+        .verify(&c.signer_at(m.annotation.statement.seq))?;
     require(
         m.header.statement.space == space && a.space == space && a.header_digest == digest,
         "state annotation mismatch",

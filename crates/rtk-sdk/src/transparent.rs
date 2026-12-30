@@ -16,7 +16,7 @@ use rtk_mls::{Group, GroupPolicy};
 use rtk_proto::{ClearMessage, DeviceCertificate, SignedHeader, travels_clear};
 use rtk_types::{Confidentiality, DeviceId, Discoverability, Kind, Outcome, SpaceId};
 
-use crate::endpoint::{Ctx, with_mls, with_mls_read};
+use crate::endpoint::{Ctx, with_mls_read};
 use crate::error::{Result, SdkError};
 use crate::outbox::OutboxEntry;
 use crate::space::{SpacePolicy, SpaceRecord};
@@ -133,7 +133,7 @@ pub(crate) fn frame(
     let group = Group::from_space(space);
     let keys = ctx.inner.keys();
     if !travels(&crate::space::load(ctx.tx, space)?, &header.statement.kind)? {
-        return with_mls(ctx, |p, v| {
+        return crate::endpoint::with_space_mls(ctx, space, |p, v| {
             Ok(group.encrypt(p, keys.mls(), header, padded, v)?)
         });
     }
@@ -225,7 +225,7 @@ impl crate::Endpoint {
     pub async fn seal_regardless(&self, header: SignedHeader, padded: Vec<u8>) -> Result<Vec<u8>> {
         self.run(move |ctx| {
             let keys = ctx.inner.keys();
-            with_mls(ctx, |p, v| {
+            crate::endpoint::with_mls(ctx, |p, v| {
                 Ok(Group::from_space(header.statement.space).encrypt(
                     p,
                     keys.mls(),
