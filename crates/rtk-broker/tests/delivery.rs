@@ -19,6 +19,7 @@ on_both! {
     an_appointment_moves_only_anchored_files => transfer_files;
     a_lost_file_authority_grants_no_access => lost_authority;
     a_burn_closes_only_the_named_use => shared_burn;
+    a_removed_device_reads_files_only_with_its_messages => removed_reader;
     a_hidden_message_keeps_its_file_and_serves_it_to_nobody => hidden_file;
     ceiling_reports_survive_restart_and_distinguish_signed_observations => expiry_reports;
     a_floor_in_force_before_publication_survives_restart => pending_floor;
@@ -6157,6 +6158,72 @@ async fn key_publication(env: Env) {
     let mut client = Client::connect(broker.addr, &env.ca, &owner).await;
     open_or_refusal::<SendAccepted>(&client.call(&send).await).unwrap();
     client.close().await;
+    broker.stop().await;
+}
+
+// T-7.9-01a. A removed device still fetches what was said before its removal, and nothing later.
+async fn removed_reader(env: Env) {
+    let broker = env.start(Start::default()).await;
+    let (owner, member) = (env.org.identity(), env.org.identity());
+    let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &member).await;
+    let (space, added) = space_with(&mut a, &mut [&mut b]).await;
+    b.close().await;
+    let mut files = Vec::new();
+    for epoch in [1, 2] {
+        let blob = upload_file(&mut a, space).await;
+        let mut send = message(&owner, space, epoch, &Spec::text(), b"a file");
+        attach(&mut a, &mut send, &[(blob, None)], now()).await;
+        let sent = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+        files.push((sent.annotation.statement.message_ref(), blob));
+        if epoch == 1 {
+            let removal = commit(&owner, space, 1, Generation(1), &[], &[member.device]);
+            open_or_refusal::<SendAccepted>(&a.call(&removal).await).unwrap();
+        }
+    }
+    let mut b = Client::connect(broker.addr, &env.ca, &member).await;
+    let read = rtk_proto::CursorRead {
+        space,
+        after: Seq(added),
+        max: 16,
+    };
+    let read = b.frame(&read);
+    let corr = b.send_frames(vec![read]).await[0];
+    let mut fetched = std::collections::BTreeSet::new();
+    loop {
+        let frame = b.response(corr).await.unwrap();
+        match Item::from_frame(&frame) {
+            Some(item) => fetched.insert(item.seq()),
+            None => break,
+        };
+    }
+    let request = rtk_broker::sequencer_key::KeyRequest { space };
+    let reply: Accepted = open_or_refusal(&a.call(&request).await).unwrap();
+    let key: Signed<rtk_proto::files::SequencerKey> =
+        rtk_codec::from_slice(&reply.data.unwrap()).unwrap();
+    let mut answers = Vec::new();
+    for (message, blob) in files {
+        let read = read_for(&mut a, message, blob).await;
+        open_or_refusal::<BlobChunk>(&a.call(&read).await).unwrap();
+        let get = BlobGet {
+            space,
+            blob,
+            index: 0,
+        };
+        let key = key.statement.clone();
+        let read =
+            rtk_broker::sequencer_key::FileRead::seal(key, member.device, message, get).unwrap();
+        let answer = b.call(&read).await;
+        let served = answer.open::<BlobChunk>().is_ok();
+        assert_eq!(served, fetched.contains(&message.seq.0));
+        if !served {
+            assert_eq!(refused(&answer), Outcome::NotFound);
+        }
+        answers.push(served);
+    }
+    assert_eq!(answers, [true, false]);
+    a.close().await;
+    b.close().await;
     broker.stop().await;
 }
 
