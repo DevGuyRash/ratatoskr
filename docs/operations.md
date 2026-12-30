@@ -191,6 +191,8 @@ In a native Rust runtime, keep driving `Endpoint::next_dispatch` alongside the w
 
 ### A person
 
+If you suspect someone copied a device key, stop the daemon. Before starting a restored copy, run `rtkd device suspect --state-dir STATE` on that copy. This discards its group state and permanently blocks that database from using the certificate, even offline. Repeat for each copy you recover. Revoke the device from a trusted device to protect against other copies. Use a fresh directory for device admission.
+
 A person's first device needs a computer of their own where no agent runs, and a passkey or security key.
 
 ```sh

@@ -94,7 +94,9 @@ pub(super) async fn run(
                 Outcome::Failed,
             ),
     ));
-    let primary = SqlitePrimaryStore::in_memory()?;
+    let directory = tempfile::tempdir().map_err(|_| Error::Worker)?;
+    let path = directory.path().join("links.db");
+    let primary = SqlitePrimaryStore::open(&path)?;
     let journal = SqliteJournalStore::in_memory()?;
     let lease = SequencerLease::new(Generation(1), BrokerId([3; 32]));
     primary
@@ -441,6 +443,10 @@ pub(super) async fn run(
                 "redemption committed first keeps its receipt",
                 redeemed && store.inspect(link).await?.state(now) == State::Live,
             ));
+            let backup = directory.path().join("before-revocation.db");
+            rusqlite::Connection::open(&path)
+                .and_then(|db| db.backup("main", &backup, None::<fn(rusqlite::backup::Progress)>))
+                .map_err(|_| Error::Worker)?;
             let stale = facts.clone();
             let losing = store
                 .serve(
@@ -455,6 +461,24 @@ pub(super) async fn run(
             race.push(check(
                 "revocation committed during lookup stops redemption",
                 losing.status() == 404,
+            ));
+            // Serving the live backup must first replay the later tombstone.
+            let earlier = SqlitePrimaryStore::open(&backup)?;
+            let restored = LinkStore {
+                primary: &earlier,
+                ..store
+            };
+            let response = restored
+                .serve(request(Method::Post), ready(Ok(facts.clone())), &broker)
+                .await?;
+            let gone = restored.inspect(link).await?;
+            results.entry("H-REST-1").or_default().push(check(
+                "link revocation stops redemption after rollback",
+                redeemed
+                    && response.status() == 404
+                    && gone.state(now) == State::Revoked
+                    && !gone.ciphertext_present()
+                    && gone.redemptions() == 1,
             ));
         }
         let expected = if once {

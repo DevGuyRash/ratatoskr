@@ -2,7 +2,7 @@
 //! and its application is repaired before the restarted broker serves; a broken authority chain
 //! starts the broker fail-closed with cursor reads only; an incomplete evidence journal marks
 //! the open E2/E3 requests `outcome-unknown: evidence-gap` and refuses new attempts; an
-//! unavailable journal refuses E2/E3 at runtime and refuses a start. Crashes are real process
+//! unavailable journal refuses E2/E3 at runtime and starts with cursor reads only. Crashes are real process
 //! aborts at named failpoints. Every scenario runs on SQLite and on PostgreSQL.
 
 mod common;
@@ -46,7 +46,7 @@ on_both! {
     a_settled_code_stays_in_force_without_the_device_that_settled => recovery_settled;
     a_recovery_is_contested_also_once_the_log_drops_its_device => recovery_dropped;
     an_entry_that_no_reader_can_read_is_not_journaled => unreadable;
-    an_unavailable_journal_refuses_e2_e3_and_refuses_a_start => journal_unavailable;
+    an_unavailable_journal_refuses_e2_e3_and_allows_cursor_reads => journal_unavailable;
     a_journal_behind_its_witnessed_head_starts_fail_closed => behind_witness;
     a_lost_key_transparency_log_comes_back_from_its_journal => kt_log_lost;
     a_forged_key_transparency_record_is_refused_and_admits_nobody => kt_record_forged;
@@ -3157,51 +3157,13 @@ async fn behind_witness(env: Env) {
     process.stop().await;
 }
 
-/// A broker whose journal store cannot be reached refuses to start; a running broker whose
+/// A broker whose journal store cannot be reached starts fail-closed; a running broker whose
 /// journal append fails refuses the E2/E3 attempt with `journal-unavailable` while ordinary
 /// messages continue (GATE-EVIDENCE-FAILCLOSED, AT-JNL-7).
 async fn journal_unavailable(env: Env) {
     let state = env.path("broker");
     let config = write_config(&env, &state, "");
     let text = std::fs::read_to_string(&config).unwrap();
-    let unreachable = match env.backend {
-        Backend::Sqlite => {
-            let missing = env.path("no-such-directory").join("authority.db");
-            let original = format!(
-                "path = \"{}\"",
-                env.path("authority.db")
-                    .to_string_lossy()
-                    .replace('\\', "/")
-            );
-            text.replace(
-                &original,
-                &format!(
-                    "path = \"{}\"",
-                    missing.to_string_lossy().replace('\\', "/")
-                ),
-            )
-        }
-        Backend::Postgres => {
-            let pg = env.pg.as_ref().unwrap();
-            let original = pg.conninfo(&pg.authority);
-            let closed = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let dead = original.replace(
-                &format!("port={}", pg.cluster.primary().port()),
-                &format!("port={closed}"),
-            );
-            text.replace(&original, &dead)
-        }
-    };
-    assert_ne!(unreachable, text);
-    let broken = state.join("unreachable.toml");
-    std::fs::write(&broken, unreachable).unwrap();
-    let (status, _) = Process::refused(&broken).await;
-    assert!(!status.success(), "no start without the journal store");
-
     let process = Process::spawn(&config, Some("journal.before_append=error"), false).await;
     assert_eq!(process.mode, "Serving");
     let alice_id = env.org.identity();
@@ -3228,7 +3190,7 @@ async fn journal_unavailable(env: Env) {
     let mut alice = Client::connect(process.addr, &env.ca, &alice_id).await;
     let bob_id = env.org.identity();
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
-    let (space, _) = space_with(&mut alice, &mut [&mut bob]).await;
+    let (space, added) = space_with(&mut alice, &mut [&mut bob]).await;
     let request = request_and_claim(&mut bob, space, EffectClass::E2).await;
     alice.close().await;
     bob.close().await;
@@ -3257,6 +3219,86 @@ async fn journal_unavailable(env: Env) {
     alice.close().await;
     bob.close().await;
     process.stop().await;
+
+    // Keep the other journal available. Loss of evidence marks uncertain
+    // requests durably, so exercise that case last.
+    for journal in ["authority", "evidence"] {
+        let unreachable = match env.backend {
+            Backend::Sqlite => {
+                let missing = env.path("no-such-directory").join(format!("{journal}.db"));
+                let original = format!(
+                    "path = \"{}\"",
+                    env.path(&format!("{journal}.db"))
+                        .to_string_lossy()
+                        .replace('\\', "/")
+                );
+                text.replace(
+                    &original,
+                    &format!(
+                        "path = \"{}\"",
+                        missing.to_string_lossy().replace('\\', "/")
+                    ),
+                )
+            }
+            Backend::Postgres => {
+                let pg = env.pg.as_ref().unwrap();
+                let original = pg.conninfo(if journal == "authority" {
+                    &pg.authority
+                } else {
+                    &pg.evidence
+                });
+                let closed = std::net::TcpListener::bind("127.0.0.1:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port();
+                let dead = original.replace(
+                    &format!("port={}", pg.cluster.primary().port()),
+                    &format!("port={closed}"),
+                );
+                text.replace(&original, &dead)
+            }
+        };
+        assert_ne!(unreachable, text);
+        let broken = state.join("unreachable.toml");
+        std::fs::write(&broken, unreachable).unwrap();
+
+        let process = Process::spawn(&broken, None, false).await;
+        assert_eq!(process.mode, "FailClosed");
+        let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
+        let read = bob
+            .call(&CursorRead {
+                space,
+                after: Seq(added),
+                max: 1,
+            })
+            .await;
+        assert_eq!(
+            Item::from_frame(&read).and_then(|item| item.body()),
+            Some(b"request".to_vec())
+        );
+        let reply = bob
+            .call(&attempt(
+                &bob_id,
+                space,
+                request,
+                Generation(1),
+                EffectClass::E2,
+            ))
+            .await;
+        assert_eq!(refused(&reply), Outcome::JournalUnavailable);
+        bob.close().await;
+        let marked =
+            process.lines.lock().unwrap().iter().any(|line| {
+                line.starts_with("evidence-gap") && line.contains(&request.to_string())
+            });
+        assert_eq!(
+            marked,
+            journal == "evidence",
+            "only missing evidence makes this request uncertain"
+        );
+        process.stop().await;
+    }
 }
 
 /// A server restored from a backup of its own disk knows nothing of a device removed since (§19).

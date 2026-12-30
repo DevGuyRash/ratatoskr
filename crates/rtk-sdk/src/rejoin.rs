@@ -197,6 +197,37 @@ pub(crate) fn resync_due(ctx: &crate::endpoint::Ctx<'_>) -> Result<bool> {
     Ok(rejoin_state(ctx.tx)?.resync_pending && !rejoining(ctx)?)
 }
 
+const SUSPECT: &[u8] = b"suspect-device-key";
+
+impl Endpoint {
+    /// Report a suspected device key offline (§4.6). Stop this installation first.
+    /// Retire this copy before it can present the certificate, even if both counters
+    /// were rolled back together. Revoke other copies separately from a trusted device.
+    pub fn suspect_device(store: rtk_store::EndpointStore, keystore: &dyn KeyStore) -> Result<()> {
+        let key = keystore
+            .signing_key(crate::keys::DEVICE_KEY)?
+            .ok_or(Outcome::NotFound)?;
+        let db = crate::store::Db::new(store, key.verifying_key().to_bytes())?;
+        db.txn(|tx| {
+            if !tx.exists(kind::SINGLETON, IDENTITY)? {
+                return Err(Outcome::NotAdmitted.into());
+            }
+            if !tx.exists(kind::SINGLETON, SUSPECT)? {
+                discard_restored_state(tx)?;
+                tx.put(kind::SINGLETON, SUSPECT, &true)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(crate) fn require_unsuspected(tx: &Tx<'_>) -> Result<()> {
+    if tx.exists(kind::SINGLETON, SUSPECT)? {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    Ok(())
+}
+
 /// The startup check (spec 02 §4.5).
 pub(crate) fn startup(
     tx: &Tx<'_>,
@@ -204,6 +235,7 @@ pub(crate) fn startup(
     trust: &TrustAnchors,
     now: Timestamp,
 ) -> Result<StartupState> {
+    require_unsuspected(tx)?;
     if tx.get::<bool>(kind::SINGLETON, crate::endpoint::DUPLICATE)? == Some(true) {
         return Err(Outcome::DeviceDuplicate.into());
     }

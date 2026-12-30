@@ -734,3 +734,55 @@ async fn a_restored_message_names_the_delegate_that_wrote_it() {
     }
     a.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_keeps_a_peer_after_a_full_page_of_comparisons() {
+    let pki = common::system_pki();
+    let broker = pki.sqlite_broker();
+    let alice = Member::enroll(&pki, 4301, PrincipalKind::Human).await;
+    let bob = Member::enroll(&pki, 4302, PrincipalKind::Human).await;
+    common::introduce(&alice, &bob).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    let b = BrokerClient::start(bob.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    b.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &alice, &a, &bob).await;
+    common::eventually(&alice.endpoint, || async {
+        alice.endpoint.space_info(space).await.unwrap().cursor
+            == bob.endpoint.space_info(space).await.unwrap().cursor
+    })
+    .await;
+    let peer = bob.endpoint.comparison(space).await.unwrap();
+    alice.endpoint.compare_peer(peer.clone()).await.unwrap();
+    // Fill the earlier page with a different signed view without enrolling thousands of peers.
+    let filler = rtk_codec::to_vec(&alice.endpoint.comparison(space).await.unwrap()).unwrap();
+    {
+        let mut db = rusqlite::Connection::open(&alice.db).unwrap();
+        let tx = db.transaction().unwrap();
+        for index in 0..4096_u64 {
+            tx.execute(
+                "INSERT INTO sdk_records(kind,key,value) VALUES ('peer-checkpoint',?1,?2)",
+                rusqlite::params![index.to_be_bytes().as_slice(), &filler],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let recovery = X25519Secret::generate(&mut SeededRng::from_u64(6302));
+    let plan = BackupPlan {
+        space,
+        history: vec![],
+        recovery: Some(recovery.public_key()),
+        expires: pki.now().saturating_add(DurationMs::from_days(2)),
+    };
+    let backup = alice.endpoint.create_backup(plan, None).await.unwrap();
+    let opened = alice
+        .endpoint
+        .open_backup(backup.envelope, recovery)
+        .await
+        .unwrap();
+    assert!(opened.metadata.verification.contains(&peer));
+    alice.endpoint.restore_backup(opened).await.unwrap();
+    a.close().await;
+    b.close().await;
+}

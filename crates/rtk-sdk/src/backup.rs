@@ -47,7 +47,7 @@ pub struct BackupMetadata {
     pub(crate) blocks: Vec<crate::blocks::Refusal>,
     pub consent_generation: u64,
     pub policy_generation: rtk_types::Generation,
-    /// The last checkpoint each peer device was compared at, in every space.
+    /// Every retained peer comparison in every space.
     pub verification: Vec<rtk_kt::ComparisonArtifacts>,
     pub at: Timestamp,
     /// The SDK has no secret-value or custody-key access. Custodian key backups use the
@@ -151,7 +151,9 @@ type Described = (
 /// What a backup may carry of one space's history: its plan travels in the request that journals
 /// the backup.
 pub const MAX_BACKUP_HISTORY: usize = 1024;
-/// What it may name over all spaces; its content is bounded to 16 MiB besides.
+const MAX_CIPHERTEXT: usize = 16 * 1024 * 1024;
+const MAX_PLAINTEXT: usize = MAX_CIPHERTEXT - rtk_crypto::AEAD_TAG_LEN;
+/// What a backup may name over all spaces, subject to the encrypted size limit.
 const MAX_BACKUP_MESSAGES: usize = 1 << 16;
 
 /// What [`Endpoint::restore_backup`] took from a backup.
@@ -222,7 +224,7 @@ fn plaintext(
     if envelope.expires() <= now {
         return Err(Outcome::TargetBurned.into());
     }
-    if envelope.ciphertext.len() > 16 * 1024 * 1024 {
+    if envelope.ciphertext.len() > MAX_CIPHERTEXT {
         return Err(Outcome::Malformed.into());
     }
     let key = AeadKey::from_bytes(Zeroizing::new(
@@ -938,9 +940,19 @@ fn build(
         return Err(Outcome::Overloaded.into());
     }
     let (consent, _) = crate::ops::consent_config(ctx.tx)?;
+    // Claims are bounded per device and space, not per contact. Bound the
+    // complete scan by the encoded bytes before allocating the records.
+    let bytes: i64 = ctx.tx.raw().query_row(
+        "SELECT coalesce(sum(length(value)),0) FROM sdk_records WHERE kind=?1",
+        [crate::verification::PEER],
+        |row| row.get(0),
+    )?;
+    if bytes > MAX_PLAINTEXT as i64 {
+        return Err(Outcome::Overloaded.into());
+    }
     let verification = ctx
         .tx
-        .scan_after::<rtk_kt::ComparisonArtifacts>("peer-checkpoint", &[], None, 4096)?
+        .scan::<rtk_kt::ComparisonArtifacts>(crate::verification::PEER, &[])?
         .into_iter()
         .map(|(_, v)| v)
         .collect();
@@ -963,10 +975,10 @@ fn build(
         contents: Vec::new(),
     };
     // The metadata, which says what follows it, is written before the history: leave it room.
-    let room = (16 * 1024 * 1024usize)
+    let room = MAX_PLAINTEXT
         .checked_sub(rtk_codec::to_vec(&metadata)?.len() + records.len() * 512)
         .ok_or(SdkError::Outcome(Outcome::Overloaded))?;
-    let mut entries = Zeroizing::new(Vec::with_capacity(16 * 1024 * 1024));
+    let mut entries = Zeroizing::new(Vec::with_capacity(MAX_PLAINTEXT));
     let (mut carried, mut too_big) = (BTreeSet::new(), BTreeSet::new());
     let mut timed = BTreeSet::new();
     for reference in &plan.history {
@@ -1074,10 +1086,10 @@ fn build(
             omitted: omitted.into_iter().collect(),
         });
     }
-    let mut output = Zeroizing::new(Vec::with_capacity(16 * 1024 * 1024));
+    let mut output = Zeroizing::new(Vec::with_capacity(MAX_PLAINTEXT));
     rtk_codec::write_bytes(&mut output, &rtk_codec::to_vec(&metadata)?);
     output.extend_from_slice(&entries);
-    if output.len() > 16 * 1024 * 1024 {
+    if output.len() > MAX_PLAINTEXT {
         return Err(Outcome::Overloaded.into());
     }
     let envelope = seal_backup(ctx.rng, plan, passphrase, prf, &output)?;

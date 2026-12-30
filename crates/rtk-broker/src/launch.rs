@@ -459,7 +459,7 @@ async fn launch_stores(
             let restored = copied.is_some();
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] = crate::object_store::serving_journals(
+                    let journals = crate::object_store::serving_journals(
                         config,
                         store,
                         primary.object_journal_index(),
@@ -468,7 +468,7 @@ async fn launch_stores(
                     )
                     .await?;
                     start(
-                        config, primary, authority, evidence, false, restored, enrollment, metadata,
+                        config, primary, journals, false, restored, enrollment, metadata,
                     )
                     .await
                 }
@@ -476,11 +476,10 @@ async fn launch_stores(
                     authority: JournalTarget::Sqlite { path: a },
                     evidence: JournalTarget::Sqlite { path: e },
                 } => {
-                    let [authority, evidence] =
-                        sqlite_journals(config, a, e, records, copied).await?;
+                    let journals = sqlite_journals(config, a, e, records, copied).await?;
                     let restored = copied.is_some();
                     start(
-                        config, primary, authority, evidence, false, restored, enrollment, metadata,
+                        config, primary, journals, false, restored, enrollment, metadata,
                     )
                     .await
                 }
@@ -499,7 +498,7 @@ async fn launch_stores(
             let primary = rtk_store_pg::PostgresPrimaryStore::from_pool(pool).await?;
             match targets {
                 JournalTargets::ObjectStore(store) => {
-                    let [authority, evidence] = crate::object_store::serving_journals(
+                    let journals = crate::object_store::serving_journals(
                         config,
                         store,
                         Arc::new(rtk_store_pg::PostgresObjectIndex(crate::pg::pool(
@@ -512,7 +511,7 @@ async fn launch_stores(
                     )
                     .await?;
                     start(
-                        config, primary, authority, evidence, true, restored, enrollment, metadata,
+                        config, primary, journals, true, restored, enrollment, metadata,
                     )
                     .await
                 }
@@ -520,9 +519,9 @@ async fn launch_stores(
                     authority: a @ JournalTarget::Postgres { .. },
                     evidence: e @ JournalTarget::Postgres { .. },
                 } => {
-                    let (authority, evidence) = pg_journals(config, [a, e], &primary).await?;
+                    let journals = pg_journals(config, [a, e], &primary).await?;
                     start(
-                        config, primary, authority, evidence, true, restored, enrollment, metadata,
+                        config, primary, journals, true, restored, enrollment, metadata,
                     )
                     .await
                 }
@@ -530,11 +529,10 @@ async fn launch_stores(
                     authority: JournalTarget::Sqlite { path: a },
                     evidence: JournalTarget::Sqlite { path: e },
                 } => {
-                    let [authority, evidence] =
-                        sqlite_journals(config, a, e, records, copied).await?;
+                    let journals = sqlite_journals(config, a, e, records, copied).await?;
                     let restored = copied.is_some();
                     start(
-                        config, primary, authority, evidence, true, restored, enrollment, metadata,
+                        config, primary, journals, true, restored, enrollment, metadata,
                     )
                     .await
                 }
@@ -573,10 +571,15 @@ async fn sqlite_primary(
     copied: &mut Option<place::Copied>,
 ) -> BrokerResult<SqliteShardRouter> {
     let open = |path: &std::path::Path, name: String| {
-        open_sqlite(config, config.state_path(path), move |path| match records {
-            Some(dir) => SqlitePrimaryStore::open_observed(path, &dir.join(name)),
-            None => SqlitePrimaryStore::open(path).map(|db| (db, false)),
-        })
+        open_sqlite(
+            config,
+            config.state_path(path),
+            false,
+            move |path| match records {
+                Some(dir) => SqlitePrimaryStore::open_observed(path, &dir.join(name)),
+                None => SqlitePrimaryStore::open(path).map(|db| (db, false)),
+            },
+        )
     };
     let (shared, older) = open(path, "primary".into()).await?;
     notice_rollback(config, copied, older)?;
@@ -608,18 +611,34 @@ pub(crate) async fn sqlite_journals(
     evidence: &std::path::Path,
     records: Option<&std::path::Path>,
     copied: &mut Option<place::Copied>,
-) -> BrokerResult<[SqliteJournalStore; 2]> {
+) -> BrokerResult<[BrokerResult<SqliteJournalStore>; 2]> {
     let open = |path: &std::path::Path, name: &'static str| {
-        open_sqlite(config, config.state_path(path), move |path| match records {
-            Some(dir) => SqliteJournalStore::open_observed(path, &dir.join(name)),
-            None => SqliteJournalStore::open(path).map(|db| (db, false)),
-        })
+        open_sqlite(
+            config,
+            config.state_path(path),
+            true,
+            move |path| match records {
+                Some(dir) => SqliteJournalStore::open_observed(path, &dir.join(name)),
+                None => SqliteJournalStore::open(path).map(|db| (db, false)),
+            },
+        )
     };
-    let (authority, older) = open(authority, "authority").await?;
-    notice_rollback(config, copied, older)?;
-    let (evidence, older) = open(evidence, "evidence").await?;
-    notice_rollback(config, copied, older)?;
-    Ok([authority, evidence])
+    let mut observe = |result| -> BrokerResult<BrokerResult<SqliteJournalStore>> {
+        match result {
+            Ok((store, older)) => {
+                notice_rollback(config, copied, older)?;
+                Ok(Ok(store))
+            }
+            Err(BrokerError::Failed(_) | BrokerError::Refused(rtk_types::Outcome::Failed)) => Ok(
+                Err(BrokerError::refused(rtk_types::Outcome::JournalUnavailable)),
+            ),
+            Err(error) => Err(error),
+        }
+    };
+    Ok([
+        observe(open(authority, "authority").await)?,
+        observe(open(evidence, "evidence").await)?,
+    ])
 }
 
 /// Serialize first-open WAL setup across broker processes sharing SQLite. SQLite's WAL-mode
@@ -628,6 +647,7 @@ pub(crate) async fn sqlite_journals(
 async fn open_sqlite<T>(
     config: &BrokerConfig,
     path: std::path::PathBuf,
+    journal: bool,
     open: impl FnOnce(&std::path::Path) -> rtk_store::StoreResult<T>,
 ) -> BrokerResult<T> {
     let mut options = std::fs::OpenOptions::new();
@@ -648,6 +668,9 @@ async fn open_sqlite<T>(
     #[cfg(target_os = "linux")]
     let lock_path = &path;
     let lock = options.open(lock_path).map_err(|e| {
+        if journal && !config.state.embedded {
+            return BrokerError::refused(rtk_types::Outcome::JournalUnavailable);
+        }
         BrokerError::Config(format!(
             "cannot open SQLite database {}: {e}",
             path.display()
@@ -684,32 +707,27 @@ pub(crate) async fn pg_journals(
     config: &BrokerConfig,
     targets: [&JournalTarget; 2],
     primary: &rtk_store_pg::PostgresPrimaryStore,
-) -> BrokerResult<(
-    rtk_store_pg::PostgresJournalStore,
-    rtk_store_pg::PostgresJournalStore,
-)> {
-    let mut stores = Vec::new();
-    for target in targets {
+) -> BrokerResult<[BrokerResult<rtk_store_pg::PostgresJournalStore>; 2]> {
+    let pool = |target: &JournalTarget| {
         let JournalTarget::Postgres { conninfo, ca } = target else {
             return Err(BrokerError::Config(
                 "both journals must use the same backend".into(),
             ));
         };
-        let pool = crate::pg::pool(conninfo, &config.state_path(ca), 8)?;
-        stores.push(rtk_store_pg::PostgresJournalStore::from_pool(pool, primary).await?);
-    }
-    let evidence = stores.pop().ok_or(BrokerError::Failed("journal"))?;
-    let authority = stores.pop().ok_or(BrokerError::Failed("journal"))?;
-    Ok((authority, evidence))
+        crate::pg::pool(conninfo, &config.state_path(ca), 8)
+    };
+    let open = async |pool| {
+        rtk_store_pg::PostgresJournalStore::from_pool(pool, primary)
+            .await
+            .map_err(BrokerError::from)
+    };
+    Ok([open(pool(targets[0])?).await, open(pool(targets[1])?).await])
 }
 
-// The two optional services each come from a different assembler (enrollment, the header policy).
-#[allow(clippy::too_many_arguments)]
 async fn start<P, J>(
     config: &BrokerConfig,
     primary: P,
-    authority: J,
-    evidence: J,
+    journals: [BrokerResult<J>; 2],
     postgres: bool,
     restored: bool,
     enrollment: Option<Arc<dyn crate::DeviceCodeService>>,
@@ -719,6 +737,8 @@ where
     P: PrimaryStore + JournalApplier + Clone + 'static,
     J: JournalStore + Clone + 'static,
 {
+    let [authority, evidence] = journals.map(crate::launch_store::Opened::journal);
+    let (authority, evidence) = (authority?, evidence?);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let keys = BrokerKeys::load_or_create(&config.state.dir, KT_KEY_NAME)?;
     let holder = keys.broker_id();

@@ -598,6 +598,21 @@ impl EnrollAs {
 }
 
 impl EndpointRuntime {
+    /// Retire a stopped endpoint locally before reconnecting (§4.6).
+    pub fn suspect_device(state_dir: &Path) -> Result<()> {
+        let path = state_dir.join("endpoint.db");
+        if !path.try_exists()? || !state_dir.join("endpoint/keys.rce").try_exists()? {
+            return Err(Error::refused(Outcome::NotFound, RECORDS));
+        }
+        Self::check_layout(state_dir)?;
+        let keys = open_keystore(state_dir)?;
+        Endpoint::suspect_device(
+            EndpointStore::open(path).map_err(opening(RECORDS))?,
+            keys.as_ref(),
+        )
+        .map_err(domain)
+    }
+
     /// Refuse an incompatible installation before any of its services start.
     pub fn check_layout(state_dir: &Path) -> Result<()> {
         let path = state_dir.join("endpoint.db");

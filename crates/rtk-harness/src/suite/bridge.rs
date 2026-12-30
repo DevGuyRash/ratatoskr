@@ -207,6 +207,7 @@ pub(super) async fn run(
         check("notify emits only local alias, event, count and locator",json==serde_json::json!({"event":"new-message","space_alias":"Local inbox","count":"1","locator":locator.as_str()})),
     ]);
     let notified = direct_notice(
+        results.entry("H-REST-1").or_default(),
         source,
         locator.clone(),
         config.clone(),
@@ -467,10 +468,25 @@ pub(super) async fn run(
         refused(first, Outcome::NotFound)
             && refused(accept("post3").await?, Outcome::TargetMismatch),
     ));
+    let restore = results.entry("H-REST-1").or_default();
+    let removal = super::recovery::removal(
+        restore,
+        now,
+        config.space,
+        id,
+        rtk_proto::RegistrationKind::Bridge,
+    )
+    .await?;
+    mirror.apply_authority(&removal).await?;
+    restore.push(check(
+        "bridge detachment stops admission after rollback",
+        before && !mirror.is_live(now).await,
+    ));
     Ok(())
 }
 
 async fn direct_notice(
+    restore: &mut Checks,
     source: super::retention::NoticeSource,
     locator: Locator,
     config: Config,
@@ -589,6 +605,20 @@ async fn direct_notice(
     let allowed = delivery.bound_request(&reg, "team")?;
     let sent = Request::decode(&allowed.body).map_err(|_| Error::Malformed)?;
     let declared = declarations.bridge_declaration()?;
+    let live = reg.is_live(now).await;
+    let removal = super::recovery::removal(
+        restore,
+        now,
+        group.space,
+        direct_config.id,
+        rtk_proto::RegistrationKind::Notify,
+    )
+    .await?;
+    reg.apply_authority(&removal).await?;
+    restore.push(check(
+        "notify removal stops admission after rollback",
+        live && !reg.is_live(now).await,
+    ));
     Ok(locked
         && refused(denied, Outcome::PolicyDenied)
         && declared.space == source.target.source.space

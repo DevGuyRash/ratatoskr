@@ -1326,3 +1326,51 @@ async fn periodic_summary_counts_only_work_still_open_and_repeats_it_until_close
     assert_eq!(s.notices()[4]["event"], "digest");
     assert!(!pass().await.unwrap().delivered);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removal_after_backup_stops_a_sender_with_a_live_local_copy() {
+    use rtk_broker::wire::{NotifyRemove, NotifyRemoved};
+    use rtk_types::{HasOutcome, Outcome};
+
+    let _serial = SERIAL.lock().await;
+    let mut s = Scenario::new(immediate(), true).await;
+    s.peer_says("before backup").await;
+    assert!(
+        s.sender(clock())
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    s.peer_says("still pending at backup").await;
+    let backup = s.world.dir.path().join("backup.db");
+    rusqlite::Connection::open(s.world.dir.path().join("primary.db"))
+        .unwrap()
+        .execute("VACUUM INTO ?1", [backup.to_str().unwrap()])
+        .unwrap();
+
+    // The broker acknowledges removal but this sender has not learned of it.
+    let _: NotifyRemoved =
+        s.b.request(
+            &NotifyRemove {
+                space: s.space,
+                registration: s.journal_id,
+            },
+            sdk::WAIT,
+        )
+        .await
+        .unwrap();
+    sdk::stopped(&s.a).await;
+    sdk::stopped(&s.b).await;
+    s.world.restart_on(&backup).await;
+    s.b = s.world.client(&s.bob).await;
+    assert!(s.registration.is_live(s.world.pki.now()).await);
+    let error = s
+        .sender(clock())
+        .pass(&s.registration, &s.aliases)
+        .await
+        .unwrap_err();
+    assert_eq!(error.outcome(), Outcome::PolicyDenied);
+    assert!(!s.registration.is_live(s.world.pki.now()).await);
+    assert_eq!(s.fake.count(), 1);
+}

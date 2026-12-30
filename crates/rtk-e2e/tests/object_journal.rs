@@ -320,6 +320,22 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let mut laptop = Client::connect(process.addr, &env.ca, &laptop_id).await;
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
     let (space, _) = space_with(&mut laptop, &mut [&mut bob]).await;
+    use rtk_broker::wire::{NotifyDeclare, NotifyGet, NotifyRemove, NotifyRemoved, NotifyStatus};
+    let registration = rtk_types::RegistrationId::from_bytes(random16());
+    let declare = NotifyDeclare {
+        space,
+        registration,
+    };
+    let status = NotifyGet {
+        space,
+        registration,
+    };
+    open_or_refusal::<AuthorityAck>(&bob.call(&declare).await).unwrap();
+    assert!(
+        !open_or_refusal::<NotifyStatus>(&bob.call(&status).await)
+            .unwrap()
+            .removed
+    );
     let request = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let earlier = request_and_claim(&mut bob, space, EffectClass::E3).await;
     let tablet: AuthorityAck = open_or_refusal(&laptop.call(&revoke(&tablet_id)).await).unwrap();
@@ -373,6 +389,14 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     let mut bob = Client::connect(process.addr, &env.ca, &bob_id).await;
     let phone = Client::connect(process.addr, &env.ca, &phone_id).await;
     phone.close().await;
+    open_or_refusal::<NotifyRemoved>(
+        &bob.call(&NotifyRemove {
+            space,
+            registration,
+        })
+        .await,
+    )
+    .unwrap();
     let revocation = revoke(&phone_id);
     let first: AuthorityAck = open_or_refusal(&laptop.call(&revocation).await).unwrap();
     let attempted = attempt(&bob_id, space, request, Generation(1), EffectClass::E3);
@@ -517,6 +541,12 @@ async fn a_sqlite_broker_restored_from_an_older_backup_keeps_what_its_object_sto
     );
     let mut laptop = Client::connect(restored.addr, &env.ca, &laptop_id).await;
     let mut bob = Client::connect(restored.addr, &env.ca, &bob_id).await;
+    assert!(
+        open_or_refusal::<NotifyStatus>(&bob.call(&status).await)
+            .unwrap()
+            .removed
+    );
+    assert_eq!(refused(&bob.call(&declare).await), Outcome::PolicyDenied);
     let again: AuthorityAck = open_or_refusal(&laptop.call(&revocation).await).unwrap();
     assert!(again.deduplicated);
     assert_eq!(again.position, first.position);
