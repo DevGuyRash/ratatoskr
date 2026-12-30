@@ -4644,7 +4644,9 @@ where
             .collect();
         let mut principals: Vec<PrincipalId> = others
             .into_iter()
-            .filter(|principal| holds(&self.rights_of(*principal), rights::INVITE))
+            .filter(|principal| {
+                self.policy.locked() || holds(&self.rights_of(*principal), rights::INVITE)
+            })
             .collect();
         principals.sort_by_key(|principal| *principal == caller.principal);
         Ok(crate::wire::Readmitters { principals })
@@ -4899,6 +4901,8 @@ where
             if !asked
                 || !added.insert(statement.device)
                 || !self.policy.lock_permits(statement.principal)
+                || (self.policy.lock.requires_principal_held()
+                    && statement.key_custody != rtk_types::KeyCustody::PrincipalHeld)
             {
                 return Err(BrokerError::refused(Outcome::PolicyDenied));
             }
@@ -4932,9 +4936,11 @@ where
         if !commit.adds.is_empty() {
             // A holder of `admit` alone admits whom it approved: a requester whose offer waits
             // for its Welcome (§12.2, §13.9). Anybody else takes `invite`.
-            if readmission
-                || !(holds(&role_rights, rights::ADMIT)
-                    && self.approved(&mut txn, &caller, &commit.adds).await?)
+            // The caller is a member and every added device passed the lock above.
+            if !self.policy.locked()
+                && (readmission
+                    || !(holds(&role_rights, rights::ADMIT)
+                        && self.approved(&mut txn, &caller, &commit.adds).await?))
             {
                 authorize(
                     registry,
@@ -6868,8 +6874,12 @@ where
                 JoinPhase::AwaitApproval => {
                     let held = self.rights_of(caller.principal);
                     if self.member(&caller).is_err()
-                        || !holds(&held, rights::INVITE)
-                            && (value.readmission || !holds(&held, rights::ADMIT))
+                        || if self.policy.locked() {
+                            !value.readmission || !self.policy.lock_permits(value.requester)
+                        } else {
+                            !holds(&held, rights::INVITE)
+                                && (value.readmission || !holds(&held, rights::ADMIT))
+                        }
                         || recipient != value.requester
                         || value
                             .approver
@@ -7070,7 +7080,11 @@ where
             (Some(invitation), None, None) => {
                 let rights = self.rights_of(caller.principal);
                 if self.member(&caller).is_err()
-                    || !holds(&rights, rights::ADMIT) && !holds(&rights, rights::INVITE)
+                    || if self.policy.locked() {
+                        !recipient.is_some_and(|id| self.policy.lock_permits(id))
+                    } else {
+                        !holds(&rights, rights::ADMIT) && !holds(&rights, rights::INVITE)
+                    }
                 {
                     return Err(BrokerError::refused(Outcome::PolicyDenied));
                 }

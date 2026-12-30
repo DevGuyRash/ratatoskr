@@ -837,6 +837,7 @@ impl EndpointRuntime {
             let credential = Signed::sign(
                 PrincipalCredential {
                     enrollment_passkey: None,
+                    reissued: false,
                     home_nonce: Some(nonce),
                     principal_id: principal,
                     kind: who.kind(),

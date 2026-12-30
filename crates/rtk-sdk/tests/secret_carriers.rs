@@ -395,6 +395,14 @@ async fn a_new_custodian_key_reaches_a_giver_who_carried_the_gift_themselves() {
         read.is_ok_and(|read| read.payload().envelopes == [envelope.clone()])
     })
     .await;
+    let delivered = async |device| {
+        p.creator
+            .endpoint
+            .confirmed_deliveries(p.user.principal, Some(device))
+            .await
+            .unwrap()
+    };
+    assert!(!delivered(p.user.device).await.contains(&gift.handle));
     // The receipt takes the same way, so the giver can let go of its own copy.
     p.user
         .endpoint
@@ -406,6 +414,22 @@ async fn a_new_custodian_key_reaches_a_giver_who_carried_the_gift_themselves() {
         asked.iter().any(|request| request.receipt.is_some())
     })
     .await;
+    let receipt = p
+        .creator
+        .endpoint
+        .secret_delivery_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|request| request.receipt.is_some())
+        .unwrap();
+    p.creator
+        .endpoint
+        .forget_secret_delivery(receipt.id)
+        .await
+        .unwrap();
+    assert!(delivered(p.user.device).await.contains(&gift.handle));
+    assert!(!delivered(p.creator.device).await.contains(&gift.handle));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

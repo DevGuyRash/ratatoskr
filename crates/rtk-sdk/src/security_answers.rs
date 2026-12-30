@@ -23,7 +23,55 @@ pub enum HeldVisibility {
 
 pub use rtk_labels::guarantees::Observations as CheckedConditions;
 
+// Keep only this principal's devices, never the group keys or the other
+// members. A Welcome after an absence supplies no evidence for the gap.
+const READABLE: &str = "readable-epoch";
+
+pub(crate) fn note_readers(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    epoch: u64,
+    members: &[rtk_proto::DeviceCertificate],
+) -> Result<()> {
+    let me = ctx.principal()?;
+    let devices: Vec<_> = members
+        .iter()
+        .filter(|m| m.principal == me)
+        .map(|m| m.device)
+        .collect();
+    ctx.tx.put(
+        READABLE,
+        &crate::store::seq_key(space, Seq(epoch)),
+        &(epoch, devices),
+    )
+}
+
 impl Endpoint {
+    /// MLS epochs this endpoint saw a device of its principal hold (§4.7).
+    /// With no device selected, include every device, including those since removed.
+    pub async fn readable_epochs(
+        &self,
+        space: SpaceId,
+        device: Option<DeviceId>,
+    ) -> Result<Vec<u64>> {
+        self.run(move |ctx| {
+            space::load(ctx.tx, space)?;
+            let held = ctx
+                .tx
+                .scan::<(u64, Vec<DeviceId>)>(READABLE, space.as_bytes())?;
+            Ok(held
+                .into_iter()
+                .filter_map(|(_, (epoch, devices))| {
+                    devices
+                        .iter()
+                        .any(|d| device.is_none_or(|id| id == *d))
+                        .then_some(epoch)
+                })
+                .collect())
+        })
+        .await
+    }
+
     /// How `device` came to act for its principal, from the principal's authenticated device-set
     /// chain and the recovery events of its journal (§4.6). Visible to its own principal and to
     /// members of a space with it.
@@ -53,9 +101,11 @@ impl Endpoint {
                     && announced.device == Some(device)
             });
             let event = match certificate.admitted_by {
-                _ if reissued => MembershipEvent::IdentityReissued {
-                    org: facts.credential.statement.org,
-                },
+                _ if reissued || (first && facts.credential.statement.reissued) => {
+                    MembershipEvent::IdentityReissued {
+                        org: facts.credential.statement.org,
+                    }
+                }
                 Admitter::RecoverySigner(_) => MembershipEvent::RecoveredWithRecoveryKey,
                 Admitter::Device(approver) if !first => MembershipEvent::NewDevice {
                     approved_by: approver,

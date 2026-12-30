@@ -576,6 +576,7 @@ fn fresh_device_enrolls_through_handles_and_reopens_its_real_sqlite_store() {
         credential: Signed::sign(
             PrincipalCredential {
                 enrollment_passkey: None,
+                reissued: false,
                 home_nonce: None,
                 principal_id: principal,
                 kind: PrincipalKind::Human,

@@ -36,6 +36,10 @@ For a local installation without a running daemon, pass the same `--state-dir` t
 
 `rtk security QUESTION [ID]` answers one question of PRD §20 from the daemon's real state. The questions are `device-origin DEVICE`, `growth`, `readers`, `two-person`, `visibility`, `verification` and `guarantee` with a space ID (`visibility` without one is about yourself), `disclosures` and `burn` with a message reference as JSON, `link LINK`, `secret HANDLE`, `revocation ID`, and `consent`, `consent-loosening`, `controller`, `keys`, `recovery-loss` and `outcome-unknown` alone. `guarantee` takes `--guarantee NAME` for one entry of the catalog. In the answer, `text` is what a person reads and `not_established` names what could not be read. An empty `not_established` is the only sign that nothing is missing.
 
+Use `rtk explain revocation ID` for the journal position, immediate stops, token deadlines and exposure. After removing a device, read `detail.revocation` from `rtk explain device DEVICE` on a surviving device. After revoking a secret, find the committed ID in `detail.revocation` of `rtk explain secret HANDLE` on the creator's device while connected. If advised to rotate, replace the credential at its issuer. Revocation cannot retract an earlier disclosure.
+
+For a device, `readable_epochs` shows where it could read, including past membership this endpoint witnessed. A named recipient alone does not prove custody. Observed grant deadlines appear separately from the upper bound for disconnected executors. A partial answer (`target-unavailable`) keeps the evidence and names gaps in `unknown`. An empty list with a gap does not establish that nothing escaped.
+
 `rtk reconcile` without arguments lists every effect whose outcome is unknown, with its request, attempt, executor and whether this device started the call. It includes a call that this device was answered and that the shared record does not have: `held_answer` then says how it ended, and only this device knows. Another device's answer is not in your list, so run `rtk reconcile` on the named executor before you decide `confirmed-not-done`, which allows the call to be made again. Settle one with `rtk reconcile --args '{"request":"request:…","attempt":"attempt:…","resolution":"confirmed-done","note":"…"}'`. Where the evidence is incomplete, or the attempt was already decided about, the answer is `ceremony-required` with a proposal: a person confirms it on another device of theirs with `rtkd device confirm`. The note is kept in the space, sealed. `rtk device` without a subcommand says what is gone if every device and the recovery code are lost. `rtk consent ls` lists every standing allowance and flags those older than 30 days and those that grow with membership.
 
 `rtk andon ls --args '{"space":"…"}'` lists the andons in force in a space, and every preflight for that space names them. `rtk consent publish --args '{"space":"…"}'` publishes your consent rules about reaching you in that space (contact, dispatch, wake, mention and reply notification) so that other members' preflights can answer. Until then they say `unknown`. Publish again after changing a rule.
@@ -243,6 +247,8 @@ Keep the daemon running. Save the returned space and request IDs, then run `rtk 
 
 ### Admission by rule
 
+After total loss, a replacement identity carries the signed mark `reissued — no continuity`. Even an open rule leaves its request pending. A member holding `invite` can invite the new principal explicitly. Approving a request also requires `invite` in addition to the usual rights. A guest link asks its creator to compare codes and confirm, even if the link normally admits automatically.
+
 A space can name one member that holds `admit` as its admission agent. Its daemon admits the principals of the orgs you list, or anyone when you list none. The rule decides the space's label, so the first call only says what the label would be; repeat it with that `label` to choose the rule. Whoever comes in under an open rule keeps its mark after the rule is gone. A member you remove can come straight back while the rule covers it: end the rule first, or take its org out of it. `rtk space remove` says so when it applies. A `rule` of `null` ends it.
 
 ```sh
@@ -256,6 +262,14 @@ rtk space auto-admit --args "{\"space\":\"$space\",\"if_generation\":$generation
 `rtk reputation inspect --args '{"limit":20}'` shows the signals your endpoint derived about others, and those others derived about you. Each cites a message: one that was bounced or quarantined, a defect report, or a message in a verified report. A signal loses half its weight every thirty days, and says when its evidence is gone. Answer one about yourself with `rtk reputation respond`, giving its `evidence` and your `response`. There is no score.
 
 ## Confirming a decision
+
+To acknowledge a re-issue, use the affected principal and the objection ID from the journaled event. For the original identity these are the principal named in the re-issue request and the `proposal` returned with its ticket. Run this on an endpoint that has received the event.
+
+```sh
+rtk enroll --args '{"new_device":false,"display_name":"","link":{"step":"acknowledge-reissue","principal":"PRINCIPAL","event":"OBJECTION_ID"}}'
+```
+
+Confirm the **new** proposal on a separate device as described below. Repeat the command to see when this endpoint recorded your acknowledgment. This records that you saw the decision. It leaves the objection window open for its full duration, grants no rights and admits nobody.
 
 A command that reaches a decision only a person may make answers `ceremony-required` with a proposal ID (PRD §20.1). `rtk proposal get --args '{"proposal":"ID"}'` prints the decision in the words that are signed. The person confirms it on a separate device of theirs, which renders it again, and `rtk confirm` takes the signed confirmation. When another member adds somebody to a space with `expansion: hold`, such as every `team` space, a person's sends answer this way until they confirm exactly who was added. If the space grows again first, `rtk confirm` answers with the proposal for its present membership.
 
@@ -359,6 +373,8 @@ A redeemer is shown a code and waits for you. `rtk link get LINK` shows who wait
 `rtk invite SPACE --link --enroll agent` makes a link for a machine that has no identity yet, on the installation that keeps your organization's keys. The machine is connected to your server and runs `rtk --start-daemon enroll --link '<the link>'`, once to show its code and again after you said yes. With `--enroll person` it is for a person's first device, which runs `rtkd device enroll` with the link in its invitation file. Either becomes somebody of your organization and is in no space. The space you name only decides who may make and end the link.
 
 ## Introductions, archives and backups
+
+Direct, bridged-pair and note-to-self spaces have fixed parties. Their members can add or readmit eligible devices of those parties without holding `invite` or `admit`. To include a new principal, including a replacement after total loss, start a new space.
 
 `rtk dm` to a principal you share no space with introduces you to it: it answers `ceremony-required`, and the daemon seals the invitation to the peer's devices. Add `--note` to say who you are. The peer sees it in `rtk airlock list` and accepts or declines it through `rtk confirm`, or drops it with `rtk airlock decline`. An unanswered introduction burns after 14 days. `rtk airlock list` also shows what became of the ones you sent.
 

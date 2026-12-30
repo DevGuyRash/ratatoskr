@@ -845,6 +845,8 @@ fn receive(ctx: &mut Ctx<'_>, declaration: Declaration, task: TicketTask) -> Res
     }
     let confidential = ConfidentialityLabel::HostConfidential;
     if !declaration.approve_on_redeem
+        && crate::facts::load(ctx.tx, redemption.principal)?
+            .is_some_and(|facts| !facts.credential.statement.reissued)
         && record.policy.label != confidential
         && space::info(ctx, target)?.label != confidential
     {

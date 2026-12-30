@@ -15,6 +15,8 @@ pub(crate) const CONTROL: &str = "rtk.secret.delivery/1";
 /// Where the answer to a request goes: a space, and somebody in it.
 const VIA: &str = "secret-delivery-via";
 const SENT: &str = "secret-delivery-sent";
+// §4.7. No seal, key or policy survives here, only which device confirmed custody.
+const DELIVERED: &str = "secret-delivered";
 const REQUESTS: &str = "secret-delivery-requests";
 const WAITING: &str = "secret-delivery-waiting";
 const RETRY: DurationMs = DurationMs::from_mins(2);
@@ -556,8 +558,43 @@ impl Endpoint {
         })
         .await
     }
+    /// Handles whose recipient confirmed custody, even after delivery repair
+    /// finished. Never count a request for a new seal as a receipt.
+    pub async fn confirmed_deliveries(
+        &self,
+        principal: PrincipalId,
+        device: Option<DeviceId>,
+    ) -> Result<BTreeSet<SecretHandleId>> {
+        self.run(move |ctx| {
+            let mut prefix = principal.as_bytes().to_vec();
+            if let Some(device) = device {
+                prefix.extend_from_slice(device.as_bytes());
+            }
+            Ok(ctx
+                .tx
+                .scan::<SecretHandleId>(DELIVERED, &prefix)?
+                .into_iter()
+                .map(|(_, handle)| handle)
+                .collect())
+        })
+        .await
+    }
+
+    /// After the custodian accepted the receipt, retire this delivery.
     pub async fn forget_secret_delivery(&self, id: [u8; 32]) -> Result<()> {
         self.run(move |ctx| {
+            if let Some(request) = ctx.tx.get::<SecretDeliveryRequest>(REQUESTS, &id)?
+                && request.receipt.is_some()
+            {
+                let handle = request.gift.handle;
+                let key = [
+                    request.recipient.as_bytes().as_slice(),
+                    request.device.as_bytes(),
+                    handle.as_bytes(),
+                ]
+                .concat();
+                ctx.tx.put(DELIVERED, &key, &handle)?;
+            }
             ctx.tx.delete(VIA, &id)?;
             ctx.tx.delete(SENT, &id)?;
             ctx.tx.delete(REQUESTS, &id)

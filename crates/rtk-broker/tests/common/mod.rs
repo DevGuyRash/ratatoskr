@@ -262,6 +262,7 @@ impl Org {
         Signed::sign(
             PrincipalCredential {
                 enrollment_passkey: None,
+                reissued: false,
                 home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
                 principal_id: principal,
                 kind,
@@ -286,6 +287,7 @@ impl Org {
         Signed::sign(
             PrincipalCredential {
                 enrollment_passkey: None,
+                reissued: false,
                 home_nonce: self.openings.lock().unwrap().get(&principal).copied(),
                 principal_id: principal,
                 kind: PrincipalKind::Agent,

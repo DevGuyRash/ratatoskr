@@ -801,6 +801,13 @@ pub enum EnrollLink {
         /// The kind of principal the new one is.
         kind: TicketPrincipal,
     },
+    /// Acknowledge a verified re-issue locally (§20.1). The event is its objection ID.
+    AcknowledgeReissue {
+        #[schemars(with = "Via<PrincipalId>")]
+        principal: PrincipalId,
+        #[schemars(with = "Via<ProposalId>")]
+        event: ProposalId,
+    },
 }
 
 /// The kind of principal an enrollment ticket creates (§4.2).

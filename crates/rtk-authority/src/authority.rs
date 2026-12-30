@@ -1248,6 +1248,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         let credential = self
             .sign(PrincipalCredential {
                 enrollment_passkey,
+                reissued: false,
                 home_nonce: plan.home_nonce,
                 principal_id: plan.principal,
                 kind: plan.kind,

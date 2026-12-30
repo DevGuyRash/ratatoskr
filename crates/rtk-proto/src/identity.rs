@@ -331,6 +331,9 @@ impl PasskeyKind {
 /// A principal credential (§4.1), issued by the identity authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrincipalCredential {
+    /// Re-identified after total loss (§4.6). Signed for every device, without naming the old identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reissued: bool,
     /// Random public opening of the principal's binding to its home (§4.1, §18.1).
     /// Older credentials without it can be used within their own org only.
     #[serde(default, skip_serializing_if = "Option::is_none")]

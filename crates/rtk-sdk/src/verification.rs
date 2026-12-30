@@ -171,6 +171,7 @@ pub(crate) fn epoch_started(
     epoch: u64,
     members: &[DeviceCertificate],
 ) -> Result<()> {
+    crate::security_answers::note_readers(ctx, space, epoch, members)?;
     let authenticator = crate::chain::authenticator(ctx, space)?;
     ctx.tx
         .put(AUTHENTICATORS, &seq_key(space, Seq(epoch)), &authenticator)?;

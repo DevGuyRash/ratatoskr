@@ -7441,6 +7441,28 @@
               "kind"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Acknowledge a verified re-issue locally (§20.1). The event is its objection ID.",
+            "properties": {
+              "event": {
+                "$ref": "#/components/schemas/ProposalId"
+              },
+              "principal": {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              "step": {
+                "const": "acknowledge-reissue",
+                "type": "string"
+              }
+            },
+            "required": [
+              "step",
+              "principal",
+              "event"
+            ],
+            "type": "object"
           }
         ]
       },

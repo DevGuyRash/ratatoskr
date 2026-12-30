@@ -49,6 +49,21 @@ where
     assert!(info.members.contains(&bob.principal));
     assert!(info.devices.contains(&bob.device));
     assert!(!info.devices.contains(&other.device));
+    common::eventually(&bob.endpoint, || async {
+        bob.endpoint.space_info(shared).await.unwrap().epoch == info.epoch
+    })
+    .await;
+    assert_eq!(
+        bob.endpoint
+            .readable_epochs(shared, Some(other.device))
+            .await
+            .unwrap(),
+        vec![info.epoch - 1]
+    );
+    assert_eq!(
+        alice.endpoint.readable_epochs(shared, None).await.unwrap(),
+        (0..=info.epoch).collect::<Vec<_>>()
+    );
     let DirectSpace::Proposed { invitation, .. } = bob
         .endpoint
         .open_direct(
@@ -387,6 +402,24 @@ async fn a_direct_space_admits_only_its_two_principals_and_a_solo_space_only_its
     let solo_info = alice.endpoint.space_info(solo).await.unwrap();
     assert_eq!(solo_info.kind, SpaceKind::Solo);
     assert_eq!(solo_info.members, BTreeSet::from([alice.principal]));
+    for (locked, principal) in [
+        (space, alice.principal),
+        (space, bob.principal),
+        (solo, alice.principal),
+    ] {
+        let view = alice
+            .endpoint
+            .authority_view(locked, principal)
+            .await
+            .unwrap();
+        for name in ["invite", "admit", "list", "bridge:attach"] {
+            let right = rtk_policy::Right::new(name).unwrap();
+            assert!(
+                !view.rights.iter().any(|held| held.covers(&right)),
+                "{name} in a locked space"
+            );
+        }
+    }
     // A direct space needs a different peer; a group template cannot make a locked space.
     assert!(
         alice

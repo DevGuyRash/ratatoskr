@@ -33,8 +33,8 @@ impl AutoAdmitRule {
         Ok(())
     }
 
-    fn admits(&self, org: OrgId) -> bool {
-        self.orgs.is_empty() || self.orgs.contains_key(&org)
+    fn admits(&self, credential: &rtk_proto::PrincipalCredential) -> bool {
+        !credential.reissued && (self.orgs.is_empty() || self.orgs.contains_key(&credential.org))
     }
 
     /// What the rule rests on (§3.4): it is host-independent only when neither the agent nor any
@@ -75,13 +75,17 @@ pub(crate) fn is_agent(policy: &SpacePolicy, principal: PrincipalId) -> bool {
         .is_some_and(|rule| rule.agent == principal)
 }
 
-/// Whether the space's rule lets `agent` admit a principal of `org`.
-pub(crate) fn permits(policy: &SpacePolicy, agent: PrincipalId, org: OrgId) -> bool {
+/// Whether the space's rule lets `agent` admit this principal.
+pub(crate) fn permits(
+    policy: &SpacePolicy,
+    agent: PrincipalId,
+    credential: &rtk_proto::PrincipalCredential,
+) -> bool {
     is_agent(policy, agent)
         && policy
             .auto_admit
             .as_ref()
-            .is_some_and(|rule| rule.admits(org))
+            .is_some_and(|rule| rule.admits(credential))
 }
 
 /// Whether this device may admit a requester only after its human compared a short code with it
@@ -129,15 +133,15 @@ pub(crate) fn judge_request(
     // What was approved by a rule rests on it: once it is gone or no longer covers the requester,
     // no person ever approved the request.
     let agent = is_agent(&record.policy, me);
-    if by_rule || agent {
-        let org = crate::facts::load(ctx.tx, requester)?
-            .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
-            .credential
-            .statement
-            .org;
-        if !permits(&record.policy, me, org) {
-            return Err(Outcome::NotAdmitted.into());
-        }
+    let credential = crate::facts::load(ctx.tx, requester)?
+        .ok_or(SdkError::Outcome(Outcome::PolicyInputStale))?
+        .credential
+        .statement;
+    if (by_rule || agent) && !permits(&record.policy, me, &credential) {
+        return Err(Outcome::NotAdmitted.into());
+    }
+    if credential.reissued && !record.policy.holds_at(me, "invite", ctx.now) {
+        return Err(Outcome::PolicyDenied.into());
     }
     if needs_comparison(ctx, record)? {
         crate::join::comparison_proof(ctx, record.space, asked.request)?;
@@ -230,9 +234,9 @@ impl Endpoint {
             let Some(facts) = crate::facts::load(ctx.tx, principal)? else {
                 return Ok(false);
             };
-            let org = facts.credential.statement.org;
+            let credential = &facts.credential.statement;
             let rule = record.policy.auto_admit.as_ref();
-            Ok(rule.is_some_and(|rule| rule.agent != principal && rule.admits(org)))
+            Ok(rule.is_some_and(|rule| rule.agent != principal && rule.admits(credential)))
         })
         .await
     }
@@ -260,7 +264,7 @@ impl Endpoint {
                     let Some(facts) = crate::facts::load(ctx.tx, pending.requester)? else {
                         continue;
                     };
-                    if permits(&record.policy, me, facts.credential.statement.org) {
+                    if permits(&record.policy, me, &facts.credential.statement) {
                         meeting.push((pending.space, pending.request));
                     }
                 }

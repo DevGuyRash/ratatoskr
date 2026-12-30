@@ -456,6 +456,23 @@ async fn a_grant_counts_in_its_scope_until_revoked_or_its_issuer_is_tightened() 
     let listed = t.bob.endpoint.grant_records(t.space).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].capability, first);
+    let at = t.bob.endpoint.now();
+    assert_eq!(
+        t.bob
+            .endpoint
+            .grant_expiries_at(t.space, Some(t.bob.device), at)
+            .await
+            .unwrap(),
+        [listed[0].expiry].into()
+    );
+    assert!(
+        t.bob
+            .endpoint
+            .grant_expiries_at(t.space, Some(t.alice.device), at)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(listed[0].rights, rights(&["call:join"]));
 
     // Revocation stops it at every member.

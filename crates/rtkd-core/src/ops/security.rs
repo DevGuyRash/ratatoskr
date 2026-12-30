@@ -767,6 +767,11 @@ pub(super) struct RevocationObservations {
     pub answer: ux::RevocationAnswer,
     pub unknown: Vec<String>,
     pub disclosures: Vec<rtk_proto::LedgerId>,
+    pub suspect: Vec<rtk_explain::explain::SuspectAction>,
+    pub epochs: Vec<rtk_api::dto::EpochExposure>,
+    pub held: BTreeSet<rtk_types::SecretHandleId>,
+    pub contained: BTreeSet<rtk_types::SecretHandleId>,
+    pub deadlines: Vec<(rtk_types::SpaceId, rtk_types::Timestamp)>,
 }
 
 pub(super) async fn revocation_observations(
@@ -791,7 +796,12 @@ pub(super) async fn revocation_observations(
     .map(|(_, what)| what.to_owned())
     .collect();
     let mut escaped = Vec::new();
-    let mut rotate = Vec::new();
+    let mut rotate = BTreeSet::new();
+    let mut suspect = Vec::new();
+    let mut epochs = Vec::new();
+    let mut held = BTreeSet::new();
+    let mut contained = BTreeSet::new();
+    let mut deadlines = Vec::new();
     let mut unknown = Vec::new();
     match &record.target {
         RevocationTarget::Secret { handle, .. }
@@ -809,50 +819,72 @@ pub(super) async fn revocation_observations(
                     if used > 0 {
                         escaped.push(format!("{used} uses already performed with it here"));
                     }
-                    let contained = panel.handle.uses().iter().any(|entry| {
-                        entry.class == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
-                    });
-                    let echoed = panel.echoed;
-                    if contained || echoed {
-                        rotate.push(*handle);
+                    if panel.policy.uses.iter().any(|entry| {
+                        matches!(entry.form, rtk_secrets::policy::UseForm::Contained { .. })
+                    }) {
+                        contained.insert(*handle);
                     }
+                    if panel.echoed || contained.contains(handle) {
+                        rotate.insert(*handle);
+                    }
+                    held.insert(*handle);
                 }
-                Err(error) => unknown.push(format!(
-                    "whether an agent could have read the secret ({}): rotate it at its source",
-                    error.outcome()
-                )),
+                Err(error) => {
+                    unknown.push(format!(
+                        "whether the secret was echoed or allowed contained use ({})",
+                        error.outcome()
+                    ));
+                    rotate.insert(*handle);
+                }
             }
         }
-        RevocationTarget::ExternalBinding { .. } => {
+        RevocationTarget::ExternalBinding { principal, key } => {
             stopped.push("statements the key signs that are sequenced after this".into());
-            escaped.extend(crate::identity::suspect_range_actions(endpoint, &record.target).await?);
+            if *principal == runtime.principal() {
+                suspect = endpoint.suspect_actions_of(*key).await.map_err(domain)?;
+                escaped.extend(crate::identity::suspect_range_actions(&suspect));
+            }
         }
         RevocationTarget::Device { .. } | RevocationTarget::Principal(_) => {
-            let devices: BTreeSet<rtk_types::DeviceId> = match &record.target {
-                RevocationTarget::Device { device, .. } => [*device].into(),
-                RevocationTarget::Principal(principal) => endpoint
-                    .identity_devices(*principal)
-                    .await
-                    .map_err(domain)?
-                    .iter()
-                    .map(|certificate| certificate.statement.device)
-                    .collect(),
-                _ => BTreeSet::new(),
+            let device = match &record.target {
+                RevocationTarget::Device { device, .. } => Some(*device),
+                _ => None,
             };
-            let mut readable = 0_usize;
-
-            for space in endpoint.spaces().await.map_err(domain)? {
-                let roster = endpoint
-                    .space_inventories(space)
+            // Principal journals are read only for this endpoint's principal.
+            // Its full chain includes devices that a current roster omits.
+            let me = runtime.principal();
+            let devices: BTreeSet<_> = match device {
+                Some(id) => [id].into(),
+                None => endpoint
+                    .identity_facts(me)
                     .await
                     .map_err(domain)?
-                    .roster;
-                readable += usize::from(
-                    roster
-                        .members
-                        .iter()
-                        .any(|member| devices.contains(&member.certificate.device)),
-                );
+                    .chain
+                    .iter()
+                    .map(|entry| entry.certificate.statement.device)
+                    .collect(),
+            };
+            for space in endpoint.spaces().await.map_err(domain)? {
+                let readable = endpoint
+                    .readable_epochs(space, device)
+                    .await
+                    .map_err(domain)?;
+                if !readable.is_empty() {
+                    escaped.push(format!("space {space}, readable epochs {readable:?}"));
+                    epochs.push(rtk_api::dto::EpochExposure {
+                        space,
+                        epochs: readable,
+                    });
+                }
+                match endpoint
+                    .grant_expiries_at(space, device, record.sequenced_at)
+                    .await
+                {
+                    Ok(times) => deadlines.extend(times.into_iter().map(|time| (space, time))),
+                    Err(error) => {
+                        unknown.push(format!("grant expiries in {space} ({})", error.outcome()))
+                    }
+                }
                 let mut after = None;
                 loop {
                     let page = endpoint
@@ -874,22 +906,76 @@ pub(super) async fn revocation_observations(
                     );
                 }
             }
-            let disclosed = disclosures.len();
-            if readable > 0 {
-                escaped.push(format!(
-                    "whatever it read in {readable} space{} it is still a member of here",
-                    if readable == 1 { "" } else { "s" }
-                ));
+            held.extend(
+                endpoint
+                    .confirmed_deliveries(me, device)
+                    .await
+                    .map_err(domain)?,
+            );
+            // A different device of the same principal can have a different
+            // custodian. Never attribute this machine's inventory to that device.
+            if device.is_none_or(|id| id == runtime.device())
+                && let Some(peer) = &context.custodian
+            {
+                match peer
+                    .gate(rtk_custodian::protocol::GateCall::Inventory {
+                        principal: me,
+                        space: None,
+                    })
+                    .await
+                {
+                    Ok(rtk_custodian::protocol::GateAnswer::Inventory(handles)) => {
+                        for (handle, _) in handles {
+                            held.insert(handle.id());
+                            if handle.uses().iter().any(|entry| {
+                                entry.class
+                                    == rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)
+                            }) {
+                                contained.insert(handle.id());
+                            }
+                        }
+                    }
+                    _ => unknown.push("local custodian inventory".into()),
+                }
             }
-            if disclosed > 0 {
-                escaped.push(format!("{disclosed} disclosures it made out of the group"));
+            // A policy can establish possible contained use on another device.
+            // Naming it as a recipient alone does not establish delivery.
+            for id in crate::secret_state::created(&context.state_dir) {
+                let Ok(policy) =
+                    id.and_then(|id| crate::secret_state::load(&context.state_dir, id))
+                else {
+                    unknown.push("an unreadable local secret policy".into());
+                    continue;
+                };
+                if policy.policy.creator == me
+                    && policy.activation.is_some()
+                    && policy
+                        .policy
+                        .recipients
+                        .iter()
+                        .any(|r| r.principal == me && (device.is_none() || r.device == device))
+                    && policy.policy.uses.iter().any(|entry| {
+                        matches!(entry.form, rtk_secrets::policy::UseForm::Contained { .. })
+                    })
+                {
+                    contained.insert(policy.policy.handle);
+                }
             }
-            escaped
-                .push("everything it already received, and the secrets its custodian held".into());
-            unknown.push("which epochs it read before it left a space".into());
-            unknown.push("which secrets its custodian held".into());
+            rotate.extend(&contained);
+            for id in &disclosures {
+                escaped.push(format!("disclosure {id:?} out of the group"));
+            }
+            escaped.push("everything it already received".into());
+            unknown.extend([
+                "individual token expiries outside the retained grants".into(),
+                "readable epochs outside this endpoint's observed membership".into(),
+                "remote custodian holdings and contained uses outside known policies".into(),
+                "remote disclosures missing from the local ledger".into(),
+            ]);
         }
     }
+    escaped.extend(held.iter().map(|id| format!("custodian held {id}")));
+    escaped.extend(contained.iter().map(|id| format!("contained use of {id}")));
     let stops_at = effects
         .invalidate_tokens
         .then(|| record.sequenced_at.saturating_add(LONGEST_TOKEN));
@@ -898,9 +984,14 @@ pub(super) async fn revocation_observations(
             stopped_now: stopped,
             stops_at,
             already_escaped: escaped,
-            rotate_at_source: rotate,
+            rotate_at_source: rotate.into_iter().collect(),
         },
         disclosures,
+        suspect,
+        epochs,
+        held,
+        contained,
+        deadlines,
         unknown,
     })
 }

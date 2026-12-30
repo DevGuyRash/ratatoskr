@@ -79,6 +79,7 @@ fn fixture() -> Fixture {
         &Signed::sign(
             PrincipalCredential {
                 enrollment_passkey: None,
+                reissued: false,
                 home_nonce: None,
                 principal_id: principal_id(),
                 org,
