@@ -708,6 +708,16 @@ async fn a_refused_repeat_keeps_the_original_notice_in_flight() {
         .await
         .unwrap();
     assert!(!in_inbox().await);
+    s.b.synchronize_evidence(s.carrier).await.unwrap();
+    assert!(!in_inbox().await);
+    let disclosures = endpoint.disclosures(s.carrier, None, 128).await.unwrap();
+    let states: Vec<_> = disclosures
+        .iter()
+        .filter_map(|e| e.outcome.as_ref()?.statement.disclosure_state)
+        .collect();
+    assert_eq!(states.len(), 2);
+    assert!(states.contains(&rtk_proto::DisclosureState::Possible));
+    assert!(states.contains(&rtk_proto::DisclosureState::Rejected));
     let settled = later.pass(&s.registration, &s.aliases).await.unwrap();
     assert!(settled.delivered, "{settled:?}");
     assert!(s.registration.flight().await.unwrap().is_none());
