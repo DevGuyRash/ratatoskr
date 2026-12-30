@@ -6,13 +6,17 @@ use std::io::{self, Write};
 #[derive(Parser)]
 #[command(
     name = "rtk logs",
-    about = "Read this account's private diagnostic JSON lines, oldest first"
+    about = "Read this account's private diagnostics, oldest first"
 )]
 struct Options {
-    /// A local story ID, request ID, attempt ID or message header digest.
+    /// A local story or protocol ID, including a header digest, seq:N or generation:N.
     #[arg(long)]
     id: Option<String>,
-    #[arg(long,value_parser=["debug","info","warn","error"])]
+    /// Render one readable line per entry instead of JSON lines.
+    #[arg(long)]
+    human: bool,
+    /// Minimum severity to show.
+    #[arg(long, value_parser = log::LEVELS)]
     level: Option<String>,
     /// Unix seconds, inclusive.
     #[arg(long, default_value_t = 0)]
@@ -66,7 +70,11 @@ pub fn show() -> io::Result<()> {
     );
     let mut output = io::stdout().lock();
     for row in rows {
-        writeln!(output, "{row}")?;
+        if args.human {
+            writeln!(output, "{}", log::human(&row))?;
+        } else {
+            writeln!(output, "{row}")?;
+        }
     }
     Ok(())
 }

@@ -57,7 +57,7 @@ fn one_command_in_three_processes() {
             "{role}"
         );
     }
-    assert!(entries.iter().all(|e| e["level"] == "info"));
+    assert!(entries.iter().all(|e| e["level"] != "debug"));
     assert!(entries.iter().any(|e| e["program"] == "daemon"
         && e["step"] == "api"
         && e["event"] == "stop"
@@ -96,4 +96,152 @@ fn ordinary_executable_cannot_enable_detail() {
         assert!(row.get("detail").is_none());
         assert!(!row.to_string().contains("not-in-diagnostics"));
     }
+}
+
+#[test]
+fn write_story() {
+    if std::env::var_os("RTK_TEST_WRITE_STORY").is_none() {
+        return;
+    }
+    use rtk_crypto::log::{self, Context, Program, Step, note};
+    use rtk_types::{
+        DeviceId, DurationMs, EffectClass, Generation, HeaderDigest, MessageRef, Outcome, Seq,
+        SpaceId, Timestamp,
+    };
+    use std::time::Duration;
+    log::init(Program::Broker, None);
+    let space = SpaceId::from_bytes([1; 16]);
+    let device = DeviceId::from_bytes([2; 16]);
+    Context::incoming(None).enter(|| {
+        let message = MessageRef {
+            space,
+            seq: Seq(17),
+            header_digest: HeaderDigest::from_bytes([3; 32]),
+        };
+        note!(
+            Debug,
+            Step::Delivery,
+            "checking delivery",
+            message,
+            at = Timestamp::from_millis(123),
+            class = EffectClass::E2
+        );
+        note!(
+            Change,
+            Step::Session,
+            "session generation",
+            from = Generation(3),
+            to = Generation(4),
+            device
+        );
+        note!(
+            Wait,
+            Step::Journal,
+            "journal acknowledgment",
+            limit = Duration::from_secs(2),
+            elapsed = Duration::from_micros(37),
+            retry = DurationMs::from_millis(10)
+        );
+        note!(
+            Refused,
+            Step::Delivery,
+            "queue limit reached",
+            count = 8,
+            limit = 8,
+            full = true,
+            outcome = Outcome::Overloaded,
+            development_detail = "cause #2\nnext line".into()
+        );
+        note!(Error, Step::Session, "session abandoned");
+    });
+    // A generation shared by unrelated sessions is not a causal link.
+    Context::incoming(None).enter(|| {
+        note!(
+            Error,
+            Step::Session,
+            "unrelated session",
+            generation = Generation(3)
+        );
+    });
+    log::exit(true);
+}
+
+#[test]
+fn find_story_by_space_and_device() {
+    let cli = bin_path("rtk-cli", "rtk");
+    let root = rtk_testkit::private_tempdir().unwrap();
+    let logs = root.path().join("logs");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "write_story"])
+        .env("RTK_LOG_DIRECTORY", &logs)
+        .env("RTK_TEST_WRITE_STORY", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let read = |id: &str, args: &[&str]| {
+        let output = Command::new(&cli)
+            .env_remove("RTK_API_TOKEN")
+            .env_remove("RTK_API_SOCKET")
+            .env_remove("RTK_MCP_OAUTH_TOKEN")
+            .env("RTK_LOG_DIRECTORY", &logs)
+            .args(["logs", "--id", id])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let space = rtk_types::SpaceId::from_bytes([1; 16]).to_string();
+    let device = rtk_types::DeviceId::from_bytes([2; 16]).to_string();
+    let json = read(&space, &[]);
+    assert_eq!(json, read(&device, &[]));
+    assert_eq!(json, read("seq:17", &[]));
+    assert_eq!(json, read("generation:4", &[]));
+    assert_eq!(
+        json,
+        read(
+            &rtk_types::HeaderDigest::from_bytes([3; 32]).to_string(),
+            &[]
+        )
+    );
+    let rows: Vec<serde_json::Value> = json
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 5);
+    assert!(
+        rows.iter()
+            .all(|r| r["file"] == "crates/rtk-e2e/tests/diagnostics.rs"
+                && r["story"] == rows[0]["story"])
+    );
+    assert_eq!(rows[0]["fields"]["at"]["unix_ms"], 123);
+    assert_eq!(rows[0]["fields"]["class"], "E2");
+    assert_eq!(rows[1]["event"], "change");
+    assert_eq!(rows[1]["fields"]["from"]["generation"], 3);
+    assert_eq!(rows[1]["fields"]["to"]["generation"], 4);
+    assert_eq!(rows[2]["event"], "wait");
+    assert_eq!(rows[2]["limit_us"], 2_000_000);
+    assert_eq!(rows[2]["elapsed_us"], 37);
+    assert_eq!(rows[2]["fields"]["retry"]["ms"], 10);
+    assert_eq!(rows[3]["event"], "refused");
+    assert_eq!(rows[3]["fields"]["full"], true);
+    let human = read(&device, &["--level", "warn", "--human"]);
+    let lines: Vec<_> = human.lines().collect();
+    assert_eq!(lines.len(), 2);
+    for part in [
+        "Z broker[",
+        "warn crates/rtk-e2e/tests/diagnostics.rs:",
+        "queue limit reached",
+        "count=8",
+        "limit=8",
+        "overloaded",
+    ] {
+        assert!(lines[0].contains(part), "{human}");
+    }
+    assert_eq!(lines[0].contains("cause #2"), rtk_env::log::DEVELOPMENT);
+    assert!(lines[1].contains("error") && lines[1].contains("session abandoned"));
 }
