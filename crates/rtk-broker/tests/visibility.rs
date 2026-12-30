@@ -240,6 +240,7 @@ async fn an_answer_may_take_longer_once_the_caller_is_known_to_see_it() {
     #[cfg(feature = "gateway-links")]
     {
         let query = wire::LinkDiagnosticRead {
+            after: 0,
             space,
             link: rtk_types::LinkId::from_bytes(random16()),
         };
