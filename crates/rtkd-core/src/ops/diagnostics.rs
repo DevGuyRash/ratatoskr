@@ -1352,6 +1352,9 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                if !attempt_records.is_empty() {
+                    detail["effect_assurance"] = rtk_labels::guarantees::EFFECT_ASSURANCE.into();
+                }
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }
