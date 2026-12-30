@@ -273,8 +273,7 @@ async fn sequenced_restrictions_and_device_removals_stop_existing_tool_authority
         .endpoint
         .dispatch(pending)
         .await
-        .err()
-        .expect("no injection");
+        .expect_err("no injection");
     assert_eq!(refused.outcome(), Outcome::NotAdmitted);
     eventually(&s.alice.endpoint, || async {
         s.alice.endpoint.denial(pending).await.unwrap() == Some(Outcome::NotAdmitted)

@@ -1036,8 +1036,7 @@ async fn a_roles_restrictions_bind_its_holders_and_what_they_issue() {
         .endpoint
         .dispatch(queued)
         .await
-        .err()
-        .expect("role tightened");
+        .expect_err("role tightened");
     assert_eq!(denied.outcome(), Outcome::PolicyDenied);
     eventually(&t.alice.endpoint, || async {
         t.alice.endpoint.denial(queued).await.unwrap() == Some(Outcome::PolicyDenied)
