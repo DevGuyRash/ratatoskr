@@ -135,7 +135,7 @@ pub fn seal_box(
     })
 }
 /// Open locally after a non-consuming POST fetch. Only decryption of the complete signed
-/// container releases the bearer credential needed by LinkStore::reserve_ticket.
+/// container releases the appendable Biscuit for local presentation.
 pub fn open_box(
     ciphertext: &[u8],
     fragment: &crate::urls::Fragment,

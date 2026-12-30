@@ -1810,7 +1810,7 @@ impl CreationSystem<'_> {
                         .map_err(mapped)?;
                         rtk_links::machine::NewLink::dropbox(active, boxed).map_err(mapped)?
                     }
-                    // A ticket's box serves its bearer credential and who made it.
+                    // The creator seals the appendable ticket and its provenance together.
                     (_, LinkVerb::JoinGuest | LinkVerb::Enroll) => {
                         let content = match state.input.enroll {
                             Some(enroll) => crate::link_enroll::content(ctx, &declaration, enroll)?,
