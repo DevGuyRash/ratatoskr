@@ -402,6 +402,7 @@ impl Custodian {
             };
             let clause = record.bundle.policy.clause(&request.use_name).ok();
             let entry = UseLedgerEntry {
+                receipt: None,
                 readers: crate::state::ledger_readers(&record.bundle.policy),
                 scope: Some(record.scope(cell.principal)),
                 seq: 0,
@@ -1237,6 +1238,7 @@ impl Custodian {
                     let signed = txn.record(
                         keys,
                         UseLedgerEntry {
+                            receipt: None,
                             readers: crate::state::ledger_readers(&record.bundle.policy),
                             scope: Some(prepared.scope),
                             seq: 0,
@@ -1449,6 +1451,7 @@ impl Custodian {
                     txn.put_open_use(
                         debit_key(request)?,
                         UseLedgerEntry {
+                            receipt: None,
                             readers: crate::state::ledger_readers(&record.bundle.policy),
                             scope: Some(prepared.scope),
                             seq: 0,
@@ -1511,6 +1514,7 @@ impl Custodian {
                 }
                 Err(e) => {
                     let entry = UseLedgerEntry {
+                        receipt: None,
                         readers: crate::state::ledger_readers(&record.bundle.policy),
                         scope: Some(prepared.scope),
                         seq: 0,
@@ -2296,6 +2300,7 @@ impl Custodian {
                     let retry = txn.record(
                         keys,
                         UseLedgerEntry {
+                            receipt: None,
                             readers: crate::state::ledger_readers(&record.bundle.policy),
                             scope: Some(prepared.scope),
                             seq: 0,

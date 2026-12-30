@@ -1251,7 +1251,10 @@ async fn explain_endpoint(
             rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
             rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
             rtk_proto::ReceiptKind::InjectedIntoContext => rtk_api::dto::TraceStage::Injected,
-            rtk_proto::ReceiptKind::AcknowledgedByAgent => rtk_api::dto::TraceStage::Acknowledged,
+            rtk_proto::ReceiptKind::AcknowledgedByAgent
+            | rtk_proto::ReceiptKind::AcknowledgedByEndpoint => {
+                rtk_api::dto::TraceStage::Acknowledged
+            }
             _ => continue,
         };
         lifecycle.push(rtk_api::dto::TraceStep {
@@ -1355,6 +1358,21 @@ async fn explain_endpoint(
             detail: Some({
                 let mut detail = serde_json::to_value(assembled.detail())
                     .map_err(|_| Error::malformed("explain detail"))?;
+                let queue_claims: Vec<_> = endpoint
+                    .signed_receipts(message)
+                    .await
+                    .map_err(domain)?
+                    .into_iter()
+                    .filter(|r| r.statement.queue_device().is_some())
+                    .collect();
+                if !queue_claims.is_empty() {
+                    detail["queue_deletions"] = serde_json::to_value(queue_claims)
+                        .map_err(|_| Error::malformed("queue deletions"))?;
+                }
+                if let Some(proof) = endpoint.view_tombstone(message).await.map_err(domain)? {
+                    detail["view_tombstone"] = serde_json::to_value(proof)
+                        .map_err(|_| Error::malformed("view tombstone"))?;
+                }
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }

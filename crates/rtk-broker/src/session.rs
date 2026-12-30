@@ -64,6 +64,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
                 | crate::read_claim::READ_CLAIM
+                | crate::read_claim::CLAIM_WITH_EVIDENCE
                 | crate::retention_policy::READ
                 | "retention.policy"
                 | "endpoint.evidence"
@@ -2970,7 +2971,10 @@ where
         (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame, held.visibility).await?,
         ]),
-        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => Ok(vec![
+        (
+            caps::SIGNATURE_BINDING,
+            crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
+        ) => Ok(vec![
             crate::read_claim::handle(shared, &caller, &frame).await?,
         ]),
         (caps::SIGNATURE_BINDING, "endpoint.register" | "endpoint.startup") => Ok(vec![
@@ -4755,9 +4759,10 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
         (caps::SIGNATURE_BINDING, "quorum.watch") => {
             frame.open::<crate::quorum::QuorumWatch>().ok()?.space
         }
-        (caps::SIGNATURE_BINDING, crate::read_claim::READ_CLAIM) => {
-            crate::read_claim::target(frame)?.space
-        }
+        (
+            caps::SIGNATURE_BINDING,
+            crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
+        ) => crate::read_claim::target(frame)?.space,
         // What an endpoint asks about its spaces it asks each sequencer about its own (§18.1).
         (caps::SIGNATURE_BINDING, "endpoint.startup") => {
             let query: Signed<crate::endpoint_state::StartupQuery> =

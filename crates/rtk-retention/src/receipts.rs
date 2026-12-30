@@ -24,6 +24,7 @@ impl IssuerRole {
             | ReceiptKind::Validated
             | ReceiptKind::DispatchAttempted
             | ReceiptKind::InjectedIntoContext
+            | ReceiptKind::AcknowledgedByEndpoint
             | ReceiptKind::NoticeSent => self == Endpoint,
             ReceiptKind::WrittenToPty => self == TierCWrapper,
             ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon => self == Agent,
@@ -33,6 +34,21 @@ impl IssuerRole {
             ReceiptKind::BridgePosted => self == BridgeEndpoint,
             ReceiptKind::SecretUsed => self == Custodian,
         }
+    }
+}
+
+/// The message report channel authenticates a member endpoint and its credential.
+/// Effect, wrapper and custody observations require their own evidence elsewhere.
+pub fn member_report(kind: ReceiptKind, principal: Option<rtk_proto::PrincipalKind>) -> bool {
+    match kind {
+        ReceiptKind::AcknowledgedByAgent | ReceiptKind::ActedUpon => {
+            principal == Some(rtk_proto::PrincipalKind::Agent)
+        }
+        ReceiptKind::AcknowledgedByEndpoint => {
+            principal.is_some_and(|p| p != rtk_proto::PrincipalKind::Agent)
+        }
+        ReceiptKind::NoticeSent | ReceiptKind::WebhookDelivered => false,
+        _ => IssuerRole::Endpoint.may_issue(kind),
     }
 }
 
@@ -110,6 +126,7 @@ pub fn meaning(kind: ReceiptKind) -> &'static str {
             "The endpoint claims it was injected into the agent's context."
         }
         ReceiptKind::WrittenToPty => "It was written to the agent's PTY. This is not injection.",
+        ReceiptKind::AcknowledgedByEndpoint => "The recipient endpoint acknowledged it.",
         ReceiptKind::AcknowledgedByAgent => "The agent acknowledged it.",
         ReceiptKind::ActedUpon => "The agent claims it acted on it.",
         ReceiptKind::OutcomeUnknown => "The effect's outcome cannot be determined.",

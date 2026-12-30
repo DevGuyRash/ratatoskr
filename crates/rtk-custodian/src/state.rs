@@ -363,6 +363,9 @@ pub(crate) fn ledger_readers(policy: &rtk_secrets::policy::UsePolicy) -> BTreeSe
 /// creator and recipients. It never holds the value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct UseLedgerEntry {
+    /// The custodian's §9.2 claim, only for a completed use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<Box<Signed<rtk_proto::Receipt>>>,
     /// The creator and recipients at the time of use. Empty only for local or
     /// historical records without publication evidence, never a broadcast.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
@@ -400,6 +403,51 @@ pub struct UseLedgerEntry {
     pub on_behalf_of: Option<rtk_types::PrincipalId>,
 }
 
+impl UseLedgerEntry {
+    /// Custodians have a device-class statement key, independent of the caller's device.
+    /// Name it by its first 128 SHA-256 bits, as for the verifier principal.
+    pub(crate) fn observation(
+        &self,
+        key: &VerifyingKey,
+    ) -> crate::Result<Option<rtk_proto::Receipt>> {
+        if self.event != LedgerEvent::Use || self.outcome.is_some() {
+            return Ok(None);
+        }
+        let mut id = [0; 16];
+        id.copy_from_slice(&rtk_crypto::sha256(&key.to_bytes())[..16]);
+        Ok(Some(rtk_proto::Receipt::new(
+            rtk_proto::ReceiptKind::SecretUsed,
+            rtk_proto::ReceiptSubject::SecretUse {
+                handle: self.handle,
+                use_name: self.use_name.clone(),
+                destination: self.destination.clone(),
+            },
+            rtk_proto::Issuer::Device(rtk_types::DeviceId::from_bytes(id)),
+            self.at,
+        )?))
+    }
+
+    /// Check the ledger and its independent claim against the expected custodian's
+    /// statement key. A refusal or unrelated event must have no success claim.
+    pub fn verify_receipt<'a>(
+        entry: &'a Signed<Self>,
+        key: &VerifyingKey,
+    ) -> crate::Result<Option<&'a rtk_proto::Receipt>> {
+        let verified = entry.verify(key)?;
+        let receipt = verified
+            .receipt
+            .as_ref()
+            .map(|signed| signed.verify(key))
+            .transpose()?;
+        if receipt != verified.observation(key)?.as_ref() {
+            return Err(crate::Error::policy(
+                "use receipt does not match the ledger",
+            ));
+        }
+        Ok(receipt)
+    }
+}
+
 impl<'de> Deserialize<'de> for UseLedgerEntry {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -407,6 +455,8 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fields {
+            #[serde(default)]
+            receipt: rtk_proto::compat::Newer<Option<Box<Signed<rtk_proto::Receipt>>>>,
             seq: u64,
             handle: SecretHandleId,
             #[serde(default)]
@@ -428,6 +478,7 @@ impl<'de> Deserialize<'de> for UseLedgerEntry {
         }
         let fields: Fields = rtk_proto::compat::fields(deserializer)?;
         Ok(Self {
+            receipt: fields.receipt.0,
             seq: fields.seq,
             handle: fields.handle,
             scope: fields.scope.0,

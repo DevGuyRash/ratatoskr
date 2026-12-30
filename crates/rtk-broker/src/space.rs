@@ -5239,6 +5239,14 @@ where
         self.member(&caller)?;
         let now = self.now();
         let key = caller.key;
+        if receipts.iter().any(|signed| {
+            !rtk_retention::receipts::member_report(
+                signed.statement.kind(),
+                Some(caller.credential.statement.kind),
+            )
+        }) {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         let checked = receipts.clone();
         let space = self.space;
         let device = caller.device;
@@ -5249,7 +5257,6 @@ where
                 checked.iter().all(|signed| {
                     signed.verify(&key).is_ok()
                         && signed.statement.issuer() == Issuer::Device(device)
-                        && signed.statement.kind() != ReceiptKind::AcceptedByBroker
                         && matches!(signed.statement.subject(), ReceiptSubject::Message(r) if r.space == space)
                 })
             })?
@@ -5328,7 +5335,9 @@ where
             {
                 if matches!(
                     signed.statement.kind(),
-                    ReceiptKind::DeliveredToEndpoint | ReceiptKind::AcknowledgedByAgent
+                    ReceiptKind::DeliveredToEndpoint
+                        | ReceiptKind::AcknowledgedByAgent
+                        | ReceiptKind::AcknowledgedByEndpoint
                 ) {
                     crate::delivery_outcome::observe(
                         &mut txn,
@@ -5356,6 +5365,28 @@ where
                 }
                 let reports = reported.entry(sender).or_default();
                 reports.push(signed.clone().into());
+                // A delivery cursor may already have pruned this entry. Clear it
+                // idempotently, including when the burn overtakes delivery.
+                if signed.statement.kind() == ReceiptKind::Burned
+                    && let Some(bytes) = txn.ciphertext(reference.seq).await?
+                    && crate::acknowledgment::audience(
+                        &LogRecord::decode(&bytes)?,
+                        reference.seq,
+                        &self.roster,
+                    )
+                    .contains(&device)
+                {
+                    txn.clear_pointer(device, reference.seq).await?;
+                    let signing = self.shared.keys.signing();
+                    let claim = Receipt::new(
+                        ReceiptKind::Burned,
+                        ReceiptSubject::Message(*reference),
+                        Issuer::Broker(rtk_proto::BrokerId::from_key(&signing.verifying_key())),
+                        now,
+                    )?
+                    .for_queue(device)?;
+                    reports.push(Signed::sign(claim, signing)?.into());
+                }
             }
             let digest = rtk_proto::tagged_digest("ratatoskr.broker.receipt", signed)?;
             txn.put(
@@ -5364,7 +5395,7 @@ where
                 encode(signed)?,
             )
             .await?;
-            if signed.statement.kind() == ReceiptKind::AcknowledgedByAgent
+            if signed.statement.kind().acknowledges()
                 && let ReceiptSubject::Message(reference) = signed.statement.subject()
                 && let Some(ciphertext) = txn.ciphertext(reference.seq).await?
             {

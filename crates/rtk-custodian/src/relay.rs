@@ -445,6 +445,7 @@ impl Custodian {
                 let entry = txn.record(
                     keys,
                     UseLedgerEntry {
+                        receipt: None,
                         readers: {
                             let mut readers = crate::state::ledger_readers(&record.bundle.policy);
                             readers.insert(call.request.recipient.principal);

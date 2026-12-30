@@ -1497,7 +1497,7 @@ fn gate(
     // Ask the retention machine to verify this device owns an unacknowledged attempt.
     // The clone is discarded: reading a component does not actually acknowledge it.
     let active = if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
-        let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
+        let receipt = acknowledgment(ctx, message)?;
         matches!(entry.state, InboxState::Dispatched(_))
             && claims
                 .acknowledge(&receipt, &roster(ctx.tx, ctx.now, &ctx.inner.trust)?)
@@ -2055,7 +2055,7 @@ impl Endpoint {
     /// recorded attempt; once the read limit is reached the local copy burns (§8.4).
     pub async fn acknowledge(&self, message: MessageRef) -> Result<()> {
         self.run_changed(move |ctx| {
-            let receipt = receive::device_receipt(ctx, ReceiptKind::AcknowledgedByAgent, message)?;
+            let receipt = acknowledgment(ctx, message)?;
             let key = seq_key(message.space, message.seq);
             if let Some(mut claims) = ctx.tx.get::<ReadClaims>(kind::CLAIM, &key)? {
                 let roster = roster(ctx.tx, ctx.now, &ctx.inner.trust)?;
@@ -2081,6 +2081,9 @@ impl Endpoint {
     pub async fn acted_upon(&self, message: MessageRef) -> Result<()> {
         self.run_changed(move |ctx| {
             inbox_entry(ctx.tx, message)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            if ctx.identity()?.credential.statement.kind != rtk_proto::PrincipalKind::Agent {
+                return Err(Outcome::PolicyDenied.into());
+            }
             let receipt = receive::device_receipt(ctx, ReceiptKind::ActedUpon, message)?;
             queue_receipt(ctx, receipt)
         })
@@ -2250,13 +2253,14 @@ impl SealedBodyView {
 
 /// At startup: an attempt recorded but never confirmed is `view-consumed-unconfirmed` and is
 /// never re-injected (§8.4).
-pub(crate) fn recover_claims(tx: &Tx<'_>) -> Result<()> {
+pub(crate) fn recover_claims(ctx: &Ctx<'_>) -> Result<()> {
+    let tx = ctx.tx;
     tx.delete_prefix(VIEW_PARTS, &[])?;
     let claims: Vec<(Vec<u8>, ReadClaims)> = tx.scan(kind::CLAIM, &[])?;
     for (key, mut claim) in claims {
         if claim.recover_unconfirmed().is_some() {
             tx.put(kind::CLAIM, &key, &claim)?;
-            unconfirmed(tx, &key)?;
+            unconfirmed(ctx, &key, &claim)?;
         }
     }
     Ok(())
@@ -2264,7 +2268,8 @@ pub(crate) fn recover_claims(tx: &Tx<'_>) -> Result<()> {
 
 /// If an agent took a view of `message` and failed before confirming it (§8.4), the view is
 /// `view-consumed-unconfirmed`, as after a restart. `false` when no view is out.
-pub(crate) fn view_unconfirmed(tx: &Tx<'_>, message: MessageRef) -> Result<bool> {
+pub(crate) fn view_unconfirmed(ctx: &Ctx<'_>, message: MessageRef) -> Result<bool> {
+    let tx = ctx.tx;
     let key = seq_key(message.space, message.seq);
     let Some(mut claim) = tx.get::<ReadClaims>(kind::CLAIM, &key)? else {
         return Ok(false);
@@ -2274,11 +2279,17 @@ pub(crate) fn view_unconfirmed(tx: &Tx<'_>, message: MessageRef) -> Result<bool>
     }
     tx.delete(VIEW_PARTS, &key)?;
     tx.put(kind::CLAIM, &key, &claim)?;
-    unconfirmed(tx, &key)?;
+    unconfirmed(ctx, &key, &claim)?;
     Ok(true)
 }
 
-fn unconfirmed(tx: &Tx<'_>, key: &[u8]) -> Result<()> {
+fn unconfirmed(ctx: &Ctx<'_>, key: &[u8], claim: &ReadClaims) -> Result<()> {
+    let tx = ctx.tx;
+    // Keep the uncertainty about presentation even after the last attempt
+    // retires the copy. Other devices count this attempt too.
+    if claim.consumed() {
+        retire_local(ctx, claim.target(), LocalBurn::Consumed)?;
+    }
     if let Some(mut entry) = tx.get::<InboxEntry>(kind::INBOX, key)? {
         entry.state = InboxState::ViewConsumedUnconfirmed;
         store_entry(tx, &entry)?;
@@ -2347,4 +2358,16 @@ fn queued<T: serde::Serialize + serde::de::DeserializeOwned>(
             return Ok(found);
         }
     }
+}
+
+fn acknowledgment(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+) -> Result<rtk_proto::Signed<rtk_proto::Receipt>> {
+    let kind = if ctx.identity()?.credential.statement.kind == rtk_proto::PrincipalKind::Agent {
+        ReceiptKind::AcknowledgedByAgent
+    } else {
+        ReceiptKind::AcknowledgedByEndpoint
+    };
+    receive::device_receipt(ctx, kind, message)
 }

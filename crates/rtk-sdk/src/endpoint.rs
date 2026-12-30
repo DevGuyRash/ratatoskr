@@ -527,7 +527,14 @@ impl Endpoint {
     /// handler died with it (§10.1).
     async fn recover(&self) -> Result<()> {
         self.recover_monetary_budgets().await?;
-        self.run_changed(crate::handling::recover).await
+        let resume = self.startup_state() == StartupState::Synchronizing;
+        self.run_changed(move |ctx| {
+            if resume {
+                crate::dispatch::recover_claims(ctx)?;
+            }
+            crate::handling::recover(ctx)
+        })
+        .await
     }
 
     async fn initialize(

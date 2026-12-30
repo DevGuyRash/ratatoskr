@@ -369,6 +369,7 @@ impl Custodian {
                 txn.record(
                     keys,
                     UseLedgerEntry {
+                        receipt: None,
                         readers: Default::default(),
                         scope: None,
                         seq: 0,

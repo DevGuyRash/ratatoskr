@@ -536,7 +536,8 @@ impl Endpoint {
                     rtk_proto::ReceiptKind::InjectedIntoContext => {
                         rtk_explain::explain::Stage::Injected
                     }
-                    rtk_proto::ReceiptKind::AcknowledgedByAgent => {
+                    rtk_proto::ReceiptKind::AcknowledgedByAgent
+                    | rtk_proto::ReceiptKind::AcknowledgedByEndpoint => {
                         rtk_explain::explain::Stage::Acknowledged
                     }
                     _ => continue,

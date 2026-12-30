@@ -370,6 +370,7 @@ impl Custodian {
             Ok(Checked::Found(Box::new(txn.record(
                 keys,
                 crate::UseLedgerEntry {
+                    receipt: None,
                     readers: crate::state::ledger_readers(&policy),
                     scope: None,
                     seq: 0,

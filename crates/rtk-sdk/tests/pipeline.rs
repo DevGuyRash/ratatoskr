@@ -17,7 +17,7 @@ use rtk_proto::{
 };
 use rtk_sdk::{BrokerClient, Compose, HistoryStatus, InboxState, SdkError, SpaceKind};
 use rtk_types::{
-    BurnClass, BurnTrigger, DurationMs, Generation, Kind, OpClass, Outcome, RequestId,
+    BurnClass, BurnTrigger, DurationMs, Generation, HasOutcome, Kind, OpClass, Outcome, RequestId,
     RetentionClass, WakeLevel,
 };
 
@@ -904,6 +904,15 @@ async fn a_view_once_message_is_dispatched_at_most_once_even_across_a_crash() {
         refused.to_string(),
         Outcome::ViewConsumedUnconfirmed.to_string()
     );
+    for message in [one, two] {
+        let proof = bob.endpoint.view_tombstone(message).await.unwrap().unwrap();
+        assert_eq!(proof.views.len(), 1);
+        assert_eq!(proof.tombstone.message_ref().unwrap(), message);
+        assert_eq!(
+            bob.endpoint.body(message).await.unwrap_err().outcome(),
+            Outcome::TargetBurned
+        );
+    }
     a.close().await;
 }
 

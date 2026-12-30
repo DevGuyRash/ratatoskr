@@ -403,6 +403,23 @@ impl SequencedTxn for SqliteSequencedTxn {
         let s = self.space;
         self.session.call(move |db| { let mut q=db.prepare("SELECT seq FROM queue_pointers WHERE space_id=?1 AND recipient=?2 ORDER BY seq").map_err(sqlite_error)?; let rows=q.query_map(params![s.as_bytes(),recipient.as_bytes()],|r|r.get::<_,i64>(0)).map_err(sqlite_error)?; rows.map(|r|i64_u64(r.map_err(sqlite_error)?,"sequence").map(Seq)).collect() }).await
     }
+    async fn clear_pointer(&mut self, recipient: DeviceId, seq: Seq) -> StoreResult<()> {
+        let space = self.space;
+        self.session
+            .call(move |db| {
+                db.execute(
+                    "DELETE FROM queue_pointers WHERE space_id=?1 AND recipient=?2 AND seq=?3",
+                    params![
+                        space.as_bytes(),
+                        recipient.as_bytes(),
+                        u64_i64(seq.0, "sequence")?
+                    ],
+                )
+                .map_err(sqlite_error)?;
+                Ok(())
+            })
+            .await
+    }
     async fn prune_acknowledged(&mut self, recipient: DeviceId) -> StoreResult<u64> {
         let space = self.space;
         self.session.call(move |db| {

@@ -370,6 +370,33 @@ async fn a_bound_http_use_places_the_credential_at_the_pinned_origin_and_returns
     assert_eq!(entry.event, LedgerEvent::Use);
     assert_eq!(entry.use_class, Some(UseClass::Mediated(MraClass::Mra3)));
     assert_eq!(entry.use_name, "bound:acme-http:create_order");
+    let encoded = serde_json::to_value(entry).unwrap();
+    let signed: rtk_proto::Signed<rtk_proto::Receipt> =
+        serde_json::from_value(encoded["receipt"].clone()).expect("secret-used receipt");
+    let receipt = signed
+        .verify(&world.custodian.identity().statement_key)
+        .unwrap();
+    assert_eq!(receipt.kind(), rtk_proto::ReceiptKind::SecretUsed);
+    assert!(receipt.kind().is_claim());
+    assert_eq!(
+        rtk_custodian::UseLedgerEntry::verify_receipt(
+            answer.ledger.as_ref().unwrap(),
+            &world.custodian.identity().statement_key,
+        )
+        .unwrap(),
+        Some(receipt)
+    );
+    let panel = world.custodian.explain(policy.handle).await.unwrap();
+    assert!(panel.ledger.contains(answer.ledger.as_ref().unwrap()));
+    assert_eq!(receipt.observed_at(), entry.at);
+    assert_eq!(
+        receipt.subject(),
+        &rtk_proto::ReceiptSubject::SecretUse {
+            handle: policy.handle,
+            use_name: "bound:acme-http:create_order".into(),
+            destination: world.fake.origin.clone(),
+        }
+    );
     assert_eq!(entry.destination, world.fake.origin);
     assert_eq!(entry.attempt, Some(attempt_id));
     assert_eq!(entry.outcome, None);
@@ -695,6 +722,13 @@ async fn redirects_are_not_followed_and_lost_or_oversized_answers_are_outcome_un
         Outcome::OutcomeUnknown { reason: None }
     );
     assert_eq!(world.fake.seen().len(), 1, "the redirect was not followed");
+    let entries = world.custodian.ledger(policy.handle, 0).await.unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.statement.event == LedgerEvent::Use)
+    );
+    assert!(entries.iter().all(|e| e.statement.receipt.is_none()));
     world.acme.lock().unwrap().redirect = false;
 
     world.acme.lock().unwrap().oversize = true;
