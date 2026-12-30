@@ -418,3 +418,73 @@ async fn operational_network_limits_affect_the_daemon_after_configuration_restar
             .await,
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_signer_promotes_only_the_exact_daemon_run() {
+    use rtk_labels::evidence::{EvidenceKind, EvidenceRun, ResultTarget, RunOutcome};
+    use std::process::Command;
+    let binary = support::binary("rtkd", "rtkd").await;
+    let signer = tempfile::tempdir().unwrap();
+    let key = Command::new(&binary)
+        .args(["release", "signer-key", "--state-dir"])
+        .arg(signer.path())
+        .output()
+        .unwrap();
+    assert!(key.status.success(), "{key:?}");
+    let key: rtk_crypto::VerifyingKey = serde_json::from_slice(&key.stdout).unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let config = rtkd_core::config::DaemonConfig::from_json(
+        &serde_json::to_vec(&serde_json::json!({"trust":{"release_signers":[key]}})).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(state.path().join("daemon.toml"), config.to_toml().unwrap()).unwrap();
+    let daemon = Daemon::resume_binary(state, binary.clone()).await;
+    let before = completed(daemon.call::<ops::Evidence>(&Empty {}).await).manifest;
+    let runs = tempfile::tempdir().unwrap();
+    let id: rtk_types::CapabilityId = "core.typed-outcomes".parse().unwrap();
+    let run = EvidenceRun {
+        build_hash: before.build_hash,
+        configuration: before.configuration.clone(),
+        case: "daemon-evidence".into(),
+        completed_at: rtk_types::Timestamp::UNIX_EPOCH,
+        target: ResultTarget::Capability(id.clone()),
+        kind: EvidenceKind::Implementation,
+        outcome: RunOutcome::Passed,
+    };
+    std::fs::write(
+        runs.path().join("case.rce"),
+        rtk_codec::to_vec(&run).unwrap(),
+    )
+    .unwrap();
+    let collected = signer.path().join("collector.json");
+    xtask::evidence::publish(&binary, &before.configuration, runs.path(), &collected).unwrap();
+    let digest =
+        data_encoding::HEXLOWER.encode(&rtk_crypto::sha256(&std::fs::read(&collected).unwrap()));
+    let promote = |configuration: &str| {
+        Command::new(&binary)
+            .args(["release", "sign-evidence", "--state-dir"])
+            .arg(signer.path())
+            .arg("--binary")
+            .arg(&binary)
+            .arg("--collector")
+            .arg(&collected)
+            .args(["--sha256", &digest, "--configuration", configuration])
+            .output()
+            .unwrap()
+    };
+    assert!(!promote("different").status.success());
+    let signed = promote(&before.configuration);
+    assert!(signed.status.success(), "{signed:?}");
+    std::fs::write(
+        daemon.state.path().join("evidence-manifest.json"),
+        signed.stdout,
+    )
+    .unwrap();
+    let after = completed(daemon.call::<ops::Evidence>(&Empty {}).await).manifest;
+    assert_eq!(after.results[0].run(), &run);
+    assert!(after.capabilities[&id].records(rtk_types::EvidenceStatus::ImplementedUnproven));
+    assert!(!after.capabilities[&id].meets_requirement());
+    after
+        .verify(&key, &before.build_hash, &before.configuration)
+        .unwrap();
+}
