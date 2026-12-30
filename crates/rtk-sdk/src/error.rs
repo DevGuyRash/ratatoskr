@@ -324,6 +324,10 @@ impl HasOutcome for SdkError {
 
     fn explanation(&self) -> Option<String> {
         match self {
+            Self::Identity(rtk_identity::IdentityError::AdmissionRejected { check: rtk_identity::AdmissionCheck::ClientClass }) =>
+                Some("This space excludes devices running code served by the host. Join from a native client.".into()),
+            Self::Kt(rtk_kt::KtError::NoQuorum | rtk_kt::KtError::Stale) =>
+                Some("Check the configured independent witnesses and refresh the key log. Retry with a fresh checkpoint signed by the required witnesses.".into()),
             SdkError::AudienceChanged(..) | SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),

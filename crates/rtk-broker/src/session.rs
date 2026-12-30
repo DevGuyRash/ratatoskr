@@ -66,6 +66,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | crate::burn_feed::CLOSED
                 | crate::read_claim::READ_CLAIM
                 | crate::read_claim::CLAIM_WITH_EVIDENCE
+                | "space.forwarders.read"
                 | crate::retention_policy::READ
                 | "retention.policy"
                 | "endpoint.evidence"
@@ -172,6 +173,7 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
         caps::SIGNATURE_BINDING => matches!(
             op,
             core_ops::CURSOR_READ
+                | "space.forwarders.read"
                 | wire::ops::BLOB_GET
                 | wire::ops::SPACE_SEARCH
                 | wire::ops::JOIN_CARD
@@ -3306,6 +3308,20 @@ where
             sessions.end(shared, session);
             Ok(Vec::new())
         }
+        (caps::SIGNATURE_BINDING, "space.forwarders.read") => {
+            let request: wire::ForwardersRead = frame.open()?;
+            // Apply the same current-member check as a policy read.
+            ask_session(session, retry, handle(shared, request.space), |reply| {
+                Command::CurrentPolicy { caller, reply }
+            })
+            .await?;
+            let via = shared
+                .federation
+                .as_ref()
+                .map(|f| f.forwarders(request.space))
+                .unwrap_or_default();
+            Ok(vec![Frame::wrap(0, &via)?])
+        }
         (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
             let request: crate::retention_policy::Read = frame.open()?;
             let current = ask_session(session, retry, handle(shared, request.space), |reply| {
@@ -4921,6 +4937,9 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             frame.open::<wire::ReportsRead>().ok()?.space
         }
         (caps::SIGNATURE_BINDING, core_ops::CURSOR_READ) => frame.open::<CursorRead>().ok()?.space,
+        (caps::SIGNATURE_BINDING, "space.forwarders.read") => {
+            frame.open::<wire::ForwardersRead>().ok()?.space
+        }
         (caps::SIGNATURE_BINDING, crate::retention_policy::READ) => {
             frame.open::<crate::retention_policy::Read>().ok()?.space
         }

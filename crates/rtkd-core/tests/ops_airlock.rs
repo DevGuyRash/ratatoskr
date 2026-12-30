@@ -689,3 +689,63 @@ async fn conversations_cross_in_the_daemon_and_a_member_can_still_invite() {
     c.close().await;
     fixture.close().await;
 }
+
+/// §7.6. A member-operated log permits a native Team to work locally, but a
+/// signed group requirement for independent witnesses must never be dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_team_admission_stops_when_independent_witnesses_are_required() {
+    let fixture = governance::Fixture::with_stranger(3).await;
+    let creator = &fixture.members[0];
+    let peer = &fixture.members[1];
+    let endpoint = creator.endpoint();
+    let local = endpoint.space_info(fixture.space).await.unwrap();
+    assert_eq!(local.label, rtk_types::ConfidentialityLabel::Sealed);
+    assert!(local.members.contains(&peer.principal()));
+
+    let template = creator
+        .release_template(rtk_policy::SpaceTemplate::Team)
+        .unwrap();
+    let options = rtk_sdk::space_management::CreationOptions {
+        name: "witnessed team".into(),
+        policy: None,
+        confidentiality: template.policy.confidentiality,
+        discoverability: template.policy.discoverability,
+        group: rtk_mls::GroupPolicy {
+            witness_keys: (0..2)
+                .map(|_| {
+                    rtk_crypto::SigningKey::generate(
+                        &mut rand_core::OsRng,
+                        rtk_crypto::KeyClass::Device,
+                    )
+                    .verifying_key()
+                })
+                .collect(),
+            ..Default::default()
+        },
+        retention: None,
+        default_burn: None,
+        witness_k: Some(2),
+        kt_max_staleness: None,
+        verified_within: None,
+    };
+    let space = endpoint
+        .create_named_space(template, rtk_sdk::SpaceKind::Group, options)
+        .await
+        .unwrap();
+    let invitation = endpoint.invite(space, peer.principal()).await.unwrap();
+    let rtk_sdk::JoinDecision::Offer(offer) = peer
+        .endpoint()
+        .consider_invitation(invitation)
+        .await
+        .unwrap()
+    else {
+        panic!("peer consents to the same Team template");
+    };
+    let error = endpoint.admit(*offer).await.unwrap_err();
+    assert_eq!(error.outcome(), Outcome::PolicyInputStale);
+    assert!(error.explanation().unwrap().contains("refresh the key log"));
+    let after = endpoint.space_info(space).await.unwrap();
+    assert_eq!(after.epoch, 0);
+    assert!(!after.members.contains(&peer.principal()));
+    fixture.close().await;
+}

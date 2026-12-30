@@ -375,7 +375,7 @@ impl Endpoint {
                 state,
                 last_verified,
                 sending_stopped: record.state != SpaceState::Active,
-                automation_paused: crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?,
+                automation_paused: crate::dispatch::automation_paused(ctx, &record)?,
             })
         })
         .await

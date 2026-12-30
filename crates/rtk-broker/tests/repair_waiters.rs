@@ -475,6 +475,7 @@ async fn proxies<P: JournalApplier + Clone + 'static, J: JournalStore + Clone + 
             hops_left: MAX_HOPS,
         },
         origin: Box::new(Origin {
+            forwarders: Vec::new(),
             certificate: who.certificate.clone(),
             credential: who.credential.clone(),
             probationary: false,

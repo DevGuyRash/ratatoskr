@@ -214,6 +214,12 @@ fn label_order_and_embedded_wording_are_exact() {
         labels::evaluate(&input, now).render(),
         "sealed. Sequencer: member-embedded. No remote operator. No independent witnesses."
     );
+    input.operator.declares_enrollment_service = true;
+    input.release_trust_independent = false;
+    let text = labels::evaluate(&input, now).render();
+    assert!(text.contains("No independent witnesses."));
+    assert!(text.contains("host operates enrollment service"));
+    assert!(text.contains("independence from host unknown"));
 }
 
 #[test]
@@ -228,6 +234,7 @@ fn host_trusting_members_are_named_as_open_paths() {
     }];
     let decision = labels::evaluate(&input, Timestamp::from_millis(1_000));
     assert_eq!(decision.label, ConfidentialityLabel::Sealed);
+    assert!(decision.render().contains("host-trusting device"));
     assert!(
         decision
             .open_paths
@@ -3822,6 +3829,13 @@ fn all_current_label_inputs_name_the_path_that_prevents_host_confidentiality() {
         ),
         (
             Placement::Service {
+                operator: None,
+                infrastructure: Some(independent.clone()),
+            },
+            ConfidentialityLabel::Sealed,
+        ),
+        (
+            Placement::Service {
                 operator: Some(independent),
                 infrastructure: None,
             },
@@ -3870,7 +3884,7 @@ fn all_current_label_inputs_name_the_path_that_prevents_host_confidentiality() {
     cases.push((input, "policy enables host-readable exports"));
     let mut input = base_input();
     input.release_trust_independent = false;
-    cases.push((input, "release trust: same party as host"));
+    cases.push((input, "release trust: independence from host unknown"));
     let mut input = base_input();
     input.operator.declares_release_signer = true;
     cases.push((input, "release trust: same party as host"));

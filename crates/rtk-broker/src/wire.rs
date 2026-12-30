@@ -1135,6 +1135,36 @@ macro_rules! frame_body {
     };
 }
 
+/// §18.7. Ask the sequencer about forwarding brokers observed on this space.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardersRead {
+    /// Only members may learn this route.
+    pub space: SpaceId,
+}
+
+/// A forwarding broker's own signed public statement. Its key identifies
+/// the corresponding entry in the federation path, never an identity authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forwarder {
+    /// Broker signing key.
+    pub key: rtk_crypto::VerifyingKey,
+    /// Public operator statement (§3.8).
+    pub statement: rtk_kt::SignedOperatorStatement,
+}
+
+/// Statements observed on requests since the sequencer started.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forwarders {
+    /// The distinct forwarding brokers observed here.
+    pub operators: Vec<Forwarder>,
+}
+
+frame_body!(
+    ForwardersRead,
+    caps::SIGNATURE_BINDING,
+    "space.forwarders.read"
+);
+frame_body!(Forwarders, caps::SIGNATURE_BINDING, "space.forwarders");
 frame_body!(ReportsRead, caps::SIGNATURE_BINDING, ops::REPORTS_READ);
 frame_body!(KeptReports, caps::SIGNATURE_BINDING, ops::REPORTS_KEPT);
 frame_body!(SpaceCreate, caps::SIGNATURE_BINDING, ops::SPACE_CREATE);

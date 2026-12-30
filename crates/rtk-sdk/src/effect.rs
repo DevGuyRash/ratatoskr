@@ -692,7 +692,7 @@ pub(crate) fn verify_local_permit(
         crate::space::host_export_gate(ctx, &space::load(ctx.tx, source)?)?;
     }
     crate::approval::committed(ctx.tx, permit.space, permit.request, &log.approvals)?;
-    if crate::dispatch::automation_paused(ctx.tx, ctx.now, &space)?
+    if crate::dispatch::automation_paused(ctx, &space)?
         || crate::andon::on_own_work(ctx, permit.space)?.stop_execution
     {
         return Err(Outcome::PolicyDenied.into());
@@ -1172,7 +1172,7 @@ impl EffectRunner {
                     });
                 // Space warnings pause automation. Stop-execution holds running effects;
                 // pause-dispatch is checked when starting claims or dispatch (§20, §14.5).
-                let paused = crate::dispatch::automation_paused(ctx.tx, ctx.now, &record)?
+                let paused = crate::dispatch::automation_paused(ctx, &record)?
                     || crate::andon::on_own_work(ctx, message.space)?.stop_execution;
                 let resync = crate::rejoin::resync_held(ctx.tx, message.space)?;
                 let request = crate::request::load(ctx.tx, message.space, request_id)?

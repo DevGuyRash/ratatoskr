@@ -868,32 +868,25 @@ impl SecurityAnswer {
         }
         Self::new(QuestionId::Ux2, TypedAnswer::PreSend(answer), text)
     }
-    /// The current label is the newest range of the space's own immutable history.
+    /// Statements and evidence can change before the next sequenced history range.
     pub fn confidentiality(
         space: SpaceId,
+        current: &crate::LabelDecision,
         history: &LabelHistory,
         roster: &CryptographicMembershipInventory,
         plaintext: &PlaintextInventory,
         objects: &ExportedObjects,
         operator_statement: Vec<String>,
     ) -> Self {
-        let decision = history.current().map(|record| &record.decision);
         let answer = ConfidentialityAnswer {
             space,
-            label: decision.and_then(|decision| decision.presentable_label()),
-            label_text: decision.map_or_else(
-                || "No confidentiality label is established for this space here.".into(),
-                |decision| decision.render(),
-            ),
-            open_paths: decision
-                .map(|decision| {
-                    decision
-                        .open_paths
-                        .iter()
-                        .map(|path| path.description.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
+            label: current.presentable_label(),
+            label_text: current.render(),
+            open_paths: current
+                .open_paths
+                .iter()
+                .map(|p| p.description.clone())
+                .collect(),
             history: history.render(),
             epoch: roster.epoch.0,
             roster: roster
@@ -919,6 +912,8 @@ impl SecurityAnswer {
             answer.exported_objects.as_str(),
         ]
         .join("\n");
+        text.push('\n');
+        text.push_str(crate::catalog::SEQUENCER_ASSURANCE);
         text.push_str(&format!(
             "\n{} device{} can read what is sent now (epoch {}):",
             answer.roster.len(),
@@ -954,6 +949,18 @@ impl SecurityAnswer {
     pub fn visibility(answer: Visibility) -> Self {
         let text = answer.render();
         Self::new(QuestionId::Ux5, TypedAnswer::Visibility(answer), text)
+    }
+    /// An L0 handle is fetched anonymously. It has an issuer, but the
+    /// protocol permits no redemptions of it (§13.5).
+    pub fn unlisted(issued: Vec<(LinkId, PrincipalId)>) -> Self {
+        let mut answer = Self::visibility(Visibility::Unlisted {
+            handles: issued.iter().map(|(id, _)| *id).collect(),
+        });
+        for (id, creator) in issued {
+            answer.text.push_str(&format!("\n{creator} issued {id}."));
+        }
+        answer.text.push_str(" L0 handles provide instructions only. They cannot be redeemed. Readers and onward copies are unknown.");
+        answer
     }
     pub fn disclosure(answer: DisclosureAnswer) -> Self {
         let text = answer.summary();
@@ -1284,7 +1291,7 @@ impl SecurityAnswer {
             .iter()
             .map(|view| GuaranteeLine::new(view, checked))
             .collect();
-        let text = guarantees
+        let mut text = guarantees
             .iter()
             .map(|line| {
                 let mut text = match &line.unavailable {
@@ -1303,6 +1310,22 @@ impl SecurityAnswer {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        if guarantees.iter().any(|g| {
+            matches!(
+                g.id.as_str(),
+                "host-confidentiality" | "metadata" | "confidentiality"
+            )
+        }) {
+            text.push_str(&format!("\n{}\nWhat the host sees in a sealed space\n{}\nWhat sealing hides from the broker\n{}\nWhat the host can still do\n{}",
+                crate::catalog::SEQUENCER_ASSURANCE,
+                crate::HOST_VISIBLE_METADATA.join("\n"),
+                crate::HOST_INVISIBLE.join("\n"),
+                crate::HOST_CAPABILITIES.join("\n")));
+        }
+        if guarantees.iter().any(|g| g.id.starts_with("secret")) {
+            text.push_str("\nSecret use limits and residual risks by use class\n");
+            text.push_str(&crate::catalog::secret_disclosures(None));
+        }
         Self::new(
             QuestionId::Ux18,
             TypedAnswer::Guarantee(GuaranteeAnswer { guarantees }),

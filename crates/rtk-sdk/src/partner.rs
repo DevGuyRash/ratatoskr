@@ -388,6 +388,7 @@ pub(crate) fn admission_log(
     trust: &TrustAnchors,
     record: &SpaceRecord,
     org: OrgId,
+    current: rtk_types::ConfidentialityLabel,
 ) -> Result<(KtTrust, usize)> {
     // An org the list does not name yet is an input to wait for, like a root nobody told this
     // endpoint of: the others may have taken the commit already.
@@ -401,10 +402,13 @@ pub(crate) fn admission_log(
     // An empty snapshot is an unwitnessed space. A later installation change
     // cannot silently opt it into a quorum, or opt a witnessed space out.
     if record.group.witness_keys.is_empty() {
+        if current == rtk_types::ConfidentialityLabel::HostConfidential {
+            return Err(rtk_kt::KtError::NoQuorum.into());
+        }
         return Ok((kt, 0));
     }
     if founding.kt.witnesses.is_member_operated() {
-        return Err(Outcome::PolicyInputStale.into());
+        return Err(rtk_kt::KtError::NoQuorum.into());
     }
     let asked = u8::try_from(record.policy.witness_k)
         .map_err(|_| SdkError::Outcome(Outcome::PolicyDenied))?;

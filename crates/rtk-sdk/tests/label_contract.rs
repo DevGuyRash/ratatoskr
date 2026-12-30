@@ -356,6 +356,10 @@ async fn the_endpoint_label_tracks_witnessed_kt_and_current_host_export_policy()
     let inventory_info = alice.endpoint.space_info(inventory_space).await.unwrap();
     assert_eq!(inventory_info.label, ConfidentialityLabel::Sealed);
     assert!(
+        !inventory_info.label_text.contains("LR-09"),
+        "an unrelated custodian does not serve the gateway's delegates"
+    );
+    assert!(
         inventory_info
             .label_text
             .contains("host-operated default-build gateway")

@@ -495,6 +495,7 @@ async fn room_for_the_cluster(env: Env) {
             space,
             session: SessionId::from_bytes([7; 16]),
             origin: Box::new(Origin {
+                forwarders: Vec::new(),
                 certificate: bob.certificate.clone(),
                 credential: bob.credential.clone(),
                 probationary: false,

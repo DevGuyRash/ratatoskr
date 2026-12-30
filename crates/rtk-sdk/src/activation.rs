@@ -172,13 +172,13 @@ fn require(tx: &Tx<'_>, id: ActivationId) -> Result<ActivationRun> {
 
 /// Whether agent automation holds off from `record`'s space: a warning pauses it (§20), or an
 /// andon is engaged (§14.5). Its content then reaches no agent, in a briefing or otherwise.
-pub(crate) fn held_off(ctx: &Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
-    Ok(dispatch::automation_paused(ctx.tx, ctx.now, record)?
+pub(crate) fn held_off(ctx: &mut Ctx<'_>, record: &space::SpaceRecord) -> Result<bool> {
+    Ok(dispatch::automation_paused(ctx, record)?
         || crate::andon::on_own_work(ctx, record.space)?.engaged())
 }
 
 /// The spaces whose content may go into a briefing now.
-fn briefed_spaces(ctx: &Ctx<'_>) -> Result<Vec<space::SpaceRecord>> {
+fn briefed_spaces(ctx: &mut Ctx<'_>) -> Result<Vec<space::SpaceRecord>> {
     let me = ctx.principal()?;
     let mut spaces = Vec::new();
     for record in space::all(ctx.tx)? {
@@ -266,7 +266,7 @@ fn taken(tx: &Tx<'_>, space: SpaceId) -> Result<u64> {
 
 /// The agent takes a wake now. Its briefing says nothing of a space that automation holds off
 /// from, so what waits there still needs a wake of its own.
-pub(crate) fn take(ctx: &Ctx<'_>) -> Result<()> {
+pub(crate) fn take(ctx: &mut Ctx<'_>) -> Result<()> {
     for record in briefed_spaces(ctx)? {
         let taken = taken(ctx.tx, record.space)?.wrapping_add(1);
         ctx.tx.put(TAKEN, record.space.as_bytes(), &taken)?;

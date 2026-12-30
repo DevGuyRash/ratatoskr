@@ -279,6 +279,8 @@ async fn daemon_labels_keep_history_and_enforce_signed_destination_policy_after_
         "Members declare that content in this space reaches:",
         "Objects shared outside this space:",
         "open-sealed",
+        "Sequencer equivocation (verified)",
+        "Hosted models process the plaintext",
     ] {
         assert!(
             view.label_text.contains(line),

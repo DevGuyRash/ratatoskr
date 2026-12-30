@@ -2671,6 +2671,24 @@ async fn ambiguous_handle(env: Env) {
     r.stop().await;
 }
 
+/// The last hop of these two-broker routes supplies its own signed statement.
+async fn send_routed(peer: &mut FakePeer, mut message: PeerMessage) {
+    if let PeerMessage::Request { route, origin, .. } = &mut message
+        && route.path.len() == 2
+    {
+        assert_eq!(route.path[1], peer.id);
+        origin.forwarders.push(rtk_broker::wire::Forwarder {
+            key: peer.key.verifying_key(),
+            statement: rtk_kt::sign_operator_statement(
+                rtk_broker::operator_statement(&operator()),
+                &peer.key,
+            )
+            .unwrap(),
+        });
+    }
+    peer.send(&message).await;
+}
+
 /// The same authenticated home session arrives directly and via a forwarding peer.
 async fn two_routes(env: Env) {
     let (r, org, mut h, mut q, ..) = two_neighbors(&env, true).await;
@@ -2698,8 +2716,11 @@ async fn two_routes(env: Env) {
             },
         )
         .unwrap();
-        peer.send(&forwarded(id.into(), path, space, session, &bob, frame))
-            .await;
+        send_routed(
+            peer,
+            forwarded(id.into(), path, space, session, &bob, frame),
+        )
+        .await;
         let frames = response(peer, id.into()).await;
         let end = frames[0].open::<rtk_proto::CursorEnd>().unwrap();
         assert_eq!((end.space, end.through), (space, through));
@@ -2707,6 +2728,17 @@ async fn two_routes(env: Env) {
             h.send(&PeerMessage::Ended { device, session }).await;
         }
     }
+    // A previous disclosure does not authorize a later omission.
+    let mut path = route(home, 5);
+    path.path.push(q.id);
+    path.hops_left -= 1;
+    let frame = Frame::wrap(7, &read(space)).unwrap();
+    q.send(&forwarded(5, path, space, session, &bob, frame))
+        .await;
+    assert_eq!(
+        refused(&response(&mut q, 5).await[0]),
+        Outcome::TargetUnavailable
+    );
     q.send(&PeerMessage::Ended { device, session }).await;
     alice.close().await;
     drop((h, q));
@@ -2737,8 +2769,11 @@ async fn another_route(env: Env) {
         };
         let frame = Frame::wrap(7, &read).unwrap();
         let session = SessionId::from_bytes(random16());
-        peer.send(&forwarded(id.into(), path, space, session, &bob, frame))
-            .await;
+        send_routed(
+            peer,
+            forwarded(id.into(), path, space, session, &bob, frame),
+        )
+        .await;
         let frames = response(peer, id.into()).await;
         let end = frames[0]
             .open::<rtk_proto::CursorEnd>()
@@ -2777,8 +2812,7 @@ async fn reader_after_a_request_of(env: Env, other_session: bool) {
     path.path.push(q.id);
     path.hops_left -= 1;
     let through_q = if other_session { earlier } else { later };
-    q.send(&forwarded(2, path, space, through_q, &bob, ask()))
-        .await;
+    send_routed(&mut q, forwarded(2, path, space, through_q, &bob, ask())).await;
     response(&mut q, 2).await[0]
         .open::<rtk_proto::CursorEnd>()
         .unwrap();
@@ -2842,8 +2876,11 @@ async fn reader_renewed_credential(env: Env, another: bool) {
         };
         let frame = Frame::wrap(7, &read).unwrap();
         let session = SessionId::from_bytes(random16());
-        peer.send(&forwarded(id.into(), path, space, session, &bob, frame))
-            .await;
+        send_routed(
+            peer,
+            forwarded(id.into(), path, space, session, &bob, frame),
+        )
+        .await;
         let frames = response(peer, id.into()).await;
         if frames[0].open::<Refused>().is_ok() {
             assert_eq!(refused(&frames[0]), Outcome::TargetUnavailable);
@@ -4006,6 +4043,7 @@ fn forwarded(
         space,
         session: home,
         origin: Box::new(Origin {
+            forwarders: Vec::new(),
             certificate: origin.certificate.clone(),
             credential: origin.credential.clone(),
             probationary: false,
@@ -6069,6 +6107,18 @@ async fn relayed_space(env: Env) {
     assert_eq!(got[0].body().unwrap(), b"from alice");
     let from_bob = send_text(&mut bob, space, 1, b"from bob").await;
     from_bob.annotation.verify(&q.key).expect("sequenced by Q");
+    for member in [&mut alice, &mut bob] {
+        let operators: rtk_broker::wire::Forwarders = open_or_refusal(
+            &member
+                .call(&rtk_broker::wire::ForwardersRead { space })
+                .await,
+        )
+        .unwrap();
+        assert_eq!(operators.operators.len(), 1);
+        let relay = &operators.operators[0];
+        assert_eq!(relay.key, r.key);
+        relay.statement.verify(&r.key).unwrap();
+    }
     let bob_seq = from_bob.annotation.statement.seq.0;
     assert_eq!(bob_seq, seq + 1);
     for client in [&mut alice, &mut bob] {

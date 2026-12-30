@@ -282,7 +282,7 @@ pub(crate) async fn state_custody(runtime: &EndpointRuntime, client: &BrokerClie
         .state_standing(
             client,
             crate::second_device::host_mark(runtime.principal()),
-            crate::platform::device_classes(runtime.device()),
+            runtime.device_classes(),
             keys,
         )
         .await

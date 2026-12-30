@@ -568,6 +568,22 @@ async fn the_host_never_sees_sealed_fields(backend: Backend) {
     }
     planted.0.push(("previous exporter", previous));
     c.close().await;
+
+    // The header policy must not copy an endpoint-only right onto the wire.
+    let private =
+        rtk_policy::Right::new(format!("ext:{}", planted.text("an extension right"))).unwrap();
+    let id = alice
+        .endpoint
+        .extend_authority(&a, space, alice.principal, [private.clone()].into())
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let granted = alice
+        .endpoint
+        .authority_view(space, alice.principal)
+        .await
+        .unwrap();
+    assert!(granted.rights.contains(&private));
     a.close().await;
     b.close().await;
 

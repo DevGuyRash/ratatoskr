@@ -49,6 +49,8 @@ pub struct EndpointRuntime {
     enrollment: Option<Arc<RemoteBrokerProvision>>,
     /// What this device asks to be when it enrolls.
     enrolls_as: EnrollAs,
+    // The live adapter view also supplies the signed member declaration (§17.1).
+    pub(crate) adapters: Arc<std::sync::Mutex<Option<Arc<crate::agent::Adapters>>>>,
     device: DeviceId,
     release: SigningKey,
     state_dir: PathBuf,
@@ -964,6 +966,7 @@ impl EndpointRuntime {
             principal,
             enrollment: None,
             enrolls_as: EnrollAs::Agent,
+            adapters: Default::default(),
             device: endpoint.device(),
             endpoint,
             release,
@@ -1321,6 +1324,24 @@ impl EndpointRuntime {
     }
     pub(crate) fn state_directory(&self) -> &Path {
         &self.state_dir
+    }
+    pub(crate) fn device_classes(&self) -> rtk_identity::DeviceClasses {
+        let mut classes = crate::platform::device_classes(self.device);
+        if matches!(self.enrolls_as, EnrollAs::Agent) {
+            let adapters = self
+                .adapters
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let view = adapters.as_ref().map(|a| a.view(self.principal));
+            classes.wake_tier = view
+                .as_ref()
+                .map_or(rtk_types::WakeTier::E, |v| v.wake_tier);
+            // Confinement of a single invocation never certifies this whole device.
+            if view.is_none_or(|v| v.enforcement == rtk_types::EnforcementClass::X0) {
+                classes.enforcement = rtk_types::EnforcementClass::X0;
+            }
+        }
+        classes
     }
     pub fn device(&self) -> DeviceId {
         self.device

@@ -102,10 +102,7 @@ pub(crate) fn needs_comparison(ctx: &mut Ctx<'_>, record: &SpaceRecord) -> Resul
     {
         return Ok(false);
     }
-    Ok(
-        record.policy.policy.min_label == ConfidentialityLabel::HostConfidential
-            || space::view(ctx, record.space)?.label == ConfidentialityLabel::HostConfidential,
-    )
+    Ok(space::protection(ctx, record)? == ConfidentialityLabel::HostConfidential)
 }
 
 /// Judge the join request that `requester` made in the exchange `asked` by what the space is now.

@@ -2755,6 +2755,13 @@ fn foreign_delivery(
                 app.sender,
             ))));
         }
+        // Use the pre-commit roster at the sequenced time. The proposed leaf must
+        // never be able to lower the very label deciding whether it may enter.
+        let label = if labeled_commit {
+            crate::label_state::live_label(ctx, record)?
+        } else {
+            record.policy.policy.min_label
+        };
         with_mls(ctx, |p, v| {
             let group = Group::from_space(space_id);
             match group.process(p, &mls, &header, v)? {
@@ -2781,7 +2788,7 @@ fn foreign_delivery(
                         tx,
                         (now, at),
                         &inner.trust,
-                        record,
+                        (record, label),
                         header.statement.policy_generation,
                         &group.info(p, v)?.members,
                         &summary,

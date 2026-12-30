@@ -71,6 +71,8 @@ pub struct Pki {
     /// By how many days the clock of a device enrolled now runs ahead when it dates its first
     /// certificate, the one document of an enrollment nobody can make again.
     pub certified_ahead: std::sync::atomic::AtomicU64,
+    /// Whether a newly enrolled device runs code served by its host (§3.4).
+    pub host_serves_code: std::sync::atomic::AtomicBool,
 }
 
 impl Pki {
@@ -245,6 +247,7 @@ impl Pki {
             clock,
             pool,
             certified_ahead: std::sync::atomic::AtomicU64::new(0),
+            host_serves_code: Default::default(),
         }
     }
 
@@ -864,6 +867,12 @@ impl Member {
         .unwrap();
         let proof = endpoint.enrollment_proof(&ticket, &token).unwrap();
         let claim = ticket.redeem(&token, &proof, now).unwrap();
+        let served = &pki.host_serves_code;
+        let class = if served.load(std::sync::atomic::Ordering::Relaxed) {
+            ClientClass::HostTrusting
+        } else {
+            ClientClass::Native
+        };
         let nonce = rand16(&mut rng);
         let home_bound = !matches!(origin, EnrollmentOrigin::Legacy);
         let principal = if home_bound {
@@ -872,14 +881,7 @@ impl Member {
             PrincipalId::from_bytes(nonce)
         };
         let mut template = ticket
-            .certificate_template(
-                &claim,
-                principal,
-                ClientClass::Native,
-                custody,
-                now,
-                Some(claim.device),
-            )
+            .certificate_template(&claim, principal, class, custody, now, Some(claim.device))
             .unwrap();
         template.issued_at = template.issued_at.saturating_add(DurationMs::from_days(
             pki.certified_ahead

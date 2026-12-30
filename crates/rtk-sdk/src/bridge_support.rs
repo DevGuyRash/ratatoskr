@@ -223,17 +223,15 @@ impl Endpoint {
 }
 
 impl Endpoint {
-    /// Let the owner of a space this endpoint created run the named outbound-effect
-    /// operations there (PRD §10.6, §17.6). Bridge and notify operations are registered
-    /// vocabulary, not default member rights; the broker's owner role must name them before
-    /// the endpoint's own native-policy intersection admits a request for them. The change is
-    /// a new broker policy generation and is a no-op when the rights are already held.
+    /// Authorize a carrier's owner (§10.6, §17.6). Publish only rights that the
+    /// broker checks. Endpoint-only operation names stay inside MLS (§3.3).
     pub async fn authorize_outbound_ops(
         &self,
         client: &crate::BrokerClient,
         space: SpaceId,
         operations: Vec<rtk_policy::Right>,
     ) -> Result<()> {
+        let operations = crate::local_broker::broker_rights(&operations);
         // Concurrent registrations must see the preceding policy acknowledgement
         // before deciding whether to extend the same carrier owner role.
         let lock = crate::endpoint::shared_lock(&self.inner.outbound_policy_locks, space);

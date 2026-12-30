@@ -1,11 +1,7 @@
 //! Production projection into the single PRD §23.3 combination registry (spec 18).
 //! Facts come from certified leaves, signed declarations, policy, and the endpoint's verified
 //! release/KT state. The action's owning evaluator remains responsible for its operation facts.
-use crate::{
-    Result,
-    endpoint::Ctx,
-    space::{SpacePolicy, SpaceRecord},
-};
+use crate::{Result, endpoint::Ctx, space::SpacePolicy};
 use rtk_labels::{
     ConfigFacts,
     inventory::{DestinationKind, PlaintextInventory},
@@ -114,38 +110,32 @@ pub(crate) fn facts(
         }
     }
     facts.gateway_custodian = declarations.iter().any(|d| {
-        let destinations = &d.declaration().destinations;
-        destinations
-            .iter()
-            .any(|v| matches!(v.kind, DestinationKind::Gateway))
-            && destinations
-                .iter()
-                .any(|v| matches!(v.kind, DestinationKind::SecretCustodian { .. }))
+        let declaration = d.declaration();
+        let destinations = &declaration.destinations;
+        input.roster.iter().any(|member| {
+            member.certificate.device == declaration.device
+                && member.certificate.principal == declaration.member
+        }) && destinations.iter().any(|gateway| {
+            matches!(gateway.kind, DestinationKind::Gateway)
+                && matches!(
+                    gateway.placement,
+                    rtk_labels::inventory::Placement::Service {
+                        operator: Some(_),
+                        ..
+                    }
+                )
+                && destinations.iter().any(|v| {
+                    matches!(v.kind, DestinationKind::SecretCustodian { .. })
+                        && v.placement == gateway.placement
+                })
+                && destinations.iter().any(|v| {
+                    matches!(v.kind, DestinationKind::Delegate { .. })
+                        && v.placement == gateway.placement
+                })
+        })
     });
     Ok(facts)
 }
-pub(crate) fn report(
-    ctx: &Ctx<'_>,
-    record: &SpaceRecord,
-    input: &LabelInputs,
-    inventory: &PlaintextInventory,
-    declarations: &[rtk_labels::inventory::SequencedDeclaration],
-) -> Result<rtk_labels::CombinationReport> {
-    let facts = facts(
-        ctx,
-        declarations,
-        &record.policy,
-        &record.group.history,
-        input,
-        inventory,
-    )?;
-    #[cfg(feature = "calls")]
-    let facts = crate::calls::label_facts(ctx, record.space, facts)?;
-    let mut report = rtk_labels::combinations::validate(&facts);
-    scope_to_space(&mut report);
-    Ok(report)
-}
-
 /// Only these predicates have all their inputs in the current space projection.
 /// The owning operations check the others when submitted. A default false value
 /// in this snapshot says nothing about the outcome of those checks.

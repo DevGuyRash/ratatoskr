@@ -290,6 +290,20 @@ A space has at most one moderator who receives reports (PRD §9.4), and `rtk spa
 
 A message can no longer be reported once the reporter's copy has burned. `rtk report preserve` keeps a sealed copy that only the declared moderator can open. `rtk burn` asks for that decision where it matters: it burns nothing until `preserve_for_report` is true or false. A kept copy is good for the moderator declared when it was made; after a change, preserve the message again while you still hold it. Only the reporter and the moderator can burn a report.
 
+## What the host can see
+
+Run `rtk space get SPACE` for the current label and `rtk security readers SPACE` for devices, plaintext recipients, operators and history. The label describes new content. A host-served device cannot join while the policy minimum or the current label is host-confidential. A host-trusting device already present prevents that label for as long as it remains. Removing it cannot erase earlier exposure. An enrollment service whose independence is unknown also prevents the claim.
+
+A local Team or direct space founded on a member-operated key log can admit native clients without independent witnesses. It stays sealed. Once the space requires independent witnesses or earns host confidentiality, admission needs a fresh checkpoint with the required signatures. If the witnesses are unavailable, restore contact and refresh the key log before retrying.
+
+A sealed space still reveals metadata. Run `rtk security guarantee SPACE --guarantee metadata` for the broker's view, including the policy it enforces. Run `rtk security guarantee SPACE` for the full list and the limits of each kind of secret use. `rtk explain secret` shows the risks for the uses allowed on a particular handle. A hosted model processes the plaintext sent to it.
+
+Forwarding brokers see headers. Their signed operator statements appear as inline data links when observed by the sequencer. A sequencer restart clears its observations until traffic resumes. This endpoint keeps statements it already saw. Conflicting orders become detectable when members compare records.
+
+Use `rtk security visibility SPACE` to see who issued each live L0 handle. A reader gets instructions and can pass them on. No redemption records who read them. `rtk adapter status` gives the local agent tier. Other members see the tier last signed at identity maintenance. R3 means an installed endpoint and says nothing about whether a wake starts the agent.
+
+Use `rtk security verification SPACE` to check for a pause. Loss of previously observed independent witnesses or host confidentiality under the current policy pauses automation, as does a host declaration of a plaintext service, enrollment service or release signer. A sealed installation that has never had independent witnesses does not acquire that protection merely by choosing a template.
+
 ## When a space stops
 
 `rtk space recovery` shows what stops work in a space and whose signatures say so (PRD §4.6, §7.7, §19). `rtk space recover` takes one step at a time:
