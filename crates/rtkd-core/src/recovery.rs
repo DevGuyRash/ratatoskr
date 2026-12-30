@@ -446,6 +446,7 @@ pub(crate) fn backup_key_name(key: &X25519Public) -> String {
     feature = "remote-custodian",
     target_os = "linux",
     target_os = "macos",
+    target_os = "freebsd",
     windows
 ))]
 pub(crate) fn printed_backup_key(text: &[u8]) -> Result<Signed<BackupKeyBinding>> {
@@ -555,7 +556,12 @@ pub async fn open_backup(backup: &Path, key_file: &Path) -> Result<()> {
 }
 
 /// Give only the key of this backup to the installed custodian (§7.9, §17.5).
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub async fn restore_custody(
     service: crate::service::Service,
     backup: &Path,

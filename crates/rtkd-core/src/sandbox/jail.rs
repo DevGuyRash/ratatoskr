@@ -32,6 +32,8 @@ const SYSTEM: [&str; 11] = [
     "/etc/ssl",
     crate::service::PREFIX,
 ];
+/// What `ldconfig(8)` wrote.
+const LINKER: &str = "/var/run/ld-elf.so.hints";
 /// `devfsrules_jail` in `/etc/defaults/devfs.rules`: the devices that every program needs, and no other.
 const DEVICE_RULES: &str = "ruleset=4";
 
@@ -121,6 +123,12 @@ impl Jail {
             &within("/tmp"),
         )
         .await?;
+        // Where the run-time linker finds the libraries of installed programs.
+        if let Ok(hints) = std::fs::read(LINKER) {
+            let at = within(LINKER);
+            std::fs::create_dir_all(at.parent().unwrap_or(&root))?;
+            std::fs::write(&at, hints)?;
+        }
         if let Some(workspace) = workspace {
             let at = within(WORKSPACE);
             mount("nullfs", "nosuid", text(workspace)?, &at).await?;

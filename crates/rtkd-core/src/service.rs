@@ -1,9 +1,9 @@
 //! The system install (PRD §17.5, §20.1): one signed `rtkd` run by systemd on Linux, launchd on
-//! macOS or the Windows service manager under separate service identities, so that a custodian
+//! macOS, rc.d on FreeBSD or the Windows service manager under separate service identities, so that a custodian
 //! earns SC-2.
 //!
-//! This module owns the names and the unit text and stages them without privileges. `systemd` and
-//! `macos` hold what each system does its own way, under the same names. `install`
+//! This module owns the names and the unit text and stages them without privileges. `systemd`,
+//! `macos` and `freebsd` hold what each system does its own way, under the same names. `install`
 //! applies, upgrades and removes an installation as root; [`Installation`] is what a running
 //! service reads back and verifies. Installed artifacts do not earn a class: a class needs the
 //! live construction, verified by [`crate::custody`]'s service peer.
@@ -18,23 +18,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "freebsd")]
+mod freebsd;
 mod launchd;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+mod plain;
+mod rcd;
+#[cfg(target_os = "freebsd")]
+use freebsd as manager;
+#[cfg(target_os = "macos")]
+use macos as manager;
+#[cfg(target_os = "linux")]
+use systemd as manager;
 #[cfg(target_os = "linux")]
 mod systemd;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 mod install;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 mod installation;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub use install::{SystemInstaller, uninstall};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 use installation::configuration;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub(crate) use installation::credential_file;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 pub use installation::{Access, Installation, administered, adopt, credential, own_installer};
 #[cfg(windows)]
 mod windows;
@@ -44,8 +55,8 @@ pub(crate) mod windows_acl;
 mod windows_install;
 #[cfg(all(target_os = "linux", feature = "cell-hypervisor"))]
 pub(crate) use installation::{cell_init, veiled_programs};
-#[cfg(target_os = "macos")]
-pub use macos::{await_custodian, notify_ready};
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub use plain::{await_custodian, notify_ready};
 #[cfg(target_os = "linux")]
 pub use systemd::notify_ready;
 #[cfg(windows)]
@@ -100,7 +111,7 @@ pub struct GatewayRelease {
 /// Where the installed executable lives: root-owned, so that no service or agent identity can
 /// replace what runs.
 pub const PREFIX: &str = "/opt/ratatoskr";
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 fn gateway_program() -> PathBuf {
     Path::new(PREFIX).join("rtk-gateway")
 }
@@ -117,13 +128,15 @@ pub const CONSTRUCTION: &str = if cfg!(windows) {
     rtk_labels::platform::WINDOWS_SERVICE_ACCOUNT
 } else if cfg!(target_os = "macos") {
     rtk_labels::platform::MACOS_SERVICE_IDENTITY
+} else if cfg!(target_os = "freebsd") {
+    rtk_labels::platform::FREEBSD_SERVICE_IDENTITY
 } else {
     rtk_labels::platform::LINUX_SERVICE_IDENTITY
 };
-/// Where the services' sockets are. macOS has no `/run` and empties `/var/run` at every start,
+/// Where the services' sockets are. macOS and FreeBSD have no `/run` and empty `/var/run` at every start,
 /// where a service without privileges could not make its directory again.
 #[cfg(not(windows))]
-const RUNTIME: &str = if cfg!(target_os = "macos") {
+const RUNTIME: &str = if cfg!(any(target_os = "macos", target_os = "freebsd")) {
     "/var/lib/rtk-run"
 } else {
     "/run"
@@ -195,6 +208,23 @@ impl Service {
             Self::Bridge(_) => format!("rtkd-custodian-{}.service", self.name()),
         }
     }
+    /// The names this system's service manager knows the service and its custodian by.
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    fn label(self) -> String {
+        if cfg!(target_os = "freebsd") {
+            self.rcd_name()
+        } else {
+            self.launchd_label()
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    fn custodian_label(self) -> String {
+        if cfg!(target_os = "freebsd") {
+            self.custodian_rcd_name()
+        } else {
+            self.custodian_launchd_label()
+        }
+    }
     /// The operator reaches a gateway only through its own management
     /// socket. It has no daemon API or operator seed.
     pub(crate) fn credentials(self) -> &'static [&'static str] {
@@ -244,7 +274,7 @@ impl Service {
             .join("control.sock")
     }
     /// The service whose private state `directory` is.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     pub(crate) fn of_state(directory: &Path) -> Option<Self> {
         use BridgePlatform::*;
         [Email, Slack, Github, Discord, Sms, Teams, Voice]
@@ -269,7 +299,12 @@ pub fn custody_root() -> PathBuf {
 
 /// Only public trust history leaves the installer's private directory. The same installation
 /// supplies every service, including bridges, and replaces this file with the executable.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 fn release_history(channel: &rtk_kt::ReleaseChannel) -> Result<Vec<u8>> {
     let history = channel
         .history()
@@ -279,7 +314,12 @@ fn release_history(channel: &rtk_kt::ReleaseChannel) -> Result<Vec<u8>> {
 
 pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::MonitorChannel>> {
     use rtk_kt::channel::MonitorChannel;
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     if Service::of_state(state).is_some() || Service::of_state(&state.canonicalize()?).is_some() {
         return configuration(Service::Endpoint, "release-history")?
             .map(|bytes| {
@@ -293,7 +333,12 @@ pub(crate) fn monitor_channel(state: &Path) -> Result<Option<rtk_kt::channel::Mo
 }
 
 /// The service administrator's broker pin is independent of the user daemon and KT material.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn feed_broker(
     service: Service,
 ) -> Result<Option<crate::endpoint::RemoteBrokerProvision>> {
@@ -302,7 +347,12 @@ pub(crate) fn feed_broker(
         .transpose()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn partner_list(
     service: Service,
 ) -> Result<Option<rtk_proto::Signed<rtk_sdk::PartnerList>>> {
@@ -315,7 +365,12 @@ pub(crate) fn partner_list(
 /// §17.5): the root of its org, from the broker's connection, and the log, each as the installer
 /// put it there. `None` where the installation was given no such connection. One that runs its own
 /// broker is its own authority and log, and has nothing independent to pin.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins>> {
     let (Some(broker), Some(log)) = (
         configuration(service, "broker")?,
@@ -333,7 +388,12 @@ pub(crate) fn key_pins(service: Service) -> Result<Option<rtk_custodian::KeyPins
 /// What the person's recovery code says their backups are sealed to, as the administrator gave it
 /// for `service` (§7.9). Nothing here knows the signer in force: the administrator vouches for it,
 /// and the daemon checks it.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn backup_key(
     service: Service,
 ) -> Result<Option<rtk_proto::Signed<rtk_identity::BackupKeyBinding>>> {
@@ -345,7 +405,12 @@ pub(crate) fn backup_key(
 /// What an installer keeps of the text `rtkd recovery backup-key` printed, after it told the
 /// administrator which code that is: an agent may have changed the file, and only the person can
 /// tell.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 fn given_backup_key(printed: &[u8]) -> Result<Vec<u8>> {
     let binding = crate::recovery::printed_backup_key(printed)?;
     eprintln!(
@@ -367,14 +432,16 @@ pub struct SystemInstallRequest {
     pub cells: bool,
     /// Whether a sandbox launcher is installed, which starts the machines agents are confined in.
     pub launcher: bool,
+    /// The account whose agents a message wakes. Only rc.d's scripts name it.
+    pub operator: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstallFile {
     pub relative_path: PathBuf,
     pub text: String,
 }
-/// The generated text: units, accounts and directories relative to `/etc`, or launchd's
-/// definitions relative to `/Library/LaunchDaemons`.
+/// The generated text: units, accounts and directories relative to `/etc`, launchd's definitions
+/// relative to `/Library`, or rc.d's scripts relative to `/usr/local/etc/rc.d`.
 #[derive(Clone, Debug)]
 pub struct SystemInstall {
     pub files: Vec<InstallFile>,
@@ -468,6 +535,8 @@ impl SystemInstall {
     pub fn native(request: &SystemInstallRequest) -> Result<Self> {
         if cfg!(target_os = "macos") {
             Self::launchd(request)
+        } else if cfg!(target_os = "freebsd") {
+            Self::rcd(request)
         } else {
             Self::systemd(request)
         }
@@ -479,6 +548,15 @@ impl SystemInstall {
         }
         Ok(Self {
             files: launchd::definitions(executable, &request.services, request.launcher),
+        })
+    }
+    pub fn rcd(request: &SystemInstallRequest) -> Result<Self> {
+        let executable = checked(request)?;
+        if request.cells {
+            return Err(Error::absent("a veiled cell needs Linux"));
+        }
+        Ok(Self {
+            files: rcd::definitions(executable, &request.services, &request.operator)?,
         })
     }
     pub fn systemd(request: &SystemInstallRequest) -> Result<Self> {

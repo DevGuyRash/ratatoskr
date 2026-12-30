@@ -68,7 +68,7 @@ impl MachineId {
         MachineId(bytes)
     }
 
-    /// Detect the systemd/D-Bus machine ID on Linux, the hardware UUID on macOS or the Windows
+    /// Detect the systemd/D-Bus machine ID on Linux, the hardware UUID on macOS, the host UUID on FreeBSD or the Windows
     /// installation GUID.
     pub fn detect() -> Result<Self, KeyStoreError> {
         if cfg!(target_os = "linux") {
@@ -88,6 +88,13 @@ impl MachineId {
             && !id.trim().is_empty()
         {
             return Ok(MachineId(id.trim().as_bytes().to_vec()));
+        }
+        // `rc.d/hostid` keeps it from start to start.
+        #[cfg(target_os = "freebsd")]
+        if let Ok(text) = fs::read_to_string("/etc/hostid")
+            && !text.trim().is_empty()
+        {
+            return Ok(MachineId(text.trim().as_bytes().to_vec()));
         }
         // The C interface to it is unsafe; Apple ships this tool with every system.
         #[cfg(target_os = "macos")]

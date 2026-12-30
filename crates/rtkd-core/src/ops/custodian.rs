@@ -61,6 +61,7 @@ pub(super) async fn dispatch(
             #[cfg(any(
                 target_os = "linux",
                 target_os = "macos",
+                target_os = "freebsd",
                 windows,
                 feature = "remote-custodian"
             ))]
@@ -75,6 +76,7 @@ pub(super) async fn dispatch(
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -84,6 +86,7 @@ pub(super) async fn dispatch(
     #[cfg(not(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     )))]

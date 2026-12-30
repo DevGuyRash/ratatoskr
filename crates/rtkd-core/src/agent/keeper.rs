@@ -1,7 +1,8 @@
 //! The keeper process of an activated agent (PRD §11.7, §12.6, §17.5): `rtkd agent-keeper`.
 //!
 //! `rtk-adapters` owns its protocol. This module supplies the platform's confinement, X2: the
-//! launcher's construction on Linux, and a virtual machine on macOS and Windows. The only route
+//! launcher's construction on Linux, and a virtual machine on macOS and Windows, and a jail on
+//! FreeBSD. The only route
 //! out of either is the local API of the agent's own daemon.
 use crate::{Error, Result};
 use rtk_adapters::activation::{Confined, RunSettings};
@@ -13,7 +14,7 @@ pub fn run() -> Result<()> {
         .map_err(|error| Error::refused(error.outcome(), "agent keeper"))
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
 fn confine(
     settings: &RunSettings,
     briefing: String,
@@ -23,7 +24,12 @@ fn confine(
         .map_err(|error| error.reason().unwrap_or("virtual machine").to_owned())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+)))]
 fn confine(_: &RunSettings, _: String) -> std::result::Result<Box<dyn Confined>, String> {
     Err("agent confinement is not built for this platform".into())
 }
@@ -40,7 +46,7 @@ fn confine(
 
 /// The agent in a virtual machine of its own ([`crate::sandbox::machine`]). Its command is one of
 /// the operator's image, which also holds the `rtk` it reaches the daemon with.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "freebsd", windows))]
 mod machine {
     use super::*;
     use crate::platform::{
@@ -126,6 +132,10 @@ mod machine {
         // Nothing of the host's file system is there, so its paths mean nothing inside.
         environment.insert(
             "PATH".into(),
+            // The jail has this installation's `rtk` there.
+            #[cfg(target_os = "freebsd")]
+            "/opt/ratatoskr:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+            #[cfg(not(target_os = "freebsd"))]
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         );
         environment.insert("HOME".into(), WORKSPACE.into());

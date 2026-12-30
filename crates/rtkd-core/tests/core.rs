@@ -401,7 +401,7 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
     for (platform, construction) in [
         (Platform::MacOs, "virtual machine"),
         (Platform::Windows, "user installs"),
-        (Platform::FreeBsd, "jail/VNET"),
+        (Platform::FreeBsd, "jails"),
     ] {
         let host = HostProbe::unsupported(platform);
         let report = classify(&host, ClassContext::default());
@@ -415,10 +415,6 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
         let guidance = report.s2_guidance.unwrap();
         assert!(guidance.contains("rtk install --system"));
         assert!(guidance.contains("rtkd remote-custodian"));
-        assert_eq!(
-            guidance.contains("unavailable in this build"),
-            !matches!(platform, Platform::MacOs | Platform::Windows)
-        );
         assert_eq!(
             report.require_s2().unwrap_err().outcome(),
             Outcome::UnsupportedForRecipient
@@ -446,6 +442,12 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
     };
     let missing = classify(&host, context).x2_unavailable.unwrap().reason;
     assert!(missing.contains("virtual machine") && missing.contains("no image"));
+    let mut host = HostProbe::unsupported(Platform::FreeBsd);
+    host.sandbox.failed_layer = Some("no VNET".into());
+    let report = classify(&host, context);
+    assert!(!report.tier_one);
+    let missing = report.x2_unavailable.unwrap().reason;
+    assert!(missing.contains("jail") && missing.contains("no VNET"));
     let mut host = HostProbe::unsupported(Platform::Linux);
     host.sandbox.failed_layer = Some("Landlock FullyEnforced".into());
     let report = classify(&host, ClassContext::default());
@@ -499,6 +501,7 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         services: [Service::Endpoint, Service::Bridge(BridgePlatform::Slack)].into(),
         cells,
         launcher: true,
+        operator: "operator-account".into(),
     };
     assert_eq!(
         SystemInstall::launchd(&request(true))
@@ -560,7 +563,104 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// What rc.d is told: `daemon` runs every service and every custodian under its own user, with its
+/// own seeds, and starts it again however it ends. Only the launcher stays root.
+#[cfg(unix)]
+#[test]
+fn rcd_scripts_give_each_service_and_custodian_its_own_user_and_seeds() {
+    let request = |operator: &str, cells| SystemInstallRequest {
+        executable: "/opt/ratatoskr/rtkd".into(),
+        services: [Service::Endpoint, Service::Bridge(BridgePlatform::Slack)].into(),
+        cells,
+        launcher: true,
+        operator: operator.into(),
+    };
+    assert_eq!(
+        SystemInstall::rcd(&request("someone", true))
+            .unwrap_err()
+            .outcome(),
+        Outcome::CapabilityAbsent
+    );
+    // The name stands in a script that root runs.
+    for name in ["", "-u", "a b", "a;b", "$(id)", "a\"b", "a\nb"] {
+        assert_eq!(
+            SystemInstall::rcd(&request(name, false))
+                .unwrap_err()
+                .outcome(),
+            Outcome::Malformed,
+            "{name:?}"
+        );
+    }
+    let files: std::collections::BTreeMap<_, _> = SystemInstall::rcd(&request("someone", false))
+        .unwrap()
+        .files
+        .into_iter()
+        .map(|file| (file.relative_path.to_str().unwrap().to_owned(), file.text))
+        .collect();
+    assert_eq!(files.len(), 6);
+    for (name, user, command, after, seeded) in [
+        ("rtkd_launcher", "root", "sandbox-launcher", "", false),
+        (
+            "rtkd_starter",
+            "someone",
+            "agent-starter",
+            " rtkd_run",
+            false,
+        ),
+        (
+            "rtkd_run",
+            "rtk-endpoint",
+            "run --service",
+            " rtkd_custodian",
+            true,
+        ),
+        (
+            "rtkd_custodian",
+            "rtk-custodian",
+            "custodian --service endpoint",
+            "",
+            true,
+        ),
+        (
+            "rtkd_bridge_slack",
+            "rtk-bridge-slack",
+            "bridge slack --service",
+            " rtkd_custodian_bridge_slack",
+            true,
+        ),
+        (
+            "rtkd_custodian_bridge_slack",
+            "rtk-custodian",
+            "custodian --service bridge-slack",
+            "",
+            true,
+        ),
+    ] {
+        let text = &files[name];
+        assert!(text.starts_with("#!/bin/sh\n"));
+        assert!(text.ends_with("\nrun_rc_command \"$1\"\n"));
+        for expected in [
+            format!("# PROVIDE: {name}\n# REQUIRE: NETWORKING{after}\n"),
+            format!("\nname=\"{name}\"\n"),
+            format!("\nrcvar=\"{name}_enable\"\n"),
+            format!("\n: ${{{name}_enable:=\"YES\"}}\n"),
+            format!(
+                "\ncommand_args=\"-c -f -R 5 -P $pidfile -o /var/log/ratatoskr/{name}.log -u {user} /opt/ratatoskr/rtkd {command}\"\n"
+            ),
+        ] {
+            assert!(text.contains(&expected), "{expected} in {text}");
+        }
+        assert_eq!(
+            text.contains(&format!(
+                "\n{name}_env=\"CREDENTIALS_DIRECTORY=/etc/ratatoskr/handed/{name}\"\n"
+            )),
+            seeded
+        );
+        assert_eq!(text.contains("CREDENTIALS_DIRECTORY"), seeded);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 #[test]
 fn gateway_has_a_distinct_pair_of_accounts_and_its_own_link() {
     let request = SystemInstallRequest {
@@ -568,6 +668,7 @@ fn gateway_has_a_distinct_pair_of_accounts_and_its_own_link() {
         services: [Service::Endpoint, Service::parse("gateway").unwrap()].into(),
         cells: false,
         launcher: false,
+        operator: "operator-account".into(),
     };
     let units = SystemInstall::systemd(&request).unwrap();
     let read = |name: &str| {
@@ -619,6 +720,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         services: [Service::Endpoint, Service::Bridge(BridgePlatform::Email)].into(),
         cells: false,
         launcher: false,
+        operator: "operator-account".into(),
     })
     .unwrap();
     let files = install.write(&target).unwrap();
@@ -711,6 +813,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
                 services: [Service::Endpoint].into(),
                 cells: false,
                 launcher: false,
+                operator: "operator-account".into(),
             })
             .is_err()
         );
@@ -721,6 +824,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
         cells: false,
         launcher: false,
+        operator: "operator-account".into(),
     });
     if cfg!(feature = "voice") {
         assert!(
@@ -735,7 +839,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
 #[test]
 fn a_system_installation_requires_root_before_mutation() {
     let root = tempfile::tempdir().unwrap();

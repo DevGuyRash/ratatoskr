@@ -250,8 +250,8 @@ pub struct Installation {
     build: [u8; 32],
     /// The files whose recorded digest was checked, and what they looked like then.
     checked: Mutex<BTreeMap<PathBuf, Stamp>>,
-    #[cfg(target_os = "macos")]
-    grants: super::macos::Grants,
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    grants: super::plain::Grants,
 }
 impl Installation {
     /// Read the installation this host has, without yet verifying it.
@@ -270,7 +270,7 @@ impl Installation {
             build,
             receipt,
             checked: Mutex::default(),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             grants: Default::default(),
         })
     }
@@ -437,7 +437,7 @@ impl Installation {
             }
             checked.insert(path.clone(), now);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         self.grants.refuse(
             self.receipt
                 .files
@@ -459,7 +459,7 @@ impl Installation {
     pub fn verify_self(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
         let own = "/proc/self/exe";
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         let own = crate::process::program()?;
         if file_digest(File::open(own)?)? != self.build {
             return Err(Error::absent(

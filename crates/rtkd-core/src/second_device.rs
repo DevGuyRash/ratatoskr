@@ -496,7 +496,12 @@ async fn make_answer(
     Ok((text(&answer)?, answer.code()?))
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub(crate) fn require_root() -> Result<()> {
     // On Windows the service itself tells an administrator by the pipe they could open.
     #[cfg(unix)]
@@ -509,7 +514,12 @@ pub(crate) fn require_root() -> Result<()> {
 }
 
 /// The local API of the installed `service`, for root alone.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
     require_root()?;
     let access = crate::service::Access::load(service)?;
@@ -521,7 +531,12 @@ fn as_root(service: crate::service::Service) -> Result<rtk_api::LocalClient> {
 }
 
 /// What the service completed, or its refusal with the reason on the error output.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 async fn asked_as_root<O: rtk_api::Operation>(
     service: crate::service::Service,
     request: &O::Request,
@@ -550,7 +565,12 @@ async fn asked_as_root<O: rtk_api::Operation>(
 /// As root, admit a device of the installed `service`'s own principal (§17.5): the answer that
 /// device printed comes on the input, and what to carry back is printed. This executable is root's
 /// own, where `rtk` may lie in a directory the agents write to.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub async fn admit_as_root(service: crate::service::Service, code: String) -> Result<()> {
     // Nobody else is asked for the answer or told to wait.
     require_root()?;
@@ -592,7 +612,12 @@ pub async fn admit_as_root(service: crate::service::Service, code: String) -> Re
 
 /// As root, remove a device of the installed `service`'s own principal, also the one its person
 /// decides on: when that is lost, nobody else could.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub async fn revoke_as_root(
     service: crate::service::Service,
     device: rtk_types::DeviceId,
@@ -603,7 +628,12 @@ pub async fn revoke_as_root(
 }
 
 /// As root, expel `member` from the organization that the installed `service` runs.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub async fn expel_as_root(
     service: crate::service::Service,
     member: rtk_types::PrincipalId,
@@ -622,7 +652,12 @@ pub async fn expel_as_root(
 /// As root, object to the recovery of the installed `service`'s principal that is shown under
 /// `proposal` (§4.6). An objection stops whoever recovered from deciding for good, so on a system
 /// install it is root's or the person's own device's, and no agent's.
-#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "freebsd",
+    windows
+))]
 pub async fn object_as_root(
     service: crate::service::Service,
     proposal: rtk_types::ProposalId,

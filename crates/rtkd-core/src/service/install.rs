@@ -44,10 +44,6 @@
 //! A first installation has nothing to go back to and saves nothing; its next run goes on with the
 //! same accounts, seeds and stores. If a service of it served although another did not start, it
 //! stays installed, and the next run is an upgrade.
-#[cfg(target_os = "macos")]
-use super::macos as manager;
-#[cfg(target_os = "linux")]
-use super::systemd as manager;
 use super::{
     CONFIGURATION, CUSTODIAN_USER, PREFIX, RUNTIME, Service, SystemInstall, SystemInstallRequest,
     custody_root,
@@ -56,6 +52,7 @@ use super::{
         Receipt, cell_init, check_path, credential_file, executable, hex, operator_file,
         read_receipt, read_root_owned, served, within,
     },
+    manager,
 };
 use crate::{Error, Result, process::BridgePlatform};
 use rtk_env::Clock;
@@ -274,6 +271,7 @@ impl SystemInstaller {
         channel: &mut rtk_kt::ReleaseChannel,
         trust: &rtk_kt::ReleaseTrust,
         services: &BTreeSet<Service>,
+        operator: &str,
         old: Option<&Receipt>,
     ) -> Result<BTreeMap<PathBuf, Put>> {
         let root = self.root.as_path();
@@ -505,6 +503,7 @@ impl SystemInstaller {
             services: services.clone(),
             cells,
             launcher,
+            operator: operator.to_owned(),
         })?;
         for file in generated.files {
             let path = Path::new(manager::DEFINITIONS).join(file.relative_path);
@@ -571,7 +570,7 @@ impl SystemInstaller {
         {
             return Err(Error::refused(Outcome::NotFound, "installed service"));
         }
-        let plan = self.plan(&mut channel, &trust, &services, old.as_ref())?;
+        let plan = self.plan(&mut channel, &trust, &services, &operator, old.as_ref())?;
         let bytes =
             rtk_codec::to_vec(channel.trust()).map_err(|_| Error::malformed("release trust"))?;
         if read_root_owned(&pinned_trust(root), MAX_FILE)? != bytes {
@@ -650,7 +649,7 @@ impl SystemInstaller {
             });
         let Err(error) = applied else {
             give_up_undo(root)?;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             manager::say_what_still_reaches_the_keys();
             return Ok(());
         };
@@ -743,12 +742,12 @@ impl SystemInstaller {
         if old.is_none() {
             new.push((CUSTODIAN_USER.into(), custody_root()));
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         for service in services.difference(known) {
             manager::check_new_service(*service)?;
         }
         for (user, state) in new {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "freebsd"))]
             if Path::new(RUNTIME).join(&user).try_exists()? {
                 return Err(Error::denied("service runtime directory already exists"));
             }
@@ -1005,7 +1004,11 @@ fn forget(root: &Path) -> Result<()> {
 }
 
 fn mode(path: &Path) -> u32 {
-    if path == executable() || path == cell_init() || path == super::gateway_program() {
+    if path == executable()
+        || path == cell_init()
+        || path == super::gateway_program()
+        || cfg!(target_os = "freebsd") && path.starts_with(manager::DEFINITIONS)
+    {
         0o755
     } else {
         0o644

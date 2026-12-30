@@ -81,6 +81,7 @@ pub struct EndpointRuntime {
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -988,6 +989,7 @@ impl EndpointRuntime {
             #[cfg(any(
                 target_os = "linux",
                 target_os = "macos",
+                target_os = "freebsd",
                 windows,
                 feature = "remote-custodian"
             ))]
@@ -1023,13 +1025,24 @@ impl EndpointRuntime {
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
     pub fn with_custodian(self, custodian: crate::custody::Separated) -> Self {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         let installed = matches!(custodian, crate::custody::Separated::Service(_));
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        )))]
         let installed = false;
         // A runtime has one custodian for its life.
         let _ = self.custodian.set(custodian);
@@ -1039,7 +1052,12 @@ impl EndpointRuntime {
         }
     }
     /// The custodian of the system install this daemon belongs to, if it does.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub(crate) fn installed_custodian(&self) -> Option<&Arc<crate::custody::ServicePeer>> {
         match self.custodian.get() {
             Some(crate::custody::Separated::Service(peer)) => Some(peer),
@@ -1049,6 +1067,7 @@ impl EndpointRuntime {
     #[cfg(any(
         target_os = "linux",
         target_os = "macos",
+        target_os = "freebsd",
         windows,
         feature = "remote-custodian"
     ))]
@@ -1066,7 +1085,12 @@ impl EndpointRuntime {
         if let Some(configured) = config.broker_endpoint() {
             return Ok(Some(configured.to_owned()));
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         if self.installed_custodian().is_some() {
             return Ok(load_remote_provision(&self.state_dir)?.map(|provision| provision.endpoint));
         }
@@ -1099,7 +1123,12 @@ impl EndpointRuntime {
     /// start and without a session behind it, trying again until it can or `stop` is cancelled;
     /// the broker client then keeps the session. The custodian's class waits for this
     /// principal's KT entry, so the identity is maintained at once.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub async fn attach_provisioned(&self, stop: tokio_util::sync::CancellationToken) {
         let mut wait = std::time::Duration::from_secs(1);
         loop {

@@ -54,6 +54,8 @@ pub enum CustodianConstruction {
     LinuxIdentity,
     /// A dedicated role user under launchd.
     MacOsIdentity,
+    /// A dedicated role user under rc.d.
+    FreeBsdIdentity,
     /// A virtual service account of its own under the Windows service manager.
     WindowsServiceAccount,
     LinuxConfinement,
@@ -64,6 +66,8 @@ pub enum CustodianConstruction {
 pub const LINUX_SERVICE_IDENTITY: &str = "linux-system-service-identity";
 /// The same for [`CustodianConstruction::MacOsIdentity`].
 pub const MACOS_SERVICE_IDENTITY: &str = "macos-system-service-identity";
+/// The same for [`CustodianConstruction::FreeBsdIdentity`].
+pub const FREEBSD_SERVICE_IDENTITY: &str = "freebsd-system-service-identity";
 /// The same for [`CustodianConstruction::WindowsServiceAccount`].
 pub const WINDOWS_SERVICE_ACCOUNT: &str = "windows-virtual-service-account";
 
@@ -73,6 +77,8 @@ pub const LINUX_CONFINEMENT: &str = "linux-userns-landlock-seccomp";
 pub const MACOS_MACHINE: &str = "macos-virtualization-linux-vm";
 /// The same in the virtual machine of WSL containers.
 pub const WINDOWS_MACHINE: &str = "windows-wsl-linux-vm";
+/// A FreeBSD jail with a network stack of its own that has no interface to the host's.
+pub const FREEBSD_JAIL: &str = "freebsd-vnet-jail";
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct PlatformRow {
@@ -160,8 +166,8 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         platform: Platform::FreeBsd,
         install: InstallType::System,
         tier_one: false,
-        custodian: CustodianConstruction::Absent,
-        sandbox: None,
+        custodian: CustodianConstruction::FreeBsdIdentity,
+        sandbox: Some(FREEBSD_JAIL),
     },
     PlatformRow {
         platform: Platform::FreeBsd,
@@ -267,6 +273,9 @@ pub fn classify(
         }
         Some(CustodianConstruction::MacOsIdentity) => {
             (custody == CustodianClass::Sc2, MACOS_SERVICE_IDENTITY)
+        }
+        Some(CustodianConstruction::FreeBsdIdentity) => {
+            (custody == CustodianClass::Sc2, FREEBSD_SERVICE_IDENTITY)
         }
         Some(CustodianConstruction::WindowsServiceAccount) => {
             (custody == CustodianClass::Sc2, WINDOWS_SERVICE_ACCOUNT)

@@ -45,6 +45,8 @@ const MAX_CREDENTIAL: usize = 4096;
 /// Why no wake starts an agent of a system install, for `rtk adapter status`.
 pub(super) const ABSENT: &str = if cfg!(target_os = "linux") {
     "nothing starts it: run `systemctl --user enable --now rtkd-starter` as the account that operates this service"
+} else if cfg!(target_os = "freebsd") {
+    "it does not run: an administrator starts it with `service rtkd_starter start`"
 } else {
     "nothing starts it: it runs while the account that operates this service is logged in"
 };

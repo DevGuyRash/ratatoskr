@@ -124,6 +124,9 @@ windows-registry.workspace = true
 windows-service.workspace = true
 windows-sys.workspace = true
 
+[target.'cfg(target_os = "freebsd")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["mount", "sched", "resource", "term"] }
 landlock.workspace = true

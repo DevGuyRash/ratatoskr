@@ -1683,7 +1683,12 @@ impl<E: ApiExecutor> LocalApi<E> {
     }
     /// The API of an installed service (§17.5): for `operator`'s account, and for root, whom a
     /// caller is only by an elevation the operator's agents cannot make.
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        windows
+    ))]
     pub async fn bind_installed(
         socket: impl AsRef<FsPath>,
         operator: u32,

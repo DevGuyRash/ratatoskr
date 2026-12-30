@@ -180,6 +180,13 @@ pub fn prepare_service() -> Result<()> {
     prctl::set_dumpable(false).map_err(|_| Error::absent("process inspection suppression"))
 }
 
+/// The same on FreeBSD, where one setting keeps from both (`procctl(2)`, `PROC_TRACE_CTL`).
+#[cfg(target_os = "freebsd")]
+pub fn prepare_service() -> Result<()> {
+    rustix::process::set_dumpable_behavior(None, rustix::process::DumpableBehavior::NotDumpable)
+        .map_err(|_| Error::absent("process inspection suppression"))
+}
+
 /// Called only in a fresh binary entry, before a runtime or key loading. Both role and sandbox
 /// re-execs use this home for inherited-descriptor and parent-lifetime handling.
 #[cfg(target_os = "linux")]

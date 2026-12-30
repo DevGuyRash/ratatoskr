@@ -231,9 +231,7 @@ mod system {
 
     /// No other process may trace this one or read its memory.
     pub fn protect() -> Result<()> {
-        use rustix::process::{DumpableBehavior, set_dumpable_behavior};
-        set_dumpable_behavior(None, DumpableBehavior::NotDumpable)
-            .map_err(|_| Error::absent("guest process"))
+        crate::process::prepare_service()
     }
     pub fn observe(workspace: bool) -> Result<()> {
         for (name, missing) in [
@@ -254,7 +252,14 @@ mod system {
             return Err(Error::absent("the jail's program would have privileges"));
         }
         // The account's own folders are among the first things a jail must not show.
-        for outside in ["/home", "/usr/home", "/root", "/var", "/etc/master.passwd"] {
+        for outside in [
+            "/home",
+            "/usr/home",
+            "/root",
+            "/var/db",
+            "/var/lib",
+            "/etc/master.passwd",
+        ] {
             if std::path::Path::new(outside).exists() {
                 return Err(Error::absent("the jail sees other files of its host"));
             }

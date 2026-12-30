@@ -103,7 +103,12 @@ impl DispatchContext {
     /// The classes in force now. A system install verifies its custodian's construction afresh
     /// (§17.5), so damage, or a repair, shows at the next question.
     pub async fn current_classes(&self) -> rtk_api::dto::ClassReport {
-        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            windows
+        ))]
         if let Some(CustodianPeer::Service(peer)) = &self.custodian {
             match peer.classes(self.lifecycle.veiled_unavailable()).await {
                 Ok(classes) => return classes,
