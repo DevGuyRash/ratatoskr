@@ -661,14 +661,6 @@ pub fn notify_ready() -> Result<()> {
     Ok(())
 }
 
-/// Where the Windows service `name` writes what it has to say, begun anew at every start with the
-/// text of the start before kept beside it. No console shows it.
-pub fn log_file(name: &str) -> Result<File> {
-    let path = service_directory(name).join("service.log");
-    let _ = std::fs::rename(&path, path.with_extension("log.old"));
-    Ok(File::create(path)?)
-}
-
 /// One of the seeds the installer made for this service, which only its account and its
 /// custodian's can read.
 pub fn credential(name: &str) -> Result<Zeroizing<[u8; 32]>> {

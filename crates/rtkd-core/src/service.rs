@@ -52,8 +52,8 @@ use windows::configuration;
 pub(crate) use windows::leave_token;
 #[cfg(windows)]
 pub use windows::{
-    Access, Installation, administered, adopt, credential, log_file, notify_ready, open_token,
-    own_installer, run_as_service, stop_requested,
+    Access, Installation, administered, adopt, credential, notify_ready, open_token, own_installer,
+    run_as_service, stop_requested,
 };
 #[cfg(windows)]
 pub use windows_install::{SystemInstaller, uninstall};

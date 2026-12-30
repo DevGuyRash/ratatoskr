@@ -132,11 +132,18 @@ async fn run(options: Options) -> io::Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
-    rtk_env::on_main_stack(serve)
+    rtk_crypto::log::init(rtk_env::log::Program::Mcp, None);
+    rtk_api::register_diagnostics();
+    let code = rtk_env::on_main_stack(serve);
+    rtk_env::log::exit(code == std::process::ExitCode::SUCCESS);
+    code
 }
 
 fn serve() -> std::process::ExitCode {
-    let options = Options::parse();
+    let options = Options::try_parse().unwrap_or_else(|error| {
+        rtk_env::log::exit(error.exit_code() == 0);
+        error.exit()
+    });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(rtk_env::STACK)
         .enable_all()

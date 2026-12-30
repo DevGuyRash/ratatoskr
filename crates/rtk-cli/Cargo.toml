@@ -48,6 +48,7 @@ zeroize.workspace = true
 qrcodegen.workspace = true
 
 [features]
+dev-logs = ["rtk-env/dev-logs"]
 default = ["rehearse", "ohttp"]
 ohttp = ["rtk-sdk/ohttp"]
 rehearse = ["dep:rtk-harness"]

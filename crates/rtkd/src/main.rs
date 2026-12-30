@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand};
+use rtk_env::log::{self, Program, Step};
 use rtk_types::{HasOutcome, Outcome};
 use rtkd_core::{Error, Result, process::ProcessRole, service::Service};
 use std::{io::Read, path::PathBuf, sync::Arc};
@@ -931,28 +932,13 @@ fn main() {
     let code = match rtk_env::on_main_stack(entry) {
         Ok(()) => 0,
         Err(error) => {
+            log::failure(Step::Process, &error.outcome());
             eprintln!("{}", error);
             rtk_api::outcomes::exit_code(&error.outcome()) as i32
         }
     };
+    log::exit(code == 0);
     std::process::exit(code);
-}
-/// Logs go to stderr. Nothing secret is ever logged. Unless `RUST_LOG` says otherwise only the
-/// logs an extension module declared for export (PRD §16.2d), and an installed service's reasons
-/// for not attaching or not reporting SC-2 (§17.5), are shown: no other output of the daemon
-/// changes. A service on Windows has no stderr, so it writes to `file`.
-fn init_logging(file: Option<std::fs::File>) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new("off,rtk_extension=info,rtk_service=warn")
-    });
-    let output = tracing_subscriber::fmt().with_env_filter(filter);
-    let _ = match file {
-        Some(file) => output
-            .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(file))
-            .try_init(),
-        None => output.with_writer(std::io::stderr).try_init(),
-    };
 }
 /// The Windows service that `command` is run as, and the installed service it is or whose
 /// custodian it is.
@@ -979,15 +965,16 @@ fn windows_service(command: &Command) -> Result<Option<(String, Service)>> {
     })
 }
 fn entry() -> Result<()> {
-    let cli = Cli::parse();
+    rtk_api::register_diagnostics();
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        rtk_crypto::log::init(Program::Daemon, None);
+        log::exit(error.exit_code() == 0);
+        error.exit()
+    });
     #[cfg(windows)]
     if let Some((name, service)) = windows_service(&cli.command)? {
-        return rtkd_core::service::run_as_service(name.clone(), service, move || {
-            init_logging(rtkd_core::service::log_file(&name).ok());
-            execute(cli)
-        });
+        return rtkd_core::service::run_as_service(name, service, move || execute(cli));
     }
-    init_logging(None);
     execute(cli)
 }
 fn execute(cli: Cli) -> Result<()> {
@@ -1014,6 +1001,7 @@ fn execute(cli: Cli) -> Result<()> {
         #[cfg(feature = "broker")]
         {
             let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Broker)?;
+            rtk_crypto::log::init(Program::Broker, None);
             return runtime()?.block_on(rtkd_core::supervisor::run_child(
                 bootstrap,
                 rtkd_core::roles::enrollment_broker,
@@ -1028,6 +1016,7 @@ fn execute(cli: Cli) -> Result<()> {
     #[cfg(any(unix, windows))]
     if matches!(cli.command, Command::Authority) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Authority)?;
+        rtk_crypto::log::init(Program::Authority, None);
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
             bootstrap,
             rtkd_core::roles::authority,
@@ -1042,6 +1031,7 @@ fn execute(cli: Cli) -> Result<()> {
         let service = rtkd_core::service::Service::parse(service)?;
         #[cfg(target_os = "linux")]
         rtkd_core::process::prepare_service()?;
+        rtk_crypto::log::init(Program::Custodian, Some(service.custodian_state()));
         return runtime()?.block_on(async {
             rtkd_core::custody::run_service(service, async {
                 let _ = shutdown_signal().await;
@@ -1052,6 +1042,7 @@ fn execute(cli: Cli) -> Result<()> {
     #[cfg(any(unix, windows))]
     if matches!(cli.command, Command::Custodian { .. }) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Custodian)?;
+        rtk_crypto::log::init(Program::Custodian, None);
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
             bootstrap,
             rtkd_core::custody::run,
@@ -1060,6 +1051,7 @@ fn execute(cli: Cli) -> Result<()> {
     #[cfg(any(unix, windows))]
     if matches!(cli.command, Command::ExtHost) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::ExtHost)?;
+        rtk_crypto::log::init(Program::Extension, None);
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
             bootstrap,
             rtkd_core::extension::ext_host,
@@ -1068,11 +1060,39 @@ fn execute(cli: Cli) -> Result<()> {
     #[cfg(any(unix, windows))]
     if matches!(cli.command, Command::Witness { state_dir: None }) {
         let bootstrap = rtkd_core::supervisor::read_child_bootstrap(ProcessRole::Witness)?;
+        rtk_crypto::log::init(Program::Witness, None);
         return runtime()?.block_on(rtkd_core::supervisor::run_child(
             bootstrap,
             rtkd_core::roles::witness,
         ));
     }
+    let (program, state) = match &cli.command {
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        Command::Run { service: true, .. } => (Program::Daemon, Some(Service::Endpoint.state())),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        Command::GatewayService => (Program::Gateway, Some(Service::Gateway.state())),
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        Command::Bridge {
+            service: true,
+            platform,
+            ..
+        } => (
+            Program::Bridge,
+            Some(Service::parse(&format!("bridge-{platform}"))?.state()),
+        ),
+        Command::Bridge { .. } => (Program::Bridge, None),
+        Command::Broker { .. } => (Program::Broker, None),
+        Command::Verifier { .. } => (Program::Verifier, None),
+        Command::Witness { .. } => (Program::Witness, None),
+        #[cfg(any(unix, windows))]
+        Command::AgentKeeper => (Program::Keeper, None),
+        #[cfg(target_os = "linux")]
+        Command::AgentStarter => (Program::Starter, None),
+        #[cfg(feature = "remote-custodian")]
+        Command::RemoteCustodian { .. } => (Program::Custodian, None),
+        _ => (Program::Daemon, None),
+    };
+    rtk_crypto::log::init(program, state);
     match cli.command {
         #[cfg(all(any(unix, windows), feature = "broker"))]
         Command::Server { step } => runtime()?.block_on(server::run(step)),
@@ -1729,7 +1749,7 @@ fn execute(cli: Cli) -> Result<()> {
                     if let Some(announced) = announced
                         && let Err(error) = announced.withdraw().await
                     {
-                        tracing::warn!(outcome = %error.outcome(), "the LAN announcement was not withdrawn");
+                        log::failure(Step::Discovery, &error.outcome());
                     }
                     broker.shutdown().await;
                     stopped.map_err(Error::from)
@@ -2268,7 +2288,7 @@ async fn run(
         platform::{ClassContext, HostProbe, Platform, class_report},
         supervisor::{RestartPolicy, Supervisor, SupervisorPlan},
     };
-    let started = std::time::Instant::now();
+    let startup = log::Span::begin(Step::Attach, None);
     rtk_ipc::ensure_secure_socket_dir(&state_dir)?;
     let state_dir = state_dir.canonicalize()?;
     // Before anything of it reaches the network.
@@ -2314,7 +2334,7 @@ async fn run(
         }
         Ok(None) => Ok(false),
         Err(error) => {
-            tracing::error!(outcome = %error.outcome(), "the identity authority is not started");
+            log::failure(Step::Enrollment, &error.outcome());
             Err(error.outcome())
         }
     };
@@ -2322,7 +2342,8 @@ async fn run(
         .join("authority/enrollment-broker.toml")
         .try_exists()
         .unwrap_or_else(|error| {
-            tracing::warn!(%error, "cannot inspect optional enrollment broker configuration");
+            log::development_detail(Step::Enrollment, || error.to_string());
+            log::failure(Step::Enrollment, &Outcome::Failed);
             false
         });
     let enrollment_enabled = enrollment && cfg!(feature = "broker") && authority == Ok(true);
@@ -2332,7 +2353,7 @@ async fn run(
             required: false,
         });
     } else if enrollment {
-        tracing::warn!(outcome = %Outcome::CapabilityAbsent, "enrollment broker requires broker support and a provisioned authority");
+        log::refusal(Step::Enrollment, &Outcome::CapabilityAbsent);
     }
     // With a remote custodian and no authority, nothing is supervised.
     let supervisor = if plan.children.is_empty() {
@@ -2504,11 +2525,14 @@ async fn run(
         // resuming never recreates a missing store.
         let mut resume_again = false;
         let resumed = if endpoint.remote_broker(&config)?.is_none() {
-            endpoint.resume_embedded_broker().await.unwrap_or_else(|error| {
-                tracing::warn!(target: "rtk_service", %error, "the installation's broker did not start; trying again");
-                resume_again = true;
-                false
-            })
+            endpoint
+                .resume_embedded_broker()
+                .await
+                .unwrap_or_else(|error| {
+                    log::retry(Step::Broker, 1, &error.outcome());
+                    resume_again = true;
+                    false
+                })
         } else {
             false
         };
@@ -2520,7 +2544,7 @@ async fn run(
                 match endpoint.start_remote_broker(broker).await {
                     Ok(()) => true,
                     Err(error) => {
-                        tracing::warn!(outcome = %error.outcome(), "remote broker unavailable, endpoint remains offline");
+                        log::failure(Step::Attach, &error.outcome());
                         false
                     }
                 }
@@ -2607,6 +2631,7 @@ async fn run(
         let resuming = resume_again.then(|| {
             let context = context.clone();
             tokio::spawn(async move {
+                let mut attempt = 1;
                 let mut pause = std::time::Duration::from_secs(5);
                 loop {
                     tokio::select! {
@@ -2619,7 +2644,8 @@ async fn run(
                     match runtime.resume_embedded_broker().await {
                         Ok(_) => break,
                         Err(error) => {
-                            tracing::debug!(%error, "the installation's broker did not start")
+                            attempt += 1;
+                            log::retry(Step::Broker, attempt, &error.outcome());
                         }
                     }
                     pause = (pause * 2).min(std::time::Duration::from_secs(60));
@@ -2730,7 +2756,7 @@ async fn run(
         let mut signal_result = Ok(());
         let operator_runtime = context.endpoint()?;
         let retention_endpoint = operator_runtime.endpoint().clone();
-        tracing::debug!(target: "rtk_startup", elapsed = ?started.elapsed(), "serving local API");
+        startup.finish(None);
         let api_result = api
             .run(async {
                 let signal = shutdown_signal();
@@ -2747,21 +2773,22 @@ async fn run(
                     // Once admitted, the durable rewrap/removal pass finishes before shutdown
                     // releases its endpoint, key store or compute pool (PRD §7.10, §25 C1).
                     if let Err(error) = retention_endpoint.maintain_disclosure_details().await {
-                        tracing::error!(outcome = %error.outcome(), "disclosure retirement overdue; retrying at next tick");
+                        log::failure(Step::Disclosure, &error.outcome());
                     }
                     if let Err(error) = context.agents.maintain_disclosure_details().await {
-                        tracing::error!(outcome = %error.outcome(), "managed disclosure retirement overdue; retrying at next tick");
+                        log::failure(Step::Disclosure, &error.outcome());
                     }
                     let day = rtk_types::DurationMs::from_days(1).as_millis();
                     let now = retention_endpoint.now().as_millis();
                     let delay = (day - now % day).min(60_000);
-                    let deadline = tokio::time::Instant::now()
-                        + std::time::Duration::from_millis(delay);
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(delay);
                     // Monitor without requiring an inventory read. Failed reads retain the
                     // last authenticated statement; they never improve a label (PRD §3.8).
                     let monitor = async {
-                        if let Err(error) = operator_runtime.refresh_broker_operator_labels().await {
-                            tracing::warn!(outcome = %error.outcome(), "operator statement refresh failed");
+                        if let Err(error) = operator_runtime.refresh_broker_operator_labels().await
+                        {
+                            log::failure(Step::Operator, &error.outcome());
                         }
                         context.agents.refresh_operator_labels().await;
                         operator_runtime.renew_derivative_consent().await;
@@ -2774,9 +2801,9 @@ async fn run(
                             _ = context.lifecycle.shutdown.cancelled() => Ok(()),
                         }
                     };
-                    if let Some(result) = rtkd_core::wait_for_label_maintenance_tick(
-                        monitor, deadline, stopped,
-                    ).await {
+                    if let Some(result) =
+                        rtkd_core::wait_for_label_maintenance_tick(monitor, deadline, stopped).await
+                    {
                         signal_result = result;
                         break;
                     }

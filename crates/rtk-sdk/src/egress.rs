@@ -34,6 +34,25 @@ pub struct StandingPath {
     pub revoked: bool,
     pub description: String,
 }
+/// Local diagnostic recipients are visible before the member signs (§7.5).
+pub(crate) fn with_diagnostics(mut d: EgressDeclaration) -> Result<EgressDeclaration> {
+    use rtk_labels::inventory::Destination;
+    let mut recipient = Destination {
+        id: DestinationId([0; 16]),
+        name: rtk_env::log::NOTICE.into(),
+        kind: DestinationKind::Telemetry,
+        placement: Placement::EndpointLocal,
+    };
+    recipient.id = recipient.expected_id().map_err(error)?;
+    if !d.destinations.iter().any(|v| {
+        v.id == recipient.id || (v.kind == DestinationKind::Telemetry && v.name == recipient.name)
+    }) {
+        d.destinations.push(recipient);
+    }
+    d.persists_plaintext_to_disk |= rtk_env::log::DEVELOPMENT;
+    Ok(d)
+}
+
 fn error(e: rtk_labels::Error) -> SdkError {
     e.outcome().into()
 }
@@ -471,7 +490,10 @@ impl Endpoint {
             {
                 return Err(Outcome::PolicyDenied.into());
             }
-            let signed = Signed::sign(declaration, ctx.inner.keys().signing())?;
+            let signed = Signed::sign(
+                crate::egress::with_diagnostics(declaration)?,
+                ctx.inner.keys().signing(),
+            )?;
             SequencedDeclaration::verify(
                 signed.clone(),
                 &ctx.inner.keys().verifying_key(),

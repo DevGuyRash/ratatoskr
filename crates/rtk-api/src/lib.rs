@@ -20,6 +20,11 @@ mod sse;
 pub use client::{LocalClient, LocalStream};
 pub use sse::{SSE_END, SseDecoder, SseEvent, encode_sse_response};
 
+/// Bind diagnostic operation numbers to this build's closed registry.
+pub fn register_diagnostics() {
+    rtk_crypto::log::catalogue(|i| OperationId::ALL.get(i).map(|id| id.as_str()));
+}
+
 mod documents;
 pub mod dto;
 mod error;

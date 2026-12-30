@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+rtk-crypto.workspace = true
 rand_core.workspace = true
 rtk-types.workspace = true
 subtle.workspace = true
@@ -22,7 +23,6 @@ nix.workspace = true
 [target.'cfg(windows)'.dependencies]
 data-encoding.workspace = true
 interprocess.workspace = true
-rtk-crypto.workspace = true
 sha2.workspace = true
 widestring.workspace = true
 windows-permissions.workspace = true
