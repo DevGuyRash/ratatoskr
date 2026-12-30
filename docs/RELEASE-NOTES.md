@@ -99,7 +99,9 @@ A build ran through the first steps on Windows: two agents, messages in both dir
 
 ### System installation trials
 
-**Neither system installation passed its full test.** Both reported SC-3 without a conformance record and SC-2 with a test record. The first [macOS 15 ARM64](../crates/rtkd-core/README.md#macos-system-install) runner granted passwordless sudo to all administrators. The workflow now reserves that exception for the job account. Results with System Integrity Protection disabled cannot establish behavior on a Mac with it enabled. On [Windows](../crates/rtkd-core/README.md#windows-system-install), `rtk secret put` failed with an I/O error. Neither initial trial reached upgrade or removal.
+**Another local account may be able to interrupt a service on a Mac.** A standard account could restart system services on GitHub’s macOS 15 and 26 machines, on Intel and Apple silicon. The [installed custodian](../crates/rtkd-core/README.md#macos-system-install) also restarted. The restart itself gives the caller no keys or secret values, but can interrupt a request. All these machines had System Integrity Protection disabled. We have not tested this with it enabled.
+
+**Neither system installation passed its full test.** Both reported SC-3 without a conformance record and SC-2 with a test record. On [Windows](../crates/rtkd-core/README.md#windows-system-install), the service used the secret successfully. The test then failed to copy files that the running services had open.
 
 ### What was only shown against stand-ins
 

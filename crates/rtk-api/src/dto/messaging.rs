@@ -433,7 +433,7 @@ pub struct MessageSendRequest {
     pub wake_targets: Vec<PrincipalId>,
     #[schemars(with = "Option<Via<RetentionClass>>")]
     pub retention: Option<RetentionClass>,
-    pub burn: Option<BurnChoice>,
+    pub burn: Option<MessageBurnChoice>,
     #[schemars(with = "Option<Via<rtk_proto::DerivativePolicy>>")]
     pub derivative_policy: Option<rtk_proto::DerivativePolicy>,
 }
@@ -442,6 +442,23 @@ pub struct MessageSendRequest {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BurnChoice {
+    #[schemars(with = "Vec<Via<BurnTrigger>>")]
+    pub triggers: Vec<BurnTrigger>,
+    /// Accept a trigger that may fire before the space's retention floor: the message is then
+    /// hidden from every view at once and deleted at the floor. Without this such a send is
+    /// refused.
+    #[serde(default)]
+    pub hide_until_floor: bool,
+}
+
+/// When a message burns (PRD §8.3, §8.4), on top of what the space's default already requires.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MessageBurnChoice {
+    /// Same-space request for a message's operational or dispute close trigger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<Via<RequestId>>")]
+    pub request: Option<RequestId>,
     #[schemars(with = "Vec<Via<BurnTrigger>>")]
     pub triggers: Vec<BurnTrigger>,
     /// Accept a trigger that may fire before the space's retention floor: the message is then

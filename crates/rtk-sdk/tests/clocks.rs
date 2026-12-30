@@ -249,14 +249,15 @@ async fn the_number_and_not_the_date_says_which_decision_is_newer() {
     assert_eq!(room.says(name, &far).await, Err(Outcome::PolicyDenied));
     assert_eq!(room.decided().await, [None; 3]);
 
-    let wide = decision(1, DerivativeValue::Allow, FOUR);
+    // The refused one used up its number.
+    let wide = decision(2, DerivativeValue::Allow, FOUR);
     assert_eq!(room.says(name, &wide).await, Ok(()));
-    assert_eq!(room.decided().await, [Some((1, DerivativeValue::Allow)); 3]);
-    let withdrawn = decision(2, DerivativeValue::Deny, DurationMs::ZERO);
+    assert_eq!(room.decided().await, [Some((2, DerivativeValue::Allow)); 3]);
+    let withdrawn = decision(3, DerivativeValue::Deny, DurationMs::ZERO);
     assert!(withdrawn.published_at < wide.published_at);
     assert_eq!(room.says(name, &withdrawn).await, Ok(()));
     assert!(room.says(name, &wide).await.is_err());
-    assert_eq!(room.decided().await, [Some((2, DerivativeValue::Deny)); 3]);
+    assert_eq!(room.decided().await, [Some((3, DerivativeValue::Deny)); 3]);
     room.close().await;
 }
 

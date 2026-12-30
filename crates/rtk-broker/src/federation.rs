@@ -2867,9 +2867,10 @@ where
             let federation = federation.clone();
             shared.clone().tracker.spawn(async move {
                 tracing::debug!(?peer, %principal, %space, %reader, "a peer reads a homed principal's journal for a member");
-                let (page, refused) = match crate::identity::homed_page(&shared, principal, after, space, peer, admissions).await {
-                    Ok(page) => (page.map(Box::new), None),
-                    Err(error) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
+                let (page, refused) = match tokio::time::timeout(ANSWER_WAIT, crate::identity::homed_page(&shared, principal, after, space, peer, admissions)).await {
+                    Ok(Ok(page)) => (page.map(Box::new), None),
+                    Ok(Err(error)) => (None, Some(rtk_types::HasOutcome::outcome(&error))),
+                    Err(_) => (None, Some(Outcome::TargetUnavailable)),
                 };
                 federation.notify(peer, PeerMessage::Journal { id, page, refused });
                 drop(permit);

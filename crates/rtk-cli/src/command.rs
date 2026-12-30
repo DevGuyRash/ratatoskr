@@ -787,6 +787,7 @@ pub struct InstallArgs {
     /// Make the Linux system install, as root; `/opt/ratatoskr/rtkd install --system` upgrades and
     /// removes it. The options after it are those of `rtkd install --system`: `--operator`, `--executable`, `--release`,
     /// `--release-trust`, `--conformance`, `--cell-init`, `--bridge`, `--network`, `--broker`,
+    /// `--gateway-executable`, `--gateway-release`, `--gateway-release-trust`,
     /// `--kt-trust`, `--partner-orgs`, `--uninstall`.
     #[arg(long)]
     pub system: bool,

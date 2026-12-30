@@ -414,6 +414,7 @@ async fn seed(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(
@@ -474,10 +475,11 @@ async fn seed(
         .accept(
             payload,
             AcceptFacts {
+                repair: None,
+                standing: None,
                 creator_root: creator.root,
                 space,
                 sequencer: None,
-                twin_of: None,
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,
@@ -2236,6 +2238,7 @@ async fn remote_secret(
         require_charged: false,
         require_attested: false,
         q_l: None,
+        carry_key: None,
         revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
     };
     let credential = PolicyCredential::mint(
@@ -2292,10 +2295,11 @@ async fn remote_secret(
         .accept(
             payload,
             AcceptFacts {
+                repair: None,
+                standing: None,
                 creator_root: creator.root,
                 space,
                 sequencer: None,
-                twin_of: None,
                 origin: rtk_proto::IngestOrigin::Generate,
                 relay_signers: Vec::new(),
                 activation: None,

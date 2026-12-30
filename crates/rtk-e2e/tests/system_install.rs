@@ -19,11 +19,20 @@
 #[path = "../../rtk-broker/tests/common/mod.rs"]
 mod common;
 #[cfg(target_os = "linux")]
+#[path = "../../rtk-gateway/tests/support/group.rs"]
+mod group;
+#[cfg(target_os = "linux")]
 #[path = "support/guest.rs"]
 mod guest;
 #[cfg(target_os = "linux")]
+#[path = "support/installed_gateway.rs"]
+mod installed_gateway;
+#[cfg(target_os = "linux")]
 #[path = "../examples/release-records.rs"]
 mod release_records;
+#[cfg(target_os = "linux")]
+#[path = "../../rtk-sdk/tests/common/mod.rs"]
+mod sdk;
 #[cfg(target_os = "linux")]
 #[path = "support/mod.rs"]
 mod support;
@@ -73,18 +82,20 @@ fn host(arguments: &[&str]) {
         .unwrap();
     let bin = work.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
+    // The installed gateway's custodian runs in rtkd. Its cancellation uses the CI adapter.
+    let daemon = rtk_testkit::bin_path_with_features("rtkd", "rtkd", &["adapter-ci"]);
+    // The proof names the `rtkd` it ran, and release signers take it for exactly those bytes.
+    if std::env::var_os("RTK_GUEST_SHORT_RTKD").is_none() {
+        std::fs::copy(daemon, bin.join("rtkd")).unwrap();
+    } else {
+        stage(&daemon, &bin.join("rtkd"));
+    }
     for (package, name) in [
-        ("rtkd", "rtkd"),
         ("rtk-cli", "rtk"),
+        ("rtk-gateway", "rtk-gateway"),
         ("rtk-broker", "rtk-broker"),
     ] {
-        let (built, to) = (rtk_testkit::bin_path(package, name), bin.join(name));
-        // The proof names the `rtkd` it ran, and release signers take it for exactly those bytes.
-        if name == "rtkd" && std::env::var_os("RTK_GUEST_SHORT_RTKD").is_none() {
-            std::fs::copy(&built, &to).unwrap();
-        } else {
-            stage(&built, &to);
-        }
+        stage(&rtk_testkit::bin_path(package, name), &bin.join(name));
     }
     stage(&std::env::current_exe().unwrap(), &bin.join("program"));
     // The veiled cell's init ships beside `rtkd` (§7.11).
@@ -96,7 +107,7 @@ fn host(arguments: &[&str]) {
 
     let base = target.join("system-install-base.tar");
     let builds = target.join("system-install-base.builds");
-    let digests: String = ["rtkd", "rtk-broker", "rtk-cell-init"]
+    let digests: String = ["rtkd", "rtk-gateway", "rtk-broker", "rtk-cell-init"]
         .iter()
         .map(|name| {
             data_encoding::HEXLOWER
@@ -212,7 +223,12 @@ fn ran(share: &Path, part: &str) -> serde_json::Value {
     let proof = std::fs::read(share.join("proof.json"))
         .unwrap_or_else(|_| panic!("the guest reported nothing; its console ends:\n{console}"));
     let report: serde_json::Value = serde_json::from_slice(&proof).unwrap();
-    assert_eq!(report["passed"], true, "the last step of {part} failed");
+    // A guest killed before writing its next step can leave only the initial
+    // report. The kernel's reason is on the console, outside the service log.
+    assert_eq!(
+        report["passed"], true,
+        "the last step of {part} failed. Guest console:\n{console}"
+    );
     report
 }
 

@@ -400,10 +400,11 @@ async fn create(
     else {
         return Err(Outcome::UnsupportedForReachClass.into());
     };
-    if !input.secrets.is_empty()
-        && gateway.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3
-    {
-        return Err(Outcome::UnsupportedForReachClass.into());
+    if !input.secrets.is_empty() {
+        gateway.custodian.conformance().await?;
+        if gateway.custodian.class() == rtk_sdk::services::types::CustodianClass::Sc3 {
+            return Err(Outcome::UnsupportedForReachClass.into());
+        }
     }
     let space = gateway.endpoint.space_info(input.space).await?;
     // Members read this name beside what the delegate writes. It is no member's (§10.6).

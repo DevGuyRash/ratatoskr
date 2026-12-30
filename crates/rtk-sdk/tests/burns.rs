@@ -299,6 +299,14 @@ where
         a.wait_accepted(id, WAIT).await.unwrap();
         let source = alice.endpoint.sent_ref(id).await.unwrap();
         held(&bob, source).await;
+        assert_eq!(
+            alice
+                .endpoint
+                .search(space, "structured".into(), 10)
+                .await
+                .unwrap(),
+            vec![source]
+        );
         b.close().await;
         let reply = bob
             .endpoint
@@ -358,6 +366,33 @@ where
             let body = bob.endpoint.body(reply).await.unwrap();
             assert!(matches!(body.payload, Payload::Text(t) if t.text == "the remaining reply"));
             assert_eq!(body.reply, Some(ReplyState::TargetBurned));
+            held(&alice, reply).await;
+            assert!(
+                alice
+                    .endpoint
+                    .search(space, "structured".into(), 10)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                !alice.endpoint.replied_to(source).await.unwrap(),
+                "a later reply cannot restore a notification on an erased target"
+            );
+            assert_eq!(
+                alice.endpoint.erasure(source).await.unwrap(),
+                Erasure::Erased
+            );
+            assert!(
+                alice
+                    .endpoint
+                    .inbox_entry(reply)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .replied_to,
+                "the remaining reply still notifies the original author"
+            );
         }
         a.close().await;
         b.close().await;

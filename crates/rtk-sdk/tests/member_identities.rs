@@ -101,6 +101,8 @@ async fn a_peer_directory_cannot_reassign_the_local_members_journals() {
         .unwrap();
     assert_eq!(pages().await, 0);
     broker.sign_identity_logs_with(pki.broker.clone());
+    // One late page leaves the round to the journals behind it.
+    broker.serve_journal_pages(JournalPage::SlowOnce);
     reader
         .endpoint
         .sync_member_identities(&client)

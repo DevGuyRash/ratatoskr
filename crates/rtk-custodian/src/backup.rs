@@ -283,10 +283,11 @@ impl Custodian {
                         authority: record.authority.clone(),
                     },
                     facts: AcceptFacts {
+                        repair: None,
+                        standing: None,
                         creator_root: record.creator_root,
                         space: record.space,
                         sequencer: record.sequencer,
-                        twin_of: None,
                         origin: record.origin,
                         relay_signers: record.relay_signers.clone(),
                         activation: None,

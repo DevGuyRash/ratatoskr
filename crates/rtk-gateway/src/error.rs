@@ -28,6 +28,9 @@ impl From<rtk_sdk::SdkError> for Error {
         };
         let reason = match &e {
             rtk_sdk::SdkError::ClocksApart => rtk_sdk::CLOCKS_APART,
+            _ if matches!(e.outcome(), Outcome::OutcomeUnknown { .. }) => {
+                "whether the operation took effect is unknown"
+            }
             _ => "endpoint refused",
         };
         Self {
@@ -49,7 +52,11 @@ impl From<rtk_sdk::services::crypto::PoolError> for Error {
 }
 impl From<Outcome> for Error {
     fn from(o: Outcome) -> Self {
-        Self::new(o, "request refused")
+        if matches!(o, Outcome::OutcomeUnknown { .. }) {
+            Self::new(o, "whether the operation took effect is unknown")
+        } else {
+            Self::new(o, "request refused")
+        }
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;

@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod service;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use service::gateway_service;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub use service::{ServicePeer, run_service};
 #[cfg(feature = "remote-custodian")]
 pub mod remote_host;

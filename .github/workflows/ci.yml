@@ -609,6 +609,11 @@
           "run": "cargo test --locked -p rtk-e2e --test system_install_macos"
         },
         {
+          "name": "Check interrupted HTTP uses in a separate custodian process",
+          "if": "${{ !cancelled() }}",
+          "run": "cargo test --locked -p rtk-custodian --features adapter-reference --test http_use an_e3_use_resumes_after_a_crash_without_a_second_spend_or_call -- --exact"
+        },
+        {
           "name": "Keep the proof",
           "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
           "with": {

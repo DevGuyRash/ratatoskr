@@ -68,6 +68,14 @@ pub async fn call(state: &Path, request: &Request) -> Result<serde_json::Value> 
     let mut stream = ipc::connect_stream(state.join(SOCKET))
         .await
         .map_err(|_| unavailable())?;
+    #[cfg(windows)]
+    if ipc::peer_credentials(&stream)
+        .map_err(|_| unavailable())?
+        .uid
+        != ipc::current_user_id()
+    {
+        return Err(Outcome::PolicyDenied.into());
+    }
     let bytes = serde_json::to_vec(request).map_err(|_| Error::from(Outcome::Malformed))?;
     let exchange = async {
         ipc::write_frame(&mut stream, &bytes, LIMIT).await?;

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 pub(crate) const CONTROL: &str = "rtk-sdk.coordination";
+pub(crate) const OPENING: &str = "request-appointment-opening";
 const ROUND: &str = "coordination-round";
 const WORKFLOW: &str = "coordination-workflow";
 const STEP_WORKFLOW: &str = "coordination-step-workflow";
@@ -220,13 +221,16 @@ pub(crate) fn apply(
             }
             let mut graph = workflow(ctx, space, id)?;
             let held = crate::request::require(ctx.tx, space, request)?;
-            let authority = if resume {
-                crate::dispatch::revalidate_work(ctx, &record, held.message())
-            } else {
-                crate::dispatch::revalidated(ctx, &record, held.message())
-            }?
-            .map(|_| ());
-            crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
+            // Whether whoever does the work may, that device asked before it said so, and asks again before
+            // each effect. Here counts only what every member holds: not what this one waits for, burned
+            // or consents to.
+            crate::safety::boundary(ctx, space, request)?;
+            let thread = held.header.statement.thread;
+            let kind = rtk_types::Kind::Request;
+            let authority = (record.policy)
+                .posts(held.requester, &kind, thread, at)
+                .then_some(())
+                .ok_or(Outcome::PolicyDenied);
             let claim = claimed(ctx, space, request, device, generation, at)?;
             if resume {
                 graph.resume(request, authority, &claim, device, generation, at)?;
@@ -316,18 +320,35 @@ pub(crate) fn receive(
     ctx: &mut Ctx<'_>,
     space: SpaceId,
     sender: PrincipalId,
-    device: DeviceId,
+    header: &rtk_proto::PublicHeader,
     bytes: &[u8],
     at: Timestamp,
 ) -> Result<()> {
-    apply(
-        ctx,
-        space,
-        sender,
-        device,
-        rtk_codec::from_slice(bytes)?,
-        at,
-    )
+    let device = header.sender_device;
+    if let Some(rtk_proto::StateChange::Appoint(commitment)) = header.claimed_state_change {
+        let (request, authority, opening): (RequestId, PrincipalId, [u8; 16]) =
+            rtk_codec::from_slice(bytes)?;
+        if header.subject_request() != request
+            || commitment
+                != rtk_retention::request::appointment(space, request, authority, opening)?
+        {
+            return Err(Outcome::HeaderMismatch.into());
+        }
+        apply(
+            ctx,
+            space,
+            sender,
+            device,
+            Command::AcceptanceAuthority { request, authority },
+            at,
+        )?;
+        return ctx.tx.put(OPENING, &key(space, request), &opening);
+    }
+    let command = rtk_codec::from_slice(bytes)?;
+    if matches!(command, Command::AcceptanceAuthority { .. }) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
+    apply(ctx, space, sender, device, command, at)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -373,7 +394,8 @@ impl Endpoint {
     /// Sequence a durable coordination transition. Its result becomes visible only after broker acceptance.
     pub async fn coordinate(&self, space: SpaceId, command: Command) -> Result<OutboxId> {
         self.run_changed(move |ctx| {
-            let thread = crate::space::load(ctx.tx, space)?.main_thread;
+            let record = crate::space::load(ctx.tx, space)?;
+            let thread = record.main_thread;
             // `apply` judges a step as every member does. What holds only this device's work, it asks
             // itself.
             if let Command::BeginStep {
@@ -385,12 +407,17 @@ impl Endpoint {
                     return Err(Outcome::PolicyDenied.into());
                 }
                 let held = crate::request::require(ctx.tx, space, request)?;
-                if crate::safety::asked_before(ctx, held.message())? {
-                    return Err(Outcome::EpochStale.into());
-                }
-                if resume && crate::safety::may_be_constrained(ctx, held.message())? {
-                    return Err(Outcome::PolicyInputStale.into());
-                }
+                let work = if resume {
+                    crate::dispatch::revalidate_execution(ctx, &record, held.message())?
+                } else if crate::safety::asked_before(ctx, held.message())? {
+                    Err(Outcome::EpochStale)
+                } else if !wait_gate(ctx, held.message())? {
+                    Err(Outcome::DependencyMissing)
+                } else {
+                    crate::dispatch::revalidated(ctx, &record, held.message())?
+                };
+                work.map_err(SdkError::Outcome)?;
+                crate::dispatch::retention_gate(ctx, held.message())?.map_err(SdkError::Outcome)?;
             }
             // Validate in a savepoint, then discard the preview: only sequence order mutates machines.
             ctx.tx
@@ -408,6 +435,33 @@ impl Endpoint {
                 .raw()
                 .execute_batch("ROLLBACK TO coordination_preview; RELEASE coordination_preview")?;
             result?;
+            if let Command::AcceptanceAuthority { request, authority } = command {
+                let opening: [u8; 16] = ctx.random();
+                let mut compose = Compose::new(
+                    space,
+                    thread,
+                    Payload::Control(ControlPayload::Domain {
+                        name: CONTROL.into(),
+                        body: rtk_codec::to_vec(&(request, authority, opening))?,
+                    }),
+                );
+                compose.request = Some(outbox::RequestHeader {
+                    request_id: request,
+                    parent: None,
+                    // It ends an earlier appointment, and nobody may burn it.
+                    op_class: rtk_types::OpClass::Control,
+                    effect_class: None,
+                    capability: None,
+                    effect_key: None,
+                });
+                compose.state_change = Some((
+                    rtk_proto::StateChange::Appoint(rtk_retention::request::appointment(
+                        space, request, authority, opening,
+                    )?),
+                    Generation(0),
+                ));
+                return outbox::queue(ctx, compose);
+            }
             outbox::queue(
                 ctx,
                 Compose::new(

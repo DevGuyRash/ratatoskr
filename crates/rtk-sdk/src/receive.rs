@@ -1193,9 +1193,9 @@ enum Step {
 /// What processing one delivery produced.
 enum Processed {
     Done(DeliveryReport),
-    /// An addressed progress header without a body. Its fence can still be
-    /// checked in log order before the result that triggered the burn.
-    RetiredProgress(DeliveryReport),
+    /// An addressed progress or dispute header whose body is already gone.
+    /// The signed transition still counts in sequence order.
+    RetiredTransition(DeliveryReport),
     Wait,
     WaitUntil(Timestamp),
     /// A commit that replaces this device's leaf, as it had asked. What follows is for the new leaf,
@@ -1859,9 +1859,9 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             let processed = process_delivery(ctx, *deliver, bundle_state, &mut expired);
             // Erasure evidence comes from the sequencer even when the matching
             // header arrived by file. Its transport still cannot grant a wake.
-            let retired_progress = matches!(&processed, Ok(Processed::RetiredProgress(_)));
+            let retired_transition = matches!(&processed, Ok(Processed::RetiredTransition(_)));
             let mut report = match processed {
-                Ok(Processed::Done(report) | Processed::RetiredProgress(report)) => {
+                Ok(Processed::Done(report) | Processed::RetiredTransition(report)) => {
                     ctx.tx.raw().execute_batch("RELEASE rtk_item")?;
                     // The delivery's MLS state, history and cursor commit together or not at all.
                     rtk_env::failpoint!("endpoint.apply_delivery")?;
@@ -1935,22 +1935,25 @@ fn apply(ctx: &mut Ctx<'_>, item: Sequenced, reports: &mut Vec<DeliveryReport>) 
             queue_report(ctx, &report)?;
             reports.push(report);
             if live
-                && !retired_progress
+                && !retired_transition
                 && let Some(join) = join
             {
                 crate::activation::arrived(ctx, &header.statement, &statement, &join)?;
             }
             follow_chain(ctx, &annotation, &header, before)?;
             // What a signed header states holds for every member, whoever may read the body.
+            // An own delivery settled through the outbox already recorded it and advanced the cursor.
             let device = header.statement.sender_device;
             if (header.statement.claimed_state_change.is_some()
                 || header.statement.kind == rtk_types::Kind::Request
                 || crate::request_close::burns_with_request(&header.statement))
+                && (device != ctx.inner.device
+                    || space::load(ctx.tx, message.space)?.cursor < message.seq)
                 && let Some(sender) = facts::principal_of(ctx.tx, device)?
                 && sender_signed(ctx, &header, sender, device, before)?
             {
                 crate::space_close::apply(ctx, &annotation, &header, sender)?;
-                crate::request_close::record(ctx, &annotation, &header, sender, retired_progress)?;
+                crate::request_close::record(ctx, &annotation, &header, sender)?;
             }
         }
         Sequenced::Accepted { id, annotation } => {
@@ -2230,11 +2233,23 @@ fn header_only(
             .triggers
             .triggers()
             .contains(&rtk_types::BurnTrigger::OnOperationalClose);
-    Ok(if (burned || proven || withheld) && progress {
-        Processed::RetiredProgress(report)
-    } else {
-        Processed::Done(report)
-    })
+    let dispute = addressed
+        && header.statement.kind == rtk_types::Kind::Control
+        && matches!(
+            header.statement.claimed_state_change,
+            Some(
+                rtk_proto::StateChange::Dispute
+                    | rtk_proto::StateChange::ResolveDispute
+                    | rtk_proto::StateChange::AppointedResolve(_)
+            )
+        );
+    Ok(
+        if ((burned || proven || withheld) && progress) || ((burned || proven) && dispute) {
+            Processed::RetiredTransition(report)
+        } else {
+            Processed::Done(report)
+        },
+    )
 }
 
 /// This device's own message came back (a redelivery after a lost acceptance, or catch-up):
@@ -2380,7 +2395,7 @@ fn settle_own(
 /// This device's own entry was sequenced, and its local effect is refused here as at every other
 /// member. Every member took the item, so it stays in this device's sender chain (§8.6, §9.1):
 /// the chain is appended, never stepped back, the entry fails with the refusal, and the cursor
-/// moves past it. If its header closed the space, it is closed here too, whatever the body was.
+/// moves past it. Its checked header still counts for space and request closure.
 fn refuse_own(
     ctx: &mut Ctx<'_>,
     mut entry: outbox::OutboxEntry,
@@ -2394,6 +2409,7 @@ fn refuse_own(
     outbox::store(ctx.tx, &entry)?;
     let me = ctx.principal()?;
     crate::space_close::apply(ctx, annotation, header, me)?;
+    crate::request_close::record(ctx, annotation, header, me)?;
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(seq);
     space::store(ctx.tx, &record)
@@ -2561,7 +2577,6 @@ pub(crate) fn accept_entry(
         &annotation,
         &header,
         identity.certificate.statement.principal,
-        false,
     )?;
     let mut record = space::load(ctx.tx, entry.space)?;
     record.cursor = record.cursor.max(statement.seq);

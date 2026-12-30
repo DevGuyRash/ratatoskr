@@ -70,6 +70,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+use super::GatewayRelease;
+
 /// What to install. Options left out of an upgrade keep what is installed.
 #[derive(Clone, Debug)]
 pub struct SystemInstaller {
@@ -90,6 +92,7 @@ pub struct SystemInstaller {
     /// names change it, by a rotation or a change of trust that a release record carries. One named
     /// then has to be what those changes lead to.
     pub release_trust: Option<PathBuf>,
+    pub gateway: Option<GatewayRelease>,
     /// Bridges to run, each with its operator's configuration.
     pub bridges: BTreeMap<BridgePlatform, PathBuf>,
     /// A service's custodian destinations, when they are not public (`NetworkProvision`).
@@ -393,6 +396,44 @@ impl SystemInstaller {
                 "rtkd: no conformance record covers this build, so do not count the keys as separated from the operator's agents: its services report SC-3 and refuse S2 uses until one is installed with --conformance"
             ),
         }
+        if services.contains(&Service::Gateway) {
+            let program = super::gateway_program();
+            let record = Service::Gateway.configured("release", "rce");
+            let (binary, proof) = if let Some(gateway) = &self.gateway {
+                let binary = source(&gateway.executable, MAX_EXECUTABLE)?;
+                let proof = source(&gateway.release, MAX_FILE)?;
+                let first = old.is_none_or(|old| !old.services.contains("gateway"));
+                let (mut releases, trust) =
+                    self.channel(first, gateway.trust.as_deref(), "gateway-")?;
+                crate::release::accept_file(
+                    &mut releases,
+                    &trust,
+                    &decoded(&proof)?,
+                    &binary,
+                    rtk_env::SystemClock.now(),
+                )?;
+                let pin = within(root, &Path::new(STATE).join("gateway-release-trust.rce"));
+                let bytes = rtk_codec::to_vec(releases.trust())
+                    .map_err(|_| Error::malformed("gateway release trust"))?;
+                if read_root_owned(&pin, MAX_FILE)? != bytes {
+                    replace(&pin, &bytes, 0o600, 0)?;
+                }
+                (binary, proof)
+            } else {
+                let keep = |path: &Path| -> Result<Vec<u8>> {
+                    let bytes = held(path)?
+                        .ok_or_else(|| Error::denied("supply the missing gateway release again"))?;
+                    if old.and_then(|r| r.files.get(path)) != Some(&hex(rtk_crypto::sha256(&bytes)))
+                    {
+                        return Err(Error::denied("the installed gateway release changed"));
+                    }
+                    Ok(bytes)
+                };
+                (keep(&program)?, keep(&record)?)
+            };
+            put(program, binary, 0o755);
+            put(record, proof, 0o644);
+        }
         for (platform, path) in &self.bridges {
             let bytes = source(path, MAX_FILE)?;
             // The bytes that were read are the ones checked and installed: another account may
@@ -480,7 +521,8 @@ impl SystemInstaller {
             settle(root)?;
             old = read_receipt(root)?;
         }
-        let (mut channel, trust) = self.channel(old.as_ref())?;
+        let (mut channel, trust) =
+            self.channel(old.is_none(), self.release_trust.as_deref(), "")?;
         let operator = self
             .operator
             .clone()
@@ -498,6 +540,9 @@ impl SystemInstaller {
         };
         let mut services = known.clone();
         services.insert(Service::Endpoint);
+        if self.gateway.is_some() {
+            services.insert(Service::Gateway);
+        }
         services.extend(
             self.bridges
                 .keys()
@@ -623,16 +668,20 @@ impl SystemInstaller {
     /// trust that the release has to lead to: the one given, or else the pinned one.
     fn channel(
         &self,
-        old: Option<&Receipt>,
+        first: bool,
+        source_trust: Option<&Path>,
+        prefix: &str,
     ) -> Result<(rtk_kt::ReleaseChannel, rtk_kt::ReleaseTrust)> {
         let root = self.root.as_path();
-        let given = self
-            .release_trust
-            .as_ref()
+        let given = source_trust
             .map(|path| source(path, MAX_FILE))
             .transpose()?;
-        let database = within(root, &Path::new(STATE).join("release.db"));
-        let pinned = if old.is_none() {
+        let database = within(root, &Path::new(STATE).join(format!("{prefix}release.db")));
+        let pin = within(
+            root,
+            &Path::new(STATE).join(format!("{prefix}release-trust.rce")),
+        );
+        let pinned = if first {
             // Nothing is installed: what an earlier refused run named pins nothing.
             let given = given
                 .as_ref()
@@ -643,10 +692,10 @@ impl SystemInstaller {
                 path.push(suffix);
                 remove(Path::new(&path))?;
             }
-            replace(&pinned_trust(root), given, 0o600, 0)?;
+            replace(&pin, given, 0o600, 0)?;
             pinned
         } else {
-            decoded(&read_root_owned(&pinned_trust(root), MAX_FILE)?)?
+            decoded(&read_root_owned(&pin, MAX_FILE)?)?
         };
         let trust = match given {
             Some(given) => decoded(&given)?,
@@ -669,6 +718,12 @@ impl SystemInstaller {
             .difference(known)
             .map(|service| (service.user(), service.state()))
             .collect();
+        if services.contains(&Service::Gateway) && !known.contains(&Service::Gateway) {
+            new.push((
+                Service::Gateway.custody_account().into(),
+                Service::Gateway.custody_root(),
+            ));
+        }
         if old.is_none() {
             new.push((CUSTODIAN_USER.into(), custody_root()));
         }
@@ -934,7 +989,7 @@ fn forget(root: &Path) -> Result<()> {
 }
 
 fn mode(path: &Path) -> u32 {
-    if path == executable() || path == cell_init() {
+    if path == executable() || path == cell_init() || path == super::gateway_program() {
         0o755
     } else {
         0o644
@@ -1004,6 +1059,9 @@ fn credentials(root: &Path, services: &BTreeSet<Service>, operator: u32) -> Resu
     mkdir(&within(root, Path::new(OPERATOR)), 0o755)?;
     for service in services {
         seed(root, *service, "link")?;
+        if !service.credentials().contains(&"api") {
+            continue;
+        }
         let api = seed(root, *service, "api")?;
         let (_, token) = crate::api::bootstrap_token(api)?;
         replace(
@@ -1030,7 +1088,7 @@ fn save(root: &Path, old: &Receipt) -> Result<()> {
             rtk_crypto::private_fs::sync_directory(within(root, Path::new(PREFIX)))?;
             continue;
         }
-        let limit = if *path == cell_init() {
+        let limit = if *path == cell_init() || *path == super::gateway_program() {
             MAX_EXECUTABLE
         } else {
             MAX_FILE
@@ -1073,8 +1131,11 @@ fn seed(root: &Path, service: Service, name: &str) -> Result<Zeroizing<[u8; 32]>
 fn remove_service(root: &Path, service: Service) -> Result<()> {
     remove_tree(&within(root, &service.custodian_state()))?;
     remove_account(root, &service.user(), &service.state())?;
+    if service == Service::Gateway {
+        remove_account(root, service.custody_account(), &service.custody_root())?;
+    }
     manager::take_back(root, service)?;
-    for name in ["link", "api"] {
+    for name in service.credentials() {
         remove(&within(root, &credential_file(service, name)))?;
     }
     remove(&within(root, &operator_file(service)))

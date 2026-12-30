@@ -34,7 +34,12 @@ fn outcome<T>(response: Response<T>) -> Option<Outcome> {
     }
 }
 
-fn text(space: SpaceId, key: u8, text: &str, burn: Option<BurnChoice>) -> MessageSendRequest {
+fn text(
+    space: SpaceId,
+    key: u8,
+    text: &str,
+    burn: Option<MessageBurnChoice>,
+) -> MessageSendRequest {
     MessageSendRequest {
         automatic: None,
         role_mentions: Vec::new(),
@@ -113,7 +118,7 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
         )
         .await,
     );
-    let send = async |daemon: &Daemon, key: u8, words: &str, burn: Option<BurnChoice>| {
+    let send = async |daemon: &Daemon, key: u8, words: &str, burn: Option<MessageBurnChoice>| {
         // A busy machine answers that the message is saved and goes out by itself. Asking again
         // with the same key sends nothing twice and tells which message it became.
         let request = text(space, key, words, burn);
@@ -142,7 +147,8 @@ async fn a_person_closes_a_space_and_it_stays_closed_after_a_crash() {
         &daemon,
         3,
         "until we are done",
-        Some(BurnChoice {
+        Some(MessageBurnChoice {
+            request: None,
             triggers: vec![BurnTrigger::OnSpaceClose],
             hide_until_floor: false,
         }),

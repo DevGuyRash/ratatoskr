@@ -143,6 +143,12 @@ async fn consents(
     authority: Option<rtk_proto::Signed<rtk_proto::SecretAuthority>>,
 ) -> Result<Vec<rtk_sdk::SecretConsent>> {
     let offered = rtk_sdk::OfferedSecret {
+        carried_from: policy
+            .carry_key
+            .as_ref()
+            .map(|_| rtk_proto::secret_scope(policy.handle, policy.generation))
+            .transpose()
+            .map_err(domain)?,
         transfer,
         authority,
         custodians: policy
@@ -168,7 +174,13 @@ async fn consents(
     let consents = client
         .secret_consents(space, devices, offered, ANSWER)
         .await
-        .map_err(|error| Error::refused(error.outcome(), "secret recipient consent"))?;
+        .map_err(|error| {
+            if policy.carry_key.is_some() && error.outcome() == Outcome::PolicyInputStale {
+                Error::refused(Outcome::UnsupportedForRecipient, "the recipient did not confirm support for signed revocation updates in the direct conversation")
+            } else {
+                Error::refused(error.outcome(), "secret recipient consent")
+            }
+        })?;
     match consents.iter().find_map(|consent| consent.refusal.clone()) {
         Some(Outcome::PolicyDenied) if transfer.is_some() => Err(Error::refused(
             Outcome::PolicyDenied,
@@ -314,9 +326,16 @@ pub(super) async fn activation_evidence(
         let device = recipient.device.ok_or_else(|| {
             Error::refused(Outcome::CeremonyRequired, "confirm the recipient device")
         })?;
-        let [current] = &custodians(
+        let contact = contact(
             endpoint,
             record.space,
+            recipient.principal,
+            policy.carry_key.is_some(),
+        )
+        .await?;
+        let [current] = &custodians(
+            endpoint,
+            contact,
             &[recipient.principal],
             &BTreeMap::from([(recipient.principal, device)]),
         )
@@ -395,4 +414,19 @@ pub(super) async fn relay_evidence(
     let mut proof = evidence(endpoint, recipient.principal, recipient.device).await?;
     proof.acceptance = Some(acceptance);
     Ok(Some(Box::new(proof)))
+}
+
+/// An S1 recipient outside the source answers privately, with the same
+/// roster, custody floor, publication and device checks as a member.
+pub(super) async fn contact(
+    endpoint: &crate::endpoint::EndpointRuntime,
+    space: SpaceId,
+    peer: PrincipalId,
+    carry: bool,
+) -> Result<SpaceId> {
+    if !carry {
+        return Ok(space);
+    }
+    endpoint.endpoint().direct_space(peer).await.map_err(domain)?.ok_or_else(||
+        Error::refused(Outcome::UnsupportedForRecipient, "open a direct conversation with the final recipient for signed consent and revocation support"))
 }
