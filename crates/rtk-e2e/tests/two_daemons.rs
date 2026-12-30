@@ -101,7 +101,12 @@ async fn transport_pair(
     }
     let (bob, alice) = (daemons.pop().unwrap(), daemons.pop().unwrap());
     let people = [up(&alice, &remote).await, up(&bob, &remote).await];
-    let space = join::space(&alice, confidentiality, vec!["call.sframe".parse().unwrap()]).await;
+    let space = join::space(
+        &alice,
+        confidentiality,
+        vec!["call.sframe".parse().unwrap()],
+    )
+    .await;
     let pair = Pair {
         _env: env,
         _broker: broker,

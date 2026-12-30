@@ -290,7 +290,16 @@ async fn deployment(
     moderator: Option<usize>,
     enrollment: &(EnrollAs, bool),
 ) -> (Vec<Daemon>, Process, String) {
-    deployment_with_faults(env, configs, introduced, moderator, enrollment, (None, ""), None).await
+    deployment_with_faults(
+        env,
+        configs,
+        introduced,
+        moderator,
+        enrollment,
+        (None, ""),
+        None,
+    )
+    .await
 }
 
 pub async fn restricted_team(
@@ -409,7 +418,13 @@ async fn deployment_with_faults(
     if journal.is_some() {
         anchors.push(&env.org.anchor);
     }
-    let broker_config = write_config_for(env, &broker_state, &Stores::main(env), &anchors, broker_extra);
+    let broker_config = write_config_for(
+        env,
+        &broker_state,
+        &Stores::main(env),
+        &anchors,
+        broker_extra,
+    );
     if let Some(configure) = journal {
         configure(&broker_config);
     }
