@@ -453,6 +453,7 @@ async fn explain(
         }
         rtk_api::dto::ExplainTarget::Revocation(id) => {
             let (head, record) = committed_revocation(&runtime, (*id).into()).await?;
+            let revocation_target = record.target.clone();
             let observed =
                 super::security::revocation_observations(context, &runtime, &record).await?;
             let until = observed.answer.stops_at;
@@ -487,7 +488,7 @@ async fn explain(
                     .copied()
                     .map(Escaped::Disclosure),
             );
-            if let rtk_proto::RevocationTarget::Device { device, .. } = target {
+            if let rtk_proto::RevocationTarget::Device { device, .. } = revocation_target {
                 report.stopped.extend([
                     Cutoff::Sessions(device),
                     Cutoff::Claims(device),
