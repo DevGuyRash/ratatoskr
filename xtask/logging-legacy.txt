@@ -3,8 +3,9 @@ crates/rtk-bridges/src/bridge.rs 6
 crates/rtk-bridges/src/callback.rs 2
 crates/rtk-bridges/src/inbound.rs 1
 crates/rtk-bridges/src/principal.rs 1
+crates/rtk-bridges/src/service.rs 1
 crates/rtk-bridges/src/start.rs 1
-crates/rtk-bridges/src/transport/poll.rs 2
+crates/rtk-bridges/src/transport/poll.rs 3
 crates/rtk-broker/src/authority.rs 5
 crates/rtk-broker/src/blob.rs 5
 crates/rtk-broker/src/broker.rs 13
@@ -34,7 +35,7 @@ crates/rtk-broker/src/tenure.rs 2
 crates/rtk-broker/src/unproven.rs 6
 crates/rtk-broker/src/witnessing.rs 4
 crates/rtk-custodian/src/accept.rs 1
-crates/rtk-custodian/src/adapter/platform/matrix.rs 2
+crates/rtk-custodian/src/adapter/platform.rs 2
 crates/rtk-custodian/src/adapter/platform/socket.rs 2
 crates/rtk-custodian/src/adapter/platform/telegram.rs 1
 crates/rtk-custodian/src/authority.rs 6
@@ -84,7 +85,6 @@ crates/rtk-sdk/src/identity_bindings.rs 6
 crates/rtk-sdk/src/identity_card.rs 6
 crates/rtk-sdk/src/identity_confirm.rs 1
 crates/rtk-sdk/src/identity_journal.rs 7
-crates/rtk-sdk/src/identity_link.rs 1
 crates/rtk-sdk/src/identity_recovery.rs 2
 crates/rtk-sdk/src/identity_ticket.rs 1
 crates/rtk-sdk/src/join_flow.rs 6
@@ -138,12 +138,11 @@ crates/rtkd-core/src/custody.rs 8
 crates/rtkd-core/src/custody/remote_host.rs 2
 crates/rtkd-core/src/custody/service.rs 4
 crates/rtkd-core/src/custody/service/gateway.rs 1
-crates/rtkd-core/src/delegates.rs 2
-crates/rtkd-core/src/delegates/cell.rs 1
+crates/rtkd-core/src/delegates.rs 3
 crates/rtkd-core/src/endpoint.rs 28
 crates/rtkd-core/src/extension/broker.rs 2
-crates/rtkd-core/src/extension/effect.rs 1
-crates/rtkd-core/src/identity.rs 28
+crates/rtkd-core/src/extension/service.rs 1
+crates/rtkd-core/src/identity.rs 30
 crates/rtkd-core/src/identity_authority.rs 4
 crates/rtkd-core/src/label_runtime.rs 1
 crates/rtkd-core/src/link_duties.rs 6
