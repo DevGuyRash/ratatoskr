@@ -9,9 +9,9 @@ use crate::receive::{MessageRecord, MessageStatus};
 use crate::{Endpoint, MentionResult, Quoted, ReplyMeta, ReplyState, Result, SdkError};
 use crate::{SealedBodyView, receive};
 use rtk_api::dto::{
-    self, ApprovalRequestCheck, ControlView, MentionStateView, MentionView, MessageContent,
-    MessageStateView, MessageView, QuoteView, ReplyTargetState, ReplyView, ReportedMessage,
-    TrustFloorView, ValueView,
+    self, ApprovalRequestCheck, ControlView, MentionStateView, MessageContent, MessageStateView,
+    MessageView, QuoteView, ReplyTargetState, ReplyView, ReportedMessage, TrustFloorView,
+    ValueView,
 };
 use rtk_proto::{ControlPayload, ExternalPayload, Payload, PublicHeader};
 use rtk_types::{HasOutcome, MessageRef, Outcome, PrincipalId};
@@ -300,37 +300,6 @@ pub(crate) fn local_view(
     }
     let view = sealed_view(ctx, message, &body)?;
     held_view(ctx, &held, view).map(Ok)
-}
-
-/// Resolve only against the membership recorded on receipt (§6.8). Never
-/// attribute the organization of an otherwise known outsider.
-pub(crate) fn resolve_mentions(
-    ctx: &Ctx<'_>,
-    message: MessageRef,
-    mentions: &mut [MentionView],
-) -> Result<()> {
-    for mention in mentions {
-        let result = crate::mention::held_result(ctx.tx, message, &mention.target)?;
-        if result == MentionResult::Unresolved {
-            continue;
-        }
-        if let rtk_proto::MentionTarget::Principal(principal) = mention.target {
-            mention.org = if principal == ctx.principal()? {
-                Some(ctx.identity()?.credential.statement.org)
-            } else {
-                crate::facts::load(ctx.tx, principal)?.map(|facts| facts.credential.statement.org)
-            };
-            if mention.org.is_none() {
-                continue;
-            }
-        }
-        mention.state = match result {
-            MentionResult::Valid => MentionStateView::Valid,
-            MentionResult::ValidNotDelivered => MentionStateView::ValidNotDelivered,
-            MentionResult::Unresolved => MentionStateView::MentionUnresolved,
-        };
-    }
-    Ok(())
 }
 
 pub(crate) fn held_view(

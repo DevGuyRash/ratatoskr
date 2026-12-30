@@ -7,6 +7,7 @@ use crate::ops::subscribed;
 use crate::space::{self, SpacePolicy, SpaceRecord};
 use crate::store::{Tx, kind, seq_key};
 use crate::{Compose, Endpoint, MentionResult, Result, SdkError};
+use rtk_api::dto::{MentionStateView, MentionView};
 use rtk_proto::{
     Audience, ControllerStatementBody, Mention, MentionTarget, Payload, SignedControllerStatement,
 };
@@ -779,4 +780,35 @@ pub(crate) fn scoped(
         }
     }
     Ok(MentionResult::Unresolved)
+}
+
+/// Resolve only against the membership recorded on receipt (§6.8). Never
+/// attribute the organization of an otherwise known outsider.
+pub(crate) fn resolve_mentions(
+    ctx: &Ctx<'_>,
+    message: MessageRef,
+    mentions: &mut [MentionView],
+) -> Result<()> {
+    for mention in mentions {
+        let result = held_result(ctx.tx, message, &mention.target)?;
+        if result == MentionResult::Unresolved {
+            continue;
+        }
+        if let rtk_proto::MentionTarget::Principal(principal) = mention.target {
+            mention.org = if principal == ctx.principal()? {
+                Some(ctx.identity()?.credential.statement.org)
+            } else {
+                crate::facts::load(ctx.tx, principal)?.map(|facts| facts.credential.statement.org)
+            };
+            if mention.org.is_none() {
+                continue;
+            }
+        }
+        mention.state = match result {
+            MentionResult::Valid => MentionStateView::Valid,
+            MentionResult::ValidNotDelivered => MentionStateView::ValidNotDelivered,
+            MentionResult::Unresolved => MentionStateView::MentionUnresolved,
+        };
+    }
+    Ok(())
 }

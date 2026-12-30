@@ -23,11 +23,11 @@ smime = ["rtk-identity/smime"]
 gateway = ["secret-driver", "dep:rtk-ipc", "rtk-custodian/remote-custodian", "rtk-custodian/adapter-http", "rtk-custodian/adapter-ci", "rtk-custodian/adapter-crypto"]
 secret-driver = ["surface", "dep:rtk-secrets"]
 # Held messages as the surface contract returns them (the daemon's local API and the gateway).
-surface = ["dep:rtk-api", "dep:rtk-custodian"]
+surface = ["dep:rtk-custodian"]
 
 [dependencies]
 rtk-broker = { workspace = true, features = ["gateway-links"] }
-rtk-api = { workspace = true, optional = true }
+rtk-api.workspace = true
 rtk-ipc = { workspace = true, optional = true }
 rtk-links.workspace = true
 rtk-custodian = { workspace = true, optional = true }

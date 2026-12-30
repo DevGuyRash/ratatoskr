@@ -2569,7 +2569,7 @@ pub(crate) fn sealed_view(
     };
     view.offline_stale = crate::bundle::offline_stale(ctx.tx, message)?;
     if view.shared.is_none() {
-        crate::surface::resolve_mentions(ctx, message, &mut view.mentions)?;
+        crate::mention::resolve_mentions(ctx, message, &mut view.mentions)?;
     }
     if let Payload::Result(result) = &mut view.payload {
         result.status = crate::request::told(ctx, message.space, result)?;
