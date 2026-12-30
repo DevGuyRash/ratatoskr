@@ -113,13 +113,14 @@ pub(super) async fn dispatch(
                 );
                 return crate::api::completed(operation, input);
             }
+            let principal = input.principal;
             let handle = if local(&new.as_str()) {
                 crate::identity_authority::handle(
                     &runtime,
                     &context.state_dir,
                     input.principal,
                     rtk_authority::HandleAction::Rename {
-                        principal: input.principal,
+                        principal,
                         new_handle: new.as_str(),
                     },
                     Some(old.as_str()),
@@ -133,7 +134,7 @@ pub(super) async fn dispatch(
             crate::api::completed(
                 operation,
                 rtk_api::dto::HandleResult {
-                    principal: input.principal,
+                    principal,
                     canonical_handle: handle,
                     card: None,
                 },
