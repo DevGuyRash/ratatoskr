@@ -2235,50 +2235,7 @@ impl Endpoint {
             let Some(record) = crate::request::load(ctx.tx, space, request)? else {
                 return queued_request(ctx, space, request);
             };
-            let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
-            lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
-            crate::safety::retire(ctx, space, &lifecycle)?;
-            // While nobody has the request, an executor's refusal is what became of it.
-            let taken = record.claim.is_some_and(|claim| claim.expires() > ctx.now);
-            let open = !taken && record.result.is_none();
-            let last_generation = record.last_generation(ctx.tx)?;
-            let mut outcome = lifecycle.outcome_at(ctx.now);
-            if open && outcome == Some(Outcome::DurablyQueued) {
-                if record.claim.is_none() && last_generation != Generation(0) {
-                    outcome = Some(Outcome::DeclinedByExecutor);
-                }
-                if record.requester == ctx.principal()? {
-                    // An exhaustion report can arrive ahead of the signed declines.
-                    // Only the ordered history establishes closure and authorizes erasure.
-                    outcome = crate::client::denial(ctx, record.message())?
-                        .filter(|o| *o != Outcome::NoWillingExecutor)
-                        // Of those that came before somebody took it, only that of a device that was let
-                        // in again still counts: it asks whoever asked to do something.
-                        .filter(|o| {
-                            let returned =
-                                matches!(o, Outcome::EpochStale | Outcome::OutcomeUnknown { .. });
-                            record.claim.is_none() || returned
-                        })
-                        .or(outcome);
-                }
-            }
-            let outcome = outcome.map(|outcome| crate::request::became(ctx, &record, outcome));
-            Ok(Some(RequestSnapshot {
-                space: record.space,
-                message: Some(record.message()),
-                request: record.request_id(),
-                thread: record.header.statement.thread,
-                deadline: record.deadline,
-                state: lifecycle.state(),
-                accepted: lifecycle.accepted(),
-                last_generation,
-                outcome,
-                result: record.result,
-                claim_expires_at: record.claim.map(|claim| claim.expires()),
-                claim: record
-                    .claim
-                    .map(|claim| (claim.device, claim.generation, claim.at)),
-            }))
+            snapshot(ctx, record, true).map(Some)
         })
         .await
     }
@@ -3660,6 +3617,60 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
             outcome @ (Outcome::QuoteNotInTarget | Outcome::QuoteWeakensClass),
         )) => ReplyState::Resolved(Some(Quoted::Hidden(outcome))),
         Err(error) => return Err(error.into()),
+    })
+}
+
+pub(crate) fn snapshot(
+    ctx: &Ctx<'_>,
+    record: crate::request::RequestRecord,
+    retire: bool,
+) -> Result<RequestSnapshot> {
+    let space = record.space;
+    let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
+    lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
+    if retire {
+        crate::safety::retire(ctx, space, &lifecycle)?;
+    }
+    // While nobody has the request, an executor's refusal is what became of it.
+    let taken = record.claim.is_some_and(|claim| claim.expires() > ctx.now);
+    let open = !taken && record.result.is_none();
+    let last_generation = record.last_generation(ctx.tx)?;
+    let mut outcome = lifecycle.outcome_at(ctx.now);
+    if open && outcome == Some(Outcome::DurablyQueued) {
+        if record.claim.is_none() && last_generation != Generation(0) {
+            outcome = Some(Outcome::DeclinedByExecutor);
+        }
+        if record.requester == ctx.principal()? {
+            // An exhaustion report can arrive ahead of the signed declines.
+            // Only the ordered history establishes closure and authorizes erasure.
+            outcome = crate::client::denial(ctx, record.message())?
+                .filter(|o| *o != Outcome::NoWillingExecutor)
+                // Of those that came before somebody took it, only that of a device that was let
+                // in again still counts: it asks whoever asked to do something.
+                .filter(|o| {
+                    let returned =
+                        matches!(o, Outcome::EpochStale | Outcome::OutcomeUnknown { .. });
+                    record.claim.is_none() || returned
+                })
+                .or(outcome);
+        }
+    }
+    let outcome = outcome.map(|outcome| crate::request::became(ctx, &record, outcome));
+    Ok(RequestSnapshot {
+        space: record.space,
+        message: Some(record.message()),
+        request: record.request_id(),
+        thread: record.header.statement.thread,
+        deadline: record.deadline,
+        state: lifecycle.state(),
+        accepted: lifecycle.accepted(),
+        last_generation,
+        outcome,
+        result: record.result,
+        claim_expires_at: record.claim.map(|claim| claim.expires()),
+        claim: record
+            .claim
+            .map(|claim| (claim.device, claim.generation, claim.at)),
     })
 }
 

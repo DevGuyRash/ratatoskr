@@ -575,7 +575,7 @@ Three things concern whoever runs the installation:
 
 ## Look up a request after a lost reply
 
-Use `rtk request get --args` with the same `space` and `request`. Before the sequencer answers, the status can be `durably-queued` and the request has no message reference. At its deadline a silent request reports `timed-out (state unknown)`. Check again for a late result. Retrying with the original idempotency key keeps the same request.
+Use `rtk request get --args` with the same `space` and `request`. Before the sequencer answers, the status can be `durably-queued` and the request has no message reference. At its deadline a silent request reports `timed-out (state unknown)`. Use `rtk explain request` for the lifecycle and any uncertain effect. Check again for a late result. Retrying with the original idempotency key keeps the same request.
 
 ## Cancel a workflow step
 

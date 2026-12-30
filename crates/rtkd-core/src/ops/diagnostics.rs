@@ -282,10 +282,28 @@ async fn explain(
     let endpoint = runtime.endpoint();
     let target = input.target.clone();
     let evidence = if let rtk_api::dto::ExplainTarget::Request(request) = &target {
-        let message = endpoint
-            .request_trace_message(*request)
+        let snapshot = endpoint
+            .request_trace_snapshot(*request)
             .await
             .map_err(domain)?;
+        let Some(message) = snapshot.message else {
+            let item = rtk_explain::explain::Item::Request(rtk_explain::explain::RequestReport {
+                id: *request,
+                state: snapshot.state,
+                final_outcome: snapshot.outcome,
+                possible_duplicates: 0,
+            });
+            let report = assemble_metadata(endpoint, &item)?;
+            let mut result = metadata_result(target.clone());
+            result.detail = Some(serde_json::json!(report.detail()));
+            result
+                .unknown
+                .push("sequencer acknowledgment and execution history".into());
+            if input.diagram {
+                result.mermaid = Some(rtk_explain::diagram::mermaid(&report).map_err(domain)?);
+            }
+            return crate::api::completed(operation, result);
+        };
         // Check caller visibility before fetching a space's execution evidence. The local
         // attempt log belongs to the executor; every reader needs the journal's current head,
         // including readers who cached an earlier attempt without its eventual outcome.

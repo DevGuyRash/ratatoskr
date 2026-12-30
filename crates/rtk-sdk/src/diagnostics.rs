@@ -548,31 +548,22 @@ impl Endpoint {
                 .push(rtk_explain::explain::Denial::Outcome(Outcome::TargetBurned));
         }
         let item = if let Some(request) = request {
-            let (held, possible_duplicates, pending) = self
+            let (snapshot, possible_duplicates, pending) = self
                 .run(move |ctx| {
                     let held = crate::request::require(ctx.tx, reference.space, request)?;
                     if held.message() != reference {
                         return Err(Outcome::TargetMismatch.into());
                     }
                     let (duplicates, pending) = crate::effect::execution_summary(ctx, &held)?;
-                    Ok((held, duplicates, pending))
+                    Ok((crate::ops::snapshot(ctx, held, false)?, duplicates, pending))
                 })
                 .await?;
             rtk_explain::explain::Item::Request(rtk_explain::explain::RequestReport {
                 id: request,
                 possible_duplicates,
-                state: if held.result.is_some() {
-                    rtk_delivery::RequestState::OperationallyClosed
-                } else {
-                    rtk_delivery::RequestState::Submitted
-                },
-                final_outcome: held
-                    .result
-                    .and_then(|(status, _)| match status {
-                        rtk_proto::ResultStatus::Failed(outcome) => Some(outcome),
-                        rtk_proto::ResultStatus::Completed => None,
-                    })
-                    .or(pending),
+                state: snapshot.state,
+                final_outcome: pending
+                    .or(snapshot.outcome.filter(|o| *o != Outcome::DurablyQueued)),
             })
         } else if wake {
             rtk_explain::explain::Item::Wake(rtk_explain::explain::WakeReport {
@@ -603,23 +594,32 @@ impl Endpoint {
     /// Resolve a request only among locally held, readable records. An ID reused in more
     /// than one space is ambiguous, so a diagnostic never silently selects one of them.
     pub async fn request_trace_message(&self, request: RequestId) -> Result<MessageRef> {
+        self.request_trace_snapshot(request)
+            .await?
+            .message
+            .ok_or(Outcome::NotFound.into())
+    }
+
+    /// Resolve an explanation even before an acknowledgment arrives (§6.5).
+    pub async fn request_trace_snapshot(
+        &self,
+        request: RequestId,
+    ) -> Result<crate::RequestSnapshot> {
         self.run(move |ctx| {
             let mut found = None;
-            for (_, held) in ctx
-                .tx
-                .scan::<crate::request::RequestRecord>(crate::store::kind::REQUEST, &[])?
-            {
-                if held.request_id() != request {
-                    continue;
-                }
-                let record = crate::space::load(ctx.tx, held.space)?;
+            for record in crate::space::all(ctx.tx)? {
                 if !record.policy.holds_at(ctx.principal()?, "read", ctx.now) {
                     continue;
                 }
-                if found.is_some() {
+                let status = match crate::request::load(ctx.tx, record.space, request)? {
+                    Some(held) => Some(crate::ops::snapshot(ctx, held, false)?),
+                    None => crate::ops::queued_request(ctx, record.space, request)?,
+                };
+                if let Some(status) = status
+                    && found.replace(status).is_some()
+                {
                     return Err(Outcome::TargetMismatch.into());
                 }
-                found = Some(held.message());
             }
             found.ok_or(SdkError::Outcome(Outcome::NotFound))
         })
