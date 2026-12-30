@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 pub const LOSS_OF_CONTROL: &str =
     "this sink keeps what it receives. A burn-by hint is advisory, with no bound.";
-pub const RETENTION_NOTICE: &str = "A sink's own retention cannot be controlled.";
+pub const RETENTION_NOTICE: &str = "A sink chooses its own retention. A burn during delivery can expose bytes for up to the burn feed staleness bound plus transmission time.";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
@@ -331,6 +331,9 @@ impl Registration {
                 "use ingest registration with verified sender profile",
             ));
         }
+        if let Stance::E2 { lookup_url, .. } = &config.stance {
+            https_with_defaults(lookup_url, &operational)?;
+        }
         let (retry_horizon, redrive_window) = retention_horizons(&operational);
         config.stance = config.stance.qualified(&operational);
         if config.kind == Kind::Egress {
@@ -591,7 +594,7 @@ impl Registration {
             return Err(Error::signature("challenge expired"));
         }
         let destination = https_with_defaults(&challenge.url(), &self.operational)?;
-        let permit = workers.acquire(self.config.id, self.config.registrant, now)?;
+        let permit = workers.acquire_sink(&self.config, now)?;
         let response = network
             .send(
                 HttpRequest::new(http::Method::GET, destination, Zeroizing::new(Vec::new())),
@@ -600,7 +603,11 @@ impl Registration {
             )
             .await;
         let now = clock.now();
-        if let Some(healthy) = crate::workers::sink_health(&response) {
+        // A missing challenge file says nothing about the health of other
+        // registrations that share this origin.
+        if !response.as_ref().is_ok_and(|r| r.status.is_client_error())
+            && let Some(healthy) = crate::workers::sink_health(&response)
+        {
             permit.complete(healthy, now);
         }
         let response = response?;
@@ -724,6 +731,27 @@ pub(crate) fn https_with_defaults(
     url: &str,
     settings: &rtk_types::OperationalDefaults,
 ) -> Result<Destination> {
+    // PC-54. Only plain route segments belong here. Reject query strings and
+    // encoded segments before normalization, including on the approval surface.
+    if url.contains(['?', '%', '='])
+        || url.split('/').skip(3).any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "token"
+                    | "secret"
+                    | "credential"
+                    | "password"
+                    | "key"
+                    | "api-key"
+                    | "api_key"
+                    | "access_token"
+                    | "bearer"
+                    | "authorization"
+            )
+        })
+    {
+        return Err(Error::policy("credentials are not allowed in webhook URLs"));
+    }
     let d = Destination::parse_with_defaults(url, settings)?;
     if d.protocol() != Protocol::Https {
         return Err(Error::policy("HTTPS required"));

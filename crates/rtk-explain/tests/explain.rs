@@ -39,6 +39,7 @@ fn attempt() -> AttemptTrace {
 fn disclosure() -> DisclosureReport {
     DisclosureReport {
         intent: DisclosureIntent {
+            webhook: None,
             ledger_id: LedgerId::from_bytes([1; 16]),
             attempt_id: attempt().record.attempt_id,
             space: message().space,

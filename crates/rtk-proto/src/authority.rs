@@ -288,6 +288,9 @@ pub enum AuthorityEvent {
     },
     /// The durable owner binding of a registration; replay must retain it before removal.
     RegistrationDeclared {
+        /// The authenticated device of an endpoint or transport webhook.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<DeviceId>,
         space: SpaceId,
         registration: RegistrationId,
         kind: RegistrationKind,

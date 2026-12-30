@@ -747,6 +747,7 @@ impl<B: PrimaryFixture> World<B> {
                 .ok_or(Error::Malformed)?;
             Some(Signed::sign(
                 rtk_proto::DisclosureIntent {
+                    webhook: None,
                     ledger_id: rtk_proto::LedgerId(draw(&mut self.rng)),
                     attempt_id,
                     space: self.fixtures.space,

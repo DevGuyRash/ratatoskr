@@ -270,6 +270,7 @@ fn report_intent(
 ) -> Signed<DisclosureIntent> {
     Signed::sign(
         DisclosureIntent {
+            webhook: None,
             ledger_id: LedgerId::from_bytes([5; 16]),
             attempt_id: rtk_types::AttemptId::from_bytes([6; 16]),
             space: target.space,

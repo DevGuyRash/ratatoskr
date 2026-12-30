@@ -808,6 +808,7 @@ impl GatewayRead {
             &attempt.effect_id,
         )?);
         let intent = rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id: id,
             attempt_id: attempt.attempt_id,
             space: declaration.space,

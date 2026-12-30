@@ -30,7 +30,7 @@ pub const BURN_LIMITS: [&str; 12] = [
     "A host that copied ciphertext before deleting it.",
     "User backups or archive copies taken before a trigger was added.",
     "Broker backups, until their declared backup retention runs out.",
-    "Webhook sinks that already received a delivery, including bytes in flight when a burn was sequenced.",
+    "Webhook sinks choose their own retention. A burn-by hint is advisory with no bound. The window for bytes in flight is the burn feed staleness bound plus transmission time.",
     "Content mirrored to a bridge platform or relayed to a human mailbox, and notices already sent. Platform deletion requests are E3 and advisory, with no bound.",
     "A secret value already used at, echoed by, or extractable through a destination. Envelope burn stops future uses; rotating the credential at its source is the remedy for past ones.",
     "Link holders who acquired ciphertext and key. Acquisition, not decryption, is the boundary; acquired boxes can be decrypted after expiry.",

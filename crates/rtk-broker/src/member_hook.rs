@@ -221,6 +221,7 @@ impl Operation {
         &self,
         shared: &Arc<Shared<P, J>>,
         space: SpaceId,
+        device: DeviceId,
     ) -> BrokerResult<Option<rtk_proto::AuthorityEvent>>
     where
         P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -240,6 +241,7 @@ impl Operation {
         } = self
         {
             return Ok(Some(rtk_proto::AuthorityEvent::RegistrationDeclared {
+                device: Some(device),
                 space,
                 registration: *id,
                 registrant: *registrant,
@@ -265,6 +267,7 @@ impl Operation {
             }
         }
         Ok(Some(rtk_proto::AuthorityEvent::RegistrationDeclared {
+            device: Some(device),
             space,
             registration: *registration,
             registrant: *registrant,

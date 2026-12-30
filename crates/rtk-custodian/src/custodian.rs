@@ -100,6 +100,7 @@ pub(crate) struct Inner {
     pub gate_minted_lifetime: DurationMs,
     // Runtime-owned, bounded uses finish durable writes even when their caller disconnects.
     pub generations: crate::model::Generations,
+    pub webhooks: crate::net::Waiting,
     pub use_tasks: Mutex<tokio::task::JoinSet<()>>,
     pub veiled: crate::cells::VeiledCore,
     pub cell_uses:
@@ -251,6 +252,7 @@ impl Custodian {
                     adapters: Registry::with_reviews(reviewed_adapters),
                     gate_minted_lifetime,
                     generations: Default::default(),
+                    webhooks: Default::default(),
                     use_tasks: Mutex::new(tokio::task::JoinSet::new()),
                     veiled: Default::default(),
                     cell_uses: Mutex::new(std::collections::BTreeMap::new()),
@@ -321,6 +323,7 @@ impl Custodian {
             adapters: Registry::with_reviews(reviewed_adapters),
             gate_minted_lifetime,
             generations: Default::default(),
+            webhooks: Default::default(),
             use_tasks: Mutex::new(tokio::task::JoinSet::new()),
             veiled: Default::default(),
             cell_uses: Mutex::new(std::collections::BTreeMap::new()),

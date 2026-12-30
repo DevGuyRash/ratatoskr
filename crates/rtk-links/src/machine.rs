@@ -223,6 +223,7 @@ impl CreationPlan {
             &attempt.effect_id,
         )?);
         let intent = rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id: d.ledger,
             attempt_id: attempt.attempt_id,
             space: d.space,

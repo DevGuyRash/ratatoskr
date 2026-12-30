@@ -890,7 +890,7 @@ where
     let config = hook.registration.config();
     let permit = service
         .workers()
-        .acquire(config.id, config.registrant, shared.now())
+        .acquire_sink(config, shared.now())
         .map_err(mapped)?;
     let signers = std::iter::once(hook.generation)
         .chain(hook.retired.iter().map(|(generation, _)| *generation))

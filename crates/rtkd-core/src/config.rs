@@ -136,6 +136,9 @@ struct RawConfig {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WebhookConfig {
+    pub allowed_origins: Vec<String>,
+    pub denied_origins: Vec<String>,
+    pub source_address: Option<std::net::IpAddr>,
     /// Internal sinks this operator allows, each an exact origin at exact addresses. No
     /// registration can add one, and a match is named on the registration.
     pub internal: Vec<InternalSink>,
@@ -147,7 +150,12 @@ pub struct WebhookConfig {
 }
 impl WebhookConfig {
     fn is_empty(&self) -> bool {
-        self.internal.is_empty() && self.ca.is_empty() && self.ingest.is_none()
+        self.allowed_origins.is_empty()
+            && self.denied_origins.is_empty()
+            && self.source_address.is_none()
+            && self.internal.is_empty()
+            && self.ca.is_empty()
+            && self.ingest.is_none()
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

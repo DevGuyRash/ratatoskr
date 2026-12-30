@@ -475,6 +475,7 @@ pub fn disclosing_attempt_record() -> AttemptRecord {
 
 pub fn disclosure_intent() -> DisclosureIntent {
     DisclosureIntent {
+        webhook: None,
         ledger_id: LedgerId([26; 16]),
         attempt_id: attempt(),
         space: space(),
@@ -942,6 +943,7 @@ pub fn authority_events(keys: &Keys) -> Vec<(&'static str, AuthorityEvent)> {
         (
             "registration-declared",
             AuthorityEvent::RegistrationDeclared {
+                device: None,
                 space: space(),
                 registration: RegistrationId::from_bytes([45; 16]),
                 kind: RegistrationKind::Notify,

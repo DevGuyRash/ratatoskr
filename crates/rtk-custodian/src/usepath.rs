@@ -358,7 +358,7 @@ impl Custodian {
             .unwrap_or_else(|_| refused(Outcome::OutcomeUnknown { reason: None }, None))
     }
 
-    async fn use_owned(
+    pub(crate) async fn use_owned(
         &self,
         mut call: UseCall,
         gate: Option<oneshot::Sender<crate::cells::GateReply>>,

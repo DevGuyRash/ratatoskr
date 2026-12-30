@@ -19525,7 +19525,8 @@
               ]
             },
             "scope": {
-              "$ref": "#/$defs/ExternalEffectScope"
+              "$ref": "#/$defs/ExternalEffectScope",
+              "default": "unknown"
             },
             "selector": {
               "type": [
@@ -19534,7 +19535,8 @@
               ]
             },
             "signing": {
-              "$ref": "#/$defs/WebhookSigning"
+              "$ref": "#/$defs/WebhookSigning",
+              "default": "ed25519"
             },
             "signing_handle": {
               "anyOf": [
@@ -19557,15 +19559,15 @@
               "$ref": "#/$defs/SpaceId"
             },
             "stance": {
-              "$ref": "#/$defs/WebhookStance"
+              "$ref": "#/$defs/WebhookStance",
+              "default": {
+                "class": "e3-at-most-once"
+              }
             }
           },
           "required": [
             "space",
-            "kind",
-            "scope",
-            "stance",
-            "signing"
+            "kind"
           ],
           "type": "object"
         },
@@ -29139,7 +29141,8 @@
               ]
             },
             "scope": {
-              "$ref": "#/$defs/ExternalEffectScope"
+              "$ref": "#/$defs/ExternalEffectScope",
+              "default": "unknown"
             },
             "selector": {
               "type": [
@@ -29148,7 +29151,8 @@
               ]
             },
             "signing": {
-              "$ref": "#/$defs/WebhookSigning"
+              "$ref": "#/$defs/WebhookSigning",
+              "default": "ed25519"
             },
             "signing_handle": {
               "anyOf": [
@@ -29171,15 +29175,15 @@
               "$ref": "#/$defs/SpaceId"
             },
             "stance": {
-              "$ref": "#/$defs/WebhookStance"
+              "$ref": "#/$defs/WebhookStance",
+              "default": {
+                "class": "e3-at-most-once"
+              }
             }
           },
           "required": [
             "space",
-            "kind",
-            "scope",
-            "stance",
-            "signing"
+            "kind"
           ],
           "type": "object"
         },

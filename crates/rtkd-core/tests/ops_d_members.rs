@@ -4118,6 +4118,7 @@ async fn disclosure_explanation_requires_more_than_a_routed_header() {
     let ledger_id = rtk_proto::LedgerId::from_bytes([76; 16]);
     let signed = rtk_proto::Signed::sign(
         rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id,
             attempt_id: rtk_types::AttemptId::from_bytes([77; 16]),
             space: team.space,

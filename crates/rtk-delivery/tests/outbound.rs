@@ -25,10 +25,18 @@ fn outbound_event_id_uses_the_shared_effect_derivation() {
     let request = r(3);
     let generation = Generation(4);
     let actual = outbound_event_id(registration, message, request, generation).unwrap();
+    assert_eq!(
+        actual,
+        outbound_event_id(registration, message, r(5), generation).unwrap()
+    );
+    assert_ne!(
+        actual,
+        outbound_event_id(registration, message, request, Generation(5)).unwrap()
+    );
     let step = rtk_codec::to_vec(&(registration, message, generation)).unwrap();
     assert_eq!(
         actual,
-        rtk_crypto::effect_id(&message.space, &request, &step)
+        rtk_crypto::effect_id(&message.space, &RequestId::from_bytes([0; 16]), &step)
     );
 }
 
@@ -152,7 +160,18 @@ fn explicit_egress_and_chat_stances_govern_ambiguous_delivery() {
 }
 #[test]
 fn egress_authorization_checks_all_domains_and_defers_stale_inputs() {
-    for i in 0..8 {
+    let mut denied = auth();
+    denied.network = Err(Outcome::PolicyDenied);
+    assert_eq!(
+        authorize_egress(&denied),
+        AuthorizationDecision::Deferred(Outcome::PolicyDenied)
+    );
+    denied.burn = Err(Outcome::TargetBurned);
+    assert_eq!(
+        authorize_egress(&denied),
+        AuthorizationDecision::Rejected(Outcome::TargetBurned)
+    );
+    for i in 0..7 {
         let mut a = auth();
         match i {
             0 => a.registration = Err(Outcome::PolicyDenied),
@@ -161,8 +180,7 @@ fn egress_authorization_checks_all_domains_and_defers_stale_inputs() {
             3 => a.author_consent = Err(Outcome::DeclinedByRecipientPolicy),
             4 => a.authority = Err(Outcome::PolicyDenied),
             5 => a.budget = Err(Outcome::BudgetDenied),
-            6 => a.burn = Err(Outcome::BurnedBeforeDelivery),
-            _ => a.network = Err(Outcome::PolicyDenied),
+            _ => a.burn = Err(Outcome::BurnedBeforeDelivery),
         }
         assert!(matches!(
             authorize_egress(&a),

@@ -705,7 +705,7 @@ impl EffectRunner {
             return Ok(None);
         }
         if log.record.as_ref() != Some(&record) || log.extension.is_none() {
-            let known = self.attempt_copies(log.effect, true).await?;
+            let known = self.attempt_copies(log.effect, request, true).await?;
             self.endpoint
                 .run(move |ctx| {
                     inherit_attempt_history(ctx, &mut log, &known)?;

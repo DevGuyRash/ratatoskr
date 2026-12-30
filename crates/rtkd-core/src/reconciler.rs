@@ -202,7 +202,7 @@ async fn in_custody(
                     // rejection ends this delivery, just as the live sink response does.
                     let resolution = match status {
                         200..=299 => Resolution::ConfirmedDone,
-                        s if rtk_delivery::definite_refusal(s) => Resolution::Abandoned,
+                        s if rtk_delivery::webhook_refusal(s) => Resolution::Abandoned,
                         _ => return Ok(Pass::Open),
                     };
                     Shown {

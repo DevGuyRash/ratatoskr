@@ -80,6 +80,7 @@ pub use outbound::{
     AuthorizationDecision, BridgeAuthorization, BridgeRoute, EgressAuthorization,
     NotifyAuthorization, OutboundKind, OutboundMachine, OutboundQuarantineEntry, OutboundState,
     RedriveMode, authorize_egress, authorize_notify, bridge_route, outbound_event_id,
+    webhook_refusal,
 };
 pub use patterns::{
     CommitRevealRound, Commitment, Dependency, DerivationInput, DerivationPlan, DerivativeCopy,

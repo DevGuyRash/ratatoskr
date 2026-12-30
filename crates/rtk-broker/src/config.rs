@@ -16,6 +16,9 @@ use crate::error::{BrokerError, BrokerResult};
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrokerConfig {
+    /// Operator limits for the broker's outgoing webhooks.
+    #[serde(default)]
+    pub webhooks: WebhookConfig,
     /// Directory subjects suppressed by this operator (§13.3), including later revisions.
     #[serde(default)]
     pub suppressed_cards: Vec<rtk_proto::CardSubject>,
@@ -212,6 +215,18 @@ pub struct ObliviousGatewayConfig {
 pub struct DailyGatewaySeed {
     pub utc_day: u64,
     pub seed_file: PathBuf,
+}
+
+/// Destination policy for webhook challenges, ping and member delivery (§17.3).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Empty allows all otherwise eligible public HTTPS origins.
+    pub allowed_origins: Vec<String>,
+    /// Takes precedence over the allowed list.
+    pub denied_origins: Vec<String>,
+    /// Local bind address, with no fallback.
+    pub source_address: Option<std::net::IpAddr>,
 }
 
 /// The TLS listener.

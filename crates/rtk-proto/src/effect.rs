@@ -575,11 +575,23 @@ pub enum RecipientClass {
     Gateway,
 }
 
+/// The signed record of the exact outgoing bytes (§17.3). The URL stays sealed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookEvidence {
+    /// SHA-256 of the final body, including any encryption.
+    pub payload_digest: [u8; 32],
+    /// The approved destination required an operator exception.
+    pub internal_exception: bool,
+}
+
 /// A disclosure-ledger intent (§7.10), signed by the endpoint making the exposure and journaled
 /// together with its attempt record. Sink identities and URLs are not here: they live in the
 /// sealed ledger entry in the space, subject to detail retention.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisclosureIntent {
+    /// Present for egress webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<WebhookEvidence>,
     /// The ledger entry; the attempt record's `disclosure_ref`.
     pub ledger_id: LedgerId,
     /// The attempt making the exposure.

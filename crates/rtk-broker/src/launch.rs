@@ -890,6 +890,17 @@ where
         push,
         config.state.dir.clone(),
     )
+    .member_network(
+        rtk_net::Network::https(&[], &[], &[], clock.clone())
+            .and_then(|network| {
+                network.with_sink_policy(
+                    &config.webhooks.allowed_origins,
+                    &config.webhooks.denied_origins,
+                    config.webhooks.source_address,
+                )
+            })
+            .map_err(|e| BrokerError::from_outcome(&e))?,
+    )
     .limits(config.limits)
     .rates(config.rate)
     .trust(trust(config)?)

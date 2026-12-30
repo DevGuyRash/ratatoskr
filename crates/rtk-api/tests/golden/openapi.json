@@ -37728,7 +37728,8 @@
             ]
           },
           "scope": {
-            "$ref": "#/components/schemas/ExternalEffectScope"
+            "$ref": "#/components/schemas/ExternalEffectScope",
+            "default": "unknown"
           },
           "selector": {
             "type": [
@@ -37737,7 +37738,8 @@
             ]
           },
           "signing": {
-            "$ref": "#/components/schemas/WebhookSigning"
+            "$ref": "#/components/schemas/WebhookSigning",
+            "default": "ed25519"
           },
           "signing_handle": {
             "anyOf": [
@@ -37760,15 +37762,15 @@
             "$ref": "#/components/schemas/SpaceId"
           },
           "stance": {
-            "$ref": "#/components/schemas/WebhookStance"
+            "$ref": "#/components/schemas/WebhookStance",
+            "default": {
+              "class": "e3-at-most-once"
+            }
           }
         },
         "required": [
           "space",
-          "kind",
-          "scope",
-          "stance",
-          "signing"
+          "kind"
         ],
         "type": "object"
       },
@@ -38013,6 +38015,16 @@
               "integer",
               "null"
             ]
+          },
+          "possible_duplicates": {
+            "description": "Possible extra deliveries by webhook-id in recent successful egress history.",
+            "type": "object",
+            "additionalProperties": {
+              "format": "uint64",
+              "maximum": 18446744073709551615,
+              "minimum": 0,
+              "type": "integer"
+            }
           },
           "registration": {
             "$ref": "#/components/schemas/RegistrationId"

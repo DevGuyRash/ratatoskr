@@ -75,6 +75,10 @@ pub struct EndpointRuntime {
     policy_keys: Arc<Mutex<Option<Arc<FileKeyStore>>>>,
     /// Held while a bridge's own space is made or read ([`Self::own_space`]).
     own_space: Arc<Mutex<()>>,
+    #[cfg(all(any(unix, windows), feature = "notify"))]
+    pub(crate) webhook_workers: rtk_webhooks::workers::Workers,
+    #[cfg(all(any(unix, windows), feature = "notify"))]
+    pub(crate) webhook_admission: Arc<tokio::sync::Mutex<()>>,
     /// The custodian that stands apart from this endpoint, in a system install or on another
     /// machine, whose key and conformance the
     /// identity maintenance publishes (§4.1, §25 F2).
@@ -1002,6 +1006,10 @@ impl EndpointRuntime {
             provisioned_operations: BTreeSet::new(),
             policy_keys: Default::default(),
             own_space: Default::default(),
+            #[cfg(all(any(unix, windows), feature = "notify"))]
+            webhook_workers: crate::webhooks::worker_pool()?,
+            #[cfg(all(any(unix, windows), feature = "notify"))]
+            webhook_admission: Default::default(),
             #[cfg(any(
                 target_os = "linux",
                 target_os = "macos",

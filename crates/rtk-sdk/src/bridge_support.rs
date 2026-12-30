@@ -187,6 +187,71 @@ impl Endpoint {
             .await
     }
 
+    /// Apply the source space's current restrictions at a webhook delivery (§12.1, §17.3).
+    pub async fn webhook_consent(&self, message: MessageRef) -> Result<()> {
+        self.run_changed(move |ctx| {
+            outbound_gate(ctx, message)?;
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message && held.has_content())
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let plaintext = crate::receive::message_body(ctx.tx, message.space, message.seq)?
+                .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
+            let body = SealedBody::from_plaintext(&plaintext)?;
+            if body.derivative_policy.webhook != rtk_proto::DerivativeValue::Allow {
+                return Err(Outcome::PolicyDenied.into());
+            }
+            crate::derivation::author_consent(
+                ctx,
+                message,
+                held.sender,
+                &body,
+                rtk_policy::DerivativeKind::Webhook,
+            )
+            .map_err(|error| match error {
+                SdkError::Outcome(Outcome::DeclinedByRecipientPolicy) => {
+                    SdkError::Outcome(Outcome::PolicyDenied)
+                }
+                other => other,
+            })
+        })
+        .await
+    }
+
+    /// Evaluate the rights actually exercised in the source thread, including its andon.
+    pub async fn webhook_authority(
+        &self,
+        space: SpaceId,
+        thread: ThreadId,
+        scope: rtk_webhooks::registration::EffectScope,
+    ) -> Result<()> {
+        self.run(move |ctx| {
+            let record = crate::space::load(ctx.tx, space)?;
+            for right in [
+                Some(rtk_webhooks::registration::Kind::Egress.right()),
+                scope.required_right(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let mut operation = rtk_policy::OperationRequest::new(right, Vec::new());
+                operation.space = Some(space);
+                operation.thread = Some(thread);
+                let decision = crate::authority::decide(
+                    ctx,
+                    &record,
+                    ctx.principal()?,
+                    &operation,
+                    rtk_policy::Boundary::EgressDelivery,
+                )?;
+                if !decision.allowed {
+                    return Err(decision.outcome.unwrap_or(Outcome::PolicyDenied).into());
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// The content a bridge may export, after the retention gate. A view-limited message is
     /// never readable here: its view belongs to the recipient, not to a platform.
     pub async fn bridge_message(&self, message: MessageRef) -> Result<BridgeMessage> {

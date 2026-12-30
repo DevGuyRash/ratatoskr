@@ -1910,6 +1910,7 @@ pub(crate) fn disclose_object_locally<A: serde::Serialize, T: serde::Serialize>(
     let space = disclosure.space;
     let intent = Signed::sign(
         rtk_proto::DisclosureIntent {
+            webhook: None,
             ledger_id: rtk_proto::LedgerId::from_bytes(ctx.random()),
             attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
             space,

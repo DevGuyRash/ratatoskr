@@ -211,6 +211,14 @@ pub trait ExternalSystem: Send + Sync {
     fn disclosure(&self) -> Option<Disclosure> {
         None
     }
+    /// Freeze a webhook body using the first ledger reference, before signing the intent.
+    fn webhook_evidence(
+        &self,
+        _ledger: LedgerId,
+        _args: &[u8],
+    ) -> Result<Option<rtk_proto::WebhookEvidence>> {
+        Ok(None)
+    }
     /// Signed lookup prefix for a public extension result that the daemon must finish
     /// even after the invocation ends (§16.4). Other adapters own their own completion.
     fn extension_lookup(&self) -> Option<&str> {
@@ -1426,7 +1434,7 @@ impl EffectRunner {
         drop(replay);
         if complete {
             log.evidence_gap = false;
-            let mut records = self.attempt_copies(log.effect, true).await?;
+            let mut records = self.attempt_copies(log.effect, request, true).await?;
             if records.len() > 1 {
                 // A third holder may have no local log at all. Count earlier
                 // attempts before deciding whether to look up, finish or retry.
@@ -1556,7 +1564,7 @@ impl EffectRunner {
                 target.as_str(),
                 &log.effect,
             )?;
-            let mut known = self.attempt_copies(log.effect, complete).await?;
+            let mut known = self.attempt_copies(log.effect, request, complete).await?;
             // As below: a copy that is not in the journal counts only for this very operation.
             known.retain(|record| complete || record.statement.args_commitment.0 == expected);
             let mut held_log = log.clone();
@@ -1632,6 +1640,7 @@ impl EffectRunner {
             extension,
             target: &target,
             retries: 0,
+            posted_webhook: false,
             artifact: None,
         };
 
@@ -1718,7 +1727,7 @@ impl EffectRunner {
 
             // Nothing journaled by this executor: another executor's sealed attempt copies, or no
             // evidence at all.
-            let mut copies = self.attempt_copies(log.effect, complete).await?;
+            let mut copies = self.attempt_copies(log.effect, request, complete).await?;
             if !complete {
                 // Copies are a fallback, not evidence of journal equivocation (§10.3).
                 // A member can sign arbitrary bytes, even while holding a claim. Only a
@@ -1959,6 +1968,7 @@ impl EffectRunner {
     async fn attempt_copies(
         &self,
         effect: EffectId,
+        request: RequestId,
         journal_only: bool,
     ) -> Result<Vec<Signed<AttemptRecord>>> {
         self.endpoint
@@ -1977,6 +1987,10 @@ impl EffectRunner {
                 );
                 let mut all = std::collections::BTreeMap::new();
                 for (key, copy) in copies {
+                    // Several carrier requests can share one §10.6 effect. Each has its own claim and outcome.
+                    if copy.statement.request_id != request {
+                        continue;
+                    }
                     copy.verify(
                         &crate::receive::verdict(crate::evidence::historical_signer(
                             ctx,
@@ -2006,7 +2020,7 @@ impl EffectRunner {
             .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
             .await?;
         let mut known: Vec<AttemptId> = self
-            .attempt_copies(effect, false)
+            .attempt_copies(effect, request, false)
             .await?
             .into_iter()
             .map(|record| record.statement.attempt_id)
@@ -2096,7 +2110,7 @@ impl EffectRunner {
     ) -> Result<bool> {
         let space = event.message.space;
         let effect = event.effect_id(request)?;
-        let known = self.attempt_copies(effect, false).await?;
+        let known = self.attempt_copies(effect, request, false).await?;
         self.endpoint
             .run(move |ctx| {
                 if crate::contradiction::lost(ctx.tx, space)? {
@@ -2513,7 +2527,8 @@ impl EffectRunner {
             .endpoint
             .run(move |ctx| crate::outbound::effect_id(ctx.tx, space, request))
             .await?;
-        let mut prior: Vec<Signed<AttemptRecord>> = self.attempt_copies(effect, false).await?;
+        let mut prior: Vec<Signed<AttemptRecord>> =
+            self.attempt_copies(effect, request, false).await?;
         prior.extend(
             self.held_log(space, request)
                 .await?
@@ -2673,6 +2688,9 @@ fn ordered_attempts<'a>(
     let mut ordered = Vec::new();
     for record in records {
         let attempt = &record.statement;
+        if attempt.request_id != request {
+            continue;
+        }
         let position: Option<Seq> = ctx.tx.get(
             "attempt-position",
             &crate::evidence::outcome_key(space, attempt.attempt_id),
@@ -3147,7 +3165,7 @@ impl EffectRunner {
         retention: DurationMs,
         required: Option<AttemptId>,
     ) -> Result<bool> {
-        let records = self.attempt_copies(effect, true).await?;
+        let records = self.attempt_copies(effect, request, true).await?;
         self.endpoint
             .run(move |ctx| {
                 let closed = last_closed_position(ctx, space, request)?;
@@ -3355,6 +3373,7 @@ struct Run<'a, S> {
     target: &'a str,
     effect_key: EffectKey,
     retries: u32,
+    posted_webhook: bool,
     artifact: Option<ExternalResponse>,
 }
 
@@ -3516,7 +3535,8 @@ impl<S: ExternalSystem> Run<'_, S> {
         let attempt_id =
             AttemptId::from_bytes(self.endpoint().run(|ctx| Ok(ctx.random::<16>())).await?);
         rtk_env::log::link(Some(request), Some(attempt_id), Some(message));
-        let disclosure = self.system.disclosure().map(|disclosure| DisclosureIntent {
+        let mut disclosure = self.system.disclosure().map(|disclosure| DisclosureIntent {
+            webhook: None,
             ledger_id: LedgerId::from_bytes(
                 rtk_crypto::sha256(attempt_id.as_bytes())[..16]
                     .try_into()
@@ -3532,6 +3552,11 @@ impl<S: ExternalSystem> Run<'_, S> {
             time: now,
             expiry: disclosure.expiry,
         });
+        if let Some(intent) = &mut disclosure {
+            intent.webhook = self
+                .system
+                .webhook_evidence(intent.ledger_id, args.as_slice())?;
+        }
         let args_commitment = rtk_proto::ArgsCommitment(rtk_crypto::args_commitment(
             &self.effect_key,
             &self.held.op,
@@ -3843,6 +3868,10 @@ impl<S: ExternalSystem> Run<'_, S> {
             // Leave the earlier send open to lookup, never infer absence.
             return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(false)));
         }
+        self.posted_webhook = log
+            .disclosure
+            .as_ref()
+            .is_some_and(|intent| intent.statement.webhook.is_some());
         let result = self
             .system
             .call(&permit, &self.held.op, args.as_slice())
@@ -4073,7 +4102,7 @@ impl<S: ExternalSystem> Run<'_, S> {
             .as_ref()
             .and_then(|response| response.status)
             .is_some_and(|status| (200..300).contains(&status));
-        if accepted || self.retries > AT_LEAST_ONCE_RETRIES {
+        if accepted || self.posted_webhook || self.retries > AT_LEAST_ONCE_RETRIES {
             return Ok(std::ops::ControlFlow::Break(EffectOutcome::unknown(
                 log.evidence_gap,
             )));
@@ -4123,8 +4152,9 @@ impl<S: ExternalSystem> Run<'_, S> {
             LookupAnswer::NotFound => {
                 let evidence_complete =
                     !log.evidence_gap && !self.endpoint().resync_held(log.space).await?;
-                if machine.lookup_result(LookupResult::NotFound, evidence_complete, now)?
-                    == AttemptState::RetryReady
+                if !self.posted_webhook
+                    && machine.lookup_result(LookupResult::NotFound, evidence_complete, now)?
+                        == AttemptState::RetryReady
                 {
                     // The miss applies to the key we asked about. Only the
                     // new attempt takes a later round, if one was recorded.

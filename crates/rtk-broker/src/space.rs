@@ -1900,7 +1900,9 @@ where
                     if self.shared.journals.needs_repair(Scope::Space(self.space)) {
                         self.refresh().await?;
                     }
-                    let declaration = operation.declaration(&self.shared, self.space).await?;
+                    let declaration = operation
+                        .declaration(&self.shared, self.space, device)
+                        .await?;
                     // Refuse before staging a binding or storing a new event. A
                     // reader may still advance, seal or remove what it held.
                     let lease = if declaration.is_some() || operation.stores_event() {
@@ -2287,8 +2289,9 @@ where
                 registration,
                 registrant,
                 kind,
+                device,
                 ..
-            } => Some((*registration, *registrant, *kind)),
+            } => Some((*registration, *registrant, *kind, *device)),
             _ => None,
         };
         let outcome = self
@@ -2298,13 +2301,15 @@ where
                 Box::pin(async move {
                     use rtk_store::ApplyTxn;
                     validate()?;
-                    if let Some((registration, registrant, kind)) = declaration
+                    if let Some((registration, registrant, kind, device)) = declaration
                         && let Some(bytes) = tx
                             .get(crate::journal::registration_owner_key(registration))
                             .await?
-                        && decode::<(PrincipalId, rtk_proto::RegistrationKind)>(&bytes)
-                            .map_err(|error| rtk_store::StoreError::Invalid(error.to_string()))?
-                            != (registrant, kind)
+                        && decode::<(PrincipalId, rtk_proto::RegistrationKind, Option<DeviceId>)>(
+                            &bytes,
+                        )
+                        .map_err(|error| rtk_store::StoreError::Invalid(error.to_string()))?
+                            != (registrant, kind, device)
                     {
                         return Err(rtk_store::StoreError::Refused(Outcome::PolicyDenied));
                     }

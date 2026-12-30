@@ -492,6 +492,7 @@ fn record(
 ) -> Result<GatewayDisclosure> {
     let intent = Signed::sign(
         DisclosureIntent {
+            webhook: None,
             ledger_id: LedgerId::from_bytes(ctx.random()),
             attempt_id: rtk_types::AttemptId::from_bytes(ctx.random()),
             space,

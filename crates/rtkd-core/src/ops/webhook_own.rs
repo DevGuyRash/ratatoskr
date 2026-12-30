@@ -55,10 +55,15 @@ pub(super) async fn fill(
             entry.deliveries = hook
                 .delivered
                 .iter()
-                .copied()
-                .map(super::super::diagnostics::delivered)
+                .map(|(at, _, _)| super::super::diagnostics::delivered(*at))
                 .collect();
             let view = &mut entry.view;
+            view.possible_duplicates = hook
+                .delivered
+                .iter()
+                .filter(|(_, _, count)| *count > 0)
+                .map(|(_, id, count)| (id.as_str().to_owned(), *count))
+                .collect();
             view.generation = hook
                 .keys
                 .first()
@@ -234,6 +239,40 @@ pub(super) async fn register(
             "the space's policy allows no webhooks",
         ));
     }
+    // Serialize admission through the durable registration write. Pending
+    // approvals also consume a slot, so an offline approver cannot fill the disk.
+    let _admission = if (input.kind == WebhookKind::Egress && input.approval.is_none())
+        || input.kind == WebhookKind::Ingest
+    {
+        let guard = runtime.webhook_admission.lock().await;
+        let now = runtime.endpoint().now();
+        let mut live = 0;
+        for id in webhooks::registrations(&context.state_dir)? {
+            let counts = match webhooks::load(&context.state_dir, id)? {
+                Some(Hook::Egress(h)) => {
+                    !h.removed
+                        && h.registration.config().expires > now
+                        && h.registration.config().registrant == runtime.principal()
+                }
+                Some(Hook::Ingest(h)) => {
+                    !h.removed && h.expires > now && h.registrant == runtime.principal()
+                }
+                None => false,
+            };
+            if counts {
+                live += 1;
+            }
+            if live >= 16 {
+                return Err(Error::refused(
+                    Outcome::Overloaded,
+                    "webhook registration quota",
+                ));
+            }
+        }
+        Some(guard)
+    } else {
+        None
+    };
     match input.kind {
         WebhookKind::Ping => register_ping(operation, context, runtime, input).await,
         WebhookKind::Egress => register_egress(operation, context, runtime, input).await,
@@ -1052,7 +1091,7 @@ pub(super) async fn verify(context: &DispatchContext, entry: Observed) -> Result
                 hook.registration
                     .verify_challenge(
                         &webhooks::network(context)?,
-                        &webhooks::single_worker()?,
+                        &runtime.webhook_workers,
                         &webhooks::EndpointClock(runtime.endpoint()),
                     )
                     .await
