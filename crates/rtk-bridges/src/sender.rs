@@ -85,7 +85,10 @@ impl BoundaryChecks for NoticeBoundary {
             .filter(|f| f.source == message)
             .ok_or(Error(Outcome::TargetMismatch))?;
         self.endpoint
-            .check_notice_sources(flight.ids(), registration.summary())
+            .check_notice_sources(
+                flight.ids(),
+                registration.config().mode.summary_interval().is_some(),
+            )
             .await
             .map_err(mapped)
     }
@@ -220,7 +223,10 @@ impl<T: PlatformTransport> Sender<T> {
             event_opted_in: opt_ins.allows(event),
             burn: self
                 .endpoint
-                .check_notice_sources(messages, registration.summary())
+                .check_notice_sources(
+                    messages,
+                    registration.config().mode.summary_interval().is_some(),
+                )
                 .await
                 .map_err(|e| rtk_types::HasOutcome::outcome(&e)),
         }
@@ -249,7 +255,12 @@ impl<T: PlatformTransport> Sender<T> {
             let message = row.message;
             let candidate = if row.commit {
                 (row.joined > 0).then_some((Event::NewMember, None, false))
-            } else if row.author == me {
+            } else if row.author == me
+                || (row.kind == Kind::Request
+                    && !row.view_limited
+                    && config.mode.summary_interval().is_some())
+            {
+                // Periodic summaries count open work at the interval boundary.
                 None
             } else if row.kind == Kind::Control {
                 self.asks_for_decision(space, message, me)
@@ -387,7 +398,10 @@ impl<T: PlatformTransport> Sender<T> {
                 // outbound gate distinguishes that case from a final refusal.
                 if self
                     .endpoint
-                    .eligible_notice_sources(vec![message], registration.summary())
+                    .eligible_notice_sources(
+                        vec![message],
+                        registration.config().mode.summary_interval().is_some(),
+                    )
                     .await
                     .map_err(mapped)?
                     .contains(&message)
@@ -410,7 +424,10 @@ impl<T: PlatformTransport> Sender<T> {
     ) -> Result<Pass> {
         let eligible = self
             .endpoint
-            .eligible_notice_sources(registration.pending().await?, registration.summary())
+            .eligible_notice_sources(
+                registration.pending().await?,
+                registration.config().mode.summary_interval().is_some(),
+            )
             .await
             .map_err(mapped)?;
         let Some(batch) = registration.digest(aliases, &eligible, now).await? else {

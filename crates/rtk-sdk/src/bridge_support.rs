@@ -90,10 +90,19 @@ fn notice_source(ctx: &crate::endpoint::Ctx<'_>, message: MessageRef, summary: b
     let facts = message_facts(ctx, message)?;
     if summary && facts.kind == Kind::Request && !facts.view_limited {
         let held = crate::receive::held(ctx.tx, message)?;
-        let request =
-            crate::request::load(ctx.tx, message.space, held.header.statement.request_id)?;
-        if !request
-            .is_some_and(|r| r.message() == message && r.result.is_none() && r.deadline > ctx.now)
+        let id = held.header.statement.request_id;
+        let Some(request) = crate::request::load(ctx.tx, message.space, id)? else {
+            return Err(Outcome::NotVisible.into());
+        };
+        // Cancellation can close an unclaimed request without a result or a burn.
+        if request.message() != message
+            || request.result.is_some()
+            || request.deadline <= ctx.now
+            || crate::request_close::closed_at(ctx.tx, message.space, id)?.is_some()
+            || crate::request_lifecycle::load(ctx, &request)?
+                .closed_at()
+                .is_some()
+            || crate::safety::asked_before(ctx, message)?
         {
             return Err(Outcome::NotVisible.into());
         }

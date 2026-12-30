@@ -56,8 +56,8 @@ impl Flight {
         &self.ids
     }
 }
-/// Backoff after a definite refusal. The pending activity is kept; the next notice is built
-/// from whatever is pending when the delay ends.
+/// Backoff for a registration. A refused batch keeps its original attempt time
+/// and is retried separately from new arrivals.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Retry {
     pub failures: u32,
@@ -71,15 +71,6 @@ pub(crate) enum Accumulation {
 }
 
 impl Registration {
-    pub(crate) fn summary(&self) -> bool {
-        matches!(
-            self.config.mode,
-            Mode::Notify {
-                choice: DigestChoice::Summary,
-                ..
-            }
-        )
-    }
     pub async fn accumulate(
         &self,
         activity: Activity,
