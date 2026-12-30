@@ -71,9 +71,9 @@ fn verify(ctx: &mut Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Verif
             &record,
             &validated.header().statement,
             &sender,
-            &payload.op,
-            &payload.args,
+            (&payload.op, &payload.args),
             rtk_policy::Boundary::ToolCall,
+            &[],
         )
     })?;
     crate::approval::plan(ctx, &record, &held, &payload.op, &payload.args)?;

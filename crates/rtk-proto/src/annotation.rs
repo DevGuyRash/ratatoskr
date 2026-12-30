@@ -42,6 +42,9 @@ pub struct DeliveryAnnotation {
     /// Effective space and server ceiling at sequencing for a request (§6.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_hop_limit: Option<u32>,
+    /// Ancestry verified by this sequencer against a foreign receipt (§6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proven_parent: Option<(crate::AncestryDigest, u32)>,
     /// The MLS epoch of the message, part of the franking context (§9.4).
     pub epoch: u64,
     /// The device whose leaf this commit replaced on its request (§4.6 step 4).
@@ -53,6 +56,13 @@ pub struct DeliveryAnnotation {
 }
 
 impl DeliveryAnnotation {
+    /// A foreign receipt never establishes an edge to a namesake in this space (§6.4).
+    pub fn local_parent(&self, header: &crate::PublicHeader) -> Option<rtk_types::RequestId> {
+        header
+            .parent_request
+            .filter(|_| self.proven_parent.is_none())
+    }
+
     /// The `{space, seq, header_digest}` reference to the annotated message (§6.7).
     pub fn message_ref(&self) -> MessageRef {
         MessageRef {
@@ -74,6 +84,7 @@ impl DeliveryAnnotation {
             && self.readmitted == other.readmitted
             && self.claim_exhausted == other.claim_exhausted
             && self.request_hop_limit == other.request_hop_limit
+            && self.proven_parent == other.proven_parent
     }
 }
 

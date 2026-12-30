@@ -53,12 +53,18 @@ fn migrate_tree(tx: &crate::store::Tx<'_>, space: SpaceId) -> Result<()> {
                 NODE,
                 &key,
                 &(
-                    held.header.statement.parent_request,
+                    held.annotation
+                        .statement
+                        .local_parent(&held.header.statement),
                     Option::<rtk_delivery::Cancellation>::None,
                 ),
             )?;
         }
-        if let Some(parent) = held.header.statement.parent_request {
+        if let Some(parent) = held
+            .annotation
+            .statement
+            .local_parent(&held.header.statement)
+        {
             tx.put(
                 CHILD,
                 &[crate::request::key(space, parent), id.as_bytes().to_vec()].concat(),
@@ -75,13 +81,14 @@ fn node(tx: &crate::store::Tx<'_>, space: SpaceId, request: RequestId) -> Result
         return Ok(node);
     }
     let parent = if let Some(held) = crate::request::load(tx, space, request)? {
-        held.header.statement.parent_request
-    } else if let Some(reference) = tx.get::<MessageRef>(HEADER_INDEX, &key)? {
-        crate::receive::message(tx, space, reference.seq)?
-            .ok_or(Outcome::NotFound)?
-            .header
+        held.annotation
             .statement
-            .parent_request
+            .local_parent(&held.header.statement)
+    } else if let Some(reference) = tx.get::<MessageRef>(HEADER_INDEX, &key)? {
+        let held = crate::receive::message(tx, space, reference.seq)?.ok_or(Outcome::NotFound)?;
+        held.annotation
+            .statement
+            .local_parent(&held.header.statement)
     } else {
         return Err(Outcome::NotFound.into());
     };
@@ -258,19 +265,31 @@ pub(crate) fn retire(
 }
 
 const HEADER_INDEX: &str = "request-header-index";
-pub(crate) fn record_request(ctx: &Ctx<'_>, held: &crate::request::RequestRecord) -> Result<()> {
+pub(crate) fn record_request(
+    ctx: &Ctx<'_>,
+    held: &crate::request::RequestRecord,
+    parent_constraints: &[u8],
+) -> Result<()> {
     if held.history_only {
         return Ok(());
     }
-    record_header(ctx, &held.header, &held.annotation, held.requester)
+    record_header(
+        ctx,
+        &held.header,
+        &held.annotation,
+        held.requester,
+        Some(parent_constraints),
+    )
 }
 pub(crate) fn record_header(
     ctx: &Ctx<'_>,
     header: &rtk_proto::SignedHeader,
     annotation: &rtk_proto::SignedAnnotation,
     requester: PrincipalId,
+    parent_constraints: Option<&[u8]>,
 ) -> Result<()> {
     let h = &header.statement;
+    let local_parent = annotation.statement.local_parent(h);
     migrate_tree(ctx.tx, h.space)?;
     let key = crate::request::key(h.space, h.request_id);
     let reference = annotation.statement.message_ref();
@@ -289,7 +308,7 @@ pub(crate) fn record_header(
     if ctx.tx.exists(CONSTRAINTS, &key)? {
         return Ok(());
     }
-    if let Some(parent) = h.parent_request {
+    if let Some(parent) = local_parent {
         single(ctx, h.space, parent)?.check_boundary(parent)?;
     }
     if h.parent_request == Some(h.request_id) {
@@ -298,9 +317,9 @@ pub(crate) fn record_header(
     ctx.tx.put(
         NODE,
         &key,
-        &(h.parent_request, Option::<rtk_delivery::Cancellation>::None),
+        &(local_parent, Option::<rtk_delivery::Cancellation>::None),
     )?;
-    if let Some(parent) = h.parent_request {
+    if let Some(parent) = local_parent {
         ctx.tx.put(
             CHILD,
             &[
@@ -317,8 +336,15 @@ pub(crate) fn record_header(
         .rules(requester)
         .map(|rules| rules.inherited.clone())
         .unwrap_or_default();
-    let parent = match h.parent_request {
+    let parent = match local_parent {
         Some(parent) => constraints(ctx, h.space, parent)?,
+        None if annotation.statement.proven_parent.is_some() => {
+            let Some(bytes) = parent_constraints else {
+                // Without the sealed restrictions no descendant can derive authority.
+                return Ok(());
+            };
+            rtk_codec::from_slice(bytes)?
+        }
         None => InheritedConstraints::default(),
     };
     let mut effective = parent.attenuate(own.as_set().iter().cloned());
@@ -358,6 +384,7 @@ pub(crate) fn header_record(
 }
 /// A request as whoever asked for it signed it, wherever this device keeps it.
 struct Asked {
+    local_parent: Option<RequestId>,
     message: MessageRef,
     header: rtk_proto::SignedHeader,
     requester: PrincipalId,
@@ -367,12 +394,20 @@ struct Asked {
 fn asked(ctx: &Ctx<'_>, space: SpaceId, request: RequestId) -> Result<Option<Asked>> {
     if let Some(held) = crate::request::load(ctx.tx, space, request)? {
         return Ok(Some(Asked {
+            local_parent: held
+                .annotation
+                .statement
+                .local_parent(&held.header.statement),
             message: held.message(),
             requester: held.requester,
             header: held.header,
         }));
     }
     Ok(header_record(ctx, space, request)?.map(|held| Asked {
+        local_parent: held
+            .annotation
+            .statement
+            .local_parent(&held.header.statement),
         message: held.reference(),
         requester: held.sender,
         header: held.header,
@@ -384,6 +419,10 @@ fn lineage(ctx: &Ctx<'_>, message: MessageRef) -> Result<(Vec<Asked>, bool)> {
     let mut known = Vec::new();
     let mut current =
         crate::receive::message(ctx.tx, message.space, message.seq)?.map(|held| Asked {
+            local_parent: held
+                .annotation
+                .statement
+                .local_parent(&held.header.statement),
             message: held.reference(),
             requester: held.sender,
             header: held.header,
@@ -396,7 +435,7 @@ fn lineage(ctx: &Ctx<'_>, message: MessageRef) -> Result<(Vec<Asked>, bool)> {
         if !seen.insert(held.header.statement.request_id) {
             return Err(Outcome::PolicyDenied.into());
         }
-        let parent = held.header.statement.parent_request;
+        let parent = held.local_parent;
         known.push(held);
         let Some(parent) = parent else {
             return Ok((known, true));
@@ -434,12 +473,17 @@ pub(crate) fn constraints(
             return Err(Outcome::PolicyDenied.into());
         }
         let held = asked(ctx, space, id)?.ok_or(Outcome::DependencyMissing)?;
-        let own: InheritedConstraints = ctx
-            .tx
-            .get(CONSTRAINTS, &crate::request::key(space, id))?
-            .unwrap_or_default();
+        let own: Option<InheritedConstraints> =
+            ctx.tx.get(CONSTRAINTS, &crate::request::key(space, id))?;
+        if own.is_none()
+            && held.local_parent.is_none()
+            && held.header.statement.parent_request.is_some()
+        {
+            return Err(Outcome::DependencyMissing.into());
+        }
+        let own = own.unwrap_or_default();
         result = result.attenuate(own.as_set().iter().cloned());
-        current = held.header.statement.parent_request;
+        current = held.local_parent;
     }
 }
 /// Whether somebody who asked for the request in `message`, or for one it comes from, may have narrowed

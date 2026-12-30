@@ -36,6 +36,7 @@ pub(crate) fn compose(
         return Err(Outcome::Malformed.into());
     }
     let mut result = MessageLineage {
+        parent_constraints: Vec::new(),
         derived_from: sources.clone(),
         trust_floor: if matches!(compose.payload, Payload::External(_)) {
             TrustFloor::External

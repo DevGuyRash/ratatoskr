@@ -2917,6 +2917,7 @@ where
             ));
         }
         let record = LogRecord::Message(MessageRecord {
+            proven_parent: proven_parent.map(|parent| (parent.digest, parent.hop_count)),
             request_hop_limit: (header.kind == rtk_types::Kind::Request)
                 .then(|| self.request_hop_limit()),
             claim_exhausted: exhaustion.is_some(),
@@ -3478,6 +3479,9 @@ where
         let parent = match header.parent_request {
             None => None,
             Some(parent) => match txn.get(StateTable::Registers, request_key(parent)).await? {
+                Some(_) if proven_parent.is_some() => {
+                    return Err(BrokerError::refused(Outcome::PolicyDenied));
+                }
                 Some(bytes) => {
                     let record: RequestRecord = decode(&bytes)?;
                     Some(ParentAncestry {

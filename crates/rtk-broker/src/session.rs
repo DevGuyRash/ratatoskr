@@ -2961,6 +2961,11 @@ where
             let message = child.message;
             check_header(shared, &caller, &message.header).await?;
             crate::endpoint_state::observe(shared, &caller, message.device_generation).await?;
+            if message.header.statement.kind != rtk_types::Kind::Request
+                || message.header.statement.space == child.parent.header.statement.space
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
             let parent = verify_parent(shared, &message.header.statement, child.parent).await?;
             let accepted = send_message(shared, session, caller, message, Some(parent)).await?;
             Ok(vec![Frame::wrap(0, &accepted)?])

@@ -2006,9 +2006,9 @@ impl Endpoint {
                     &record,
                     &validated.header().statement,
                     &sender,
-                    &op,
-                    &args,
+                    (&op, &args),
                     rtk_policy::Boundary::ToolCall,
+                    &[],
                 )
             }) {
                 Ok(()) => {}

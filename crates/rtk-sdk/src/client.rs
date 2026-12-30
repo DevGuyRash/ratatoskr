@@ -2478,7 +2478,11 @@ async fn send_frame(
         crate::space_management::self_remove_frame(endpoint, id, &message, corr).await?
     {
         Ok(frame)
-    } else if native || message.header.statement.op_class == rtk_types::OpClass::Membership {
+    } else if native
+        || message.header.statement.op_class == rtk_types::OpClass::Membership
+        || (message.header.statement.kind == rtk_types::Kind::Request
+            && message.header.statement.parent_request.is_some())
+    {
         crate::native_broker::outbox_frame(endpoint, id, message, corr, native).await
     } else {
         Ok(Frame::wrap(corr, &message)?)

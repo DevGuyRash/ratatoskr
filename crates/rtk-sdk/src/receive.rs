@@ -500,16 +500,8 @@ fn judge_item(
     .map_err(at_step(4))?;
     let request = match &opened.body().payload {
         Payload::Request(payload) => {
-            check_request(
-                ctx,
-                record,
-                &header,
-                sender,
-                payload,
-                boundary,
-                &opened.annotation().statement,
-            )
-            .map_err(at_step(4))?;
+            check_request(ctx, record, &header, sender, payload, boundary, &opened)
+                .map_err(at_step(4))?;
             RequestChecked::attest(&opened)
         }
         Payload::Result(payload) => {
@@ -714,8 +706,9 @@ fn check_request(
     sender: &DeviceCertificate,
     payload: &rtk_proto::RequestPayload,
     boundary: Boundary,
-    annotation: &rtk_proto::DeliveryAnnotation,
+    opened: &rtk_proto::Opened,
 ) -> Result<()> {
+    let annotation = &opened.annotation().statement;
     let sequenced_at = annotation.delivered_at;
     if payload.deadline <= ctx.now {
         return Err(Outcome::TimedOut.into());
@@ -723,10 +716,20 @@ fn check_request(
     if payload.args.len() > rtk_policy_args_limit() {
         return Err(Outcome::Malformed.into());
     }
-    // Ancestry: a root needs `request:root`; a child names a parent this endpoint holds.
-    let parent = match header.parent_request {
-        None => None,
-        Some(parent) => Some(
+    // The child sequencer attests only the parent digest and depth it verified.
+    let inherited = &opened.body().lineage.parent_constraints;
+    let parent = match (header.parent_request, annotation.proven_parent) {
+        (Some(request), Some((digest, hop_count))) if !inherited.is_empty() => {
+            Some(rtk_delivery::ParentAncestry {
+                request,
+                digest,
+                hop_count,
+            })
+        }
+        (_, Some(_)) => return Err(Outcome::HeaderMismatch.into()),
+        (_, None) if !inherited.is_empty() => return Err(Outcome::HeaderMismatch.into()),
+        (None, None) => None,
+        (Some(parent), None) => Some(
             crate::safety::parent_ancestry(ctx, record.space, parent)?
                 .ok_or(Outcome::DependencyMissing)?,
         ),
@@ -753,9 +756,9 @@ fn check_request(
         record,
         header,
         sender,
-        &payload.op,
-        &payload.args,
+        (&payload.op, &payload.args),
         boundary,
+        inherited,
     )?;
     if payload.independently_reproducible_evidence {
         // Admission uses the actual parent envelope and original sequencing time, before
@@ -779,9 +782,9 @@ pub(crate) fn authority(
     record: &SpaceRecord,
     header: &rtk_proto::PublicHeader,
     sender: &DeviceCertificate,
-    op: &str,
-    args: &[u8],
+    (op, args): (&str, &[u8]),
     boundary: Boundary,
+    parent_constraints: &[u8],
 ) -> Result<()> {
     let operation = OperationRequest {
         space: Some(record.space),
@@ -800,6 +803,8 @@ pub(crate) fn authority(
         crate::safety::boundary(ctx, record.space, request)?;
         let inherited = if crate::request::load(ctx.tx, record.space, request)?.is_some() {
             crate::safety::constraints(ctx, record.space, request)?
+        } else if !parent_constraints.is_empty() {
+            rtk_codec::from_slice(parent_constraints)?
         } else if let Some(parent) = header.parent_request {
             crate::safety::boundary(ctx, record.space, parent)?;
             crate::safety::constraints(ctx, record.space, parent)?
@@ -2218,7 +2223,7 @@ fn header_only(
         {
             return Err(Outcome::NotAdmitted.into());
         }
-        crate::safety::record_header(ctx, header, annotation, sender)?;
+        crate::safety::record_header(ctx, header, annotation, sender, None)?;
     }
     let report = DeliveryReport {
         message,

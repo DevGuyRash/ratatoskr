@@ -1115,7 +1115,7 @@ pub(crate) fn apply_sequenced(
             }
             let held_request =
                 crate::request::require(ctx.tx, record.space, header.statement.request_id)?;
-            crate::safety::record_request(ctx, &held_request)?;
+            crate::safety::record_request(ctx, &held_request, &body.lineage.parent_constraints)?;
             crate::handling::enqueue(ctx, &held_request)?;
             if let Some(key) = &body.effect_key
                 && !history_only
@@ -3720,6 +3720,46 @@ pub(crate) fn queued_request(
     }))
 }
 
+pub(crate) const FOREIGN_PARENT: &str = "outbox-parent-space";
+
+/// Same-space parents take precedence. A scoped delegate may not search other spaces.
+/// Resolve a remote request only from readable, authenticated history (§6.4).
+fn parent_record(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    parent: RequestId,
+) -> Result<crate::request::RequestRecord> {
+    if let Some(record) = crate::request::load(ctx.tx, space, parent)? {
+        return Ok(record);
+    }
+    let mut found = None;
+    if ctx.delegate.is_none() {
+        let me = ctx.principal()?;
+        for origin in crate::space::all(ctx.tx)? {
+            if origin.space == space
+                || !origin.policy.holds_at(me, "read", ctx.now)
+                || !origin.is_operational()
+                || crate::sequencer::id(ctx, origin.space)? == crate::sequencer::id(ctx, space)?
+            {
+                continue;
+            }
+            if let Some(held) = crate::request::load(ctx.tx, origin.space, parent)?
+                && !held.history_only
+                && found.replace(held).is_some()
+            {
+                return Err(Outcome::TargetMismatch.into());
+            }
+        }
+    }
+    let held = found.ok_or(Outcome::DependencyMissing)?;
+    crate::sequencer::verify_item(ctx, &held.annotation)?;
+    crate::safety::boundary(ctx, held.space, parent)?;
+    if crate::safety::may_be_constrained(ctx, held.message())? {
+        return Err(Outcome::PolicyInputStale.into());
+    }
+    Ok(held)
+}
+
 pub(crate) fn queue_request(
     ctx: &mut Ctx<'_>,
     spec: RequestSpec,
@@ -3746,11 +3786,17 @@ pub(crate) fn queue_request(
     let request_id = requested_id
         .or_else(|| ctx.delegate.as_ref().and_then(|d| d.typed_request))
         .unwrap_or_else(|| RequestId::from_bytes(ctx.random()));
+    let mut foreign = None;
     let parent = match spec.parent {
         None => None,
         Some(parent) => {
-            let held = crate::request::load(ctx.tx, spec.space, parent)?
-                .ok_or(SdkError::Outcome(Outcome::DependencyMissing))?;
+            let held = parent_record(ctx, spec.space, parent)?;
+            if held.space != spec.space {
+                foreign = Some((
+                    held.space,
+                    crate::safety::constraints(ctx, held.space, parent)?,
+                ));
+            }
             // An agent that has a part done goes on with the whole.
             if crate::dispatch::is_agent(ctx)? && crate::safety::asked_before(ctx, held.message())?
             {
@@ -3782,6 +3828,9 @@ pub(crate) fn queue_request(
     // A request states nothing about derivatives, so what its author decided for the space holds.
     compose.derivative_policy = crate::derivation::standing_policy(ctx, spec.space)?;
     compose.budget_claim = budget;
+    if let Some((_, constraints)) = &foreign {
+        compose.parent_constraints = rtk_codec::to_vec(constraints)?;
+    }
     compose.audience = spec.audience;
     compose.wake = spec.wake;
     compose.wake_targets = spec.wake_targets;
@@ -3794,6 +3843,9 @@ pub(crate) fn queue_request(
         effect_key,
     });
     let id = outbox::queue(ctx, compose)?;
+    if let Some((origin, _)) = foreign {
+        ctx.tx.put(FOREIGN_PARENT, &id.0, &origin)?;
+    }
     let key = crate::request::key(spec.space, request_id);
     if !ctx.tx.exists(SUBMITTED, &key)? {
         ctx.tx.put(SUBMITTED, &key, &(id, spec.deadline))?;

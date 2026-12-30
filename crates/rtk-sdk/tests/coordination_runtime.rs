@@ -355,6 +355,7 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
     let annotation = rtk_proto::Signed::sign(
         rtk_proto::DeliveryAnnotation {
             readmitted: None,
+            proven_parent: None,
             request_hop_limit: None,
             claim_exhausted: false,
             space,
@@ -408,6 +409,7 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
         let annotation = rtk_proto::Signed::sign(
             rtk_proto::DeliveryAnnotation {
                 readmitted: None,
+                proven_parent: None,
                 request_hop_limit: None,
                 claim_exhausted: false,
                 space,

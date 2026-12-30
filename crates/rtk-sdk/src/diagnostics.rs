@@ -750,7 +750,11 @@ impl Endpoint {
             let mut held = crate::request::require(ctx.tx, space, request)?;
             let mut ancestors = Vec::new();
             let mut seen = std::collections::BTreeSet::new();
-            while let Some(parent) = held.header.statement.parent_request {
+            while let Some(parent) = held
+                .annotation
+                .statement
+                .local_parent(&held.header.statement)
+            {
                 if !seen.insert(parent) || seen.len() > 64 {
                     return Err(Outcome::TargetMismatch.into());
                 }

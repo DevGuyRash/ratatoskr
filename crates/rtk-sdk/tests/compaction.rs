@@ -1299,6 +1299,7 @@ async fn verified_burn_after_authority_change(retire_sender: bool, pre_upgrade: 
         let annotation = Signed::sign(
             rtk_proto::DeliveryAnnotation {
                 readmitted: None,
+                proven_parent: None,
                 request_hop_limit: None,
                 claim_exhausted: false,
                 space,

@@ -172,6 +172,7 @@ pub struct Compose {
     /// Those of `burn` that come from the messages this one is made of. They are no choice of the
     /// sender's, so the space's list of triggers its members may choose does not apply to them.
     pub(crate) inherited: rtk_types::BurnClass,
+    pub(crate) parent_constraints: Vec<u8>,
     /// Message-level tightening of the enclosing thread/space envelope (PRD §8.2).
     pub retention: Option<rtk_types::RetentionClass>,
     /// The request lineage and authority, for typed requests and their results.
@@ -202,6 +203,7 @@ impl Compose {
             wake_targets: BTreeSet::new(),
             burn: None,
             inherited: rtk_types::BurnClass::default(),
+            parent_constraints: Vec::new(),
             retention: None,
             request: None,
             state_change: None,
@@ -1252,7 +1254,11 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     let default_class = default_op_class(&compose.payload);
     let mut body = SealedBody::new(compose.payload, franking);
     body.lineage = lineage;
+    body.lineage.parent_constraints = compose.parent_constraints;
     if crate::transparent::travels(&record, &kind)? {
+        if !body.lineage.parent_constraints.is_empty() {
+            return Err(Outcome::PolicyDenied.into());
+        }
         // What everyone can read names no other space.
         body.lineage
             .derived_from

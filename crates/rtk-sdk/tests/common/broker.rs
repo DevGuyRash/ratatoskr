@@ -1263,6 +1263,7 @@ where
         Signed::sign(
             DeliveryAnnotation {
                 readmitted: None,
+                proven_parent: None,
                 request_hop_limit: None,
                 claim_exhausted: false,
                 space,
@@ -2850,6 +2851,7 @@ where
         let annotation = Signed::sign(
             DeliveryAnnotation {
                 readmitted,
+                proven_parent: None,
                 request_hop_limit: None,
                 claim_exhausted: false,
                 space: header.space,

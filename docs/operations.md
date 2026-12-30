@@ -577,6 +577,8 @@ Three things concern whoever runs the installation:
 
 Each child adds one hop. The sequencer signs the lower of the server and space limits. Recipients check it and any stricter current space limit before dispatch. The default is eight hops.
 
+For a child in a sealed partner space, supply the original `parent_request` ID. If it is absent there, the endpoint looks for one readable request at another sequencer. A scoped delegate cannot search other spaces. The child sequencer receives the parent’s signed header and sequencing receipt. The child’s readers receive verified ancestry and the constraints at submission. Later changes in a separate space do not travel with that receipt.
+
 Set `targets` to a single principal for a request with a matching target constraint. A subscriber audience or a list of multiple principals cannot establish one target. A wake names whom to notify and grants no authority.
 
 For `rtk wait-for`, an unknown space or message yields `dependency-missing`. A burned dependency yields `dependency-burned`. A recipient that refuses dispatch after validation reports the typed outcome to the sender. A pending dependency or quiet inbox alone causes no refusal.

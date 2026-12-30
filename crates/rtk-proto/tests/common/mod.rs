@@ -414,6 +414,7 @@ pub fn send(keys: &Keys, mut header: PublicHeader, body: &SealedBody, buckets: &
     let digest = signed.digest().unwrap();
     let annotation = DeliveryAnnotation {
         readmitted: None,
+        proven_parent: None,
         request_hop_limit: None,
         claim_exhausted: false,
         space: space(),

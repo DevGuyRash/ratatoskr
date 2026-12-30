@@ -367,6 +367,7 @@ fn notice(
         Signed::sign(
             rtk_proto::DeliveryAnnotation {
                 readmitted: None,
+                proven_parent: None,
                 request_hop_limit: None,
                 claim_exhausted: false,
                 space,
