@@ -1026,3 +1026,41 @@ async fn a_secret_notice_has_only_the_fixed_words_and_a_resolvable_locator() {
     notice["placeholder"] = "untrusted text".into();
     assert!(rtk_bridges::notice::validate(&serde_json::to_vec(notice).unwrap()).is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_the_platform_reply_retries_the_notice_and_counts_the_duplicate() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new(immediate(), true).await;
+    s.peer_says("heard twice").await;
+    s.fake.lose_next_reply();
+    let sender = s.sender(clock());
+    let pass = sender.pass(&s.registration, &s.aliases).await.unwrap();
+    assert!(pass.delivered, "{pass:?}");
+    assert_eq!(s.fake.count(), 2);
+    assert_eq!(s.notices()[0], s.notices()[1]);
+    s.b.synchronize_evidence(s.carrier).await.unwrap();
+    let ledger = s
+        .bob
+        .endpoint
+        .disclosures(s.carrier, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(ledger.len(), 2);
+    let request = ledger
+        .iter()
+        .find_map(|row| row.outcome.as_ref())
+        .unwrap()
+        .statement
+        .request_id;
+    let runner = rtk_sdk::EffectRunner::new(s.bob.endpoint.clone());
+    assert_eq!(runner.duplicates(s.carrier, request).await.unwrap(), 1);
+    assert_eq!(runner.attempts(s.carrier, request).await.unwrap().len(), 2);
+    assert!(
+        !sender
+            .pass(&s.registration, &s.aliases)
+            .await
+            .unwrap()
+            .delivered
+    );
+    assert_eq!(s.fake.count(), 2);
+}

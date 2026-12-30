@@ -23,6 +23,7 @@ pub struct HttpsFake {
     pub port: u16,
     pub seen: Arc<std::sync::Mutex<Vec<Seen>>>,
     task: tokio::task::JoinHandle<()>,
+    lose_reply: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Drop for HttpsFake {
     fn drop(&mut self) {
@@ -53,6 +54,8 @@ impl HttpsFake {
         let tls = Arc::new(ca.issue_localhost().server_config());
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let log = seen.clone();
+        let lose_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lose = lose_reply.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
@@ -65,6 +68,7 @@ impl HttpsFake {
                     continue;
                 };
                 let log = log.clone();
+                let lose_reply = lose.clone();
                 let reply = reply.clone();
                 tokio::spawn(async move {
                     let mut stream = tokio::io::BufReader::new(tls);
@@ -95,6 +99,9 @@ impl HttpsFake {
                         log.len()
                     };
                     let (status, response) = reply(&seen, n);
+                    if lose_reply.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        return;
+                    }
                     let headers = format!(
                         "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         response.len()
@@ -105,7 +112,17 @@ impl HttpsFake {
                 });
             }
         });
-        Self { port, seen, task }
+        Self {
+            port,
+            seen,
+            task,
+            lose_reply,
+        }
+    }
+    /// Accept the next post and close the connection before returning its status.
+    pub fn lose_next_reply(&self) {
+        self.lose_reply
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     pub fn origin(&self) -> String {
         format!("https://127.0.0.1:{}", self.port)
@@ -170,7 +187,7 @@ impl PlatformTransport for FakeTransport {
             );
         }
         self.sends.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let response = self
+        let Ok(response) = self
             .network
             .send(
                 rtk_net::HttpRequest::new(
@@ -183,7 +200,12 @@ impl PlatformTransport for FakeTransport {
                 rtk_net::SendProgress::default(),
             )
             .await
-            .unwrap();
+        else {
+            return rtk_sdk::CallResult::Ambiguous(rtk_sdk::ExternalResponse {
+                status: None,
+                body: Vec::new(),
+            });
+        };
         let observed = rtk_sdk::ExternalResponse {
             status: Some(response.status.as_u16()),
             body: response.body.to_vec(),
