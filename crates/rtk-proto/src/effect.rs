@@ -555,6 +555,8 @@ pub enum DisclosurePath {
     Backup,
     /// An unchanged S1 gift and its signed standing across spaces (§7.11).
     SecretCarry,
+    /// A local copy sealed for possible later reporting (§9.4).
+    ReportPreserve,
 }
 
 /// Who received it (§7.10).

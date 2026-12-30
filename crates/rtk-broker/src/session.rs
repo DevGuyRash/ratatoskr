@@ -62,6 +62,7 @@ pub(crate) fn is_core(cap: &str, op: &str) -> bool {
                 | "endpoint.startup"
                 | "endpoint.checkpoint"
                 | "endpoint.feeds"
+                | crate::report_tag::CHECK
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
                 | crate::read_claim::READ_CLAIM
@@ -181,6 +182,7 @@ pub(crate) fn only_asks(cap: &str, op: &str) -> bool {
                 | wire::ops::BRIDGE_HANDOFF_READ
                 | "endpoint.feeds"
                 | "endpoint.evidence"
+                | crate::report_tag::CHECK
                 | "burn.sync"
                 | crate::burn_feed::CLOSED
         ),
@@ -3039,6 +3041,9 @@ where
         (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => Ok(vec![
             crate::burn_feed::handle(shared, &caller, &frame, held.visibility).await?,
         ]),
+        (caps::SIGNATURE_BINDING, crate::report_tag::CHECK) => Ok(vec![
+            crate::report_tag::handle(shared, &caller, &frame).await?,
+        ]),
         (
             caps::SIGNATURE_BINDING,
             crate::read_claim::READ_CLAIM | crate::read_claim::CLAIM_WITH_EVIDENCE,
@@ -4896,6 +4901,10 @@ pub(crate) fn spaces_of(frame: &Frame) -> Option<Vec<SpaceId>> {
             let query: Signed<crate::endpoint_evidence::GapRequest> =
                 wire::decode(&frame.body).ok()?;
             query.statement.space
+        }
+        (caps::SIGNATURE_BINDING, crate::report_tag::CHECK) => {
+            let query: Signed<crate::report_tag::Query> = wire::decode(&frame.body).ok()?;
+            query.statement.annotation.statement.space
         }
         (caps::SIGNATURE_BINDING, "burn.sync" | crate::burn_feed::CLOSED) => {
             let query: Signed<crate::burn_feed::Query> = wire::decode(&frame.body).ok()?;

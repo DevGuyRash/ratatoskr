@@ -217,6 +217,35 @@ impl Draft {
     }
 }
 
+/// Follow the moderator on admission, declaration, replacement and withdrawal.
+/// Local inability to publish must never invalidate a sequenced space change.
+/// The actual send still requires the signed, current, sequenced destination.
+pub(crate) fn follow_moderator(
+    ctx: &mut Ctx<'_>,
+    record: &crate::space::SpaceRecord,
+) -> Result<()> {
+    let space = record.space;
+    let route = record.policy.moderator_route(ctx.now)?;
+    let previous = ctx
+        .tx
+        .get::<DestinationId>("moderator-route", space.as_bytes())?;
+    if previous == route.as_ref().map(|d| d.id) {
+        return Ok(());
+    }
+    let mut draft = Draft::for_edit(ctx, space)?;
+    if let Some(id) = previous {
+        draft.declaration.destinations.retain(|d| d.id != id);
+    }
+    let next = route.as_ref().map(|d| d.id);
+    draft.replace(&[], route, false);
+    draft.queue(ctx)?;
+    if let Some(id) = next {
+        ctx.tx.put("moderator-route", space.as_bytes(), &id)
+    } else {
+        ctx.tx.delete("moderator-route", space.as_bytes())
+    }
+}
+
 pub(crate) fn queue(
     ctx: &mut Ctx<'_>,
     mut declaration: EgressDeclaration,
@@ -225,6 +254,14 @@ pub(crate) fn queue(
 ) -> Result<OutboxId> {
     let space = declaration.space;
     let record = crate::space::load(ctx.tx, space)?;
+    if let Some(route) = record.policy.moderator_route(ctx.now)?
+        && !declaration.destinations.iter().any(|d| d.id == route.id)
+    {
+        if org_attestation.is_some() {
+            return Err(Outcome::PolicyInputStale.into());
+        }
+        declaration.destinations.push(route);
+    }
     crate::local_delegate::reconcile(ctx, &mut declaration, org_attestation.is_some())?;
     let declaration = Signed::sign(
         crate::egress::with_diagnostics(declaration, org_attestation.is_some())?,

@@ -21,6 +21,8 @@ pub struct ReportOfferRequest {
     /// report is then a disclosure the host can read, and marks the space for good.
     #[serde(default)]
     pub host_operated: bool,
+    /// Who may receive reports onward from this moderator, if anyone.
+    pub onward_policy: String,
 }
 
 /// Declare who receives a space's reports, or turn reporting off.
@@ -61,6 +63,8 @@ pub struct ReportRecipientView {
     #[schemars(with = "Via<DeviceId>")]
     pub device: DeviceId,
     pub host_operated: bool,
+    /// Who may receive reports onward from this moderator, if anyone.
+    pub onward_policy: String,
     #[schemars(with = "Via<DurationMs>")]
     pub retention: DurationMs,
     #[schemars(with = "Via<Timestamp>")]
@@ -113,6 +117,9 @@ pub struct ReportedMessageView {
     pub sender_device: Option<DeviceId>,
     /// What it says, once verified; absent when what was sent is not a readable message.
     pub content: Option<MessageView>,
+    /// The use policy as reported, without the capability token or envelopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_policy: Option<serde_json::Value>,
     /// Why it was not verified. Nothing in it can be held against anybody.
     #[schemars(with = "Option<Via<Outcome>>")]
     pub refused: Option<Outcome>,

@@ -1794,6 +1794,13 @@ async fn explain_endpoint(
                         enforcement_detail(endpoint, message.space, Some(trace.sender_device))
                             .await?;
                 }
+                detail["current_reporting"] = Value::String(
+                    endpoint
+                        .managed_policy(message.space)
+                        .await
+                        .map_err(domain)?
+                        .reporting_label(),
+                );
                 if let Some(roles) = &trace.roles {
                     detail["sender_roles"] = serde_json::json!(roles);
                 }

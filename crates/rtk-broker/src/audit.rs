@@ -416,6 +416,29 @@ fn observed(
     Ok(())
 }
 
+/// Live entries and burn proofs name the same signed statement. Collect it once.
+fn role_change(
+    header: &rtk_proto::SignedHeader,
+    target: rtk_types::MessageRef,
+    at: rtk_types::Timestamp,
+    generation: Generation,
+    events: &mut Vec<SourceEvent>,
+) -> BrokerResult<()> {
+    if header.statement.claimed_state_change == Some(rtk_proto::StateChange::RoleChange) {
+        events.push(SourceEvent {
+            source: rtk_proto::tagged_digest("ratatoskr.audit.role-change", &target)?,
+            event: AuditEvent {
+                kind: rtk_retention::audit::AuditKind::RoleChanged,
+                subject: rtk_retention::audit::AuditSubject::Message(target),
+                actor: Some(header.statement.sender_device),
+                at,
+            },
+            generation,
+        });
+    }
+    Ok(())
+}
+
 fn wake_denied(
     target: rtk_types::MessageRef,
     sender: rtk_types::DeviceId,
@@ -540,6 +563,13 @@ where
                                 },
                                 generation: entry.generation(),
                             });
+                            role_change(
+                                &proof.0.statement.signed_header,
+                                proof.1.statement.message_ref(),
+                                proof.1.statement.delivered_at,
+                                entry.generation(),
+                                &mut events,
+                            )?;
                             if data
                                 .delivery
                                 .as_ref()
@@ -711,6 +741,15 @@ where
                             },
                             generation: item.generation,
                         });
+                        if let crate::wire::LogRecord::Message(sent) = &message {
+                            role_change(
+                                &sent.header,
+                                target,
+                                message.accepted_at(),
+                                item.generation,
+                                &mut events,
+                            )?;
+                        }
                         if message.wake_denied() {
                             events.push(wake_denied(
                                 target,

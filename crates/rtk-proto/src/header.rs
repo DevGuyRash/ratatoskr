@@ -238,6 +238,8 @@ pub enum StateChange {
     /// Protect existing messages from the policy control onward, before the
     /// new retention envelope reaches the authority journal (§8.3).
     RaiseRetentionFloor(DurationMs),
+    /// A sealed role creation, edit or authority replacement (§9.3, §12.2).
+    RoleChange,
 }
 
 /// The duration agreed by the broker and endpoints for an unqualified claim or renewal.

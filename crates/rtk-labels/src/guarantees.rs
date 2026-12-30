@@ -182,7 +182,9 @@ pub enum ReportingMode {
 }
 pub fn reporting_label(mode: ReportingMode) -> &'static str {
     match mode {
-        ReportingMode::Enabled => "reporting enabled; unreviewed; unproven in this build",
+        ReportingMode::Enabled => {
+            "reporting enabled; unreviewed; unproven in this build. A reported message is non-deniable to the moderator. Reporting cannot reverse a spend, retract a leak, or refund a wake"
+        }
         ReportingMode::DeniabilityKept => {
             "reporting disabled; deniability kept, accountability given up"
         }
@@ -206,7 +208,7 @@ pub fn reporting_claim(mode: ReportingMode, manifest: Option<&VerifiedManifest>)
     ReportingClaim {
         mode,
         text: if proven {
-            "reporting enabled; moderator reports are verifiable; reported messages are non-deniable to the moderator".into()
+            "reporting enabled; moderator reports are verifiable; reported messages are non-deniable to the moderator. Reporting cannot reverse a spend, retract a leak, or refund a wake".into()
         } else {
             reporting_label(mode).into()
         },

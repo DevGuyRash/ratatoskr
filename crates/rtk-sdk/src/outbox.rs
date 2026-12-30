@@ -1229,6 +1229,9 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
         &compose.payload,
         &compose.refs,
     )?;
+    if let Payload::Report(bytes) = &compose.payload {
+        crate::reporting::check_packets(ctx, compose.space, bytes, true)?;
+    }
     // The space's policy decides who posts what (`announce`: publishers send, members react).
     if !record.policy.posts(
         ctx.principal()?,
@@ -1353,6 +1356,11 @@ pub(crate) fn queue_checked(ctx: &mut Ctx<'_>, mut compose: Compose) -> Result<O
     let effect_key = request.as_mut().and_then(|r| r.effect_key.take());
     let kind = compose.payload.kind();
     let default_class = default_op_class(&compose.payload);
+    if crate::state_control::role_change(&compose.payload) {
+        compose.state_change = Some((StateChange::RoleChange, Generation(0)));
+    } else if matches!(compose.state_change, Some((StateChange::RoleChange, _))) {
+        return Err(Outcome::HeaderMismatch.into());
+    }
     let mut body = SealedBody::new(compose.payload, franking);
     body.lineage = lineage;
     body.lineage.parent_constraints = compose.parent_constraints;
@@ -1704,6 +1712,17 @@ fn entry_gate(ctx: &mut Ctx<'_>, entry: &OutboxEntry) -> Result<SendGate> {
     }
     if let Some(bytes) = body(ctx.tx, entry)? {
         let body = crate::store::stored_body(&bytes)?;
+        if let Payload::Report(bytes) = &body.payload
+            && verdict(crate::reporting::check_packets(
+                ctx,
+                entry.space,
+                bytes,
+                false,
+            ))?
+            .is_err()
+        {
+            return Ok(SendGate::Refused);
+        }
         if verdict(crate::derivation::send_check(ctx, entry.id, &body.payload))?.is_err() {
             return Ok(SendGate::Refused);
         }

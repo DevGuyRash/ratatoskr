@@ -436,7 +436,7 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
         .saturating_add(rtk_types::DurationMs::from_days(30));
     bob.queued(
         &["report", "offer"],
-        json!({ "space": space, "retention": 7 * day, "expires": expires }),
+        json!({ "space": space, "retention": 7 * day, "expires": expires, "onward_policy": "only to the appeals panel" }),
     )
     .await;
     team::until(async || {
@@ -466,6 +466,25 @@ async fn people_confirm_growth_report_abuse_and_leave_a_contradicted_space() {
                 .contains(&format!("Members can report messages to {}", bob.principal)),
             "{label}"
         );
+        assert!(
+            label
+                .as_str()
+                .unwrap()
+                .contains("only to the appeals panel")
+        );
+        assert_eq!(
+            member
+                .done(&["report", "recipients"], json!({ "space": space }))
+                .await["moderator"]["onward_policy"],
+            "only to the appeals panel"
+        );
+        for warning in [
+            "non-deniable to the moderator",
+            "cannot reverse",
+            "accountability only",
+        ] {
+            assert!(label.as_str().unwrap().contains(warning), "{label}");
+        }
     }
     let sent = alice.done(&["report"], report).await;
     let report: MessageRef = id(&sent["message"]);

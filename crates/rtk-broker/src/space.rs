@@ -2751,7 +2751,7 @@ where
                         principals.extend(header.wake_targets.intersection(&members).copied());
                     }
                     if let Some(change) = header.claimed_state_change
-                        && change != StateChange::CloseSpace
+                        && !matches!(change, StateChange::CloseSpace | StateChange::RoleChange)
                     {
                         let request = header.subject_request();
                         let record: ClaimRecord = tx
@@ -2985,6 +2985,13 @@ where
             )
             .map_err(|error| BrokerError::from_outcome(&error))?;
         }
+        if header.claimed_state_change == Some(StateChange::RoleChange)
+            && (header.kind != Kind::Control
+                || header.op_class != OpClass::Control
+                || header.audience != Audience::ThreadSubscribers)
+        {
+            return Err(BrokerError::refused(Outcome::HeaderMismatch));
+        }
         let closing = header.claimed_state_change == Some(StateChange::CloseSpace);
         if header.kind != Kind::Reaction
             && !closing
@@ -3085,7 +3092,9 @@ where
             && !closing
             && !matches!(
                 change,
-                StateChange::RaiseRetentionFloor(_) | StateChange::FollowBurn { .. }
+                StateChange::RoleChange
+                    | StateChange::RaiseRetentionFloor(_)
+                    | StateChange::FollowBurn { .. }
             ) {
             self.apply_claim(&mut txn, &caller, &header, change, now, &enrollment)
                 .await?
@@ -4178,6 +4187,7 @@ where
             | StateChange::Accept
             | StateChange::Dispute
             | StateChange::ResolveDispute
+            | StateChange::RoleChange
             | StateChange::RaiseRetentionFloor(_)
             | StateChange::CloseSpace => {
                 return Ok(ClaimChange::default());

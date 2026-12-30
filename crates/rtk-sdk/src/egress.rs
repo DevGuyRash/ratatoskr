@@ -65,6 +65,24 @@ pub(crate) fn with_diagnostics(
 fn error(e: rtk_labels::Error) -> SdkError {
     e.outcome().into()
 }
+pub(crate) fn authorize(ctx: &Ctx<'_>, space: SpaceId, destination: DestinationId) -> Result<()> {
+    let record = crate::space::load(ctx.tx, space)?;
+    crate::space::require_sendable(&record)?;
+    crate::facts::require_fresh_in(ctx, space)?;
+    let declaration = declarations(ctx, space)?
+        .into_iter()
+        .find(|d| d.declaration().device == ctx.inner.device)
+        .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
+    declaration
+        .authorize_destination(
+            destination,
+            record.policy.generation,
+            ctx.now,
+            record.policy.labels.approved_destinations.as_ref(),
+        )
+        .map_err(error)
+}
+
 pub(crate) fn declarations(ctx: &Ctx<'_>, space: SpaceId) -> Result<Vec<SequencedDeclaration>> {
     let mut result = Vec::new();
     for (_, (seq, signed)) in ctx
@@ -515,24 +533,8 @@ impl Endpoint {
         space: SpaceId,
         destination: DestinationId,
     ) -> Result<()> {
-        self.run(move |ctx| {
-            let record = crate::space::load(ctx.tx, space)?;
-            crate::space::require_sendable(&record)?;
-            crate::facts::require_fresh_in(ctx, space)?;
-            let declaration = declarations(ctx, space)?
-                .into_iter()
-                .find(|d| d.declaration().device == ctx.inner.device)
-                .ok_or(SdkError::from(Outcome::PolicyInputStale))?;
-            declaration
-                .authorize_destination(
-                    destination,
-                    record.policy.generation,
-                    ctx.now,
-                    record.policy.labels.approved_destinations.as_ref(),
-                )
-                .map_err(error)
-        })
-        .await
+        self.run(move |ctx| authorize(ctx, space, destination))
+            .await
     }
     pub async fn egress_growth(&self, space: SpaceId) -> Result<Vec<EgressGrowth>> {
         self.run(move |ctx| {

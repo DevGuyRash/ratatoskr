@@ -499,7 +499,7 @@ pub fn path_for(path: &DisclosurePath) -> Result<&'static ExposurePathDef, Error
         DisclosurePath::Projection => ExposureKind::Projection,
         DisclosurePath::Archive => ExposureKind::Archive,
         DisclosurePath::Snapshot => ExposureKind::SealedLink,
-        DisclosurePath::Report => ExposureKind::Report,
+        DisclosurePath::Report | DisclosurePath::ReportPreserve => ExposureKind::Report,
         DisclosurePath::GatewayRead => ExposureKind::GatewayLink,
         DisclosurePath::CallRecording => ExposureKind::CallRecording,
         DisclosurePath::SecretCarry => ExposureKind::SecretCarry,

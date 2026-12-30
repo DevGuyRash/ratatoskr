@@ -301,16 +301,20 @@ For an ordinary proposal, use the same principal on both devices.
 2. Run `rtkd device confirm --state-dir DIR` on the second device and paste the line. Compare `rendered` and `comparison_code` with the decision and code on the first device. Stop on any difference. If you agree, type the fresh `code` from the second device there.
 3. Save the resulting signed JSON line alone in a file. Bring it back to the first device and run `rtk confirm --args @FILE`.
 
+## Auditing role changes
+
+The broker records `rtk role create`, `rtk role edit` and authority replacement as `RoleChanged` when it sequences the signed control. The record identifies the editor’s device, time and message. Role names, rights, holders and reasons stay sealed. Check `rtk role get` for the version members accepted, since simultaneous edits can conflict.
+
 ## Reporting a message
 
 A space has at most one moderator who receives reports (PRD §9.4), and `rtk space get` says who it is or that reporting is off.
 
-1. The member who will be the moderator runs `rtk report offer` with the space, how long their device keeps a report (`retention`, in milliseconds) and when the offer ends (`expires`). `host_operated` says that the communication host runs that moderator; every report is then a disclosure the host can read.
-2. An administrator runs `rtk report declare` with that member as `moderator`, or `null` to turn reporting off. `rtk report recipients` shows the declaration and the open offers. While a moderator is declared, every member may report.
-3. `rtk report` sends the moderator the `messages`, a `reason`, and messages given as `context`. The report is an entry in the space's disclosure ledger, which members can read.
-4. The moderator runs `rtk report list` and `rtk report read`. Each message is verified on its own and is marked as reported or context; one that cannot be verified shows no content.
+1. The member who will be the moderator runs `rtk report offer` with the space, how long their device keeps a report (`retention`, in milliseconds) and when the offer ends (`expires`). Include `onward_policy`, a declaration of who else may receive the report (up to 128 bytes, for example `no onward disclosure`). The moderator signs these terms. They cannot prevent copying. `host_operated` says that the communication host runs that moderator; every report is then a disclosure the host can read.
+2. An administrator runs `rtk report declare` with that member as `moderator`, or `null` to turn reporting off. `rtk report recipients` shows the declaration and the open offers. The moderator route enters each member’s signed plaintext inventory. A report requires a current, sequenced declaration that includes the route.
+3. In a sealed space, reports provide accountability only. Each reported message, including context, becomes non-deniable to the moderator. Reporting cannot reverse a spend, retract a leak, or refund a wake. Check `rtk space get` or the current reporting terms in `rtk explain` before deciding. `rtk report` sends the moderator the `messages`, a `reason`, and messages given as `context`. The report is an entry in the space's disclosure ledger, which members can read.
+4. The moderator runs `rtk report list` and `rtk report read`. The first explicit read asks the sequencer to recompute each broker tag. It sees which signed headers and delivery annotations the moderator checks, including context. It receives no report text, reason, opening key or secret policy. Passive reads show unchecked items as unverified (`policy-input-stale`) until the signed answers are available. Each message is verified on its own and is marked as reported or context; one that cannot be verified shows no content. For a reported secret, both report and message reads show its handle and the matching `use_policy` as sent, without the value, envelopes or capability token. This describes the reported message and grants no use. An absent policy means no matching policy could be decoded.
 
-A message can no longer be reported once the reporter's copy has burned. `rtk report preserve` keeps a sealed copy that only the declared moderator can open. `rtk burn` asks for that decision where it matters: it burns nothing until `preserve_for_report` is true or false. A kept copy is good for the moderator declared when it was made; after a change, preserve the message again while you still hold it. Only the reporter and the moderator can burn a report.
+A message can no longer be reported once the reporter's copy has burned. `rtk report preserve` keeps a sealed copy that only the declared moderator can open. Its ledger entry (`report-preserve`) records local preservation. Each later report logs a separate `report` entry per selected message before sending. Neither entry proves the moderator read it. `rtk burn` asks for that decision where it matters: it burns nothing until `preserve_for_report` is true or false. A kept copy is good for the moderator declared when it was made; after a change, preserve the message again while you still hold it. Only the reporter and the moderator can burn a report.
 
 ## What the host can see
 

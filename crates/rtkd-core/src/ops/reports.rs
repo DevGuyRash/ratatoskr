@@ -33,6 +33,7 @@ pub(super) async fn dispatch(
                     input.host_operated,
                     input.retention,
                     input.expires,
+                    input.onward_policy,
                 )
                 .await
                 .map_err(domain)?;
@@ -118,9 +119,10 @@ pub(super) async fn dispatch(
             let page: Page<ReportSummary> = super::thread::page(reports, &input)?;
             crate::api::completed(operation, page)
         }
-        (OperationId::ReportRead, Request::ReportRead(input)) => {
-            crate::api::completed(operation, read(endpoint, input).await?)
-        }
+        (OperationId::ReportRead, Request::ReportRead(input)) => crate::api::completed(
+            operation,
+            read(endpoint, runtime.sequencer().await?, input).await?,
+        ),
         _ => Err(Error::malformed("report operation mismatch")),
     }
 }
@@ -135,6 +137,7 @@ fn recipient_view(recipient: &rtk_sdk::ReportRecipient) -> ReportRecipientView {
         principal: recipient.principal,
         device: recipient.device,
         host_operated: recipient.host_operated,
+        onward_policy: recipient.onward_policy.clone(),
         retention: recipient.retention,
         expires: recipient.expires,
     }
@@ -147,8 +150,12 @@ fn summary(entry: &rtk_sdk::HistoryEntry) -> ReportSummary {
     }
 }
 
-async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<ReportView> {
-    let report = endpoint.read_report(input.message).await.map_err(domain)?;
+async fn read(
+    endpoint: &rtk_sdk::Endpoint,
+    client: Arc<rtk_sdk::BrokerClient>,
+    input: MessageRequest,
+) -> Result<ReportView> {
+    let report = client.read_report(input.message).await.map_err(domain)?;
     let messages = report
         .items
         .into_iter()
@@ -159,11 +166,13 @@ async fn read(endpoint: &rtk_sdk::Endpoint, input: MessageRequest) -> Result<Rep
                 verified: false,
                 sender_device: None,
                 content: None,
+                use_policy: None,
                 refused: None,
             };
             match item.verified {
                 Ok(proved) => {
                     view.verified = true;
+                    view.use_policy = proved.use_policy;
                     view.sender_device = Some(proved.sender_device);
                     view.content = proved
                         .body
@@ -244,19 +253,12 @@ async fn report_to(
         (input.context, &mut bundle.context),
     ] {
         for message in messages {
-            // One preserved before its burn is sealed already.
-            packets.push(match endpoint.preserved_report(message).await {
-                Ok(packet) => packet,
-                Err(error) if error.outcome() == Outcome::NotFound => {
-                    match seal(endpoint, &client, message, input.moderator, false, intent).await? {
-                        Ok(packet) => packet,
-                        Err(outcome) => {
-                            return crate::api::reported(OperationId::Report, outcome, None, None);
-                        }
-                    }
+            match seal(endpoint, &client, message, input.moderator, false, intent).await? {
+                Ok(packet) => packets.push(packet),
+                Err(outcome) => {
+                    return crate::api::reported(OperationId::Report, outcome, None, None);
                 }
-                Err(error) => return Err(domain(error)),
-            });
+            }
         }
     }
     let id = endpoint

@@ -353,6 +353,7 @@ impl DisclosureLine {
                 rtk_proto::DisclosurePath::Notify(event) => format!("notify notice ({event})"),
                 rtk_proto::DisclosurePath::Projection => "projection".into(),
                 rtk_proto::DisclosurePath::Snapshot => "snapshot".into(),
+                rtk_proto::DisclosurePath::ReportPreserve => "preserved locally for report".into(),
                 rtk_proto::DisclosurePath::Report => "report".into(),
                 rtk_proto::DisclosurePath::Archive => "archive".into(),
                 rtk_proto::DisclosurePath::GatewayRead => "gateway read".into(),

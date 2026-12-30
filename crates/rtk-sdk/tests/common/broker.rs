@@ -1829,6 +1829,21 @@ where
                 ..frame
             }]);
         }
+        if frame.op == rtk_broker::report_tag::CHECK {
+            let signed: Signed<rtk_broker::report_tag::Query> =
+                rtk_codec::from_slice(&frame.body).ok()?;
+            let key = *self.inner.keys.lock().unwrap().get(&device)?;
+            let checked = signed
+                .verify(&key)
+                .ok()?
+                .check(&self.inner.key.verifying_key(), &self.inner.franking)
+                .ok()?;
+            let reply = Signed::sign(checked, &self.inner.key).ok()?;
+            return Some(vec![Frame {
+                body: rtk_codec::to_vec(&reply).ok()?,
+                ..frame
+            }]);
+        }
         if frame.op == "burn.sync" {
             let query: Signed<rtk_broker::burn_feed::Query> =
                 rtk_codec::from_slice(&frame.body).ok()?;

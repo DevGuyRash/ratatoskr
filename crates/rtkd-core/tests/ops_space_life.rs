@@ -457,6 +457,7 @@ async fn latest_only_waits_for_every_recipient_of_the_replacement() {
             false,
             DurationMs::from_days(1),
             writer.now().saturating_add(DurationMs::from_days(2)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();

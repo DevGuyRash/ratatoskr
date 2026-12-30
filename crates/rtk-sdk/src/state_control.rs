@@ -232,6 +232,11 @@ pub(crate) fn hides_what_it_takes(header: &rtk_proto::PublicHeader, payload: &Pa
     takes_away(payload) && header.op_class != rtk_types::OpClass::Control
 }
 
+/// Role contents stay sealed. The broker sees the type of change for its audit (§9.3).
+pub(crate) fn role_change(payload: &Payload) -> bool {
+    of(payload).is_some_and(|(name, _)| name == crate::governance::ROLE_CONTROL)
+}
+
 /// Every member receives the control, for as long as the space keeps anything, and it says nothing
 /// beside itself that a member could judge by its own history. What is refused for this changes nothing
 /// for anybody, its sender included.
@@ -245,6 +250,8 @@ pub(crate) fn check_form(
         return Err(Outcome::PolicyDenied.into());
     }
     if names_its_end(header)
+        || role_change(&body.payload)
+            != (header.claimed_state_change == Some(rtk_proto::StateChange::RoleChange))
         || hides_what_it_takes(header, &body.payload)
         || body.payload.kind() != header.kind
         || body.reply_to.is_some()

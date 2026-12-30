@@ -28167,6 +28167,10 @@
             "description": "Whether the communication host operates this moderator or the machine it runs on: each\nreport is then a disclosure the host can read, and marks the space for good.",
             "type": "boolean"
           },
+          "onward_policy": {
+            "description": "Who may receive reports onward from this moderator, if anyone.",
+            "type": "string"
+          },
           "retention": {
             "$ref": "#/components/schemas/DurationMs",
             "description": "How long this device keeps a report readable."
@@ -28178,7 +28182,8 @@
         "required": [
           "space",
           "retention",
-          "expires"
+          "expires",
+          "onward_policy"
         ],
         "type": "object"
       },
@@ -28210,6 +28215,10 @@
           "host_operated": {
             "type": "boolean"
           },
+          "onward_policy": {
+            "description": "Who may receive reports onward from this moderator, if anyone.",
+            "type": "string"
+          },
           "principal": {
             "$ref": "#/components/schemas/PrincipalId"
           },
@@ -28221,6 +28230,7 @@
           "principal",
           "device",
           "host_operated",
+          "onward_policy",
           "retention",
           "expires"
         ],
@@ -28352,6 +28362,9 @@
                   "string",
                   "null"
                 ]
+              },
+              "use_policy": {
+                "description": "The use policy as reported, without the capability token or envelopes."
               }
             },
             "required": [
@@ -28427,6 +28440,9 @@
               }
             ],
             "description": "The device that sent it, once verified."
+          },
+          "use_policy": {
+            "description": "The use policy as reported, without the capability token or envelopes."
           },
           "verified": {
             "description": "Whether its sender's signature, the broker's acceptance and its content were proved.",

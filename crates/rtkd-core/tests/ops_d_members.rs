@@ -2,6 +2,8 @@
 //! Member-sensitive service operations exercised through the public Unix-socket API.
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod common;
+#[path = "../../rtk-sdk/tests/common/gifts.rs"]
+mod gifts;
 
 use common::{Member, Pki, WAIT, close_broker_client, eventually, introduce, join};
 use rtk_api::{Operation, Request, dto::*, ops};
@@ -65,6 +67,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         .unwrap()
         .rights;
     rights.insert(Right::new("report").unwrap());
+    rights.insert(Right::new("secret:create").unwrap());
     let id = team
         .alice
         .endpoint
@@ -86,6 +89,7 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
             false,
             DurationMs::from_days(1),
             team.pki.now().saturating_add(DurationMs::from_days(2)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();
@@ -137,6 +141,19 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         ..
     } = rtk_codec::from_slice(&bytes).unwrap();
     assert!(context.is_empty());
+    // A passive read must not claim a MAC check, or tell the broker what was reported.
+    let pending = team.bob.endpoint.message_view(sent.message).await.unwrap();
+    assert!(
+        matches!(pending.content, Some(MessageContent::Report { reported })
+        if reported == [ReportedMessage::Unverified { source, outcome: Outcome::PolicyInputStale }])
+    );
+    let checked = completed(
+        b.call::<ops::ReportRead>(&MessageRequest {
+            message: sent.message,
+        })
+        .await,
+    );
+    assert!(checked.messages[0].verified);
     let read = team.bob.endpoint.read_report(sent.message).await.unwrap();
     assert_eq!(read.reason, request.reason);
     let shown = read.items[0].verified.as_ref().unwrap().body.as_ref();
@@ -152,7 +169,10 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
     unjournaled.expires = unjournaled
         .expires
         .saturating_add(DurationMs::from_millis(1));
-    for (ordinal, packet) in [wrong_device, unjournaled].into_iter().enumerate() {
+    for (ordinal, packet) in [wrong_device, unjournaled, packets[0].clone()]
+        .into_iter()
+        .enumerate()
+    {
         assert_eq!(
             team.alice
                 .endpoint
@@ -183,6 +203,30 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
         .open_report(packets[0].clone())
         .await
         .unwrap();
+    // Even a correctly signed annotation is insufficient when its MAC is wrong.
+    let mut annotation = report.annotation().statement.clone();
+    annotation.franking_tag.0[0] ^= 1;
+    let query = rtk_broker::report_tag::Query {
+        header: report.header().clone(),
+        annotation: rtk_proto::Signed::sign(annotation, &team.pki.broker).unwrap(),
+    };
+    let response = team
+        .b
+        .domain_request(
+            rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
+            rtk_broker::report_tag::CHECK.into(),
+            query,
+        )
+        .await
+        .unwrap();
+    let rejected: rtk_proto::Signed<rtk_broker::report_tag::Check> =
+        rtk_codec::from_slice(&response.body).unwrap();
+    assert!(
+        !rejected
+            .verify(&team.pki.broker.verifying_key())
+            .unwrap()
+            .valid
+    );
     let roster = [(
         team.bob.device,
         rtk_retention::integrity::DeviceAuthority {
@@ -258,10 +302,113 @@ async fn report_is_franked_journaled_and_sent_only_to_the_declared_moderator() {
             .unwrap()
             .contains("franked source text")
     );
+    let id = team
+        .bob
+        .endpoint
+        .send_text(team.space, team.thread, "preserve this".into())
+        .await
+        .unwrap();
+    let seq = team.b.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&team.alice.endpoint, || async {
+        team.alice
+            .endpoint
+            .space_info(team.space)
+            .await
+            .unwrap()
+            .cursor
+            >= seq
+    })
+    .await;
+    let kept = team.bob.endpoint.sent_ref(id).await.unwrap();
+    assert_eq!(kept.seq, seq);
+    completed(
+        a.call::<ops::ReportPreserve>(&MessageRequest { message: kept })
+            .await,
+    );
+    team.alice.endpoint.burn_local(kept).await.unwrap();
+    for reason in ["first report", "another report"] {
+        let late = ReportRequest {
+            messages: vec![kept],
+            reason: reason.into(),
+            ..request.clone()
+        };
+        let sent = completed(a.call::<ops::Report>(&late).await);
+        let retry = completed(a.call::<ops::Report>(&late).await);
+        assert_eq!(sent.message, retry.message);
+        team.settle().await;
+        let read = team.b.read_report(sent.message).await.unwrap();
+        assert_eq!(read.reason, reason);
+        assert_eq!(read.items[0].verified.as_ref().unwrap().entry.message, kept);
+    }
+    let entries = team
+        .alice
+        .endpoint
+        .disclosures(team.space, None, 20)
+        .await
+        .unwrap();
+    let mut paths: Vec<_> = entries
+        .iter()
+        .map(|row| &row.intent.statement)
+        .filter(|intent| intent.object == rtk_proto::DisclosedObject::Message(kept))
+        .map(|intent| {
+            serde_json::to_value(&intent.path)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["report", "report", "report-preserve"]);
     team.alice.endpoint.burn_local(source).await.unwrap();
     refused(
         a.call::<ops::Report>(&request).await,
         Outcome::BurnedBeforeDelivery,
+    );
+    let (mut payload, _) = gifts::sealed(&team.alice, team.space, 64, 1, &[&team.alice]).await;
+    payload.policy = policy_for_report(&team, &payload);
+    let id = team
+        .alice
+        .endpoint
+        .send(Compose::new(
+            team.space,
+            team.thread,
+            Payload::Secret(payload),
+        ))
+        .await
+        .unwrap();
+    team.a.wait_accepted(id, WAIT).await.unwrap();
+    let gift = team.alice.endpoint.sent_ref(id).await.unwrap();
+    let sent = completed(
+        a.call::<ops::Report>(&ReportRequest {
+            messages: vec![gift],
+            ..request
+        })
+        .await,
+    );
+    team.settle().await;
+    let read = completed(
+        b.call::<ops::ReportRead>(&MessageRequest {
+            message: sent.message,
+        })
+        .await,
+    );
+    let detail = serde_json::to_value(read).unwrap();
+    let ordinary =
+        serde_json::to_value(team.bob.endpoint.message_view(sent.message).await.unwrap()).unwrap();
+    for item in [&detail["messages"][0], &ordinary["content"]["reported"][0]] {
+        assert_eq!(
+            item["use_policy"]["uses"][0]["name"], "http-header",
+            "{item}"
+        );
+        assert!(item["use_policy"].get("token").is_none());
+        assert!(!item.to_string().contains("envelopes"));
+    }
+    let original = team.alice.endpoint.message_view(gift).await.unwrap();
+    assert!(
+        !serde_json::to_string(&original)
+            .unwrap()
+            .contains("http-header")
     );
     a.close().await;
     b.close().await;
@@ -3573,4 +3720,97 @@ async fn verified_member_transport_receives_the_offline_devices_signed_frame() {
     if let ServiceBroker::Native { broker, .. } = team._broker {
         broker.shutdown().await;
     }
+}
+
+fn policy_for_report(team: &Team, payload: &rtk_proto::SecretPayload) -> Vec<u8> {
+    use rtk_secrets::{
+        budget::{BudgetMode, BudgetPolicy, Rate},
+        custody::CapabilityEvidence,
+        ledger::Charge,
+        policy::{
+            Acknowledgments, ContainedForm, Destination, Recipient, Reveal, UseClause, UseForm,
+            UsePolicy,
+        },
+    };
+    use rtk_types::*;
+    let principal = team.alice.principal;
+    let handle = payload.handle.id();
+    let expires = team.pki.now().saturating_add(DurationMs::from_hours(1));
+    let policy = UsePolicy {
+        handle,
+        lineage: LineageId::from_bytes([64; 16]),
+        creator: principal,
+        generation: Generation(1),
+        evidence: CapabilityEvidence {
+            kind: SecretKind::Token,
+            recognized_kind: None,
+            policy_decrypts: false,
+            policy_mints: false,
+            destination_mints: false,
+            issuer_scope_mints: false,
+            creator_declares_minting: false,
+            production: false,
+        },
+        recipients: vec![Recipient {
+            device: None,
+            principal,
+            agent: false,
+            custodian: payload.envelopes[0].custodian_key.into(),
+        }],
+        uses: vec![UseClause {
+            name: "http-header".into(),
+            form: UseForm::Contained {
+                form: ContainedForm::HttpHeader,
+                position: "authorization".into(),
+                method: Some("GET".into()),
+                path_prefix: Some("/resource".into()),
+            },
+            destination: Destination::Origin {
+                origin: "https://example.org".into(),
+                identity_pin: [3; 32],
+            },
+            class: UseClass::Mediated(MraClass::Mra4),
+            parameters: Default::default(),
+            effect: EffectClass::E1,
+            charged: false,
+            response_alphabet: Charge::bits(1).unwrap(),
+            rate: Some(Rate {
+                count: 1,
+                per: DurationMs::from_mins(1),
+            }),
+            twin: None,
+        }],
+        relay: None,
+        depth: 0,
+        budget: BudgetPolicy {
+            carry: None,
+            mode: BudgetMode::None,
+            count: None,
+            slices: Vec::new(),
+        },
+        expires,
+        reveal: Reveal::Never,
+        acknowledgments: Acknowledgments {
+            reviewed_not_tested: true,
+            ..Default::default()
+        },
+        high_value: false,
+        require_charged: false,
+        require_attested: false,
+        q_l: None,
+        carry_key: None,
+        revocation_freshness: defaults::REVOCATION_FEED_FRESHNESS,
+    };
+    rtk_custodian::PolicyBundle {
+        pair: None,
+        policy,
+        root: None,
+        relays: vec![],
+        token: vec![42; 16],
+        grant: None,
+        activation: None,
+        grants: vec![],
+    }
+    .encode()
+    .unwrap()
 }

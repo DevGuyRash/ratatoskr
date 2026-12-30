@@ -86,6 +86,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
             false,
             DurationMs::from_mins(30),
             pki.now().saturating_add(DurationMs::from_hours(1)),
+            "no onward disclosure".into(),
         )
         .await
         .unwrap();
@@ -731,7 +732,7 @@ async fn a_header_that_disagrees_with_its_body_is_refused_before_injection() {
         bob.endpoint.space_info(space).await.unwrap().cursor >= seq
     })
     .await;
-    let report = bob.endpoint.read_report(reference).await.unwrap();
+    let report = b.read_report(reference).await.unwrap();
     let verified = report.items[0].verified.as_ref().unwrap();
     assert_eq!(verified.entry.message, lie);
     assert_eq!(verified.sender_device, raw.device);

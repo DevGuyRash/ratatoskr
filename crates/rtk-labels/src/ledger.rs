@@ -894,6 +894,7 @@ impl DisclosureLedger {
                 (DisclosurePath::Bridge(_), _) => "bridge registration",
                 (DisclosurePath::Projection, _) => "projection",
                 (DisclosurePath::Snapshot, _) => "snapshot",
+                (DisclosurePath::ReportPreserve, _) => "preserved locally for report",
                 (DisclosurePath::Report, _) => "report",
                 (DisclosurePath::Archive, _) => "archive",
                 (DisclosurePath::GatewayRead, _) => "gateway read",

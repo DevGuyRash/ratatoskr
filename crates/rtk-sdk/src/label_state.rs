@@ -858,6 +858,7 @@ pub(crate) fn advance(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<()> {
             &history,
         )?;
     }
+    let _ = crate::receive::verdict(crate::gateway_inventory::follow_moderator(ctx, &record))?;
     // The per-item cursor is mutable; immutable storage grows only with actual transitions.
     ctx.tx
         .put("label-current-history", space.as_bytes(), &history)?;

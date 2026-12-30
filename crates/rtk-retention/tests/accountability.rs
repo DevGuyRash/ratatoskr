@@ -291,7 +291,10 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     let target = f.annotation.statement.message_ref();
     let mut r = Reportability::new(target, principal(2));
     let mut policy = report_policy();
-    let intent = report_intent(&f, target, false);
+    let send = report_intent(&f, target, false);
+    let mut preservation = send.statement.clone();
+    preservation.path = DisclosurePath::ReportPreserve;
+    let intent = Signed::sign(preservation, &f.recipient).unwrap();
     assert_eq!(
         r.preserve(
             Err(Outcome::PolicyDenied),
@@ -356,6 +359,13 @@ fn report_preservation_is_before_burn_authorized_logged_and_disclosed() {
     .unwrap();
     r.burn(&t).unwrap();
     let r: Reportability = rtk_codec::from_slice(&rtk_codec::to_vec(&r).unwrap()).unwrap();
+    assert_eq!(
+        r.authorize(&policy, Some(&intent), &f.devices)
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetMismatch
+    );
+    let intent = send;
     r.authorize(&policy, Some(&intent), &f.devices).unwrap();
     let wrong_intent = report_intent(&f, reference(99), false);
     assert_eq!(

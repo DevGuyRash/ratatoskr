@@ -9525,6 +9525,7 @@
           "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
           "expires": 5000,
           "host_operated": false,
+          "onward_policy": "no onward disclosure",
           "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
           "retention": 86400000
         },
@@ -9533,6 +9534,7 @@
             "device": "device:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "expires": 5000,
             "host_operated": false,
+            "onward_policy": "no onward disclosure",
             "principal": "principal:aaaaaaaaaaaaaaaaaaaaaaaaaa",
             "retention": 86400000
           }

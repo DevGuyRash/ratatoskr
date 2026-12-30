@@ -936,6 +936,7 @@
   "report.offer": {
     "expires": 1000,
     "host_operated": false,
+    "onward_policy": "no onward disclosure",
     "retention": 86400000,
     "space": "space:aaaaaaaaaaaaaaaaaaaaaaaaaa"
   },

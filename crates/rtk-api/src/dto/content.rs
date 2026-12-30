@@ -462,6 +462,9 @@ pub enum ReportedMessage {
         #[schemars(
             description = "Canonical RCE artifact: SecretHandle. Signatures and authority are verified by the executor."
         )]
+        /// The use policy as reported, without the capability token or envelopes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        use_policy: Option<serde_json::Value>,
         secret: Option<Rce<SecretHandle>>,
     },
     /// Sealed to another device, expired, or not verifiable here. Nothing is claimed about it.
