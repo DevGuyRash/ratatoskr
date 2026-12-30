@@ -178,6 +178,8 @@ The key panel lists both statements for each attestation and the dates they cove
 
 To associate an SSH or OpenPGP key without granting authority, use `rtk key bind` with a signed `RoleBinding` whose purpose (the `role` field) is `identity-attestation`. Supply both signatures in `evidence` and confirm the proposal. A contact can request `rtk key list` for your principal and compare `fingerprint` with the SSH SHA256 fingerprint or the hexadecimal OpenPGP signing fingerprint they already know. Check the validity dates and revocation flag. The contact sees the witnessed publication without the monitor URLs.
 
+The first-device entry describes the passkey at enrollment. A device-bound credential cannot be backed up by its authenticator. A sync-capable credential may have no reported backup yet. A synced credential depends on account recovery at the sync provider. For a cloud signer, use the `cloud-kms` material with the Ed25519 public `key` and declared `operator`. The KMS operator can sign whenever its policy allows. Ratatoskr cannot see changes to that policy. A generic external signer leaves its custody unspecified.
+
 ### A second computer for the same person
 
 A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.

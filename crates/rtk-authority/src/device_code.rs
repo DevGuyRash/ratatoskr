@@ -325,7 +325,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         self.active_device(confirmation.statement.device).await?;
 
         let result = self
-            .record_enrollment(&decision.plan, certificate, pending.ticket.id, &mut tx)
+            .record_enrollment(&decision.plan, certificate, pending.ticket.id, None, &mut tx)
             .await?;
         pending.result = Some(result.clone());
         tx.changes

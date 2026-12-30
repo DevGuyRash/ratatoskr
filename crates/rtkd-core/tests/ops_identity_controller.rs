@@ -2681,6 +2681,27 @@ async fn a_passkey_bound_to_the_controller_role_signs_through_its_binding() {
         Some(from.saturating_add(day))
     );
 
+    let kms = SigningKey::generate(&mut SeededRng::from_u64(89), KeyClass::Controller);
+    let kms_material: KeyMaterial = serde_json::from_value(serde_json::json!({
+        "cloud-kms": {"key": kms.verifying_key(), "operator": "example-provider"}
+    })).unwrap();
+    let kms_signs = |direction: &Attestation| rtk_identity::AttestationSignature::Ed25519(kms.sign(class, direction).unwrap());
+    bind(binding_request(&kms_material, &kms_signs, from, from.saturating_add(day), None, None)).await;
+    let cards = api::completed(a.call::<ops::KeyList>(&PrincipalPageRequest {principal, cursor: None, limit: 20}).await);
+    let disclosure = |key: &KeyMaterial| {
+        let card = cards.items.iter().find(|item| item.material.decode().unwrap() == *key).unwrap();
+        serde_json::to_value(card).unwrap()["signer_disclosure"].as_str().unwrap().to_owned()
+    };
+    assert!(disclosure(&material).contains("device-bound passkey"));
+    assert!(disclosure(&kms_material).contains("example-provider"));
+    let listing = f.members[0].sequencer().await.unwrap().list_principal(rtk_sdk::CardEdit {
+        name: Some("signers".into()), ..Default::default()
+    }).await.unwrap();
+    let description = listing.card.unwrap().description;
+    assert!(description.contains("example-provider"));
+    assert!(description.contains("the KMS operator can sign whenever its policy allows"));
+    assert!(description.contains("device-bound passkey"));
+
     // A second passkey, authorized by the first; its renewal authorized and attested by it.
     let second = identity::Passkey {
         credential_id: vec![0x5b; 32],

@@ -19,6 +19,7 @@ fn hex(bytes: &[u8]) -> String {
 pub fn render_key(material: &KeyMaterial) -> Result<String, PolicyError> {
     let kind = match material {
         KeyMaterial::Ed25519(_) => "Ed25519 key",
+        KeyMaterial::CloudKms { .. } => "cloud KMS key",
         KeyMaterial::ExternalEd25519(_) => "externally held Ed25519 key",
         KeyMaterial::Ssh(_) => "SSH key",
         KeyMaterial::OpenPgp { .. } => "OpenPGP key",
@@ -26,6 +27,7 @@ pub fn render_key(material: &KeyMaterial) -> Result<String, PolicyError> {
         KeyMaterial::X509 { .. } => "S/MIME key",
     };
     let fingerprint = match material {
+        KeyMaterial::CloudKms { .. } => format!(" ({})", material.signer_disclosure(None).unwrap_or_default()),
         KeyMaterial::OpenPgp { fingerprint, .. } => {
             format!(" with fingerprint {}", hex(fingerprint))
         }

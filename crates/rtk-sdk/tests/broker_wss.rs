@@ -248,6 +248,7 @@ async fn authenticated_control_requests_correlate_concurrent_replies_and_preserv
         .unwrap();
     let credential = Signed::sign(
         PrincipalCredential {
+            enrollment_passkey: None,
             home_nonce: None,
             principal_id: principal,
             kind: PrincipalKind::Agent,

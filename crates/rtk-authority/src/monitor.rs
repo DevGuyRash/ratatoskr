@@ -86,6 +86,7 @@ pub struct MonitoredBinding {
     pub binding: rtk_proto::RoleBinding,
     pub revoked: bool,
     pub checked_at: Option<Timestamp>,
+    pub passkey: Option<rtk_proto::PasskeyKind>,
     pub polling: DurationMs,
 }
 
@@ -113,6 +114,7 @@ impl Statement for StatusHighWater {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Watch {
+    passkey: Option<rtk_proto::PasskeyKind>,
     registration: MonitorRegistration,
     binding: [u8; 32],
     validity_start: Timestamp,
@@ -231,6 +233,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             );
         }
         let watch = Watch {
+            passkey: binding.attestation().passkey_kind(),
             registration,
             binding: binding.binding_id()?,
             validity_start: binding.validity_start(),
@@ -476,6 +479,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
                         .collect(),
                 },
                 revoked: binding.revoked_at.is_some(),
+                passkey: watch.passkey,
                 checked_at: watch.high_water.map(|value| value.statement.polled_at),
                 polling: watch.registration.polling,
             });

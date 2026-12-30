@@ -917,6 +917,9 @@ impl Endpoint {
             PrincipalCredential::check_home(principal, ticket.org, Some(nonce))?;
             let credential = Signed::sign(
                 PrincipalCredential {
+                    enrollment_passkey: presentation.authentication.as_ref()
+                        .filter(|_| ticket.mode == EnrollmentMode::HumanFirstDevice)
+                        .and_then(|auth| rtk_proto::PasskeyKind::from_assertion(&auth.assertion)),
                     home_nonce: Some(nonce),
                     principal_id: principal,
                     kind: match (ticket.mode, &ticket.custody) {

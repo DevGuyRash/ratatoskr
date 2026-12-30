@@ -1065,6 +1065,7 @@ async fn explain_endpoint(
                 .find(|key| key.id().is_ok_and(|key| key == id.into()))
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "controller key"))?;
             result.key = Some(rtk_api::dto::KeyView {
+                signer_disclosure: None,
                 fingerprint: None,
                 key: id,
                 material: rtk_api::dto::Rce::new(key)

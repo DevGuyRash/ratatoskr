@@ -199,7 +199,7 @@ pub use header::{
 };
 pub use identity::{
     Admitter, ControllerSet, CustodianKeyCertificate, DeviceCertificate, JoinConsent, KeyMaterial,
-    KeyPackageRef, PrincipalCredential, PrincipalKind, SponsoredAdmission,
+    KeyPackageRef, PasskeyKind, PrincipalCredential, PrincipalKind, SponsoredAdmission,
 };
 pub use ids::{BrokerId, ControllerKeyId, LedgerId, RevocationId, SessionId};
 pub use journal::{DedupKey, EntryHash, JournalEntry, JournalHead, Scope, verify_chain};

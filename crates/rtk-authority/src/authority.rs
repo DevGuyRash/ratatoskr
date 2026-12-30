@@ -932,7 +932,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             cert
         };
         let result = self
-            .record_enrollment(&record.plan, certificate, record.ticket.id, &mut tx)
+            .record_enrollment(&record.plan, certificate, record.ticket.id, None, &mut tx)
             .await?;
         tx.changes
             .push(self.db.change(key("ticket", &id)?, &record).await?);
@@ -1035,7 +1035,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             Some(value.recovery_key),
         )?;
         let result = self
-            .record_enrollment(&plan, value.certificate.clone(), record.ticket.id, &mut tx)
+            .record_enrollment(&plan, value.certificate.clone(), record.ticket.id, None, &mut tx)
             .await?;
         tx.changes.push(
             self.db
@@ -1129,7 +1129,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
             now,
         )?;
         let result = self
-            .record_enrollment(&plan, presentation.certificate, id, &mut tx)
+            .record_enrollment(&plan, presentation.certificate, id, presentation.authentication.as_ref().and_then(|auth| rtk_proto::PasskeyKind::from_assertion(&auth.assertion)), &mut tx)
             .await?;
         tx.changes.push(self.db.change(tk, &record).await?);
         tx.changes
@@ -1162,6 +1162,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         plan: &EnrollmentPlan,
         certificate: Signed<DeviceCertificate>,
         ticket: EnrollmentTicketId,
+        enrollment_passkey: Option<rtk_proto::PasskeyKind>,
         tx: &mut Transaction,
     ) -> Result<EnrollmentResult> {
         let pk = key("principal", &plan.principal)?;
@@ -1184,6 +1185,7 @@ impl<P: JournalApplier, J: JournalStore, K: KeyStore + 'static> Authority<P, J, 
         }
         let credential = self
             .sign(PrincipalCredential {
+                enrollment_passkey,
                 home_nonce: plan.home_nonce,
                 principal_id: plan.principal,
                 kind: plan.kind,

@@ -359,7 +359,7 @@ fn grant(
     let (binding, attestation) = binding_attestation(principal, &record.authorization, evidence)?;
     let staleness = rtk_types::defaults::KT_MAX_STALENESS;
     let mut built = match &binding.key {
-        KeyMaterial::ExternalEd25519(key) => ExternalRoleBinding::new_verified_ed25519(
+        KeyMaterial::ExternalEd25519(key) | KeyMaterial::CloudKms {key, ..} => ExternalRoleBinding::new_verified_ed25519(
             principal,
             binding.role,
             attestation,

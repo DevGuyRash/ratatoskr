@@ -656,6 +656,10 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
                 .any(|removal| removal.removal.statement.device == certificate.device),
         );
         line.material = format!("Ed25519 (device {})", certificate.device);
+        if facts.chain.first().is_some_and(|first| first.certificate.statement.device == certificate.device)
+            && let Some(kind) = facts.credential.statement.enrollment_passkey {
+            line.material.push_str(&format!(" enrolled with a {}", kind.disclosure()));
+        }
         lines.push(line);
     }
     if let Some(key) = &facts.recovery_key {
@@ -707,15 +711,15 @@ async fn keys(context: &DispatchContext, runtime: &EndpointRuntime) -> Result<Se
             ));
         }
         lines.push(ux::KeyMaterialView {
-            material: match material {
+            material: view.signer_disclosure.unwrap_or_else(|| match material {
                 rtk_proto::KeyMaterial::Ed25519(_) => "Ed25519",
-                rtk_proto::KeyMaterial::ExternalEd25519(_) => "external Ed25519",
+                rtk_proto::KeyMaterial::CloudKms { .. } | rtk_proto::KeyMaterial::ExternalEd25519(_) => "external Ed25519",
                 rtk_proto::KeyMaterial::Ssh(_) => "SSH",
                 rtk_proto::KeyMaterial::OpenPgp { .. } => "OpenPGP",
                 rtk_proto::KeyMaterial::Passkey { .. } => "passkey",
                 rtk_proto::KeyMaterial::X509 { .. } => "S/MIME",
             }
-            .into(),
+            .into()),
             external_status_warning: view.external_status_warning,
             external_status: match view.external_status_checked_at {
                 _ if !external => ux::ExternalKeyStatus::NotApplicable,

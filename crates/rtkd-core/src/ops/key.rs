@@ -122,7 +122,7 @@ pub(super) async fn views(
                     key: key.clone(), role: *purpose, validity_start: bound.valid_from,
                     expiry, status_sources: Vec::new(),
                 };
-                add_binding(&mut items, principal, &binding, bound.revoked_at.is_some(), None, *monitored)?;
+                add_binding(&mut items, principal, &binding, bound.revoked_at.is_some(), None, *monitored, None)?;
             }
         }
         return Ok((items, None));
@@ -181,6 +181,7 @@ pub(super) async fn views(
                 status_sources: binding.status_sources().to_vec(),
             },
             revoked: binding.revoked_at().is_some(),
+            passkey: binding.attestation().passkey_kind(),
             checked_at: binding.status_high_water(),
             polling: rtk_types::defaults::EXTERNAL_KEY_STATUS_POLLING,
         });
@@ -189,7 +190,7 @@ pub(super) async fn views(
     for observed in bindings {
         let stale = !observed.binding.status_sources.is_empty()
             && observed.checked_at.is_none_or(|at| !at.is_fresh(now, observed.polling));
-        add_binding(&mut items, principal, &observed.binding, observed.revoked, observed.checked_at, stale)?;
+        add_binding(&mut items, principal, &observed.binding, observed.revoked, observed.checked_at, stale, observed.passkey)?;
     }
     Ok((items, status))
 }
@@ -197,6 +198,7 @@ pub(super) async fn views(
 fn key_view(material: &rtk_proto::KeyMaterial) -> Result<rtk_api::dto::KeyView> {
     Ok(rtk_api::dto::KeyView {
         key: material.id().map_err(domain)?.into(),
+        signer_disclosure: material.signer_disclosure(None),
         fingerprint: match material {
             rtk_proto::KeyMaterial::Ssh(line) => Some(rtk_crypto::SshPublicKey::from_openssh(line).map_err(domain)?.fingerprint()),
             rtk_proto::KeyMaterial::OpenPgp { fingerprint, .. } => Some(data_encoding::HEXUPPER.encode(fingerprint)),
@@ -212,7 +214,7 @@ fn key_view(material: &rtk_proto::KeyMaterial) -> Result<rtk_api::dto::KeyView> 
 }
 
 fn add_binding(items: &mut Vec<rtk_api::dto::KeyView>, principal: rtk_types::PrincipalId,
- binding: &rtk_proto::RoleBinding, revoked: bool, checked_at: Option<rtk_types::Timestamp>, stale: bool) -> Result<()> {
+ binding: &rtk_proto::RoleBinding, revoked: bool, checked_at: Option<rtk_types::Timestamp>, stale: bool, passkey: Option<rtk_proto::PasskeyKind>) -> Result<()> {
     let id = binding.key.id().map_err(domain)?;
     let encoded = rtk_api::dto::Rce::new(binding).map_err(domain)?;
     let item = if let Some(index) = items.iter().position(|item| item.key == id.into()) {
@@ -221,6 +223,9 @@ fn add_binding(items: &mut Vec<rtk_api::dto::KeyView>, principal: rtk_types::Pri
         items.push(key_view(&binding.key)?);
         items.last_mut().ok_or_else(|| Error::malformed("key list"))?
     };
+        if passkey.is_some() || matches!(binding.key, rtk_proto::KeyMaterial::CloudKms { .. }) {
+            item.signer_disclosure = binding.key.signer_disclosure(passkey);
+        }
         item.revoked |= revoked;
         // The authority's watch precedes the journal copy and knows its configured bound.
         if !item.bindings.contains(&encoded) {
