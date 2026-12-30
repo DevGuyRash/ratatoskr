@@ -636,3 +636,5 @@ Use `rtk explain disclosure` with the ledger ID to check a disclosure. A reader 
 Message and request explanations check live evidence in a transaction that rolls back. Asking for the trace leaves an ongoing recovery at its own cursor. If the journal is offline, takes more than 30 seconds, or exceeds the 64 MiB staging budget, check `unknown` before relying on local results. An absent attempt does not establish that nothing happened.
 
 A recipient refusal stays uniform. Use `rtk explain consent` to inspect a separately published rule for current contact. It cannot establish why a recipient declined an earlier action.
+
+In message, wake and request traces, acceptance and validation can share a timestamp with sequencing. Each device receipt describes only its own observation. Check the issuer and time before drawing conclusions about another device.

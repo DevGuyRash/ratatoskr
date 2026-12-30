@@ -1104,24 +1104,8 @@ async fn explain_endpoint(
     };
     let trace = endpoint.message_trace(message).await.map_err(domain)?;
     let entry = &trace.entry;
-    let mut lifecycle = vec![rtk_api::dto::TraceStep {
-        stage: rtk_api::dto::TraceStage::Sequenced,
-        at: entry.at,
-        outcome: None,
-    }];
     let mut denials = Vec::new();
     match &entry.status {
-        HistoryStatus::Validated | HistoryStatus::Own if trace.received_at != entry.at => {
-            lifecycle.push(rtk_api::dto::TraceStep {
-                stage: if entry.status == HistoryStatus::Own {
-                    rtk_api::dto::TraceStage::Accepted
-                } else {
-                    rtk_api::dto::TraceStage::Validated
-                },
-                at: trace.received_at,
-                outcome: None,
-            });
-        }
         HistoryStatus::Validated | HistoryStatus::Own => {}
         HistoryStatus::Denied(outcome) => denials.push(rtk_api::dto::DenialTrace {
             retry_after: None,
@@ -1171,7 +1155,40 @@ async fn explain_endpoint(
             meaning: Some(meaning),
         });
     }
-    let receipts = endpoint.receipts(message).await.map_err(domain)?;
+    let wake = matches!(input.target, rtk_api::dto::ExplainTarget::Wake(_));
+    let mut cached = matches!(
+        input.target,
+        rtk_api::dto::ExplainTarget::Message(_) | rtk_api::dto::ExplainTarget::Request(_)
+    ) && evidence.is_none();
+    let live = endpoint.diagnose_message(message, wake, request_target, evidence.as_deref());
+    let answer = if evidence.is_some() {
+        tokio::time::timeout(std::time::Duration::from_secs(30), live)
+            .await
+            .map_err(|_| Error::refused(Outcome::TimedOut, "evidence journal"))
+            .and_then(|answer| answer.map_err(domain))
+    } else {
+        live.await.map_err(domain)
+    };
+    let rtk_sdk::MessageExplanation {
+        report: assembled,
+        receipts,
+        attempts: attempt_records,
+        outcomes: outcome_records,
+        evidence_gap,
+    } = match answer {
+        Ok(answer) => answer,
+        Err(error)
+            if evidence.is_some()
+                && (offline(&error) || error.outcome() == Outcome::Overloaded) =>
+        {
+            cached = true;
+            endpoint
+                .diagnose_message(message, wake, request_target, None)
+                .await
+                .map_err(domain)?
+        }
+        Err(error) => return Err(error),
+    };
     let mut device_receipts = Vec::new();
     for receipt in &receipts {
         // §9.2. The SDK verified the broker's deletion claim. Its tombstone is
@@ -1190,52 +1207,29 @@ async fn explain_endpoint(
             continue;
         }
         device_receipts.push(receipt_trace(receipt)?);
-        let stage = match receipt.kind() {
-            rtk_proto::ReceiptKind::DeliveredToEndpoint => rtk_api::dto::TraceStage::Delivered,
-            rtk_proto::ReceiptKind::DispatchAttempted => rtk_api::dto::TraceStage::Dispatched,
-            rtk_proto::ReceiptKind::InjectedIntoContext => rtk_api::dto::TraceStage::Injected,
-            rtk_proto::ReceiptKind::AcknowledgedByAgent => rtk_api::dto::TraceStage::Acknowledged,
-            _ => continue,
-        };
-        lifecycle.push(rtk_api::dto::TraceStep {
-            stage,
-            at: receipt.observed_at(),
-            outcome: None,
-        });
     }
-    let wake = matches!(input.target, rtk_api::dto::ExplainTarget::Wake(_));
-    let mut cached = matches!(
-        input.target,
-        rtk_api::dto::ExplainTarget::Message(_) | rtk_api::dto::ExplainTarget::Request(_)
-    ) && evidence.is_none();
-    let live = endpoint.diagnose_message(message, wake, request_target, evidence.as_deref());
-    let answer = if evidence.is_some() {
-        tokio::time::timeout(std::time::Duration::from_secs(30), live)
-            .await
-            .map_err(|_| Error::refused(Outcome::TimedOut, "evidence journal"))
-            .and_then(|answer| answer.map_err(domain))
-    } else {
-        live.await.map_err(domain)
-    };
-    let rtk_sdk::MessageExplanation {
-        report: assembled,
-        attempts: attempt_records,
-        outcomes: outcome_records,
-        evidence_gap,
-    } = match answer {
-        Ok(answer) => answer,
-        Err(error)
-            if evidence.is_some()
-                && (offline(&error) || error.outcome() == Outcome::Overloaded) =>
-        {
-            cached = true;
-            endpoint
-                .diagnose_message(message, wake, request_target, None)
-                .await
-                .map_err(domain)?
-        }
-        Err(error) => return Err(error),
-    };
+    let lifecycle = assembled
+        .trace()
+        .lifecycle
+        .iter()
+        .map(|event| {
+            use rtk_api::dto::TraceStage;
+            use rtk_explain::explain::Stage;
+            rtk_api::dto::TraceStep {
+                stage: match event.stage {
+                    Stage::Accepted => TraceStage::Accepted,
+                    Stage::Sequenced => TraceStage::Sequenced,
+                    Stage::Delivered => TraceStage::Delivered,
+                    Stage::Validated => TraceStage::Validated,
+                    Stage::Dispatched => TraceStage::Dispatched,
+                    Stage::Injected => TraceStage::Injected,
+                    Stage::Acknowledged => TraceStage::Acknowledged,
+                },
+                at: event.at,
+                outcome: event.outcome.clone(),
+            }
+        })
+        .collect();
     let mermaid = if input.diagram {
         Some(rtk_explain::diagram::mermaid(&assembled).map_err(domain)?)
     } else {

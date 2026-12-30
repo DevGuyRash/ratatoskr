@@ -1314,12 +1314,35 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         team.bob.endpoint.history(team.space).await.unwrap().len(),
         before
     );
+    let own = completed(
+        a.call::<ops::Explain>(&ExplainRequest {
+            target: ExplainTarget::Wake(message),
+            diagram: false,
+        })
+        .await,
+    );
+    let sequenced = own
+        .lifecycle
+        .iter()
+        .find(|step| step.stage == TraceStage::Sequenced)
+        .unwrap();
+    assert!(
+        own.lifecycle
+            .iter()
+            .any(|step| step.stage == TraceStage::Accepted && step.at == sequenced.at)
+    );
     let explanation = completed(
         b.call::<ops::Explain>(&ExplainRequest {
             target: ExplainTarget::Wake(message),
             diagram: true,
         })
         .await,
+    );
+    assert!(
+        explanation
+            .lifecycle
+            .iter()
+            .any(|step| step.stage == TraceStage::Validated)
     );
     assert_eq!(explanation.generation, Some(Generation(1)));
     assert_eq!(
@@ -2565,6 +2588,35 @@ async fn request_explanations_show_journaled_e2_and_uncertain_e3_without_opening
         assert!(observed.entries.iter().any(|entry| matches!(
             rtk_broker::endpoint_evidence::evidence_event(entry).unwrap(), Some(rtk_proto::EvidenceEvent::Attempt(attempt)) if attempt.record().statement.request_id == request
         )), "native journal has no request attempt");
+        let sent = team.alice.endpoint.sent_ref(id).await.unwrap();
+        eventually(&team.alice.endpoint, || async {
+            team.alice
+                .endpoint
+                .receipts(sent)
+                .await
+                .unwrap()
+                .iter()
+                .any(|receipt| receipt.kind() == rtk_proto::ReceiptKind::Validated)
+        })
+        .await;
+        let sent_trace = completed(
+            a.call::<ops::Explain>(&ExplainRequest {
+                target: ExplainTarget::Message(sent),
+                diagram: false,
+            })
+            .await,
+        );
+        let validation = sent_trace
+            .receipts
+            .iter()
+            .find(|r| r.kind == "validated")
+            .unwrap();
+        assert!(
+            sent_trace
+                .lifecycle
+                .iter()
+                .any(|event| event.stage == TraceStage::Validated && event.at == validation.at)
+        );
         // A recovery already in progress must still own its challenge and cursor
         // after independent live explanations, even if they finish concurrently.
         team.alice

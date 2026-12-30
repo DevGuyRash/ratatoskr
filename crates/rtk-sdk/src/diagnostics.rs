@@ -11,6 +11,7 @@ pub struct RoleObservation {
 
 /// The authorized trace and request evidence as observed in the same replay (§21.1).
 pub struct MessageExplanation {
+    pub receipts: Vec<rtk_proto::Receipt>,
     pub report: rtk_explain::explain::ExplainReport,
     pub attempts: Vec<rtk_proto::Signed<rtk_proto::AttemptRecord>>,
     pub outcomes: Vec<rtk_proto::Signed<rtk_proto::OutcomeRecord>>,
@@ -527,12 +528,10 @@ impl Endpoint {
             }],
             ..Default::default()
         };
-        if observed.received_at != observed.entry.at
-            && matches!(
-                observed.entry.status,
-                crate::HistoryStatus::Own | crate::HistoryStatus::Validated
-            )
-        {
+        if matches!(
+            observed.entry.status,
+            crate::HistoryStatus::Own | crate::HistoryStatus::Validated
+        ) {
             trace.lifecycle.push(rtk_explain::explain::LifecycleEvent {
                 stage: if observed.entry.status == crate::HistoryStatus::Own {
                     rtk_explain::explain::Stage::Accepted
@@ -543,7 +542,8 @@ impl Endpoint {
                 outcome: None,
             });
         }
-        for receipt in self.receipts(reference).await? {
+        let receipts = self.receipts(reference).await?;
+        for receipt in &receipts {
             for (_, outcome) in receipt.expiry() {
                 trace
                     .denials
@@ -657,6 +657,7 @@ impl Endpoint {
         )
         .map_err(|error| SdkError::from(error.0))?;
         Ok(MessageExplanation {
+            receipts,
             report,
             attempts,
             outcomes,
