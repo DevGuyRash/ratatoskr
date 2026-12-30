@@ -2977,7 +2977,7 @@ impl Endpoint {
             if !ctx.tx.exists(FORK_ATTACHMENTS, &key)? {
                 return Ok(());
             }
-            let mut entry =
+            let entry =
                 crate::outbox::load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
             if let crate::outbox::EntryState::Failed(outcome) = &entry.state {
                 return Err(outcome.clone().into());

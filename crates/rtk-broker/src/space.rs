@@ -137,7 +137,7 @@ pub(crate) enum Command {
     },
     Send {
         caller: Caller,
-        message: SendMessage,
+        message: Box<SendMessage>,
         /// A parent sequenced by another broker, already proven.
         parent: Option<ParentAncestry>,
         /// None checks the submission and returns only a prior receipt.
@@ -1907,7 +1907,7 @@ where
                 decision,
                 reply,
             } => {
-                let result = self.send(caller, message, parent, decision).await;
+                let result = self.send(caller, *message, parent, decision).await;
                 let result = self.fenced(result).await;
                 let _ = reply.send(result);
             }

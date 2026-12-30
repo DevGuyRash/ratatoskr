@@ -2848,7 +2848,7 @@ where
         let reservation = space.evaluation.try_lock();
         let prior = sequence(session, retry, space.clone(), |reply| Command::Send {
             caller: caller.clone(),
-            message: message.clone(),
+            message: Box::new(message.clone()),
             parent,
             decision: None,
             reply,
@@ -2864,7 +2864,7 @@ where
     };
     sequence(session, retry, space.clone(), |reply| Command::Send {
         caller,
-        message,
+        message: Box::new(message),
         parent,
         decision: Some(decision),
         reply,
