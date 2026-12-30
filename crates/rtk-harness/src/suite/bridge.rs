@@ -477,10 +477,11 @@ pub(super) async fn run(
         rtk_proto::RegistrationKind::Bridge,
     )
     .await?;
+    let attached = mirror.is_live(now).await;
     mirror.apply_authority(&removal).await?;
     restore.push(check(
         "bridge detachment stops admission after rollback",
-        before && !mirror.is_live(now).await,
+        attached && !mirror.is_live(now).await,
     ));
     Ok(())
 }

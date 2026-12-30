@@ -331,6 +331,7 @@ fn spend_rules(
         custodian: other,
     });
     policy.budget.slices.clear();
+    let checks = results.entry("H-SEC-9").or_default();
     checks.push(check(
         "an unsliced count cannot be shared between two custodians",
         refused(policy.validate(now), Outcome::PolicyDenied),
