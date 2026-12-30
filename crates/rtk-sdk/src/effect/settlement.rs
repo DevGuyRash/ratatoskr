@@ -123,7 +123,7 @@ impl EffectRunner {
             if shown.resolution == Resolution::ConfirmedNotDone {
                 // A forgotten key cannot prove absence. Count from the first attempt,
                 // including earlier sends and other holders, never the last retry.
-                let records = self.attempt_copies(log.effect, true).await?;
+                let records = self.attempt_copies(log.effect, request, true).await?;
                 let now = self.endpoint.now();
                 if !records
                     .iter()
