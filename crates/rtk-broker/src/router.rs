@@ -405,13 +405,14 @@ impl Authority {
     /// into the space journal when a member reads the declarations, outside its actor.
     pub(crate) async fn retire_revoked(&self, entries: &[CommittedAuthority]) -> BrokerResult<()> {
         for entry in entries {
-            if let AuthorityChange::Core(rtk_proto::AuthorityEvent::RegistrationDeclared {
-                space,
-                registration,
-                kind: RegistrationKind::Webhook,
-                registrant,
-                device: Some(device),
-            }) = &entry.change
+            if let AuthorityChange::Core(event) = &entry.change
+                && let rtk_proto::AuthorityEvent::RegistrationDeclared {
+                    space,
+                    registration,
+                    kind: RegistrationKind::Webhook,
+                    registrant,
+                    device: Some(device),
+                } = event.as_ref()
                 && self
                     .explicit_removal(*space, *registration)
                     .await?

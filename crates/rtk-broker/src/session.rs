@@ -2902,15 +2902,19 @@ where
     if let Err(error) = presenting_session(shared, session, header).await {
         // A reply can have been lost before reconnecting. A fresh session may
         // recover an identical acceptance, but the preview never commits a send.
-        return sequence(session, retry, space, |reply| Command::Send {
+        return match sequence(session, retry, space, |reply| Command::Send {
             caller,
             message,
             parent,
+            bundled,
             decision: None,
             reply,
         })
         .await?
-        .ok_or(error);
+        {
+            SendReply::Accepted(accepted) => Ok(*accepted),
+            SendReply::Preview | SendReply::Changed(_) => Err(error),
+        };
     }
     let _evaluation;
     let decision = if let Some(policy) = shared.metadata.as_ref().filter(|p| p.covers(header.space))

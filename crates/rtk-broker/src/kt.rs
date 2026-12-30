@@ -644,7 +644,7 @@ where
         if let Some(entry) = &latest
             && held < journaled
         {
-            append(shared, KtRecord::open(&shared.keys, entry)?).await?;
+            append(shared, KtRecord::open(&shared.keys, entry)?, entry.head()).await?;
         }
         let held = shared.kt.head().size;
         let common = journaled.min(held);
