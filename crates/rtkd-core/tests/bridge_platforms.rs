@@ -1792,6 +1792,10 @@ async fn slack() {
         ["on my way", "here now", "said while you were gone"]
     );
 
+    // 8,001 ampersands expand to 40,005 characters on the wire.
+    r.bob_says(&"&".repeat(8001)).await;
+    r.shows(rtk_bridges::outbound::WITHHELD_PLACEHOLDER).await;
+
     // Files go both ways with the bot's token.
     r.bob_sends("the plan", &[("plan.txt", "text/plain", b"step one")])
         .await;
@@ -2475,6 +2479,14 @@ async fn telegram() {
     assert_eq!(heard["attachment_refusals"], serde_json::json!([]));
     assert_eq!(heard["attachment_urls"].as_array().unwrap().len(), 1);
     assert_eq!(r.file_with("the site today", 11).await, b"large photo");
+    // Each four-character unit grows to five. The last character is multibyte.
+    let boundary = format!("{}🚀", "@ab ".repeat(819));
+    let rendered = format!("{}🚀", "@\u{200b}ab ".repeat(819));
+    r.bob_says(&boundary).await;
+    r.shows(&rendered).await;
+    r.bob_says(&format!("{boundary}!")).await;
+    r.shows(rtk_bridges::outbound::WITHHELD_PLACEHOLDER).await;
+    assert!(!r.posted().contains(&format!("{rendered}!")));
     // An answer lost after Telegram took the message: it is posted again, which is a nuisance, and
     // Telegram never tells a bot its own words.
     r.fake.fail_next(Fault::LostAnswer);
@@ -2660,7 +2672,7 @@ async fn matrix() {
         r.fake.matrix_says(room, ben, line);
     }
     r.hears("line 129").await;
-    assert!(r.fake.matrix_gaps_read() > 1, "the gap was read back");
+    assert!(r.fake.matrix_gaps_read() > 40, "the gap was read back");
     let heard = r.heard_texts().await;
     assert_eq!(heard[0], "ship it");
     assert_eq!(
@@ -2695,6 +2707,37 @@ async fn matrix() {
     r.fake.matrix_says(room, ann, "after the restore");
     r.hears("after the restore").await;
     assert_eq!(r.heard_texts().await.len(), before + 1);
+
+    let visitors = r.fake.matrix_busy_invitations(17);
+    awaited(
+        "every invitation retried after a temporary refusal",
+        || async {
+            visitors
+                .iter()
+                .all(|user| r.fake.matrix_room_of(user).is_some())
+        },
+    )
+    .await;
+    let waiting = r.fake.matrix_room_of(&visitors[0]).unwrap();
+    r.fake.matrix_state_unavailable(&waiting, true);
+    r.fake.matrix_says(
+        &waiting,
+        &visitors[0],
+        &format!("talk {}", world::BOB_HANDLE),
+    );
+    r.fake.matrix_says(room, ann, "other rooms still advance");
+    r.hears("other rooms still advance").await;
+    r.fake.matrix_state_unavailable(&waiting, false);
+    awaited(
+        "private request retained across a failed state read",
+        || async {
+            r.fake
+                .posts()
+                .iter()
+                .any(|p| p.to == waiting && p.text.contains("Bridged conversation"))
+        },
+    )
+    .await;
 
     // Mallory's server claims that Bob opened rooms: one she is in, one she made and left, one
     // that anybody can read. The bridge looks, and leaves; nothing meant for Bob goes to them. One

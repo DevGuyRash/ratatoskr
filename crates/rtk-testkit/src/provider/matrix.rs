@@ -20,6 +20,8 @@ pub(super) struct Matrix {
     left: Vec<String>,
     /// Rooms whose server does not answer when the bridge joins.
     silent: Vec<String>,
+    retry_join: Vec<String>,
+    unavailable_state: Vec<String>,
     direct: Value,
     /// Events already taken, by the transaction that sent them.
     transactions: BTreeMap<String, String>,
@@ -161,6 +163,39 @@ impl ProviderFake {
         matrix.silent.push(silent.clone());
         (traps, silent)
     }
+    /// Fail one join per invitation, as a temporarily unavailable homeserver would.
+    pub fn matrix_busy_invitations(&self, count: usize) -> Vec<String> {
+        let mut locked = lock(&self.state);
+        let matrix = &mut locked.matrix;
+        (0..count)
+            .map(|n| {
+                let user = format!("@visitor{n}:example.org");
+                let room = matrix.id('!');
+                matrix
+                    .invited
+                    .insert(room.clone(), (matrix.stream.len(), vec![invitation(&user)]));
+                matrix
+                    .members
+                    .insert(room.clone(), vec![(user.clone(), "join")]);
+                matrix.made.insert(room.clone(), (user.clone(), "shared"));
+                matrix.retry_join.push(room.clone());
+                matrix.say(
+                    &room,
+                    &user,
+                    "m.room.member",
+                    json!({"membership":"invite"}),
+                );
+                user
+            })
+            .collect()
+    }
+    pub fn matrix_state_unavailable(&self, room: &str, unavailable: bool) {
+        let mut state = lock(&self.state);
+        state.matrix.unavailable_state.retain(|id| id != room);
+        if unavailable {
+            state.matrix.unavailable_state.push(room.to_owned());
+        }
+    }
     /// Whether the bridge's account left `room` again.
     pub fn matrix_left(&self, room: &str) -> bool {
         lock(&self.state)
@@ -222,6 +257,10 @@ impl Inner {
                 return Some(json_reply(200, json!({})));
             }
             ["client", "v3", "rooms", room, "join"] => {
+                if let Some(i) = self.matrix.retry_join.iter().position(|id| id == room) {
+                    self.matrix.retry_join.remove(i);
+                    return Some(error(503, "M_UNKNOWN"));
+                }
                 if self.matrix.silent.iter().any(|silent| silent == room) {
                     self.faults.push_front(Fault::LostAnswer);
                     return None;
@@ -315,7 +354,11 @@ impl Inner {
                 json_reply(200, json!({"event_id": event}))
             }
             ("redact", [event, _]) => {
-                for post in self.posts.iter_mut().filter(|post| post.id == *event) {
+                for post in self
+                    .posts
+                    .iter_mut()
+                    .filter(|post| post.id == *event && post.to == *room)
+                {
                     post.deleted = true;
                 }
                 json_reply(200, json!({"event_id": self.matrix.id('$')}))
@@ -327,6 +370,10 @@ impl Inner {
     fn matrix_read(&mut self, path: &[&str], query: &BTreeMap<String, String>) -> Response {
         match path {
             ["client", "v3", "sync"] => self.matrix.sync(query),
+            ["client", "v3", "joined_rooms"] => json_reply(
+                200,
+                json!({"joined_rooms":self.matrix.joined.keys().collect::<Vec<_>>()}),
+            ),
             ["client", "v3", "rooms", room, "messages"] => {
                 self.matrix.gaps_read += 1;
                 self.matrix.messages(room, query)
@@ -343,6 +390,9 @@ impl Inner {
                 error(403, "M_FORBIDDEN")
             }
             ["client", "v3", "rooms", room, "state"] => {
+                if self.matrix.unavailable_state.iter().any(|id| id == room) {
+                    return error(503, "M_UNKNOWN");
+                }
                 let made = self.matrix.made.get(*room);
                 let (maker, readable) = made
                     .map_or((known::MATRIX_BOT, "shared"), |(maker, readable)| {
@@ -398,10 +448,18 @@ impl Matrix {
             },
         };
         let filter: Value = serde_json::from_str(&query["filter"]).expect("an inline filter");
+        let wanted = |id: &str| {
+            filter["room"]["rooms"]
+                .as_array()
+                .is_none_or(|ids| ids.iter().any(|v| v == id))
+        };
         let timeline = &filter["room"]["timeline"];
         let limit = timeline["limit"].as_u64().expect("a limit") as usize;
         let mut rooms = serde_json::Map::new();
         for (room, joined) in &self.joined {
+            if !wanted(room) {
+                continue;
+            }
             // A room entered since is told of from its last events, whenever they were said.
             let entered = since.is_some_and(|since| *joined >= since);
             let after = if entered { 0 } else { since.unwrap_or(0) };
@@ -415,6 +473,9 @@ impl Matrix {
                 .map(|(at, (_, event))| (at, event))
                 .collect();
             let Some(first) = new.iter().rev().take(limit).next_back() else {
+                if since.is_none() {
+                    rooms.insert(room.clone(), json!({}));
+                }
                 continue;
             };
             let events: Vec<&Value> = new
@@ -434,8 +495,15 @@ impl Matrix {
             .invited
             .iter()
             // A sync tells of an invitation once.
-            .filter(|(_, (at, _))| since.is_none_or(|since| *at >= since))
-            .map(|(room, (_, state))| (room.clone(), json!({"invite_state": {"events": state}})))
+            .filter(|(room, (at, _))| wanted(room) && since.is_none_or(|since| *at >= since))
+            .map(|(room, (_, state))| {
+                let events: Vec<_> = state.iter().map(|event| {
+                    if filter.get("event_fields").is_some() {
+                        json!({"type":event["type"],"state_key":event["state_key"],"content":{"is_direct":event["content"]["is_direct"]}})
+                    } else {event.clone()}
+                }).collect();
+                (room.clone(), json!({"invite_state": {"events": events}}))
+            })
             .collect();
         json_reply(
             200,
@@ -446,28 +514,28 @@ impl Matrix {
         )
     }
 
-    /// Newest first from `from` down to `to`, a few at a time, with an empty page on the way.
+    /// Keep pages small so the ordinary burst crosses forty pages. Empty filtered
+    /// pages still carry a continuation.
     fn messages(&self, room: &str, query: &BTreeMap<String, String>) -> Response {
-        assert_eq!(query["dir"], "b");
+        assert_eq!(query["dir"], "f");
         let (Some(from), Some(to)) = (self.position(&query["from"]), self.position(&query["to"]))
         else {
             return error(400, "M_UNKNOWN");
         };
-        if from <= to {
-            return json_reply(200, json!({"start": query["from"], "chunk": []}));
-        }
         let filter: Value = serde_json::from_str(&query["filter"]).expect("a filter");
-        let limit = query["limit"].parse::<usize>().expect("a limit").min(20);
-        let low = from.saturating_sub(limit).max(to);
-        let chunk: Vec<&Value> = self.stream[low..from]
+        let limit = query["limit"]
+            .parse::<usize>()
+            .expect("a limit")
+            .min(if room == known::MATRIX_ROOM { 2 } else { 50 });
+        let high = from.saturating_add(limit).min(to);
+        let chunk: Vec<_> = self.stream[from..high]
             .iter()
-            .rev()
             .filter(|(of, event)| of == room && Self::wanted(&filter, event))
             .map(|(_, event)| event)
             .collect();
-        let mut page = json!({"start": query["from"], "chunk": chunk});
-        if low > to {
-            page["end"] = self.token(low).into();
+        let mut page = json!({"start":query["from"],"chunk":chunk});
+        if high < to {
+            page["end"] = self.token(high).into();
         }
         json_reply(200, page)
     }

@@ -567,6 +567,7 @@ struct Position {
     acknowledge: Option<String>,
     resume: Option<rtk_custodian::adapter::platform::Cursor>,
     poll: Option<String>,
+    known: Known,
     mail: Option<(u32, u32)>,
 }
 pub enum Progress {
@@ -578,7 +579,7 @@ pub enum Progress {
     /// The session cannot be resumed: its position is forgotten.
     Ended,
     /// Where the next poll starts, or nowhere in particular.
-    Poll(Option<String>),
+    Poll(Option<String>, Known),
     Mail(u32, u32),
 }
 
@@ -664,10 +665,7 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                 }
             }
             "matrix" | "telegram" => {
-                let known_key = crate::store::key("poll-known", &source)?;
-                let before: poll::Known =
-                    self.store.get(known_key.clone()).await?.unwrap_or_default();
-                let mut known = before.clone();
+                let mut known = position.known.clone();
                 // One bot's updates are read on the turn of any of its attachments.
                 let mut targets = std::collections::BTreeSet::new();
                 for id in self.store.attachments().await? {
@@ -691,10 +689,6 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                         now,
                     )
                     .await?;
-                // Kept before the position moves past the message that told of it.
-                if known != before {
-                    self.store.put(known_key, known).await?;
-                }
                 let mut items: Vec<_> = batch
                     .events
                     .into_iter()
@@ -707,11 +701,14 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                     )
                     .collect();
                 match items.last_mut() {
-                    Some(last) => last.1 = Progress::Poll(batch.next_cursor),
+                    Some(last) => last.1 = Progress::Poll(batch.next_cursor, known),
                     // Nothing to receipt: the cursor can move at once.
-                    None if position.poll != batch.next_cursor => {
-                        self.commit_position(registration, vec![Progress::Poll(batch.next_cursor)])
-                            .await?;
+                    None if position.poll != batch.next_cursor || known != position.known => {
+                        self.commit_position(
+                            registration,
+                            vec![Progress::Poll(batch.next_cursor, known)],
+                        )
+                        .await?;
                     }
                     None => {}
                 }
@@ -765,7 +762,10 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
                         position.resume = resume;
                     }
                 }
-                Progress::Poll(cursor) => position.poll = cursor,
+                Progress::Poll(cursor, known) => {
+                    position.poll = cursor;
+                    position.known = known;
+                }
                 Progress::Mail(uid, validity) => position.mail = Some((uid, validity)),
             }
         }

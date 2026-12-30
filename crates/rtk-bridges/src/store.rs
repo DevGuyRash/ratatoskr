@@ -212,7 +212,7 @@ pub(crate) fn check_id(s: &str) -> Result<()> {
 }
 /// The name of a whole post, which may be several messages of its platform.
 pub(crate) fn check_post(s: &str) -> Result<()> {
-    if s.is_empty() || s.len() > 17 * 256 || s.chars().any(char::is_control) {
+    if s.is_empty() || s.len() > 18 * 256 || s.chars().any(char::is_control) {
         Err(Outcome::Malformed.into())
     } else {
         Ok(())

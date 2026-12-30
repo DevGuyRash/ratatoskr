@@ -822,7 +822,7 @@ impl Delivery {
         if matches!(registration.config.mode, Mode::Notify { .. })
             || about.space != registration.config.space
             || text.is_empty()
-            || text.len() > platform_text_limit(registration.config.platform)
+            || !fits_text(registration.config.platform, text)
         {
             return Err(Outcome::PolicyDenied.into());
         }
@@ -1111,7 +1111,7 @@ fn bounded_content(
     let mut text = text.to_owned();
     let kept_text = if omitted_file {
         mark_omission(&mut text, &locator_placeholder(locator), platform)
-    } else if text.len() > platform_text_limit(platform) {
+    } else if !fits_text(platform, &text) {
         text = locator_placeholder(locator);
         false
     } else {
@@ -1123,18 +1123,17 @@ fn bounded_content(
 
 /// Whether original text remains beside the omission marker.
 fn mark_omission(text: &mut String, marker: &str, platform: Platform) -> bool {
-    if text.len() <= platform_text_limit(platform) && text.ends_with(marker) {
+    if text.ends_with(marker) && fits_text(platform, text) {
         return text.len() > marker.len();
     }
-    if text.is_empty()
-        || text.len().saturating_add(marker.len() + 1) > platform_text_limit(platform)
-    {
+    let had_text = !text.is_empty();
+    text.push('\n');
+    text.push_str(marker);
+    if !had_text || !fits_text(platform, text) {
         text.clear();
         text.push_str(marker);
         return false;
     }
-    text.push('\n');
-    text.push_str(marker);
     true
 }
 
@@ -1163,15 +1162,26 @@ fn fit_mail<T>(
 fn locator_placeholder(locator: &Locator) -> String {
     format!("{WITHHELD_PLACEHOLDER} {}", locator.as_str())
 }
-const fn platform_text_limit(platform: Platform) -> usize {
-    match platform {
-        Platform::Discord => 2_000,
-        Platform::Telegram => 4_096,
-        // Ten parts of a text message, which is as many as a carrier joins up again. Twilio
-        // refuses a longer one.
-        Platform::Sms => 1_530,
-        _ => 32 * 1024,
+fn fits_text(platform: Platform, text: &str) -> bool {
+    if text.len() > 32 * 1024 {
+        return false;
     }
+    #[cfg(feature = "custodian-http")]
+    if platform == Platform::Slack {
+        return rtk_custodian::adapter::platform::slack_text(text, []).is_some();
+    }
+    #[cfg(feature = "custodian-http")]
+    if platform == Platform::Telegram {
+        return rtk_custodian::adapter::platform::telegram_text(text).is_some();
+    }
+    text.len()
+        <= match platform {
+            Platform::Discord => 2_000,
+            // Ten parts of a text message, which is as many as a carrier joins up again. Twilio
+            // refuses a longer one.
+            Platform::Sms => 1_530,
+            _ => 32 * 1024,
+        }
 }
 struct System<'a, T, G> {
     delivery: &'a Delivery,
