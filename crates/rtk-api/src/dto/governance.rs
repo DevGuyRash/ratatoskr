@@ -411,7 +411,7 @@ pub struct JoinRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Via<SpaceId>>")]
     pub space: Option<SpaceId>,
-    /// Redeem a join link instead of asking (§13.5).
+    /// Supply an L0 handle to request admission or a guest ticket to redeem (§13.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<JoinLinkInput>,
     /// The caller agreed to what the refusal of a partner's link told it. Nothing is sent to anybody

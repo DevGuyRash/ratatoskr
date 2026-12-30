@@ -247,9 +247,22 @@ async fn a_request_into_a_host_confidential_space_is_let_in_by_a_compared_code()
     .await;
     let space = serde_json::from_value::<SpaceView>(space).unwrap().space;
 
-    // The card of an unlisted space may still be on its way to the broker.
-    let ask = json!({"space": space, "note": "it is me", "introduction": null});
-    let asked = org_daemons::completes(outsider, &["join"], &ask).await;
+    // The stranger has only an unlisted URL. A handle gives no guest rights.
+    let expiry = rtk_env::Clock::now(&rtk_env::SystemClock)
+        .saturating_add(rtk_types::DurationMs::from_hours(1));
+    let handle = org_daemons::completes(
+        owner,
+        &["link", "create"],
+        &json!({
+            "space": space, "level": "L0", "verb": "view", "mode": "repeatable",
+            "messages": [], "rights": [], "expiry": expiry, "gateway": null, "approval": null,
+            "shortener": null
+        }),
+    )
+    .await;
+    let url = handle["public_url"].as_str().unwrap();
+    assert!(!url.contains('#'));
+    let asked = org_daemons::done(outsider, &["join", url]).await;
     let asked: JoinView = serde_json::from_value(asked).unwrap();
     let request = asked.request;
     eventually(async || {
@@ -281,6 +294,38 @@ async fn a_request_into_a_host_confidential_space_is_let_in_by_a_compared_code()
     assert!(rendered.contains(&code), "{rendered}");
     admitted(outsider, space, request).await;
     let _: SpaceView = done(outsider, &["space", "get"], json!({"space": space})).await;
+    let text = "first message after admission";
+    let (_, sent) = outsider
+        .cli(
+            &["send", "--space", &space.to_string(), "--text", text],
+            None,
+        )
+        .await;
+    assert!(
+        sent["reply"]["status"] == "completed" || sent["reply"]["outcome"] == "durably-queued",
+        "{sent}"
+    );
+    eventually(async || {
+        let found = owner
+            .call::<rtk_api::ops::MessageSearch>(&SearchRequest {
+                space: Some(space),
+                query: text.into(),
+                page: PageRequest {
+                    space: None,
+                    cursor: None,
+                    limit: 16,
+                },
+            })
+            .await;
+        match found.reply {
+            Reply::Completed { result } => result
+                .items
+                .into_iter()
+                .find(|item| item.text.as_deref() == Some(text)),
+            _ => None,
+        }
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

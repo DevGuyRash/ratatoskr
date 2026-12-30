@@ -579,7 +579,7 @@ pub struct JoinLinkArgs {
     /// With --json such a link needs this. A link of your own server never does.
     #[arg(long)]
     pub accept_disclosure: bool,
-    /// The join link's whole URL, with its fragment; `@FILE` reads it.
+    /// An L0 handle or a join ticket including its fragment. `@FILE` reads it.
     #[arg(conflicts_with = "args")]
     pub url: Option<String>,
     /// Read the passphrase of an L2 link from this file.
@@ -2152,7 +2152,7 @@ fn enroll_invocation(args: &EnrollArgs) -> Result<Invocation, SurfaceError> {
         // and the ceremony's confirmation and authentication.
         let mut step: serde_json::Map<String, Value> =
             serde_json::from_slice(&bytes).map_err(|_| SurfaceError::Malformed)?;
-        let (link, uploads) = redeemed_link(url, args.passphrase_file.as_deref())?;
+        let (link, uploads) = redeemed_link(url, args.passphrase_file.as_deref(), false)?;
         step.insert("step".into(), "redeem-link".into());
         step.insert(
             "link".into(),
@@ -2733,6 +2733,7 @@ fn link_create_invocation(args: &LinkCreateArgs) -> Result<Invocation, SurfaceEr
 fn redeemed_link(
     url: &str,
     passphrase_file: Option<&Path>,
+    allow_handle: bool,
 ) -> Result<(JoinLinkInput, Vec<crate::transfer::Upload>), SurfaceError> {
     let url = match url.strip_prefix('@') {
         Some(path) => {
@@ -2740,10 +2741,14 @@ fn redeemed_link(
         }
         None => Zeroizing::new(url.to_owned()),
     };
-    let parsed =
-        rtk_links::urls::OpenUrl::parse(url.trim()).map_err(|_| SurfaceError::Malformed)?;
-    let public = rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
-        .map_err(|_| SurfaceError::Malformed)?;
+    let public = if allow_handle && !url.contains('#') && passphrase_file.is_none() {
+        rtk_links::urls::PublicLinkUrl::parse(url.trim())
+    } else {
+        let parsed =
+            rtk_links::urls::OpenUrl::parse(url.trim()).map_err(|_| SurfaceError::Malformed)?;
+        rtk_links::urls::PublicLinkUrl::parse(parsed.destination().url())
+    }
+    .map_err(|_| SurfaceError::Malformed)?;
     let mut uploads = Vec::new();
     let mut upload = |bytes: Zeroizing<Vec<u8>>| {
         let id = crate::transfer::transfer_id();
@@ -2799,7 +2804,7 @@ fn join_link_invocation(
     url: &str,
     passphrase_file: Option<&Path>,
 ) -> Result<Invocation, SurfaceError> {
-    let (link, uploads) = redeemed_link(url, passphrase_file)?;
+    let (link, uploads) = redeemed_link(url, passphrase_file, true)?;
     let request = JoinRequest {
         space: None,
         link: Some(link),

@@ -4,6 +4,54 @@ use rtk_net::{HttpRequest, Limits, Network, SendProgress};
 use rtk_types::Outcome;
 use zeroize::Zeroizing;
 
+/// The machine-readable L0 page (§13.9). These are discovery hints. A requester
+/// must verify the admission key against the current signed space card before use.
+pub const HANDLE: &str = "application/vnd.ratatoskr.admission-handle";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct AdmissionHandle {
+    pub link: rtk_types::LinkId,
+    pub space: rtk_types::SpaceId,
+    pub key: rtk_crypto::X25519Public,
+}
+
+pub async fn fetch_handle(
+    network: &Network,
+    url: &crate::urls::PublicLinkUrl,
+) -> Result<AdmissionHandle> {
+    let mut request = HttpRequest::new(
+        http::Method::GET,
+        url.destination()?,
+        Zeroizing::new(vec![]),
+    );
+    request
+        .headers
+        .insert(http::header::ACCEPT, http::HeaderValue::from_static(HANDLE));
+    let response = network
+        .send(
+            request,
+            Limits {
+                response_bytes: 4096,
+                ..Default::default()
+            },
+            SendProgress::default(),
+        )
+        .await?;
+    if response.status != http::StatusCode::OK
+        || response
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .is_none_or(|value| value != HANDLE)
+    {
+        return Err(Error::hidden());
+    }
+    let handle: AdmissionHandle = rtk_codec::from_slice(&response.body)?;
+    if handle.link != url.id() {
+        return Err(Error::new(Outcome::TargetMismatch, "admission handle"));
+    }
+    Ok(handle)
+}
+
 /// A message reader only accepts a sealed snapshot. On POST also send the selector as
 /// the body so a broker unaware of this request cannot mistake it for an empty redemption.
 pub const SNAPSHOT_BOX: &str = "application/vnd.ratatoskr.snapshot+age";

@@ -650,6 +650,11 @@ where
             };
         }
         let facts = facts(&shared, row.declaration()).await?;
+        let admission_key = facts.admission_key;
+        let handle = request.accept.as_deref() == Some(rtk_links::client::HANDLE);
+        if handle && (request.post || row.declaration().level != LinkLevel::L0) {
+            return Ok(LinkAnswer::NotFound);
+        }
         let response = store
             .serve_matching(
                 ServeRequest {
@@ -674,6 +679,17 @@ where
         }
         if response.status() != http::StatusCode::OK {
             return Ok(LinkAnswer::NotFound);
+        }
+        if handle {
+            let page = rtk_links::client::AdmissionHandle {
+                link,
+                space,
+                key: admission_key.ok_or_else(BrokerError::not_found)?,
+            };
+            return Ok(LinkAnswer::Served(crate::router::LinkResponse {
+                content_type: rtk_links::client::HANDLE.to_owned(),
+                body: rtk_codec::to_vec(&page)?.into(),
+            }));
         }
         let content_type = response
             .headers()

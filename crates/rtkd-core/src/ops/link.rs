@@ -435,10 +435,77 @@ pub(crate) async fn redeemable(
     context: &DispatchContext,
 ) -> Result<Redeemable> {
     let transfer = Some(input.credential_transfer);
-    let url = holder_url(endpoint, context, input.link, transfer).await?;
+    let url = holder_url(endpoint, context, input.link, transfer, false).await?;
     let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
     let network = network_for(endpoint, &url).await?;
     Ok((url, passphrase, network))
+}
+
+async fn admission_network(
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+    destination: &rtk_net::Destination,
+    agreed: bool,
+    network: rtk_net::Network,
+) -> Result<(rtk_net::Network, bool)> {
+    let origin = destination.origin().as_str();
+    let partner = origin != broker_origin(endpoint, context).await?;
+    let network = if !partner {
+        network
+    } else {
+        let broker = endpoint
+            .endpoint()
+            .partner_broker_at(origin.to_owned())
+            .await
+            .map_err(domain)?
+            .ok_or_else(|| {
+                Error::refused(
+                    Outcome::TargetMismatch,
+                    "a join link needs this organization's broker or an installed partner",
+                )
+            })?;
+        if !agreed {
+            return Err(Error::refused(Outcome::PolicyDenied, rtk_sdk::GUEST_ROUTE));
+        }
+        crate::endpoint::pinned_network(destination, broker.ca, broker.addresses, None)?
+    };
+    Ok((network, partner))
+}
+
+/// A fragment-free handle grants discovery only. Never treat its metadata as a
+/// verified invitation or submit a note to a key taken straight from a web page.
+pub(super) async fn handle(
+    input: &rtk_api::dto::JoinLinkInput,
+    agreed: bool,
+    endpoint: &EndpointRuntime,
+    context: &DispatchContext,
+) -> Result<Option<rtk_links::client::AdmissionHandle>> {
+    let bytes = super::transfer::read_completed(context, input.credential_transfer, 4096).await?;
+    if bytes.contains(&b'#') || bytes.starts_with(b"rtk-link-credential/1") {
+        return Ok(None);
+    }
+    let url = rtk_links::urls::PublicLinkUrl::parse(
+        std::str::from_utf8(&bytes)
+            .map_err(|_| Error::malformed("handle URL"))?
+            .trim(),
+    )
+    .map_err(domain)?;
+    if url.id() != input.link || input.passphrase_transfer.is_some() {
+        return Err(Error::refused(Outcome::TargetMismatch, "admission handle"));
+    }
+    let network = endpoint.link_network(url.origin().as_str()).await?;
+    let (network, _) = admission_network(
+        endpoint,
+        context,
+        &url.destination().map_err(domain)?,
+        agreed,
+        network,
+    )
+    .await?;
+    rtk_links::client::fetch_handle(&network, &url)
+        .await
+        .map(Some)
+        .map_err(domain)
 }
 
 /// A link this endpoint redeemed.
@@ -474,27 +541,8 @@ pub(super) async fn join(
     // Fetch only the public box at the exact pinned origin. The SDK checks
     // the creator and sends the redemption over the authenticated peer link.
     let parsed = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
-    let origin = parsed.destination().origin().as_str();
-    let partner = origin != broker_origin(endpoint, context).await?;
-    let network = if !partner {
-        network
-    } else {
-        let broker = endpoint
-            .endpoint()
-            .partner_broker_at(origin.to_owned())
-            .await
-            .map_err(domain)?
-            .ok_or_else(|| {
-                Error::refused(
-                    Outcome::TargetMismatch,
-                    "a join link needs this organization's broker or an installed partner",
-                )
-            })?;
-        if !agreed {
-            return Err(Error::refused(Outcome::PolicyDenied, rtk_sdk::GUEST_ROUTE));
-        }
-        crate::endpoint::pinned_network(parsed.destination(), broker.ca, broker.addresses, None)?
-    };
+    let (network, partner) =
+        admission_network(endpoint, context, parsed.destination(), agreed, network).await?;
     let ticket = endpoint
         .endpoint()
         .open_join_ticket(&url, passphrase, &network)
@@ -1037,6 +1085,7 @@ async fn holder_url(
     context: &DispatchContext,
     link: rtk_types::LinkId,
     transfer: Option<rtk_api::dto::TransferId>,
+    allow_short: bool,
 ) -> Result<zeroize::Zeroizing<String>> {
     let bytes = match transfer {
         Some(id) => super::transfer::read_completed(context, id, 4096).await?,
@@ -1064,7 +1113,9 @@ async fn holder_url(
         )
     };
     let mut parsed = rtk_links::urls::OpenUrl::parse(&url).map_err(domain)?;
-    if parsed.verify_final_origin().is_err() {
+    if !allow_short {
+        parsed.verify_final_origin().map_err(domain)?;
+    } else if parsed.verify_final_origin().is_err() {
         let network = endpoint
             .link_network(parsed.destination().origin().as_str())
             .await?;
@@ -1114,7 +1165,14 @@ async fn open(
             "a capability reference is not a link decryption factor",
         ));
     }
-    let url = holder_url(endpoint, context, input.link, input.credential_transfer).await?;
+    let url = holder_url(
+        endpoint,
+        context,
+        input.link,
+        input.credential_transfer,
+        true,
+    )
+    .await?;
     let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
     let network = network_for(endpoint, &url).await?;
     let snapshot = endpoint
@@ -1160,7 +1218,14 @@ async fn post(
     let origin = match known {
         Some(known) => known.origin,
         None => {
-            let url = holder_url(endpoint, context, input.link, input.credential_transfer).await?;
+            let url = holder_url(
+                endpoint,
+                context,
+                input.link,
+                input.credential_transfer,
+                true,
+            )
+            .await?;
             let passphrase = passphrase_of(context, input.passphrase_transfer).await?;
             let network = network_for(endpoint, &url).await?;
             endpoint
