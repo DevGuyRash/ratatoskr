@@ -507,7 +507,7 @@ fn judge_item(
                 sender,
                 payload,
                 boundary,
-                opened.annotation().statement.delivered_at,
+                &opened.annotation().statement,
             )
             .map_err(at_step(4))?;
             RequestChecked::attest(&opened)
@@ -714,8 +714,9 @@ fn check_request(
     sender: &DeviceCertificate,
     payload: &rtk_proto::RequestPayload,
     boundary: Boundary,
-    sequenced_at: rtk_types::Timestamp,
+    annotation: &rtk_proto::DeliveryAnnotation,
 ) -> Result<()> {
+    let sequenced_at = annotation.delivered_at;
     if payload.deadline <= ctx.now {
         return Err(Outcome::TimedOut.into());
     }
@@ -733,7 +734,14 @@ fn check_request(
     let root_authorized = record
         .policy
         .holds_at(sender.principal, "request:root", ctx.now);
-    rtk_delivery::validate_header_ancestry(header, parent, root_authorized, MAX_HOPS)?;
+    let limit = annotation
+        .request_hop_limit
+        .unwrap_or(rtk_broker::config::DEFAULT_MAX_HOPS);
+    let limit = ctx
+        .tx
+        .get::<rtk_broker::SpacePolicy>(crate::join::BROKER_POLICY, record.space.as_bytes())?
+        .map_or(limit, |policy| limit.min(policy.max_hops));
+    rtk_delivery::validate_header_ancestry(header, parent, root_authorized, limit)?;
     crate::budget::check(ctx, record, header)?;
     // The policy generation the sender acted under is newer than this endpoint's: the
     // decision would use a stale policy input, so it fails closed (§4.10 rule 141).
@@ -1042,9 +1050,6 @@ pub(crate) fn operation_authority_constraints(
         inherited.attenuate(verification.constraints),
     ))
 }
-
-/// The hop limit for request lineage (§6.4; policy-defined, the PRD gives no number).
-pub(crate) const MAX_HOPS: u32 = 16;
 
 pub(crate) const fn rtk_policy_args_limit() -> usize {
     64 * 1024

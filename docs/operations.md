@@ -575,6 +575,8 @@ Three things concern whoever runs the installation:
 
 ## Limit a request to one principal
 
+Each child adds one hop. The sequencer signs the lower of the server and space limits. Recipients check it and any stricter current space limit before dispatch. The default is eight hops.
+
 Set `targets` to a single principal for a request with a matching target constraint. A subscriber audience or a list of multiple principals cannot establish one target. A wake names whom to notify and grants no authority.
 
 For `rtk wait-for`, an unknown space or message yields `dependency-missing`. A burned dependency yields `dependency-burned`. A recipient that refuses dispatch after validation reports the typed outcome to the sender. A pending dependency or quiet inbox alone causes no refusal.

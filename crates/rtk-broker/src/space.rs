@@ -2917,6 +2917,8 @@ where
             ));
         }
         let record = LogRecord::Message(MessageRecord {
+            request_hop_limit: (header.kind == rtk_types::Kind::Request)
+                .then(|| self.request_hop_limit()),
             claim_exhausted: exhaustion.is_some(),
             header: message.header,
             mls: message.mls,
@@ -3450,6 +3452,10 @@ where
         Ok(())
     }
 
+    fn request_hop_limit(&self) -> u32 {
+        self.policy.max_hops.min(self.shared.limits.max_hops)
+    }
+
     /// Check a request's ancestry and hop count against the broker's request records (§6.4) and
     /// record it for its children. Cross-broker parents need signed ancestry receipts, which
     /// federation carries; a parent unknown here is refused.
@@ -3498,7 +3504,7 @@ where
                 now,
             )
             .is_ok();
-        let max_hops = self.policy.max_hops.min(self.shared.limits.max_hops);
+        let max_hops = self.request_hop_limit();
         validate_header_ancestry(header, parent, root_authorized, max_hops)?;
         // §19 restore must also find requests first claimed *after* the backup.
         // Generation zero records eligibility only. The coordinator allocates from one.

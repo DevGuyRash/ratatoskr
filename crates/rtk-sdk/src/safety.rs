@@ -388,10 +388,14 @@ fn lineage(ctx: &Ctx<'_>, message: MessageRef) -> Result<(Vec<Asked>, bool)> {
             requester: held.sender,
             header: held.header,
         });
-    for _ in 0..=crate::receive::MAX_HOPS {
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
         let Some(held) = current else {
             return Ok((known, false));
         };
+        if !seen.insert(held.header.statement.request_id) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let parent = held.header.statement.parent_request;
         known.push(held);
         let Some(parent) = parent else {
@@ -399,7 +403,6 @@ fn lineage(ctx: &Ctx<'_>, message: MessageRef) -> Result<(Vec<Asked>, bool)> {
         };
         current = asked(ctx, message.space, parent)?;
     }
-    Ok((known, false))
 }
 pub(crate) fn parent_ancestry(
     ctx: &Ctx<'_>,
@@ -422,10 +425,14 @@ pub(crate) fn constraints(
 ) -> Result<InheritedConstraints> {
     let mut result = InheritedConstraints::default();
     let mut current = Some(request);
-    for _ in 0..=crate::receive::MAX_HOPS {
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
         let Some(id) = current else {
             return Ok(result);
         };
+        if !seen.insert(id) {
+            return Err(Outcome::PolicyDenied.into());
+        }
         let held = asked(ctx, space, id)?.ok_or(Outcome::DependencyMissing)?;
         let own: InheritedConstraints = ctx
             .tx
@@ -434,7 +441,6 @@ pub(crate) fn constraints(
         result = result.attenuate(own.as_set().iter().cloned());
         current = held.header.statement.parent_request;
     }
-    Err(Outcome::PolicyDenied.into())
 }
 /// Whether somebody who asked for the request in `message`, or for one it comes from, may have narrowed
 /// it without this device having read that. Who asked for one that is not known here, nobody can say.

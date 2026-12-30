@@ -355,6 +355,7 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
     let annotation = rtk_proto::Signed::sign(
         rtk_proto::DeliveryAnnotation {
             readmitted: None,
+            request_hop_limit: None,
             claim_exhausted: false,
             space,
             seq: rtk_types::Seq(1),
@@ -407,6 +408,7 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
         let annotation = rtk_proto::Signed::sign(
             rtk_proto::DeliveryAnnotation {
                 readmitted: None,
+                request_hop_limit: None,
                 claim_exhausted: false,
                 space,
                 seq,
@@ -2538,5 +2540,55 @@ async fn target_restrictions_use_the_signed_request_audience_at_the_tool_gate() 
         }
     }
     client.close().await;
+    source_client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_recipient_checks_the_sequenced_request_hop_limit() {
+    let pki = system_pki();
+    let broker = pki.sqlite_broker();
+    let author = Member::enroll(&pki, 893, PrincipalKind::Human).await;
+    let member = Member::enroll(&pki, 1893, PrincipalKind::Human).await;
+    common::introduce(&author, &member).await;
+    let source_client = BrokerClient::start(author.endpoint.clone(), broker.connector());
+    let client = BrokerClient::start(member.endpoint.clone(), broker.connector());
+    source_client.connected(WAIT).await.unwrap();
+    client.connected(WAIT).await.unwrap();
+    let space = common::direct_space(&pki, &author, &source_client, &member).await;
+    let root = submit(&author, &source_client, space, None).await;
+    let child = submit(&author, &source_client, space, Some(root)).await;
+    common::eventually(&member.endpoint, || async {
+        member
+            .endpoint
+            .request_snapshot(space, child)
+            .await
+            .unwrap()
+            .is_some()
+    })
+    .await;
+    client.close().await;
+    let cursor = member.endpoint.space_info(space).await.unwrap().cursor;
+    let grandchild = submit(&author, &source_client, space, Some(child)).await;
+    let mut rejected = false;
+    for mut delivery in broker.log(space).await {
+        if delivery.annotation.statement.seq <= cursor {
+            continue;
+        }
+        let target = delivery.header.statement.request_id == grandchild;
+        if target {
+            delivery.annotation.statement.request_hop_limit = Some(1);
+            delivery.annotation = broker.signs(delivery.annotation.statement);
+        }
+        let reports = member.endpoint.process_delivery(delivery).await.unwrap();
+        if target {
+            assert_eq!(
+                reports[0].denial.as_ref().unwrap().outcome,
+                Outcome::PolicyDenied
+            );
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected);
     source_client.close().await;
 }

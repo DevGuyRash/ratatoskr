@@ -39,6 +39,9 @@ pub struct DeliveryAnnotation {
     /// Readers need not have learned the same revocations as the sequencer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim_exhausted: bool,
+    /// Effective space and server ceiling at sequencing for a request (§6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_hop_limit: Option<u32>,
     /// The MLS epoch of the message, part of the franking context (§9.4).
     pub epoch: u64,
     /// The device whose leaf this commit replaced on its request (§4.6 step 4).
@@ -70,6 +73,7 @@ impl DeliveryAnnotation {
             && self.epoch == other.epoch
             && self.readmitted == other.readmitted
             && self.claim_exhausted == other.claim_exhausted
+            && self.request_hop_limit == other.request_hop_limit
     }
 }
 

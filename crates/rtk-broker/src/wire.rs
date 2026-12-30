@@ -2272,6 +2272,9 @@ pub struct MessageRecord {
     /// The coordinator's decision on this decline, retained for catch-up.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub claim_exhausted: bool,
+    /// Effective space and server ceiling at sequencing for a request (§6.4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_hop_limit: Option<u32>,
     /// The sender-signed header.
     pub header: SignedHeader,
     /// The MLS ciphertext, or the clear message, as it was sent.
@@ -2534,6 +2537,10 @@ impl Signer<'_> {
         };
         let annotation = DeliveryAnnotation {
             readmitted,
+            request_hop_limit: match record {
+                LogRecord::Message(message) => message.request_hop_limit,
+                _ => None,
+            },
             claim_exhausted: matches!(record,LogRecord::Message(message) if message.claim_exhausted),
             space,
             seq,
