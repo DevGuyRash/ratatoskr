@@ -66,11 +66,14 @@ use crate::wire::{
 mod retention;
 pub(crate) use retention::{retention_envelope, start as start_retention};
 
+type Reader = (crate::DeviceAddress, rtk_crypto::VerifyingKey);
+
 /// What a space actor is asked to do.
 pub(crate) enum Command {
     RetentionTick,
     Observe {
         at: Timestamp,
+        custody: Option<Reader>,
         reply: oneshot::Sender<BrokerResult<Observed>>,
     },
     SecretRevocation {
@@ -400,6 +403,7 @@ where
 
 /// What this broker can say of a space's log.
 pub(crate) struct Observed {
+    pub(crate) custody: Option<rtk_proto::custody::CustodyHead>,
     /// The last sequenced position, unknown when a restore closed the space.
     pub(crate) through: Option<Seq>,
     /// The time of the observation, never before an earlier one.
@@ -411,6 +415,7 @@ pub(crate) async fn observe<P, J>(
     shared: &Arc<Shared<P, J>>,
     space: SpaceId,
     at: Timestamp,
+    custody: Option<Reader>,
 ) -> BrokerResult<Observed>
 where
     P: PrimaryStore + JournalApplier + Clone + 'static,
@@ -418,7 +423,7 @@ where
 {
     let (reply, response) = oneshot::channel();
     handle(shared, space).submit(
-        Command::Observe { at, reply },
+        Command::Observe { at, custody, reply },
         DurationMs::from_millis(shared.limits.retry_after_ms),
     )?;
     response
@@ -1529,11 +1534,28 @@ where
         self.state.time(self.shared.now())
     }
 
-    async fn observe(&mut self, at: Timestamp) -> BrokerResult<Observed> {
+    async fn observe(&mut self, at: Timestamp, custody: Option<Reader>) -> BrokerResult<Observed> {
         let lease = self.fence().await?;
         self.settle_takeover().await?;
         let mut tx = self.begin(lease).await?;
         let mut state = self.sync(&mut tx).await?;
+        // Membership may have changed since the journal reader checked it.
+        // Never disclose a later roster to a former member or rotated key.
+        let provide = if let Some(((principal, device), key)) = custody {
+            if self
+                .roster
+                .members
+                .get(&device)
+                .is_none_or(|member| member.principal != principal || member.key() != key)
+            {
+                return Err(BrokerError::not_found());
+            }
+            tx.get(StateTable::Registers, crate::closure::key())
+                .await?
+                .is_none()
+        } else {
+            false
+        };
         let at = state.stamp(at);
         if state != self.state {
             tx.put(StateTable::Registers, space_state_key(), encode(&state)?)
@@ -1541,12 +1563,29 @@ where
             tx.commit().await?;
             self.state = state;
         }
+        let head = if provide && state.gap.is_none() {
+            self.policy
+                .custody
+                .clone()
+                .map(|anchor| rtk_proto::custody::CustodyHead {
+                    anchor,
+                    members: self
+                        .roster
+                        .members
+                        .iter()
+                        .map(|(id, entry)| (*id, (entry.principal, entry.key())))
+                        .collect(),
+                })
+        } else {
+            None
+        };
         Ok(Observed {
             through: state
                 .gap
                 .is_none()
                 .then(|| Seq(state.next_seq.0.saturating_sub(1))),
             at,
+            custody: head,
         })
     }
 
@@ -1756,8 +1795,8 @@ where
             return;
         }
         match command {
-            Command::Observe { at, reply } => {
-                let result = self.observe(at).await;
+            Command::Observe { at, custody, reply } => {
+                let result = self.observe(at, custody).await;
                 let _ = reply.send(self.fenced(result).await);
             }
             Command::RetentionTick => self.maintain_retention().await,
@@ -2512,6 +2551,7 @@ where
         }
         let policy = create.policy;
         policy.validate(self.space)?;
+        self.check_anchor(&policy, &caller, Seq(0))?;
         let creator_rights = policy.rights_of(caller.principal);
         if policy.generation != Generation(1)
             || !holds(&creator_rights, rights::ADMIN)
@@ -6001,6 +6041,19 @@ where
         Ok(result)
     }
 
+    /// Only a policy publisher can replace the private grant. A cursor
+    /// beyond the current log would let it skip a future stop.
+    fn check_anchor(&self, policy: &SpacePolicy, caller: &Caller, head: Seq) -> BrokerResult<()> {
+        if let Some(anchor) = &policy.custody {
+            let signed = anchor.verify(&caller.key)?;
+            if signed.issuer != caller.device || signed.space != self.space || signed.through > head
+            {
+                return Err(BrokerError::refused(Outcome::PolicyDenied));
+            }
+        }
+        Ok(())
+    }
+
     /// Commit a new policy generation journal-first (§19 category 6) and sequence its notice.
     async fn change_policy(
         &mut self,
@@ -6037,6 +6090,13 @@ where
             floor_update.as_ref().map(|(action, _)| action),
             now,
         )?;
+        if policy.custody != current.custody {
+            self.check_anchor(
+                &policy,
+                &caller,
+                Seq(self.state.next_seq.0.saturating_sub(1)),
+            )?;
+        }
         // Retention comes with every published policy; only an administrator's sets it.
         let retention =
             retention.filter(|_| holds(&current.rights_at(caller.principal, now), rights::ADMIN));
@@ -7550,7 +7610,23 @@ where
         } else {
             None
         };
+        let commit = if matches!(&event, EvidenceEvent::Attempt(_)) {
+            Some(
+                Signed::sign(
+                    rtk_proto::AttemptCommit {
+                        space: self.space,
+                        position,
+                        event: event.dedup_key()?,
+                    },
+                    shared.keys.signing(),
+                )?
+                .signature,
+            )
+        } else {
+            None
+        };
         Ok(AttemptAck {
+            commit,
             reconciliation,
             attempt_id,
             position,

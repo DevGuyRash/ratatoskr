@@ -1255,6 +1255,7 @@ pub fn fixture_snapshot(
     };
     let space = q.spaces[0];
     let snapshot = FeedSnapshot {
+        custody: None,
         nonce: q.nonce,
         device: q.device,
         spaces: q.spaces,

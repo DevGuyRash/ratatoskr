@@ -303,6 +303,9 @@ pub struct AttemptAck {
     pub position: u64,
     /// Whether the append had already landed (a retry with the same dedup key).
     pub deduplicated: bool,
+    /// For an attempt, the broker's signature on its AttemptCommit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<rtk_crypto::Signature>,
     /// For a reconciliation, the broker's signature on its ReconciliationCommit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reconciliation: Option<rtk_crypto::Signature>,
@@ -317,6 +320,8 @@ impl<'de> Deserialize<'de> for AttemptAck {
             position: u64,
             deduplicated: bool,
             #[serde(default)]
+            commit: crate::compat::Newer<Option<rtk_crypto::Signature>>,
+            #[serde(default)]
             reconciliation: crate::compat::Newer<Option<rtk_crypto::Signature>>,
         }
         let fields: Fields = crate::compat::fields(deserializer)?;
@@ -324,6 +329,7 @@ impl<'de> Deserialize<'de> for AttemptAck {
             attempt_id: fields.attempt_id,
             position: fields.position,
             deduplicated: fields.deduplicated,
+            commit: fields.commit.0,
             reconciliation: fields.reconciliation.0,
         })
     }

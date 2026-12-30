@@ -1470,6 +1470,7 @@ async fn invited_people_meet_and_a_service_revocation_removes_only_the_named_dev
                         rtk_proto::caps::SIGNATURE_BINDING.parse().unwrap(),
                         "endpoint.feeds".into(),
                         FeedQuery {
+                            control_after: None,
                             nonce: [42; 32],
                             device: runtime.device(),
                             spaces: Vec::new(),

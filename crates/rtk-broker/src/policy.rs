@@ -175,6 +175,9 @@ pub struct SpacePolicy {
     /// Effective restrictions, without the sealed role names (§11.3).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub wake_limits: BTreeMap<PrincipalId, BTreeMap<Timestamp, WakeLimits>>,
+    /// Opaque commitment to the private grants for custody (§7.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<Signed<rtk_proto::custody::GrantAnchor>>,
     /// First instant at which a published right no longer counts (§8.4, §12.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expires: BTreeMap<PrincipalId, BTreeMap<Right, Timestamp>>,
@@ -248,6 +251,7 @@ impl SpacePolicy {
             webhooks: true,
             only_thread: None,
             awaiting_card: false,
+            custody: None,
             expires: BTreeMap::new(),
             wake_limits: BTreeMap::new(),
         }

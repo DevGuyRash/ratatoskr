@@ -415,6 +415,7 @@ fn all_vectors() -> Vectors {
             Frame::wrap(
                 6,
                 &AttemptAck {
+                    commit: None,
                     reconciliation: None,
                     attempt_id: attempt(),
                     position: 7,

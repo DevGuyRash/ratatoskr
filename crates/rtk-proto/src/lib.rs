@@ -124,6 +124,7 @@ mod ceremony;
 mod clear;
 mod consent;
 mod custodian;
+pub mod custody;
 mod effect;
 pub mod endpoint_feeds;
 mod error;
@@ -186,10 +187,10 @@ pub use custodian::{
     secret_scope,
 };
 pub use effect::{
-    ApprovalConsumption, ArgsCommitment, AttemptEvent, AttemptRecord, DisclosedObject,
-    DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey, GapResolution,
-    OutcomeRecord, OutcomeStatus, RecipientClass, ReconciliationCeremony, ReconciliationCommit,
-    ReconciliationRecord, Resolution,
+    ApprovalConsumption, ArgsCommitment, AttemptCommit, AttemptEvent, AttemptRecord,
+    DisclosedObject, DisclosureIntent, DisclosurePath, DisclosureState, EvidenceEvent, ExtKey,
+    GapResolution, OutcomeRecord, OutcomeStatus, RecipientClass, ReconciliationCeremony,
+    ReconciliationCommit, ReconciliationRecord, Resolution,
 };
 pub use error::ProtoError;
 pub use frame::{

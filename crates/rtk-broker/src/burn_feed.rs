@@ -123,8 +123,8 @@ where
     shared.journals.settle(scope).await?;
     let journal = crate::endpoint_feeds::member_head(shared, query.space, caller).await?;
     visibility.established().await;
-    let crate::space::Observed { through, at } =
-        crate::space::observe(shared, query.space, shared.now()).await?;
+    let crate::space::Observed { through, at, .. } =
+        crate::space::observe(shared, query.space, shared.now(), None).await?;
     // No length is signed that some member knows to be too short (§19). Whoever is refused asks for
     // the deletions alone, and an answer without a length is given only where there is none.
     let closed = frame.op == CLOSED;

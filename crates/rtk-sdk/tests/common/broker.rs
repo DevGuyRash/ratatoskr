@@ -796,6 +796,7 @@ where
             kt_at: None,
         });
         self.signs(rtk_broker::endpoint_feeds::FeedSnapshot {
+            custody: None,
             nonce: query.nonce,
             device: query.device,
             spaces: query.spaces.clone(),
@@ -2795,6 +2796,7 @@ where
             Ok(AppendOutcome::Committed(head)) => Frame::wrap(
                 corr,
                 &AttemptAck {
+                    commit: None,
                     reconciliation,
                     attempt_id,
                     position: head.position,
@@ -2805,6 +2807,7 @@ where
             Ok(AppendOutcome::Deduplicated(entry)) => Frame::wrap(
                 corr,
                 &AttemptAck {
+                    commit: None,
                     reconciliation,
                     attempt_id,
                     position: entry.position(),

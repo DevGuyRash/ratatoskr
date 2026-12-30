@@ -411,6 +411,7 @@ fn feed_query(
         .filter(|cursor| queried(cursor, &spaces))
         .collect();
     Ok(rtk_broker::endpoint_feeds::FeedQuery {
+        control_after: None,
         nonce: ctx.random(),
         device: ctx.inner.device,
         spaces,

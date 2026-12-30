@@ -439,6 +439,8 @@ struct AttemptLog {
     approvals: BTreeSet<ApprovalDigest>,
     record_acked: bool,
     record_position: Option<Seq>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit: Option<rtk_crypto::Signature>,
     /// Every attempt ID used, in order.
     attempts: Vec<AttemptId>,
     /// The attempt whose one external call was started (the permit is taken once).
@@ -1046,6 +1048,7 @@ impl EffectRunner {
                         approvals: BTreeSet::new(),
                         record_acked: false,
                         record_position: None,
+                        commit: None,
                         attempts: Vec::new(),
                         call_started: None,
                         not_sent: None,
@@ -1661,6 +1664,7 @@ impl EffectRunner {
                         log.response = None;
                         log.disclosure = None;
                         log.approvals.clear();
+                        log.commit = None;
                         log.record_acked = false;
                         log.outcome = None;
                         log.outcome_acked = false;
@@ -3232,6 +3236,7 @@ fn journaled_elsewhere(
     record: Signed<AttemptRecord>,
 ) -> Result<()> {
     let attempt = record.statement.attempt_id;
+    log.commit = None;
     log.record_position = ctx.tx.get(
         "attempt-position",
         &crate::evidence::outcome_key(log.space, attempt),
@@ -3592,6 +3597,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         log.record = Some(signed);
         log.disclosure = disclosure;
         log.approvals = approvals;
+        log.commit = None;
         log.record_acked = false;
         log.call_started = None;
         log.goes_on();
@@ -3677,6 +3683,7 @@ impl<S: ExternalSystem> Run<'_, S> {
         let dedup = event.dedup_key()?;
         let (journaled, position) = self.runner.append(self.client, log.space, event).await?;
         log.record_position = position.map(|ack| Seq(ack.position));
+        log.commit = position.and_then(|ack| ack.commit);
         machine.journal_result(dedup, journaled)?;
         // The commit point: the approvals the append carried are consumed with it.
         let (space, request, approvals) = (log.space, log.request, log.approvals.clone());
