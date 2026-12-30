@@ -2108,6 +2108,13 @@ pub fn org_reissue(
     })
 }
 
+fn closes_introductions(rule: &ConsentRule) -> bool {
+    rule.action() == ConsentAction::Contact
+        && *rule.subject() == ConsentSubject::Anyone
+        && rule.scope() == ConsentScope::Global
+        && rule.decision() == ConsentDecision::Deny
+}
+
 #[cfg(test)]
 mod coverage_tests {
     use super::covers;
@@ -2129,11 +2136,4 @@ mod coverage_tests {
             old + new < count
         }));
     }
-}
-
-fn closes_introductions(rule: &ConsentRule) -> bool {
-    rule.action() == ConsentAction::Contact
-        && *rule.subject() == ConsentSubject::Anyone
-        && rule.scope() == ConsentScope::Global
-        && rule.decision() == ConsentDecision::Deny
 }
