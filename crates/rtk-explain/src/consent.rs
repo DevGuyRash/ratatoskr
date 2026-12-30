@@ -125,6 +125,7 @@ pub fn evaluate(
 /// Use `Denial::from_consent` to discard decision and manifest before reporting a denial.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ConsentView {
+    derivative_enforcement: &'static str,
     principal: PrincipalId,
     action: ConsentAction,
     outcome: Option<Outcome>,
@@ -182,6 +183,7 @@ impl ConsentView {
             _ => (None, None),
         };
         Self {
+            derivative_enforcement: rtk_policy::DERIVATIVE_ENFORCEMENT,
             principal,
             action,
             outcome,

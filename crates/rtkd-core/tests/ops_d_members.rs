@@ -1497,7 +1497,12 @@ async fn preflight_is_read_only_and_unknown_consent_and_read_rights_are_preserve
         })
         .await,
     );
-    assert!(consent.detail.is_some());
+    assert!(
+        consent.detail.as_ref().unwrap()["consent"]["derivative_enforcement"]
+            .as_str()
+            .unwrap()
+            .contains("advisory at X0")
+    );
     assert_eq!(
         consent.detail.as_ref().unwrap()["consent"]["principal"],
         serde_json::json!(team.alice.principal)

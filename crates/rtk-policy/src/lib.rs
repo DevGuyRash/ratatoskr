@@ -50,9 +50,9 @@ pub use consent::{
     validate_agent_bridge_opt_in, validate_narrowing, withdraws,
 };
 pub use enforcement::{
-    Assurance, EnforcementMapRow, EnforcementReport, EnforcementStatus, SEALED_MODERATION,
-    SENDER_PRIVACY_STATEMENT, enforcement_map, enforcement_status, permits_contained_secret,
-    permits_s2, template_floor_right,
+    Assurance, DERIVATIVE_ENFORCEMENT, EnforcementMapRow, EnforcementReport, EnforcementStatus,
+    SEALED_MODERATION, SENDER_PRIVACY_STATEMENT, enforcement_map, enforcement_status,
+    permits_contained_secret, permits_s2, template_floor_right,
 };
 pub use error::{LinkForbiddenReason, PolicyError};
 pub use links::{
