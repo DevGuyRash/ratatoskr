@@ -79,6 +79,7 @@ pub fn exchange(client: &LocalClient, request: Request) -> Exchanged<'_> {
         Request::ReputationInspect(args) => unary::<ops::ReputationInspect>(client, args),
         Request::ReputationRespond(args) => unary::<ops::ReputationRespond>(client, args),
         Request::HandleIssue(args) => unary::<ops::HandleIssue>(client, args),
+        Request::HandleApprove(args) => unary::<ops::HandleApprove>(client, args),
         Request::HandleRename(args) => unary::<ops::HandleRename>(client, args),
         Request::Up(args) => unary::<ops::Up>(client, args),
         Request::Install(args) => unary::<ops::Install>(client, args),
