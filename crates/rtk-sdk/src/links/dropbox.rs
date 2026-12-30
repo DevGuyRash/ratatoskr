@@ -118,8 +118,9 @@ impl Endpoint {
                 rtk_env::log::Step::Disclosure,
                 "prepared a receiving key for another member to declare a drop box",
                 space,
-                link,
-                creator
+                level,
+                creator,
+                expiry
             );
             Ok(Signed::sign(offer, ctx.inner.keys().signing())?)
         })
@@ -186,7 +187,9 @@ pub(crate) fn declared(ctx: &Ctx<'_>, d: &Declaration) -> Result<()> {
             Info,
             rtk_env::log::Step::Disclosure,
             "accepted a drop box matching the local offer and its named creator",
-            link = d.link,
+            level = d.level,
+            creator = d.creator,
+            expiry = d.expiry,
             space = d.space
         );
     }
