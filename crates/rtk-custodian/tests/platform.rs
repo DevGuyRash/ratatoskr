@@ -251,6 +251,7 @@ async fn native_files_use_provider_grammars_over_tls_and_never_return_credential
                         let current = if resolved.swap(true, std::sync::atomic::Ordering::Relaxed) {"later"} else {"channel"};
                         Reply::Json(200,json!({"@reader:example.org":[current]}))
                     }
+                    "/_matrix/client/v3/rooms/channel/state/m.room.encryption/"=>Reply::Json(404,json!({"errcode":"M_NOT_FOUND"})),
                     "/_matrix/client/v3/rooms/channel/state" => Reply::Json(200,json!([
                         {"type":"m.room.create","sender":"sender"},
                         {"type":"m.room.join_rules","content":{"join_rule":"invite"}},

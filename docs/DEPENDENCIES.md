@@ -638,6 +638,33 @@ At the upgrade in docs/FOLLOWUPS.md, which removes both versions and with them t
 
 ## Storage
 
+### `matrix-sdk-crypto`
+
+- **Version and license** 0.19.1, Apache-2.0. Matrix Rust SDK implements §25 E3 with vodozemac 0.11.2 (Apache-2.0). No optional features in production. The SDK enables vodozemac defaults, libolm compatibility, precomputed tables, experimental session configuration and legacy PK encryption. No key backup or forwarding service is configured.
+- **Why** The SDK crypto machine handles Olm, Megolm, signatures, device queries, and encrypted attachments. The full client would bring a separate network path. The SDK SQLite backend in 0.21.0 requires rusqlite 0.43 which cannot link beside 0.44. The custodian instead provides CryptoStore on its existing SQLite connection. The 0.19.1 release avoids unrelated updates to Tokio and the rest of the locked graph.
+- **Review record (§22.4)** See [the compiled record](../crates/rtk-custodian/src/adapter/platform/matrix-review.json). Independent reviewer and date remain empty. Open items include the review of custody, device verification, key lifetime, logging, cross-platform behavior and interoperability. Track RustSec and Matrix security releases under the emergency update window. Require a renewed record and rerun store, interoperability and teardown checks for changes. The local RustSec entries for Matrix crypto, vodozemac, Ruma identifier validation, rmp-serde and imbl-sized-chunks list these selected releases as patched. No claim of an independent audit.
+- **Transitive licensing** as_variant 1.3.0 (enum matching), eyeball 0.8.8, eyeball-im 0.9.1 and readlock 0.1.11 (observable state), imbl 7.1.0 and imbl-sized-chunks 0.2.0 (persistent collections) are unmodified MPL-2.0 dependencies. Include each notice and source location in the distribution. No SDK SQLite, xxhash-rust or Boost license exception remains. Exact duplicate versions and their callers are in deny.toml.
+
+### `matrix-sdk-common`
+
+Apache-2.0, 0.19.1, no default features. SDK response types and store lease generation are required by the SDK interface. Same Matrix maintainers and release schedule as the machine. Both handle remote data inside the custodian.
+
+### `ruma`
+
+MIT, 0.17.2, client-api-c plus SDK compatibility features. Ruma provides Matrix protocol types for key requests, raw events and identifiers, avoiding independent wire parsers. Keep the SDK-compatible version and patched ruma-identifiers-validation 0.14.1 or newer. Ruma maintainers own the parser surface.
+
+### `async-trait`
+
+MIT or Apache-2.0, 0.1.92, defaults off. The SDK CryptoStore interface requires this macro's boxed future signatures. It expands at build time and receives no runtime secrets.
+
+### `matrix-sdk-test`
+
+Apache-2.0, 0.19.1, defaults off, development only. SDK-maintained fixtures for the published CryptoStore suites, together with the crypto crate's testing feature. They do not qualify a deployment.
+
+### `assert_matches`
+
+MIT or Apache-2.0, 1.5.0, defaults off, development only. Assertion macros used by the SDK store suite. No production input or runtime access.
+
 ### `rusqlite`
 
 - **Version · license:** 0.44.0 · `MIT` (SQLite itself is public domain)

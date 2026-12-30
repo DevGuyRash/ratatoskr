@@ -1095,6 +1095,8 @@ impl Custodian {
     ) -> Result<Value> {
         match plan.platform.as_str() {
             "matrix" => {
+                self.matrix_require_plaintext(plan, dest, value, received, target)
+                    .await?;
                 let (status, body) = self
                     .matrix_upload(plan, dest, value, received, file)
                     .await?;

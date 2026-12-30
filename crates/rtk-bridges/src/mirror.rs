@@ -195,7 +195,7 @@ impl<T: PlatformTransport> Bridge<T> {
     /// certificate the attachment's sealed announcement carried.
     async fn relay_key(&self, registration: &Registration) -> Result<Option<RelayKey>> {
         let config = registration.config();
-        if !matches!(config.mode, Mode::RelaySealed) {
+        if config.matrix_relay() || !matches!(config.mode, Mode::RelaySealed) {
             return Ok(None);
         }
         #[cfg(not(feature = "openpgp"))]
@@ -534,7 +534,7 @@ impl<T: PlatformTransport> Bridge<T> {
             },
             network: Ok(()),
             relay_header_protection: matches!(config.mode, Mode::RelaySealed)
-                && cfg!(feature = "openpgp"),
+                && crate::registration::relay_sealed_built(config.platform),
         };
         // An opt-in counts for an hour and is renewed in the log. One that ran out while the bridge
         // was away may be renewed in what it has not read yet, and a placeholder would be for good.

@@ -27,6 +27,11 @@ pub(super) struct Matrix {
     transactions: BTreeMap<String, String>,
     /// Bumped to make every position given out before unknown.
     epoch: u64,
+    peer: Option<Value>,
+    bridge_keys: Value,
+    to_peer: Vec<Value>,
+    shared_with: Vec<String>,
+    to_bridge: Vec<Value>,
     gaps_read: usize,
     next: u64,
 }
@@ -82,6 +87,47 @@ impl Matrix {
 }
 
 impl ProviderFake {
+    /// Public keys and ciphertext only. The independent client's machine lives in the test.
+    pub fn matrix_peer(&self, keys: Value) {
+        lock(&self.state).matrix.peer = Some(keys);
+    }
+    pub fn matrix_bridge_keys(&self) -> Value {
+        lock(&self.state).matrix.bridge_keys.clone()
+    }
+    pub fn matrix_shares(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.state).matrix.shared_with)
+    }
+    pub fn matrix_inbox(&self) -> Vec<Value> {
+        std::mem::take(&mut lock(&self.state).matrix.to_peer)
+    }
+    pub fn matrix_to_bridge(&self, event: Value) {
+        lock(&self.state).matrix.to_bridge.push(event);
+    }
+    pub fn matrix_ciphertexts(&self) -> Vec<Value> {
+        lock(&self.state)
+            .matrix
+            .stream
+            .iter()
+            .filter(|(_, v)| v["type"] == "m.room.encrypted" && v["sender"] == known::MATRIX_BOT)
+            .map(|(r, v)| {
+                let mut v = v.clone();
+                v["room_id"] = json!(r);
+                v
+            })
+            .collect()
+    }
+    pub fn matrix_cipherfile(&self, uri: &str) -> Vec<u8> {
+        lock(&self.state).media[uri.rsplit('/').next().unwrap()].clone()
+    }
+    pub fn matrix_upload_cipherfile(&self, bytes: Vec<u8>) -> String {
+        let id = random_hex();
+        lock(&self.state).media.insert(id.clone(), bytes);
+        format!("mxc://{}/{id}", known::HOMESERVER)
+    }
+    pub fn matrix_peer_keys(&self) -> Option<Value> {
+        lock(&self.state).matrix.peer.clone()
+    }
+
     /// The bridge's account is in `room`, as an operator who joined it there leaves it.
     pub fn matrix_joined(&self, room: &str) {
         lock(&self.state).matrix.join(room);
@@ -247,6 +293,81 @@ impl Inner {
         let Some((_, rest)) = segments.split_first() else {
             return Some(error(404, "M_UNRECOGNIZED"));
         };
+        if let Some(peer) = self.matrix.peer.as_ref() {
+            let mut joined = json!({(known::MATRIX_BOT):{}});
+            let mut devices =
+                json!({(known::MATRIX_BOT):{"RELAY":self.matrix.bridge_keys["device_keys"]}});
+            let mut one_time = json!({});
+            for keys in peer.as_array().unwrap() {
+                let user = keys["device_keys"]["user_id"].as_str().unwrap();
+                let device = keys["device_keys"]["device_id"].as_str().unwrap();
+                joined[user] = json!({});
+                devices[user] = json!({(device):keys["device_keys"]});
+                if !json["one_time_keys"][user][device].is_null() {
+                    let (key, public) = keys["one_time_keys"]
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .next()
+                        .unwrap();
+                    one_time[user] = json!({(device):{(key):public}});
+                }
+            }
+            match rest {
+                ["client", "v3", "account", "whoami"] => {
+                    return Some(json_reply(
+                        200,
+                        json!({"user_id":known::MATRIX_BOT,"device_id":"RELAY"}),
+                    ));
+                }
+                ["client", "v3", "rooms", _, "state", "m.room.encryption", ..] => {
+                    return Some(json_reply(200, json!({"algorithm":"m.megolm.v1.aes-sha2"})));
+                }
+                ["client", "v3", "rooms", _, "joined_members"] => {
+                    return Some(json_reply(200, json!({"joined":joined})));
+                }
+                ["client", "v3", "keys", "upload"] => {
+                    if json.get("device_keys").is_some() {
+                        self.matrix.bridge_keys = json;
+                    }
+                    return Some(json_reply(
+                        200,
+                        json!({"one_time_key_counts":{"signed_curve25519":50}}),
+                    ));
+                }
+                ["client", "v3", "keys", "query"] => {
+                    return Some(json_reply(200, json!({"device_keys":devices})));
+                }
+                ["client", "v3", "keys", "claim"] => {
+                    return Some(json_reply(200, json!({"one_time_keys":one_time})));
+                }
+                ["client", "v3", "sendToDevice", kind, _] => {
+                    self.matrix
+                        .shared_with
+                        .extend(json["messages"].as_object().unwrap().keys().cloned());
+                    if let Some(message) = json["messages"]["@peer:matrix.example"].get("PEER") {
+                        self.matrix.to_peer.push(
+                            json!({"type":kind,"sender":known::MATRIX_BOT,"content":message}),
+                        );
+                    }
+                    return Some(json_reply(200, json!({})));
+                }
+                ["client", "v3", "rooms", room, "event", event] => {
+                    let Some((_, v)) = self
+                        .matrix
+                        .stream
+                        .iter()
+                        .find(|(r, v)| r == room && v["event_id"] == *event)
+                    else {
+                        return Some(error(404, "M_NOT_FOUND"));
+                    };
+                    let mut v = v.clone();
+                    v["room_id"] = json!(room);
+                    return Some(json_reply(200, v));
+                }
+                _ => {}
+            }
+        }
         if method == Method::GET {
             return Some(self.matrix_read(rest, &query));
         }
@@ -322,7 +443,32 @@ impl Inner {
             return error(403, "M_FORBIDDEN");
         }
         match (*action, rest) {
+            ("send", ["m.room.encrypted", transaction]) => {
+                if let Some(id) = self.matrix.transactions.get(*transaction) {
+                    return json_reply(200, json!({"event_id":id}));
+                }
+                assert_eq!(json["algorithm"], "m.megolm.v1.aes-sha2");
+                assert!(json.get("body").is_none() && json.get("file").is_none());
+                let id = self
+                    .matrix
+                    .say(room, known::MATRIX_BOT, "m.room.encrypted", json.clone());
+                self.matrix
+                    .transactions
+                    .insert((*transaction).into(), id.clone());
+                self.posts.push(Posted {
+                    id: id.clone(),
+                    to: (*room).into(),
+                    text: String::new(),
+                    files: 0,
+                    deleted: false,
+                });
+                json_reply(200, json!({"event_id":id}))
+            }
             ("send", ["m.room.message", transaction]) => {
+                assert!(
+                    self.matrix.peer.is_none(),
+                    "plaintext sent to encrypted room"
+                );
                 if let Some(event) = self.matrix.transactions.get(*transaction) {
                     return json_reply(200, json!({"event_id": event}));
                 }
@@ -389,6 +535,9 @@ impl Inner {
             ["client", "v3", "rooms", room, ..] if !self.matrix.joined.contains_key(*room) => {
                 error(403, "M_FORBIDDEN")
             }
+            ["client", "v3", "rooms", _, "state", "m.room.encryption", ..] => {
+                error(404, "M_NOT_FOUND")
+            }
             ["client", "v3", "rooms", room, "state"] => {
                 if self.matrix.unavailable_state.iter().any(|id| id == room) {
                     return error(503, "M_UNKNOWN");
@@ -439,7 +588,7 @@ impl Matrix {
             .is_none_or(|types| types.contains(&event["type"]))
     }
 
-    fn sync(&self, query: &BTreeMap<String, String>) -> Response {
+    fn sync(&mut self, query: &BTreeMap<String, String>) -> Response {
         let since = match query.get("since") {
             None => None,
             Some(token) => match self.position(token) {
@@ -509,6 +658,8 @@ impl Matrix {
             200,
             json!({
                 "next_batch": self.token(self.stream.len()),
+                "to_device":{"events":std::mem::take(&mut self.to_bridge)},
+                "device_one_time_keys_count":{"signed_curve25519":50},
                 "rooms": {"join": rooms, "invite": invited},
             }),
         )

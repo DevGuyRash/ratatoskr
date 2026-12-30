@@ -824,8 +824,8 @@ impl<T> Bridge<T> {
 fn declaration_mode_relay(declaration: &Declaration) -> bool {
     matches!(
         &declaration.destination.kind,
-        rtk_labels::inventory::DestinationKind::Bridge { mode, .. }
-            if *mode == rtk_proto::BridgeMode::RelaySealed
+        rtk_labels::inventory::DestinationKind::Bridge { mode, platform }
+            if platform=="email" && *mode == rtk_proto::BridgeMode::RelaySealed
     )
 }
 

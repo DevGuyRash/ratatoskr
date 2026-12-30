@@ -123,11 +123,28 @@ impl<T: PlatformTransport, S: InboundSource, F: AttachmentSource> Service<T, S, 
                         starts: Ok(StartReport::default()),
                     });
                 }
+                if registration.config().matrix_relay()
+                    && matches!(registration.ended(self.bridge.clock.now()).await, Ok(true))
+                    && !registration
+                        .get::<bool>("matrix-ended")
+                        .await
+                        .unwrap_or(None)
+                        .unwrap_or(false)
+                {
+                    match self.source.retire(&registration).await {
+                        Ok(()) => {
+                            let _ = registration.put("matrix-ended", true).await;
+                        }
+                        Err(error) => {
+                            tracing::warn!(outcome=%error.0,"Matrix device retirement deferred")
+                        }
+                    }
+                }
                 continue;
             }
             // Listen before speaking: a platform read from a position tells of nothing said before the
             // bridge took one, and somebody may answer its first post at once.
-            let inbound = if reader == Some(id) {
+            let inbound = if reader == Some(id) || registration.config().matrix_relay() {
                 self.bridge
                     .inbound_pass(
                         &registration,

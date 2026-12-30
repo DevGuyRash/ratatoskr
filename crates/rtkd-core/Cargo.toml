@@ -135,6 +135,8 @@ seccompiler.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+matrix-sdk-crypto.workspace = true
+ruma.workspace = true
 rtk-custodian = { workspace = true, features = ["adapter-ci", "cell-test-backend", "remote-custodian"] }
 rtk-net.workspace = true
 proptest.workspace = true

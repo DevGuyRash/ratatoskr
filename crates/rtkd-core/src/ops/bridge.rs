@@ -518,7 +518,11 @@ pub(crate) mod enabled {
                 operation,
                 Outcome::CapabilityAbsent,
                 None,
-                Some("this platform has no relay-sealed bridge in this build (PRD §22.3, §25 E3)"),
+                Some(if platform == rtk_bridges::Platform::Matrix {
+                    rtk_custodian::adapter::platform::MATRIX_REVIEW_REQUIRED
+                } else {
+                    "this platform has no relay-sealed bridge in this build (PRD §22.3, §25 E3)"
+                }),
             );
         }
         let me = runtime.principal();

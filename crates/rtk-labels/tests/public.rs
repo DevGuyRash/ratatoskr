@@ -4279,3 +4279,24 @@ fn current_presentation_keeps_the_same_epoch_barrier_as_sequenced_history() {
         rtk_types::ConfidentialityLabel::Sealed
     );
 }
+
+#[test]
+fn matrix_relay_distinguishes_the_operator_and_recipients_from_the_homeserver() {
+    let label = rtk_labels::bridge_assurance(rtk_proto::BridgeMode::RelaySealed, true, "matrix");
+    assert_eq!(
+        label.plaintext_recipients,
+        ["bridge operator", "Matrix recipients"]
+    );
+    assert!(
+        label
+            .statement
+            .contains("Matrix homeservers see ciphertext")
+    );
+    assert!(label.statement.contains("room membership"));
+    assert!(label.statement.contains("Deletion is not guaranteed"));
+    assert!(
+        label
+            .statement
+            .contains("do not establish a Ratatoskr identity")
+    );
+}

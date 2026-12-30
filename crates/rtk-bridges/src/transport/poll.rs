@@ -29,6 +29,8 @@ pub struct Known {
     rooms: Vec<Room>,
     // Earliest position at which invite discovery exceeded the sync bound.
     missed: Option<String>,
+    relay_from: Option<String>,
+    late: Vec<String>,
     // First unadmitted room and the fixed upper token of a multi-pass sync.
     scan: Option<(String, String)>,
 }
@@ -88,6 +90,79 @@ impl Known {
 }
 
 impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
+    /// The SDK processes to-device messages inside custody. Only ciphertext event
+    /// IDs need retrying after the room has moved past a missing key.
+    pub(super) async fn relay_poll(
+        &self,
+        handle: SecretHandleId,
+        config: &crate::registration::Config,
+        source: &str,
+        since: Option<String>,
+        known: &mut Known,
+        now: Timestamp,
+    ) -> Result<PollBatch> {
+        let request = Request::MatrixRelay {
+            registration: config.id,
+            room: config.target.clone(),
+            action: Relay::Read {
+                since,
+                from: known.relay_from.clone(),
+                late: known.late.clone(),
+            },
+        };
+        let (status, bytes) = self.use_bound(handle, request, None).await?;
+        if status != 200 {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        let reply: Value = serde_json::from_slice(&bytes).map_err(crate::error::malformed)?;
+        known.late =
+            serde_json::from_value(reply["late"].clone()).map_err(crate::error::malformed)?;
+        known.relay_from = reply["from"].as_str().map(str::to_owned);
+        let mut batch = PollBatch {
+            events: vec![],
+            next_cursor: Some(
+                reply["next"]
+                    .as_str()
+                    .ok_or(crate::Error(Outcome::Malformed))?
+                    .into(),
+            ),
+            skipped: vec![],
+        };
+        if reply["undecryptable"].as_u64().unwrap_or(0) > 0 {
+            tracing::warn!("Matrix message could not be decrypted");
+            batch.skipped.push(Outcome::DecryptFailed);
+        }
+        for event in reply["chunk"]
+            .as_array()
+            .ok_or(crate::Error(Outcome::Malformed))?
+        {
+            let result = (|| {
+                let mut value = self
+                    .matrix_event(&config.namespace, &config.target, None, event)?
+                    .ok_or(crate::Error(Outcome::PolicyDenied))?;
+                if event["content"]["encrypted_file"] == true {
+                    let id = event["event_id"]
+                        .as_str()
+                        .ok_or(crate::Error(Outcome::Malformed))?;
+                    let token = serde_json::to_string(&(config.id, &config.target, id))
+                        .map_err(crate::error::malformed)?;
+                    let path: String =
+                        url::form_urlencoded::byte_serialize(token.as_bytes()).collect();
+                    value["attachments"] = json!([{
+                        "url":format!("{SEALED_FILE}{path}"),
+                        "name":event["content"]["filename"],"content_type":event["content"]["info"]["mimetype"]
+                    }]);
+                }
+                connection_event(Platform::Matrix, source, value, None, now)
+            })();
+            match result {
+                Ok(event) => batch.events.push(event),
+                Err(error) => batch.skipped.push(error.0),
+            }
+        }
+        Ok(batch)
+    }
+
     /// Read on from `cursor`. What this read learns that later ones need is added to `known`.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll(
@@ -287,7 +362,7 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianPlatform<A, G> {
     ) -> Result<Option<Value>> {
         let text = |pointer: &str| event.pointer(pointer).and_then(Value::as_str);
         match text("/type") {
-            // An encrypted room is one this bridge cannot read; the encrypted bridge is not built.
+            // Only the independently reviewed relay may interpret encrypted events.
             Some("m.room.encrypted") => return Err(Outcome::CapabilityAbsent.into()),
             Some("m.room.message") => {}
             _ => return Ok(None),

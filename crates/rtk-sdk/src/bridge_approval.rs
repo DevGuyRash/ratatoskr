@@ -96,6 +96,10 @@ impl BridgeAttachment {
     fn render(&self, space: SpaceId) -> Result<String> {
         let (platform, _) = platform(&self.platform)?;
         let (mode, statement) = match self.mode {
+            BridgeMode::RelaySealed if self.platform == "matrix" => (
+                "relay-sealed",
+                rtk_labels::guarantees::MATRIX_RELAY_LABEL.to_owned(),
+            ),
             BridgeMode::RelaySealed => (
                 "relay-sealed",
                 format!("{RELAY_LABEL} Visible to mail providers: {UNPROTECTED_FIELDS}."),

@@ -527,6 +527,32 @@ impl Delivery {
             return Err(Outcome::TargetMismatch.into());
         }
         let target = registration.config.target.clone();
+        if registration.config.matrix_relay() {
+            if !crate::registration::relay_sealed_built(Platform::Matrix) {
+                return Err(Outcome::CapabilityAbsent.into());
+            }
+            match &self.body {
+                Body::Post { text, files, .. } => {
+                    return native_request(Request::MatrixRelay {
+                        registration: registration.config.id,
+                        room: target,
+                        action: rtk_custodian::adapter::platform::Relay::Post {
+                            text: text.clone(),
+                            files: files
+                                .iter()
+                                .map(|f| NativeFile {
+                                    name: f.name.clone(),
+                                    media_type: f.media_type.clone(),
+                                    bytes: f.bytes.clone(),
+                                })
+                                .collect(),
+                        },
+                    });
+                }
+                Body::Delete { .. } => {}
+                _ => return Err(Outcome::PolicyDenied.into()),
+            }
+        }
         let native = match &self.body {
             Body::Mms { text, urls } => Request::PostMedia {
                 target,

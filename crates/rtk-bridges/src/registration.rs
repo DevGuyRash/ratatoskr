@@ -113,6 +113,9 @@ pub fn attachment_of(
     rtk_sdk::attachment_of(declaration, bridge, reach_bound).map_err(mapped)
 }
 impl Config {
+    pub fn matrix_relay(&self) -> bool {
+        self.platform == Platform::Matrix && matches!(self.mode, Mode::RelaySealed)
+    }
     pub fn approval_text(&self) -> String {
         match self.mode {
             Mode::Notify { .. } => format!(
@@ -120,6 +123,9 @@ impl Config {
                 self.platform.display_name()
             ),
             Mode::Mirror => format!("{}: {MIRROR_APPROVAL}", self.platform.display_name()),
+            Mode::RelaySealed if self.matrix_relay() => {
+                rtk_labels::guarantees::MATRIX_RELAY_LABEL.into()
+            }
             Mode::RelaySealed => format!(
                 "{} Visible to mail providers: {}.",
                 RELAY_LABEL, UNPROTECTED_FIELDS
@@ -127,12 +133,13 @@ impl Config {
         }
     }
 }
-/// Whether relay-sealed mode can run for `platform` in this build: OpenPGP mail to the key the
-/// recipient's live mail-encryption binding names (PRD §17.6, §4.11), which needs the email
-/// bridge and the OpenPGP feature. Elsewhere its exact refusal is `capability-absent` (§22.8), at
-/// the ceremony and again at the attachment, so no destination grows for a bridge that cannot
-/// send. S/MIME is not built.
+/// OpenPGP mail needs the email bridge. Matrix requires a separate independent
+/// composition review. Refuse at the ceremony and again at adoption (§22.3).
 pub fn relay_sealed_built(platform: Platform) -> bool {
+    #[cfg(feature = "matrix")]
+    if platform == Platform::Matrix {
+        return rtk_custodian::adapter::platform::matrix_reviewed();
+    }
     cfg!(feature = "openpgp") && platform == Platform::Email
 }
 /// Domain decisions from the SDK/policy projection, freshly evaluated at attachment time.
@@ -462,6 +469,15 @@ impl Registration {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+    /// Storage errors never authorize destruction of a device.
+    pub(crate) async fn ended(&self, now: Timestamp) -> Result<bool> {
+        let stored: Stored = self
+            .store
+            .get(self.key()?)
+            .await?
+            .ok_or(Error(Outcome::NotFound))?;
+        Ok(stored.removed || now >= stored.config.expires)
     }
     /// Whether the registration may act now: not removed, not revoked, not expired.
     pub async fn is_live(&self, now: Timestamp) -> bool {

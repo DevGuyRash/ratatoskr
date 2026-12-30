@@ -29,6 +29,10 @@ pub enum Inbound {
 pub trait InboundSource: Send + Sync {
     /// Progress marker for one event: opaque to the pass, understood by `commit`.
     type Ack: Send;
+    /// Forget a device dedicated to an ended attachment.
+    fn retire(&self, _registration: &Registration) -> impl Future<Output = Result<()>> + Send {
+        async { Err(Outcome::CapabilityAbsent.into()) }
+    }
     /// The next events after the committed position. A refused event is still returned (as an
     /// error) with its marker, so the position can move past it.
     fn next(
@@ -60,6 +64,9 @@ pub struct InboundReport {
 #[cfg(all(any(unix, windows), feature = "custodian-http"))]
 pub(crate) fn source_of(registration: &Registration) -> String {
     let config = registration.config();
+    if config.matrix_relay() {
+        return format!("matrix/{}", config.id);
+    }
     format!("{}/{}", config.platform.name(), config.namespace)
 }
 

@@ -7,7 +7,8 @@ use rtk_sdk::{CallResult, EffectPermit, ExternalResponse};
 use rtk_types::{Outcome, SecretHandleId};
 use std::{future::Future, path::PathBuf, sync::Arc};
 
-use rtk_custodian::adapter::platform::{Output, Profile, Request};
+use rtk_custodian::adapter::platform::{Output, Profile, Relay, Request};
+const SEALED_FILE: &str = "https://matrix.invalid/encrypted/";
 /// Builds the authenticated passport using current gate/cell/policy facts. The request
 /// grammar, public routing and journal permit are independently checked before IPC.
 pub trait BoundUseAuthorizer: Send + Sync {
@@ -358,7 +359,21 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::ingest::AttachmentSource
         &self,
         file: &crate::ingest::IncomingFile,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-        let request = if self.transport.profile.platform == "telegram" {
+        let request = if self.transport.profile.platform == "matrix"
+            && let Some(path) = file.url.strip_prefix(SEALED_FILE)
+        {
+            let encoded = format!("token={path}");
+            let (_, token) = url::form_urlencoded::parse(encoded.as_bytes())
+                .next()
+                .ok_or(crate::Error(Outcome::Malformed))?;
+            let (registration, room, event) =
+                serde_json::from_str(&token).map_err(crate::error::malformed)?;
+            Request::MatrixRelay {
+                registration,
+                room,
+                action: Relay::File { event },
+            }
+        } else if self.transport.profile.platform == "telegram" {
             let id = file
                 .url
                 .strip_prefix("https://telegram.invalid/file/")
@@ -606,6 +621,28 @@ impl<A: BoundUseAuthorizer, G: Gate> CustodianInbound<A, G> {
 }
 impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for CustodianInbound<A, G> {
     type Ack = Progress;
+    async fn retire(&self, registration: &crate::registration::Registration) -> Result<()> {
+        let config = registration.config();
+        let request = Request::MatrixRelay {
+            registration: config.id,
+            room: config.target.clone(),
+            action: Relay::End,
+        };
+        let (status, _) = self
+            .transport
+            .use_bound(
+                config
+                    .credential
+                    .ok_or(crate::Error(Outcome::CapabilityAbsent))?,
+                request,
+                None,
+            )
+            .await?;
+        if status != 200 {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        Ok(())
+    }
     async fn next(
         &self,
         registration: &crate::registration::Registration,
@@ -677,18 +714,33 @@ impl<A: BoundUseAuthorizer, G: Gate> crate::inbound::InboundSource for Custodian
                         Err(error) => return Err(error),
                     }
                 }
-                let batch = self
-                    .transport
-                    .poll(
-                        self.credential,
-                        &source,
-                        &config.namespace,
-                        &targets,
-                        position.poll.clone(),
-                        &mut known,
-                        now,
-                    )
-                    .await?;
+                let batch = if config.matrix_relay() {
+                    if config.credential != Some(self.credential) {
+                        return Err(Outcome::TargetMismatch.into());
+                    }
+                    self.transport
+                        .relay_poll(
+                            self.credential,
+                            config,
+                            &source,
+                            position.poll.clone(),
+                            &mut known,
+                            now,
+                        )
+                        .await?
+                } else {
+                    self.transport
+                        .poll(
+                            self.credential,
+                            &source,
+                            &config.namespace,
+                            &targets,
+                            position.poll.clone(),
+                            &mut known,
+                            now,
+                        )
+                        .await?
+                };
                 let mut items: Vec<_> = batch
                     .events
                     .into_iter()

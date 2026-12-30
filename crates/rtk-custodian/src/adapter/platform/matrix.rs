@@ -56,7 +56,7 @@ fn invitations<'a>(sync: &'a Value, account: &'a str) -> impl Iterator<Item = &'
 
 impl Custodian {
     #[allow(clippy::too_many_arguments)]
-    async fn matrix(
+    pub(super) async fn matrix(
         &self,
         plan: &PlatformPlan,
         dest: &Destination,
@@ -358,6 +358,41 @@ impl Custodian {
         .await
     }
 
+    pub(super) async fn matrix_require_plaintext(
+        &self,
+        plan: &PlatformPlan,
+        dest: &Destination,
+        value: &SecretValue,
+        received: &crate::usepath::Received,
+        room: &str,
+    ) -> Result<()> {
+        // A room may have switched on encryption after the attachment was
+        // approved. Never upload a file or send plaintext to it.
+        let state = format!(
+            "/_matrix/client/v3/rooms/{}/state/m.room.encryption/",
+            segment(room)
+        );
+        let (status, body) = self
+            .matrix(plan, dest, value, received, "GET", &state, None)
+            .await?;
+        if status == 200 {
+            return Err(Error::new(
+                Outcome::CapabilityAbsent,
+                if matrix_reviewed() {
+                    "Encrypted room requires a dedicated relay attachment"
+                } else {
+                    MATRIX_REVIEW_REQUIRED
+                },
+            ));
+        }
+        if status != 404
+            || !serde_json::from_slice::<Value>(&body).is_ok_and(|v| v["errcode"] == "M_NOT_FOUND")
+        {
+            return Err(Outcome::TargetUnavailable.into());
+        }
+        Ok(())
+    }
+
     /// The files are uploaded, which shows nobody anything, then the text is said, then each file
     /// under it. Every event has a transaction ID of the effect's own: one the homeserver took and
     /// whose answer was lost is the same event when it is sent again.
@@ -372,6 +407,8 @@ impl Custodian {
         text: &str,
         files: &[File],
     ) -> Result<(u16, Zeroizing<Vec<u8>>)> {
+        self.matrix_require_plaintext(plan, dest, value, received, room)
+            .await?;
         let effect = effect_id(plan)?;
         // `m.mentions` names nobody, so no client takes a name in the text for a mention.
         let mut events = Vec::with_capacity(files.len() + 1);

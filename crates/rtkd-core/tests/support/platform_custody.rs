@@ -54,6 +54,17 @@ pub struct Custody {
     _dir: tempfile::TempDir,
 }
 impl Custody {
+    #[allow(dead_code)]
+    pub fn matrix_records(&self) -> usize {
+        rusqlite::Connection::open_with_flags(
+            self._dir.path().join("custodian.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap()
+        .query_row("SELECT count(*) FROM matrix_device", [], |row| row.get(0))
+        .unwrap()
+    }
+
     /// A custodian that may reach exactly `origins`, all on this host, under `ca`.
     pub async fn start(ca: &rtk_testkit::TestCa, origins: &[String]) -> Self {
         Self::claiming(CustodianClass::Sc2, ca, origins).await

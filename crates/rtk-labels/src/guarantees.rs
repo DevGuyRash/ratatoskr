@@ -120,13 +120,18 @@ pub struct BridgeAssurance {
     pub plaintext_recipients: Vec<String>,
     pub properties: Vec<AssuranceProperty>,
 }
+/// PRD §25 E3. The approval and inventory use the same disclosure.
+pub const MATRIX_RELAY_LABEL: &str = "The bridge operator and Matrix recipients can read the messages and files. Matrix homeservers see ciphertext, room membership, sender and device identifiers, timing, sizes, event relationships and redactions. Deletion is not guaranteed. Matrix devices do not establish a Ratatoskr identity.";
+
 pub fn bridge_assurance(
     mode: BridgeMode,
     host_operated: bool,
     platform: impl Into<String>,
 ) -> BridgeAssurance {
     let platform = platform.into();
+    let matrix = mode == BridgeMode::RelaySealed && platform.eq_ignore_ascii_case("matrix");
     let statement = match mode {
+        BridgeMode::RelaySealed if matrix => MATRIX_RELAY_LABEL.into(),
         BridgeMode::Notify => format!("fixed-schema activity metadata reaches {platform}"),
         BridgeMode::Mirror => format!("plaintext reaches the bridge operator and {platform}"),
         BridgeMode::RelaySealed => format!(
@@ -136,6 +141,9 @@ pub fn bridge_assurance(
     let plaintext_recipients = match mode {
         BridgeMode::Notify => vec![],
         BridgeMode::Mirror => vec!["bridge operator".into(), platform.clone()],
+        BridgeMode::RelaySealed if matrix => {
+            vec!["bridge operator".into(), "Matrix recipients".into()]
+        }
         BridgeMode::RelaySealed => vec!["bridge operator".into()],
     };
     let mut properties = vec![
@@ -145,8 +153,8 @@ pub fn bridge_assurance(
                 BridgeMode::RelaySealed => "What the platform receives: ciphertext plus the listed unprotected fields",
                 BridgeMode::Mirror => "What the platform receives: declared exposure; no confidentiality from the platform",
             }.into(),
-            assurance: if mode == BridgeMode::Mirror { AssuranceLevel::NotProvided } else { AssuranceLevel::Enforced },
-            holds: mode != BridgeMode::Mirror,
+            assurance: if matrix { AssuranceLevel::Unavailable } else if mode == BridgeMode::Mirror { AssuranceLevel::NotProvided } else { AssuranceLevel::Enforced },
+            holds: !matrix && mode != BridgeMode::Mirror,
         },
         AssuranceProperty {
             name: "Per-author platform opt-in, identity ceilings, and command confirmation at compliant endpoints".into(),
