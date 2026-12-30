@@ -222,7 +222,12 @@ fn ran(share: &Path, part: &str) -> serde_json::Value {
     let proof = std::fs::read(share.join("proof.json"))
         .unwrap_or_else(|_| panic!("the guest reported nothing; its console ends:\n{console}"));
     let report: serde_json::Value = serde_json::from_slice(&proof).unwrap();
-    assert_eq!(report["passed"], true, "the last step of {part} failed");
+    // A guest killed before writing its next step can leave only the initial
+    // report. The kernel's reason is on the console, outside the service log.
+    assert_eq!(
+        report["passed"], true,
+        "the last step of {part} failed. Guest console:\n{console}"
+    );
     report
 }
 
