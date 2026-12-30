@@ -29,6 +29,7 @@ pub(crate) struct DecidingDevice {
     pub controllers: Vec<rtk_proto::KeyMaterial>,
     pub kind: Option<rtk_proto::PrincipalKind>,
     pub controller_set: Option<rtk_proto::ControllerSet>,
+    pub settled: Vec<rtk_identity::SettledReveal>,
 }
 
 /// What root pinned for this custodian.
@@ -276,6 +277,7 @@ impl Custodian {
                 controllers: pin.controllers.clone(),
                 kind: None,
                 controller_set: None,
+                settled: Vec::new(),
             });
         }
         self.can_check_named_keys()?;
@@ -325,6 +327,7 @@ impl Custodian {
             controllers: named.controllers,
             kind: named.kind,
             controller_set: named.controller_set,
+            settled: named.settled,
         })
     }
 
