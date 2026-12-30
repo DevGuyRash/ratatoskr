@@ -843,6 +843,39 @@ fn carrier(ctx: &Ctx<'_>, space: SpaceId, device: DeviceId) -> Result<String> {
         .ok_or(Outcome::PolicyDenied.into())
 }
 
+/// Local explanation only. Never persist this member-specific text in shared state.
+fn explain_phones(ctx: &Ctx<'_>, mut state: CallSession) -> Result<CallSession> {
+    if !state.phones.is_empty() {
+        let space = state.call.space();
+        let me = ctx.principal()?;
+        let roster = space::roster(ctx, space)?;
+        let attachments = crate::bridge_approval::standing(ctx, space)?;
+        for (device, phone) in &mut state.phones {
+            let registration = roster
+                .iter()
+                .find(|m| m.device == *device)
+                .and_then(|member| {
+                    attachments
+                        .iter()
+                        .map(|row| &row.attachment)
+                        .find(|a| a.bridge == member.principal && a.platform == "voice")
+                        .map(|a| a.registration)
+                });
+            let allowed = match registration {
+                Some(id) => crate::bridge_support::phone_speakers(ctx, space, id, [me].into())?
+                    .contains(&me),
+                None => false,
+            };
+            if !allowed {
+                phone.heard_by.push_str(
+                    ". This telephone cannot hear you without your current voice opt-in.",
+                );
+            }
+        }
+    }
+    Ok(state)
+}
+
 /// What the human confirms: this call, this recorder and this local destination.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallRecordingDecision {
@@ -1396,7 +1429,7 @@ impl Endpoint {
             ready(ctx, announcement.space)?;
             let state = load(ctx.tx, announcement.space)?;
             reference(&state, announcement)?;
-            Ok(state)
+            explain_phones(ctx, state)
         })
         .await
     }
@@ -1492,7 +1525,9 @@ impl Endpoint {
                 .into_iter()
                 .filter_map(|key| {
                     let space = SpaceId::from_bytes(key.as_slice().try_into().ok()?);
-                    let state = readable(ctx, space).and_then(|()| load(ctx.tx, space));
+                    let state = readable(ctx, space)
+                        .and_then(|()| load(ctx.tx, space))
+                        .and_then(|s| explain_phones(ctx, s));
                     Some((space, state))
                 })
                 .collect())

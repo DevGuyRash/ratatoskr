@@ -1216,7 +1216,7 @@ impl<G: Gate + 'static> Telephone<G> {
                         (_, Notice::Recorded(_)) => {
                             return Err(End::Over(Outcome::OutcomeUnknown { reason: None }));
                         }
-                        (_, Notice::Withheld(_)) => watch.told(notice),
+                        (_, Notice::Withheld(_) | Notice::Blocked(_)) => watch.told(notice),
                     }
                 }
                 _ = watcher.tick() => {
@@ -1229,7 +1229,7 @@ impl<G: Gate + 'static> Telephone<G> {
                         return Err(End::Over(Outcome::TimedOut));
                     }
                     let late = spoken.take_if(|(notice, since)| {
-                        matches!(notice, Notice::Withheld(_)) && since.elapsed() > SPOKEN
+                        !matches!(notice, Notice::Recorded(_)) && since.elapsed() > SPOKEN
                     });
                     if let Some((notice, _)) = late {
                         watch.told(notice);
@@ -1353,13 +1353,20 @@ impl<G: Gate + 'static> View<G> {
         if !session.phones.contains_key(&self.runtime.device()) {
             return Err(End::Over(Outcome::PolicyDenied));
         }
-        if let CallStanding::Stopped(outcome) | CallStanding::Out(outcome) = endpoint
+        let blocked = match endpoint
             .call_standing(announcement)
             .await
             .map_err(refused)?
         {
-            return Err(End::Over(outcome));
-        }
+            CallStanding::Stopped(outcome) | CallStanding::Out(outcome) => {
+                return Err(End::Over(outcome));
+            }
+            CallStanding::Muted => Some("You are muted. The call cannot hear you."),
+            CallStanding::Listening { .. } => {
+                Some("The bridge cannot speak in this call. The call cannot hear you.")
+            }
+            CallStanding::Speaking => None,
+        };
         let mut speakers = endpoint
             .call_speakers(announcement)
             .await
@@ -1371,6 +1378,7 @@ impl<G: Gate + 'static> View<G> {
             .await
             .map_err(refused)?;
         Ok(Seen {
+            blocked,
             withheld: speakers
                 .values()
                 .filter(|speaker| !allowed.contains(speaker))
@@ -1417,12 +1425,15 @@ async fn done<T>(work: &mut Option<Beside<T>>) -> std::result::Result<T, tokio::
 
 /// What one look at a running call found.
 struct Seen {
+    blocked: Option<&'static str>,
     audible: BTreeSet<DeviceId>,
     withheld: usize,
     recorded: crate::calls::Recordings,
 }
 #[derive(Default)]
 struct Watch {
+    blocked: Option<&'static str>,
+    blocked_told: Option<&'static str>,
     /// Devices whose owners let their voices reach this telephone.
     audible: BTreeSet<DeviceId>,
     /// How many people in the call do not.
@@ -1432,12 +1443,14 @@ struct Watch {
     recorded_told: crate::calls::Recordings,
 }
 enum Notice {
+    Blocked(&'static str),
     Recorded(crate::calls::Recordings),
     Withheld(usize),
 }
 impl Notice {
     fn text(&self) -> String {
         match self {
+            Self::Blocked(text) => (*text).to_owned(),
             Self::Recorded(_) => "This call is being recorded.".into(),
             Self::Withheld(1) => {
                 "One person here has not allowed their voice on a telephone. You will not hear them.".into()
@@ -1450,6 +1463,18 @@ impl Notice {
 }
 impl Watch {
     fn sees(&mut self, seen: Seen) {
+        if self.blocked != seen.blocked {
+            let could_speak = self.blocked.is_none();
+            self.blocked_told = None;
+            self.blocked = seen.blocked;
+            note!(
+                Change,
+                Step::Media,
+                "telephone speaking permission changed",
+                from = could_speak,
+                to = self.blocked.is_none()
+            );
+        }
         self.audible = seen.audible;
         self.withheld = seen.withheld;
         self.recorded = seen.recorded;
@@ -1459,12 +1484,15 @@ impl Watch {
     fn untold(&self) -> Option<Notice> {
         if self.recorded != self.recorded_told {
             Some(Notice::Recorded(self.recorded.clone()))
+        } else if self.blocked.is_some() && self.blocked != self.blocked_told {
+            self.blocked.map(Notice::Blocked)
         } else {
             (self.withheld > self.withheld_told).then_some(Notice::Withheld(self.withheld))
         }
     }
     fn told(&mut self, notice: Notice) {
         match notice {
+            Notice::Blocked(text) => self.blocked_told = Some(text),
             Notice::Recorded(ledgers) => self.recorded_told = ledgers,
             Notice::Withheld(count) => self.withheld_told = count,
         }

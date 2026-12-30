@@ -303,24 +303,76 @@ impl Endpoint {
         space: SpaceId,
         authors: BTreeSet<PrincipalId>,
     ) -> Result<ProjectionStore> {
-        self.run(move |ctx| {
-            let mut store = ProjectionStore::default();
-            for author in authors {
-                if let Some(mut projection) = crate::derivation::projection(ctx, space, author)? {
-                    let permits = projection.value == rtk_proto::DerivativeValue::Allow
-                        || !projection.bridge_attachments.is_empty();
-                    if permits
-                        && crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)?
-                    {
-                        projection.published_at = Timestamp::UNIX_EPOCH;
-                    }
-                    store.accept(projection)?;
-                }
-            }
-            Ok(store)
-        })
-        .await
+        self.run(move |ctx| consent_projections(ctx, space, authors))
+            .await
     }
+
+    /// The same decision for the caller list and the outbound mixer (§17.6).
+    pub async fn phone_speakers(
+        &self,
+        space: SpaceId,
+        registration: rtk_types::RegistrationId,
+        speakers: BTreeSet<PrincipalId>,
+    ) -> Result<BTreeSet<PrincipalId>> {
+        self.run(move |ctx| phone_speakers(ctx, space, registration, speakers))
+            .await
+    }
+}
+
+fn consent_projections(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    authors: BTreeSet<PrincipalId>,
+) -> Result<ProjectionStore> {
+    let mut store = ProjectionStore::default();
+    for author in authors {
+        if let Some(mut projection) = crate::derivation::projection(ctx, space, author)? {
+            let permits = projection.value == rtk_proto::DerivativeValue::Allow
+                || !projection.bridge_attachments.is_empty();
+            if permits && crate::missed::may_have_forbidden_copies(ctx.tx, space, author, true)? {
+                projection.published_at = Timestamp::UNIX_EPOCH;
+            }
+            store.accept(projection)?;
+        }
+    }
+    Ok(store)
+}
+
+pub(crate) fn phone_speakers(
+    ctx: &crate::endpoint::Ctx<'_>,
+    space: SpaceId,
+    registration: rtk_types::RegistrationId,
+    speakers: BTreeSet<PrincipalId>,
+) -> Result<BTreeSet<PrincipalId>> {
+    use rtk_policy::{DerivativeExportDecision, DerivativeKind, evaluate_derivative_export_kind};
+    let projections = consent_projections(ctx, space, speakers.clone())?;
+    // A voice has no policy of its own as a message does, so nothing here narrows it: its
+    // speaker's projection decides.
+    let policy = DerivativePolicy {
+        cross_post: rtk_proto::DerivativeValue::Allow,
+        bridge_platforms: ["voice".to_owned()].into(),
+        ..Default::default()
+    };
+    Ok(speakers
+        .into_iter()
+        .filter(|speaker| {
+            matches!(
+                evaluate_derivative_export_kind(
+                    ctx.now,
+                    *speaker,
+                    space,
+                    &policy,
+                    &projections,
+                    DerivativeKind::Bridge {
+                        platform: "voice".into(),
+                    },
+                    Some(registration),
+                    rtk_types::defaults::CONSENT_FRESHNESS,
+                ),
+                Ok(DerivativeExportDecision::Allowed)
+            )
+        })
+        .collect())
 }
 
 impl Endpoint {
