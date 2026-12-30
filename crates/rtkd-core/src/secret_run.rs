@@ -1093,7 +1093,7 @@ pub(crate) mod implementation {
             }
             // The session owns the tool's output socket: stdout and stderr reach this endpoint
             // only scrubbed by the custodian (§7.11 scrubbing, §17.5).
-            let proxy = peer.proxy(ProxyRequest { handle: mount.handle, use_name: binding.clauses[0].name.clone(), cell_key: binding.key.verifying_key(), expires }, listener, gate.try_clone()?).await?;
+            let proxy = peer.proxy(ProxyRequest { on_behalf_of: binding.behalf.as_ref().map(|live| live.delegate.principal), handle: mount.handle, use_name: binding.clauses[0].name.clone(), cell_key: binding.key.verifying_key(), expires }, listener, gate.try_clone()?).await?;
             let ca = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", data_encoding::BASE64.encode(&proxy.info.ca_der));
             let address = format!("http://{}", proxy.info.address);
             // A typed mount's variable names where the tool sends `secret.use`: its session's

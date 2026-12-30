@@ -1059,6 +1059,44 @@ async fn unusable_secret_forms_and_operations_are_absent_capabilities() {
         destination: None,
         rate: None,
     });
+    // A missing adapter cannot be turned into a clause. Keep both predictions.
+    let preview = daemon
+        .client
+        .call::<ops::Preflight>(
+            &PreflightRequest {
+                action: PreflightAction::Secret(SecretPutRequest {
+                    source: Default::default(),
+                    metadata: bound.clone(),
+                    generate: None,
+                    exchange: None,
+                    rotates: None,
+                }),
+                cached_only: true,
+            },
+            DEADLINE,
+        )
+        .await
+        .unwrap();
+    let Reply::Completed { result } = preview.reply else {
+        panic!("bound preflight: {:?}", preview.reply)
+    };
+    assert!(result.secrets.iter().any(|s| s.mode == SecretMode::Bound
+        && s.outcome
+            == Some(Outcome::SecretUseDenied {
+                reason: Some(SecretUseDeniedReason::OutsideAdapter),
+            })));
+    assert!(
+        result
+            .secrets
+            .iter()
+            .any(|s| s.mode == SecretMode::Contained && s.reveal_equivalent)
+    );
+    assert!(
+        result
+            .unknown
+            .iter()
+            .any(|item| item.contains("organization custody floor"))
+    );
     let mut veiled = import_metadata(&up);
     veiled.policy.veiled_uses.push(VeiledUseInput {
         form: VeiledForm::Stdin {},

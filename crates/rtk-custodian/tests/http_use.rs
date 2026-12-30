@@ -5665,6 +5665,124 @@ async fn a_high_value_read_never_releases_a_single_unpriced_response() {
     assert_eq!(reads(), 6);
 }
 
+async fn exchange_scoped_token(
+    env: &Env,
+    home: &Custodian,
+    creator: &Creator,
+    issuer: &Fake,
+    signed_floor: bool,
+) -> UsePolicy {
+    let key = home.identity().custodian_key;
+    let mut p = policy(
+        creator,
+        key,
+        SecretKind::Token,
+        vec![get_order(issuer.destination(), MraClass::Mra3, None)],
+        None,
+        env.now(),
+    );
+    p.evidence.destination_mints = signed_floor;
+    let answer = home
+        .exchange(
+            &creator.context(),
+            creator.request(&p, IngestOrigin::Exchange, key, 0, env.now()),
+            ExchangeSpec {
+                token_url: format!("{}/token", issuer.origin),
+                client_id: "client".into(),
+                code: "one-use-code".into(),
+                redirect_uri: "https://localhost/callback".into(),
+                code_verifier: None,
+                twin: None,
+                attempt_id: AttemptId::from_bytes(random16()),
+                ext_key: ExtKey(random32()),
+                settlement_url: None,
+            },
+        )
+        .await;
+    home.accept(sealed(answer), creator.facts(IngestOrigin::Exchange))
+        .await
+        .unwrap();
+    p
+}
+
+async fn scoped_issuer(ca: &rtk_testkit::TestCa) -> Fake {
+    Fake::start(ca, |seen| {
+        if seen.path == "/token" {
+            return Reply::Json(200, json!({"access_token":data_encoding::HEXLOWER.encode(&random32()),"scope":"read issue:keys"}));
+        }
+        Reply::Json(200, json!({"id":"o1","status":"paid","total_cents":1,"request_id":"r1"}))
+    }).await
+}
+
+#[tokio::test]
+async fn existing_subjectless_scope_counts_after_restart() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = scoped_issuer(&ca).await;
+    let creator = Creator::new(1);
+    let open = async || {
+        let mut config = env.config();
+        config.conformance.facts.claimed = rtk_types::CustodianClass::Sc2;
+        config.reviewed_adapters.insert(reviewed("acme-http"));
+        config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+        Custodian::open(config).await.unwrap()
+    };
+    let home = open().await;
+    let p = exchange_scoped_token(&env, &home, &creator, &fake, false).await;
+    let get = async |home: &Custodian| {
+        let cell = Cell::register(home, env.now()).await;
+        home.use_secret(cell.call(
+            &creator,
+            &p,
+            "bound:acme-http:get_order",
+            &params(&[("order", text("o1"))]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        ))
+        .await
+    };
+    done(&get(&home).await);
+    drop(home);
+    env.closed().await;
+    std::fs::write(
+        env.dir.path().join("custody-policy.json"),
+        json!({"minting_scopes":{(fake.origin.clone()):["issue:keys"]}}).to_string(),
+    )
+    .unwrap();
+    let home = open().await;
+    let before = fake.seen().len();
+    assert_eq!(refusal(&get(&home).await), Outcome::UnsupportedForRecipient);
+    assert_eq!(fake.seen().len(), before);
+    let shown = home.explain(p.handle).await.unwrap();
+    assert!(
+        shown
+            .handle
+            .labels()
+            .iter()
+            .any(|label| label.contains("issuer scope") && label.contains("SC-1"))
+    );
+}
+
+#[tokio::test]
+async fn signed_destination_floor_covers_a_minting_scope() {
+    let env = Env::new();
+    let ca = rtk_testkit::TestCa::new();
+    let fake = scoped_issuer(&ca).await;
+    std::fs::write(
+        env.dir.path().join("custody-policy.json"),
+        json!({"minting":[fake.origin], "minting_scopes":{(fake.origin.clone()):["issue:keys"]}})
+            .to_string(),
+    )
+    .unwrap();
+    let mut config = env.config();
+    config.network = Some(network(&ca, &[&fake.origin], env.clock.clone()));
+    config.reviewed_adapters.insert(reviewed("acme-http"));
+    let home = Custodian::open(config).await.unwrap();
+    exchange_scoped_token(&env, &home, &Creator::new(1), &fake, true).await;
+    assert_eq!(fake.seen().len(), 1);
+}
+
 #[tokio::test]
 async fn a_mismatch_is_remembered_when_the_reissue_fails() {
     let world = World::start(true).await;

@@ -412,12 +412,7 @@ impl Custodian {
             }
             None
         };
-        let formats = crate::entropy::recognize(value.expose());
-        if formats.is_some_and(|kinds| !kinds.contains(&policy.evidence.kind)) {
-            return Err(Error::policy(
-                "declared kind contradicts a recognizable key format",
-            ));
-        }
+        let recognized = crate::entropy::corroborates(value.expose(), policy.evidence.kind)?;
         if policy.budget.mode == rtk_secrets::budget::BudgetMode::Sequenced
             && facts.sequencer.is_none()
         {
@@ -784,7 +779,7 @@ impl Custodian {
                             if txn.twin(&policy.handle).is_some() {
                                 txn.remove_twin(policy.handle);
                             }
-                            old.recognized = formats.is_some();
+                            old.recognized = recognized;
                             old.bundle = bundle.clone();
                             old.authority = payload.authority.clone();
                             old.envelope = Some(envelope.clone());
@@ -845,7 +840,7 @@ impl Custodian {
                         }
                         Some(_) => return Err(Error::new(Outcome::EpochStale, "older generation")),
                         None => HandleRecord {
-                            recognized: formats.is_some(),
+                            recognized,
                             display_name: display_name.clone(),
                             space: facts.space,
                             creator_root: facts.creator_root,

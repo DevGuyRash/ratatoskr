@@ -364,7 +364,7 @@ impl Custodian {
             }).collect();
             let recovery = state.registry.recovery(record.bundle.policy.handle, self.now());
             let mut observed_policy = record.bundle.policy.clone();
-            observed_policy.evidence = self.observed_capabilities(&record.bundle.policy);
+            observed_policy.evidence = self.held_capabilities(state, record);
             // Only the custodian's own observation corroborates a creator's declaration.
             observed_policy.evidence.recognized_kind = record.recognized.then_some(observed_policy.evidence.kind);
             let mut panel = handle_panel(
@@ -395,6 +395,9 @@ impl Custodian {
                 },
             );
             let mut labels = panel.handle.labels().to_vec();
+            if observed_policy.evidence.issuer_scope_mints {
+                labels.push("issuer scope requires SC-1 and bound use".to_owned());
+            }
             for u in &record.bundle.policy.uses {
                 if let UseForm::Bound { adapter, .. } = &u.form
                     && let Some(a) = self.inner.adapters.get(adapter)

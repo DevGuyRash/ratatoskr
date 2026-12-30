@@ -183,6 +183,9 @@ impl Custodian {
                 .get(&id)
                 .filter(|r| r.policy.expires > self.now() && r.target == target)
                 .ok_or_else(missing)?;
+            self.inner
+                .designations
+                .require_signed_version(state, &row.policy)?;
             if row.policy.creator != target.principal
                 && let Some(named) = &certified
             {

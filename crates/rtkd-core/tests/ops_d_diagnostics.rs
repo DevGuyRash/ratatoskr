@@ -249,6 +249,12 @@ async fn preflight_covers_every_action_without_committing_or_consuming_state() {
                         assert_eq!(registration.readers, vec![runtime.principal()]);
                     }
                     PreflightAction::Secret(_) => {
+                        assert!(
+                            result
+                                .unknown
+                                .iter()
+                                .any(|item| item.contains("organization custody floor"))
+                        );
                         assert_eq!(result.secrets.len(), 1);
                         assert_eq!(result.secrets[0].principal, runtime.principal());
                         assert_eq!(result.secrets[0].mode, SecretMode::Contained);

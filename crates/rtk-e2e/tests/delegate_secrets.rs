@@ -209,3 +209,43 @@ async fn a_use_its_delegate_did_not_wait_for_is_still_on_the_record() {
     assert_eq!(recorded, [Some(helper.principal), None]);
     fixture.stop().await;
 }
+
+/// A request outside the mounted path stops in custody before the gate can journal a use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custody_refusal_names_the_delegate_before_the_gate() {
+    let canary = Canary::generate(&mut rand_core::OsRng);
+    let mut fixture = secret::Fixture::new(common::Backend::Sqlite, &canary).await;
+    let handle = activated(&fixture, &canary).await;
+    let helper = create(&fixture, &[handle]).await;
+    let origin = fixture.api.origin();
+    let mount = format!("CREDENTIAL={handle}@{origin}");
+    let reply = as_delegate(
+        helper.credential_file.as_deref().unwrap(),
+        &run(&mount, &format!("{origin}/outside"), "sh"),
+    )
+    .await;
+    assert_eq!(fixture.api.authorized(), 0, "{reply}");
+    let entry = tokio::time::timeout(support::WAIT, async {
+        loop {
+            if let Some(entry) = fixture
+                .ledger(handle)
+                .await
+                .into_iter()
+                .find(|entry| entry.event == rtk_custodian::LedgerEvent::Use)
+            {
+                break entry;
+            }
+            fixture.restart(None).await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the signed refusal reached the space");
+    assert_eq!(entry.on_behalf_of, Some(helper.principal));
+    assert!(entry.outcome.is_some() && entry.attempt.is_none() && entry.stamp.is_none());
+    assert_eq!(
+        reply["reply"]["outcome"],
+        entry.outcome.unwrap().to_string()
+    );
+    fixture.stop().await;
+}

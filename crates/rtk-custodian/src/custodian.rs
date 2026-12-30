@@ -653,6 +653,20 @@ impl Custodian {
         evidence
     }
 
+    /// Reclassify the issuer's observations for this exact generation after a policy change.
+    pub(crate) fn held_capabilities(
+        &self,
+        state: &State,
+        record: &crate::state::HandleRecord,
+    ) -> rtk_secrets::custody::CapabilityEvidence {
+        let mut evidence = self.observed_capabilities(&record.bundle.policy);
+        evidence.issuer_scope_mints |= self
+            .inner
+            .designations
+            .held_scope_mints(state, record.version);
+        evidence
+    }
+
     /// Every adapter in this build and every §25 E1 queue entry, with its evidence status and
     /// the label its uses carry.
     pub fn adapters(&self) -> Vec<crate::adapter::AdapterEvidence> {

@@ -1615,15 +1615,8 @@ pub(super) fn use_clauses(
     Ok(uses)
 }
 
-/// Ask the custodian before signing or predicting the floor. It enforces the same
-/// designations independently when the gate brings back a signed policy.
-pub(super) async fn classify(
-    custodian: &crate::custody::CustodianPeer,
-    input: &rtk_api::dto::SecretMetadataInput,
-    uses: &[UseClause],
-) -> Result<CapabilityEvidence> {
-    use rtk_custodian::protocol::{GateAnswer, GateCall};
-    let evidence = CapabilityEvidence {
+pub(super) fn declared_evidence(input: &rtk_api::dto::SecretMetadataInput) -> CapabilityEvidence {
+    CapabilityEvidence {
         kind: input.kind,
         recognized_kind: None,
         policy_decrypts: false,
@@ -1632,11 +1625,21 @@ pub(super) async fn classify(
         issuer_scope_mints: false,
         creator_declares_minting: input.creator_declares_minting,
         production: input.production,
-    };
+    }
+}
+
+/// Ask the custodian before signing or predicting the floor. It enforces the same
+/// designations independently when the gate brings back a signed policy.
+pub(super) async fn classify(
+    custodian: &crate::custody::CustodianPeer,
+    input: &rtk_api::dto::SecretMetadataInput,
+    uses: &[UseClause],
+) -> Result<CapabilityEvidence> {
+    use rtk_custodian::protocol::{GateAnswer, GateCall};
     match custodian
         .gate(GateCall::Classify {
             uses: uses.to_vec(),
-            evidence,
+            evidence: declared_evidence(input),
         })
         .await?
     {

@@ -81,15 +81,40 @@ impl Designations {
         scope: &str,
         evidence: &CapabilityEvidence,
     ) -> bool {
-        !evidence.issuer_scope_mints
-            && !evidence.creator_declares_minting
-            && self
-                .minting_scopes
-                .get(origin.as_str())
-                .is_some_and(|names| {
-                    scope
-                        .split_ascii_whitespace()
-                        .any(|name| names.contains(name))
-                })
+        !evidence.hard_floor() && self.scope_mints(origin.as_str(), scope.split_ascii_whitespace())
+    }
+
+    fn scope_mints<'a>(&self, origin: &str, mut scopes: impl Iterator<Item = &'a str>) -> bool {
+        self.minting_scopes
+            .get(origin)
+            .is_some_and(|names| scopes.any(|name| names.contains(name)))
+    }
+
+    pub(crate) fn held_scope_mints(
+        &self,
+        state: &crate::state::State,
+        version: rtk_secrets::VersionId,
+    ) -> bool {
+        state.issuer_scopes.get(&version).is_some_and(|scope| {
+            self.scope_mints(&scope.issuer, scope.scopes.iter().map(String::as_str))
+        })
+    }
+
+    /// A recipient may know only the signed policy, never the issuer's original response.
+    pub(crate) fn require_signed_version(
+        &self,
+        state: &crate::state::State,
+        policy: &UsePolicy,
+    ) -> Result<()> {
+        self.require_signed(policy)?;
+        if !policy.evidence.hard_floor()
+            && self.held_scope_mints(
+                state,
+                crate::ingest::version_id(policy.handle, policy.generation),
+            )
+        {
+            return Err(Error::policy("signed policy omits a minting scope"));
+        }
+        Ok(())
     }
 }

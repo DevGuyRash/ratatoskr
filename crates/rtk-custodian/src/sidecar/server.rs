@@ -109,6 +109,7 @@ enum Route {
 pub const TYPED_USE_PATH: &str = "/secret.use";
 
 struct Session {
+    on_behalf_of: Option<rtk_types::PrincipalId>,
     custodian: Custodian,
     handle: SecretHandleId,
     use_name: String,
@@ -161,6 +162,7 @@ impl Session {
                 let record = txn.handle(&self.handle).ok_or(Outcome::NotFound)?;
                 let entry = record.refusal(
                     cell.principal,
+                    self.on_behalf_of,
                     name,
                     error.outcome.clone(),
                     self.custodian.now(),
@@ -170,7 +172,10 @@ impl Session {
                 Ok(())
             })
             .await;
-        recorded.err().unwrap_or(error)
+        if let Err(failure) = recorded {
+            tracing::warn!(outcome = %failure.outcome, "could not record mounted use refusal");
+        }
+        error
     }
 
     fn refused(&self) -> std::sync::MutexGuard<'_, Option<Outcome>> {
@@ -456,6 +461,7 @@ pub struct EgressProxy {
 impl EgressProxy {
     /// Bind to an already-created listener inside the confined tool's network path. The
     /// supervisor supplies the gate channel; the only mutable authority is a per-request passport.
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         custodian: Custodian,
         listener: tokio::net::TcpListener,
@@ -463,6 +469,7 @@ impl EgressProxy {
         use_name: String,
         cell_key: VerifyingKey,
         expires: Timestamp,
+        on_behalf_of: Option<rtk_types::PrincipalId>,
         authorize: mpsc::Sender<PendingUse>,
     ) -> Result<Self> {
         let now = custodian.now();
@@ -658,6 +665,7 @@ impl EgressProxy {
         Ok(Self {
             listener,
             session: Arc::new(Session {
+                on_behalf_of,
                 custodian,
                 handle,
                 use_name,
@@ -920,6 +928,7 @@ async fn request_use(
             .get(&session.use_name)
             .ok_or_else(crate::adapter::schema::outside)?;
         if let Err(error) = super::check_request(&content, clause) {
+            *session.refused() = Some(error.outcome.clone());
             return Err(session.deny(&session.use_name, error).await);
         }
     }
@@ -1178,7 +1187,9 @@ async fn typed_use(
         );
     }
     if let Err(error) = clause.validate_before_reservation(&signed) {
-        return Err(session.deny(&typed.use_name, error.into()).await);
+        let error = Error::from(error);
+        *session.refused() = Some(error.outcome.clone());
+        return Err(session.deny(&typed.use_name, error).await);
     }
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();

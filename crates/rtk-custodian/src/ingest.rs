@@ -501,10 +501,9 @@ impl Custodian {
             if self.inner.keys.fingerprint(&value) == self.inner.keys.fingerprint(other) {
                 return Err(Outcome::TwinNotDistinct.into());
             }
-            if !issuer_scope
-                .as_ref()
-                .is_some_and(|s| !s.scopes.is_empty() && Some(s) == scope.as_ref())
-            {
+            if !issuer_scope.as_ref().is_some_and(|s| {
+                s.subject.is_some() && !s.scopes.is_empty() && Some(s) == scope.as_ref()
+            }) {
                 return Err(Outcome::TwinNotIndependent.into());
             }
         }
@@ -702,20 +701,13 @@ impl Custodian {
                 "issuer reported minting authority outside the signed floor",
             ));
         }
-        let scope = match (&token.subject, &token.scope) {
-            (Some(subject), Some(scope))
-                if !subject.trim().is_empty() && subject.len() <= 512 && scope.len() <= 8192 =>
-            {
-                Some(crate::state::IssuerScope {
-                    issuer: rtk_net::Destination::parse(&spec.token_url)?
-                        .url()
-                        .to_owned(),
-                    subject: subject.as_str().to_owned(),
-                    scopes: scope.split_ascii_whitespace().map(str::to_owned).collect(),
-                })
-            }
-            _ => None,
-        };
+        let scope = token.scope.as_ref().map(|scope| {
+            crate::state::IssuerScope::new(
+                &issuer,
+                scope.as_str(),
+                token.subject.as_ref().map(|s| s.as_str()),
+            )
+        });
         Ok((
             Zeroizing::new(token.value.as_bytes().to_vec()),
             token.expires_in,
@@ -1119,13 +1111,7 @@ impl Custodian {
         value: &SecretValue,
     ) -> Result<()> {
         self.check_request(creator, request, bundle)?;
-        if crate::entropy::recognize(value.expose())
-            .is_some_and(|kinds| !kinds.contains(&request.kind))
-        {
-            return Err(Error::policy(
-                "declared kind contradicts a recognizable key format",
-            ));
-        }
+        crate::entropy::corroborates(value.expose(), request.kind)?;
         Ok(())
     }
 
@@ -1433,9 +1419,10 @@ impl Custodian {
             envelopes.push(envelope::seal(value, &bundle.policy, &recipient, space)?);
         }
         let state = UseState::new(&bundle.policy, now)?;
-        let basis = rtk_secrets::custody::KindBasis::observed(
-            crate::entropy::recognize(value.expose()).is_some(),
-        );
+        let basis = rtk_secrets::custody::KindBasis::observed(crate::entropy::corroborates(
+            value.expose(),
+            bundle.policy.evidence.kind,
+        )?);
         let handle = creation_handle(
             &bundle.policy,
             &state,

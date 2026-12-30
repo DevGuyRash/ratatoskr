@@ -192,10 +192,9 @@ impl Custodian {
             .clone()
             .ok_or_else(|| Error::denied("secret burned here"))?;
         let custody = self.custody();
-        let observed = self.observed_capabilities(&record.bundle.policy);
         let keys = &self.inner.keys;
         let ledger = self
-            .transact(|txn, _| {
+            .transact(|txn, durable| {
                 let mut record = txn
                     .handle(&call.handle)
                     .cloned()
@@ -257,7 +256,7 @@ impl Custodian {
                         signed_same_host_ack: false,
                         require_attested: false,
                     },
-                    &observed,
+                    &self.held_capabilities(&durable.state, &record),
                     grant.as_ref(),
                     now,
                 )?;

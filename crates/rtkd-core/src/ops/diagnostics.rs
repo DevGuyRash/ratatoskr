@@ -2598,6 +2598,7 @@ async fn preflight_other(
     let mut withheld_unknown = Vec::new();
     let mut registration_error = None;
     let mut secrets = Vec::new();
+    let mut custody_unknown = Vec::<String>::new();
     let mut use_effect = None;
     let mut held_snapshot = None;
     #[cfg(feature = "notify")]
@@ -2817,11 +2818,10 @@ async fn preflight_other(
                 .err()
                 .map(|error| error.outcome());
             let mut channels = Vec::new();
-            if !metadata.policy.bound_uses.is_empty() {
-                let peer = context
-                    .custodian
-                    .as_ref()
-                    .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
+            let peer = context.custodian.as_ref();
+            if !metadata.policy.bound_uses.is_empty()
+                && let Some(peer) = peer
+            {
                 let rtk_custodian::protocol::GateAnswer::AdapterClasses(classes) = peer
                     .gate(rtk_custodian::protocol::GateCall::AdapterClasses {
                         operations: metadata
@@ -2847,29 +2847,43 @@ async fn preflight_other(
                         }),
                     ));
                 }
+            } else if !metadata.policy.bound_uses.is_empty() {
+                custody_unknown.push("custodian adapter classes".into());
+                channels.extend(
+                    metadata
+                        .policy
+                        .bound_uses
+                        .iter()
+                        .map(|_| (SecretMode::Bound, None, None)),
+                );
             }
-            if !metadata.policy.contained_uses.is_empty() {
-                channels.push((
+            channels.extend(metadata.policy.contained_uses.iter().map(|_| {
+                (
                     SecretMode::Contained,
                     Some(rtk_types::UseClass::Mediated(rtk_types::MraClass::Mra4)),
                     unbound.clone(),
-                ));
-            }
+                )
+            }));
             if !metadata.policy.veiled_uses.is_empty() {
                 // Veiled uses run only where this host constructs T-CELL (§7.11).
-                let peer = context
-                    .custodian
-                    .as_ref()
-                    .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
-                let t_cell = peer.describe().await?.t_cell;
-                channels.push((
-                    SecretMode::Contained,
-                    Some(rtk_types::UseClass::Veiled),
-                    unbound.or(
-                        matches!(t_cell, rtk_custodian::TCellStatus::Unavailable { .. })
-                            .then_some(Outcome::CapabilityAbsent),
-                    ),
-                ));
+                let unavailable = if let Some(peer) = peer {
+                    matches!(
+                        peer.describe().await?.t_cell,
+                        rtk_custodian::TCellStatus::Unavailable { .. }
+                    )
+                    .then_some(Outcome::CapabilityAbsent)
+                } else {
+                    custody_unknown.push("custodian T-CELL availability".into());
+                    None
+                };
+                let outcome = unbound.or(unavailable);
+                channels.extend(metadata.policy.veiled_uses.iter().map(|_| {
+                    (
+                        SecretMode::Contained,
+                        Some(rtk_types::UseClass::Veiled),
+                        outcome.clone(),
+                    )
+                }));
             }
             if channels.is_empty() {
                 return Err(Error::refused(
@@ -2877,12 +2891,16 @@ async fn preflight_other(
                     "secret use policy is empty",
                 ));
             }
-            let peer = context
-                .custodian
-                .as_ref()
-                .ok_or_else(|| Error::refused(Outcome::TargetUnavailable, "custodian peer"))?;
-            let uses = super::secret::use_clauses(&metadata.policy, None)?;
-            let evidence = super::secret::classify(peer, metadata, &uses).await?;
+            // An unavailable adapter can prevent building the policy. The individual
+            // channel predictions still explain that refusal and the other declared uses.
+            let evidence = if let Some(peer) = peer
+                && let Ok(uses) = super::secret::use_clauses(&metadata.policy, None)
+            {
+                super::secret::classify(peer, metadata, &uses).await?
+            } else {
+                custody_unknown.push("organization custody floor".into());
+                super::secret::declared_evidence(metadata)
+            };
             for (principal, kind, declaration) in endpoint
                 .preflight_recipient_classes(space, metadata.recipients.clone())
                 .await
@@ -3182,6 +3200,7 @@ async fn preflight_other(
                 .into(),
         );
     }
+    result.unknown.extend(custody_unknown);
     result.secrets = secrets;
     crate::api::completed(operation, result)
 }

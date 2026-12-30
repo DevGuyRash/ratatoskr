@@ -910,7 +910,19 @@ For a provider or billing proxy that supplies signed final usage, pin its billin
 
 ## Custody policy for destinations and issuers
 
-After initialization, the operator can put `custody-policy.json` in the custodian's own state directory, beside `custodian.db` for SQLite. Use that directory also with PostgreSQL. Keep the file out of the agent's control. Install it on each custodian that creates secrets for the organization and restart the service. An absent file adds no designations. A file that cannot be read or parsed stops startup.
+After initialization, install `custody-policy.json` on each custodian that creates or holds the organization's secrets. Keep it out of the agent's control. Use the directory that holds `custodian.db` on SQLite, including when PostgreSQL replaces that database.
+
+| Custodian | Policy file |
+|---|---|
+| User install | `STATE/custodian/custody-policy.json` under the local daemon's state directory |
+| Installed service on Linux or macOS | `/var/lib/rtk-custodian/SERVICE/custodian/custody-policy.json` |
+| Installed service on Windows | `%ProgramData%\Ratatoskr\services\rtk-custodian-SERVICE\state\custodian\custody-policy.json` |
+| Remote, including one serving a gateway | `STATE/custodian/custody-policy.json` on the custodian host, under the remote service's state directory |
+| Gateway with its bundled custodian | `STATE/custodian/custody-policy.json` under the gateway configuration's `state` directory |
+
+Replace `SERVICE` with `endpoint` or `bridge-PLATFORM`. Restart the custodian to load changes. An absent file adds no designations. A file that cannot be read or parsed stops startup.
+
+For existing secrets the custodian checks destinations and the issuer scopes it recorded for that generation against the new file. A higher floor can stop use or reveal immediately after restart. Relay, relay retries and redelivery require the signed policy to carry the applicable floor. If it is missing, issue a new generation with a policy that covers it. Removing a designation leaves signed restrictions in force. A custodian that never received an issuer's scope can only apply the evidence it has.
 
 ```json
 {
@@ -922,9 +934,9 @@ After initialization, the operator can put `custody-policy.json` in the custodia
 
 Use canonical HTTPS origins without a path or trailing slash. The issuer origin is that of the token endpoint. Scope names match whole, case-sensitive words in the issuer's scope string. These lists grant no network access.
 
-One production destination raises the entire secret to SC-1 unless the creator signs `acknowledged: same-host-custody` for SC-2. A minting destination or scope requires SC-1 and bound uses even with that acknowledgment. Set `creator_declares_minting` when the issuer can grant this authority. If a new minting scope only becomes known after exchange and the signed policy lacks the minting declaration, custody withholds the credential. Treat that exchange as unresolved and check issuance at the provider before trying again.
+One production destination raises the entire secret to SC-1 unless the creator signs `acknowledged: same-host-custody` for SC-2. A minting destination or scope requires SC-1 and bound uses even with that acknowledgment. Set `creator_declares_minting` when the issuer can grant this authority. If a new minting scope only becomes known after exchange and the signed policy does not already require the hard SC-1 floor, custody withholds the credential. Treat that exchange as unresolved and check issuance at the provider before trying again.
 
-On a handle, `kind: creator-declared` means custody could not corroborate the declared kind from the value's format. A corroborated format alone establishes neither the issuer's permissions nor hardware attestation. A refused operation can appear as `unknown-use` in the use ledger. A refusal before journaling carries no attempt ID or spend stamp.
+On a handle, `kind: creator-declared` means custody could not corroborate the declared kind from the value's format. Only a format that identifies a single kind counts as corroboration. A corroborated format alone establishes neither the issuer's permissions nor hardware attestation. A refused operation can appear as `unknown-use` in the use ledger. A refusal before journaling carries no attempt ID or spend stamp.
 
 ## Paired exchange
 

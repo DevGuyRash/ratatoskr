@@ -441,12 +441,12 @@ impl Custodian {
             }
             let mut entry = record.refusal(
                 cell.principal,
+                request.on_behalf_of,
                 &request.use_name,
                 outcome.clone(),
                 self.now(),
             );
             entry.attempt = bound(request).map(|b| b.attempt);
-            entry.on_behalf_of = request.on_behalf_of;
             let signed = txn.record(&self.inner.keys, entry)?;
             if gate_refused {
                 txn.put_unposted(signed.statement.seq, cell.principal);
@@ -995,7 +995,7 @@ impl Custodian {
         let keys = &self.inner.keys;
         let passport_key = passport_id(request)?;
         let passport_digest = reserve_passport_digest(&call.passport)?;
-        self.transact(|txn, _| {
+        self.transact(|txn, durable| {
             let record = txn
                 .handle(&request.handle)
                 .cloned()
@@ -1185,7 +1185,7 @@ impl Custodian {
             } else {
                 prepared.operation.map_or(EffectClass::E1, |op| op.effect)
             };
-            let mut observed_capabilities = self.observed_capabilities(policy);
+            let mut observed_capabilities = self.held_capabilities(&durable.state, &record);
             observed_capabilities.policy_mints |= prepared
                 .adapter
                 .as_ref()
@@ -2991,6 +2991,7 @@ impl HandleRecord {
     pub(crate) fn refusal(
         &self,
         principal: rtk_types::PrincipalId,
+        on_behalf_of: Option<rtk_types::PrincipalId>,
         name: &str,
         outcome: Outcome,
         now: Timestamp,
@@ -3015,7 +3016,7 @@ impl HandleRecord {
                 .is_some_and(|c| c.class == UseClass::Mediated(MraClass::Mra4)),
             echo_detected: false,
             attempt: None,
-            on_behalf_of: None,
+            on_behalf_of,
         }
     }
     /// The spend register as this custodian verified it so far, or an unread one.

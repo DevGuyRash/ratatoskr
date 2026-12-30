@@ -461,21 +461,25 @@ pub(crate) async fn use_secret(
     } = match asked {
         Err(_) if !separate => return Err(unsupported()),
         Err(error) if matches!(error.outcome(), Outcome::SecretUseDenied { .. }) => {
-            let record = crate::bound_use::usable(&context, input.handle).await?;
-            if record.space == input.space
+            if let Ok(record) = crate::bound_use::usable(&context, input.handle).await
+                && record.space == input.space
                 && record.payload.is_some()
                 && let Some(peer) = context.custodian.as_ref()
             {
                 let uses = crate::bound_use::BoundUses::default();
-                uses.record_denial(
-                    &context,
-                    peer,
-                    &record,
-                    &input.use_name,
-                    request,
-                    behalf.as_ref().map(|live| live.delegate.principal),
-                )
-                .await?;
+                if let Err(failure) = uses
+                    .record_denial(
+                        &context,
+                        peer,
+                        &record,
+                        &input.use_name,
+                        request,
+                        behalf.as_ref().map(|live| live.delegate.principal),
+                    )
+                    .await
+                {
+                    tracing::warn!(outcome = %failure.outcome(), "could not record secret use refusal");
+                }
             }
             return Err(error);
         }

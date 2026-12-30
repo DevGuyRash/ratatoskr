@@ -523,6 +523,13 @@ pub async fn answer_gate(custodian: &Custodian, call: GateCall) -> GateAnswer {
                         .find(|((owner, _), item)| *owner == principal && item.seq == seq)
                         .map(|(_, item)| item),
                 };
+                if let Some(payload) = copy.and_then(|copy| copy.payload.as_ref()) {
+                    let bundle = crate::PolicyBundle::decode(&payload.policy)?;
+                    custodian
+                        .inner
+                        .designations
+                        .require_signed_version(state, &bundle.policy)?;
+                }
                 Ok(GateAnswer::RelayCopy(copy.cloned().map(Box::new)))
             })
             .await
