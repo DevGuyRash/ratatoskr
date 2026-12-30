@@ -7367,6 +7367,7 @@ async fn endpoint_questions(env: Env) {
     let nonce = || -> [u8; 32] { [random16(), random16()].concat().try_into().unwrap() };
 
     let feeds = |spaces: Vec<SpaceId>| FeedQuery {
+        control_after: None,
         nonce: nonce(),
         device: bob_id.device,
         spaces,

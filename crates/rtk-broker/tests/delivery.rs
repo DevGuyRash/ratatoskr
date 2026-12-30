@@ -3196,6 +3196,7 @@ async fn legacy_burn_page(env: Env) {
             body: rtk_codec::to_vec(
                 &Signed::sign(
                     rtk_broker::endpoint_feeds::FeedQuery {
+                        control_after: None,
                         nonce: [70; 32],
                         device: owner_id.device,
                         spaces: vec![space],
@@ -3280,6 +3281,7 @@ async fn assert_head_only_snapshot(
     key: &rtk_crypto::VerifyingKey,
 ) {
     let query = rtk_broker::endpoint_feeds::FeedQuery {
+        control_after: None,
         nonce: [82; 32],
         device: owner.id.device,
         spaces: vec![space],

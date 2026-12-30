@@ -152,6 +152,7 @@ impl Custodian {
                 return Ok(GateAnswer::Feed(progress.next.clone()));
             }
             let next = FeedQuery {
+                control_after: Some(Seq(0)),
                 device: envelope.device,
                 spaces: vec![record.space],
                 nonce: self.random(),

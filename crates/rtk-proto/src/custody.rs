@@ -70,13 +70,23 @@ impl Andon {
 /// A single sequenced change. Earlier senders replaced both bits.
 pub const ANDON_CONTROL: &str = "rtk-sdk.andon/2";
 pub const LEGACY_ANDON_CONTROL: &str = "rtk-sdk.andon";
-pub fn change(name: &str, body: &[u8]) -> Result<(AndonScope, Option<crate::AndonControl>, Andon), rtk_codec::Error> {
+pub fn change(
+    name: &str,
+    body: &[u8],
+) -> Result<(AndonScope, Option<crate::AndonControl>, Andon), rtk_codec::Error> {
     if name == LEGACY_ANDON_CONTROL {
         let (scope, state) = rtk_codec::from_slice(body)?;
         return Ok((scope, None, state));
     }
     let (scope, control, raised) = rtk_codec::from_slice(body)?;
-    Ok((scope, Some(control), Andon { pause_dispatch: raised, stop_execution: raised }))
+    Ok((
+        scope,
+        Some(control),
+        Andon {
+            pause_dispatch: raised,
+            stop_execution: raised,
+        },
+    ))
 }
 
 impl Andon {

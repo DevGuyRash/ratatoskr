@@ -113,6 +113,7 @@ where
     // PRD freshness bound, and cannot be mislabeled as having preceded this snapshot.
     let mut at = shared.now();
     let mut logs = Vec::with_capacity(query.spaces.len());
+    let mut custody = None;
     let mut scopes = BTreeMap::from([
         (Scope::Principal(caller.principal), None),
         (Scope::Org(caller.org), None),
@@ -135,7 +136,11 @@ where
     }
     for space in &query.spaces {
         let head = member_head(shared, *space, caller).await?;
-        let (through, _) = crate::space::observe(shared, *space, at).await?;
+        let observe_custody = (query.control_after.is_some() && query.spaces.len() == 1)
+            .then_some((caller.address(), caller.key));
+        let (through, _, observed) =
+            crate::space::observe(shared, *space, at, observe_custody).await?;
+        custody = observed;
         logs.push((*space, through));
         scopes.insert(Scope::Space(*space), Some(head));
     }
@@ -276,6 +281,7 @@ where
     };
     let snapshot = Signed::sign(
         FeedSnapshot {
+            custody,
             nonce: query.nonce,
             device: query.device,
             spaces: query.spaces.clone(),

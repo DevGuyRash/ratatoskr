@@ -3043,6 +3043,7 @@ pub async fn feeds(
     cursors: &[rtk_broker::endpoint_feeds::FeedCursor],
 ) -> Result<rtk_broker::endpoint_feeds::FeedSnapshot, Outcome> {
     let query = rtk_broker::endpoint_feeds::FeedQuery {
+        control_after: None,
         nonce: [random16(), random16()].concat().try_into().unwrap(),
         device: client.id.device,
         spaces: spaces.to_vec(),

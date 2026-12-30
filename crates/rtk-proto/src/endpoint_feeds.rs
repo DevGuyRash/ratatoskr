@@ -13,9 +13,10 @@ pub struct FeedCursor {
     pub hash: EntryHash,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FeedQuery {
     /// Custody's private replay cursor. A normal endpoint asks for no custody evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub control_after: Option<Seq>,
     pub nonce: [u8; 32],
     pub device: DeviceId,
@@ -23,6 +24,30 @@ pub struct FeedQuery {
     /// The endpoint's durable cursors, one per scope at most, positions above zero.
     pub cursors: Vec<FeedCursor>,
 }
+// The query is also part of the custodian's durable progress.
+impl<'de> Deserialize<'de> for FeedQuery {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            #[serde(default)]
+            control_after: crate::compat::Newer<Option<Seq>>,
+            nonce: [u8; 32],
+            device: DeviceId,
+            spaces: Vec<SpaceId>,
+            cursors: Vec<FeedCursor>,
+        }
+        let fields: Fields = crate::compat::fields(deserializer)?;
+        Ok(Self {
+            control_after: fields.control_after.0,
+            nonce: fields.nonce,
+            device: fields.device,
+            spaces: fields.spaces,
+            cursors: fields.cursors,
+        })
+    }
+}
+
 impl Statement for FeedQuery {
     fn statement_class(&self) -> StatementClass {
         StatementClass::new("ratatoskr.sdk.authority-feed-query", KeyClass::Device)

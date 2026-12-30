@@ -108,7 +108,6 @@ pub mod compat {
 }
 
 pub mod admission;
-pub mod custody;
 mod annotation;
 mod approval;
 mod authority;
@@ -120,6 +119,7 @@ mod ceremony;
 mod clear;
 mod consent;
 mod custodian;
+pub mod custody;
 mod effect;
 pub mod endpoint_feeds;
 mod error;

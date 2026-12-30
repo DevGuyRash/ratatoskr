@@ -28,8 +28,8 @@ use crate::outbox::{self, Compose, OutboxId};
 use crate::space;
 use crate::store::{Tx, kind};
 
-pub use rtk_proto::custody::{Andon, AndonScope};
 pub(crate) use rtk_proto::custody::{ANDON_CONTROL, LEGACY_ANDON_CONTROL};
+pub use rtk_proto::custody::{Andon, AndonScope};
 
 fn key(space: SpaceId, scope: AndonScope) -> Vec<u8> {
     let mut key = space.as_bytes().to_vec();
@@ -93,7 +93,9 @@ pub(crate) fn apply(
     }
     let mut kept = kept(tx, record.space)?;
     let (scope, control, state) = rtk_proto::custody::change(name, body)?;
-    let mut andon: Andon = tx.get(kind::ANDON, &key(record.space, scope))?.unwrap_or_default();
+    let mut andon: Andon = tx
+        .get(kind::ANDON, &key(record.space, scope))?
+        .unwrap_or_default();
     andon.update(control, state);
     let known = kept.entry(scope).or_default();
     known.update(control, Andon::default());
