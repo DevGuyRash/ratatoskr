@@ -102,6 +102,7 @@ fn named(name: &str) -> SystemInstaller {
         release: Some(at(".release")),
         conformance: Some(at(".conformance")),
         cell_init: None,
+        agent_image: None,
         gateway: None,
         release_trust: Some(Path::new(RELEASE).join("release-trust.rce")),
         bridges: Default::default(),

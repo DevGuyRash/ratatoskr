@@ -559,6 +559,15 @@ pub(super) fn start_starter(operator: u32) -> Result<()> {
     Ok(())
 }
 
+/// End the operator's starter, before its program is removed.
+pub(super) fn stop_starter(operator: u32) -> Result<()> {
+    printed(
+        LAUNCHCTL,
+        &["bootout", &format!("gui/{operator}/{STARTER}")],
+    )?;
+    Ok(())
+}
+
 fn begin(label: &str, socket: &Path) -> Result<()> {
     if loaded(label)?.is_none() {
         // One that an administrator disabled could not be loaded.

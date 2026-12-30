@@ -498,6 +498,7 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         executable: "/opt/ratatoskr/rtkd".into(),
         services: [Service::Endpoint, Service::Bridge(BridgePlatform::Slack)].into(),
         cells,
+        launcher: true,
     };
     assert_eq!(
         SystemInstall::launchd(&request(true))
@@ -511,7 +512,14 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         .into_iter()
         .map(|file| (file.relative_path.to_str().unwrap().to_owned(), file.text))
         .collect();
-    assert_eq!(files.len(), 4);
+    assert_eq!(files.len(), 6);
+    // Only the launcher is root. It gets no seeds, and the starter belongs to who logs in.
+    let launcher = &files["LaunchDaemons/org.ratatoskr.rtkd-launcher.plist"];
+    assert!(launcher.contains("<key>UserName</key><string>root</string>"));
+    assert!(launcher.contains("<string>sandbox-launcher</string></array>"));
+    let starter = &files["LaunchAgents/org.ratatoskr.rtkd-starter.plist"];
+    assert!(starter.contains("<string>agent-starter</string></array>"));
+    assert!(!starter.contains("UserName"));
     for (label, user, arguments) in [
         ("rtkd-run", "rtk-endpoint", &["run", "--service"][..]),
         (
@@ -531,7 +539,7 @@ fn launchd_definitions_give_each_service_and_custodian_its_own_user_and_seeds() 
         ),
     ] {
         let label = format!("org.ratatoskr.{label}");
-        let text = &files[&format!("{label}.plist")];
+        let text = &files[&format!("LaunchDaemons/{label}.plist")];
         let arguments: String = arguments
             .iter()
             .map(|argument| format!("<string>{argument}</string>"))
@@ -559,6 +567,7 @@ fn gateway_has_a_distinct_pair_of_accounts_and_its_own_link() {
         executable: "/opt/ratatoskr/rtkd".into(),
         services: [Service::Endpoint, Service::parse("gateway").unwrap()].into(),
         cells: false,
+        launcher: false,
     };
     let units = SystemInstall::systemd(&request).unwrap();
     let read = |name: &str| {
@@ -609,6 +618,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         executable: "/usr/bin/true".into(),
         services: [Service::Endpoint, Service::Bridge(BridgePlatform::Email)].into(),
         cells: false,
+        launcher: false,
     })
     .unwrap();
     let files = install.write(&target).unwrap();
@@ -700,6 +710,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
                 executable: invalid.into(),
                 services: [Service::Endpoint].into(),
                 cells: false,
+                launcher: false,
             })
             .is_err()
         );
@@ -709,6 +720,7 @@ fn systemd_generation_stages_one_custodian_and_one_user_per_service() {
         executable: "/usr/bin/true".into(),
         services: [Service::Endpoint, Service::Bridge(BridgePlatform::Voice)].into(),
         cells: false,
+        launcher: false,
     });
     if cfg!(feature = "voice") {
         assert!(
@@ -735,6 +747,7 @@ fn a_system_installation_requires_root_before_mutation() {
         release: Some("/dev/null".into()),
         conformance: None,
         cell_init: None,
+        agent_image: None,
         gateway: None,
         release_trust: None,
         bridges: Default::default(),

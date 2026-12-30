@@ -124,10 +124,6 @@ mod system {
         only_workspace_shared(&std::fs::read_to_string("/proc/self/mountinfo")?, workspace)
     }
     pub(in crate::sandbox) use crate::sandbox::linux::seccomp as filter;
-    /// Linux has no mode in which this process could only use what it has open.
-    pub fn close_in() -> Result<()> {
-        Ok(())
-    }
 
     /// Neither table may lead anywhere but to the machine itself.
     fn no_route_out(ipv4: &str, ipv6: &str) -> Result<()> {
@@ -273,15 +269,6 @@ mod system {
     pub fn filter() -> Result<()> {
         Ok(())
     }
-    /// Enter capability mode (Capsicum): from here on this process can use what it has open, and
-    /// neither open a path nor make a connection.
-    pub fn close_in() -> Result<()> {
-        capsicum::enter().map_err(|_| Error::absent("capability mode of the jail's guest"))?;
-        if !capsicum::sandboxed() {
-            return Err(Error::absent("capability mode of the jail's guest"));
-        }
-        Ok(())
-    }
 }
 
 /// Start the program and carry everything between it and the keeper until it has ended.
@@ -306,8 +293,6 @@ async fn attend(
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
-    // The program runs. What is left for this process is to carry bytes.
-    system::close_in()?;
     let gate = link.attach(GATE);
     let delivered = Arc::new(AtomicBool::new(false));
     let mut carrying = {

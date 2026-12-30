@@ -21,6 +21,27 @@ The guest reports before any other program runs in the container, and the launch
 
 The report is as good as the image. The operator builds it, as they choose the agent's program on Linux.
 
+## Who starts the machine
+
+| Who needs one | Who starts it |
+|---|---|
+| An agent that a message wakes | the keeper in the operator's session, with the operator's own runtime and image. The service counts it as unconfined, because only that account says otherwise. |
+| A delegate (D1) of a daemon somebody runs themselves on macOS | that daemon |
+| A delegate, or `rtk run` with a secret, of an installed service | the launcher service, `rtkd sandbox-launcher` (`rtkd-core/src/sandbox/launcher.rs`) |
+
+An installed service cannot run the runtimes itself. `container` registers its helpers with launchd in the domain that `launchctl managername` names: `System`, `Background` or `Aqua` (`Sources/ContainerPlugin/ServiceManager.swift`). Outside a person's session that is the system domain, where only root may do it. `wslc` keeps its sessions, storage and settings for each calling account (`WSLCSessionManager.cpp`), and for distributions WSL refuses LocalSystem (`LxssUserSessionFactory.cpp`, `WSL_E_LOCAL_SYSTEM_NOT_SUPPORTED`). So the launcher is root on macOS, and on Windows a service with a virtual account of its own. It alone has an unrestricted service SID, since `wslc` works by the account's token in directories that do not name the service. No documentation says whether `wslc` runs for such an account.
+
+The launcher admits the installation's services and custodians, which the kernel names, and starts one machine for each connection. It loads the image that the administrator gave with `--agent-image` (`image load --input`, in both runtimes) and reads nothing of what passes. Whoever ordered the machine speaks with the guest and checks its report. It refuses a workspace: the runtime would open the folder as the launcher's account.
+
+**A tool with a secret.** The custodian orders the machine, so the tool's raw output never reaches the endpoint. The endpoint sends the program, gets the gate's address, opens the session as on Linux and sends the bootstrap. The tool's connections go to the custodian's egress proxy as streams of the machine (`ToolConnections::Machine`). The exit code comes back with the scrubbed output.
+
+**A delegate.** The daemon serves its local API on the machine's streams, for that delegate alone.
+
+## The starter
+
+- macOS: a LaunchAgent in `/Library/LaunchAgents` is loaded for everybody who logs in. The program ends with success for every account but the operator's, and `KeepAlive` with `SuccessfulExit` false starts it again only after a failure ([Creating launchd jobs](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html); [launchd.plist(5)](https://keith.github.io/xcode-man-pages/launchd.plist.5.html)).
+- Windows: a task at the operator's logon with their interactive token and the least privileges ([Task Scheduler schema](https://learn.microsoft.com/en-us/windows/win32/taskschd/task-scheduler-schema)). `Repetition` without a duration tries it again every minute for ever, and `IgnoreNew` starts no second one while it runs.
+
 ## The image
 
 It is named `localhost/ratatoskr-agent:latest`, which no registry can serve. It holds the agents' programs, and the Linux `rtkd` and `rtk` of the same release for the machine's processor:
@@ -33,3 +54,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 ```
 
 Build it with `container build -t localhost/ratatoskr-agent:latest .` on macOS (after `container system start`), or with `wslc build -t localhost/ratatoskr-agent:latest .` on Windows. The `command` in `agents.toml` then names a program of the image.
+
+An installed service gets it as a file: `container image save --output agent-image.tar localhost/ratatoskr-agent:latest`, or the same with `wslc`, and then `--agent-image agent-image.tar` for the installer.

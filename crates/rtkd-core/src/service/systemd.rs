@@ -157,6 +157,11 @@ pub(super) fn start_starter(_operator: u32) -> Result<()> {
     Ok(())
 }
 
+/// The unit's own condition keeps it from starting again without the program.
+pub(super) fn stop_starter(_operator: u32) -> Result<()> {
+    Ok(())
+}
+
 /// Stop and disable what is there of `services`, before it is removed.
 pub(super) fn retire(root: &Path, services: &BTreeSet<Service>) -> Result<()> {
     // Only units that were put in place can be stopped and disabled.

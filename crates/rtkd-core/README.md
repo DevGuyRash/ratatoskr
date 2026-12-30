@@ -70,7 +70,9 @@ Veiled uses (PRD §7.11 T-CELL) need `--cell-init`: the conformance record names
 
 The service starts nothing in the operator's session, so an agent that a message wakes is started there by `rtkd agent-starter`, which the operator enables as the user unit `rtkd-starter.service` ([how](../rtk-cli/README.md#on-a-linux-system-install)). It connects to `/run/rtk-endpoint/starter.sock`, where the service admits the operator's account with the operator's own credential alone. The service sends the briefing and a credential for one run; the program comes from the operator's `agents.toml` and never from the service.
 
-Set `confined = true` for an agent on macOS or in a Windows system install, and it runs in a Linux virtual machine without a network. Install Apple's `container` or WSL 2.9.3 and [build the image](../../docs/notes/agent-machines.md#the-image) first; without them the agent isn't started, and `rtk adapter status` says what is missing. There the starter isn't registered for you: run `rtkd agent-starter` in your own session. On Windows its `agents.toml` is in `%APPDATA%\ratatoskr`. This has not been run on either system.
+Set `confined = true` for an agent on macOS or in a Windows system install, and it runs in a Linux virtual machine without a network. Install Apple's `container` or WSL 2.9.3 and [build the image](../../docs/notes/agent-machines.md#the-image) first; without them the agent isn't started, and `rtk adapter status` says what is missing. On Windows the starter reads `%APPDATA%\ratatoskr\agents.toml`. This has not been run on either system.
+
+The installers on macOS and Windows register the starter for the operator, start it at once if they are logged in and remove it with the installation. On macOS it is `/Library/LaunchAgents/org.ratatoskr.rtkd-starter.plist`, which ends at once for every other account, and on Windows the task `\Ratatoskr\agent-starter`.
 
 ## macOS system install
 
@@ -95,7 +97,8 @@ What differs from Linux:
 - launchd's definitions are `/Library/LaunchDaemons/org.ratatoskr.*.plist`. The services write what they report to `/var/log/ratatoskr`, one file each, which only root and that service can read.
 - Sockets are in `/var/lib/rtk-run`. Each service's seeds are in `/etc/ratatoskr/handed`, in files that it alone can read, because launchd hands over no secrets.
 - An access control list can let an account in where a file's mode does not show it. Any entry that allows something on the installed files, the stores or a directory above them withdraws SC-2, and the reason names the command that removes it.
-- `--root`, veiled cells and `rtk run` answer `capability-absent`. A secret is used with [`rtk secret use`](#secrets-through-the-local-api).
+- `rtk run` with a secret and confined delegates need `--agent-image FILE`: the [image](../../docs/notes/agent-machines.md#the-image) saved with `container image save`. The installer then also runs `org.ratatoskr.rtkd-launcher`, which starts the virtual machines as root, because `container` registers its services with launchd. Without the image both answer `capability-absent`. The tool or delegate is a Linux program of the image, and it sees no folder of the Mac.
+- `--root` and veiled cells answer `capability-absent`.
 - The keys are in files. This version uses neither the keychain nor the Secure Enclave, and its programs are not [signed for Apple](../../docs/RELEASING.md#before-the-first-signed-release).
 
 ## Windows system install
@@ -116,7 +119,8 @@ rtk install --system --operator alice --release-trust release-trust.rce --execut
 - Every service and every custodian is a Windows service with a virtual account of its own, such as `NT SERVICE\rtk-endpoint` and `NT SERVICE\rtk-custodian-endpoint`. Nobody can log on with one. The program is in `%ProgramFiles%\Ratatoskr`; the receipt, the configuration and the services' directories are in `%ProgramData%\Ratatoskr`. A service writes what it has to say to `service.log` in its directory, which administrators can read.
 - A custodian's keys are in a directory that only its account opens, under that account's data protection (DPAPI). Its pipe admits only the account of the service it was installed for.
 - **The operator must not administer the computer.** Programs of an administrator's account can make themselves elevated without a question, so nothing is out of their reach. The installer accepts such an account, says that the keys are not separated, and every status reports SC-3 with that reason. Members of Server Operators, Backup Operators and Hyper-V Administrators count too. The built-in administrator is refused.
-- `rtk run` confines nothing on Windows, so secrets are used through the custodian's bound adapters only. Veiled uses, `--cell-init` and `--root` are refused.
+- `rtk run` with a secret and confined delegates need `--agent-image FILE`: the [image](../../docs/notes/agent-machines.md#the-image) saved with `wslc image save`. The installer then also registers the service `rtk-launcher`, which starts the machines under a virtual account of its own. Nobody has shown that `wslc` works for such an account. Where it does not, both answer `capability-absent` with the reason. The tool or delegate is a Linux program of the image, and it sees no folder of the computer.
+- Veiled uses, `--cell-init` and `--root` are refused.
 - While an upgrade can still go back, the program it replaced lies beside the new one as `rtkd.replaced.exe`. If the new one does not start, run that with `install --system`.
 
 SC-2 needs the release signers' record for `windows-virtual-service-account` and this exact build. Without it the installation works and reports SC-3.

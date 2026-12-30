@@ -1205,6 +1205,10 @@ pub fn uninstall(root: &Path) -> Result<()> {
     removing.progress = Progress::Removing;
     write_receipt(root, &removing)?;
     manager::retire(root, &services)?;
+    // The operator's account may be gone, and its session with it.
+    if let Ok(operator) = super::installation::uid(&receipt.operator) {
+        manager::stop_starter(operator)?;
+    }
     for service in &services {
         remove_service(root, *service)?;
     }

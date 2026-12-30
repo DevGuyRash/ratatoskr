@@ -211,7 +211,7 @@ fn record<T: Serialize + for<'de> Deserialize<'de>>(path: &str) -> Result<T> {
         .map_err(|_| Error::refused(Outcome::SignatureInvalid, "installed signed record"))
 }
 
-fn uid(name: &str) -> Result<u32> {
+pub(super) fn uid(name: &str) -> Result<u32> {
     nix::unistd::User::from_name(name)
         .map_err(|_| Error::absent("installed account lookup"))?
         .map(|user| user.uid.as_raw())
