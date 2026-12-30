@@ -3,7 +3,7 @@
 use crate::protocol::{CreatorContext, GateAnswer, GateCall, IngestAnswer, ValueSource};
 use crate::{Custodian, Error, PolicyBundle, Result};
 use rtk_proto::{IngestOrigin, IngestRequest};
-use rtk_types::{CustodianClass, Outcome, RequestId, Timestamp};
+use rtk_types::{CustodianClass, Generation, Outcome, RequestId, SecretHandleId, Timestamp};
 use std::collections::BTreeMap;
 use tokio::{
     sync::Mutex,
@@ -14,6 +14,8 @@ use tokio::{
 pub(crate) type Entries = Mutex<BTreeMap<RequestId, Plan>>;
 
 pub(crate) struct Plan {
+    handle: SecretHandleId,
+    generation: Generation,
     creator: CreatorContext,
     request: IngestRequest,
     expires: Timestamp,
@@ -25,19 +27,12 @@ pub(super) async fn answer(custodian: &Custodian, call: GateCall) -> GateAnswer 
             creator,
             request,
             expires,
-        } => reserve(
-            custodian,
-            Plan {
-                creator,
-                request,
-                expires,
-            },
-        )
-        .await
-        .map_or_else(
-            |error| GateAnswer::Refused(error.outcome),
-            GateAnswer::Entry,
-        ),
+        } => reserve(custodian, creator, request, expires)
+            .await
+            .map_or_else(
+                |error| GateAnswer::Refused(error.outcome),
+                GateAnswer::Entry,
+            ),
         GateCall::ActivateEntry {
             creator,
             handle,
@@ -51,43 +46,64 @@ pub(super) async fn answer(custodian: &Custodian, call: GateCall) -> GateAnswer 
             }
             GateAnswer::Activated(Box::new(
                 custodian
-                    .activate_delivery(
+                    .activate_inner(
                         &creator,
                         handle,
                         &confirmation,
                         &device_key,
                         &grants,
                         &evidence,
+                        true,
                     )
-                    .await,
+                    .await
+                    .unwrap_or_else(|error| IngestAnswer::Refused(error.outcome)),
             ))
         }
         other => crate::serve::answer_gate(custodian, other).await,
     }
 }
 
-async fn reserve(custodian: &Custodian, plan: Plan) -> Result<RequestId> {
+impl Custodian {
+    /// Serialize cancellation with the handoff from a reservation to a staged import.
+    pub(crate) async fn cancel_entries(
+        &self,
+        handle: SecretHandleId,
+        ends: impl Fn(Generation) -> bool,
+    ) -> bool {
+        let mut entries = self.inner.entries.lock().await;
+        let before = entries.len();
+        entries.retain(|_, plan| plan.handle != handle || !ends(plan.generation));
+        entries.len() != before
+    }
+}
+
+async fn reserve(
+    custodian: &Custodian,
+    creator: CreatorContext,
+    request: IngestRequest,
+    expires: Timestamp,
+) -> Result<RequestId> {
     if custodian.custody().class != CustodianClass::Sc1 {
         return Err(Outcome::UnsupportedForRecipient.into());
     }
-    let request = &plan.request;
+    custodian.can_check_named_keys()?;
     if !(1..=crate::serve::MAX_VALUE_BYTES).contains(&request.value_len) {
         return Err(Error::malformed("entry length"));
     }
     let now = custodian.now();
     let bundle = PolicyBundle::decode(&request.policy)?;
-    custodian.check_request(&plan.creator, request, &bundle)?;
+    custodian.check_request(&creator, &request, &bundle)?;
     let policy = bundle.policy;
     let key = custodian.identity().custodian_key;
-    let owner = plan.creator.principal;
+    let owner = creator.principal;
     if request.origin != IngestOrigin::Import
         || !matches!(request.recipients.as_slice(), [r] if r.principal == owner && r.custodian_key == key)
         || !matches!(policy.recipients.as_slice(), [r] if r.principal == owner && r.custodian == key.into())
-        || plan.expires <= now
-        || plan.expires > policy.expires
-        || plan.expires
+        || expires <= now
+        || expires > policy.expires
+        || expires
             > now
-                .saturating_add(rtk_types::DurationMs::from_mins(15))
+                .saturating_add(crate::serve::IMPORT_PROPOSAL_LIFETIME)
                 .saturating_add(rtk_types::defaults::CLOCK_LEAD)
     {
         return Err(Error::policy(
@@ -97,10 +113,19 @@ async fn reserve(custodian: &Custodian, plan: Plan) -> Result<RequestId> {
     let id = RequestId::from_bytes(custodian.random());
     let mut entries = custodian.inner.entries.lock().await;
     entries.retain(|_, plan| plan.expires > now);
-    if entries.len() >= 32 || entries.contains_key(&id) {
+    if entries.len() >= crate::serve::MAX_ENTRY_PLANS || entries.contains_key(&id) {
         return Err(Outcome::Overloaded.into());
     }
-    entries.insert(id, plan);
+    entries.insert(
+        id,
+        Plan {
+            handle: policy.handle,
+            generation: policy.generation,
+            creator,
+            request,
+            expires,
+        },
+    );
     Ok(id)
 }
 
@@ -111,11 +136,14 @@ pub async fn serve_entries(custodian: Custodian, listener: rtk_ipc::IpcListener)
     loop {
         tokio::select! {
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            connection = listener.accept(), if tasks.len() < 8 => {
-                let connection = connection?;
+            connection = listener.accept(), if tasks.len() < crate::serve::MAX_ENTRY_CONNECTIONS => {
+                let Ok(connection) = connection else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
                 let custodian = custodian.clone();
                 tasks.spawn(async move {
-                    let _ = timeout(Duration::from_secs(180), async {
+                    let _ = timeout(Duration::from_secs(crate::serve::ENTRY_CONNECTION_MINUTES * 60), async {
                         let mut stream = connection.authenticate().await?;
                         let answer = enter(&custodian, &mut stream).await
                             .unwrap_or_else(|error| IngestAnswer::Refused(error.outcome));
@@ -155,16 +183,18 @@ async fn enter(
     if value.len() as u64 != length {
         return Err(Error::malformed("entry length"));
     }
-    let mut plan = custodian
-        .inner
-        .entries
-        .lock()
-        .await
+    // Hold the lock only after reading the bytes. An end racing the upload
+    // either removes this plan first or sees the resulting pending import.
+    let mut entries = custodian.inner.entries.lock().await;
+    let mut plan = entries
         .remove(&id)
         .filter(|p| p.expires > custodian.now())
         .ok_or(Outcome::NotFound)?;
     plan.creator.source = source;
     // The daemon's agent classifier describes another machine.
-    plan.creator.unconfined_same_user_agent = true;
-    Ok(custodian.put(&plan.creator, plan.request, value).await)
+    let mut exposure = crate::ingest::exposure(source, false);
+    exposure.push("an unconfined agent running as the custodian's OS user can see this import. Keep agents out of this account".into());
+    Ok(custodian
+        .put_with_exposure(&plan.creator, plan.request, value, exposure)
+        .await)
 }

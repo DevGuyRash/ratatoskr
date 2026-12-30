@@ -364,6 +364,8 @@ Replace the space, principal and expiry with yours. The expiry is in millisecond
 
 #### Local entry at the remote custodian
 
+First run `rtkd remote-custodian trust --state-dir DIR --connection connection.toml --fingerprint FINGERPRINT` on the custodian’s machine with the independently checked fingerprint and restart the service. Without those pins the custodian cannot verify the confirming device and refuses preparation with `capability-absent`.
+
 Set `origin` to `import` in that example. Name only the creating principal as recipient. On the daemon's machine run the first command below with metadata alone. An agent can instead call `secret.put` with `{"source":"custodian","metadata":…}`. The agent needs `secret:create`. A completed reply gives `entry`, `proposal` and `expires`. No value has been supplied yet.
 
 ```sh
@@ -377,7 +379,9 @@ rtk --state-dir /srv/custodian secret put --entry ENTRY --preview
 rtk --state-dir /srv/custodian secret put --entry ENTRY --value-file seed.bin
 ```
 
-For other values you can omit `--value-file` to type one line with echo off on Unix or pipe exactly `value_len` bytes through standard input. Never give a value as an argument. Keep agents out of this account. The command lists what could see the value before sealing. It reports `imported, pending-activation` and the proposal ID. Return to the daemon's machine and run `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'`. Give the result to `rtkd device confirm --state-dir DIR` on your separate confirming device. Check the policy again there, then give its answer to `rtk confirm --args @FILE` at the daemon. Finish within 15 minutes of preparation or by the policy expiry if sooner.
+The custodian accepts 1 byte through 1 MiB per value, up to 32 waiting plans and 8 simultaneous entry connections. A connection lasts at most three minutes. The command disconnects while you type, then reconnects and compares the entire plan before uploading. A changed plan stops the upload. The original deadline still applies.
+
+For other values you can omit `--value-file` to type one line with echo off on Unix or pipe exactly `value_len` bytes through standard input. Never give a value as an argument. Keep agents out of this account. The command lists what could see the value before sealing. It reports `imported, pending-activation` and the proposal ID, with an `Expires by` line in UTC. Return to the daemon's machine and run `rtk --json proposal get --args '{"proposal":"PROPOSAL"}'`. Give the result to `rtkd device confirm --state-dir DIR` on your separate confirming device. Check the policy again there, then give its answer to `rtk confirm --args @FILE` at the daemon. Finish within 15 minutes of preparation or by the policy expiry if sooner.
 
 A custodian on the daemon's machine answers `capability-absent` to this request. For `unsupported-for-recipient` check SC-1 in `rtk daemon status`. A wrong, spent or expired entry ID gives `not-found`. Restarting the custodian forgets unused entries. Ask for a new one if needed. A short or long file gives `malformed` and you can correct it and retry the same entry. If the upload answer was lost, try the confirmation before preparing a replacement.
 

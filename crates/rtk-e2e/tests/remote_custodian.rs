@@ -346,6 +346,21 @@ async fn local_entry_at_the_remote_custodian() {
     let other = rtk_types::RequestId::from_bytes([0; 16]).to_string();
     assert_eq!(enter(&other)["outcome"], "not-found");
     let entry = result["entry"].as_str().unwrap();
+    let too_long = std::process::Command::new(&cli)
+        .env_clear()
+        .args(["--json", "--state-dir"])
+        .arg(home.join("a".repeat(110)))
+        .args(["secret", "put", "--entry", entry, "--preview"])
+        .output()
+        .unwrap();
+    let refused: Value = serde_json::from_slice(&too_long.stdout).unwrap();
+    assert_eq!(refused["reply"]["outcome"], "malformed", "{refused}");
+    assert!(
+        refused["reply"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("shorter --state-dir")
+    );
     let preview = std::process::Command::new(&cli)
         .env_clear()
         .args(["--json", "--state-dir"])
@@ -360,12 +375,17 @@ async fn local_entry_at_the_remote_custodian() {
     std::fs::write(&file, &seed[..seed.len() - 1]).unwrap();
     assert_eq!(enter(entry)["outcome"], "malformed");
     std::fs::write(&file, &*seed).unwrap();
+    check_reconnected_upload(&cli, &file, entry, &preview["import"]).await;
     let pending = enter(entry);
     assert_eq!(
         pending["outcome"], "imported, pending-activation",
         "{pending}"
     );
-    assert!(pending["reason"].as_str().unwrap().contains("backup"));
+    let reason = pending["reason"].as_str().unwrap();
+    let expires: rtk_types::Timestamp = serde_json::from_value(result["expires"].clone()).unwrap();
+    assert!(reason.contains("backup"));
+    assert!(reason.contains(&format!("\nExpires by {}", expires.rfc3339())));
+    assert!(!reason.contains("generate") && !reason.contains("exchange"));
     assert_eq!(pending["proposal_id"], result["proposal"]);
     assert_eq!(enter(entry)["outcome"], "not-found");
     let space = desk.up.solo.space;
@@ -401,6 +421,90 @@ async fn local_entry_at_the_remote_custodian() {
     );
     stop.send(()).unwrap();
     serving.await.unwrap().unwrap();
+}
+
+/// Exercise the CLI against a local IPC peer that changes the policy between
+/// previews, then one that keeps it but refuses the value on entropy grounds.
+async fn check_reconnected_upload(
+    cli: &std::path::Path,
+    file: &std::path::Path,
+    entry: &str,
+    preview: &Value,
+) {
+    use rtk_custodian::protocol::{EntryPreview, IngestAnswer};
+    use std::io::Write;
+
+    let home = rtk_testkit::private_tempdir().unwrap();
+    let socket = home.path().join("remote-custodian/entry.sock");
+    let mut seed = zeroize::Zeroizing::new([0; 32]);
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut *seed);
+    let (tokens, _) = rtkd_core::api::bootstrap_token(seed.clone()).unwrap();
+    let listener = rtk_ipc::IpcListener::bind(
+        &socket,
+        rtk_ipc::PeerAuthorization::for_current_user(tokens),
+    )
+    .await
+    .unwrap();
+    rtk_crypto::private_fs::create(socket.with_extension("token"))
+        .unwrap()
+        .write_all(&*seed)
+        .unwrap();
+
+    for changed in [true, false] {
+        let mut plan: EntryPreview = serde_json::from_value(preview.clone()).unwrap();
+        let peer = async {
+            for second in [false, true] {
+                let mut stream = listener
+                    .accept()
+                    .await
+                    .unwrap()
+                    .authenticate()
+                    .await
+                    .unwrap();
+                stream.recv().await.unwrap();
+                if second && changed {
+                    plan.policy.expires = plan.expires;
+                }
+                stream
+                    .send(&rtk_codec::to_vec(&plan).unwrap())
+                    .await
+                    .unwrap();
+                let bytes = stream.recv_secret(plan.value_len as usize).await;
+                if !second || changed {
+                    assert!(bytes.is_err(), "no value before checking the second policy");
+                } else {
+                    assert_eq!(bytes.unwrap().len() as u64, plan.value_len);
+                    let refusal = IngestAnswer::Refused(rtk_types::Outcome::BoundViolated {
+                        parameter: rtk_types::Param::QL,
+                    });
+                    stream
+                        .send(&rtk_codec::to_vec(&refusal).unwrap())
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        let mut command = tokio::process::Command::new(cli);
+        command
+            .env_clear()
+            .kill_on_drop(true)
+            .args(["--json", "--state-dir"])
+            .arg(home.path())
+            .args(["secret", "put", "--entry", entry, "--value-file"])
+            .arg(file);
+        let ((), output) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(peer, command.output())
+        })
+        .await
+        .unwrap();
+        let reply: Value = serde_json::from_slice(&output.unwrap().stdout).unwrap();
+        let reason = reply["reply"]["reason"].as_str().unwrap();
+        assert!(reason.contains(if changed {
+            "plan changed"
+        } else {
+            "stronger value"
+        }));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

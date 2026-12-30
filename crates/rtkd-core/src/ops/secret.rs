@@ -488,14 +488,16 @@ pub(super) fn check_entry(
     }
     if !(1..=rtk_custodian::serve::MAX_VALUE_BYTES).contains(&input.metadata.value_len) {
         return Err(Error::malformed(
-            "supply value_len in bytes, from 1 through 1048576",
+            "supply value_len in bytes, from 1 byte through 1 MiB",
         ));
     }
     #[cfg(feature = "remote-custodian")]
     if let Some(reason) = peer.withheld() {
         return Err(Error::refused(Outcome::UnsupportedForRecipient, reason));
     }
-    Ok(())
+    peer.checks_named_keys().map_err(|_| Error::absent(
+        "run rtkd remote-custodian trust on the custodian's machine and restart it before preparing an entry",
+    ))
 }
 
 async fn prepare_put(
@@ -709,7 +711,7 @@ async fn prepare_put(
         &slot,
         current.as_ref(),
         &Recipients { others, local },
-        rtk_types::DurationMs::from_mins(15),
+        rtk_custodian::serve::IMPORT_PROPOSAL_LIFETIME,
         &endpoint,
         &context,
     )

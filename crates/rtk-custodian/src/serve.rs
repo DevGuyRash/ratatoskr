@@ -26,6 +26,14 @@ use zeroize::Zeroizing;
 
 /// Largest secret value the ingest socket accepts.
 pub const MAX_VALUE_BYTES: u64 = 1024 * 1024;
+/// Maximum waiting local entry plans at a remote custodian.
+pub const MAX_ENTRY_PLANS: usize = 32;
+/// Maximum simultaneous connections on the creator's entry socket.
+pub const MAX_ENTRY_CONNECTIONS: usize = 8;
+/// One connection covers authentication, preview and upload.
+pub const ENTRY_CONNECTION_MINUTES: u64 = 3;
+/// Upper bound on the activation proposal and its local entry plan.
+pub const IMPORT_PROPOSAL_LIFETIME: rtk_types::DurationMs = rtk_types::DurationMs::from_mins(15);
 /// Value frames of `rtk secret put` carry at most this many bytes.
 pub const VALUE_CHUNK: usize = 64 * 1024;
 /// Connections served at once on both sockets together.
