@@ -67,13 +67,21 @@ pub const MACOS_SERVICE_IDENTITY: &str = "macos-system-service-identity";
 /// The same for [`CustodianConstruction::WindowsServiceAccount`].
 pub const WINDOWS_SERVICE_ACCOUNT: &str = "windows-virtual-service-account";
 
+/// Namespaces, Landlock and a system-call filter on Linux.
+pub const LINUX_CONFINEMENT: &str = "linux-userns-landlock-seccomp";
+/// A Linux virtual machine under Apple's Virtualization framework, without a network.
+pub const MACOS_MACHINE: &str = "macos-virtualization-linux-vm";
+/// The same in the virtual machine of WSL containers.
+pub const WINDOWS_MACHINE: &str = "windows-wsl-linux-vm";
+
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct PlatformRow {
     pub platform: Platform,
     pub install: InstallType,
     pub tier_one: bool,
     pub custodian: CustodianConstruction,
-    pub sandbox_built: bool,
+    /// The confinement this build has for agents there (X2), as reports name it.
+    pub sandbox: Option<&'static str>,
 }
 /// This table describes constructions actually shipped by this build, not hypothetical VMs,
 /// jails or sibling containers. Remote use-API custody is orthogonal to these local rows.
@@ -83,105 +91,105 @@ pub const PLATFORM_TABLE: &[PlatformRow] = &[
         install: InstallType::User,
         tier_one: true,
         custodian: CustodianConstruction::LinuxConfinement,
-        sandbox_built: true,
+        sandbox: Some(LINUX_CONFINEMENT),
     },
     PlatformRow {
         platform: Platform::Linux,
         install: InstallType::System,
         tier_one: true,
         custodian: CustodianConstruction::LinuxIdentity,
-        sandbox_built: true,
+        sandbox: Some(LINUX_CONFINEMENT),
     },
     PlatformRow {
         platform: Platform::Linux,
         install: InstallType::Container,
         tier_one: true,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: true,
+        sandbox: Some(LINUX_CONFINEMENT),
     },
     PlatformRow {
         platform: Platform::MacOs,
         install: InstallType::User,
         tier_one: true,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: Some(MACOS_MACHINE),
     },
     PlatformRow {
         platform: Platform::MacOs,
         install: InstallType::System,
         tier_one: true,
         custodian: CustodianConstruction::MacOsIdentity,
-        sandbox_built: false,
+        sandbox: Some(MACOS_MACHINE),
     },
     PlatformRow {
         platform: Platform::MacOs,
         install: InstallType::Container,
         tier_one: true,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: None,
     },
     PlatformRow {
         platform: Platform::Windows,
         install: InstallType::User,
         tier_one: true,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: None,
     },
     PlatformRow {
         platform: Platform::Windows,
         install: InstallType::System,
         tier_one: true,
         custodian: CustodianConstruction::WindowsServiceAccount,
-        sandbox_built: false,
+        sandbox: Some(WINDOWS_MACHINE),
     },
     PlatformRow {
         platform: Platform::Windows,
         install: InstallType::Container,
         tier_one: true,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: None,
     },
     PlatformRow {
         platform: Platform::FreeBsd,
         install: InstallType::User,
         tier_one: false,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: None,
     },
     PlatformRow {
         platform: Platform::FreeBsd,
         install: InstallType::System,
         tier_one: false,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: None,
     },
     PlatformRow {
         platform: Platform::FreeBsd,
         install: InstallType::Container,
         tier_one: false,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: None,
     },
     PlatformRow {
         platform: Platform::Other,
         install: InstallType::User,
         tier_one: false,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: None,
     },
     PlatformRow {
         platform: Platform::Other,
         install: InstallType::System,
         tier_one: false,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: None,
     },
     PlatformRow {
         platform: Platform::Other,
         install: InstallType::Container,
         tier_one: false,
         custodian: CustodianConstruction::Absent,
-        sandbox_built: false,
+        sandbox: None,
     },
 ];
 
@@ -249,11 +257,11 @@ pub fn classify(
 ) -> Placement {
     let baseline = unconfined(platform, install);
     let row = baseline.row;
-    let confined = row.is_some_and(|r| r.sandbox_built) && agent == EnforcementClass::X2;
+    let confinement = row
+        .and_then(|row| row.sandbox)
+        .filter(|_| agent == EnforcementClass::X2);
     let (isolated, construction) = match row.map(|r| r.custodian) {
-        Some(CustodianConstruction::LinuxConfinement) => {
-            (confined, "linux-userns-landlock-seccomp")
-        }
+        Some(CustodianConstruction::LinuxConfinement) => (confinement.is_some(), LINUX_CONFINEMENT),
         Some(CustodianConstruction::LinuxIdentity) => {
             (custody == CustodianClass::Sc2, LINUX_SERVICE_IDENTITY)
         }
@@ -280,11 +288,11 @@ pub fn classify(
     } else {
         baseline.sc
     };
-    let x = if confined {
+    let x = if let Some(construction) = confinement {
         reported(
             EnforcementClass::X2,
             "enforced-conditional on confinement",
-            "linux-userns-landlock-seccomp",
+            construction,
         )
     } else if agent == EnforcementClass::X0 {
         reported(EnforcementClass::X0, "advisory, no bound", "none")

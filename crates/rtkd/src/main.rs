@@ -704,9 +704,9 @@ enum Command {
     #[command(hide = true)]
     AgentKeeper,
     /// Start the agents that messages wake, in this session, for the installed endpoint service
-    /// (§17.5 system install). `rtkd-starter.service` of your user services runs it. What it
-    /// starts is in `~/.config/ratatoskr/agents.toml`.
-    #[cfg(target_os = "linux")]
+    /// (§17.5 system install). On Linux `rtkd-starter.service` of your user services runs it. What
+    /// it starts is in your own `agents.toml`: see the operator guide for its place.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     AgentStarter,
     /// Managed custodian role; bootstrap is received on the supervisor's private pipe.
     Custodian {
@@ -1134,7 +1134,7 @@ fn execute(cli: Cli) -> Result<()> {
         Command::Witness { .. } => (Program::Witness, None),
         #[cfg(any(unix, windows))]
         Command::AgentKeeper => (Program::Keeper, None),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::AgentStarter => (Program::Starter, None),
         #[cfg(feature = "remote-custodian")]
         Command::RemoteCustodian { .. } => (Program::Custodian, None),
@@ -1146,7 +1146,7 @@ fn execute(cli: Cli) -> Result<()> {
         Command::Server { step } => runtime()?.block_on(server::run(step)),
         #[cfg(any(unix, windows))]
         Command::AgentKeeper => rtkd_core::agent::keeper::run(),
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Command::AgentStarter => runtime()?.block_on(rtkd_core::agent::starter::run()),
         #[cfg(any(unix, windows))]
         Command::Device { step } => runtime()?.block_on(async {
@@ -2824,7 +2824,7 @@ async fn run(
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let api = LocalApi::bind(&socket, caller, tokens, executor, config.loopback()).await?;
         // An installed service starts nothing itself: its operator's session does (§17.5).
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let host = match &installed {
             Some((service @ Service::Endpoint, custodian)) => {
                 let operator = custodian.installation().operator_uid();
@@ -2834,12 +2834,6 @@ async fn run(
                 )
             }
             _ => rtkd_core::agent::Host::Here,
-        };
-        // No starter runs on macOS and Windows, and the service's own account must start no agent.
-        #[cfg(any(target_os = "macos", windows))]
-        let host = match &installed {
-            Some(_) => rtkd_core::agent::Host::Nowhere,
-            None => rtkd_core::agent::Host::Here,
         };
         #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         let host = rtkd_core::agent::Host::Here;

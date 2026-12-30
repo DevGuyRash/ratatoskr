@@ -43,7 +43,11 @@ const AGAIN: Duration = Duration::from_secs(2);
 const MAX_CREDENTIAL: usize = 4096;
 
 /// Why no wake starts an agent of a system install, for `rtk adapter status`.
-pub(super) const ABSENT: &str = "nothing starts it: run `systemctl --user enable --now rtkd-starter` as the account that operates this service";
+pub(super) const ABSENT: &str = if cfg!(target_os = "linux") {
+    "nothing starts it: run `systemctl --user enable --now rtkd-starter` as the account that operates this service"
+} else {
+    "nothing starts it: run `rtkd agent-starter` in the session of the account that operates this service"
+};
 
 /// One run for the starter. It names the agent and no program.
 #[derive(Serialize, Deserialize)]
@@ -305,17 +309,24 @@ pub struct Place {
 impl Place {
     /// The places of the account this process runs under, for the installed `service`.
     fn of_session(service: &Access) -> Result<Self> {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
-        let base = |variable: &str, beneath: &str| {
+        let own = |variable: &str| {
             std::env::var_os(variable)
                 .map(PathBuf::from)
                 .filter(|path| path.is_absolute())
-                .or_else(|| Some(home.as_ref()?.join(beneath)))
-                .ok_or_else(|| Error::absent("the agent starter needs HOME"))
+        };
+        let base = |variable: &str, beneath: &str| {
+            own(variable)
+                .or_else(|| Some(own("HOME")?.join(beneath)))
+                .ok_or_else(|| Error::absent("the agent starter needs its account's folders"))
+        };
+        let (configuration, state) = if cfg!(windows) {
+            ("APPDATA", "LOCALAPPDATA")
+        } else {
+            ("XDG_CONFIG_HOME", "XDG_STATE_HOME")
         };
         Ok(Self {
-            programs: base("XDG_CONFIG_HOME", ".config")?.join("ratatoskr/agents.toml"),
-            state: base("XDG_STATE_HOME", ".local/state")?.join("ratatoskr-starter"),
+            programs: base(configuration, ".config")?.join("ratatoskr/agents.toml"),
+            state: base(state, ".local/state")?.join("ratatoskr-starter"),
             executable: crate::process::program()?,
             api: service.socket.clone(),
             service: service.server_uid,
@@ -476,9 +487,13 @@ async fn answer_all(stream: &mut LocalStream, runs: &mut Runs<'_>) -> Result<()>
 /// installation is gone, and with an error when an upgrade replaced this executable; the user's
 /// service manager then starts the new one.
 pub async fn run() -> Result<()> {
-    if nix::unistd::geteuid().is_root() {
+    #[cfg(unix)]
+    let administrator = nix::unistd::geteuid().is_root();
+    #[cfg(windows)]
+    let administrator = rtk_ipc::current_user_id() == rtk_ipc::ADMINISTRATORS;
+    if administrator {
         return Err(Error::denied(
-            "agents are started by the account that operates the service, never by root",
+            "agents are started by the account that operates the service, never by an administrator",
         ));
     }
     let mut held = Held::default();

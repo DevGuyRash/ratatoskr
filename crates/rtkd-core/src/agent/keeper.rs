@@ -1,7 +1,8 @@
 //! The keeper process of an activated agent (PRD §11.7, §12.6, §17.5): `rtkd agent-keeper`.
 //!
-//! `rtk-adapters` owns its protocol. This module supplies the platform's confinement: the
-//! launcher's X2 construction, whose only route out is the local API of the agent's own daemon.
+//! `rtk-adapters` owns its protocol. This module supplies the platform's confinement, X2: the
+//! launcher's construction on Linux, and a virtual machine on macOS and Windows. The only route
+//! out of either is the local API of the agent's own daemon.
 use crate::{Error, Result};
 use rtk_adapters::activation::{Confined, RunSettings};
 use rtk_types::HasOutcome;
@@ -12,7 +13,17 @@ pub fn run() -> Result<()> {
         .map_err(|error| Error::refused(error.outcome(), "agent keeper"))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "macos", windows))]
+fn confine(
+    settings: &RunSettings,
+    briefing: String,
+) -> std::result::Result<Box<dyn Confined>, String> {
+    machine::confine(settings, briefing)
+        .map(|agent| Box::new(agent) as Box<dyn Confined>)
+        .map_err(|error| error.reason().unwrap_or("virtual machine").to_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn confine(_: &RunSettings, _: String) -> std::result::Result<Box<dyn Confined>, String> {
     Err("agent confinement is not built for this platform".into())
 }
@@ -25,6 +36,137 @@ fn confine(
     linux::confine(settings, briefing)
         .map(|agent| Box::new(agent) as Box<dyn Confined>)
         .map_err(|error| error.context().unwrap_or("sandbox I/O").to_owned())
+}
+
+/// The agent in a virtual machine of its own ([`crate::sandbox::machine`]). Its command is one of
+/// the operator's image, which also holds the `rtk` it reaches the daemon with.
+#[cfg(any(target_os = "macos", windows))]
+mod machine {
+    use super::*;
+    use crate::platform::{
+        AgentPlacement, ClassContext, HostProbe, InstallType, Platform, classify,
+    };
+    use crate::sandbox::{
+        SandboxRequest, ToolBootstrap,
+        machine::{Machine, Runtime, WORKSPACE},
+    };
+    use rtk_adapters::activation::RunClass;
+    use rtk_types::EnforcementClass;
+    use std::{collections::BTreeMap, io, path::PathBuf};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    pub(super) struct Cell {
+        runtime: tokio::runtime::Runtime,
+        machine: Machine,
+        class: RunClass,
+        unread: bool,
+    }
+    impl Confined for Cell {
+        fn class(&self) -> RunClass {
+            self.class
+        }
+        fn try_wait(&mut self) -> io::Result<Option<Option<i32>>> {
+            let ended = self.machine.try_wait().map_err(io::Error::other)?;
+            Ok(ended.map(|ended| {
+                self.unread = ended.unread;
+                ended.code
+            }))
+        }
+        fn terminate(&mut self) {
+            self.runtime.block_on(self.machine.terminate());
+        }
+        fn left_unread(&mut self) -> bool {
+            self.unread
+        }
+    }
+
+    pub(super) fn confine(settings: &RunSettings, briefing: String) -> Result<Cell> {
+        // §17.5 names no such construction for a user install of Windows.
+        let installed = crate::service::Installation::for_service()
+            .and_then(|installation| installation.verify_self())
+            .is_ok();
+        let install = if installed {
+            InstallType::System
+        } else {
+            InstallType::User
+        };
+        let mut environment: BTreeMap<String, String> =
+            settings.environment.0.iter().cloned().collect();
+        let api = environment
+            .remove("RTK_API_SOCKET")
+            .map(PathBuf::from)
+            .ok_or_else(|| Error::malformed("agent API socket"))?;
+        let mut request = SandboxRequest::new(settings.command.program());
+        request.args = settings.command.args().to_vec();
+        request.workspace = Some(settings.workspace.canonicalize()?);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()?;
+        let mut machine = runtime.block_on(Runtime::installed()?.launch(request))?;
+        let report = classify(
+            &HostProbe::unsupported(Platform::current()),
+            ClassContext {
+                install,
+                agent: AgentPlacement::Confined(machine.evidence()),
+                ..Default::default()
+            },
+        );
+        if report.x.class != EnforcementClass::X2 {
+            runtime.block_on(machine.terminate());
+            return Err(Error::absent(
+                "agents are confined only by a system install on this system",
+            ));
+        }
+        let class = RunClass {
+            enforcement: report.x.class,
+            custodian: report.sc.class,
+        };
+        // Nothing of the host's file system is there, so its paths mean nothing inside.
+        environment.insert(
+            "PATH".into(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+        );
+        environment.insert("HOME".into(), WORKSPACE.into());
+        environment.insert("RTK_API_LOOPBACK".into(), machine.address().to_string());
+        let gate = runtime.block_on(machine.release(&ToolBootstrap {
+            environment,
+            files: BTreeMap::new(),
+        }))?;
+        let mut connections = machine
+            .connections()
+            .ok_or_else(|| Error::malformed("machine started twice"))?;
+        // The API checks every request's credential; this adds none and reads nothing.
+        runtime.spawn(async move {
+            while let Some(mut inside) = connections.recv().await {
+                let api = api.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut outside) = rtk_ipc::connect_stream(&api).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inside, &mut outside).await;
+                    }
+                });
+            }
+        });
+        let (mut output, mut input) = tokio::io::split(gate);
+        runtime.spawn(async move {
+            // The end of the briefing is the agent's end of input.
+            if input.write_all(briefing.as_bytes()).await.is_ok() {
+                let _ = input.shutdown().await;
+            }
+        });
+        runtime.spawn(async move {
+            // What the agent prints can repeat sealed content; it is kept nowhere.
+            let mut printed = [0; 4096];
+            while matches!(output.read(&mut printed).await, Ok(length) if length > 0) {}
+        });
+        Ok(Cell {
+            runtime,
+            machine,
+            class,
+            unread: false,
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]

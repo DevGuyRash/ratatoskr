@@ -205,8 +205,9 @@ impl Service {
         Path::new(RUNTIME).join(self.user()).join("rtkd.sock")
     }
     /// The socket on which it takes in the starter its operator runs ([`crate::agent::starter`]).
+    #[cfg(not(windows))]
     pub fn starter_socket(self) -> PathBuf {
-        Path::new("/run").join(self.user()).join("starter.sock")
+        Path::new(RUNTIME).join(self.user()).join("starter.sock")
     }
     /// The directory the keys of the custodian that serves it are under ([`custody_root`]).
     #[cfg(not(windows))]

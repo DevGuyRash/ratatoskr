@@ -102,7 +102,7 @@ serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
 tokio-rustls.workspace = true
 toml = { workspace = true, features = ["display"] }
@@ -154,6 +154,10 @@ ssh-key.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["ptrace", "uio"] }
+
+[[test]]
+name = "agent_machine"
+harness = false
 
 [[test]]
 name = "processes"

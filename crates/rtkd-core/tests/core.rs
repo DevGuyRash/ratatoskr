@@ -399,8 +399,8 @@ fn every_platform_row_keeps_unbuilt_or_unlaunched_constructions_absent() {
 #[test]
 fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
     for (platform, construction) in [
-        (Platform::MacOs, "Virtualization"),
-        (Platform::Windows, "Hyper-V/WSL2"),
+        (Platform::MacOs, "virtual machine"),
+        (Platform::Windows, "user installs"),
         (Platform::FreeBsd, "jail/VNET"),
     ] {
         let host = HostProbe::unsupported(platform);
@@ -436,6 +436,16 @@ fn unavailable_reports_name_constructions_failed_layers_and_s2_guidance() {
                 })
         );
     }
+    // §17.5: agents of a Windows system install are confined in a virtual machine, and what
+    // is missing for it is said.
+    let mut host = HostProbe::unsupported(Platform::Windows);
+    host.sandbox.failed_layer = Some("no image".into());
+    let context = ClassContext {
+        install: InstallType::System,
+        ..Default::default()
+    };
+    let missing = classify(&host, context).x2_unavailable.unwrap().reason;
+    assert!(missing.contains("virtual machine") && missing.contains("no image"));
     let mut host = HostProbe::unsupported(Platform::Linux);
     host.sandbox.failed_layer = Some("Landlock FullyEnforced".into());
     let report = classify(&host, ClassContext::default());

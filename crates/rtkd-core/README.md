@@ -70,6 +70,8 @@ Veiled uses (PRD §7.11 T-CELL) need `--cell-init`: the conformance record names
 
 The service starts nothing in the operator's session, so an agent that a message wakes is started there by `rtkd agent-starter`, which the operator enables as the user unit `rtkd-starter.service` ([how](../rtk-cli/README.md#on-a-linux-system-install)). It connects to `/run/rtk-endpoint/starter.sock`, where the service admits the operator's account with the operator's own credential alone. The service sends the briefing and a credential for one run; the program comes from the operator's `agents.toml` and never from the service.
 
+Set `confined = true` for an agent on macOS or in a Windows system install, and it runs in a Linux virtual machine without a network. Install Apple's `container` or WSL 2.9.3 and [build the image](../../docs/notes/agent-machines.md#the-image) first; without them the agent isn't started, and `rtk adapter status` says what is missing. There the starter isn't registered for you: run `rtkd agent-starter` in your own session. On Windows its `agents.toml` is in `%APPDATA%\ratatoskr`. This has not been run on either system.
+
 ## macOS system install
 
 **Do not count on it yet.** The [installation test](../rtk-e2e/tests/system_install_macos.rs) assumes a disposable Mac where only the account running the job can use sudo without a password. The operator is a separate administrator with no cached authorization. On the first GitHub runner, every administrator could use sudo without a password. The operator could become root and restart the custodian. The workflow now removes that group-wide exception before the test.

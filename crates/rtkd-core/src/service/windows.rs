@@ -137,6 +137,13 @@ impl Service {
             .join("run")
             .join("rtkd.sock")
     }
+    /// The path that names the pipe it takes in the starter of its operator by
+    /// ([`crate::agent::starter`]).
+    pub fn starter_socket(self) -> PathBuf {
+        service_directory(&self.user())
+            .join("run")
+            .join("starter.sock")
+    }
     /// The directory the keys of the custodian that serves it are under: private to that
     /// custodian's account, and what a client observes to verify that they are.
     pub fn custody_root(self) -> PathBuf {

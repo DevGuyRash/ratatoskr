@@ -1,4 +1,6 @@
-//! Linux X2: fresh re-exec, user/mount/PID/network namespaces, private root, Landlock and seccomp.
+//! X2 (§17.5). On macOS and Windows the program runs in a Linux virtual machine without a network:
+//! [`machine`] starts it and [`guest`] is its other end. The rest of this file is the Linux
+//! construction: fresh re-exec, user/mount/PID/network namespaces, private root, Landlock and seccomp.
 //! `nix`, `landlock`, `seccompiler` and std's process API supply safe wrappers. PID namespace
 //! entry uses a second `Command` re-exec instead of a first-party unsafe fork/pre-exec hook.
 use crate::{Error, Result};
@@ -7,6 +9,13 @@ use rtk_types::HasOutcome;
 use rtk_types::Outcome;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
+
+#[cfg(target_os = "linux")]
+mod guest;
+#[cfg(any(unix, windows))]
+mod link;
+#[cfg(any(unix, windows))]
+pub mod machine;
 
 const MAX_PLAN: usize = 64 * 1024;
 #[cfg(target_os = "linux")]
@@ -38,7 +47,15 @@ impl SandboxRequest {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        if !self.executable.is_absolute() || self.args.len() > 256 || self.environment.len() > 128 {
+        if !self.executable.is_absolute() {
+            return Err(Error::malformed("sandbox command bounds"));
+        }
+        self.validate_content()
+    }
+    /// What holds for a program of any file system. One in a virtual machine is named as that
+    /// machine's image has it.
+    fn validate_content(&self) -> Result<()> {
+        if self.args.len() > 256 || self.environment.len() > 128 {
             return Err(Error::malformed("sandbox command bounds"));
         }
         if self.tools.len() > 8
@@ -183,6 +200,15 @@ pub fn reexec_entry() -> Result<Option<i32>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_none_or(|a| a != "sandbox") {
         return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    if let [_, stage] = args.as_slice() {
+        if stage == "guest" {
+            return guest::run().map(Some);
+        }
+        if stage == "guest-program" {
+            return guest::program().map(Some);
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -782,50 +808,65 @@ mod linux {
         if let Some(listener) = proxy_listener {
             crate::descriptor::send(std::io::stdin(), &listener)?;
             drop(listener);
-            // Read without a buffer: what follows the bootstrap is the program's own input, and
-            // whatever a buffer took of it would be lost to the program.
-            let mut input =
-                fs::File::from(std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?);
-            let mut prefix = [0; 4];
-            use std::io::Read;
-            input.read_exact(&mut prefix)?;
-            let length = u32::from_be_bytes(prefix) as usize;
-            if length > MAX_PLAN {
-                return Err(Error::malformed("tool bootstrap bounds"));
-            }
-            let mut bytes = vec![0; length];
-            input.read_exact(&mut bytes)?;
-            let bootstrap: ToolBootstrap =
-                serde_json::from_slice(&bytes).map_err(|_| Error::malformed("tool bootstrap"))?;
-            let mut validated = request.clone();
-            validated.environment = bootstrap.environment;
-            validated.validate()?;
-            environment = validated.environment;
-            for (name, content) in bootstrap.files {
-                if !valid_file_name(&name) {
-                    return Err(Error::malformed("tool bootstrap file"));
-                }
-                // Only for the program itself: the file may hold its credential.
-                let mut options = fs::OpenOptions::new();
-                options.write(true).create_new(true).mode(0o600);
-                options
-                    .open(Path::new("/tmp").join(name))?
-                    .write_all(content.as_bytes())?;
-            }
+            environment = take_bootstrap(request)?;
         }
+        let directory = if writable { "/workspace" } else { "/tmp" };
+        become_program(
+            Path::new("/program"),
+            &request.args,
+            &environment,
+            directory,
+        )
+    }
+    /// Wait for the bootstrap on the gate, put its files into /tmp and return the environment.
+    pub(super) fn take_bootstrap(request: &SandboxRequest) -> Result<BTreeMap<String, String>> {
+        // Read without a buffer: what follows the bootstrap is the program's own input, and
+        // whatever a buffer took of it would be lost to the program.
+        let mut input =
+            fs::File::from(std::os::fd::AsFd::as_fd(&std::io::stdin()).try_clone_to_owned()?);
+        let mut prefix = [0; 4];
+        use std::io::Read;
+        input.read_exact(&mut prefix)?;
+        let length = u32::from_be_bytes(prefix) as usize;
+        if length > MAX_PLAN {
+            return Err(Error::malformed("tool bootstrap bounds"));
+        }
+        let mut bytes = vec![0; length];
+        input.read_exact(&mut bytes)?;
+        let bootstrap: ToolBootstrap =
+            serde_json::from_slice(&bytes).map_err(|_| Error::malformed("tool bootstrap"))?;
+        let mut validated = request.clone();
+        validated.environment = bootstrap.environment;
+        validated.validate()?;
+        for (name, content) in bootstrap.files {
+            if !valid_file_name(&name) {
+                return Err(Error::malformed("tool bootstrap file"));
+            }
+            // Only for the program itself: the file may hold its credential.
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            options
+                .open(Path::new("/tmp").join(name))?
+                .write_all(content.as_bytes())?;
+        }
+        Ok(validated.environment)
+    }
+    /// Replace this process by the confined program. It returns only when that failed.
+    pub(super) fn become_program(
+        program: &Path,
+        args: &[String],
+        environment: &BTreeMap<String, String>,
+        directory: &str,
+    ) -> Result<i32> {
         // stdout previously belonged only to the trusted setup channel. Untrusted code gets the
         // gate instead; it cannot forge a setup reply or inherit the parent's reporting stream.
         unistd::dup2_stdout(std::io::stdin()).map_err(|_| Error::absent("gate stdout"))?;
         unistd::dup2_stderr(std::io::stdin()).map_err(|_| Error::absent("gate stderr"))?;
-        if writable {
-            std::env::set_current_dir("/workspace")?;
-        } else {
-            std::env::set_current_dir("/tmp")?;
-        }
-        let error = Command::new("/program")
-            .args(&request.args)
+        std::env::set_current_dir(directory)?;
+        let error = Command::new(program)
+            .args(args)
             .env_clear()
-            .envs(&environment)
+            .envs(environment)
             .env("RTK_GATE_FD", "0")
             .exec();
         Err(Error::Io(error))
@@ -1054,7 +1095,7 @@ mod linux {
         };
         Ok(kernel)
     }
-    fn seccomp() -> Result<()> {
+    pub(super) fn seccomp() -> Result<()> {
         use nix::libc;
         use seccompiler::{
             SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
