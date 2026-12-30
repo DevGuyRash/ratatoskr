@@ -5788,22 +5788,31 @@ async fn restore_gap(env: Env, shown: bool, hold: bool) {
     let head = sender_head(space, &owner);
     let broker = env.start(start()).await;
     let mut a = Client::connect(broker.addr, &env.ca, &owner).await;
-    let mut send = message(&owner, space, 1, &Spec::text(), b"missing");
+    let floor = DurationMs::from_days(7);
+    let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
+    policy.generation = Generation(3);
+    let peak = [
+        floor_frame(&owner, space, floor),
+        envelope_frame(&owner, space, policy, Default::default()),
+    ];
+    // A message that nothing in the journal explains comes last. One before a later decision would
+    // close the space for good (`event_burns.rs`).
+    let mut spec = Spec::text();
+    if shown {
+        for change in peak.clone() {
+            open_or_refusal::<AuthorityAck>(&a.call_frame(change).await).unwrap();
+        }
+        spec.policy_generation = Generation(3);
+    }
+    let mut send = message(&owner, space, 1, &spec, b"missing");
     attach(&mut a, &mut send, &[(blob, None)], clock.now()).await;
     let lost = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
     if !shown {
         open_or_refusal::<AuthorityAck>(&a.call(&burn_of(&owner, space, &lost)).await).unwrap();
+        for change in peak {
+            open_or_refusal::<AuthorityAck>(&a.call_frame(change).await).unwrap();
+        }
     }
-    let floor = DurationMs::from_days(7);
-    open_or_refusal::<AuthorityAck>(&a.call_frame(floor_frame(&owner, space, floor)).await)
-        .unwrap();
-    let mut policy = rtk_broker::SpacePolicy::new_private(owner.principal);
-    policy.generation = Generation(3);
-    open_or_refusal::<AuthorityAck>(
-        &a.call_frame(envelope_frame(&owner, space, policy, Default::default()))
-            .await,
-    )
-    .unwrap();
     a.close().await;
     broker.stop().await;
     clock.advance(DurationMs::from_days(3));
@@ -6721,6 +6730,10 @@ async fn mixed_restore(env: Env) {
     let mut shown = message(&owner, space, 0, &Spec::text(), b"lost directory");
     attach(&mut a, &mut shown, &[(lost, None)], clock.now()).await;
     let other = open_or_refusal::<SendAccepted>(&a.call(&shown).await).unwrap();
+    let kept = upload_file(&mut a, space).await;
+    let mut stays = message(&owner, space, 0, &Spec::text(), b"still there");
+    attach(&mut a, &mut stays, &[(kept, None)], clock.now()).await;
+    let stays = open_or_refusal::<SendAccepted>(&a.call(&stays).await).unwrap();
     a.close().await;
     broker.stop().await;
     let backup = older_primary(&env).await;
@@ -6779,6 +6792,15 @@ async fn mixed_restore(env: Env) {
             let read = read_for(&mut a, use_of.annotation.statement.message_ref(), blob).await;
             assert_eq!(refused(&a.call(&read).await), Outcome::NotFound);
         }
+        // Decisions followed the lost message, so the space takes nothing new. What the backup
+        // shows stays readable, with its file.
+        let read = read_for(&mut a, stays.annotation.statement.message_ref(), kept).await;
+        open_or_refusal::<BlobChunk>(&a.call(&read).await).unwrap();
+        let more = message(&owner, space, 0, &Spec::text(), b"one more");
+        assert_eq!(
+            refused(&a.call(&more).await),
+            Outcome::BrokerRecordRegressed
+        );
         for blob in [draft, cards, extra] {
             assert_eq!(
                 refused(
