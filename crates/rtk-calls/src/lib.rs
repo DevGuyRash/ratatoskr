@@ -23,6 +23,7 @@ pub mod process;
 mod recording;
 pub mod service;
 pub mod signaling;
+pub mod video;
 
 pub use error::Error;
 #[cfg(feature = "test-support")]

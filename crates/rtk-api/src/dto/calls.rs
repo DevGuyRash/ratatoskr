@@ -78,3 +78,37 @@ pub struct CallMediaView {
     pub recording_directory: Option<String>,
     pub recording_frames: u64,
 }
+
+/// One visible-mode picture, 96 by 54 RGB332 pixels in row-major order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallVideoInput {
+    #[schemars(with = "Via<MessageRef>")]
+    pub announcement: MessageRef,
+    #[schemars(length(min = 5184, max = 5184))]
+    pub pixels: Vec<u8>,
+}
+
+/// One complete RGB332 picture at its first 48 kHz media timestamp.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CallVideoFrame {
+    #[schemars(with = "Via<DeviceId>")]
+    pub sender: DeviceId,
+    pub timestamp: u64,
+    pub pixels: Vec<u8>,
+}
+
+/// Complete remote pictures since the last drain, bounded by the participant cap.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CallVideoBatch {
+    pub frames: Vec<CallVideoFrame>,
+}
+
+/// Drain audio for one named, currently declared hosted speech provider.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CallSpeechRequest {
+    #[schemars(with = "Via<MessageRef>")]
+    pub announcement: MessageRef,
+    pub provider: String,
+}

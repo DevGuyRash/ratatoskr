@@ -457,6 +457,9 @@ impl OperationSpec {
                 | CallRecord
                 | CallAudioWrite
                 | CallAudioRead
+                | CallVideoWrite
+                | CallVideoRead
+                | CallSpeechRead
         ) {
             // A call is named by its announcement, which another start can supersede, and a
             // join can race an MLS commit that changes the key epoch.
@@ -1074,6 +1077,9 @@ catalogue! {
     CallMediaStatus: "call.media_status", 4, CallRequest => CallMediaView, Read, false, "Read a call, this endpoint's media connection, whether its voice is sent, and the participant cap; media assurance is unproven until reviewed.";
     CallAudioWrite: "call.audio_write", 3, CallAudioInput => CallAudioQueued, Write, false, "Queue up to ten 20 ms PCM16 capture frames for this endpoint's media process and learn whether they are sent, muted or held; a full queue is overloaded.";
     CallAudioRead: "call.audio_read", 1, CallRequest => CallAudioBatch, Write, false, "Drain the bounded playback queue of decoded frames from the other participants.";
+    CallVideoWrite: "call.video_write", 1, CallVideoInput => CallAudioQueued, Write, false, "Queue a 96 by 54 RGB332 picture in a visible call. Voice mute and holds also suppress pictures.";
+    CallVideoRead: "call.video_read", 1, CallRequest => CallVideoBatch, Write, false, "Drain complete RGB332 pictures from a visible call.";
+    CallSpeechRead: "call.speech_read", 1, CallSpeechRequest => CallAudioBatch, Write, false, "Drain PCM16 playback for a named hosted speech or realtime provider after egress.publish declares it.";
     BlobWrite: "blob.write", 3, BlobWriteRequest => BlobStatus, Write, false, "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.";
     BlobRead: "blob.read", 3, BlobReadRequest => AttachmentChunk, Read, false, "Read a bounded range of the caller's staged export; an ID is never authority across callers.";
     BlobRemove: "blob.remove", 3, BlobRequest => Empty, Write, false, "Discard the caller's staged transfer; the daemon also expires abandoned transfers.";

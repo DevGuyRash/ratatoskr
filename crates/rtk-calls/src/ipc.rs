@@ -37,6 +37,7 @@ pub enum Control {
     RecordingStatus,
     /// Drain the bounded playback queue. Each frame identifies its sender and RTP time.
     ReadAudio,
+    ReadVideo,
     /// Forwarder only: bind the UDP socket so its address can be announced with the call
     /// before the call's identity (which `StartForwarder` needs) exists. A forwarder that
     /// somebody else runs binds where its operator says and leaves `bind` aside.
@@ -62,6 +63,7 @@ pub enum Command {
     InstallEpoch(EpochKeys),
     /// Production capture input; PCM only, so codec parsing stays in the media process.
     Audio(PcmFrame),
+    Video(Zeroizing<Vec<u8>>),
 }
 
 impl Command {
@@ -75,6 +77,13 @@ impl Command {
             Self::InstallEpoch(keys) => {
                 bytes.push(1);
                 bytes.extend_from_slice(&keys.encode_handoff()?);
+            }
+            Self::Video(pixels) => {
+                if pixels.len() != crate::video::PIXELS {
+                    return Err(Error::Malformed);
+                }
+                bytes.push(3);
+                bytes.extend_from_slice(pixels);
             }
             Self::Audio(frame) => {
                 bytes.push(2);
@@ -97,6 +106,9 @@ impl Command {
                 rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?,
             )),
             Some((1, bytes)) => Ok(Self::InstallEpoch(EpochKeys::decode_handoff(bytes)?)),
+            Some((3, bytes)) if bytes.len() == crate::video::PIXELS => {
+                Ok(Self::Video(Zeroizing::new(bytes.to_vec())))
+            }
             Some((2, bytes)) => Ok(Self::Audio(
                 rtk_codec::from_slice_with_limits(bytes, limits()).map_err(|_| Error::Malformed)?,
             )),
@@ -122,6 +134,7 @@ pub enum Response {
     Answer(String),
     Stats(Stats),
     Audio(Vec<ReceivedAudio>),
+    Video(Vec<crate::video::Picture>),
     /// Frames written so far; a failed sink is `Refused`, independent of live playback.
     Recording {
         frames: u64,

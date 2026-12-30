@@ -672,32 +672,96 @@ impl Worker {
                 }
                 done(op, dto::CallAudioQueued { voice })
             }
-            Request::CallAudioRead(input) => {
+            Request::CallVideoWrite(input) => {
+                if input.pixels.len() != rtk_calls::video::PIXELS {
+                    return Err(Error::malformed("RGB332 picture"));
+                }
+                let state = self
+                    .endpoint()
+                    .call_session(input.announcement)
+                    .await
+                    .map_err(domain)?;
+                if state.call.mode() == SpeakingMode::Hidden {
+                    rtk_env::log::note!(
+                        Refused,
+                        rtk_env::log::Step::Media,
+                        "hidden video lacks traffic evidence",
+                        hidden = true
+                    );
+                    return Err(Error::refused(
+                        Outcome::CapabilityAbsent,
+                        "video requires visible speaking mode",
+                    ));
+                }
+                let (media, voice) = self.media(input.announcement).await?;
+                if voice == dto::CallVoice::Sending {
+                    media
+                        .component
+                        .request(Command::Video(zeroize::Zeroizing::new(input.pixels)))
+                        .await
+                        .map_err(domain)?;
+                }
+                done(op, dto::CallAudioQueued { voice })
+            }
+            Request::CallVideoRead(input) => {
                 let (media, _) = self.media(input.announcement).await?;
-                let Response::Audio(frames) = media
+                let Response::Video(frames) = media
                     .component
-                    .control(Control::ReadAudio)
+                    .control(Control::ReadVideo)
                     .await
                     .map_err(domain)?
                 else {
-                    return Err(Error::malformed("media playback"));
+                    return Err(Error::malformed("video playback"));
                 };
                 done(
                     op,
-                    dto::CallAudioBatch {
+                    dto::CallVideoBatch {
                         frames: frames
                             .into_iter()
-                            .map(|f| dto::CallAudioFrame {
+                            .map(|mut f| dto::CallVideoFrame {
                                 sender: f.sender,
                                 timestamp: f.timestamp,
-                                samples: f.pcm.samples().to_vec(),
+                                pixels: std::mem::take(&mut f.pixels),
                             })
                             .collect(),
                     },
                 )
             }
+            Request::CallSpeechRead(input) => {
+                self.endpoint()
+                    .authorize_call_speech(input.announcement, input.provider)
+                    .await
+                    .map_err(domain)?;
+                self.playback(op, input.announcement).await
+            }
+            Request::CallAudioRead(input) => self.playback(op, input.announcement).await,
             _ => Err(Error::malformed("call operation mismatch")),
         }
+    }
+
+    async fn playback(&mut self, op: OperationId, announcement: MessageRef) -> Result<Turn> {
+        let (media, _) = self.media(announcement).await?;
+        let Response::Audio(frames) = media
+            .component
+            .control(Control::ReadAudio)
+            .await
+            .map_err(domain)?
+        else {
+            return Err(Error::malformed("media playback"));
+        };
+        done(
+            op,
+            dto::CallAudioBatch {
+                frames: frames
+                    .into_iter()
+                    .map(|f| dto::CallAudioFrame {
+                        sender: f.sender,
+                        timestamp: f.timestamp,
+                        samples: f.pcm.samples().to_vec(),
+                    })
+                    .collect(),
+            },
+        )
     }
 
     async fn settled(

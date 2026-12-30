@@ -31733,6 +31733,248 @@
     }
   },
   {
+    "name": "call_video_write",
+    "description": "Queue a 96 by 54 RGB332 picture in a visible call. Voice mute and holds also suppress pictures.",
+    "inputSchema": {
+      "$defs": {
+        "CallVideoInput": {
+          "additionalProperties": false,
+          "description": "One visible-mode picture, 96 by 54 RGB332 pixels in row-major order.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "pixels": {
+              "items": {
+                "format": "uint8",
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 5184,
+              "minItems": 5184,
+              "type": "array"
+            }
+          },
+          "required": [
+            "announcement",
+            "pixels"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.video_write/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "One visible-mode picture, 96 by 54 RGB332 pixels in row-major order.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        },
+        "pixels": {
+          "items": {
+            "format": "uint8",
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 5184,
+          "minItems": 5184,
+          "type": "array"
+        }
+      },
+      "required": [
+        "announcement",
+        "pixels"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "call_video_read",
+    "description": "Drain complete RGB332 pictures from a visible call.",
+    "inputSchema": {
+      "$defs": {
+        "CallRequest": {
+          "additionalProperties": false,
+          "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            }
+          },
+          "required": [
+            "announcement"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.video_read/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The call announcement identifies the call without duplicating a tier-3 CallId.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        }
+      },
+      "required": [
+        "announcement"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
+    "name": "call_speech_read",
+    "description": "Drain PCM16 playback for a named hosted speech or realtime provider after egress.publish declares it.",
+    "inputSchema": {
+      "$defs": {
+        "CallSpeechRequest": {
+          "additionalProperties": false,
+          "description": "Drain audio for one named, currently declared hosted speech provider.",
+          "properties": {
+            "announcement": {
+              "$ref": "#/$defs/MessageRef"
+            },
+            "provider": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "announcement",
+            "provider"
+          ],
+          "type": "object"
+        },
+        "HeaderDigest": {
+          "pattern": "^header:[a-z2-7]{51}[aq]$",
+          "type": "string"
+        },
+        "MessageRef": {
+          "properties": {
+            "header_digest": {
+              "$ref": "#/$defs/HeaderDigest"
+            },
+            "seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "space": {
+              "$ref": "#/$defs/SpaceId"
+            }
+          },
+          "required": [
+            "space",
+            "seq",
+            "header_digest"
+          ],
+          "type": "object"
+        },
+        "Seq": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "SpaceId": {
+          "pattern": "^space:[a-z2-7]{25}[aeimquy4]$",
+          "type": "string"
+        }
+      },
+      "$id": "urn:ratatoskr:cli.json.call.speech_read/1:request",
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "Drain audio for one named, currently declared hosted speech provider.",
+      "properties": {
+        "announcement": {
+          "$ref": "#/$defs/MessageRef"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "announcement",
+        "provider"
+      ],
+      "type": "object"
+    },
+    "annotations": {
+      "readOnlyHint": false
+    }
+  },
+  {
     "name": "blob_write",
     "description": "Stage a bounded chunk in the authenticated caller's namespace; offsets are contiguous and retries must match stored bytes.",
     "inputSchema": {

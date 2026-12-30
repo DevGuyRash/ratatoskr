@@ -116,6 +116,13 @@ impl State {
     ) -> Result<(Response, Vec<Datagram>), Error> {
         let mut packets = Vec::new();
         let response = match command {
+            Command::Video(pixels) => {
+                let Engine::Media(endpoint) = &mut self.engine else {
+                    return Err(Error::PolicyDenied);
+                };
+                endpoint.queue_video(pixels.to_vec())?;
+                Response::Ack
+            }
             Command::Audio(frame) => {
                 let Engine::Media(endpoint) = &mut self.engine else {
                     return Err(Error::PolicyDenied);
@@ -210,6 +217,12 @@ impl State {
                     };
                     endpoint.set_muted(muted);
                     Response::Ack
+                }
+                Control::ReadVideo => {
+                    let Engine::Media(endpoint) = &mut self.engine else {
+                        return Err(Error::PolicyDenied);
+                    };
+                    Response::Video(endpoint.read_video()?)
                 }
                 Control::ReadAudio => {
                     if !matches!(self.engine, Engine::Media(_)) {

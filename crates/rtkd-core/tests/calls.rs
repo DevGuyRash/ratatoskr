@@ -14,6 +14,89 @@ use rtk_types::Outcome;
 use socket::{Socket, call_of, completed, hears, reported, start_request, tone};
 use std::time::Duration;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hosted_playback_requires_the_named_speech_destination() {
+    use rtk_labels::inventory::{Destination, DestinationId, DestinationKind, Placement};
+    let t = Team::new().await;
+    t.rights(t.b.principal, false, true).await;
+    let a = Socket::start(&t.a, t.ac.clone(), &t.pki).await;
+    let b = Socket::start(&t.b, t.bc.clone(), &t.pki).await;
+    let call = call_of(&a, &t, true).await;
+    completed(a.call::<api_ops::CallJoin>(&call).await);
+    completed(b.call::<api_ops::CallJoin>(&call).await);
+    let request = CallSpeechRequest {
+        announcement: call.announcement,
+        provider: "speech service".into(),
+    };
+    assert!(reported(
+        &a.call::<api_ops::CallSpeechRead>(&request).await,
+        Outcome::PolicyDenied
+    ));
+    let mut destination = Destination {
+        id: DestinationId([0; 16]),
+        name: request.provider.clone(),
+        kind: DestinationKind::ModelProvider {
+            fallback: false,
+            speech_or_realtime: true,
+        },
+        placement: Placement::Service {
+            operator: Some("external".parse().unwrap()),
+            infrastructure: None,
+        },
+    };
+    destination.id = destination.expected_id().unwrap();
+    let id =
+        t.a.endpoint
+            .update_egress_destinations(t.space, vec![], vec![destination.clone()], false)
+            .await
+            .unwrap();
+    t.ac.wait_accepted(id, common::WAIT).await.unwrap();
+    common::eventually(&t.b.endpoint, || async {
+        t.b.endpoint
+            .space_inventories(t.space)
+            .await
+            .unwrap()
+            .plaintext
+            .render()
+            .contains(&request.provider)
+    })
+    .await;
+    let capture = CallAudioInput {
+        announcement: call.announcement,
+        samples: tone(),
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            completed(b.call::<api_ops::CallAudioWrite>(&capture).await);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let batch = completed(a.call::<api_ops::CallSpeechRead>(&request).await);
+            if socket::audible(&batch.frames, t.b.device) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("authorized speech playback receives the other member");
+    let id =
+        t.a.endpoint
+            .update_egress_destinations(t.space, vec![destination.id], vec![], false)
+            .await
+            .unwrap();
+    let seq = t.ac.wait_accepted(id, common::WAIT).await.unwrap();
+    common::eventually(&t.a.endpoint, || async {
+        t.a.endpoint.space_info(t.space).await.unwrap().cursor >= seq
+    })
+    .await;
+    assert!(reported(
+        &a.call::<api_ops::CallSpeechRead>(&request).await,
+        Outcome::PolicyDenied
+    ));
+    completed(a.call::<api_ops::CallEnd>(&call).await);
+    a.close().await;
+    b.close().await;
+    t.close().await;
+}
+
 /// The guide's CLI on one side and an agent at the local API on the other (§6.14, §17.2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cli_and_agent_exchange_audio() {
@@ -335,6 +418,19 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
     completed(a.call::<api_ops::CallJoin>(&request).await);
     completed(b.call::<api_ops::CallJoin>(&request).await);
 
+    let picture = |call: &CallRequest| CallVideoInput {
+        announcement: call.announcement,
+        pixels: (0..96 * 54).map(|n| (n % 251) as u8).collect(),
+    };
+    assert!(reported(
+        &a.call::<api_ops::CallVideoWrite>(&picture(&request)).await,
+        Outcome::CapabilityAbsent
+    ));
+    assert!(reported(
+        &b.call::<api_ops::CallVideoRead>(&request).await,
+        Outcome::CapabilityAbsent
+    ));
+
     // Hosted transcription is a recipient this build does not have; a stale approval id
     // cannot stand in for the ceremony.
     let record = CallRecordRequest {
@@ -396,6 +492,26 @@ async fn call_rights_and_the_speaking_policy_are_enforced_through_the_api() {
     let again = call_of(&a, &t, false).await;
     let view = completed(a.call::<api_ops::CallMediaStatus>(&again).await);
     assert!(view.call.active && !view.call.hidden_speaking);
+    completed(a.call::<api_ops::CallJoin>(&again).await);
+    completed(b.call::<api_ops::CallJoin>(&again).await);
+    let input = picture(&again);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let _ = a.call::<api_ops::CallVideoWrite>(&input).await;
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            let pictures = completed(b.call::<api_ops::CallVideoRead>(&again).await);
+            if pictures
+                .frames
+                .iter()
+                .any(|f| f.sender == t.a.device && f.pixels == input.pixels)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("a complete picture crosses the forwarder");
+    assert!(hears(&a, &b, &again, t.a.device).await);
     completed(a.call::<api_ops::CallEnd>(&again).await);
     a.close().await;
     b.close().await;

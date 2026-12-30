@@ -1344,6 +1344,48 @@ impl Endpoint {
         .await
     }
 
+    /// Authorize agent playback for one unambiguous hosted speech recipient (§6.14, §7.5).
+    pub async fn authorize_call_speech(
+        &self,
+        announcement: MessageRef,
+        provider: String,
+    ) -> Result<()> {
+        use rtk_labels::inventory::{DestinationKind, Placement};
+        self.run(move |ctx| {
+            let space = announcement.space;
+            reference(&load(ctx.tx, space)?, announcement)?;
+            require_released(ctx, space)?;
+            let declarations = crate::egress::declarations(ctx, space)?;
+            let mut matches = declarations
+                .iter()
+                .map(|d| d.declaration())
+                .filter(|d| d.device == ctx.inner.device)
+                .flat_map(|d| &d.destinations)
+                .filter(|d| {
+                    d.name == provider
+                        && matches!(d.placement, Placement::Service { .. })
+                        && matches!(
+                            d.kind,
+                            DestinationKind::ModelProvider {
+                                speech_or_realtime: true,
+                                ..
+                            }
+                        )
+                });
+            let Some(target) = matches.next().filter(|_| matches.next().is_none()) else {
+                rtk_env::log::note!(
+                    Refused,
+                    rtk_env::log::Step::Media,
+                    "speech recipient missing or ambiguous",
+                    declared = false
+                );
+                return Err(Outcome::PolicyDenied.into());
+            };
+            crate::egress::authorize(ctx, space, target.id)
+        })
+        .await
+    }
+
     /// The call `announcement` names, as this member derives it.
     pub async fn call_session(&self, announcement: MessageRef) -> Result<CallSession> {
         self.run(move |ctx| {

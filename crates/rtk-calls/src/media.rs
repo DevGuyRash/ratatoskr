@@ -73,6 +73,11 @@ pub struct EndpointOutput {
     pub rejected_frames: u64,
 }
 
+fn slot_size(mode: SpeakingMode, bytes: usize) -> bool {
+    bytes == ENCRYPTED_FRAME_BYTES
+        || (mode == SpeakingMode::Visible && bytes == crate::video::ENCRYPTED)
+}
+
 fn rtc_config(lite: bool, mode: SpeakingMode) -> RtcConfig {
     let mut extensions = ExtensionMap::empty();
     extensions.set(4, Extension::RtpMid);
@@ -188,6 +193,7 @@ pub struct Endpoint {
     decode_counts: BTreeMap<DeviceId, u8>,
     receive_cap: usize,
     audio: VecDeque<PcmFrame>,
+    video: crate::video::Video,
     muted: bool,
 }
 impl Endpoint {
@@ -243,6 +249,7 @@ impl Endpoint {
             decode_counts: BTreeMap::new(),
             receive_cap: cap - 1,
             audio: VecDeque::new(),
+            video: Default::default(),
             muted: false,
         };
         let out = endpoint.output(batch, now)?;
@@ -267,6 +274,7 @@ impl Endpoint {
         self.session = None;
         self.crypto = None;
         self.pending = None;
+        self.video = Default::default();
         self.next_frame = None;
         self.audio.clear();
         self.decoders.clear();
@@ -282,6 +290,7 @@ impl Endpoint {
             .as_mut()
             .ok_or(Error::Inactive)?
             .install_epoch(keys)?;
+        self.video = Default::default();
         let context = self.crypto.as_ref().ok_or(Error::Inactive)?.context();
         self.decoders
             .retain(|device, _| context.members.contains(device));
@@ -289,6 +298,19 @@ impl Endpoint {
             .retain(|device, _| context.members.contains(device));
         Ok(())
     }
+    pub fn queue_video(&mut self, pixels: Vec<u8>) -> Result<(), Error> {
+        if self.is_closed() {
+            return Err(Error::Inactive);
+        }
+        self.video.queue(pixels, self.mode, self.muted)
+    }
+    pub fn read_video(&mut self) -> Result<Vec<crate::video::Picture>, Error> {
+        if self.mode != SpeakingMode::Visible {
+            return Err(Error::VideoUnavailable);
+        }
+        Ok(self.video.read())
+    }
+
     /// Enqueue a 20 ms capture frame. Backpressure is `overloaded`, never unbounded.
     pub fn queue_audio(&mut self, frame: PcmFrame) -> Result<(), Error> {
         if self.is_closed() {
@@ -307,6 +329,7 @@ impl Endpoint {
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
         if muted {
+            self.video.mute();
             self.audio.clear();
         }
     }
@@ -431,19 +454,21 @@ impl Endpoint {
                 timestamp,
                 pcm: pcm.clone(),
             });
-            if self.mode == SpeakingMode::Hidden || !pcm.is_silent() {
-                let encoded = self.encoder.encode(&pcm)?;
+            if self.mode == SpeakingMode::Hidden || !pcm.is_silent() || self.video.sending() {
+                let mut encoded = self.encoder.encode(&pcm)?;
+                self.video.append(&mut encoded, timestamp);
                 let data = self
                     .crypto
                     .as_mut()
                     .ok_or(Error::Inactive)?
-                    .encrypt(&encoded)?;
+                    .encrypt_slot(&encoded)?;
                 let session = self.session.as_mut().ok_or(Error::Inactive)?;
                 guarded(|| {
                     let writer = session.rtc.writer(self.send_mid).ok_or(Error::Transport)?;
                     let pt = writer.payload_params().next().ok_or(Error::Transport)?.pt();
                     let writer = if self.mode == SpeakingMode::Visible {
-                        writer.audio_level(-20, true)
+                        writer
+                            .audio_level(if pcm.is_silent() { -127 } else { -20 }, !pcm.is_silent())
                     } else {
                         writer
                     };
@@ -493,11 +518,15 @@ impl Endpoint {
             ..Default::default()
         };
         for media in batch.media {
+            if !slot_size(self.mode, media.data.len()) {
+                out.rejected_frames += 1;
+                continue;
+            }
             match self
                 .crypto
                 .as_mut()
                 .ok_or(Error::Inactive)?
-                .decrypt(&media.data)
+                .decrypt_slot(&media.data)
             {
                 Ok((sender, plaintext)) => {
                     let slot = now.duration_since(self.decode_clock).as_millis()
@@ -534,7 +563,8 @@ impl Endpoint {
                     let (decoder, received) =
                         self.decoders.get_mut(&sender).ok_or(Error::Inactive)?;
                     *received = now;
-                    let decoded = decoder.decode(&plaintext);
+                    self.video.receive(sender, &plaintext, self.receive_cap);
+                    let decoded = decoder.decode(&plaintext[..crate::keys::FRAME_BYTES]);
                     match decoded {
                         Ok(pcm) => out.media.push(ReceivedFrame {
                             sender,
@@ -787,7 +817,7 @@ impl Forwarder {
         let uplink = source.session.uplink;
         for data in batch.media {
             if Some(data.mid) != uplink
-                || data.data.len() != ENCRYPTED_FRAME_BYTES
+                || !slot_size(self.mode, data.data.len())
                 || (self.mode == SpeakingMode::Hidden && data.audio_start_of_talk_spurt)
             {
                 self.leave(from);
