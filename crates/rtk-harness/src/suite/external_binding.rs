@@ -144,6 +144,7 @@ fn monitored_binding(rng: &mut SeededRng) -> Result<ExternalRoleBinding, Error> 
     let owner = Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                enrollment_passkey: None,
                 home_nonce: None,
                 principal_id: principal,
                 org,

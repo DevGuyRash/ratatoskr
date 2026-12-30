@@ -1065,6 +1065,9 @@ async fn explain_endpoint(
                 .find(|key| key.id().is_ok_and(|key| key == id.into()))
                 .ok_or_else(|| Error::refused(Outcome::NotFound, "controller key"))?;
             result.key = Some(rtk_api::dto::KeyView {
+                forge_advisories: Vec::new(),
+                signer_disclosure: None,
+                fingerprint: None,
                 key: id,
                 material: rtk_api::dto::Rce::new(key)
                     .map_err(|_| Error::malformed("controller key"))?,
@@ -1079,6 +1082,8 @@ async fn explain_endpoint(
                     .collect::<Result<_>>()?,
                 revoked: false,
                 external_status_checked_at: None,
+                external_status_warning: None,
+                attestations: Vec::new(),
             });
         }
         let external_key = result.key.as_ref().is_some_and(|key| {
@@ -1533,7 +1538,7 @@ async fn external_key_metadata(
     }
     let mut result = metadata_result(rtk_api::dto::ExplainTarget::Key(id));
     result.detail = Some(
-        serde_json::json!({"properties":properties,"binding_acceptance_scope":"Signature, algorithm, OpenPGP and WebAuthn properties describe the verified binding accepted by the identity authority. Current role and revocation status are separate observations.","external_status_stale":status.as_ref().map(|s|s.stale)}),
+        serde_json::json!({"properties":properties,"role_binding_evidence":rtk_types::EvidenceStatus::Unreviewed,"binding_acceptance_scope":"Signature, algorithm, OpenPGP and WebAuthn properties describe the verified binding accepted by the identity authority. Current role and revocation status are separate observations.","external_status_stale":status.as_ref().map(|s|s.stale).or_else(||accepted.then_some(key.external_status_warning.is_some()))}),
     );
     if diagram {
         let roles = key
@@ -1551,9 +1556,14 @@ async fn external_key_metadata(
                 .map_err(domain)?,
         );
     }
+    let attestation_only = !key.attestations.is_empty()
+        && key
+            .attestations
+            .iter()
+            .all(|a| a.purpose == rtk_proto::BindingRole::IdentityAttestation.kt_name());
     let revoked = key.revoked;
     result.key = Some(key);
-    if !kt_live && !revoked {
+    if !kt_live && !revoked && !attestation_only {
         return serde_json::to_value(rtk_api::dto::Response{operation,schema:operation.spec().schema_id(),reply:rtk_api::dto::Reply::Reported{outcome:Outcome::PolicyInputStale,result:Some(result),proposal_id:None,retry_after:None,reason:Some("Fresh witnessed KT role evidence is unavailable; binding acceptance and monitor observations are shown separately (PRD §4.11).".into())}}).map(Some).map_err(|_|Error::malformed("key evidence response"));
     }
     crate::api::completed(operation, result).map(Some)

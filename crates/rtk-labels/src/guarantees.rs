@@ -85,7 +85,8 @@ impl ExternalKeyAssurance {
             },
             AssuranceProperty {
                 name: "role binding live at a fresh KT head".into(),
-                assurance: AssuranceLevel::Enforced,
+                // §22.3 gates the designed lifecycle even when the observation holds.
+                assurance: AssuranceLevel::Unavailable,
                 holds: self.role_binding_live_at_fresh_kt_head,
             },
             AssuranceProperty {

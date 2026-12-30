@@ -202,6 +202,20 @@ rtk dm ada@example.org                                                  # anywhe
 
 A name is not listed anywhere: whoever knows it can look it up, and nobody can list them. It is given once. After `handle rename` nobody ever gets the old one, and a name that looks like another one is refused.
 
+### Check a key
+
+In `rtk explain key`, read `holds` for the observation at the current key transparency head. The role binding protocol is still `unreviewed`, so its enforcement guarantee is `unavailable` even when that check succeeds. Signature and algorithm checks describe the original acceptance of the binding.
+
+`rtk key list` and `rtk security keys` show `external-status-stale` when a monitored key has no successful poll within its polling interval. An external revocation could be unseen. The role still ends at expiry or revocation. A published principal description reflects the device’s evidence when it signed the card.
+
+The key panel lists both statements for each attestation and the dates they cover. They show control at signing time. They do not establish a person’s identity or current authority.
+
+To associate an SSH or OpenPGP key without granting authority, use `rtk key bind` with a signed `RoleBinding` whose purpose (the `role` field) is `identity-attestation`. Supply both signatures in `evidence` and confirm the proposal. A contact can request `rtk key list` for your principal and compare `fingerprint` with the SSH SHA256 fingerprint or the hexadecimal OpenPGP signing fingerprint they already know. Check the validity dates and revocation flag. The contact sees the witnessed publication without the monitor URLs.
+
+The first-device entry describes the passkey at enrollment. A device-bound credential cannot be backed up by its authenticator. A sync-capable credential may have no reported backup yet. A synced credential depends on account recovery at the sync provider. For a cloud signer, use the `cloud-kms` material with the Ed25519 public `key` and declared `operator`. The KMS operator can sign whenever its policy allows. Ratatoskr cannot see changes to that policy. A generic external signer leaves its custody unspecified.
+
+An authority can register an `SshForge` source with the account and HTTPS URL of its OpenSSH public-key list. A key first missing after a listing is marked removed at the first successful observation of its absence. An empty list is valid. A failed fetch or malformed list leaves the last observation in place. These statements are advisory and cannot revoke a role.
+
 ### A second computer for the same person
 
 A person can use a further computer that reads and writes as them. This is **not** the device that decides for them, and it needs one: link that first ([second device](../crates/rtkd-core/README.md#second-device)). [A test](../crates/rtk-e2e/tests/secret_second_device.rs) walks steps 2 to 8 with the built programs, all on one machine. The steps are rough, and long texts have to be carried by hand. Below, *first* is the computer they have, *new* the further one, and *phone* the device that decides.

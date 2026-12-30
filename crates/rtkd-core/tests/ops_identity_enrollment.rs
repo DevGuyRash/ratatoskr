@@ -464,7 +464,7 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
     );
     let confirmed = confirmation(&d, d_runtime.endpoint(), &d_key, ceremony).await;
     let passkey = Passkey::new();
-    let authentication = passkey.authenticate(&shown.proposal, ORIGIN, PRESENT | VERIFIED);
+    let authentication = passkey.authenticate(&shown.proposal, ORIGIN, PRESENT | VERIFIED | 0x18);
     let presentation = api::completed(
         d.call::<ops::Enroll>(&present(
             &grant.ticket,
@@ -566,6 +566,18 @@ async fn a_human_first_device_enrolls_in_a_ceremony_and_receives_its_recovery_co
             .recovery_key,
         Some(recovery_key)
     );
+
+    let listing = d_runtime
+        .sequencer()
+        .await
+        .unwrap()
+        .list_principal(rtk_sdk::CardEdit {
+            name: Some("enrolled".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(listing.card.unwrap().description.contains("synced passkey"));
 
     // The enrollment's own confirmation releases the recovery code, once, to the client it
     // names. Nobody has declared yet that this device is apart from every agent, so the

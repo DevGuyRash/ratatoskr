@@ -828,7 +828,8 @@ impl Endpoint {
             let Some(proof)=facts.kt.iter().filter(|p|p.lookup.entry.devices.contains(&certificate)).max_by_key(|p|p.lookup.head.size)else{return Ok(false);};
             Ok(proof.lookup.entry.attributes.iter().any(|attribute|matches!(attribute,
                 rtk_kt::KtAttribute::ExternalKeyRole(binding)
-                    if binding.key_fingerprint.as_slice()==key.as_bytes()
+                    if binding.role != rtk_proto::BindingRole::IdentityAttestation.kt_name()
+                        && binding.key_fingerprint.as_slice()==key.as_bytes()
                         && rtk_kt::verify_role_binding(binding,proof.lookup.head.size,ctx.now).is_ok())))
         }).await
     }

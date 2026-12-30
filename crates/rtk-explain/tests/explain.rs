@@ -697,6 +697,7 @@ fn key_reports_derive_status_freshness_from_verified_identity_bindings() {
     let owner = rtk_identity::Principal::from_verified(
         &Signed::sign(
             PrincipalCredential {
+                enrollment_passkey: None,
                 home_nonce: None,
                 principal_id: principal(1),
                 org,

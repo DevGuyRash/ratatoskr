@@ -10853,6 +10853,40 @@
         ],
         "type": "object"
       },
+      "KeyAttestation": {
+        "properties": {
+          "controller_to_key": {
+            "type": "string"
+          },
+          "expiry": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key_to_principal": {
+            "type": "string"
+          },
+          "purpose": {
+            "description": "The purpose of the signed pair, separate from any current authority.",
+            "type": "string"
+          },
+          "valid_from": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "purpose",
+          "valid_from",
+          "expiry",
+          "controller_to_key",
+          "key_to_principal"
+        ],
+        "type": "object"
+      },
       "KeyBindRequest": {
         "additionalProperties": false,
         "description": "Bind an external key to a role (§4.11): the controller-signed `RoleBinding` statement and\nboth directions of the identity attestation.",
@@ -10874,8 +10908,26 @@
       },
       "KeyMaterialView": {
         "properties": {
+          "attestations": {
+            "items": {
+              "$ref": "#/components/schemas/KeyAttestation"
+            },
+            "type": "array"
+          },
           "external_status": {
             "$ref": "#/components/schemas/ExternalKeyStatus"
+          },
+          "external_status_warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forge_advisories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "key": {
             "description": "The key's identifier, in hex.",
@@ -10902,11 +10954,13 @@
           }
         },
         "required": [
+          "forge_advisories",
           "key",
           "material",
           "roles",
           "external_status",
-          "revoked"
+          "revoked",
+          "attestations"
         ],
         "type": "object"
       },
@@ -10966,6 +11020,12 @@
       "KeyView": {
         "description": "Public key material and its declared roles, never private material.",
         "properties": {
+          "attestations": {
+            "items": {
+              "$ref": "#/components/schemas/KeyAttestation"
+            },
+            "type": "array"
+          },
           "bindings": {
             "description": "Canonical RCE artifact: RoleBinding. Signatures and authority are verified by the executor.",
             "items": {
@@ -10983,6 +11043,24 @@
               }
             ]
           },
+          "external_status_warning": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "forge_advisories": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "key": {
             "$ref": "#/components/schemas/ControllerKeyId"
           },
@@ -10992,12 +11070,20 @@
           },
           "revoked": {
             "type": "boolean"
+          },
+          "signer_disclosure": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
+          "forge_advisories",
           "key",
           "material",
           "bindings",
+          "attestations",
           "revoked"
         ],
         "type": "object"

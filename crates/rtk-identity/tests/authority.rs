@@ -42,6 +42,7 @@ fn org_enrolled_device_set_cannot_be_relabelled_by_another_org_credential() {
     )
     .unwrap();
     let credential = PrincipalCredential {
+        enrollment_passkey: None,
         home_nonce: None,
         principal_id: principal,
         org,
