@@ -151,13 +151,15 @@ Hooks and file drop work with both kinds of install.
 
 `rtk adapter status` shows each agent's wake tier, classes, current state, last run and file drop. Tier C is `capability-absent`: no harness configuration has a signed release record.
 
-To brief an agent you run interactively, install its lifecycle hooks (tier B) and start it with `RTK_AGENT=<name>`, or `RTK_API_TOKEN`, in its environment:
+To brief an agent you run interactively, install its lifecycle hooks (tier B).
 
 ```sh
 rtk adapter hooks install claude-code   # or codex; also: inspect, remove
 ```
 
-Every other session is left alone. Codex runs the hooks only after you review them with `/hooks`.
+Start the session with `RTK_AGENT=<name>` or the agent's `RTK_API_TOKEN`, or run it in a workspace already bound to that agent's device by `rtk enroll`. A name or token must agree with the workspace binding. With no agent selected, `rtk inbox hook` prints nothing and succeeds. Setting `RTK_STATE_DIR` only locates the installation. Ordinary commands still use its first principal by default.
+
+Codex runs the hooks only after you review them with `/hooks`.
 
 ## Finding a space or principal
 

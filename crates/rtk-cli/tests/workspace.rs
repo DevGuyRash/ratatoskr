@@ -120,3 +120,134 @@ fn a_workspace_binds_its_device_here_and_a_copy_elsewhere_refuses() {
         rtk_cli::SurfaceError::NoDaemon.to_string()
     );
 }
+
+/// Installed lifecycle hooks (§17.1) run even in unrelated sessions of the same account.
+#[tokio::test]
+async fn inbox_hook_requires_its_own_agent() {
+    use std::time::{Duration, Instant};
+
+    let state = rtk_testkit::private_tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let directory = state.path().to_str().unwrap();
+    let done = |args: &[&str]| {
+        let answer = rtk(
+            work.path(),
+            &[&["--state-dir", directory][..], args].concat(),
+        );
+        assert_eq!(answer["reply"]["status"], "completed", "{args:?}: {answer}");
+        answer["reply"]["result"].clone()
+    };
+    let first = done(&["up"]);
+    let second = done(&["--agent", "second", "up"]);
+    assert_ne!(first["principal"], second["principal"]);
+    let daemon = rtk_cli::DaemonLease::start_owned(
+        state.path(),
+        rtk_cli::session::Start {
+            share: true,
+            person: false,
+        },
+    )
+    .await
+    .unwrap();
+    let dm = done(&["dm", "second"]);
+    let space = dm["space"].as_str().unwrap();
+    for (sender, recipient, text) in [
+        (&[][..], &["--agent", "second"][..], "only for second"),
+        (&["--agent", "second"][..], &[][..], "only for first"),
+    ] {
+        done(&[sender, &["send", "--space", space, "--text", text]].concat());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let inbox = done(&[recipient, &["inbox"]].concat());
+            if inbox["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["text"] == text)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "waiting for {text}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    let event = work.path().join("event.json");
+    std::fs::write(&event, br#"{"hook_event_name":"SessionStart"}"#).unwrap();
+    let fire = |selection: Option<(&str, &str)>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rtk"));
+        command
+            .current_dir(work.path())
+            .env_clear()
+            .env("RTK_STATE_DIR", directory);
+        if let Some((key, value)) = selection {
+            command.env(key, value);
+        }
+        command
+            .args(["inbox", "hook"])
+            .stdin(std::fs::File::open(&event).unwrap())
+            .output()
+            .unwrap()
+    };
+    let hook = |selection| {
+        let output = fire(selection);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(hook(None), "");
+    assert_eq!(hook(Some(("RTK_SERVICE", "endpoint"))), "");
+    let named = hook(Some(("RTK_AGENT", "second")));
+    assert!(named.contains("only for second"), "{named}");
+    assert!(!named.contains("only for first"));
+    let token = rtkd_core::api::shared_token(state.path()).unwrap();
+    let own = hook(Some(("RTK_API_TOKEN", token.as_str())));
+    assert!(own.contains("only for first"), "{own}");
+    assert!(!own.contains("only for second"));
+
+    if rtk_crypto::MachineId::detect().is_ok() {
+        for agent in [&first, &second] {
+            let device = serde_json::from_value(agent["device"].clone()).unwrap();
+            rtk_cli::workspace::bind(work.path(), device).unwrap();
+            let bound = hook(None);
+            assert!(
+                bound.contains(&format!(
+                    "You are {}.",
+                    agent["principal"].as_str().unwrap()
+                )),
+                "{bound}"
+            );
+        }
+        // The first agent's credential cannot override the second agent's workspace.
+        let crossed = fire(Some(("RTK_API_TOKEN", token.as_str())));
+        assert_eq!(crossed.status.code(), Some(1));
+        assert!(crossed.stdout.is_empty());
+    }
+    daemon.shutdown().await;
+}
+
+#[test]
+fn hook_installers_explain_workspace_selection() {
+    for harness in ["claude-code", "codex"] {
+        let settings = tempfile::tempdir().unwrap();
+        let path = settings.path();
+        let reply = rtk(
+            path,
+            &[
+                "adapter",
+                "hooks",
+                "install",
+                harness,
+                "--directory",
+                path.to_str().unwrap(),
+            ],
+        );
+        let step = reply["reply"]["result"]["next_step"].as_str().unwrap();
+        for selector in ["RTK_AGENT", "RTK_API_TOKEN", "workspace"] {
+            assert!(step.contains(selector), "{harness}: {step}");
+        }
+    }
+}

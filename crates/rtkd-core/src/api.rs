@@ -299,18 +299,30 @@ async fn named(
 pub(crate) fn agent_names(
     state: &FsPath,
 ) -> std::collections::BTreeMap<rtk_types::PrincipalId, String> {
-    let Ok(agents) = std::fs::read_dir(state.join("agents")) else {
-        return Default::default();
-    };
-    agents
+    named_agents(state)
+        .map(|(public, name)| (public.identity.credential.statement.principal_id, name))
+        .collect()
+}
+
+/// The local name of the agent whose device a workspace refers to.
+pub fn agent_name_for_device(state: &FsPath, device: rtk_types::DeviceId) -> Option<String> {
+    named_agents(state).find_map(|(public, name)| {
+        (public.identity.certificate.statement.device == device).then_some(name)
+    })
+}
+
+fn named_agents(
+    state: &FsPath,
+) -> impl Iterator<Item = (crate::endpoint::PublicBootstrap, String)> {
+    std::fs::read_dir(state.join("agents"))
+        .into_iter()
+        .flatten()
         .flatten()
         .filter_map(|entry| {
             let name = agent_name(&entry.path()).filter(|name| !name.is_empty())?;
             let public = std::fs::read(entry.path().join("endpoint-bootstrap.rce")).ok()?;
-            let public: crate::endpoint::PublicBootstrap = rtk_codec::from_slice(&public).ok()?;
-            Some((public.identity.credential.statement.principal_id, name))
+            Some((rtk_codec::from_slice(&public).ok()?, name))
         })
-        .collect()
 }
 /// A local name is short, lower-case and free of anything a shell or a path would interpret.
 pub fn valid_agent_name(name: &str) -> bool {
