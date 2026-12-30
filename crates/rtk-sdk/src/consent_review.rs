@@ -222,7 +222,11 @@ pub(crate) fn replacement(ctx: &Ctx<'_>, signed: &ConsentManifest) -> Result<Con
     }
     let mut next = signed.clone();
     next.base_version = Some(held.version);
-    next.version = held.version.checked_add(1).ok_or(Outcome::CasConflict)?;
+    // A newly linked device may have seen fewer renewals. Do not renumber a
+    // valid withdrawal backwards and strand the controller's next edit.
+    next.version = signed
+        .version
+        .max(held.version.checked_add(1).ok_or(Outcome::CasConflict)?);
     // Removing contact permission returns to ask or deny. An intervening
     // renewal cannot keep strangers admitted against the controller's will.
     held.rules.retain(|r| {
