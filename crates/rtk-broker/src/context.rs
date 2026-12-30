@@ -87,6 +87,7 @@ pub(crate) struct Shared<P, J> {
     pub(crate) retention_changed: tokio::sync::Notify,
     pub(crate) kt: Arc<crate::kt::KtLog>,
     pub(crate) publisher: Option<Arc<crate::witnessing::Publisher>>,
+    pub(crate) operator: crate::operator::Publication,
     pub(crate) state_directory: std::path::PathBuf,
     pub(crate) mirror_directory: std::path::PathBuf,
     pub(crate) audit: crate::audit::AuditStore,

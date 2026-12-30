@@ -31,7 +31,7 @@ crates/rtk-broker/src/server.rs 4
 crates/rtk-broker/src/space.rs 11
 crates/rtk-broker/src/tenure.rs 2
 crates/rtk-broker/src/unproven.rs 6
-crates/rtk-broker/src/witnessing.rs 3
+crates/rtk-broker/src/witnessing.rs 4
 crates/rtk-custodian/src/accept.rs 1
 crates/rtk-custodian/src/adapter/platform/matrix.rs 2
 crates/rtk-custodian/src/adapter/platform/socket.rs 2

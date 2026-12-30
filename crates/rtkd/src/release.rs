@@ -208,6 +208,26 @@ pub enum Step {
         #[arg(long)]
         trust: Option<PathBuf>,
     },
+    /// Print the public digest of the broker configuration's operator statement.
+    OperatorDigest {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Log a statement digest and return its witnessed inclusion for the broker.
+    Operator {
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long)]
+        channel: PathBuf,
+        #[arg(long)]
+        digest: String,
+        #[arg(long = "witness-ca")]
+        witness_ca: Vec<PathBuf>,
+        #[arg(long = "witness-address", value_name = "ORIGIN=IP")]
+        witness_addresses: Vec<String>,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Log a release the signers signed, or witness the current one again, and write what
     /// installations fetch.
     Publish {
@@ -416,6 +436,24 @@ pub fn run(step: Step) -> Result<()> {
             print!("{text}");
             Ok(())
         }
+        Step::OperatorDigest { config } => {
+            println!("{}", desk::operator_digest(&config)?);
+            Ok(())
+        }
+        Step::Operator {
+            state_dir,
+            channel,
+            digest,
+            witness_ca,
+            witness_addresses,
+            output,
+        } => crate::runtime()?.block_on(desk::publish_operator(
+            &state_dir,
+            &channel,
+            witness_network(&witness_ca, &witness_addresses)?,
+            &digest,
+            &output,
+        )),
         Step::Publish {
             state_dir,
             channel,

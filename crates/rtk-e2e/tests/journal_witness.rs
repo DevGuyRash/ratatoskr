@@ -1146,7 +1146,7 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
             witnesses: policy,
         },
         broker: endpoint_url.clone(),
-        // This broker deliberately serves no operator inclusion. Its failure must not erase KT.
+        // Deliberately pin a different release origin. Its failure must not erase KT.
         release: Some((release_trust, format!("{endpoint_url}/release"))),
         ca: vec![env.ca.cert_der().as_ref().to_vec()],
         internal_destinations: [broker.addr, a1, a2]
@@ -1219,7 +1219,7 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
             .refresh_transparency(&network, &endpoint_url, configuration.release.clone())
             .await
             .is_err(),
-        "missing operator inclusion must be reported"
+        "wrong operator log must be reported"
     );
     assert_eq!(
         runtime
@@ -1231,6 +1231,22 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
         rtk_sdk::MonitorState::Fresh,
         "an operator cycle failure must preserve the successful KT cycle"
     );
+    // With the actual release pin, this cycle must return its own observation.
+    let (mut release, _) = configuration.release.clone().unwrap();
+    release.origin = format!(
+        "rtk.broker/releases/{}",
+        data_encoding::HEXLOWER.encode(&broker.key.to_bytes())
+    );
+    let current = runtime
+        .endpoint()
+        .refresh_transparency(
+            &network,
+            &endpoint_url,
+            Some((release, format!("{endpoint_url}/v1/operator-statement"))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(current.operator_changes.len(), 1);
     // The real broker's transparency API publishes an unexpected device. An observation
     // remains an owner alert until the owner explicitly approves the expected entry.
     let linked_key =
@@ -1296,6 +1312,15 @@ async fn configured_monitor_reaches_real_witnesses_alerts_and_reports_outage_thr
     let reported: rtk_sdk::TransparencyStatus = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reported.state, rtk_sdk::MonitorState::Stale);
     assert!(reported.alerts.is_empty());
+    assert_eq!(reported.operator_changes, current.operator_changes);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let event = &report["operator_changes"][0];
+    assert_eq!(event["log_index"], 0);
+    assert!(event["witnessed_by"].is_u64() && event["observed_at"].is_u64());
+    assert_eq!(
+        event["statement"]["client_ip_retention"],
+        operator().client_ip_retention
+    );
     broker.stop().await;
 }
 

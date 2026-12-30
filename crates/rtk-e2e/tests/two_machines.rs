@@ -512,9 +512,10 @@ fn hears(machine: &Machine, text: &str) {
 
 #[test]
 fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
+    let port = rtk_testkit::free_port();
     let server = Server::set_up_with(
         Machine::new(),
-        rtk_testkit::free_port(),
+        port,
         "example.org",
         &[
             "--at-rest-encryption",
@@ -532,6 +533,15 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "hello from the first machine");
     hears(&bob, "hello from the first machine");
+    let view = bob.done(&[
+        "space",
+        "get",
+        "--args",
+        &json!({"space": space}).to_string(),
+    ]);
+    let label = view["label_text"].as_str().unwrap();
+    let statement = format!("https://127.0.0.1:{port}/v1/operator-statement");
+    assert_eq!(label.matches(&statement).count(), 1, "{label}");
     let inventory = bob.done(&[
         "space",
         "inventory",
@@ -540,6 +550,7 @@ fn agents_on_two_machines_talk_through_a_server_somebody_set_up() {
     ]);
     let storage = inventory["operator_statements"].to_string();
     assert!(storage.contains("§19 storage: declared"), "{storage}");
+    assert!(storage.contains(&statement), "{storage}");
     assert!(storage.contains("LUKS2 on both volumes"), "{storage}");
     assert!(
         storage.contains("up to 13 days after deletion"),
@@ -1804,6 +1815,12 @@ fn independent_witnesses_watch_a_server() {
     let space = open_direct(&ada, &bob_id);
     say(&ada, &space, "watched by two");
     hears(&bob, "watched by two");
+    let args = json!({"space": space}).to_string();
+    bob.wait_for(&["space", "inventory", "--args", &args], |inventory| {
+        let statements = inventory["operator_statements"].to_string();
+        (statements.contains("Verified operator statement") && statements.contains("(logged)"))
+            .then_some(())
+    });
     // The journals' heads go to the witnesses once a minute.
     let deadline = Instant::now() + Duration::from_secs(130);
     while !server.directory.join("witnessed/heads.rce").exists() {

@@ -930,6 +930,7 @@ pub(crate) fn inventories(ctx: &mut Ctx<'_>, space: SpaceId) -> Result<SpaceInve
         &record.group.history,
         input.roster.iter().map(|member| &member.certificate),
     ));
+    operator_statements.extend(crate::transparency::operator_history(ctx)?);
     Ok(SpaceInventories {
         operator_statements,
         declarations: signed_declarations,

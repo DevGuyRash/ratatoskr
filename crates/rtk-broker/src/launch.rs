@@ -946,7 +946,13 @@ where
         None => broker,
     };
     let broker = match &config.operator.inclusion {
-        Some(path) => broker.operator_inclusion(decode(&read(&config.state_path(path))?)?),
+        Some(path) => {
+            let bytes = read(&config.state_path(path))?;
+            match decode(&bytes) {
+                Ok(release) => broker.operator_release(release),
+                Err(_) => broker.operator_inclusion(decode(&bytes)?),
+            }
+        }
         None => broker,
     };
     let broker = match &config.journal.witnessed_heads {

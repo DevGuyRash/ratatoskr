@@ -607,6 +607,10 @@ async fn authenticated_broker_observations_apply_to_existing_and_future_spaces_a
             let info = alice.endpoint.space_info(space).await.unwrap();
             assert_eq!(info.label, ConfidentialityLabel::Sealed);
             assert!(info.label_text.contains("host operates credential proxy"));
+            assert!(
+                info.label_text
+                    .contains("operator statement /v1/operator-statement")
+            );
             let inventory = alice.endpoint.space_inventories(space).await.unwrap();
             let facts = inventory.operator_statements.join(" ");
             assert!(facts.contains("§19 storage: unqualified"), "{facts}");
