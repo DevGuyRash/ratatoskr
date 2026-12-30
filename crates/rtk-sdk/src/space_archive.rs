@@ -325,8 +325,8 @@ fn policy(record: &SpaceRecord) -> Option<(Vec<PrincipalId>, DurationMs)> {
 }
 
 /// Closed periods end at the sequenced policy control (or its group commit).
-/// A later ceiling can only restrict an earlier period. Zero excludes all copies
-/// after a burn trigger was added. The open period uses the live group policy.
+/// A later ceiling can only restrict an earlier period. The open period
+/// uses the live group policy. Default triggers apply to future sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Period {
     history: Option<DurationMs>,
@@ -351,25 +351,17 @@ pub(crate) fn changed(
     next: &space::SpacePolicy,
     history: &HistoryPolicy,
 ) -> Result<()> {
-    let burn =
-        next.default_burn != record.policy.default_burn && !next.default_burn.triggers.is_none();
-    let limit = if burn {
-        Some(DurationMs::ZERO)
-    } else {
-        next.retention_ceiling.filter(|&ceiling| {
-            record
-                .policy
-                .retention_ceiling
-                .is_none_or(|old| ceiling < old)
-        })
-    };
+    let limit = next.retention_ceiling.filter(|&ceiling| {
+        record
+            .policy
+            .retention_ceiling
+            .is_none_or(|old| ceiling < old)
+    });
     if limit.is_none() && history == &record.group.history {
         return Ok(());
     }
     let mut closed = periods(tx, record.space)?;
-    if burn {
-        closed.clear();
-    } else if let Some(limit) = limit {
+    if let Some(limit) = limit {
         for period in closed.values_mut() {
             period.limit = Some(period.limit.map_or(limit, |old| old.min(limit)));
         }

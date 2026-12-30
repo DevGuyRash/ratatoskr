@@ -229,7 +229,7 @@ async fn a_later_member_reads_what_the_custodian_archived_until_it_burns() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn delayed_upkeep_obeys_the_policy_at_send_and_a_later_burn_is_final() {
+async fn delayed_archive_upkeep_obeys_send_time_policy_and_preserves_history_on_default_changes() {
     let fixture = governance::Fixture::new().await;
     let owner = &fixture.members[0];
     let space = fixture.space;
@@ -274,13 +274,18 @@ async fn delayed_upkeep_obeys_the_policy_at_send_and_a_later_burn_is_final() {
         auditor: None,
     };
     let changed = api::completed(api.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
-    assert!(read(&api, space, None, 16).await.messages.is_empty());
+    say(owner, space, "sent with a burn trigger", |_| {}).await;
+    sdk.maintain_archives().await.unwrap();
+    assert_eq!(texts(&read(&api, space, None, 16).await), ["eligible now"]);
     envelope.if_generation = changed.generation;
     envelope.default_burn = None;
     api::completed(api.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
     say(owner, space, "after removal", |_| {}).await;
     sdk.maintain_archives().await.unwrap();
-    assert_eq!(texts(&read(&api, space, None, 16).await), ["after removal"]);
+    assert_eq!(
+        texts(&read(&api, space, None, 16).await),
+        ["eligible now", "after removal"]
+    );
     api.close().await;
     fixture.close().await;
 }
