@@ -169,8 +169,8 @@ pub struct RequestSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestSnapshot {
     pub space: SpaceId,
-    /// The message that carries the request.
-    pub message: MessageRef,
+    /// Absent until a sequencer has assigned the submission a position.
+    pub message: Option<MessageRef>,
     pub request: RequestId,
     pub thread: ThreadId,
     pub deadline: Timestamp,
@@ -2233,7 +2233,7 @@ impl Endpoint {
     ) -> Result<Option<RequestSnapshot>> {
         self.run_changed(move |ctx| {
             let Some(record) = crate::request::load(ctx.tx, space, request)? else {
-                return Ok(None);
+                return queued_request(ctx, space, request);
             };
             let mut lifecycle = crate::request_lifecycle::load(ctx, &record)?;
             lifecycle.tick(ctx.now.max(lifecycle.observed_at()))?;
@@ -2265,7 +2265,7 @@ impl Endpoint {
             let outcome = outcome.map(|outcome| crate::request::became(ctx, &record, outcome));
             Ok(Some(RequestSnapshot {
                 space: record.space,
-                message: record.message(),
+                message: Some(record.message()),
                 request: record.request_id(),
                 thread: record.header.statement.thread,
                 deadline: record.deadline,
@@ -3663,6 +3663,52 @@ pub(crate) fn reply_state(ctx: &Ctx<'_>, reply: MessageRef) -> Result<ReplyState
     })
 }
 
+const SUBMITTED: &str = "submitted-request";
+
+/// A durable submission has a deadline before it has a sequenced header (§6.5).
+pub(crate) fn queued_request(
+    ctx: &Ctx<'_>,
+    space: SpaceId,
+    request: RequestId,
+) -> Result<Option<RequestSnapshot>> {
+    let Some((id, deadline)) = ctx
+        .tx
+        .get::<(OutboxId, Timestamp)>(SUBMITTED, &crate::request::key(space, request))?
+    else {
+        return Ok(None);
+    };
+    let entry =
+        outbox::load(ctx.tx, id)?.ok_or_else(|| crate::store::missing("submitted request"))?;
+    let lifecycle =
+        rtk_delivery::RequestLifecycle::submit(request, Generation(1), entry.created_at, deadline)?;
+    let outcome = match outbox::status(ctx, id)? {
+        outbox::OutboxStatus::Failed(outcome)
+            if !matches!(outcome, Outcome::OutcomeUnknown { .. }) =>
+        {
+            Some(outcome)
+        }
+        _ if ctx.now >= deadline => lifecycle.outcome_at(ctx.now),
+        outbox::OutboxStatus::Held(outcome) | outbox::OutboxStatus::Failed(outcome) => {
+            Some(outcome)
+        }
+        _ => lifecycle.outcome_at(ctx.now),
+    };
+    Ok(Some(RequestSnapshot {
+        space,
+        request,
+        thread: entry.meta.thread,
+        deadline,
+        outcome,
+        message: None,
+        state: lifecycle.state(),
+        accepted: false,
+        result: None,
+        claim: None,
+        last_generation: Generation(0),
+        claim_expires_at: None,
+    }))
+}
+
 pub(crate) fn queue_request(
     ctx: &mut Ctx<'_>,
     spec: RequestSpec,
@@ -3737,6 +3783,10 @@ pub(crate) fn queue_request(
         effect_key,
     });
     let id = outbox::queue(ctx, compose)?;
+    let key = crate::request::key(spec.space, request_id);
+    if !ctx.tx.exists(SUBMITTED, &key)? {
+        ctx.tx.put(SUBMITTED, &key, &(id, spec.deadline))?;
+    }
     Ok((id, request_id))
 }
 

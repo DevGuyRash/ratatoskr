@@ -573,6 +573,10 @@ Three things concern whoever runs the installation:
 - A broker behind a proxy has to pass `POST /v1/recovery` on. It is how a device whose sessions were ended still objects.
 - An identity authority that admits a device with `rtk enroll --admit-recovery` announces the recovery. It cannot see who holds the code. Where an objection is not settled, it identifies the person anew and establishes their controllers again with the `reestablish` step of `rtk enroll --args`.
 
+## Look up a request after a lost reply
+
+Use `rtk request get --args` with the same `space` and `request`. Before the sequencer answers, the status can be `durably-queued` and the request has no message reference. At its deadline a silent request reports `timed-out (state unknown)`. Check again for a late result. Retrying with the original idempotency key keeps the same request.
+
 ## Cancel a workflow step
 
 Use `rtk request cancel` on the step to stop it, its child requests and steps that depend on it. This also reaches steps submitted independently before you created the workflow. Compensation steps remain available for undoing work. Use `safety.get` for each affected request to distinguish a requested stop from a confirmed stop.

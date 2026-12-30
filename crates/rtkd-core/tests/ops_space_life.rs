@@ -2027,7 +2027,8 @@ async fn a_cut_parent_still_stops_its_claimed_child() {
         .await
         .unwrap()
         .unwrap()
-        .message;
+        .message
+        .unwrap();
     life.answer(parent, b"done").await;
     let owner = life.f.members[0].endpoint();
     for resolve in [false, true] {

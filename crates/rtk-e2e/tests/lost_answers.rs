@@ -584,7 +584,7 @@ async fn execute(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(snapshot.message, asked);
+    assert_eq!(snapshot.message, Some(asked));
     // Reopening compares startup state but still holds effects until feed and
     // execution evidence replay. This deployment supplies its own signed feeds.
     bob.endpoint.apply_feeds(world.pki.feeds(2)).await.unwrap();
@@ -662,7 +662,7 @@ async fn check_history(
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(held.message, asked);
+    assert_eq!(held.message, Some(asked));
     assert_eq!(
         held.result,
         Some((ResultStatus::Completed, finished.result))

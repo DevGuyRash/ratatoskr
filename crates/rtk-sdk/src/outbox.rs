@@ -3286,7 +3286,7 @@ pub(crate) fn burn_draft(ctx: &Ctx<'_>, id: OutboxId) -> Result<()> {
     }
 }
 
-fn status(ctx: &Ctx<'_>, id: OutboxId) -> Result<OutboxStatus> {
+pub(crate) fn status(ctx: &Ctx<'_>, id: OutboxId) -> Result<OutboxStatus> {
     let entry = load(ctx.tx, id)?.ok_or(SdkError::Outcome(Outcome::NotFound))?;
     if known_removal(ctx, &entry) || burned_unanswered(ctx, &entry)? {
         return Ok(OutboxStatus::Failed(Outcome::OutcomeUnknown {

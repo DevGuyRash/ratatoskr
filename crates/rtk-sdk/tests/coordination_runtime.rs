@@ -443,7 +443,7 @@ async fn own_request_acceptance_updates_the_projection_in_the_acceptance_transac
             .request_snapshot(space, request)
             .await
             .unwrap()
-            .is_some()
+            .is_some_and(|snapshot| snapshot.message.is_some())
         {
             let message = member
                 .endpoint
@@ -2320,4 +2320,64 @@ async fn silent_cleanup_is_reported_at_its_deadline_even_after_restart() {
     assert_eq!(member.endpoint.settle_due_cleanup().await.unwrap(), 1);
     assert_eq!(member.endpoint.settle_due_cleanup().await.unwrap(), 0);
     assert_eq!(read().await["overdue_cleanup"], serde_json::json!([step]));
+}
+
+#[tokio::test]
+async fn unanswered_submission_keeps_its_original_deadline_across_restart() {
+    let clock = std::sync::Arc::new(rtk_env::ManualClock::new(rtk_env::Clock::now(
+        &rtk_env::SystemClock,
+    )));
+    let pki = common::Pki::new(clock.clone());
+    let mut member = Member::enroll(&pki, 896, PrincipalKind::Human).await;
+    let space = member
+        .endpoint
+        .create_space(
+            pki.template(rtk_policy::SpaceTemplate::Solo),
+            SpaceKind::Solo,
+        )
+        .await
+        .unwrap();
+    let thread = member.endpoint.space_info(space).await.unwrap().main_thread;
+    let capability = member
+        .endpoint
+        .request_capability(space, "send".into(), DurationMs::from_mins(30))
+        .await
+        .unwrap();
+    let (_, request) = member
+        .endpoint
+        .request(RequestSpec {
+            space,
+            thread,
+            op: "send".into(),
+            args: Vec::new(),
+            capability,
+            deadline: member
+                .endpoint
+                .now()
+                .saturating_add(DurationMs::from_secs(60)),
+            parent: None,
+            audience: Audience::ThreadSubscribers,
+            wake: WakeLevel::None,
+            wake_targets: Default::default(),
+        })
+        .await
+        .unwrap();
+    let status = member
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.outcome, Some(Outcome::DurablyQueued));
+    member.reopen(&pki).await;
+    clock.advance(DurationMs::from_secs(60));
+    let status = member
+        .endpoint
+        .request_snapshot(space, request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.outcome, Some(Outcome::TimedOut));
+    assert!(!status.accepted);
+    assert!(status.result.is_none());
 }
