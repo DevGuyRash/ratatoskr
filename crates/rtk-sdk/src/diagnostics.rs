@@ -279,12 +279,32 @@ impl Endpoint {
                             }
                             _ => rtk_proto::DisclosureState::Possible,
                         };
-                        found = Some(Item::Disclosure(DisclosureReport {
-                            intent: intent.statement,
-                            state,
-                            destination: rtk_labels::DetailView::Reduced,
-                            revoked_at: None,
-                        }));
+                        let (book, _) = crate::label_state::ledger(ctx.tx, record.space)?;
+                        let report = if let Some(entry) = book.entry(id) {
+                            if entry.intent() != &intent.statement {
+                                return Err(crate::store::corrupt("disclosure ledger mismatch"));
+                            }
+                            let detail = crate::ledger_retention::detail(ctx, &book, id)?;
+                            DisclosureReport::from_entry(entry, detail)
+                        } else {
+                            // An intent may reach this member before the matching
+                            // attempt. Never open detail without the ledger entry.
+                            DisclosureReport {
+                                intent: intent.statement,
+                                state,
+                                destination: rtk_labels::DetailView::Reduced,
+                                revoked_at: None,
+                            }
+                        };
+                        // Prefer an actual attempt over its source declaration,
+                        // whichever space sorts first.
+                        let evidence = book.entry(id).is_some();
+                        if found.is_none() || evidence {
+                            found = Some(Item::Disclosure(report));
+                        }
+                        if evidence {
+                            break;
+                        }
                     }
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }

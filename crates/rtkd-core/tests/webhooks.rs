@@ -2274,6 +2274,21 @@ async fn egress() {
             .is_empty()
     );
 
+    // The author has no access to the executor's private request.
+    awaited("the signed exposure in the source space", || async {
+        r.base
+            .bob
+            .endpoint
+            .message_disclosures(sent)
+            .await
+            .is_ok_and(|answer| {
+                answer
+                    .declared
+                    .iter()
+                    .any(|line| line.path == "webhook" && line.state == "possible")
+            })
+    })
+    .await;
     let waiting = r.undelivered(id, undecided).await.unwrap();
     assert_eq!(waiting.state, WebhookUndeliveredState::Retrying);
     assert_eq!(waiting.reason, Some(Outcome::PolicyStaleSyncRequired));
