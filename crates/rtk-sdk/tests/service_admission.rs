@@ -426,6 +426,7 @@ async fn archive_labels_name_only_the_operator_of_a_custodian() {
                     confidentiality: rtk_types::Confidentiality::Sealed,
                     discoverability: rtk_types::Discoverability::Private,
                     retention: None,
+                    default_burn: None,
                     group: rtk_mls::GroupPolicy {
                         history: rtk_mls::HistoryPolicy::Archive {
                             custodians: [custodian].into(),

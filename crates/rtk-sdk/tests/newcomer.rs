@@ -9122,7 +9122,7 @@ async fn bob_missed_that_alice_took_it_back(seed: u64) -> (Arc<ManualClock>, Tea
 /// reader has erased the original and no longer has a gap to fill.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repairs_follow_local_deletion_on_both_devices_and_on_late_arrival() {
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Serialize, serde::Deserialize)]
     struct Repair {
         seq: Seq,
         body: serde_bytes::ByteBuf,
