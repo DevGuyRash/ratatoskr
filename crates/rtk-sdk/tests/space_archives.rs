@@ -1482,3 +1482,116 @@ where
         close_broker_client(client).await;
     }
 }
+
+/// §8.3, §7.9. The confirmed limit reaches back exactly to the editor's position: in the custodian's
+/// archive and in the copy that a later member imported without ever holding the message. What was
+/// sent after it stays, also in both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_time_limit_retires_archived_keys_before_the_chat_copy() {
+    use rtk_sdk::space_management::PolicyChange;
+    use rtk_types::{BurnClass, BurnTrigger};
+
+    let world = World::start(DurationMs::from_hours(12)).await;
+    let [alice, bob, carol] = world.members(7431).await;
+    let a = world.deployment.client(&alice).await;
+    let b = world.deployment.client(&bob).await;
+    let c = world.deployment.client(&carol).await;
+    let space = world.space((&alice, &a), &[&bob]).await;
+    world.join((&alice, &a), (&bob, &b), space).await;
+    let seq = say((&alice, &a), space, "not for the archive", |_| {}).await;
+    archived(&bob, space, 1).await;
+    world.join((&alice, &a), (&carol, &c), space).await;
+    let seats: [Seat<'_>; 2] = [(&carol, &c), (&bob, &b)];
+    world.answered(&carol, &bob, &seats, space).await;
+    assert_eq!(texts(&carol, space).await, ["not for the archive"]);
+    let message = bob
+        .endpoint
+        .history(space)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.message.seq == seq)
+        .unwrap()
+        .message;
+    let after = BurnTrigger::AfterDuration {
+        after: DurationMs::from_secs(5),
+    };
+    let limit = |tighten_existing, triggers: Vec<BurnTrigger>| PolicyChange {
+        tighten_existing,
+        default_burn: Some(rtk_proto::HeaderBurnClass {
+            triggers: BurnClass::new(triggers),
+            hide_until_floor: false,
+        }),
+        ..Default::default()
+    };
+    let reached = async |member: &Member, generation| {
+        eventually(&member.endpoint, || async {
+            let info = member.endpoint.space_info(space).await.unwrap();
+            info.policy_generation == generation
+        })
+        .await;
+    };
+    let before = alice
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .policy_generation;
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(space, before, limit(true, vec![after]))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    reached(&bob, generation).await;
+    reached(&carol, generation).await;
+    // The change itself erases them. No upkeep pass ran since.
+    assert!(texts(&bob, space).await.is_empty());
+    assert!(texts(&carol, space).await.is_empty());
+    assert!(bob.endpoint.body(message).await.is_ok());
+    // Past the cut an ordinary default decides, and only for what is sent from then on.
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(space, generation, limit(false, vec![]))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    reached(&bob, generation).await;
+    // An edit comes after the cut and still takes no more time than the message has left.
+    let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+    let words = "the same in other words".into();
+    let id = alice.endpoint.edit(message, thread, words).await.unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    let edit = alice.endpoint.sent_ref(id).await.unwrap();
+    assert!(
+        !alice
+            .endpoint
+            .message_facts(edit)
+            .await
+            .unwrap()
+            .burn
+            .is_none()
+    );
+    say((&alice, &a), space, "after the limit", |_| {}).await;
+    archived(&bob, space, 1).await;
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(space, generation, limit(false, vec![after]))
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    reached(&bob, generation).await;
+    bob.endpoint.maintain_archives().await.unwrap();
+    assert_eq!(texts(&bob, space).await, ["after the limit"]);
+    close_broker_client(c).await;
+    close_broker_client(a).await;
+    close_broker_client(b).await;
+    world.clock.advance(DurationMs::from_secs(5));
+    for member in [&alice, &bob] {
+        member.endpoint.settle_due_burns().await.unwrap();
+        assert_ne!(
+            member.endpoint.erasure(message).await.unwrap(),
+            rtk_sdk::Erasure::Held
+        );
+    }
+}

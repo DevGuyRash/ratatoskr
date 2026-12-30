@@ -377,10 +377,20 @@ fn counted(
     }))
 }
 /// Why no backup may carry this message, whatever was asked for (§7.9).
-fn never(held: &crate::receive::MessageRecord) -> Option<BackupOmission> {
+fn never(
+    held: &crate::receive::MessageRecord,
+    record: &crate::space::SpaceRecord,
+) -> Option<BackupOmission> {
     if held.header.statement.kind == Kind::Secret {
         Some(BackupOmission::Secret)
-    } else if !held.header.statement.burn_class.triggers.is_none() {
+    } else if !rtk_retention::policy::timed_class(
+        &record.policy.tightenings,
+        held.reference().seq,
+        &held.header.statement,
+    )
+    .triggers
+    .is_none()
+    {
         Some(BackupOmission::BurnClass)
     } else if !held.has_content() {
         Some(BackupOmission::Gone)
@@ -695,7 +705,7 @@ impl Endpoint {
                     && before.0 > 0
                 {
                     if let Some(held) = counted(ctx.tx, record.space, before)?
-                        && never(&held).is_none()
+                        && never(&held, &record).is_none()
                     {
                         history.push(held.reference());
                         taken += 1;
@@ -727,8 +737,27 @@ const EXPIRY: &str = "backup-expiry";
 /// Messages held only from a restored backup, by position.
 const HISTORY: &str = "backup-history";
 
-/// A burn reaches a restored copy as it does any other this endpoint holds; the backup itself
-/// keeps its own until it expires (§8.10).
+/// Restored copies can exist without a chat row on this device (§7.9).
+pub(crate) fn tighten(
+    tx: &crate::store::Tx<'_>,
+    space: SpaceId,
+    rules: &[rtk_retention::policy::Tightening],
+) -> Result<()> {
+    for (key, (_, header, annotation)) in
+        tx.scan::<(Timestamp, SignedHeader, SignedAnnotation)>(HISTORY, space.as_bytes())?
+    {
+        let seq = annotation.statement.seq;
+        if !rtk_retention::policy::timed_class(rules, seq, &header.statement)
+            .triggers
+            .is_none()
+        {
+            tx.delete(HISTORY, &key)?;
+        }
+    }
+    Ok(())
+}
+
+/// A burn reaches restored copies. The original backup keeps its own expiry (§8.10).
 pub(crate) fn burn(tx: &crate::store::Tx<'_>, message: MessageRef) -> Result<()> {
     tx.delete(HISTORY, &seq_key(message.space, message.seq))
 }
@@ -850,6 +879,15 @@ fn restore_history(
         .unwrap_or(expires);
         if until <= ctx.now
             || !statement.burn_class.triggers.is_none()
+            || crate::space::find(ctx.tx, source.space)?.is_some_and(|space| {
+                !rtk_retention::policy::timed_class(
+                    &space.policy.tightenings,
+                    source.seq,
+                    statement,
+                )
+                .triggers
+                .is_none()
+            })
             || crate::facts::withdrawn(ctx, source.space, source.seq)?
         {
             continue;
@@ -971,13 +1009,14 @@ fn build(
     let mut timed = BTreeSet::new();
     for reference in &plan.history {
         let held = counted(ctx.tx, reference.space, reference.seq)?
-            .filter(|m| m.reference() == *reference && never(m).is_none());
+            .filter(|m| m.reference() == *reference);
         let record = records
             .get(&reference.space)
             .filter(|record| may_back_up(record, me, ctx.now));
         let kept = match (held, record) {
             (Some(held), Some(record))
-                if crate::dispatch::retention_gate(ctx, *reference)?.is_ok() =>
+                if never(&held, record).is_none()
+                    && crate::dispatch::retention_gate(ctx, *reference)?.is_ok() =>
             {
                 // A body this endpoint kept and cannot return fails the backup; it is not left
                 // out of it, as if the message had been excluded.
@@ -1048,7 +1087,7 @@ fn build(
                 messages += 1;
                 continue;
             }
-            let why = never(&held).unwrap_or(if !allowed {
+            let why = never(&held, record).unwrap_or(if !allowed {
                 BackupOmission::NotMember
             } else if timed.contains(&reference) {
                 BackupOmission::BurnClass

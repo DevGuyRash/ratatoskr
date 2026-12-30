@@ -3769,6 +3769,35 @@ impl<S: ExternalSystem> Run<'_, S> {
                 ))
                 .await?;
         }
+        // A webhook executes in a private carrier. Give the original
+        // audience a signed declaration before calling out, without exposing
+        // the private space, request, target URL or execution evidence.
+        if let Some(signed) = &log.disclosure
+            && signed.statement.path == DisclosurePath::Webhook
+            && let DisclosedObject::Message(source) = signed.statement.object
+            && source.space != log.space
+        {
+            let mut declaration = signed.statement.clone();
+            declaration.space = source.space;
+            let declared = Signed::sign(declaration, self.endpoint().keys().signing())?;
+            let (thread, audience) = self
+                .endpoint()
+                .run(move |ctx| {
+                    let held = crate::receive::held(ctx.tx, source)?;
+                    Ok((held.header.statement.thread, held.header.statement.audience))
+                })
+                .await?;
+            let mut copy = Compose::new(
+                source.space,
+                thread,
+                Payload::Control(ControlPayload::Domain {
+                    name: DISCLOSURE_CONTROL.into(),
+                    body: rtk_codec::to_vec(&declared)?,
+                }),
+            );
+            copy.audience = audience;
+            self.endpoint().send(copy).await?;
+        }
         if let (Some(contract), Some(window)) = (&log.extension, window) {
             let mut copy = Compose::new(
                 log.space,
@@ -4904,6 +4933,10 @@ pub(crate) fn record_disclosure(ctx: &Ctx<'_>, signed: &Signed<DisclosureIntent>
                 verify_stored_attempt(ctx, &attempt)?;
                 if attempt.statement.attempt_id == d.attempt_id
                     && attempt.statement.executor == d.actor
+                    // A declaration can also be in the original audience's space.
+                    // Only its actual carrier holds this attempt.
+                    && attempt.statement.effect_id
+                        == crate::outbound::effect_id(tx, d.space, attempt.statement.request_id)?
                 {
                     found = Some(attempt);
                     break;

@@ -6288,6 +6288,16 @@ where
         // Retention comes with every published policy; only an administrator's sets it.
         let retention =
             retention.filter(|_| holds(&current.rights_at(caller.principal, now), rights::ADMIN));
+        if policy.tightenings != current.tightenings
+            && retention.is_none_or(|(_, through)| {
+                through.is_none_or(|seq| {
+                    seq >= self.state.next_seq
+                        || policy.tightenings.iter().any(|rule| rule.through > seq)
+                })
+            })
+        {
+            return Err(BrokerError::refused(Outcome::PolicyDenied));
+        }
         let pending = self.state.pending_floor;
         if let (Some((class, through)), Some((position, floor))) = (retention, pending)
             && class.floor() < floor

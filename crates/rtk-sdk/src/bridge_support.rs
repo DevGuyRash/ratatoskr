@@ -10,6 +10,36 @@ use rtk_proto::{DerivativePolicy, Payload, SealedBody};
 use rtk_types::{Kind, MessageRef, Outcome, PrincipalId, RequestId, SpaceId, ThreadId, Timestamp};
 use std::collections::BTreeSet;
 
+impl crate::BrokerClient {
+    /// Check one retained post after leaving its space (§17.6). Possession of
+    /// the exact reference permits the same one-bit query as for projections.
+    pub async fn mirrored_source_burned(&self, message: MessageRef) -> Result<bool> {
+        let (salt, key) = self
+            .endpoint
+            .run(move |ctx| {
+                Ok((
+                    ctx.random::<16>(),
+                    crate::sequencer::key(ctx, message.space)?,
+                ))
+            })
+            .await?;
+        let query = rtk_broker::wire::CheckProjection {
+            sources: vec![message],
+            salt,
+        };
+        let answer: rtk_broker::wire::ProjectionStatus = self
+            .request(&query, std::time::Duration::from_secs(5))
+            .await?;
+        let end = answer.end.verify(&key)?;
+        if end.sequencer != key
+            || end.selection != rtk_proto::ProjectionEnd::selection(salt, &query.sources)?
+        {
+            return Err(Outcome::TargetMismatch.into());
+        }
+        Ok(end.burned)
+    }
+}
+
 /// Non-content facts of one held message. Available for view-limited messages without
 /// consuming their view.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,12 +51,30 @@ pub struct MessageFacts {
     /// `view-once` or `after-n-reads`: such content is never mirrored or relay-sealed, and a
     /// notice about it carries only `new-message` (PRD §17.6).
     pub view_limited: bool,
-    /// The burn class its sender chose.
+    /// The sender's burn class with any subsequent time limits (§8.3).
     pub burn: rtk_types::BurnClass,
     /// An MLS membership commit: it has no content to export or burn, and reports only that
     /// the roster changed.
     pub commit: bool,
     pub at: Timestamp,
+}
+
+impl MessageFacts {
+    fn of(held: &crate::receive::MessageRecord, policy: &crate::SpacePolicy) -> Self {
+        let message = held.reference();
+        let header = &held.header.statement;
+        let burn = rtk_retention::policy::timed_class(&policy.tightenings, message.seq, header);
+        Self {
+            message,
+            author: held.sender,
+            thread: header.thread,
+            kind: header.kind.clone(),
+            view_limited: burn.is_per_principal(),
+            burn: burn.triggers,
+            commit: held.status == crate::receive::MessageStatus::Commit,
+            at: held.annotation.statement.delivered_at,
+        }
+    }
 }
 
 /// A held message prepared for an outbound bridge gate. The payload has already passed the
@@ -204,16 +252,8 @@ impl Endpoint {
             if !commit {
                 outbound_gate(ctx, message)?;
             }
-            Ok(MessageFacts {
-                message,
-                author: held.sender,
-                thread: held.header.statement.thread,
-                kind: held.header.statement.kind.clone(),
-                view_limited: held.header.statement.burn_class.is_per_principal(),
-                burn: held.header.statement.burn_class.triggers.clone(),
-                commit,
-                at: held.annotation.statement.delivered_at,
-            })
+            let record = crate::space::load(ctx.tx, message.space)?;
+            Ok(MessageFacts::of(&held, &record.policy))
         })
         .await
     }
@@ -226,16 +266,8 @@ impl Endpoint {
             let held = crate::receive::message(ctx.tx, message.space, message.seq)?
                 .filter(|held| held.reference() == message && held.has_content())
                 .ok_or(SdkError::Outcome(Outcome::NotVisible))?;
-            let facts = MessageFacts {
-                message,
-                author: held.sender,
-                thread: held.header.statement.thread,
-                kind: held.header.statement.kind.clone(),
-                view_limited: held.header.statement.burn_class.is_per_principal(),
-                burn: held.header.statement.burn_class.triggers.clone(),
-                commit: false,
-                at: held.annotation.statement.delivered_at,
-            };
+            let record = crate::space::load(ctx.tx, message.space)?;
+            let facts = MessageFacts::of(&held, &record.policy);
             if facts.view_limited {
                 return Err(SdkError::Outcome(Outcome::NotVisible));
             }
@@ -273,6 +305,7 @@ impl Endpoint {
         self.run(move |ctx| {
             // Read from just after `after`, a page at a time, so the cost of a pass follows
             // new activity, not the length of the space's history.
+            let policy = crate::space::load(ctx.tx, space)?.policy;
             let mut from = crate::store::seq_key(space, after);
             let mut facts = Vec::new();
             while facts.len() < limit {
@@ -297,16 +330,7 @@ impl Endpoint {
                                     | crate::receive::MessageStatus::Commit
                             )
                         })
-                        .map(|record| MessageFacts {
-                            message: record.reference(),
-                            author: record.sender,
-                            thread: record.header.statement.thread,
-                            kind: record.header.statement.kind.clone(),
-                            view_limited: record.header.statement.burn_class.is_per_principal(),
-                            burn: record.header.statement.burn_class.triggers.clone(),
-                            commit: record.status == crate::receive::MessageStatus::Commit,
-                            at: record.annotation.statement.delivered_at,
-                        }),
+                        .map(|record| MessageFacts::of(&record, &policy)),
                 );
             }
             facts.truncate(limit);

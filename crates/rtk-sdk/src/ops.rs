@@ -1397,18 +1397,10 @@ pub(crate) fn limits_of(
     space: &SpaceRecord,
     held: &receive::MessageRecord,
 ) -> Result<(rtk_proto::HeaderBurnClass, rtk_types::RetentionClass)> {
-    let header = &held.header.statement;
-    let sequenced_at = held.annotation.statement.delivered_at;
     // This device's clock may run behind the sequencer's.
-    let now = ctx.now.max(sequenced_at);
-    let retention = crate::space_management::message_envelope(ctx.tx, space, header)?.retention;
+    let now = ctx.now.max(held.annotation.statement.delivered_at);
     let (triggers, retention) = rtk_retention::derivatives::inherit(
-        &[rtk_retention::derivatives::SourceClass {
-            source: held.reference(),
-            sequenced_at,
-            burn: header.burn_class.clone(),
-            retention,
-        }],
+        &[crate::space_management::source_class(ctx.tx, space, held)?],
         now,
     )?;
     let mut triggers = triggers.triggers().to_vec();

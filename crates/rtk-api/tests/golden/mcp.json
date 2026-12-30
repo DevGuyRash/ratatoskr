@@ -1135,7 +1135,7 @@
   },
   {
     "name": "space_policy_set_envelope",
-    "description": "Sequence the complete retention envelope and burn, reporting and auditor policy.",
+    "description": "Sequence retention, burn, reporting and auditor policy. Preview existing_messages before confirming an irreversible time limit on existing messages. Compaction leaves deleted headers in the authority journal.",
     "inputSchema": {
       "$defs": {
         "BurnTrigger": {
@@ -1254,6 +1254,7 @@
               ]
             },
             "compact_tombstones": {
+              "description": "Reduce covered tombstones after all members sign. The authority journal\nstill retains the deleted headers without their text for recovery.",
               "type": "boolean"
             },
             "default_burn": {
@@ -1265,6 +1266,17 @@
                   "type": "null"
                 }
               ]
+            },
+            "existing_messages": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExistingMessages"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Preview or irreversibly apply the time default to existing chat messages.\nOmit for future messages only."
             },
             "force_mls_update": {
               "type": "boolean"
@@ -1292,6 +1304,14 @@
             "reporting"
           ],
           "type": "object"
+        },
+        "ExistingMessages": {
+          "description": "Applying a shorter timer to existing messages cannot be undone.",
+          "enum": [
+            "preview",
+            "confirm-irreversible"
+          ],
+          "type": "string"
         },
         "Generation": {
           "format": "uint64",
@@ -1360,6 +1380,7 @@
           ]
         },
         "compact_tombstones": {
+          "description": "Reduce covered tombstones after all members sign. The authority journal\nstill retains the deleted headers without their text for recovery.",
           "type": "boolean"
         },
         "default_burn": {
@@ -1371,6 +1392,17 @@
               "type": "null"
             }
           ]
+        },
+        "existing_messages": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExistingMessages"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Preview or irreversibly apply the time default to existing chat messages.\nOmit for future messages only."
         },
         "force_mls_update": {
           "type": "boolean"

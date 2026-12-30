@@ -249,6 +249,11 @@ impl Endpoint {
                             &[],
                         )?
                     {
+                        if intent.statement.ledger_id != id
+                            || !crate::ledger_retention::access(ctx, &intent.statement)?.allowed()
+                        {
+                            continue;
+                        }
                         intent
                             .verify(
                                 &crate::receive::verdict(crate::evidence::historical_signer(
@@ -259,22 +264,11 @@ impl Endpoint {
                                 .map_err(|_| crate::store::corrupt("disclosure signer"))?,
                             )
                             .map_err(|_| crate::store::corrupt("disclosure intent"))?;
-                        if intent.statement.ledger_id != id {
-                            continue;
-                        }
-                        let record = crate::space::load(ctx.tx, intent.statement.space)?;
-                        if !record.policy.holds_at(me, "read", ctx.now)
-                            && !record.policy.holds_at(me, "inspect:disclosure", ctx.now)
-                        {
-                            return Err(Outcome::NotFound.into());
-                        }
+                        let space = intent.statement.space;
                         let outcome: Option<rtk_proto::Signed<rtk_proto::OutcomeRecord>> =
                             ctx.tx.get(
                                 crate::evidence::OUTCOME,
-                                &crate::evidence::outcome_key(
-                                    record.space,
-                                    intent.statement.attempt_id,
-                                ),
+                                &crate::evidence::outcome_key(space, intent.statement.attempt_id),
                             )?;
                         if let Some(outcome) = &outcome {
                             outcome
@@ -299,12 +293,32 @@ impl Endpoint {
                             }
                             _ => rtk_proto::DisclosureState::Possible,
                         };
-                        found = Some(Item::Disclosure(DisclosureReport {
-                            intent: intent.statement,
-                            state,
-                            destination: rtk_labels::DetailView::Reduced,
-                            revoked_at: None,
-                        }));
+                        let (book, _) = crate::label_state::ledger(ctx.tx, space)?;
+                        let report = if let Some(entry) = book.entry(id) {
+                            if entry.intent() != &intent.statement {
+                                return Err(crate::store::corrupt("disclosure ledger mismatch"));
+                            }
+                            let detail = crate::ledger_retention::detail(ctx, &book, id)?;
+                            DisclosureReport::from_entry(entry, detail)
+                        } else {
+                            // An intent may reach this member before the matching
+                            // attempt. Never open detail without the ledger entry.
+                            DisclosureReport {
+                                intent: intent.statement,
+                                state,
+                                destination: rtk_labels::DetailView::Reduced,
+                                revoked_at: None,
+                            }
+                        };
+                        // Prefer an actual attempt over its source declaration,
+                        // whichever space sorts first.
+                        let evidence = book.entry(id).is_some();
+                        if found.is_none() || evidence {
+                            found = Some(Item::Disclosure(report));
+                        }
+                        if evidence {
+                            break;
+                        }
                     }
                     found.ok_or(SdkError::Outcome(Outcome::NotFound))?
                 }
@@ -469,6 +483,7 @@ impl Endpoint {
                         .collect::<Result<Vec<_>>>()
                 })
                 .transpose()?;
+            let record = crate::space::load(ctx.tx, reference.space)?;
             let trace = MessageTrace {
                 reports_missing_through: if own {
                     ctx.tx
@@ -485,16 +500,17 @@ impl Endpoint {
                 } else {
                     None
                 },
-                burn: held.header.statement.burn_class.clone(),
+                burn: rtk_retention::policy::timed_class(
+                    &record.policy.tightenings,
+                    reference.seq,
+                    &held.header.statement,
+                ),
                 received_at: held.received_at,
                 generation: held.annotation.statement.generation,
                 policy_generation: held.header.statement.policy_generation,
                 requested: held.header.statement.wake_requested,
                 granted: held.annotation.statement.wake_granted,
-                entry: crate::receive::HistoryEntry::of(
-                    held,
-                    crate::space::find(ctx.tx, reference.space)?.as_ref(),
-                )?,
+                entry: crate::receive::HistoryEntry::of(held, Some(&record))?,
             };
             Ok(trace)
         })

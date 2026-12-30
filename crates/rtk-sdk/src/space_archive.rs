@@ -552,6 +552,12 @@ fn state(ctx: &Ctx<'_>, record: &SpaceRecord) -> Result<State> {
     }))
 }
 
+/// Whether a confirmed retrospective time limit covers this message (§8.3). It takes the message
+/// out of every archive at once and keeps it out (§7.9). An ordinary new default never does.
+pub(crate) fn tightened(record: &SpaceRecord, seq: Seq, header: &rtk_proto::PublicHeader) -> bool {
+    rtk_retention::policy::timed_class(&record.policy.tightenings, seq, header) != header.burn_class
+}
+
 /// Archive what the space sequenced since the last pass.
 fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -> Result<bool> {
     let space = record.space;
@@ -620,12 +626,14 @@ fn archive_new(ctx: &mut Ctx<'_>, record: &SpaceRecord, retention: DurationMs) -
         let Ok((bytes, body)) = receive::verdict(receive::held_opened(ctx.tx, &held))? else {
             continue;
         };
-        if !archive::eligible(
-            header,
-            &body,
-            retention,
-            held.annotation.statement.delivered_at,
-        ) {
+        if tightened(record, reference.seq, header)
+            || !archive::eligible(
+                header,
+                &body,
+                retention,
+                held.annotation.statement.delivered_at,
+            )
+        {
             continue;
         }
         archive::keep(
@@ -787,6 +795,7 @@ fn build_page(
     after: Seq,
     until: Seq,
 ) -> Result<Page> {
+    let record = space::load(ctx.tx, space)?;
     let epoch = match epoch_number(ctx, archive)? {
         Some(_) => Some(archive::epoch_key(ctx.tx, archive)?),
         None => None,
@@ -823,6 +832,7 @@ fn build_page(
         let mut message = None;
         if let Some((epoch, entry)) = entry
             && entry.expires > ctx.now
+            && !tightened(&record, seq, &entry.header.statement)
             && !crate::facts::withdrawn(ctx, space, seq)?
         {
             let body = archive::entry_bytes(archive, epoch, &entry)?.to_vec();
@@ -1183,6 +1193,7 @@ fn import(
     }
     let at = archive::entry_key(archive, source);
     if expires <= ctx.now
+        || tightened(record, source.seq, header)
         || ctx.tx.exists(ENTRY, &at)?
         || ctx.tx.exists(ERASED, &at)?
         || crate::facts::withdrawn(ctx, source.space, source.seq)?
@@ -1339,7 +1350,10 @@ impl Endpoint {
                     return Ok(false);
                 }
                 let message = entry.annotation.statement.message_ref();
-                if entry.expires <= ctx.now || crate::facts::withdrawn(ctx, space, message.seq)? {
+                if entry.expires <= ctx.now
+                    || tightened(&record, message.seq, &entry.header.statement)
+                    || crate::facts::withdrawn(ctx, space, message.seq)?
+                {
                     return Ok(true);
                 }
                 let header = &entry.header.statement;

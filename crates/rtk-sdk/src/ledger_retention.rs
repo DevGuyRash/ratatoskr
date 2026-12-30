@@ -281,73 +281,7 @@ impl Endpoint {
         self.maintain_disclosure_details().await?;
         self.run(move |ctx| {
             let (book, _) = crate::label_state::ledger(ctx.tx, space)?;
-            let entry = book
-                .entry(ledger)
-                .ok_or(SdkError::from(Outcome::NotFound))?;
-            let policy = crate::space::load(ctx.tx, space)?;
-            let principal = ctx.principal()?;
-            let member = policy.policy.holds_at(principal, "read", ctx.now);
-            let visible = match &entry.intent().object {
-                rtk_proto::DisclosedObject::Message(message) => {
-                    crate::receive::message(ctx.tx, message.space, message.seq)?
-                        .is_some_and(|held| held.reference() == *message)
-                }
-                rtk_proto::DisclosedObject::ThreadRange { thread, .. } => ctx.tx.exists(
-                    crate::store::kind::THREAD,
-                    &crate::space::thread_key(space, *thread),
-                )?,
-                rtk_proto::DisclosedObject::Space => member,
-            };
-            book.visible_entry(
-                ledger,
-                rtk_labels::ledger::DisclosureAccess {
-                    member,
-                    object_visible: visible,
-                    inspect_disclosure: policy.policy.holds_at(
-                        principal,
-                        "inspect:disclosure",
-                        ctx.now,
-                    ),
-                },
-            )
-            .map_err(|e| SdkError::from(e.outcome()))?;
-            let storage = key(space, ledger);
-            let Some(record) = ctx.tx.get::<DetailRecord>(DETAILS, &storage)? else {
-                return Ok(DetailView::Reduced);
-            };
-            let wrap: DataWrap = ctx
-                .tx
-                .get(WRAPS, &storage)?
-                .ok_or(SdkError::from(Outcome::DecryptFailed))?;
-            let Some(data) = unwrap(ctx.inner, &record, &wrap)? else {
-                let retention = entry.retention(ctx.now, wrap.cohort);
-                let duration = ctx.operational()?.ledger_detail_retention;
-                let expired = retention
-                    .final_at
-                    .zip(retention.exposure_end)
-                    .and_then(|(a, b)| a.max(b).checked_add(duration))
-                    .is_some_and(|end| ctx.now >= end);
-                return if expired
-                    || wrap
-                        .cohort
-                        .is_some_and(|c| c.destroy_at().is_ok_and(|end| ctx.now >= end))
-                {
-                    Ok(DetailView::Reduced)
-                } else {
-                    Err(Outcome::DecryptFailed.into())
-                };
-            };
-            let bytes = data.open(&AeadNonce::ZERO, &aad(space, ledger), &record.ciphertext)?;
-            let detail: SinkDetail = rtk_codec::from_slice(&bytes)?;
-            let retention = entry.retention(ctx.now, wrap.cohort);
-            rtk_labels::ledger::detail_view(
-                detail,
-                retention.final_at,
-                retention.exposure_end,
-                ctx.now,
-                ctx.operational()?.ledger_detail_retention,
-            )
-            .map_err(|e| SdkError::from(e.outcome()))
+            detail(ctx, &book, ledger)
         })
         .await
     }
@@ -382,4 +316,87 @@ impl Endpoint {
         })
         .await
     }
+}
+
+pub(crate) fn access(
+    ctx: &Ctx<'_>,
+    intent: &rtk_proto::DisclosureIntent,
+) -> Result<rtk_labels::ledger::DisclosureAccess> {
+    let space = intent.space;
+    let policy = crate::space::load(ctx.tx, space)?;
+    let principal = ctx.principal()?;
+    let member = policy.policy.holds_at(principal, "read", ctx.now);
+    let visible = match &intent.object {
+        rtk_proto::DisclosedObject::Message(message) => {
+            crate::receive::message(ctx.tx, message.space, message.seq)?.is_some_and(|held| {
+                held.reference() == *message
+                    && !matches!(held.status, crate::receive::MessageStatus::NotAddressed)
+            }) && crate::space::find(ctx.tx, message.space)?
+                .is_some_and(|source| source.policy.holds_at(principal, "read", ctx.now))
+        }
+        rtk_proto::DisclosedObject::ThreadRange { thread, .. } => ctx.tx.exists(
+            crate::store::kind::THREAD,
+            &crate::space::thread_key(space, *thread),
+        )?,
+        rtk_proto::DisclosedObject::Space => member,
+    };
+    Ok(rtk_labels::ledger::DisclosureAccess {
+        member,
+        object_visible: visible,
+        inspect_disclosure: policy
+            .policy
+            .holds_at(principal, "inspect:disclosure", ctx.now),
+    })
+}
+
+/// Authorize against the ledger's own space. Only open an entry's retained
+/// detail through its current wrap and the configured retention decision.
+pub(crate) fn detail(
+    ctx: &Ctx<'_>,
+    book: &rtk_labels::DisclosureLedger,
+    ledger: LedgerId,
+) -> Result<DetailView> {
+    let entry = book
+        .entry(ledger)
+        .ok_or(SdkError::from(Outcome::NotFound))?;
+    let space = entry.intent().space;
+    book.visible_entry(ledger, access(ctx, entry.intent())?)
+        .map_err(|e| SdkError::from(e.outcome()))?;
+    let storage = key(space, ledger);
+    let Some(record) = ctx.tx.get::<DetailRecord>(DETAILS, &storage)? else {
+        return Ok(DetailView::Reduced);
+    };
+    let wrap: DataWrap = ctx
+        .tx
+        .get(WRAPS, &storage)?
+        .ok_or(SdkError::from(Outcome::DecryptFailed))?;
+    let Some(data) = unwrap(ctx.inner, &record, &wrap)? else {
+        let retention = entry.retention(ctx.now, wrap.cohort);
+        let duration = ctx.operational()?.ledger_detail_retention;
+        let expired = retention
+            .final_at
+            .zip(retention.exposure_end)
+            .and_then(|(a, b)| a.max(b).checked_add(duration))
+            .is_some_and(|end| ctx.now >= end);
+        return if expired
+            || wrap
+                .cohort
+                .is_some_and(|c| c.destroy_at().is_ok_and(|end| ctx.now >= end))
+        {
+            Ok(DetailView::Reduced)
+        } else {
+            Err(Outcome::DecryptFailed.into())
+        };
+    };
+    let bytes = data.open(&AeadNonce::ZERO, &aad(space, ledger), &record.ciphertext)?;
+    let detail: SinkDetail = rtk_codec::from_slice(&bytes)?;
+    let retention = entry.retention(ctx.now, wrap.cohort);
+    rtk_labels::ledger::detail_view(
+        detail,
+        retention.final_at,
+        retention.exposure_end,
+        ctx.now,
+        ctx.operational()?.ledger_detail_retention,
+    )
+    .map_err(|e| SdkError::from(e.outcome()))
 }

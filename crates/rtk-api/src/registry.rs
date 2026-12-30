@@ -856,7 +856,7 @@ catalogue! {
     ConfigGet: "config.get", 1, Empty => ConfigResult, Read, false, "Read the persisted handle-only daemon configuration as canonical TOML.";
     ConfigSet: "config.set", 1, ConfigDocument => ConfigResult, Identity, false, "Validate and atomically replace handle-only daemon configuration; changed process settings require restart.";
     Evidence: "evidence", 5, Empty => EvidenceResult, Read, false, "Read the exact build and configuration evidence manifest, including uncovered combinations.";
-    SpacePolicySetEnvelope: "space.policy.set_envelope", 2, EnvelopeRequest => Committed, Identity, false, "Sequence the complete retention envelope and burn, reporting and auditor policy.";
+    SpacePolicySetEnvelope: "space.policy.set_envelope", 2, EnvelopeRequest => Committed, Identity, false, "Sequence retention, burn, reporting and auditor policy. Preview existing_messages before confirming an irreversible time limit on existing messages. Compaction leaves deleted headers in the authority journal.";
     SpacePolicySetPadding: "space.policy.set_padding", 1, PaddingRequest => Committed, Identity, false, "Choose the size buckets that messages and attachments of a space are padded to.";
     SpaceLegalHoldApply: "space.legal_hold.apply", 2, LegalHoldRequest => Committed, Identity, false, "Raise the retention floor and, when required, ceiling for messages not already deleted.";
     CallSetSpeakingMode: "call.set_speaking_mode", 2, SpeakingModeRequest => Committed, Write, false, "Sequence the space's visible or hidden speaking policy; never silently downgrade a call.";

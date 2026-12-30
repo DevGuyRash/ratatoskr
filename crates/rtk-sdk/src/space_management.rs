@@ -96,6 +96,8 @@ pub struct PolicyChange {
     pub successors: Option<BTreeSet<rtk_proto::BrokerId>>,
     /// Group administrators may choose a threshold above a bare majority.
     pub succession_quorum: Option<usize>,
+    /// Irreversibly add the new time default to the already seen chat history.
+    pub tighten_existing: bool,
     pub labels: Option<rtk_labels::labels::SpaceLabelPolicy>,
     pub policy: Option<TemplatePolicy>,
     pub confidentiality: Option<rtk_types::Confidentiality>,
@@ -139,6 +141,9 @@ const MAX_RESTRICTED_REGISTERS: usize = 256;
 pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPolicy) -> Result<()> {
     // PC-13 also applies before a fork can request approval or a policy can be queued.
     group.profile.ciphersuite()?;
+    if policy.tightenings.iter().any(|r| !r.valid()) {
+        return Err(Outcome::PolicyDenied.into());
+    }
     if !group.required_proven.is_empty() {
         crate::withdrawal::require_usable(ctx.tx, &group.required_proven)?;
     }
@@ -200,6 +205,7 @@ pub(crate) fn policy_shape(ctx: &Ctx<'_>, policy: &SpacePolicy, group: &GroupPol
         return Err(Outcome::Malformed.into());
     }
     let envelope = policy.envelope()?;
+    envelope.validate_audit_floor(policy.auditor)?;
     if let Some(options) = &policy.retention_options {
         let example = options.allowed_triggers.iter().map(|kind| match kind {
             TriggerKind::ViewOnce => BurnTrigger::ViewOnce,
@@ -315,6 +321,24 @@ fn pending_key(space: SpaceId, device: DeviceId) -> Vec<u8> {
     [space.as_bytes().as_slice(), device.as_bytes()].concat()
 }
 
+/// Apply C1 before validating a newly selected default or set of allowed triggers.
+fn apply_burn_ceiling(ctx: &Ctx<'_>, policy: &mut SpacePolicy) -> Result<()> {
+    // Validate allowed triggers against the ceiling this policy will carry (§8.3).
+    if policy.retention_ceiling.is_none()
+        && (!policy.default_burn.triggers.triggers().is_empty()
+            || policy
+                .retention_options
+                .as_ref()
+                .is_some_and(|options| !options.allowed_triggers.is_empty()))
+    {
+        policy.retention_ceiling = Some(rtk_retention::policy::default_ceiling(
+            policy.retention_floor,
+            ctx.operational()?.burn_ceiling,
+        )?);
+    }
+    Ok(())
+}
+
 fn plan_named(
     ctx: &mut Ctx<'_>,
     template: TemplateDocument,
@@ -340,10 +364,6 @@ fn plan_named(
     }
     if let Some(default) = options.default_burn {
         planned.policy.default_burn = default;
-        planned
-            .policy
-            .envelope()?
-            .validate_default(&planned.policy.default_burn, ctx.now)?;
     }
     planned.group.profile = options.group.profile;
     planned.group.history = options.group.history;
@@ -364,6 +384,11 @@ fn plan_named(
     if let Some(within) = options.verified_within {
         planned.policy.verified_within = within;
     }
+    apply_burn_ceiling(ctx, &mut planned.policy)?;
+    planned
+        .policy
+        .envelope()?
+        .validate_default(&planned.policy.default_burn, ctx.now)?;
     policy_shape(ctx, &planned.policy, &planned.group)?;
     space::require_creator_floor(ctx, &planned.policy)?;
     planned.statement = Signed::sign(
@@ -711,6 +736,20 @@ impl Endpoint {
             if let Some(value) = options.retention_options {
                 next.retention_options = Some(value);
             }
+            if options.tighten_existing {
+                let class = options.default_burn.as_ref().ok_or(Outcome::PolicyDenied)?;
+                let [trigger] = class.triggers.triggers() else {
+                    return Err(Outcome::PolicyDenied.into());
+                };
+                let rule = rtk_retention::policy::Tightening {
+                    through: record.cursor,
+                    trigger: *trigger,
+                };
+                if !rule.valid() {
+                    return Err(Outcome::PolicyDenied.into());
+                }
+                next.tightenings.push(rule);
+            }
             if let Some(value) = options.default_burn {
                 next.default_burn = value;
             }
@@ -796,18 +835,7 @@ impl Endpoint {
                 let rights = space::expected_rights(&next, principal);
                 next.rights.insert(principal, rights);
             }
-            // Validate allowed triggers against the ceiling this policy will carry (§8.3).
-            if next.retention_ceiling.is_none()
-                && next
-                    .retention_options
-                    .as_ref()
-                    .is_some_and(|options| !options.allowed_triggers.is_empty())
-            {
-                next.retention_ceiling = rtk_retention::policy::default_ceiling(
-                    next.retention_floor,
-                    ctx.operational()?.burn_ceiling,
-                );
-            }
+            apply_burn_ceiling(ctx, &mut next)?;
             next.lowered_from = lowered_from(&record.policy, &next);
             policy_shape(ctx, &next, &group)?;
             check_floor_change(&record.policy, &next)?;
@@ -864,12 +892,16 @@ impl Endpoint {
                 group: group.clone(),
                 statement,
             };
+            let body = rtk_codec::to_vec(&change)?;
+            if body.len() > MAX_CHANGE {
+                return Err(Outcome::Malformed.into());
+            }
             let mut compose = Compose::new(
                 space,
                 record.main_thread,
                 Payload::Control(ControlPayload::Domain {
                     name: CONTROL.into(),
-                    body: rtk_codec::to_vec(&change)?,
+                    body,
                 }),
             );
             if let Some(raise) = raised_floor(&record.policy, &change.policy)? {
@@ -1067,6 +1099,7 @@ impl Endpoint {
                 let retention = record.policy.envelope()?.retention;
                 // A listing change must preserve the broker's role assignments and budget slices.
                 let mut policy = stored.clone();
+                policy.tightenings.clone_from(&record.policy.tightenings);
                 policy.visibility = record.policy.policy.discoverability;
                 policy.confidentiality = record.policy.policy.confidentiality;
                 policy.webhooks = record.policy.policy.webhooks_allowed;
@@ -1303,7 +1336,11 @@ pub(crate) fn source_class(
     Ok(rtk_retention::derivatives::SourceClass {
         source: held.reference(),
         sequenced_at: held.annotation.statement.delivered_at,
-        burn: header.burn_class.clone(),
+        burn: rtk_retention::policy::timed_class(
+            &record.policy.tightenings,
+            held.reference().seq,
+            header,
+        ),
         retention: message_envelope(tx, record, header)?.retention,
     })
 }
@@ -1453,7 +1490,17 @@ fn check_change(ctx: &Ctx<'_>, space: SpaceId, change: &Change) -> Result<()> {
     if Some(change.policy.generation) != change.base.next() {
         return Err(Outcome::PolicyInputStale.into());
     }
-    if change.policy.creator != record.policy.creator
+    if !change
+        .policy
+        .tightenings
+        .starts_with(&record.policy.tightenings)
+        || change.policy.tightenings.len() > record.policy.tightenings.len() + 1
+        || (change.policy.tightenings != record.policy.tightenings
+            && change.policy.tightenings.last().is_some_and(|rule| {
+                rule.through > record.cursor
+                    || change.policy.default_burn.triggers.triggers() != [rule.trigger]
+            }))
+        || change.policy.creator != record.policy.creator
         || change.policy.kind != record.policy.kind
         || change.group.membership != record.group.membership
         || change.group.is_transparent() != record.group.is_transparent()

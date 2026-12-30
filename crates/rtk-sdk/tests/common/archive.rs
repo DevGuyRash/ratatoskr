@@ -379,6 +379,44 @@ where
     assert!(
         matches!(alice.endpoint.archived_body(archive,sources[1]).await.unwrap().payload, Payload::Text(t) if t.text == "archive surviving canary")
     );
+    // §8.3. A confirmed time limit reaches a manually approved copy by the entry alone, also
+    // where the custodian has no chat message for it.
+    let gone = DamagedBody::record_missing(&alice, sources[1]);
+    let before = alice.endpoint.space_info(space).await.unwrap();
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            before.policy_generation,
+            rtk_sdk::space_management::PolicyChange {
+                tighten_existing: true,
+                default_burn: Some(rtk_proto::HeaderBurnClass {
+                    triggers: rtk_types::BurnClass::new([rtk_types::BurnTrigger::AfterDuration {
+                        after: DurationMs::from_hours(12),
+                    }]),
+                    hide_until_floor: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    eventually(&alice.endpoint, || async {
+        let info = alice.endpoint.space_info(space).await.unwrap();
+        info.policy_generation == generation
+    })
+    .await;
+    assert_eq!(
+        alice
+            .endpoint
+            .archived_body(archive, sources[1])
+            .await
+            .unwrap_err()
+            .outcome(),
+        Outcome::TargetBurned
+    );
+    drop(gone);
     a.close().await;
     b.close().await;
     alice.restore(pki, &after_erasure).await;

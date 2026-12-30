@@ -153,6 +153,13 @@ pub(super) async fn dispatch(
                 .check_space_administration(input.space)
                 .await
                 .map_err(domain)?;
+            use rtk_api::dto::ExistingMessages;
+            if input.existing_messages == Some(ExistingMessages::Preview) {
+                return Err(Error::refused(
+                    Outcome::PolicyDenied,
+                    "This time limit affects existing chat messages through the current position. It can shorten their lifetime and cannot be undone. To proceed set existing_messages to confirm-irreversible.",
+                ));
+            }
             // Complete envelope edits include trigger/auditor options and therefore use the
             // SDK's freshness gate. The dedicated protective legal-hold path remains usable
             // before feeds are available (PRD §8.3).
@@ -184,6 +191,8 @@ pub(super) async fn dispatch(
                 hide_until_floor: false,
             };
             let change = rtk_sdk::space_management::PolicyChange {
+                tighten_existing: input.existing_messages
+                    == Some(ExistingMessages::ConfirmIrreversible),
                 retention: Some(input.retention),
                 retention_options: Some(RetentionOptions {
                     allowed_triggers,

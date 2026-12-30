@@ -7892,6 +7892,7 @@
             ]
           },
           "compact_tombstones": {
+            "description": "Reduce covered tombstones after all members sign. The authority journal\nstill retains the deleted headers without their text for recovery.",
             "type": "boolean"
           },
           "default_burn": {
@@ -7903,6 +7904,17 @@
                 "type": "null"
               }
             ]
+          },
+          "existing_messages": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExistingMessages"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Preview or irreversibly apply the time default to existing chat messages.\nOmit for future messages only."
           },
           "force_mls_update": {
             "type": "boolean"
@@ -8342,6 +8354,14 @@
             "type": "object"
           }
         ]
+      },
+      "ExistingMessages": {
+        "description": "Applying a shorter timer to existing messages cannot be undone.",
+        "enum": [
+          "preview",
+          "confirm-irreversible"
+        ],
+        "type": "string"
       },
       "Expiring": {
         "description": "Something an agent works with that ends soon, or has ended, because its renewal did not happen.",
@@ -35784,6 +35804,16 @@
               "null"
             ]
           },
+          "auditor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "closed": {
             "anyOf": [
               {
@@ -35800,6 +35830,13 @@
           },
           "confirmation": {
             "$ref": "#/components/schemas/SpaceConfirmation"
+          },
+          "default_burn": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/BurnTrigger"
+            },
+            "type": "array"
           },
           "discoverability": {
             "$ref": "#/components/schemas/Discoverability"
@@ -35864,6 +35901,22 @@
           "required_capabilities": {
             "items": {
               "$ref": "#/components/schemas/CapabilityId"
+            },
+            "type": "array"
+          },
+          "retention": {
+            "$ref": "#/components/schemas/RetentionClass",
+            "default": {
+              "ceiling": null,
+              "floor": 0
+            },
+            "description": "Current space floor and ceiling (§8.3)."
+          },
+          "retention_changes": {
+            "default": [],
+            "description": "Changes seen on this device, in policy order.",
+            "items": {
+              "type": "string"
             },
             "type": "array"
           },
@@ -76962,7 +77015,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Sequence the complete retention envelope and burn, reporting and auditor policy.",
+        "summary": "Sequence retention, burn, reporting and auditor policy. Preview existing_messages before confirming an irreversible time limit on existing messages. Compaction leaves deleted headers in the authority journal.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.space.policy.set_envelope/2",
         "x-rtk-outcome-families": [

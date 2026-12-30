@@ -1042,3 +1042,50 @@ async fn activity_before_the_attacher_resumes_counts_as_joining() {
     clock.advance(rtk_types::DurationMs::from_hours(25));
     assert!(!attach::never_came(alice, &s.attacher).await.unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burn_after_the_bridge_left_only_withdraws_the_matching_post() {
+    let _serial = SERIAL.lock().await;
+    let s = Scenario::new().await;
+    s.adopted().await;
+    let service = Service {
+        bridge: s.bridge.clone(),
+        source: Connection(Default::default()),
+        files: NoFiles,
+        spaces: vec![s.space],
+        pair_template: s.world.pki.template(rtk_policy::SpaceTemplate::Team),
+    };
+    s.opts_in(&s.alice, &s.a).await;
+    let target = s.says(&s.alice, &s.a, "to be withdrawn").await;
+    s.says(&s.alice, &s.a, "leave in place").await;
+    service.round().await;
+    assert_eq!(s.texts(), ["to be withdrawn", "leave in place"]);
+    s.says(&s.alice, &s.a, "queued but never posted").await;
+    attach::detach(&s.alice.endpoint, &s.a, &s.attacher)
+        .await
+        .unwrap();
+    let ended = s
+        .alice
+        .endpoint
+        .announce_detached(s.space, s.id)
+        .await
+        .unwrap();
+    s.a.wait_accepted(ended, sdk::WAIT).await.unwrap();
+    sdk::eventually(&s.alice.endpoint, || async {
+        service.round().await;
+        let info = s.alice.endpoint.space_info(s.space).await.unwrap();
+        !info.members.contains(&s.member.principal)
+    })
+    .await;
+    assert_eq!(s.fake.count(), 2);
+    s.a.burn(s.alice.endpoint.request_burn(target).await.unwrap())
+        .await
+        .unwrap();
+    let round = service.round().await;
+    service.round().await;
+    let seen = s.fake.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3, "{round:?}");
+    assert_eq!(seen[2].path, "/api/chat.delete");
+    let body: serde_json::Value = serde_json::from_slice(&seen[2].body).unwrap();
+    assert_eq!(body["ts"], "post-1");
+}

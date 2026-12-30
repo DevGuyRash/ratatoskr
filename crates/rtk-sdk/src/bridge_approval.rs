@@ -843,6 +843,27 @@ impl Endpoint {
         .await
     }
 
+    /// Attachments that could have carried this message, including those
+    /// since detached. For burn disclosure only, never for authorization.
+    pub async fn bridges_at_send(&self, message: MessageRef) -> Result<Vec<BridgeAttachment>> {
+        self.run(move |ctx| {
+            let held = crate::receive::message(ctx.tx, message.space, message.seq)?
+                .filter(|held| held.reference() == message)
+                .ok_or(SdkError::Outcome(Outcome::NotFound))?;
+            let at = held.annotation.statement.delivered_at;
+            let mut rows = ctx
+                .tx
+                .scan::<HeldAttachment>(ANNOUNCED, message.space.as_bytes())?;
+            rows.extend(ctx.tx.scan(PAST, message.space.as_bytes())?);
+            Ok(rows
+                .into_iter()
+                .filter(|(_, row)| row.covers(message, at))
+                .map(|(_, row)| row.attachment)
+                .collect())
+        })
+        .await
+    }
+
     /// Whether the members of `space` would hold `attachment` as approved by `standing` if it were
     /// announced now. An approval counts for minutes, and only from who is still an approver.
     pub async fn approval_still_counts(

@@ -52,8 +52,10 @@ pub struct Envelope {
 
 /// A configured default cannot shorten a mandatory retention floor (§8.3).
 /// Explicit finite ceilings are validated separately and never discarded.
-pub fn default_ceiling(floor: DurationMs, configured: DurationMs) -> Option<DurationMs> {
-    (configured >= floor).then_some(configured)
+pub fn default_ceiling(floor: DurationMs, configured: DurationMs) -> Result<DurationMs, Error> {
+    (configured >= floor)
+        .then_some(configured)
+        .ok_or(Error::DefaultCeilingBelowFloor)
 }
 
 impl Envelope {
@@ -64,7 +66,9 @@ impl Envelope {
         generation: Generation,
     ) -> Result<Self, Error> {
         let ceiling = match ceiling {
-            Ceiling::Default if burn_enabled => default_ceiling(floor, defaults::BURN_CEILING),
+            Ceiling::Default if burn_enabled => {
+                Some(default_ceiling(floor, defaults::BURN_CEILING)?)
+            }
             Ceiling::Default | Ceiling::Infinite => None,
             Ceiling::Finite(c) => Some(c),
         };
@@ -73,6 +77,15 @@ impl Envelope {
                 .ok_or(Error::Invalid("floor exceeds ceiling"))?,
             generation,
         })
+    }
+
+    /// A prospective auditor can be named before joining, but the evidence
+    /// floor must already be in force when the space is created (§8.9).
+    pub fn validate_audit_floor(&self, auditor: Option<PrincipalId>) -> Result<(), Error> {
+        if auditor.is_some() && self.retention.floor() == DurationMs::ZERO {
+            return Err(Error::Invalid("content audit needs a retention floor"));
+        }
+        Ok(())
     }
 
     /// Validate every trigger the policy permits, even when it is not the default.
@@ -146,10 +159,7 @@ impl RetentionDisclosure {
         {
             return Err(Error::Invalid("auditor is not a space member"));
         }
-        if self.auditor.is_some() && self.envelope.retention.floor() == DurationMs::ZERO {
-            return Err(Error::Invalid("content audit needs a retention floor"));
-        }
-        Ok(())
+        self.envelope.validate_audit_floor(self.auditor)
     }
 }
 
@@ -394,6 +404,57 @@ pub struct ResolvedPolicy {
     pub message: HeaderBurnClass,
     pub recipient_copy: HeaderBurnClass,
     pub attachment: HeaderBurnClass,
+}
+
+/// A time limit confirmed for the messages already seen by the editor (§8.3).
+/// Its signed cut is a sequence number, independent of every device's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tightening {
+    pub through: rtk_types::Seq,
+    pub trigger: BurnTrigger,
+}
+
+impl Tightening {
+    pub fn valid(&self) -> bool {
+        matches!(
+            self.trigger,
+            BurnTrigger::AtTime { .. } | BurnTrigger::AfterDuration { .. }
+        )
+    }
+}
+
+/// Preserve permanent control state and the read and request contracts as sent.
+/// Dispute evidence therefore still waits for its request to close.
+pub fn timed_class(
+    rules: &[Tightening],
+    seq: rtk_types::Seq,
+    header: &rtk_proto::PublicHeader,
+) -> HeaderBurnClass {
+    let original = &header.burn_class;
+    if rules.is_empty()
+        || matches!(
+            header.kind,
+            rtk_types::Kind::Control | rtk_types::Kind::Checkpoint
+        )
+        || original.triggers.triggers().iter().any(|t| {
+            !matches!(
+                t,
+                BurnTrigger::AtTime { .. } | BurnTrigger::AfterDuration { .. }
+            )
+        })
+    {
+        return original.clone();
+    }
+    let additional = HeaderBurnClass {
+        triggers: BurnClass::new(
+            rules
+                .iter()
+                .filter(|r| seq <= r.through && r.valid())
+                .map(|r| r.trigger),
+        ),
+        hide_until_floor: false,
+    };
+    tighten(original, &additional)
 }
 
 /// Retaining all old triggers ensures a later policy never loosens a sent message.

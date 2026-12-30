@@ -115,6 +115,18 @@ pub struct HandleChangeView {
 pub struct SpaceView {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handle_changes: Vec<HandleChangeView>,
+    /// Current space floor and ceiling (§8.3).
+    #[serde(default)]
+    #[schemars(with = "Via<RetentionClass>")]
+    pub retention: RetentionClass,
+    #[serde(default)]
+    #[schemars(with = "Vec<Via<BurnTrigger>>")]
+    pub default_burn: Vec<BurnTrigger>,
+    #[schemars(with = "Option<Via<PrincipalId>>")]
+    pub auditor: Option<PrincipalId>,
+    /// Changes seen on this device, in policy order.
+    #[serde(default)]
+    pub retention_changes: Vec<String>,
     #[serde(default)]
     pub member_classes: Vec<MemberClassView>,
     /// Full applied template policy (§6.15). Older daemons omit it.

@@ -69,7 +69,8 @@ impl Endpoint {
                     .iter()
                     .any(rtk_types::BurnTrigger::is_per_principal);
                 input.contains_secret |= held.header.statement.kind == rtk_types::Kind::Secret;
-                for trigger in held.header.statement.burn_class.triggers.triggers() {
+                let class = crate::space_management::source_class(ctx.tx, &record, &held)?;
+                for trigger in class.burn.triggers.triggers() {
                     let time = match trigger {
                         rtk_types::BurnTrigger::AtTime { at } => Some(*at),
                         rtk_types::BurnTrigger::AfterDuration { after } => Some(

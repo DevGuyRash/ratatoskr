@@ -46,6 +46,8 @@ pub(super) fn derive(
     let mut base = old.clone();
     base.clear_governance();
     base.succession = None;
+    // They name positions of the old group. Its archive keeps them.
+    base.tightenings.clear();
     base.generation = Generation(1);
     base.recovery = None;
     base.card = Default::default();

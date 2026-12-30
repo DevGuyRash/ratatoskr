@@ -734,3 +734,125 @@ async fn a_restored_message_names_the_delegate_that_wrote_it() {
     }
     a.close().await;
 }
+
+/// PRD §7.9 and §8.3. A backup has no MLS state. Its restored history may be
+/// here before the first Welcome carries the signed policy, or arrive later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_history_timer_reaches_restored_text_on_either_side_of_the_first_welcome() {
+    use rtk_env::Clock;
+    let _serial = FAILPOINTS.lock().await;
+    let clock = rtk_env::ManualClock::new(rtk_env::SystemClock.now());
+    let pki = Pki::new(std::sync::Arc::new(clock.clone()));
+    let broker = pki.sqlite_broker();
+    let mut alice = Member::enroll(&pki, 6351, PrincipalKind::Human).await;
+    let a = BrokerClient::start(alice.endpoint.clone(), broker.connector());
+    a.connected(WAIT).await.unwrap();
+    let space = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Solo), SpaceKind::Solo)
+        .await
+        .unwrap();
+    let other = alice
+        .endpoint
+        .create_space(pki.template(SpaceTemplate::Team), SpaceKind::Group)
+        .await
+        .unwrap();
+    let say = async |space, text: &str| {
+        let thread = alice.endpoint.space_info(space).await.unwrap().main_thread;
+        let id = alice
+            .endpoint
+            .send_text(space, thread, text.into())
+            .await
+            .unwrap();
+        a.wait_accepted(id, WAIT).await.unwrap();
+        alice.endpoint.sent_ref(id).await.unwrap()
+    };
+    let target = say(space, "before the timer").await;
+    let control = say(other, "keep this").await;
+    let recovery = || X25519Secret::generate(&mut SeededRng::from_u64(6354));
+    let backup = alice
+        .endpoint
+        .create_backup(
+            BackupPlan {
+                space,
+                history: vec![target, control],
+                recovery: Some(recovery().public_key()),
+                expires: pki.now().saturating_add(DurationMs::from_days(20)),
+            },
+            None,
+        )
+        .await
+        .unwrap()
+        .envelope;
+    let after = DurationMs::from_hours(1);
+    let before = alice
+        .endpoint
+        .space_info(space)
+        .await
+        .unwrap()
+        .policy_generation;
+    let (id, generation) = alice
+        .endpoint
+        .change_space_policy(
+            space,
+            before,
+            rtk_sdk::space_management::PolicyChange {
+                tighten_existing: true,
+                default_burn: Some(HeaderBurnClass {
+                    triggers: BurnClass::new([BurnTrigger::AfterDuration { after }]),
+                    hide_until_floor: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    a.wait_accepted(id, WAIT).await.unwrap();
+    common::eventually(&alice.endpoint, || async {
+        alice
+            .endpoint
+            .space_info(space)
+            .await
+            .unwrap()
+            .policy_generation
+            == generation
+    })
+    .await;
+    let mut replacements = Vec::new();
+    for (seed, restore_first) in [(6352, true), (6353, false)] {
+        let phone = alice.link_device(&pki, seed).await;
+        let client = BrokerClient::start(phone.endpoint.clone(), broker.connector());
+        client.connected(WAIT).await.unwrap();
+        let opened = phone
+            .endpoint
+            .open_backup(backup.clone(), recovery())
+            .await
+            .unwrap();
+        if restore_first {
+            assert_eq!(
+                phone
+                    .endpoint
+                    .restore_backup(opened)
+                    .await
+                    .unwrap()
+                    .messages,
+                2
+            );
+            common::join(&pki, &alice, &a, &phone, space).await;
+        } else {
+            common::join(&pki, &alice, &a, &phone, space).await;
+            phone.endpoint.restore_backup(opened).await.unwrap();
+        }
+        client.close().await;
+        replacements.push(phone);
+    }
+    a.close().await;
+    clock.advance(DurationMs::from_hours(2));
+    for phone in replacements {
+        let held = phone.endpoint.restored_messages(None, 16).await.unwrap();
+        assert_eq!(
+            held.iter().map(|m| m.message).collect::<Vec<_>>(),
+            [control]
+        );
+    }
+}

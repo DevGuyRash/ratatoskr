@@ -46,6 +46,80 @@ async fn protected_file_route() {
     }
 }
 
+/// §7.9, §8.3. The server alone ends a file with its message's ceiling: the sender is away from the
+/// acceptance on, and what the server keeps never says which message used the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ceiling_ends_a_file_while_its_sender_is_offline() {
+    for backend in [Backend::Sqlite, Backend::Postgres] {
+        let env = Env::new(backend).await.unwrap();
+        rtk_testkit::boxed(|| ceiling_ends_file(env)).await;
+    }
+}
+
+async fn ceiling_ends_file(env: Env) {
+    use rtk_types::{DurationMs, Outcome, RetentionClass};
+    let clock = Arc::new(rtk_env::ManualClock::new(now()));
+    let start = || Start {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    };
+    let (sender, reader) = (env.org.identity(), env.org.identity());
+    let broker = env.start(start()).await;
+    let mut a = Client::connect(broker.addr, &env.ca, &sender).await;
+    let mut b = Client::connect(broker.addr, &env.ca, &reader).await;
+    let (space, _) = space_with(&mut a, &mut [&mut b]).await;
+    let (chunks, file) = rtk_crypto::seal_attachment(&mut rtk_crypto::OsRng, b"brief").unwrap();
+    let blob = file.ciphertext_hash;
+    let put = BlobPut {
+        space,
+        blob,
+        index: 0,
+        chunk: chunks[0].clone(),
+        cards: None,
+    };
+    open_or_refusal::<Accepted>(&a.call(&put).await).unwrap();
+    let seal = BlobSeal {
+        space,
+        blob,
+        chunks: 1,
+    };
+    open_or_refusal::<Accepted>(&a.call(&seal).await).unwrap();
+    let stored = env
+        .path("state/blobs")
+        .join(data_encoding::HEXLOWER.encode(space.as_bytes()))
+        .join(data_encoding::HEXLOWER.encode(&blob));
+    assert!(stored.join("0").exists());
+    let ceiling = DurationMs::from_secs(5);
+    let header = altered_header(&sender, space, &Spec::text(), b"short-lived", |h| {
+        h.retention_class = RetentionClass::new(DurationMs::ZERO, Some(ceiling)).unwrap();
+    });
+    let mut send = message_with(header, space, 1, b"short-lived");
+    attach(&mut a, &mut send, &[(blob, None)], now()).await;
+    let accepted = open_or_refusal::<SendAccepted>(&a.call(&send).await).unwrap();
+    a.close().await;
+    let sent = accepted.annotation.statement;
+    let read = read_for(&mut b, sent.message_ref(), blob).await;
+    clock.set(
+        sent.delivered_at
+            .saturating_add(DurationMs::from_millis(4_999)),
+    );
+    open_or_refusal::<BlobChunk>(&b.call(&read).await).unwrap();
+    clock.set(sent.delivered_at.saturating_add(ceiling));
+    assert_eq!(refused(&b.call(&read).await), Outcome::NotFound);
+    b.close().await;
+    broker.stop().await;
+    let broker = env.start(start()).await;
+    tokio::time::timeout(WAIT, async {
+        while stored.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    no_reference(&env, &Stores::main(&env), blob).await;
+    broker.stop().await;
+}
+
 /// §19: the operator hears until when withheld files are kept, and again when a hold moves the date.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hold_after_a_restore_moves_the_reported_cleanup_date() {

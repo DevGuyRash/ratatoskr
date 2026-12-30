@@ -282,3 +282,35 @@ async fn bad_cursors_and_unrepresentable_space_options_are_refused_without_mutat
         2
     );
 }
+
+#[tokio::test]
+async fn incident_evidence_cannot_start_with_a_zero_floor() {
+    let daemon = Daemon::start().await;
+    daemon.up().await;
+    let mut incident = SpaceCreateRequest {
+        template: "template.incident".parse().unwrap(),
+        name: "incident evidence".into(),
+        retention: rtk_types::RetentionClass::new(rtk_types::DurationMs::ZERO, None),
+        ..solo()
+    };
+    outcome(
+        daemon.call::<SpaceCreate>(&incident).await,
+        Outcome::Malformed,
+    );
+    outcome(
+        daemon
+            .call::<TemplateApply>(&TemplateApplyRequest {
+                create: incident.clone(),
+            })
+            .await,
+        Outcome::Malformed,
+    );
+    assert_eq!(
+        completed(daemon.call::<SpaceList>(&page(None, 10)).await)
+            .items
+            .len(),
+        1
+    );
+    incident.retention = None;
+    completed(daemon.call::<SpaceCreate>(&incident).await);
+}

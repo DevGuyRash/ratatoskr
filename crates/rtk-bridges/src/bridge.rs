@@ -182,7 +182,7 @@ impl<T> Bridge<T> {
             .map_err(mapped)
     }
 
-    /// Attachments this bridge holds, adopted and not yet detached.
+    /// Attachments this bridge holds, including ended ones with outstanding deletion watches.
     pub async fn attachments(&self) -> Result<Vec<RegistrationId>> {
         self.store.attachments().await
     }

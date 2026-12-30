@@ -868,6 +868,7 @@ struct Sources {
 fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
     let mut sources = Vec::new();
     let mut messages = Vec::new();
+    let record = crate::space::load(ctx.tx, input.space)?;
     for reference in &input.messages {
         if reference.space != input.space {
             return Err(Outcome::TargetMismatch.into());
@@ -903,7 +904,8 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             Err(error) => return Err(error),
         };
         let mut burn_at = file_end;
-        for trigger in held.header.statement.burn_class.triggers.triggers() {
+        let class = crate::space_management::source_class(ctx.tx, &record, &held)?;
+        for trigger in class.burn.triggers.triggers() {
             let at = match trigger {
                 BurnTrigger::AtTime { at } => Some(*at),
                 BurnTrigger::AfterDuration { after } => Some(
@@ -924,17 +926,12 @@ fn resolve_sources(ctx: &Ctx<'_>, input: &LinkCreate) -> Result<Sources> {
             derivative_allowed: allowed,
             per_principal_burn: per_principal,
             burn_at,
-            ceiling_at: held
-                .header
-                .statement
-                .retention_class
-                .ceiling()
-                .map(|duration| {
-                    held.annotation
-                        .statement
-                        .delivered_at
-                        .saturating_add(duration)
-                }),
+            ceiling_at: class.retention.ceiling().map(|duration| {
+                held.annotation
+                    .statement
+                    .delivered_at
+                    .saturating_add(duration)
+            }),
         });
         if allowed {
             messages.push((

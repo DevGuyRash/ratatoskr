@@ -355,6 +355,7 @@ impl HasOutcome for SdkError {
             SdkError::ReplacementEnrolled(_) | SdkError::IncompatibleInstallation | SdkError::HandlingBegun | SdkError::OrganizationTemplateUnavailable => Some(self.to_string()),
             SdkError::ReplyStopped(_) => Some("Check rtk approval list with your controller. Return a result without reply_to if only the work needs closing.".into()),
             Self::HistoryFull(limit) => Some(limit.explanation()),
+            Self::Retention(rtk_retention::Error::DefaultCeilingBelowFloor) => Some(self.to_string()),
             SdkError::Withheld(why) => Some(why.to_string()),
             SdkError::MayBeBehind => Some(MAY_BE_BEHIND.to_owned()),
             SdkError::Consent(why) => Some(why.to_string()),

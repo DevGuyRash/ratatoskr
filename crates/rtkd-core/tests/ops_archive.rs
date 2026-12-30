@@ -274,6 +274,7 @@ async fn delayed_archive_upkeep_obeys_send_time_policy_and_preserves_history_on_
         force_mls_update: false,
         reporting: true,
         auditor: None,
+        existing_messages: None,
     };
     let changed = api::completed(api.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
     say(owner, space, "sent with a burn trigger", |_| {}).await;
@@ -287,6 +288,24 @@ async fn delayed_archive_upkeep_obeys_send_time_policy_and_preserves_history_on_
     assert_eq!(
         texts(&read(&api, space, None, 16).await),
         ["eligible now", "after removal"]
+    );
+    // The same default reaches back only when it is confirmed, and only to what is there now.
+    envelope.if_generation = sdk.space_info(space).await.unwrap().policy_generation;
+    envelope.default_burn = Some(BurnTrigger::AfterDuration {
+        after: DurationMs::from_days(1),
+    });
+    envelope.existing_messages = Some(rtk_api::dto::ExistingMessages::ConfirmIrreversible);
+    let changed = api::completed(api.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
+    assert!(read(&api, space, None, 16).await.messages.is_empty());
+    envelope.if_generation = changed.generation;
+    envelope.default_burn = None;
+    envelope.existing_messages = None;
+    api::completed(api.call::<ops::SpacePolicySetEnvelope>(&envelope).await);
+    say(owner, space, "after the limit", |_| {}).await;
+    sdk.maintain_archives().await.unwrap();
+    assert_eq!(
+        texts(&read(&api, space, None, 16).await),
+        ["after the limit"]
     );
     api.close().await;
     fixture.close().await;
