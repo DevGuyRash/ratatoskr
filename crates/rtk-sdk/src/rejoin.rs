@@ -939,6 +939,7 @@ impl Endpoint {
                 crate::contradiction::settled(ctx.tx, space)?;
             }
             record.state = SpaceState::Removed;
+            crate::contradiction::loss_over(ctx, space)?;
             crate::removal::forget(ctx.tx, space)?;
             crate::links::left(ctx, space)?;
             space::store(ctx.tx, &record)?;
@@ -971,6 +972,14 @@ impl Endpoint {
                 .await
                 .is_ok_and(|answered| answered)
         {
+            return Ok(());
+        }
+        // The request takes a position in the log. While the broker's record is short, other members
+        // may hold something else there, and the space would stop at them (§4.6, §19).
+        if !self.compared(client, space).await? {
+            if let Some(flow) = flow.filter(|flow| flow.sent) {
+                self.answered(client, space, flow.request).await?;
+            }
             return Ok(());
         }
         let flow = match flow {
@@ -1031,6 +1040,33 @@ impl Endpoint {
         }
         self.answered(client, space, flow.request).await?;
         Ok(())
+    }
+
+    /// Whether the broker's record of `space` reaches as far as this device knows that it went. Asked
+    /// each time, so that a device that waits also learns when the record is whole again.
+    async fn compared(&self, client: &crate::BrokerClient, space: SpaceId) -> Result<bool> {
+        let signed = match client.synchronize_space_burns(space).await {
+            Ok(signed) => signed,
+            // A member removed this device meanwhile, so the broker tells it nothing about the
+            // space. It took that removal into the record it has now.
+            Err(error)
+                if matches!(
+                    error.outcome(),
+                    Outcome::NotFound | Outcome::NotAdmitted | Outcome::PolicyDenied
+                ) =>
+            {
+                return Ok(true);
+            }
+            Err(error) => {
+                // Only a loss that is known makes it wait for an answer.
+                let lost = self
+                    .run(move |ctx| crate::contradiction::lost(ctx.tx, space))
+                    .await?;
+                return if lost { Err(error) } else { Ok(true) };
+            }
+        };
+        self.run_changed(move |ctx| crate::contradiction::compared(ctx, space, signed))
+            .await
     }
 
     /// Join through the Welcome that answers `request`, if there is one. One that comes before this
