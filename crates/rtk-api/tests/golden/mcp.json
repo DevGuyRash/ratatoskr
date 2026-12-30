@@ -4273,6 +4273,15 @@
           ],
           "type": "string"
         },
+        "LinkLevel": {
+          "enum": [
+            "L0",
+            "L1",
+            "L2",
+            "L3"
+          ],
+          "type": "string"
+        },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -4481,6 +4490,13 @@
         },
         "TemplatePolicy": {
           "properties": {
+            "admission_certifier": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "agents_only": {
               "type": "boolean"
             },
@@ -4511,6 +4527,13 @@
             "contained_secret_named_only": {
               "default": false,
               "type": "boolean"
+            },
+            "disabled_link_levels": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/LinkLevel"
+              },
+              "type": "array"
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
@@ -5003,6 +5026,15 @@
           ],
           "type": "string"
         },
+        "LinkLevel": {
+          "enum": [
+            "L0",
+            "L1",
+            "L2",
+            "L3"
+          ],
+          "type": "string"
+        },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -5264,6 +5296,13 @@
         },
         "TemplatePolicy": {
           "properties": {
+            "admission_certifier": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "agents_only": {
               "type": "boolean"
             },
@@ -5294,6 +5333,13 @@
             "contained_secret_named_only": {
               "default": false,
               "type": "boolean"
+            },
+            "disabled_link_levels": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/LinkLevel"
+              },
+              "type": "array"
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
@@ -6133,6 +6179,15 @@
           ],
           "type": "string"
         },
+        "LinkLevel": {
+          "enum": [
+            "L0",
+            "L1",
+            "L2",
+            "L3"
+          ],
+          "type": "string"
+        },
         "MessageRef": {
           "properties": {
             "header_digest": {
@@ -6370,6 +6425,13 @@
         },
         "TemplatePolicy": {
           "properties": {
+            "admission_certifier": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "agents_only": {
               "type": "boolean"
             },
@@ -6400,6 +6462,13 @@
             "contained_secret_named_only": {
               "default": false,
               "type": "boolean"
+            },
+            "disabled_link_levels": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/LinkLevel"
+              },
+              "type": "array"
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
@@ -7400,6 +7469,15 @@
           ],
           "type": "string"
         },
+        "LinkLevel": {
+          "enum": [
+            "L0",
+            "L1",
+            "L2",
+            "L3"
+          ],
+          "type": "string"
+        },
         "PrincipalId": {
           "pattern": "^principal:[a-z2-7]{25}[aeimquy4]$",
           "type": "string"
@@ -7621,6 +7699,13 @@
         },
         "TemplatePolicy": {
           "properties": {
+            "admission_certifier": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "agents_only": {
               "type": "boolean"
             },
@@ -7651,6 +7736,13 @@
             "contained_secret_named_only": {
               "default": false,
               "type": "boolean"
+            },
+            "disabled_link_levels": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/LinkLevel"
+              },
+              "type": "array"
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
@@ -8954,7 +9046,7 @@
                   "type": "null"
                 }
               ],
-              "description": "Redeem a join link instead of asking (§13.5)."
+              "description": "Supply an L0 handle to request admission or a guest ticket to redeem (§13.5)."
             },
             "note": {
               "default": "",
@@ -9041,7 +9133,7 @@
               "type": "null"
             }
           ],
-          "description": "Redeem a join link instead of asking (§13.5)."
+          "description": "Supply an L0 handle to request admission or a guest ticket to redeem (§13.5)."
         },
         "note": {
           "default": "",
@@ -17189,6 +17281,13 @@
                 }
               ]
             },
+            "drop_offer": {
+              "description": "As creator, name the receiver by its signed offer returned from receive_for.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "enroll": {
               "anyOf": [
                 {
@@ -17201,7 +17300,15 @@
               "description": "For an enrollment link (`verb = enroll`): whom it enrolls in this endpoint's org."
             },
             "expiry": {
-              "$ref": "#/$defs/Timestamp"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Omission selects the deployment lifetime for this level or ticket."
             },
             "gateway": {
               "anyOf": [
@@ -17245,7 +17352,15 @@
               "type": "array"
             },
             "mode": {
-              "$ref": "#/$defs/RetrievalMode"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RetrievalMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Defaults to once for tickets and L3 views, repeatable otherwise."
             },
             "passphrase_transfer": {
               "anyOf": [
@@ -17257,6 +17372,17 @@
                 }
               ],
               "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+            },
+            "receive_for": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "As the receiving member, prepare a signed drop offer for this creator instead of publishing."
             },
             "rights": {
               "items": {
@@ -17306,9 +17432,7 @@
             "space",
             "level",
             "verb",
-            "mode",
             "messages",
-            "expiry",
             "rights"
           ],
           "type": "object"
@@ -19147,6 +19271,13 @@
         },
         "TemplatePolicy": {
           "properties": {
+            "admission_certifier": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "agents_only": {
               "type": "boolean"
             },
@@ -19177,6 +19308,13 @@
             "contained_secret_named_only": {
               "default": false,
               "type": "boolean"
+            },
+            "disabled_link_levels": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/LinkLevel"
+              },
+              "type": "array"
             },
             "discoverability": {
               "$ref": "#/$defs/Discoverability"
@@ -23614,7 +23752,7 @@
   },
   {
     "name": "link_create",
-    "description": "Create a declared link with an explicit level, verb and expiry.",
+    "description": "Create a declared link. Omitted retrieval mode and lifetime use the defaults for this level and verb.",
     "inputSchema": {
       "$defs": {
         "BoundUseInput": {
@@ -23833,6 +23971,13 @@
                 }
               ]
             },
+            "drop_offer": {
+              "description": "As creator, name the receiver by its signed offer returned from receive_for.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "enroll": {
               "anyOf": [
                 {
@@ -23845,7 +23990,15 @@
               "description": "For an enrollment link (`verb = enroll`): whom it enrolls in this endpoint's org."
             },
             "expiry": {
-              "$ref": "#/$defs/Timestamp"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Omission selects the deployment lifetime for this level or ticket."
             },
             "gateway": {
               "anyOf": [
@@ -23889,7 +24042,15 @@
               "type": "array"
             },
             "mode": {
-              "$ref": "#/$defs/RetrievalMode"
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RetrievalMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Defaults to once for tickets and L3 views, repeatable otherwise."
             },
             "passphrase_transfer": {
               "anyOf": [
@@ -23901,6 +24062,17 @@
                 }
               ],
               "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+            },
+            "receive_for": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PrincipalId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "As the receiving member, prepare a signed drop offer for this creator instead of publishing."
             },
             "rights": {
               "items": {
@@ -23950,9 +24122,7 @@
             "space",
             "level",
             "verb",
-            "mode",
             "messages",
-            "expiry",
             "rights"
           ],
           "type": "object"
@@ -24835,6 +25005,13 @@
             }
           ]
         },
+        "drop_offer": {
+          "description": "As creator, name the receiver by its signed offer returned from receive_for.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "enroll": {
           "anyOf": [
             {
@@ -24847,7 +25024,15 @@
           "description": "For an enrollment link (`verb = enroll`): whom it enrolls in this endpoint's org."
         },
         "expiry": {
-          "$ref": "#/$defs/Timestamp"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Omission selects the deployment lifetime for this level or ticket."
         },
         "gateway": {
           "anyOf": [
@@ -24891,7 +25076,15 @@
           "type": "array"
         },
         "mode": {
-          "$ref": "#/$defs/RetrievalMode"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetrievalMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Defaults to once for tickets and L3 views, repeatable otherwise."
         },
         "passphrase_transfer": {
           "anyOf": [
@@ -24903,6 +25096,17 @@
             }
           ],
           "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+        },
+        "receive_for": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrincipalId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "As the receiving member, prepare a signed drop offer for this creator instead of publishing."
         },
         "rights": {
           "items": {
@@ -24952,9 +25156,7 @@
         "space",
         "level",
         "verb",
-        "mode",
         "messages",
-        "expiry",
         "rights"
       ],
       "type": "object"

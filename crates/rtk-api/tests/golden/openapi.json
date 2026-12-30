@@ -11320,7 +11320,7 @@
                 "type": "null"
               }
             ],
-            "description": "Redeem a join link instead of asking (§13.5)."
+            "description": "Supply an L0 handle to request admission or a guest ticket to redeem (§13.5)."
           },
           "note": {
             "default": "",
@@ -11412,6 +11412,10 @@
           "space": {
             "$ref": "#/components/schemas/SpaceId"
           },
+          "trust_floor": {
+            "$ref": "#/components/schemas/TrustFloorView",
+            "description": "Provenance of the note, independent of the identity checks above."
+          },
           "untrusted_note": {
             "description": "The requester's own words, at the lowest trust floor.",
             "type": "string"
@@ -11433,6 +11437,7 @@
           "key_custody",
           "destinations",
           "untrusted_note",
+          "trust_floor",
           "expires",
           "approved"
         ],
@@ -11695,6 +11700,13 @@
             },
             "type": "array"
           },
+          "certification_statements": {
+            "description": "Claimed OpenPGP issuers. Only the space's exact named key may satisfy admission.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "external_status_checked_at": {
             "anyOf": [
               {
@@ -11952,6 +11964,13 @@
               }
             ]
           },
+          "drop_offer": {
+            "description": "As creator, name the receiver by its signed offer returned from receive_for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "enroll": {
             "anyOf": [
               {
@@ -11964,7 +11983,15 @@
             "description": "For an enrollment link (`verb = enroll`): whom it enrolls in this endpoint's org."
           },
           "expiry": {
-            "$ref": "#/components/schemas/Timestamp"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Omission selects the deployment lifetime for this level or ticket."
           },
           "gateway": {
             "anyOf": [
@@ -12008,7 +12035,15 @@
             "type": "array"
           },
           "mode": {
-            "$ref": "#/components/schemas/RetrievalMode"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RetrievalMode"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Defaults to once for tickets and L3 views, repeatable otherwise."
           },
           "passphrase_transfer": {
             "anyOf": [
@@ -12020,6 +12055,17 @@
               }
             ],
             "description": "Caller-private passphrase handoff for L2: the inner factor of the box, never a URL query\nor a JSON value. It never leaves the caller's staging namespace and this endpoint."
+          },
+          "receive_for": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PrincipalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "As the receiving member, prepare a signed drop offer for this creator instead of publishing."
           },
           "rights": {
             "items": {
@@ -12069,9 +12115,7 @@
           "space",
           "level",
           "verb",
-          "mode",
           "messages",
-          "expiry",
           "rights"
         ],
         "type": "object"
@@ -12424,6 +12468,33 @@
         ],
         "type": "object"
       },
+      "LinkSnapshotView": {
+        "description": "A fixed snapshot. Report how many messages were withheld without identifying them.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MessageView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skipped": {
+            "default": 0,
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "LinkVerb": {
         "enum": [
           "view",
@@ -12465,6 +12536,13 @@
               }
             ],
             "description": "The creator's private handoff of the shareable URL with its key fragment, available\nonly in the caller's own staging namespace and only in the reply to the creation."
+          },
+          "drop_offer": {
+            "description": "A prepared receiver has a signed offer and no URL. Give this to the named creator.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "enroll_problem": {
             "anyOf": [
@@ -12527,6 +12605,11 @@
           "revoked": {
             "type": "boolean"
           },
+          "sharing_notice": {
+            "default": "",
+            "description": "Who can open this link and where protection ends (§13.4–8).",
+            "type": "string"
+          },
           "short_url": {
             "description": "The short URL a shortener released for the link (§13.7). The key is appended to it as\nits fragment, which the shortener never sees.",
             "type": [
@@ -12555,6 +12638,13 @@
               }
             ],
             "description": "Why shortening or cleanup failed on the creating endpoint."
+          },
+          "skipped": {
+            "default": 0,
+            "description": "Messages omitted because their authors restricted derivatives.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           },
           "uses": {
             "description": "How many redemptions the link takes in all, and how many it has taken.",
@@ -22885,6 +22975,79 @@
           }
         ]
       },
+      "Reply_LinkSnapshotView": {
+        "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
+        "oneOf": [
+          {
+            "properties": {
+              "result": {
+                "$ref": "#/components/schemas/LinkSnapshotView"
+              },
+              "status": {
+                "const": "completed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "result"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "outcome": {
+                "$ref": "#/components/schemas/Outcome"
+              },
+              "proposal_id": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ProposalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "result": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/LinkSnapshotView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "retry_after": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DurationMs"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "status": {
+                "const": "reported",
+                "type": "string"
+              }
+            },
+            "required": [
+              "status",
+              "outcome"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Reply_LinkView": {
         "description": "Typed response state; a denial is not confused with a successfully completed DTO.\n`Reported` preserves nonterminal outcomes such as durably-queued and wake downgrades.",
         "oneOf": [
@@ -30804,6 +30967,26 @@
         ],
         "type": "object"
       },
+      "Response_LinkSnapshotView": {
+        "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
+        "properties": {
+          "operation": {
+            "type": "string"
+          },
+          "reply": {
+            "$ref": "#/components/schemas/Reply_LinkSnapshotView"
+          },
+          "schema": {
+            "$ref": "#/components/schemas/CapabilityId"
+          }
+        },
+        "required": [
+          "operation",
+          "schema",
+          "reply"
+        ],
+        "type": "object"
+      },
       "Response_LinkView": {
         "description": "Same envelope on HTTP, MCP structured output and CLI --json. No transport rewrites\nthe result or typed outcome; operation/schema mismatches are protocol errors.",
         "properties": {
@@ -36983,6 +37166,29 @@
         ],
         "type": "object"
       },
+      "SuccessorServerView": {
+        "properties": {
+          "broker": {
+            "type": "string"
+          },
+          "can_take_over": {
+            "type": "boolean"
+          },
+          "ready_for_approval": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "broker",
+          "ready_for_approval",
+          "can_take_over",
+          "reason"
+        ],
+        "type": "object"
+      },
       "SuccessorView": {
         "properties": {
           "request": {
@@ -37097,6 +37303,13 @@
       },
       "TemplatePolicy": {
         "properties": {
+          "admission_certifier": {
+            "default": null,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "agents_only": {
             "type": "boolean"
           },
@@ -37127,6 +37340,13 @@
           "contained_secret_named_only": {
             "default": false,
             "type": "boolean"
+          },
+          "disabled_link_levels": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/LinkLevel"
+            },
+            "type": "array"
           },
           "discoverability": {
             "$ref": "#/components/schemas/Discoverability"
@@ -62191,7 +62411,7 @@
             "description": "JSON envelope exceeds 8 MiB; operation not submitted."
           }
         },
-        "summary": "Create a declared link with an explicit level, verb and expiry.",
+        "summary": "Create a declared link. Omitted retrieval mode and lifetime use the defaults for this level and verb.",
         "x-rtk-build-refusal": null,
         "x-rtk-json-capability": "cli.json.link.create/10",
         "x-rtk-outcome-families": [
@@ -62202,6 +62422,7 @@
           "capability-withdrawn",
           "ceremony-required",
           "declined-by-recipient-policy",
+          "durably-queued",
           "failed",
           "fenced",
           "journal-unavailable",
@@ -62537,7 +62758,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Page_MessageView"
+                      "$ref": "#/components/schemas/Response_LinkSnapshotView"
                     },
                     {
                       "properties": {
@@ -62845,7 +63066,7 @@
                 "schema": {
                   "allOf": [
                     {
-                      "$ref": "#/components/schemas/Response_Page_MessageView"
+                      "$ref": "#/components/schemas/Response_LinkSnapshotView"
                     },
                     {
                       "properties": {

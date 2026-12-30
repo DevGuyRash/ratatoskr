@@ -8528,7 +8528,8 @@
             "burn_label": null
           }
         ],
-        "next_cursor": "page-2"
+        "next_cursor": "page-2",
+        "skipped": 0
       },
       "status": "completed"
     },
