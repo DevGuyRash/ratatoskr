@@ -474,7 +474,11 @@ impl Proposal {
             .values()
             .filter(|(p, _)| electorate.contains(p))
             .count();
-        if keys.len() != devices.len() || voting_devices != electorate.len() {
+        // A represented voter can be outside the MLS roster. Their one
+        // enrolled device is bound separately by the pair rule below.
+        if keys.len() != devices.len()
+            || voting_devices != electorate.intersection(&members).count()
+        {
             return Err(denied());
         }
         // An administrator change requires a new plan. Neither the proposer nor
