@@ -229,8 +229,24 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
             env.now(),
         )
     };
+    // A live guest cannot be used on a connection without a second decision.
     assert_eq!(
-        refusal(&custodian.use_secret(run("veiled:IMPOSTOR")).await),
+        refusal(&custodian.use_secret(run("veiled:API_TOKEN")).await),
+        rtk_types::Outcome::CapabilityAbsent
+    );
+    let authorize = async |name: &str| {
+        let call = run(name);
+        let facts = call.facts.clone();
+        let (gate, ready) = tokio::sync::oneshot::channel::<rtk_custodian::cells::GateReply>();
+        let (answer, ()) = tokio::join!(custodian.use_with_gate(call, gate), async {
+            if let Ok(reply) = ready.await {
+                reply.send(Ok(facts)).unwrap();
+            }
+        });
+        answer
+    };
+    assert_eq!(
+        refusal(&authorize("veiled:IMPOSTOR").await),
         rtk_types::Outcome::CapabilityAbsent
     );
     assert_eq!(
@@ -243,7 +259,7 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
         ("veiled:", 3),
         ("veiled:OUT_OF_ALPHABET", 1),
     ] {
-        let answer = custodian.use_secret(run(name)).await;
+        let answer = authorize(name).await;
         let output = done(&answer);
         assert_eq!(output.len(), 16, "a fixed-length observable");
         assert_eq!(symbol(&output), expected, "{name}");
@@ -272,7 +288,7 @@ async fn veiled_uses_run_in_a_fresh_kvm_cell_and_release_one_symbol() {
     // The program never ends. Its one slot includes the run timeout.
     let started = Instant::now();
     let (answer, threads) = tokio::join!(
-        custodian.use_secret(run("veiled:FOREVER")),
+        authorize("veiled:FOREVER"),
         tokio::time::timeout(Duration::from_secs(10), watch)
     );
     let threads = threads.expect("the cell's machine ran");

@@ -38,6 +38,7 @@ use rtk_secrets::release::ObservationClass;
 use rtk_secrets::{CellId, CustodianId, SliceId};
 use rtk_types::{AttemptId, EffectClass, MraClass, Outcome, Timestamp, UseClass};
 use std::sync::Arc;
+use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 /// Parameters of one use decode under these limits (rtk-secrets applies the same).
@@ -302,7 +303,25 @@ impl Custodian {
 
     /// `secret.use`. Every refusal is a typed answer; nothing here returns the value.
     pub async fn use_secret(&self, call: UseCall) -> UseAnswer {
-        let (send, receive) = tokio::sync::oneshot::channel();
+        self.submit_use(call, None).await
+    }
+
+    /// A local gate stays on this use's connection for the readiness check.
+    /// The original passport, cell and admission locks never leave this task.
+    pub async fn use_with_gate(
+        &self,
+        call: UseCall,
+        gate: oneshot::Sender<crate::cells::GateReply>,
+    ) -> UseAnswer {
+        self.submit_use(call, Some(gate)).await
+    }
+
+    async fn submit_use(
+        &self,
+        call: UseCall,
+        gate: Option<oneshot::Sender<crate::cells::GateReply>>,
+    ) -> UseAnswer {
+        let (send, receive) = oneshot::channel();
         {
             let mut tasks = self
                 .inner
@@ -315,7 +334,7 @@ impl Custodian {
             }
             let custodian = self.clone();
             tasks.spawn(async move {
-                let answer = custodian.use_owned(call).await;
+                let answer = custodian.use_owned(call, gate).await;
                 let _ = send.send(answer);
             });
         }
@@ -324,8 +343,12 @@ impl Custodian {
             .unwrap_or_else(|_| refused(Outcome::OutcomeUnknown { reason: None }, None))
     }
 
-    async fn use_owned(&self, call: UseCall) -> UseAnswer {
-        match Box::pin(self.use_inner(&call, false)).await {
+    async fn use_owned(
+        &self,
+        mut call: UseCall,
+        gate: Option<oneshot::Sender<crate::cells::GateReply>>,
+    ) -> UseAnswer {
+        match Box::pin(self.use_inner(&mut call, false, gate)).await {
             Ok(Some(answer)) => answer,
             Ok(None) => refused(Outcome::Malformed, None),
             Err(e) if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) => {
@@ -402,8 +425,8 @@ impl Custodian {
     /// use's winner or its bound attempt is already held here, otherwise the use's answer — a
     /// refusal, or `reserve` once the passport waits for its spend-register winner. Nothing is
     /// performed; the use that follows rechecks everything.
-    pub async fn preflight_reserve(&self, call: UseCall) -> Result<Option<UseAnswer>> {
-        match Box::pin(self.use_inner(&call, true)).await {
+    pub async fn preflight_reserve(&self, mut call: UseCall) -> Result<Option<UseAnswer>> {
+        match Box::pin(self.use_inner(&mut call, true, None)).await {
             Ok(answer) => Ok(answer),
             Err(e) if matches!(e.outcome, Outcome::OutcomeUnknown { .. }) => {
                 Ok(Some(refused(e.outcome, None)))
@@ -420,7 +443,12 @@ impl Custodian {
     }
 
     /// The use's answer; `None` only for a reserve-only preflight that needs no reservation.
-    async fn use_inner(&self, call: &UseCall, reserve_only: bool) -> Result<Option<UseAnswer>> {
+    async fn use_inner(
+        &self,
+        call: &mut UseCall,
+        reserve_only: bool,
+        mut gate: Option<oneshot::Sender<crate::cells::GateReply>>,
+    ) -> Result<Option<UseAnswer>> {
         let request = call.passport.statement.clone();
         // A sequenced count's authority is this custodian's own verified replay of the space;
         // no signed winner from anyone else is accepted (§6.13: the broker takes no part).
@@ -534,6 +562,13 @@ impl Custodian {
             let Destination::Executable { digest, .. } = &prepared.clause.destination else {
                 return Err(Error::denied("veiled use needs an executable destination"));
             };
+            // A one-message transport cannot authorize a real guest. Only
+            // the in-process test stand-in can run without a live gate.
+            if gate.is_none()
+                && !matches!(self.inner.cells.status(), crate::TCellStatus::TestBackend)
+            {
+                return self.before_start(call, Outcome::CapabilityAbsent).await;
+            }
             let Some((ready, permit)) = self
                 .inner
                 .cells
@@ -542,6 +577,18 @@ impl Custodian {
             else {
                 return self.before_start(call, Outcome::CapabilityAbsent).await;
             };
+            if let Some(gate) = gate.take() {
+                match ready.refresh(gate).await {
+                    Ok(facts) => {
+                        prepared.revocation_as_of = facts.revocation_as_of;
+                        call.facts = facts;
+                    }
+                    Err(outcome) => {
+                        drop((ready, permit));
+                        return self.before_start(call, outcome).await;
+                    }
+                }
+            }
             _core = Some(permit);
             prepared.ready = Some(ready);
             now = self.now();

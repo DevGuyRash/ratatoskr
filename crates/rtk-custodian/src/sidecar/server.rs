@@ -48,6 +48,8 @@ pub struct PendingUse {
     pub parameters: Option<crate::adapter::ParamMap>,
     pub credential_required: bool,
     pub authorize: oneshot::Sender<Result<ProxyPermit>>,
+    /// Only a veiled use asks for fresh authority once its guest is ready.
+    pub ready: Option<oneshot::Receiver<crate::cells::GateReply>>,
     /// Receive the signed use-ledger result so the gate can finish EffectRunner's outcome.
     pub completed: oneshot::Receiver<UseAnswer>,
 }
@@ -911,6 +913,7 @@ async fn request_use(
         parameters: None,
         credential_required,
         authorize,
+        ready: None,
         completed,
     })?;
     let permit = permit
@@ -1128,6 +1131,7 @@ async fn typed_use(
     }
     let (authorize, permit) = oneshot::channel();
     let (completion, completed) = oneshot::channel();
+    let (gate, ready) = session.veiled.then(oneshot::channel).unzip();
     session.hand_to_gate(PendingUse {
         handle: session.handle,
         use_name: typed.use_name.clone(),
@@ -1139,6 +1143,7 @@ async fn typed_use(
         parameters: Some(parameters),
         credential_required: true,
         authorize,
+        ready,
         completed,
     })?;
     let ProxyPermit::Credential(mut call) = permit
@@ -1166,7 +1171,10 @@ async fn typed_use(
         return Err(Outcome::HeaderMismatch.into());
     }
     call.content = content.map(Into::into);
-    let answer = session.custodian.use_secret(*call).await;
+    let answer = match gate {
+        Some(gate) => session.custodian.use_with_gate(*call, gate).await,
+        None => session.custodian.use_secret(*call).await,
+    };
     admitted(&session, &answer);
     let _ = completion.send(answer.clone());
     match answer.result {

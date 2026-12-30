@@ -402,3 +402,89 @@ async fn a_revocation_rotation_or_cell_end_during_start_prevents_delivery() {
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_ready_guest_needs_current_permission_before_any_spend() {
+    let env = Env::new();
+    let custodian = timed_custodian(&env, 10, 0).await;
+    let creator = Creator::new(1);
+    let (policy, cell, first) = timed_call(&custodian, &creator, &env).await;
+    let mut denied = first.clone();
+    denied.facts.andon_clear = false;
+    let (ready, waiting) = tokio::sync::oneshot::channel();
+    let answer = custodian.use_with_gate(denied, ready).await;
+    assert_eq!(refusal(&answer), Outcome::PolicyDenied);
+    assert!(waiting.await.is_err(), "initial denial cannot boot a guest");
+
+    for (case, outcome) in [
+        ("stop", Outcome::PolicyDenied),
+        ("refuse", Outcome::PolicyInputStale),
+        ("disconnect", Outcome::TargetUnavailable),
+        ("silent", Outcome::TimedOut),
+    ] {
+        let call = cell.call(
+            &creator,
+            &policy,
+            "veiled:check",
+            &params(&[]),
+            UseEffect::Internal,
+            None,
+            env.now(),
+        );
+        let mut facts = call.facts.clone();
+        let (ready, waiting) = tokio::sync::oneshot::channel::<rtk_custodian::cells::GateReply>();
+        let began = tokio::time::Instant::now();
+        let gate = async {
+            let reply = waiting.await.unwrap();
+            assert!((10_000..10_050).contains(&began.elapsed().as_millis()));
+            match case {
+                "stop" => {
+                    facts.andon_clear = false;
+                    reply.send(Ok(facts)).unwrap();
+                }
+                "refuse" => reply.send(Err(Outcome::PolicyInputStale)).unwrap(),
+                "disconnect" => drop(reply),
+                _ => {
+                    tokio::time::sleep(Duration::from_secs(16)).await;
+                    assert!(reply.send(Ok(facts)).is_err());
+                }
+            }
+        };
+        let use_it = async {
+            let answer = custodian.use_with_gate(call, ready).await;
+            let expected = if case == "silent" { 25_000 } else { 10_000 };
+            assert!(
+                (expected..expected + 50).contains(&began.elapsed().as_millis()),
+                "{case}"
+            );
+            assert_eq!(refusal(&answer), outcome);
+            assert!(answer.ledger.is_some());
+        };
+        tokio::join!(gate, use_it);
+        let panel = custodian.explain(policy.handle).await.unwrap();
+        assert_eq!(
+            (panel.performed, panel.spent, panel.spent_bits),
+            (0, 0, 0.0)
+        );
+    }
+    // None of those attempts occupied the single rate slot.
+    let call = cell.call(
+        &creator,
+        &policy,
+        "veiled:check",
+        &params(&[]),
+        UseEffect::Internal,
+        None,
+        env.now(),
+    );
+    let (ready, waiting) = tokio::sync::oneshot::channel::<rtk_custodian::cells::GateReply>();
+    let began = tokio::time::Instant::now();
+    let facts = call.facts.clone();
+    let (answer, ()) = tokio::join!(custodian.use_with_gate(call, ready), async {
+        let reply = waiting.await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        reply.send(Ok(facts)).unwrap();
+    });
+    assert_eq!(symbol(&done(&answer)), 2);
+    assert!((25_000..25_050).contains(&began.elapsed().as_millis()));
+}

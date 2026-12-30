@@ -279,6 +279,10 @@ enum Machine {
     Timed(Duration, u64),
 }
 
+/// One decision from the gate, requested only after this use's guest is ready.
+pub type GateReply =
+    tokio::sync::oneshot::Sender<std::result::Result<crate::protocol::GateFacts, Outcome>>;
+
 pub(crate) struct ReadyCell {
     machine: Machine,
     deadline: Instant,
@@ -286,6 +290,22 @@ pub(crate) struct ReadyCell {
 }
 
 impl ReadyCell {
+    pub(crate) async fn refresh(
+        &self,
+        gate: tokio::sync::oneshot::Sender<GateReply>,
+    ) -> std::result::Result<crate::protocol::GateFacts, Outcome> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        gate.send(reply).map_err(|_| Outcome::TargetUnavailable)?;
+        let decision = tokio::time::timeout_at(self.deadline, receive)
+            .await
+            .map_err(|_| Outcome::TimedOut)?
+            .map_err(|_| Outcome::TargetUnavailable)?;
+        if Instant::now() >= self.deadline {
+            return Err(Outcome::TimedOut);
+        }
+        decision
+    }
+
     #[cfg(any(
         feature = "cell-test-backend",
         all(feature = "cell-hypervisor", target_os = "linux")
