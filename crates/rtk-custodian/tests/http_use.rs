@@ -3548,7 +3548,45 @@ mod untrusted_responses {
                 [b"first-credential", b"second-credential"],
                 |_| rtk_custodian::adapter::harness::FakeResponse { status, body: bytes.clone() },
             );
-            prop_assert!(report.is_ok());
+            let report = report.unwrap();
+            prop_assert!(report.broken.is_empty());
+            prop_assert_eq!(report.condition(), None);
+
+            use rtk_custodian::adapter::{Finish, PlanInput, StepResult};
+            use rtk_types::{HasOutcome, PrincipalId, Timestamp};
+            let manifest = adapter.manifest();
+            let input = PlanInput {
+                model_reservation: None,
+                operation: manifest.operation("create_order").unwrap(),
+                params: &order(1),
+                content: None,
+                clause: &clause,
+                domain: manifest.domain,
+                caller: PrincipalId::from_bytes([0; 16]),
+                now: Timestamp::from_millis(0),
+                expires: Timestamp::from_millis(1000),
+                ext_key: None,
+            };
+            // Always exercise a successful projection, even when the arbitrary input is invalid.
+            let example = serde_json::to_vec(&json!({"outcome":"created","id":"ord-7","extra":body})).unwrap();
+            for (code, data, required) in [(201, &example, true), (status, &bytes, false)] {
+                match adapter.finish(&input, StepResult::Http {status: code, body: data}) {
+                    Ok(Finish::Output(projection)) => {
+                        prop_assert!((200..300).contains(&code));
+                        let source: serde_json::Value = serde_json::from_slice(data).unwrap();
+                        let released: serde_json::Value = serde_json::from_slice(&projection.release(|_| true)).unwrap();
+                        prop_assert!(matches!(source["outcome"].as_str(), Some("created" | "rejected")));
+                        prop_assert!(source["id"].as_str().is_some_and(|id| id.len() <= 64));
+                        let allowed = json!({"outcome": source["outcome"], "id": source["id"]});
+                        prop_assert_eq!(released, allowed);
+                    }
+                    Err(error) => {
+                        prop_assert!(!required);
+                        prop_assert_eq!(error.outcome(), Outcome::Failed);
+                    }
+                    _ => prop_assert!(false, "unexpected adapter completion"),
+                }
+            }
         }
     }
 }

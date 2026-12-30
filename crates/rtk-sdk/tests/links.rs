@@ -5,6 +5,8 @@
 //! an included message and on the loss of the creator's authority.
 
 mod common;
+#[path = "common/sqlite_rows.rs"]
+mod sqlite_rows;
 #[path = "common/world.rs"]
 mod world;
 
@@ -3016,7 +3018,12 @@ async fn strangers_complete_a_join_request() {
         .prepare_join_request_with_key(space, request, key, note.into())
         .await
         .unwrap();
-    carol.endpoint.queue_join_submission(sealed).await.unwrap();
+    let earliest = world.pki.now();
+    carol
+        .endpoint
+        .queue_join_submission(sealed.clone())
+        .await
+        .unwrap();
     let drive = async || {
         carol.endpoint.drive_pending_joins(&c).await.unwrap();
         alice.drive_pending_joins(&world.client).await.unwrap();
@@ -3034,6 +3041,59 @@ async fn strangers_complete_a_join_request() {
     assert_eq!(waiting[0].kind, PrincipalKind::Human);
     assert_eq!(waiting[0].key_custody, rtk_types::KeyCustody::PrincipalHeld);
     assert_eq!(waiting[0].note, note);
+    assert_eq!(waiting[0].space, space);
+    let latest = world.pki.now();
+    // The pending register contains this exact sealed submission and a 14-day deadline.
+    use rtk_types::{DeviceId, PrincipalId, Timestamp};
+    use std::collections::BTreeMap;
+    #[derive(serde::Serialize, serde::Deserialize)]
+    enum Phase {
+        AwaitApproval,
+    }
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct Pending {
+        requester: PrincipalId,
+        requester_device: Option<DeviceId>,
+        approver: Option<PrincipalId>,
+        approver_device: Option<DeviceId>,
+        expires: Timestamp,
+        phase: Phase,
+        responses: BTreeMap<DeviceId, Vec<u8>>,
+        handoffs: BTreeMap<DeviceId, (PrincipalId, Vec<u8>)>,
+        sealed: Vec<u8>,
+        readmission: bool,
+    }
+    use rtk_testkit::canary::{Canary, CanaryScanner};
+    let scanner = CanaryScanner::new([Canary::new(note).unwrap()]).unwrap();
+    let mut matched = false;
+    for store in ["primary.db", "authority.db", "evidence.db"] {
+        let mut rows = 0;
+        sqlite_rows::inspect(&world._dir.path().join(store), |table, row| {
+            rows += 1;
+            for value in &row {
+                assert!(scanner.scan(value).is_empty(), "note in {store}.{table}");
+            }
+            if table == "registers"
+                && row[0].as_slice() == space.as_bytes()
+                && let Ok(pending) = rtk_codec::from_slice::<Pending>(&row[2])
+                && pending.sealed == sealed
+            {
+                assert_eq!(pending.requester, carol.principal);
+                assert_eq!(pending.requester_device, Some(carol.device));
+                let ttl = DurationMs::from_days(14);
+                assert!(
+                    (earliest.saturating_add(ttl)..=latest.saturating_add(ttl))
+                        .contains(&pending.expires)
+                );
+                matched = true;
+            }
+        });
+        assert!(rows > 0, "no rows in {store}");
+    }
+    assert!(
+        matched,
+        "the pending request was stored in the listed space"
+    );
     assert_eq!(
         alice.space_info(space).await.unwrap().members,
         [world.alice.principal].into(),

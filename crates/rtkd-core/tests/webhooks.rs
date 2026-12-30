@@ -16,6 +16,8 @@ mod platform;
 mod platform_custody;
 #[path = "../../rtk-sdk/tests/common/mod.rs"]
 mod sdk;
+#[path = "../../rtk-sdk/tests/common/sqlite_rows.rs"]
+mod sqlite_rows;
 #[path = "../../rtk-bridges/tests/support/world.rs"]
 mod world;
 
@@ -2240,6 +2242,36 @@ async fn egress() {
     let body = json(&seen[0]).to_string();
     assert!(body.contains("the build is green") && body.contains("untrusted"));
     assert!(body.contains(&r.base.bob.principal.to_string()));
+    let event = header(&seen[0], "webhook-id");
+    assert!(!event.is_empty());
+    assert_eq!(json(&seen[0])["id"], event);
+    let check_delivery = || {
+        use rtk_testkit::canary::{Canary, CanaryScanner};
+        let private = [
+            "the build is green",
+            "Acme Operations",
+            r.url.as_str(),
+            event,
+        ];
+        let scanner = CanaryScanner::new(private.map(|value| Canary::new(value).unwrap())).unwrap();
+        let mut source = false;
+        for store in ["primary.db", "authority.db", "evidence.db"] {
+            let mut rows = 0;
+            sqlite_rows::inspect(&r.base.world.dir.path().join(store), |table, row| {
+                rows += 1;
+                if table == "space_log" && row[0].as_slice() == r.base.space.as_bytes() {
+                    source = true;
+                }
+                for value in row {
+                    let hits = scanner.scan(&value);
+                    assert!(hits.is_empty(), "delivery in {store}.{table}: {hits:?}");
+                }
+            });
+            assert!(rows > 0, "no rows in {store}");
+        }
+        assert!(source);
+    };
+    check_delivery();
     assert!(!body.contains("said before there was a webhook"));
     awaited("the confirmed egress delivery", || async {
         r.explain(id).await.registration.unwrap().deliveries.len() == 1
@@ -2423,6 +2455,7 @@ async fn egress() {
     r.says("after the removal", |_| {}).await;
     tokio::time::sleep(ROUND).await;
     assert_eq!(r.sink.deliveries().len(), 5);
+    check_delivery();
     r.close().await;
 }
 
